@@ -99,6 +99,23 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 | Switch to Arena | `⌘⇧A` | `Ctrl+Shift+A` | Toggles to the 4-model Arena workspace |
 | Dismiss | `Esc` | `Esc` | Closes Quick Ask without persisting an unsubmitted scratch turn |
 
+### System-wide shortcut
+
+**Settings → Keybindings** sets the shortcut that opens Quick Ask from any app. It starts as `⌘⇧Space` / `Ctrl+Shift+Space`. The key in the table above always works inside Shale, whatever you choose here.
+
+Shale refuses a shortcut that would interfere with something else:
+
+- shortcuts that the operating system uses, such as `⌘Space` on macOS, `Win+E` on Windows, or `Ctrl+Alt+T` on Linux
+- shortcuts that Shale uses in its own window, such as `⌘⇧N` / `Ctrl+Shift+N`
+- keys without a modifier or with only `Shift`, except function keys
+- on Windows, `Ctrl+Alt` with a key that types a character. Many keyboard layouts use it as `AltGr`, so it would block characters such as `@` or `€` in every app. On Linux, Shale allows it and shows a warning.
+
+If a saved shortcut is no longer allowed, Shale tells you, keeps showing it in Settings, and uses the default until you choose another one.
+
+- **macOS:** Shale needs no Accessibility or Input Monitoring permission for this. Some macOS 15 versions refuse shortcuts whose only modifiers are `⌥` or `⌥⇧`. Add `⌘` or `⌃` if that happens.
+- **Windows:** punctuation keys follow the keyboard layout that is active when the shortcut is registered. After you switch to another layout, restart Shale to follow it. A character that needs `Shift` or `AltGr` on your layout cannot be used.
+- **Linux (X11):** the shortcut follows a change of the keyboard layout.
+
 ---
 
 ## Keybinding Architecture

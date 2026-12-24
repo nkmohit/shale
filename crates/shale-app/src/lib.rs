@@ -32,8 +32,8 @@ pub use hotkey::{
     DeferredHotkeyDaemon, GlobalShortcut, HeadlessBackend, HotkeyAction, HotkeyBackend,
     HotkeyCommand, HotkeyDaemon, HotkeyError, HotkeyEvent, HotkeyEventSink, HotkeyReply,
     HotkeyRequest, HotkeyRequestSender, KeyCode, LinuxSessionKind, MockHotkeyBackend,
-    MockHotkeyController, Modifiers, Platform, QUICK_ASK_SHORTCUT_ID, RegisteredShortcut,
-    RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
+    MockHotkeyController, Modifiers, Platform, QUICK_ASK_SHORTCUT_ID, QuickAskShortcutConfig,
+    RegisteredShortcut, RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
     WaylandPortalBackend, XdgPortalSession, hotkey_event_to_core_event, parse_shortcut,
     parse_xdg_trigger,
 };

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use super::macos::{
     CARBON_EVENT_NOT_HANDLED_ERR, CARBON_HOT_KEY_SIGNATURE, MacOsKeySpec,
-    dispatch_macos_carbon_hotkey,
+    carbon_registration_error, dispatch_macos_carbon_hotkey,
 };
 use super::{
     BackendKind, HotkeyError, HotkeyEventSink, Platform, RegisteredShortcut, ShortcutBinding,
@@ -218,10 +218,7 @@ impl MacOsNativeState {
             });
         }
         if status != 0 || hotkey_ref.is_null() {
-            return Err(HotkeyError::BackendFailure {
-                backend: BackendKind::MacOs,
-                detail: format!("Carbon RegisterEventHotKey failed with OSStatus {status}"),
-            });
+            return Err(carbon_registration_error(effective, status));
         }
 
         let entry = RegisteredShortcut {

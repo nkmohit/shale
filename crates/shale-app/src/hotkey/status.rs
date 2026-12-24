@@ -3,7 +3,7 @@
 use super::{
     BackendAvailability, BackendKind, DaemonState, GlobalShortcut, HotkeyAction, HotkeyDaemon,
     HotkeyError, Platform, QUICK_ASK_SHORTCUT_ID, RegistrationFailureReason, ShortcutBinding,
-    parse_shortcut, select_default_backend,
+    ShortcutRules, parse_shortcut, select_default_backend,
 };
 
 impl HotkeyDaemon {
@@ -36,13 +36,13 @@ impl HotkeyDaemon {
                 fallback_instructions: None,
             },
             DaemonState::Running { backend } => {
-                if binding.is_some() {
+                if let Some(binding) = binding {
                     shale_core::GlobalHotkeyStatus {
                         state: shale_core::GlobalHotkeyState::Active,
                         backend: backend.to_string(),
                         shortcut,
                         portal_trigger_description,
-                        diagnostic: None,
+                        diagnostic: self.rules.warning(binding.effective).map(ToOwned::to_owned),
                         fallback_instructions: None,
                     }
                 } else {
@@ -134,7 +134,7 @@ impl HotkeyDaemon {
                     portal_trigger_description: None,
                     diagnostic: Some(format!("Invalid shortcut: {parse_err}")),
                     fallback_instructions: Some(
-                        "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space or Alt+Space) or a function key (F1-F12)."
+                        "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space) or a function key (F1-F12)."
                             .to_owned(),
                     ),
                 };
@@ -142,13 +142,13 @@ impl HotkeyDaemon {
         };
 
         let formatted_shortcut = parsed.format_for_platform(platform);
-        if let Err(validation_err) = parsed.validate_for_global_registration(platform) {
+        if let Err(rejection) = self.rules.check(parsed) {
             return shale_core::GlobalHotkeyStatus {
                 state: shale_core::GlobalHotkeyState::Error,
                 backend: backend_name,
                 shortcut: formatted_shortcut,
                 portal_trigger_description: None,
-                diagnostic: Some(validation_err.to_string()),
+                diagnostic: Some(rejection.to_string()),
                 fallback_instructions: Some(conflict_fallback_instructions(platform, parsed)),
             };
         }
@@ -239,20 +239,20 @@ pub fn probe_default_hotkey_status(configured_shortcut: &str) -> shale_core::Glo
                 portal_trigger_description: None,
                 diagnostic: Some(format!("Invalid shortcut: {parse_err}")),
                 fallback_instructions: Some(
-                    "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space or Alt+Space)."
+                    "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space)."
                         .to_owned(),
                 ),
             };
         }
     };
 
-    if let Err(validation_err) = shortcut.validate_for_global_registration(platform) {
+    if let Err(rejection) = ShortcutRules::for_platform(platform).check(shortcut) {
         return shale_core::GlobalHotkeyStatus {
             state: shale_core::GlobalHotkeyState::Error,
             backend: backend_name,
             shortcut: formatted_shortcut,
             portal_trigger_description: None,
-            diagnostic: Some(validation_err.to_string()),
+            diagnostic: Some(rejection.to_string()),
             fallback_instructions: Some(conflict_fallback_instructions(platform, shortcut)),
         };
     }

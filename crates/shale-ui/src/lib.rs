@@ -12,7 +12,7 @@ pub mod state;
 pub mod theme;
 pub mod views;
 
-pub use actions::register_keybindings;
+pub use actions::{in_app_shortcuts, register_keybindings};
 pub use menus::register_app_menus;
 pub use state::{
     ActivePathNode, AppMode, ArenaColumnBadges, ArtifactPaneState, ArtifactViewMode,

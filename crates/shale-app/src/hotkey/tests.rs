@@ -3,14 +3,18 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, mpsc as std_mpsc};
 
+use super::macos::carbon_registration_error;
 use super::win_queue::{
     ERROR_HOTKEY_ALREADY_REGISTERED, WinCommand, WindowsSharedState, dispatch_wm_hotkey,
     drain_commands, drain_registered_atoms, enqueue_and_post,
 };
+use super::windows::resolve_vk_on_layout;
+use super::x11::X11Keymap;
 use super::{
     BackendKind, CARBON_EVENT_NOT_HANDLED_ERR, CARBON_HOT_KEY_SIGNATURE, CARBON_NO_ERR,
-    GlobalShortcut, HotkeyAction, HotkeyError, HotkeyEvent, HotkeyEventSink, Platform,
-    QUICK_ASK_SHORTCUT_ID, RegisteredShortcut, WindowsKeySpec, dispatch_macos_carbon_hotkey,
+    GlobalShortcut, HotkeyAction, HotkeyError, HotkeyEvent, HotkeyEventSink, KeyCode, Platform,
+    QUICK_ASK_SHORTCUT_ID, RegisteredShortcut, WindowsKeySpec, X11KeySpec,
+    dispatch_macos_carbon_hotkey, parse_shortcut,
 };
 
 fn sample_registered(backend: BackendKind, platform: Platform) -> RegisteredShortcut {
@@ -330,4 +334,86 @@ fn deferred_hotkey_daemon_spawn_default_available_on_non_macos() {
         Arc<DeferredHotkeyDaemon>,
         tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>,
     ) = DeferredHotkeyDaemon::spawn_default;
+}
+
+#[test]
+fn macos_refusal_of_option_only_shortcuts_says_what_to_change() {
+    let event_internal_err = -9868;
+    for raw in ["Alt+Space", "Alt+Shift+A"] {
+        let shortcut = parse_shortcut(raw).expect(raw);
+        let message = carbon_registration_error(shortcut, event_internal_err).to_string();
+        assert!(message.contains("Add ⌘ or ⌃"), "{message}");
+        assert!(!message.contains("OSStatus"), "{message}");
+    }
+    let other = carbon_registration_error(GlobalShortcut::default_quick_ask(), event_internal_err);
+    assert!(matches!(other, HotkeyError::BackendFailure { .. }));
+}
+
+#[test]
+fn windows_punctuation_follows_the_keyboard_layout() {
+    // What `VkKeyScanExW` returns for a German layout.
+    let german = |character: u16| match u8::try_from(character).unwrap() {
+        b'-' => 0x00bd,
+        b'.' => 0x00be,
+        b'/' => 0x0137, // Shift+7
+        b'[' => 0x0638, // AltGr+8
+        b'`' => -1,
+        other => panic!("unexpected lookup of {}", char::from(other)),
+    };
+    assert_eq!(resolve_vk_on_layout(KeyCode::Minus, german), Ok(0xbd));
+    assert_eq!(resolve_vk_on_layout(KeyCode::Period, german), Ok(0xbe));
+    for key in [KeyCode::Slash, KeyCode::BracketLeft] {
+        let err = resolve_vk_on_layout(key, german).unwrap_err();
+        assert!(err.contains("Shift or AltGr"), "{err}");
+    }
+    let err = resolve_vk_on_layout(KeyCode::Backquote, german).unwrap_err();
+    assert!(err.contains("has no '`' key"), "{err}");
+
+    // Letters, digits, and named keys do not depend on the layout.
+    let no_lookup = |_| panic!("no lookup expected");
+    assert_eq!(resolve_vk_on_layout(KeyCode::Q, no_lookup), Ok(0x51));
+    assert_eq!(resolve_vk_on_layout(KeyCode::Digit7, no_lookup), Ok(0x37));
+    assert_eq!(resolve_vk_on_layout(KeyCode::Space, no_lookup), Ok(0x20));
+}
+
+#[test]
+fn x11_keymap_change_moves_keycodes_and_num_lock() {
+    const NUM_LOCK: u32 = 0xff7f;
+    let (k, t) = (
+        X11KeySpec::from_shortcut(parse_shortcut("Ctrl+Shift+K").unwrap()).keysym,
+        X11KeySpec::from_shortcut(parse_shortcut("Ctrl+Shift+T").unwrap()).keysym,
+    );
+    // Keycodes 44, 45, and 46, each with an unshifted and a shifted keysym.
+    let us = X11Keymap {
+        min_keycode: 44,
+        keysyms_per_keycode: 2,
+        keysyms: vec![k, 0x4b, t, 0x54, NUM_LOCK, 0],
+        // Two keycodes for each of the eight modifiers, with NumLock on Mod2.
+        modifier_keycodes: vec![0, 0, 0, 0, 0, 0, 0, 0, 46, 0, 0, 0, 0, 0, 0, 0],
+    };
+    assert_eq!(us.keycodes_for_keysym(k), [44]);
+    assert_eq!(us.num_lock_mask(), X11KeySpec::MOD2_MASK);
+
+    // The other layout swaps both letters, and NumLock moves to Mod3.
+    let changed = X11Keymap {
+        keysyms: vec![t, 0x54, k, 0x4b, NUM_LOCK, 0],
+        modifier_keycodes: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 46, 0, 0, 0, 0],
+        ..us.clone()
+    };
+    assert_ne!(us, changed);
+    assert_eq!(changed.keycodes_for_keysym(k), [45]);
+    assert_eq!(changed.num_lock_mask(), 1 << 5);
+    let spec = X11KeySpec::from_shortcut(parse_shortcut("Ctrl+Shift+K").unwrap())
+        .with_num_lock_mask(changed.num_lock_mask());
+    let mask = X11KeySpec::CONTROL_MASK | X11KeySpec::SHIFT_MASK;
+    assert_eq!(
+        spec.ignore_lock_masks,
+        [mask, mask | 2, mask | 1 << 5, mask | 2 | 1 << 5]
+    );
+
+    let without_num_lock = X11Keymap {
+        modifier_keycodes: Vec::new(),
+        ..us
+    };
+    assert_eq!(without_num_lock.num_lock_mask(), 0);
 }

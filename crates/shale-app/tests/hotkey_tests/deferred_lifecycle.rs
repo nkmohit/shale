@@ -450,6 +450,68 @@ fn deferred_hotkey_unregistrable_saved_shortcut_falls_back_to_default() {
 }
 
 #[test]
+fn deferred_hotkey_saved_shortcut_that_shale_uses_itself_falls_back_and_tells_the_user() {
+    let new_window = parse_shortcut("CmdOrCtrl+Shift+N").expect("shortcut");
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    let (daemon, mut rx) = DeferredHotkeyDaemon::pending_with_shortcut(QuickAskShortcutConfig {
+        shortcut: "Ctrl+Shift+N".to_owned(),
+        in_app_shortcuts: vec![InAppShortcut {
+            shortcut: new_window,
+            label: "New Window".to_owned(),
+        }],
+    });
+    daemon.start_inline_with_factory(move || Box::new(backend));
+
+    let Ok(event @ HotkeyEvent::RegistrationFailed { .. }) = rx.try_recv() else {
+        panic!("the user must be told");
+    };
+    let Some(shale_core::CoreEvent::Notification { message, .. }) =
+        shale_app::hotkey_event_to_core_event(event)
+    else {
+        panic!("the user must see a notification");
+    };
+    assert!(message.contains("'New Window'"), "{message}");
+    assert!(
+        message.contains("falls back to Ctrl+Shift+Space"),
+        "{message}"
+    );
+
+    assert!(!controller.simulate_shortcut_press(new_window, None));
+    assert!(controller.simulate_shortcut_press(GlobalShortcut::default_quick_ask(), None));
+
+    // A rebind follows the same rules.
+    let reply = serve_request(&daemon, rebind_command("Ctrl+Shift+N"));
+    assert!(!reply.accepted_rebind);
+    assert_eq!(reply.status.state, shale_core::GlobalHotkeyState::Error);
+}
+
+#[test]
+fn hotkey_status_carries_the_alt_gr_warning_on_linux() {
+    let (backend, _controller) = MockHotkeyBackend::new(Platform::Linux);
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending_with_shortcut("Ctrl+Alt+K");
+    daemon.start_inline_with_factory(move || Box::new(backend));
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Active);
+    assert!(status.diagnostic.is_some_and(|text| text.contains("AltGr")));
+}
+
+#[test]
+fn windows_refuses_a_shortcut_that_blocks_alt_gr() {
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Windows);
+    let (daemon, mut rx) = DeferredHotkeyDaemon::pending_with_shortcut("Ctrl+Alt+Q");
+    daemon.start_inline_with_factory(move || Box::new(backend));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HotkeyEvent::RegistrationFailed {
+            reason: RegistrationFailureReason::InvalidShortcut { ref detail },
+            ..
+        }) if detail.contains("AltGr")
+    ));
+    assert!(!controller.simulate_shortcut_press(parse_shortcut("Ctrl+Alt+Q").unwrap(), None));
+    assert!(controller.simulate_shortcut_press(GlobalShortcut::default_quick_ask(), None));
+}
+
+#[test]
 fn deferred_hotkey_refresh_probes_a_degraded_backend_again() {
     let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
     controller.set_availability(portal_missing());

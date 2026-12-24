@@ -3963,7 +3963,14 @@ impl ShaleRootView {
         let mono = cx.theme().mono_font_family.clone();
         let status = self.state.global_hotkey_status.clone();
         let recording = self.state.recording_global_shortcut;
-        let conflict = self.state.global_shortcut_conflict.clone();
+        let conflict = self.state.global_shortcut_conflict.clone().or_else(|| {
+            let problem = self.state.saved_shortcut_problem()?;
+            Some(format!(
+                "The saved shortcut {} is not used. {problem} Quick Ask uses {} until you choose another one.",
+                format_global_shortcut_display(&self.state.global_quick_ask_shortcut),
+                format_global_shortcut_display(DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT),
+            ))
+        });
         let keep_in_tray = self.state.keep_in_tray;
         let current_shortcut_label =
             format_global_shortcut_display(&self.state.global_quick_ask_shortcut);
@@ -4270,9 +4277,14 @@ impl ShaleRootView {
             SendMode::EnterSends => "↵",
             SendMode::ModEnterSends => platform_shortcut("⌘↵", "Ctrl+↵"),
         };
-        let rows = [
-            ("Command Palette", platform_shortcut("⌘K", "Ctrl+K")),
-            ("Quick Ask Spotlight", current_shortcut_label.as_str()),
+        let quick_ask_rows = self.state.quick_ask_shortcut_rows();
+        let mut rows = vec![("Command Palette", platform_shortcut("⌘K", "Ctrl+K"))];
+        rows.extend(
+            quick_ask_rows
+                .iter()
+                .map(|(label, key)| (*label, key.as_str())),
+        );
+        rows.extend([
             ("New Conversation", platform_shortcut("⌘N", "Ctrl+N")),
             ("Send Prompt", send_shortcut),
             ("Slash Commands & Prompt Library", "/"),
@@ -4302,7 +4314,7 @@ impl ShaleRootView {
             ),
             ("Cycle Workspace Regions", "F6 / Shift+F6"),
             ("Dismiss Overlay / Cancel Edit", "Esc"),
-        ];
+        ]);
 
         let mut card = v_flex()
             .w_full()
@@ -4328,7 +4340,7 @@ impl ShaleRootView {
                             .text_color(p.foreground)
                             .child(label),
                     )
-                    .child(kbd_chip(shortcut, cx)),
+                    .child(kbd_chip(shortcut.to_owned(), cx)),
             );
         }
 

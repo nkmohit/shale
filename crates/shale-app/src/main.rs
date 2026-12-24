@@ -22,8 +22,8 @@ use std::time::Duration;
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig,
-    HotkeyRequestSender, ShaleEngine, help_text, parse_args, persisted_quick_ask_shortcut,
-    seed_demo_data, version_text,
+    HotkeyRequestSender, QuickAskShortcutConfig, ShaleEngine, help_text, parse_args,
+    persisted_quick_ask_shortcut, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
@@ -125,7 +125,10 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     // The UI owns the only global hotkey daemon; the engine reaches it through
     // this channel, drained by `spawn_hotkey_request_loop`.
-    let quick_ask_shortcut = persisted_quick_ask_shortcut(&store);
+    let quick_ask_shortcut = QuickAskShortcutConfig {
+        shortcut: persisted_quick_ask_shortcut(&store),
+        in_app_shortcuts: shale_ui::in_app_shortcuts(),
+    };
     let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
 
     let engine_cfg = EngineConfig {
@@ -170,10 +173,10 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     //   inline startup on the main thread right after the first GPUI frame.
     #[cfg(target_os = "macos")]
     let (deferred_hotkey, hotkey_rx) =
-        DeferredHotkeyDaemon::pending_with_shortcut(&quick_ask_shortcut);
+        DeferredHotkeyDaemon::pending_with_shortcut(quick_ask_shortcut);
     #[cfg(not(target_os = "macos"))]
     let (deferred_hotkey, hotkey_rx) =
-        DeferredHotkeyDaemon::spawn_default_with_shortcut(&quick_ask_shortcut);
+        DeferredHotkeyDaemon::spawn_default_with_shortcut(quick_ask_shortcut);
 
     #[cfg(target_os = "macos")]
     let deferred_hotkey_inline = Some(Arc::clone(&deferred_hotkey));

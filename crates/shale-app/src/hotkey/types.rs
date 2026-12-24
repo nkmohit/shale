@@ -6,7 +6,9 @@ use std::fmt;
 use shale_core::{CoreEvent, NotificationLevel};
 use tokio::sync::mpsc;
 
-use super::{GlobalShortcut, Platform, QUICK_ASK_SHORTCUT_ID, ShortcutParseError};
+use super::{
+    GlobalShortcut, Platform, QUICK_ASK_SHORTCUT_ID, ShortcutParseError, ShortcutRejection,
+};
 
 /// High-level Shale action invoked when a global shortcut fires.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -345,10 +347,7 @@ impl fmt::Display for HotkeyError {
                 write!(f, "shortcut {shortcut} is reserved by the OS: {reason}")
             }
             Self::UnsafeGlobalShortcut { shortcut, reason } => {
-                write!(
-                    f,
-                    "shortcut {shortcut} is unsafe as a global hotkey: {reason}"
-                )
+                write!(f, "shortcut {shortcut} cannot be a global hotkey: {reason}")
             }
             Self::DuplicateId { id } => write!(f, "shortcut ID '{id}' is already registered"),
             Self::NotRegistered { id } => write!(f, "shortcut ID '{id}' is not registered"),
@@ -377,6 +376,26 @@ impl fmt::Display for HotkeyError {
 }
 
 impl Error for HotkeyError {}
+
+impl HotkeyError {
+    /// Turns a refusal by [`ShortcutRules`](super::ShortcutRules) into a daemon error.
+    pub(super) fn from_rejection(
+        id: &str,
+        shortcut: GlobalShortcut,
+        rejection: ShortcutRejection,
+    ) -> Self {
+        match rejection {
+            ShortcutRejection::Unsafe { reason } => Self::UnsafeGlobalShortcut { shortcut, reason },
+            ShortcutRejection::Reserved { reason } => Self::ReservedShortcut { shortcut, reason },
+            ShortcutRejection::InApp { reason } => Self::Conflict {
+                id: id.to_owned(),
+                shortcut,
+                conflicting_id: None,
+                detail: reason,
+            },
+        }
+    }
+}
 
 impl From<ShortcutParseError> for HotkeyError {
     fn from(err: ShortcutParseError) -> Self {

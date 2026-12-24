@@ -30,7 +30,7 @@ pub(crate) struct PaletteEntry {
     pub(crate) icon: IconName,
     pub(crate) label: String,
     pub(crate) subtitle: Option<String>,
-    pub(crate) shortcut: Option<&'static str>,
+    pub(crate) shortcut: Option<SharedString>,
     pub(crate) action: PaletteAction,
 }
 
@@ -229,7 +229,7 @@ impl ShaleRootView {
                 IconName::SquareTerminal,
                 "Open Quick Ask",
                 Some("Spotlight floating prompt"),
-                Some(platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")),
+                None,
                 PaletteAction::OpenQuickAsk,
             ),
             (
@@ -323,7 +323,13 @@ impl ShaleRootView {
                         icon,
                         label: label.into(),
                         subtitle: subtitle.map(str::to_owned),
-                        shortcut,
+                        shortcut: match action {
+                            // The user can change this one.
+                            PaletteAction::OpenQuickAsk => {
+                                Some(self.state.quick_ask_shortcut_label().into())
+                            }
+                            _ => shortcut.map(Into::into),
+                        },
                         action,
                     },
                 ));
@@ -1714,7 +1720,7 @@ impl ShaleRootView {
         };
 
         let render_group =
-            |title: &'static str, rows: &[(&'static str, &'static str)], cx: &Context<Self>| {
+            |title: &'static str, rows: &[(&'static str, &str)], cx: &Context<Self>| {
                 let mut col = v_flex().gap(px(6.)).child(
                     div()
                         .text_size(px(11.))
@@ -1737,7 +1743,7 @@ impl ShaleRootView {
                                     .truncate()
                                     .child(label),
                             )
-                            .child(kbd_chip(key, cx)),
+                            .child(kbd_chip(key.to_owned(), cx)),
                     );
                 }
                 col
@@ -1758,7 +1764,8 @@ impl ShaleRootView {
             ("Stop Generation", platform_shortcut("⌘.", "Ctrl+.")),
             ("New Chat", platform_shortcut("⌘N", "Ctrl+N")),
         ];
-        let arena_rows = [
+        let quick_ask_rows = self.state.quick_ask_shortcut_rows();
+        let mut arena_rows = vec![
             ("Edit & Branch", platform_shortcut("⌘E", "Ctrl+E")),
             (
                 "Compact & Summarize Branch",
@@ -1770,12 +1777,13 @@ impl ShaleRootView {
                 platform_shortcut("⌘⇧B", "Ctrl+Shift+B"),
             ),
             ("4-Model Arena", platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
-            (
-                "Quick Ask Spotlight",
-                platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space"),
-            ),
             ("Switch Preset 1–9", platform_shortcut("⌘1–9", "Ctrl+1–9")),
         ];
+        arena_rows.extend(
+            quick_ask_rows
+                .iter()
+                .map(|(label, key)| (*label, key.as_str())),
+        );
         let view_rows = [
             ("Toggle Theme", platform_shortcut("⌘⇧T", "Ctrl+Shift+T")),
             ("Zoom In", platform_shortcut("⌘+", "Ctrl++")),
@@ -2125,6 +2133,35 @@ fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> im
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use gpui_kit::TestAppContext;
+    use gpui_kit::base::Root;
+
+    #[gpui_kit::test]
+    fn palette_names_the_configured_quick_ask_shortcut(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut state = crate::state::ShaleUiState::default();
+        let mut preferences = state.to_preferences();
+        preferences.global_quick_ask_shortcut = "Ctrl+Super+K".into();
+        state.apply_core_event(shale_core::CoreEvent::PreferencesLoaded { preferences });
+        let expected = crate::state::format_global_shortcut_display("Ctrl+Super+K");
+
+        let mut view = None;
+        cx.open_window(gpui_kit::size(px(1200.), px(800.)), |window, cx| {
+            let root = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+            view = Some(root.clone());
+            Root::new(root, window, cx)
+        });
+        view.expect("view mounted").update(cx, |view, cx| {
+            let entry = view
+                .filtered_palette_entries(cx)
+                .into_iter()
+                .find(|entry| matches!(entry.action, PaletteAction::OpenQuickAsk))
+                .expect("Quick Ask entry");
+            assert_eq!(entry.shortcut.as_deref(), Some(expected.as_str()));
+        });
+    }
 
     fn dummy_entry(group: &'static str, label: &str) -> PaletteEntry {
         PaletteEntry {

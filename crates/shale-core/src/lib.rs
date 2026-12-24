@@ -21,6 +21,7 @@ pub mod preset;
 pub mod prompts;
 pub mod provider;
 pub mod proxy_env;
+pub mod shortcut;
 pub mod text;
 pub mod theme;
 pub mod tokens;

@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 
 use tokio::sync::mpsc;
 
-use super::shortcut::reserved_system_shortcut_reason;
 use super::status::{
     conflict_fallback_instructions, failure_details_from_error, generic_fallback_instructions,
 };
 use super::{
     BackendAvailability, BackendKind, ConflictReport, GlobalShortcut, HotkeyBackend, HotkeyError,
-    HotkeyEvent, HotkeyEventSink, Platform, RegisteredShortcut, RegistrationFailureReason,
-    ShortcutBinding, select_default_backend,
+    HotkeyEvent, HotkeyEventSink, InAppShortcut, Platform, RegisteredShortcut,
+    RegistrationFailureReason, ShortcutBinding, ShortcutRejection, ShortcutRules,
+    select_default_backend,
 };
 
 /// Current lifecycle state of a [`HotkeyDaemon`].
@@ -55,6 +55,7 @@ pub struct HotkeyDaemon {
     pub(super) state: DaemonState,
     pub(super) bindings: BTreeMap<String, RegisteredShortcut>,
     shortcut_index: BTreeMap<GlobalShortcut, String>,
+    pub(super) rules: ShortcutRules,
 }
 
 impl HotkeyDaemon {
@@ -62,13 +63,23 @@ impl HotkeyDaemon {
     /// into a pre-created [`HotkeyEventSink`].
     #[must_use]
     pub fn with_sink(backend: Box<dyn HotkeyBackend>, sink: HotkeyEventSink) -> Self {
+        let rules = ShortcutRules::for_platform(backend.platform());
         Self {
             backend,
             sink,
             state: DaemonState::Idle,
             bindings: BTreeMap::new(),
             shortcut_index: BTreeMap::new(),
+            rules,
         }
+    }
+
+    /// Also refuses shortcuts that Shale uses inside its own window.
+    #[must_use]
+    pub fn with_in_app_shortcuts(mut self, in_app: Vec<InAppShortcut>) -> Self {
+        self.rules =
+            ShortcutRules::for_platform(self.backend.platform()).with_in_app_shortcuts(in_app);
+        self
     }
 
     /// Creates a new [`HotkeyDaemon`] wrapping `backend` and returns its
@@ -285,7 +296,7 @@ impl HotkeyDaemon {
         }
     }
 
-    /// Checks whether `shortcut` conflicts with an existing binding or OS-reserved key.
+    /// Checks whether `shortcut` conflicts with an existing binding or the shortcut rules.
     #[must_use]
     pub fn detect_conflict(
         &self,
@@ -295,12 +306,12 @@ impl HotkeyDaemon {
         let platform = self.backend.platform();
         let normalized = shortcut.normalize_for_platform(platform);
 
-        if let Some(reason) = reserved_system_shortcut_reason(normalized, platform) {
+        if let Err(rejection) = self.rules.check(normalized) {
             return Some(ConflictReport {
                 shortcut: normalized,
                 conflicting_id: None,
-                is_system_reserved: true,
-                message: reason.to_owned(),
+                is_system_reserved: matches!(rejection, ShortcutRejection::Reserved { .. }),
+                message: rejection.to_string(),
             });
         }
 
@@ -338,28 +349,14 @@ impl HotkeyDaemon {
         let platform = self.backend.platform();
         let normalized = binding.shortcut.normalize_for_platform(platform);
 
-        if let Err(err) = binding.shortcut.validate_for_global_registration(platform) {
-            let reason = match &err {
-                HotkeyError::ReservedShortcut { reason, .. } => {
-                    RegistrationFailureReason::ReservedBySystem {
-                        detail: reason.clone(),
-                    }
-                }
-                HotkeyError::UnsafeGlobalShortcut { reason, .. } => {
-                    RegistrationFailureReason::InvalidShortcut {
-                        detail: reason.clone(),
-                    }
-                }
-                _ => RegistrationFailureReason::InvalidShortcut {
-                    detail: err.to_string(),
-                },
-            };
-            self.sink.emit(HotkeyEvent::RegistrationFailed {
-                id: binding.id,
-                shortcut: normalized,
-                reason,
-                fallback_instructions: conflict_fallback_instructions(platform, normalized),
-            });
+        if let Err(rejection) = self.rules.check(binding.shortcut) {
+            let err = HotkeyError::from_rejection(&binding.id, binding.shortcut, rejection);
+            self.report_refusal(
+                &binding.id,
+                normalized,
+                &err,
+                conflict_fallback_instructions(platform, normalized),
+            );
             return Err(err);
         }
 
@@ -453,6 +450,23 @@ impl HotkeyDaemon {
         }
     }
 
+    /// Tells the user that the rules refused `shortcut`.
+    pub(super) fn report_refusal(
+        &self,
+        id: &str,
+        shortcut: GlobalShortcut,
+        err: &HotkeyError,
+        fallback_instructions: String,
+    ) {
+        let (reason, _) = failure_details_from_error(err, self.backend.platform(), shortcut);
+        self.sink.emit(HotkeyEvent::RegistrationFailed {
+            id: id.to_owned(),
+            shortcut,
+            reason,
+            fallback_instructions,
+        });
+    }
+
     /// Rebinds an existing shortcut ID to a new shortcut, rolling back to the
     /// prior shortcut if registering the new one fails.
     pub fn rebind(
@@ -469,7 +483,9 @@ impl HotkeyDaemon {
 
         let platform = self.backend.platform();
         let normalized_new = new_shortcut.normalize_for_platform(platform);
-        new_shortcut.validate_for_global_registration(platform)?;
+        self.rules
+            .check(new_shortcut)
+            .map_err(|rejection| HotkeyError::from_rejection(id, new_shortcut, rejection))?;
 
         if let Some(conflict) = self.detect_conflict(normalized_new, Some(id)) {
             let err = HotkeyError::Conflict {

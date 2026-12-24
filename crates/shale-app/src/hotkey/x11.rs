@@ -13,7 +13,8 @@ use super::{
 pub struct X11KeySpec {
     pub modifier_mask: u16,
     pub keysym: u32,
-    /// Modifier permutations needed to ignore CapsLock (`LockMask`) and NumLock (`Mod2Mask`).
+    /// Modifier permutations needed to ignore CapsLock (`LockMask`) and NumLock
+    /// (`Mod2Mask`, unless [`Self::with_num_lock_mask`] says otherwise).
     pub ignore_lock_masks: [u16; 4],
 }
 
@@ -45,13 +46,70 @@ impl X11KeySpec {
         Self {
             modifier_mask: mask,
             keysym: keycode_to_x11_keysym(normalized.key),
+            ignore_lock_masks: [mask; 4],
+        }
+        .with_num_lock_mask(Self::MOD2_MASK)
+    }
+
+    /// Ignores NumLock on the modifier that the X server assigns to it, or on
+    /// none if `num_lock_mask` is `0`.
+    #[must_use]
+    pub const fn with_num_lock_mask(self, num_lock_mask: u16) -> Self {
+        let mask = self.modifier_mask;
+        Self {
             ignore_lock_masks: [
                 mask,
                 mask | Self::LOCK_MASK,
-                mask | Self::MOD2_MASK,
-                mask | Self::LOCK_MASK | Self::MOD2_MASK,
+                mask | num_lock_mask,
+                mask | Self::LOCK_MASK | num_lock_mask,
             ],
+            ..self
         }
+    }
+}
+
+/// Snapshot of the X server's keyboard and modifier mapping.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct X11Keymap {
+    pub(super) min_keycode: u8,
+    pub(super) keysyms_per_keycode: u8,
+    /// `keysyms_per_keycode` entries for each keycode, from `min_keycode` on.
+    pub(super) keysyms: Vec<u32>,
+    /// Keycodes of the eight modifiers (Shift, Lock, Control, Mod1 to Mod5),
+    /// with the same number of entries for each. Unused entries are `0`.
+    pub(super) modifier_keycodes: Vec<u8>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl X11Keymap {
+    const NUM_LOCK_KEYSYM: u32 = 0xff7f;
+
+    /// Returns every keycode that can produce `keysym`.
+    pub(super) fn keycodes_for_keysym(&self, keysym: u32) -> Vec<u8> {
+        if self.keysyms_per_keycode == 0 {
+            return Vec::new();
+        }
+        (self.min_keycode..=u8::MAX)
+            .zip(self.keysyms.chunks(usize::from(self.keysyms_per_keycode)))
+            .filter(|(_, keysyms)| keysyms.contains(&keysym))
+            .map(|(keycode, _)| keycode)
+            .collect()
+    }
+
+    /// Returns the mask of the modifier that holds NumLock, or `0` without one.
+    pub(super) fn num_lock_mask(&self) -> u16 {
+        let num_lock_keycodes = self.keycodes_for_keysym(Self::NUM_LOCK_KEYSYM);
+        let keycodes_per_modifier = (self.modifier_keycodes.len() / 8).max(1);
+        self.modifier_keycodes
+            .chunks(keycodes_per_modifier)
+            .take(8)
+            .position(|keycodes| {
+                keycodes
+                    .iter()
+                    .any(|keycode| num_lock_keycodes.contains(keycode))
+            })
+            .map_or(0, |modifier| 1 << modifier)
     }
 }
 

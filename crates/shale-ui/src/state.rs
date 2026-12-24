@@ -11,6 +11,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
+use shale_core::shortcut::{GlobalShortcut, Platform, parse_shortcut};
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -29,6 +30,8 @@ use shale_core::{
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
+
+use crate::actions::global_shortcut_rules;
 
 pub use shale_core::SendMode;
 
@@ -3491,8 +3494,12 @@ impl ShaleUiState {
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
                 self.keep_in_tray = preferences.keep_in_tray;
-                self.global_hotkey_status.shortcut =
-                    format_global_shortcut_display(&self.global_quick_ask_shortcut);
+                // An active backend has reported the shortcut that really works,
+                // which a desktop portal or a refused preference can change.
+                if self.global_hotkey_status.state != GlobalHotkeyState::Active {
+                    self.global_hotkey_status.shortcut =
+                        format_global_shortcut_display(&self.global_quick_ask_shortcut);
+                }
                 self.knowledge_embeddings = preferences.knowledge_embeddings;
                 self.always_allow_tools = preferences
                     .always_allow_tools
@@ -4768,6 +4775,44 @@ impl ShaleUiState {
         }
     }
 
+    /// The shortcut to show wherever the interface tells the user how to open Quick Ask.
+    #[must_use]
+    pub fn quick_ask_shortcut_label(&self) -> String {
+        match self.global_hotkey_status.state {
+            GlobalHotkeyState::Active => self.global_hotkey_status.shortcut.clone(),
+            // No system-wide shortcut works, but the one inside Shale does.
+            GlobalHotkeyState::Degraded | GlobalHotkeyState::PermissionDenied => {
+                format_global_shortcut_display(DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT)
+            }
+            GlobalHotkeyState::Inactive | GlobalHotkeyState::Error => {
+                format_global_shortcut_display(if self.saved_shortcut_problem().is_some() {
+                    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT
+                } else {
+                    &self.global_quick_ask_shortcut
+                })
+            }
+        }
+    }
+
+    /// Quick Ask rows for the shortcut lists. The shortcut inside Shale does not
+    /// change with the system-wide one, so it gets its own row when they differ.
+    #[must_use]
+    pub fn quick_ask_shortcut_rows(&self) -> Vec<(&'static str, String)> {
+        let configured = self.quick_ask_shortcut_label();
+        let in_app = format_global_shortcut_display(DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT);
+        let mut rows = vec![("Quick Ask Spotlight", configured)];
+        if rows[0].1 != in_app {
+            rows.push(("Quick Ask (inside Shale)", in_app));
+        }
+        rows
+    }
+
+    /// Why the saved global shortcut is not used, if the rules refuse it.
+    #[must_use]
+    pub fn saved_shortcut_problem(&self) -> Option<String> {
+        validate_global_shortcut_input(&self.global_quick_ask_shortcut).err()
+    }
+
     /// Returns the display label for the currently selected Quick Ask provider.
     #[must_use]
     pub fn quick_ask_provider_label(&self) -> String {
@@ -5663,217 +5708,29 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
 }
 
 /// Validates a global shortcut accelerator string in the UI before dispatching
-/// [`AppCommand::RebindGlobalShortcut`], checking modifier safety, OS-reserved
-/// combinations, and conflicts with built-in Shale keybindings.
+/// [`AppCommand::RebindGlobalShortcut`], with the rules the hotkey daemon uses.
+/// Returns the canonical form of the shortcut, or the reason to show the user.
 pub fn validate_global_shortcut_input(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Shortcut cannot be empty.".to_owned());
-    }
-
-    let delimiter = if trimmed.contains('+') {
-        '+'
-    } else if trimmed.contains('-') && trimmed != "-" {
-        '-'
-    } else {
-        '+'
-    };
-
-    let mut has_cmd_or_ctrl = false;
-    let mut has_ctrl = false;
-    let mut has_alt = false;
-    let mut has_shift = false;
-    let mut has_super = false;
-    let mut key_name: Option<String> = None;
-
-    for part in trimmed.split(delimiter) {
-        let token = part.trim();
-        if token.is_empty() {
-            return Err("Shortcut contains an empty segment.".to_owned());
-        }
-        match token.to_ascii_lowercase().as_str() {
-            "cmdorctrl" | "commandorcontrol" | "primary" => has_cmd_or_ctrl = true,
-            "ctrl" | "control" => has_ctrl = true,
-            "alt" | "option" | "opt" => has_alt = true,
-            "shift" => has_shift = true,
-            "super" | "meta" | "cmd" | "command" | "win" | "windows" | "logo" => has_super = true,
-            other => {
-                if key_name.is_some() {
-                    return Err(format!(
-                        "Shortcut cannot contain multiple keys ('{token}')."
-                    ));
-                }
-                let canonical = match other {
-                    "space" | "spacebar" => "Space".to_owned(),
-                    "enter" | "return" => "Enter".to_owned(),
-                    "tab" => "Tab".to_owned(),
-                    "escape" | "esc" => "Escape".to_owned(),
-                    "backspace" | "bksp" => "Backspace".to_owned(),
-                    "delete" | "del" => "Delete".to_owned(),
-                    "up" | "arrowup" => "Up".to_owned(),
-                    "down" | "arrowdown" => "Down".to_owned(),
-                    "left" | "arrowleft" => "Left".to_owned(),
-                    "right" | "arrowright" => "Right".to_owned(),
-                    "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10"
-                    | "f11" | "f12" => other.to_ascii_uppercase(),
-                    s if s.len() == 1
-                        && s.as_bytes()
-                            .first()
-                            .is_some_and(|b| b.is_ascii_alphanumeric()) =>
-                    {
-                        s.to_ascii_uppercase()
-                    }
-                    _ => return Err(format!("Unsupported key token '{token}'.")),
-                };
-                key_name = Some(canonical);
-            }
-        }
-    }
-
-    let key = key_name.ok_or_else(|| "Shortcut must include a non-modifier key.".to_owned())?;
-    let has_primary = has_cmd_or_ctrl || has_ctrl || has_alt || has_super;
-    let is_fn_key = key.starts_with('F') && key.len() >= 2;
-
-    if !has_primary && !is_fn_key {
-        return Err(
-            "Global shortcut requires a primary modifier (Ctrl, Alt, or Super/Cmd).".to_owned(),
-        );
-    }
-
-    let mut parts: Vec<&str> = Vec::with_capacity(6);
-    if has_cmd_or_ctrl {
-        parts.push("CmdOrCtrl");
-    }
-    if has_ctrl {
-        parts.push("Ctrl");
-    }
-    if has_alt {
-        parts.push("Alt");
-    }
-    if has_shift {
-        parts.push("Shift");
-    }
-    if has_super {
-        parts.push("Super");
-    }
-    parts.push(&key);
-    let canonical = parts.join("+");
-
-    // Check OS-reserved shortcuts.
-    let eff_ctrl = has_ctrl || (has_cmd_or_ctrl && !cfg!(target_os = "macos"));
-    let eff_super = has_super || (has_cmd_or_ctrl && cfg!(target_os = "macos"));
-
-    if eff_ctrl && has_alt && !has_shift && !eff_super && (key == "Delete" || key == "Backspace") {
-        return Err(format!("{canonical} is reserved by the operating system."));
-    }
-    if has_alt && !eff_ctrl && !has_shift && !eff_super && (key == "F4" || key == "Tab") {
-        return Err(format!("{canonical} is reserved by the operating system."));
-    }
-    if eff_super
-        && !eff_ctrl
-        && !has_alt
-        && !has_shift
-        && (key == "Q" || key == "Tab" || key == "L")
-    {
-        return Err(format!("{canonical} is reserved by the operating system."));
-    }
-    if eff_ctrl && has_shift && !has_alt && !eff_super && key == "Escape" {
-        return Err(format!("{canonical} is reserved by the operating system."));
-    }
-
-    // Check conflicts with Shale's built-in in-app shortcuts.
-    let single_primary = if cfg!(target_os = "macos") {
-        eff_super && !eff_ctrl && !has_alt
-    } else {
-        eff_ctrl && !eff_super && !has_alt
-    };
-    if single_primary && !has_shift {
-        let conflicting_action = match key.as_str() {
-            "K" => Some("Command Palette"),
-            "N" => Some("New Conversation"),
-            "F" => Some("Find in Chat"),
-            "E" => Some("Edit & Branch"),
-            "B" => Some("Toggle Sidebar"),
-            "I" => Some("Toggle Inspector"),
-            _ => None,
-        };
-        if let Some(action) = conflicting_action {
-            return Err(format!(
-                "Conflicts with Shale's built-in '{action}' shortcut ({}).",
-                format_global_shortcut_display(&canonical)
-            ));
-        }
-    }
-    if single_primary && has_shift {
-        let conflicting_action = match key.as_str() {
-            "A" => Some("Multi-Model Arena"),
-            "T" => Some("Toggle Theme"),
-            _ => None,
-        };
-        if let Some(action) = conflicting_action {
-            return Err(format!(
-                "Conflicts with Shale's built-in '{action}' shortcut ({}).",
-                format_global_shortcut_display(&canonical)
-            ));
-        }
-    }
-
-    Ok(canonical)
+    let shortcut = parse_shortcut(raw).map_err(|err| format!("Invalid shortcut: {err}."))?;
+    global_shortcut_rules()
+        .check(shortcut)
+        .map_err(|rejection| format!("{rejection}."))?;
+    Ok(shortcut.canonical_string())
 }
 
 /// Formats a canonical global shortcut (e.g. `"CmdOrCtrl+Shift+Space"`) for display
 /// on the current platform (`"⌘⇧Space"` on macOS, `"Ctrl+Shift+Space"` elsewhere).
 #[must_use]
 pub fn format_global_shortcut_display(canonical: &str) -> String {
-    let trimmed = canonical.trim();
-    if trimmed.is_empty() {
-        return if cfg!(target_os = "macos") {
-            "⌘⇧Space".to_owned()
-        } else {
-            "Ctrl+Shift+Space".to_owned()
-        };
+    let canonical = canonical.trim();
+    if canonical.is_empty() {
+        return GlobalShortcut::default_quick_ask().format_for_platform(Platform::current());
     }
-    if cfg!(target_os = "macos") {
-        let mut out = String::with_capacity(trimmed.len());
-        for part in trimmed.split('+') {
-            match part.trim().to_ascii_lowercase().as_str() {
-                "cmdorctrl" | "super" | "cmd" | "command" | "meta" => out.push('⌘'),
-                "ctrl" | "control" => out.push('⌃'),
-                "alt" | "option" | "opt" => out.push('⌥'),
-                "shift" => out.push('⇧'),
-                other => out.push_str(part.trim().if_empty(other)),
-            }
-        }
-        out
-    } else {
-        trimmed
-            .split('+')
-            .map(|part| match part.trim().to_ascii_lowercase().as_str() {
-                "cmdorctrl" | "commandorcontrol" | "primary" | "ctrl" | "control" => "Ctrl",
-                "alt" | "option" | "opt" => "Alt",
-                "shift" => "Shift",
-                "super" | "meta" | "cmd" | "command" | "win" | "windows" => {
-                    if cfg!(target_os = "windows") {
-                        "Win"
-                    } else {
-                        "Super"
-                    }
-                }
-                _ => part.trim(),
-            })
-            .collect::<Vec<_>>()
-            .join("+")
-    }
-}
-
-trait StrIfEmptyExt {
-    fn if_empty<'a>(&'a self, fallback: &'a str) -> &'a str;
-}
-
-impl StrIfEmptyExt for str {
-    fn if_empty<'a>(&'a self, fallback: &'a str) -> &'a str {
-        if self.is_empty() { fallback } else { self }
-    }
+    // An unreadable saved value is shown as it is, so the user can recognize it.
+    parse_shortcut(canonical).map_or_else(
+        |_| canonical.to_owned(),
+        |shortcut| shortcut.format_for_platform(Platform::current()),
+    )
 }
 
 /// Shortens verbose preset titles into crisp, un-truncated labels for the sticky composer pill.
@@ -9282,26 +9139,54 @@ mod tests {
             validate_global_shortcut_input("CmdOrCtrl+Shift+Space"),
             Ok("CmdOrCtrl+Shift+Space".to_owned())
         );
-        assert_eq!(
-            validate_global_shortcut_input("ctrl-alt-q"),
-            Ok("Ctrl+Alt+Q".to_owned())
-        );
+        // Ctrl+Alt is AltGr on Windows.
+        if cfg!(target_os = "windows") {
+            let alt_gr_err = validate_global_shortcut_input("ctrl-alt-q").unwrap_err();
+            assert!(alt_gr_err.contains("AltGr"));
+        } else {
+            assert_eq!(
+                validate_global_shortcut_input("ctrl-alt-q"),
+                Ok("Ctrl+Alt+Q".to_owned())
+            );
+        }
 
         // Missing modifier rejected.
         assert!(validate_global_shortcut_input("Space").is_err());
         assert!(validate_global_shortcut_input("Shift+A").is_err());
 
-        // OS-reserved shortcuts rejected.
-        let cad_err = validate_global_shortcut_input("Ctrl+Alt+Delete").unwrap_err();
-        assert!(cad_err.contains("reserved"));
-        let alt_f4_err = validate_global_shortcut_input("Alt+F4").unwrap_err();
-        assert!(alt_f4_err.contains("reserved"));
+        // OS-reserved shortcuts rejected. The table for all platforms is in shale-core.
+        let reserved: &[&str] = if cfg!(target_os = "macos") {
+            &["CmdOrCtrl+Space", "Ctrl+Space", "Cmd+W", "Cmd+Shift+4"]
+        } else {
+            &["Ctrl+Alt+Delete", "Alt+F4", "Super+L"]
+        };
+        for raw in reserved {
+            let err = validate_global_shortcut_input(raw).unwrap_err();
+            assert!(err.contains("reserved"), "{raw}: {err}");
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                validate_global_shortcut_input("Cmd+L"),
+                Ok("Super+L".to_owned())
+            );
+        }
 
         // Built-in Shale shortcuts rejected with specific conflict label.
         let palette_err = validate_global_shortcut_input("CmdOrCtrl+K").unwrap_err();
         assert!(palette_err.contains("Command Palette"));
         let arena_err = validate_global_shortcut_input("CmdOrCtrl+Shift+A").unwrap_err();
         assert!(arena_err.contains("Multi-Model Arena"));
+
+        for (raw, label) in [
+            ("CmdOrCtrl+Shift+N", "New Window"),
+            ("CmdOrCtrl+U", "Attach File"),
+            ("CmdOrCtrl+1", "Select Preset 1"),
+            ("CmdOrCtrl+0", "Zoom Reset"),
+            ("CmdOrCtrl+Shift+R", "Regenerate Conversation Title"),
+        ] {
+            let err = validate_global_shortcut_input(raw).unwrap_err();
+            assert!(err.contains(&format!("'{label}'")), "{raw}: {err}");
+        }
 
         // Multi-primary shortcuts (e.g. Ctrl+Super+K) must NOT falsely conflict with single-primary shortcuts.
         assert_eq!(
@@ -9326,6 +9211,56 @@ mod tests {
 
         // Bare function keys pass UI validation (matching backend parse_shortcut).
         assert_eq!(validate_global_shortcut_input("F8"), Ok("F8".to_owned()));
+    }
+
+    #[test]
+    fn quick_ask_hints_name_the_shortcut_that_works() {
+        let default = format_global_shortcut_display(DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT);
+        let custom = format_global_shortcut_display("Ctrl+Super+K");
+        let mut state = ShaleUiState::default();
+        assert_eq!(state.quick_ask_shortcut_label(), default);
+        assert_eq!(state.quick_ask_shortcut_rows().len(), 1);
+
+        let mut preferences = state.to_preferences();
+        preferences.global_quick_ask_shortcut = "Ctrl+Super+K".into();
+        state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+        assert_eq!(state.quick_ask_shortcut_label(), custom);
+        assert_eq!(
+            state.quick_ask_shortcut_rows(),
+            [
+                ("Quick Ask Spotlight", custom),
+                ("Quick Ask (inside Shale)", default.clone()),
+            ]
+        );
+
+        // A shortcut that is not allowed stays readable, but no hint offers it.
+        let mut preferences = state.to_preferences();
+        preferences.global_quick_ask_shortcut = "CmdOrCtrl+Shift+N".into();
+        state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+        assert_eq!(state.global_quick_ask_shortcut, "CmdOrCtrl+Shift+N");
+        assert!(
+            state
+                .saved_shortcut_problem()
+                .is_some_and(|problem| problem.contains("New Window"))
+        );
+        assert_eq!(state.quick_ask_shortcut_label(), default);
+
+        // The portal may grant another shortcut, and saving preferences keeps it.
+        let status = |state, shortcut: &str| CoreEvent::GlobalHotkeyStatusUpdated {
+            status: GlobalHotkeyStatus {
+                state,
+                shortcut: shortcut.to_owned(),
+                ..GlobalHotkeyStatus::default()
+            },
+        };
+        state.apply_core_event(status(GlobalHotkeyState::Active, "Super+J"));
+        let preferences = state.to_preferences();
+        state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+        assert_eq!(state.quick_ask_shortcut_label(), "Super+J");
+
+        // Without a system-wide shortcut, only the one inside Shale works.
+        state.apply_core_event(status(GlobalHotkeyState::Degraded, "Super+J"));
+        assert_eq!(state.quick_ask_shortcut_label(), default);
     }
 
     #[test]
