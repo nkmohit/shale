@@ -7,7 +7,7 @@ use shale_core::{ConversationId, ConversationTree, Message, MessageId, MessageSt
 
 use crate::embedded_document::conversation_warning;
 use crate::error::StoreResult;
-use crate::export::redact_attachment_sources;
+use crate::export::redact_private_details;
 use crate::repo::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
     insert_conversation_tx, insert_message_tx,
@@ -131,7 +131,7 @@ pub(super) fn persist_tree_tx(
     insert_conversation_tx(tx, &conv)?;
     for msg in &messages {
         // Exports written by older versions contain local paths and secret URLs.
-        insert_message_tx(tx, &redact_attachment_sources(msg))?;
+        insert_message_tx(tx, &redact_private_details(msg))?;
     }
 
     for warning in warnings {
@@ -240,7 +240,7 @@ fn merge_new_messages_tx(
     new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     for msg in &new_messages {
         // As for a new conversation: older exports hold local paths and secret URLs.
-        insert_message_tx(tx, &redact_attachment_sources(msg))?;
+        insert_message_tx(tx, &redact_private_details(msg))?;
     }
     advance_conversation_tx(tx, conv)?;
     extend_active_branch_tx(tx, conv.id, &new_messages)?;

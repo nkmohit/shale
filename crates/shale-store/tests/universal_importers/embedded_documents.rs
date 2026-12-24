@@ -284,12 +284,15 @@ fn claude_artifacts_and_extracted_attachments_survive_import() {
         assert_searchable(&store, token);
     }
 
-    // Nothing was imported the second time, so there is nothing to warn about.
+    // The chat is stored now, so its warnings are not repeated.
     let again = store
         .import_auto(payload.as_bytes(), ImportOptions::default())
         .unwrap();
     assert_eq!((again.conversations_imported, again.skipped), (0, 1));
-    assert_eq!(again.warnings, Vec::<String>::new());
+    assert_eq!(
+        again.warnings,
+        ["skipped 1 chat: already in Shale, with nothing new in the file"]
+    );
 }
 
 #[test]
@@ -427,7 +430,10 @@ fn claude_warnings_use_the_title_and_id_of_the_stored_chat() {
     let again = store
         .import_auto(payload.as_bytes(), ImportOptions::default())
         .unwrap();
-    assert_eq!(again.warnings, Vec::<String>::new());
+    assert_eq!(
+        again.warnings,
+        ["skipped 1 chat: already in Shale, with nothing new in the file"]
+    );
 }
 
 #[test]
