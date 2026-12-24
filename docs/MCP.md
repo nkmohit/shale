@@ -10,6 +10,26 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering a custom JSON path (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
 
+An import reads each entry on its own and ends with a notification that lists what needs your attention:
+
+| Source entry | Result |
+| --- | --- |
+| Invalid or unsupported entry, or a Zed extension server (`settings` only) | Skipped with a warning; the other entries are imported. If no entry can be imported, the import fails with the reasons |
+| `"type": "sse"` (legacy HTTP+SSE transport) | Imported disabled with a warning, because Shale supports only Streamable HTTP |
+| Env var or header containing `${input:…}`, `${env:…}`, or any other `${…}` | Left unset with a warning that names it; enter the real value in Shale |
+| `args` containing `${NAME}`, where the entry's own `env` defines `NAME` | Kept as is and imported enabled: the server expands it from its environment, as `mcp-remote` does for `--header "Authorization: Bearer ${AUTH_TOKEN}"` |
+| `args` containing any other `${…}`, such as `${workspaceFolder}` or `${PORT:-80}`, or `command` containing any `${…}` | Imported disabled with a warning that names it. If a shell in this command expands it, you can enable the server as it is. Otherwise correct paths before enabling, and put secrets in env vars: `args` are stored in plain text |
+| `url` containing `${…}` | Skipped with a warning |
+| Env var set to `null` | Left unset with a warning |
+| `envFile` or `cwd` | Ignored with a warning |
+| Zed or Continue provider API key containing `${…}` | Not saved, with a warning; a key already stored in Shale is kept |
+| Zed or Continue provider API key, while Shale already stores a different one for that address | The stored key is kept, and a warning names the provider. To use the key from the file, enter it in Shale |
+| Zed or Continue provider with its own base URL | Imported as a separate provider with its own key, unless a provider in Shale currently has that address. It never uses a key that you saved for another address, or one from an environment variable such as `OPENAI_API_KEY`; if the file has no usable key, enter one in Shale |
+| Zed or Continue provider whose base URL contains `${…}`, or a provider without a base URL that is unknown or needs your own address (Azure OpenAI, Cloudflare AI Gateway) | Skipped with a warning; the other entries are imported |
+| Entry that the OS keychain refuses to store | Reported in a warning; the other entries are imported |
+
+Importing never replaces a server you already have. If an imported server's id is taken, it is added under the next free id (`github` becomes `github-2`) and a warning names it. Imported servers never reuse stored secrets or saved **Always allow** approvals: an empty `env` or `headers` value means no secret. Importing an unchanged definition again adds nothing, also after you entered a value that the import had left unset. If you changed the server in another way, for example its `args`, the next import adds the original next to it.
+
 Each server is represented by `shale_core::mcp::McpServerConfig`:
 
 ```json
@@ -100,7 +120,7 @@ flowchart LR
 - **Single-use transitions**: Only `Pending → Approved` and `Pending → Denied` are valid decisions. Duplicate, unknown, or already-decided `ToolCallId`s are rejected. Stopping a call that has already been dispatched does not deny it; the record becomes `Cancelled`.
 - **Unknown tool & size validation**: Tool names not present in the server's `tools/list` catalog and serialized argument payloads exceeding `256 KiB` (or JSON nesting depth `> 32`) are rejected before execution.
 - **Clean denial & cancellation**: Clicking **Deny** on the approval card—or cancelling the stream (`⌘.` / `Ctrl+.`) while an approval is pending—never contacts the MCP server and returns `"User denied this tool call: <reason>"` (`is_error: true`) so the conversation stays coherent. Stopping generation after `tools/call` has started sends `notifications/cancelled` (`reason: "user cancelled"`) and records `"cancelled after start; may have side effects"` (`Cancelled`, not `Denied`).
-- **Timeouts & output bounds**: Each `tools/call` defaults to a `60 s` timeout (clamped up to `600 s` max, sending `notifications/cancelled` on expiry). Tool outputs are capped at `512 KiB` on a clean UTF-8 character boundary with a `"[truncated]"` marker, and tool loops are bounded to prevent runaway turns.
+- **Timeouts & output bounds**: Each `tools/call` defaults to a `60 s` timeout (clamped up to `600 s` max, sending `notifications/cancelled` on expiry). Tool outputs are capped at `512 KiB` on a clean UTF-8 character boundary with a `"[truncated]"` marker, and tool loops are bounded to prevent runaway turns. The copy sent back to the model has a smaller budget: about a quarter of the model's context window in total, at most about 50,000 tokens (`128 KiB` when the window is unknown). When a new round exceeds it, the largest older outputs are shortened first, with some room to spare so that the next requests keep a stable prefix for provider prompt caching. Older outputs are omitted, oldest first, only when too many would have to share the budget. Stored and displayed outputs are not affected.
 - **Cross-provider tool names**: Because providers restrict tool identifiers to `^[a-zA-Z0-9_-]{1,64}$`, Shale deterministically maps each tool to `{server_slug}__{tool}` (sanitized and length-bounded with a reverse lookup map back to `(server_id, real_tool_name)`).
 
 ---
@@ -114,7 +134,7 @@ Desktop AI apps commonly have `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API
 Shale prevents this at process spawn:
 
 1. `shale-mcp` calls **`.env_clear()`** on every `tokio::process::Command`.
-2. It passes **only** a minimal allowlist of safe host variables required for executables to function: `PATH` (augmented for GUI launches), `HOME`, `USER`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, and `XDG_*`.
+2. It passes **only** a minimal allowlist of safe host variables required for executables to function: `PATH` (augmented for GUI launches), `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, and `XDG_*`. On Windows, variable names are matched case-insensitively (the host variable is usually spelled `Path`) and the list also covers the MCP SDK defaults such as `PATHEXT`, `USERNAME`, `USERPROFILE`, `APPDATA`, `PROGRAMFILES`, `SYSTEMDRIVE`, and `WINDIR`.
 3. It then merges **only** the explicit `env` map configured for that specific MCP server.
 
 ### Secret Storage for MCP Credentials

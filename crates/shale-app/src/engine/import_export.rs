@@ -4,15 +4,22 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use shale_core::{
-    ConversationId, CoreEvent, ExportFormat, ImportSummary, McpTransport, NotificationLevel,
+    ConversationId, CoreEvent, ExportFormat, ImportSummary, McpServerConfig, McpTransport,
+    NotificationLevel, ProviderConfig, SecretKey,
 };
-use shale_providers::{MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config};
+use shale_providers::{
+    ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES,
+    detect_and_import_external_config, is_endpoint_keychain_account, is_same_endpoint,
+    own_endpoint_keychain_account,
+};
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
+use shale_store::repo::McpServerImport;
 use shale_store::{
     ImportOptions, export_conversation_json, export_conversation_markdown,
     write_private_file_atomic,
 };
 
+use super::mcp::prune_saved_always_allow_for_server;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
 
@@ -319,20 +326,225 @@ pub(super) async fn handle_import_auto(
     }
 }
 
-/// Joins import warnings into one notification, capped so that a large config
-/// cannot produce an unreadable message.
-fn summarize_import_warnings(warnings: &[String]) -> String {
-    const MAX_LISTED: usize = 5;
-    let mut message = warnings
-        .iter()
-        .take(MAX_LISTED)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if warnings.len() > MAX_LISTED {
-        message.push_str(&format!("\n(and {} more)", warnings.len() - MAX_LISTED));
+/// What an external config import has written, and what the user needs to know about it.
+#[derive(Default)]
+struct StoredExternalConfig {
+    added_servers: Vec<McpServerConfig>,
+    /// `(requested id, assigned id)` for servers whose id was already taken.
+    renamed_servers: Vec<(String, String)>,
+    /// Servers that were already configured identically.
+    unchanged_servers: usize,
+    providers_imported: usize,
+    /// Name servers, providers and keys, but never contain a secret value.
+    warnings: Vec<String>,
+}
+
+/// What an import can tell about the key in one keychain account.
+enum StoredKey {
+    Missing,
+    Present(SecretKey),
+    /// There may be a key, for this reason it cannot be read.
+    Unreadable(String),
+}
+
+fn read_stored_key(secrets: &dyn SecretStore, account: &str) -> StoredKey {
+    // Without the OS keychain, a key saved earlier looks absent, and a new one would replace
+    // it as soon as the keychain answers. A transaction is offered only in that state. It is
+    // checked first, because the store can move to the keychain between the two calls.
+    let keychain_is_hidden = secrets.begin_transaction().is_some();
+    match secrets.get(account) {
+        Ok(Some(key)) if !key.is_empty() => StoredKey::Present(key),
+        Ok(_) if keychain_is_hidden => {
+            StoredKey::Unreadable("the OS keychain is not available".to_owned())
+        }
+        Ok(_) => StoredKey::Missing,
+        Err(err) => StoredKey::Unreadable(err.to_string()),
     }
-    message
+}
+
+/// Finds the provider that an imported entry for the address of `config` belongs to.
+///
+/// The current address of each provider counts, not the one it was imported with, because
+/// its key is sent there. A provider that shares its key with one at another address is no
+/// match, since a key saved for it would also go to that other address.
+fn find_provider_at_same_address<'a>(
+    existing: &'a [ProviderConfig],
+    config: &ProviderConfig,
+) -> Option<&'a ProviderConfig> {
+    let shares_key_with_other_address = |provider: &ProviderConfig| {
+        existing.iter().any(|other| {
+            other.keychain_account == provider.keychain_account
+                && !other.base_url.trim().is_empty()
+                && !is_same_endpoint(&other.base_url, &provider.base_url)
+        })
+    };
+    let matches: Vec<&ProviderConfig> = existing
+        .iter()
+        .filter(|provider| {
+            provider.kind == config.kind
+                && is_same_endpoint(&provider.base_url, &config.base_url)
+                && !shares_key_with_other_address(provider)
+        })
+        .collect();
+    matches
+        .iter()
+        .find(|provider| provider.keychain_account == config.keychain_account)
+        .or(matches.first())
+        .copied()
+}
+
+/// Imports one provider entry. A provider in `existing` with the same address is used as it
+/// is; otherwise a new one is added, with a key slot that holds no key yet.
+///
+/// A key is only ever added, never replaced: the file may be older than what the user typed,
+/// and a lost key cannot be recovered. Problems with a key are added to `warnings`, and the
+/// provider is still imported. `reported_accounts` keeps the accounts already reported,
+/// because the models of one provider share a key.
+fn import_provider_model(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    existing: &mut Vec<ProviderConfig>,
+    model: &ImportedProviderModel,
+    reported_accounts: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> shale_store::StoreResult<()> {
+    let mut config = model
+        .to_provider_config()
+        .ok_or_else(|| shale_store::StoreError::Import("it has no base URL".to_owned()))?;
+    let api_key = model.api_key.as_ref().filter(|key| !key.is_empty());
+
+    let stored_key = if let Some(provider) = find_provider_at_same_address(existing, &config) {
+        config = provider.clone();
+        read_stored_key(secrets, &config.keychain_account)
+    } else {
+        // A key in the usual slot belongs to another address if a provider there uses it. If
+        // none does, it is left over from a removed one whose address is no longer known.
+        let usual_slot_is_free = !existing
+            .iter()
+            .any(|provider| provider.keychain_account == config.keychain_account)
+            && matches!(
+                read_stored_key(secrets, &config.keychain_account),
+                StoredKey::Missing
+            );
+        if !usual_slot_is_free {
+            // The importer already asks for a key if the entry has its own address.
+            if api_key.is_none()
+                && config.kind.requires_api_key()
+                && !is_endpoint_keychain_account(&config.keychain_account)
+            {
+                warnings.push(format!(
+                    "Model `{}`: imported without an API key, because the stored key may belong to another base URL; enter one in Shale settings",
+                    model.title
+                ));
+            }
+            config.keychain_account = own_endpoint_keychain_account(config.kind, config.id);
+        }
+        store.upsert_provider_config(&config)?;
+        existing.push(config.clone());
+        StoredKey::Missing
+    };
+
+    let Some(api_key) = api_key else {
+        return Ok(());
+    };
+    let problem = match stored_key {
+        StoredKey::Missing => secrets.set(&config.keychain_account, api_key).err().map(|err| {
+            format!(
+                "Model `{}`: its API key could not be saved ({err}); enter it in Shale settings",
+                model.title
+            )
+        }),
+        StoredKey::Present(stored) if stored.expose().trim() == api_key.expose() => None,
+        StoredKey::Present(_) => Some(format!(
+            "Provider `{}`: kept the API key stored in Shale; the file has a different one for `{}`, enter it in Shale settings if you want to use it",
+            config.display_name, model.title
+        )),
+        StoredKey::Unreadable(reason) => Some(format!(
+            "Provider `{}`: the API key for `{}` was not saved, because Shale cannot check whether one is stored already ({reason}); enter it in Shale settings if you want to use it",
+            config.display_name, model.title
+        )),
+    };
+    if let Some(problem) = problem
+        && !reported_accounts.contains(&config.keychain_account)
+    {
+        warnings.push(problem);
+        reported_accounts.push(config.keychain_account);
+    }
+    Ok(())
+}
+
+/// Writes an imported config to the stores. Each entry commits on its own, and one that
+/// cannot be stored becomes a warning, so that it does not stop the others.
+fn store_external_config(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    imported: ExternalConfigImport,
+) -> StoredExternalConfig {
+    let mut stored = StoredExternalConfig {
+        warnings: imported.warnings,
+        ..StoredExternalConfig::default()
+    };
+    for srv in imported.mcp_servers {
+        let mut full_cfg = srv.to_mcp_server_config();
+        // Merge extracted secret env/headers transiently ONLY to hand them to
+        // `Store::import_mcp_server`, which writes all values exclusively into
+        // `SecretStore` and strips every secret from SQLite `transport_json`.
+        match &mut full_cfg.transport {
+            McpTransport::Stdio { env, .. } => {
+                for (k, secret) in &srv.secret_env_vars {
+                    env.insert(k.clone(), secret.expose().to_owned());
+                }
+            }
+            McpTransport::Http { headers, .. } => {
+                for (k, secret) in &srv.secret_headers {
+                    headers.insert(k.clone(), secret.expose().to_owned());
+                }
+            }
+        }
+        match store.import_mcp_server(&full_cfg, &srv.unset_names) {
+            Ok(McpServerImport::Added(added)) => {
+                if added.id != full_cfg.id {
+                    stored.renamed_servers.push((full_cfg.id, added.id.clone()));
+                }
+                stored.added_servers.push(added);
+            }
+            Ok(McpServerImport::AlreadyPresent(_)) => stored.unchanged_servers += 1,
+            Err(err) => stored.warnings.push(format!(
+                "MCP server `{}` was not imported: {err}",
+                full_cfg.name
+            )),
+        }
+    }
+
+    if imported.provider_models.is_empty() {
+        return stored;
+    }
+    let mut existing = match store.list_provider_configs() {
+        Ok(existing) => existing,
+        Err(err) => {
+            stored
+                .warnings
+                .push(format!("No provider was imported: {err}"));
+            return stored;
+        }
+    };
+    let mut reported_accounts = Vec::new();
+    for model in &imported.provider_models {
+        match import_provider_model(
+            store,
+            secrets,
+            &mut existing,
+            model,
+            &mut reported_accounts,
+            &mut stored.warnings,
+        ) {
+            Ok(()) => stored.providers_imported += 1,
+            Err(err) => stored
+                .warnings
+                .push(format!("Model `{}` was not imported: {err}", model.title)),
+        }
+    }
+    stored
 }
 
 pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
@@ -373,70 +585,25 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             .map_err(|e| shale_store::StoreError::Import(e.to_string()))?;
 
         let source_app = imported.source.display_name().to_owned();
-        let warnings = imported.all_warnings();
-        let mut rehydrated_servers = Vec::with_capacity(imported.mcp_servers.len());
-
-        for srv in imported.mcp_servers {
-            let mut full_cfg = srv.to_mcp_server_config();
-            // Merge extracted secret env/headers transiently ONLY to hand them to
-            // `Store::upsert_mcp_server`, which writes all values exclusively into
-            // `SecretStore` and strips every secret from SQLite `transport_json`.
-            match &mut full_cfg.transport {
-                McpTransport::Stdio { env, .. } => {
-                    for (k, secret) in &srv.secret_env_vars {
-                        env.insert(k.clone(), secret.expose().to_owned());
-                    }
-                }
-                McpTransport::Http { headers, .. } => {
-                    for (k, secret) in &srv.secret_headers {
-                        headers.insert(k.clone(), secret.expose().to_owned());
-                    }
-                }
-            }
-            store.upsert_mcp_server(&full_cfg)?;
-            let rehydrated = store.get_mcp_server(&full_cfg.id)?;
-            rehydrated_servers.push(rehydrated);
-        }
-
-        let mut providers_imported = 0usize;
-        if !imported.provider_models.is_empty() {
-            let mut existing = store.list_provider_configs()?;
-            for pm in imported.provider_models {
-                let Some(mut pcfg) = pm.to_provider_config() else {
-                    continue;
-                };
-                if let Some(ref api_key) = pm.api_key
-                    && !api_key.is_empty()
-                {
-                    secrets.set(&pcfg.keychain_account, api_key)?;
-                }
-                if let Some(matched) = existing.iter().find(|c| {
-                    c.kind == pcfg.kind
-                        && c.base_url == pcfg.base_url
-                        && c.keychain_account == pcfg.keychain_account
-                }) {
-                    pcfg.id = matched.id;
-                } else {
-                    existing.push(pcfg.clone());
-                }
-                store.upsert_provider_config(&pcfg)?;
-                providers_imported += 1;
-            }
-        }
-
-        Ok::<_, shale_store::StoreError>((
-            source_app,
-            rehydrated_servers,
-            providers_imported,
-            warnings,
-        ))
+        let stored = store_external_config(&store, secrets.as_ref(), imported);
+        Ok::<_, shale_store::StoreError>((source_app, stored))
     })
     .await;
 
     match res {
-        Ok(Ok((source_app, rehydrated_servers, providers_imported, warnings))) => {
-            let mcp_servers_imported = rehydrated_servers.len();
-            for srv in rehydrated_servers {
+        Ok(Ok((source_app, stored))) => {
+            let StoredExternalConfig {
+                added_servers,
+                renamed_servers,
+                unchanged_servers,
+                providers_imported,
+                warnings,
+            } = stored;
+            let mcp_servers_imported = added_servers.len();
+            for srv in added_servers {
+                // Drop grants left over from an earlier server with this id, so
+                // the imported one always starts without "Always allow" tools.
+                prune_saved_always_allow_for_server(state, &srv.id).await;
                 state.mcp.upsert_server(srv).await;
             }
             if mcp_servers_imported > 0 {
@@ -451,22 +618,45 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                 mcp_servers_imported,
                 providers_imported,
             });
-            state.notify(
-                NotificationLevel::Success,
-                format!("Imported {source_app} Config"),
-                format!(
-                    "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
-                    if mcp_servers_imported == 1 { "" } else { "s" },
-                    if providers_imported == 1 { "" } else { "s" },
-                ),
-            );
-            if !warnings.is_empty() {
-                state.notify(
-                    NotificationLevel::Warning,
-                    format!("{source_app} Import Needs Attention"),
-                    summarize_import_warnings(&warnings),
-                );
+            for warning in &warnings {
+                tracing::warn!(source_app = %source_app, warning = %warning, "external config import warning");
             }
+            let mut message = format!(
+                "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
+                if mcp_servers_imported == 1 { "" } else { "s" },
+                if providers_imported == 1 { "" } else { "s" },
+            );
+            if unchanged_servers > 0 {
+                message.push_str(&format!(
+                    " {unchanged_servers} MCP server{} already configured and left unchanged.",
+                    if unchanged_servers == 1 {
+                        " was"
+                    } else {
+                        "s were"
+                    },
+                ));
+            }
+            if !renamed_servers.is_empty() {
+                let renames = renamed_servers
+                    .iter()
+                    .map(|(requested, assigned)| format!("`{requested}` as `{assigned}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                message.push_str(&format!(
+                    " Existing servers were not replaced; added {renames}. Imported servers do not reuse stored secrets or tool approvals."
+                ));
+            }
+            // Listed in full: the log goes to stdout, which most users never see.
+            for warning in &warnings {
+                message.push('\n');
+                message.push_str(warning);
+            }
+            let level = if warnings.is_empty() && renamed_servers.is_empty() {
+                NotificationLevel::Success
+            } else {
+                NotificationLevel::Warning
+            };
+            state.notify(level, format!("Imported {source_app} Config"), message);
         }
         Ok(Err(err)) => {
             state.invalidate_provider_cache();

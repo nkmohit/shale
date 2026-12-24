@@ -20,6 +20,7 @@ pub mod local_detect;
 pub mod openai;
 pub mod presets;
 mod proxy_dns;
+mod release_signature;
 pub mod sse;
 pub mod tool_names;
 pub mod traits;
@@ -43,8 +44,9 @@ pub use config_import::{
     TargetPlatform, ZedSettingsImport, current_target_platform, default_external_config_paths,
     detect_and_import_external_config, external_config_paths_for_platform,
     import_claude_desktop_mcp_json, import_continue_config, import_continue_config_json,
-    import_cursor_mcp_json, import_vscode_mcp_json, import_zed_settings_json, is_secret_env_key,
-    is_secret_header_name, looks_like_secret_value,
+    import_cursor_mcp_json, import_vscode_mcp_json, import_zed_settings_json,
+    is_endpoint_keychain_account, is_same_endpoint, is_secret_env_key, is_secret_header_name,
+    looks_like_secret_value, own_endpoint_keychain_account,
 };
 pub use convert::{
     ALLOWED_IMAGE_MIMES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_INLINE_TEXT_BYTES,
@@ -71,11 +73,12 @@ pub use presets::{
     find_provider_preset_by_url, presets_by_category, read_api_key_from_env, read_api_key_with,
     validate_loopback_probe_url,
 };
+pub use release_signature::release_trusted_comment;
 pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
 pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
-pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, PromptReuse, StreamPart};
 pub use updater::{
     DEFAULT_GITHUB_RELEASE_URL, MAX_UPDATE_RESPONSE_BYTES, ReleaseUpdateInfo, SemVer, Sha256,
     TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_CHECK_TIMEOUT,
