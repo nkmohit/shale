@@ -590,13 +590,15 @@ pub(crate) fn render_folder_row_buttons(
     group: &SharedString,
     window: &mut Window,
     cx: &mut App,
-) -> [AnyElement; 2] {
+) -> ([AnyElement; 2], bool) {
     let p = ShalePalette::from_app(cx);
+    let mut has_focus = false;
     let mut button = |action: &str, label: String, icon: IconName, on_click: ButtonClickHandler| {
         let id = SharedString::from(format!("sidebar-folder-{action}-{f_idx}"));
         // Keyed by folder, so focus does not jump to another folder when the order changes.
         let focus_id = SharedString::from(format!("focus-sidebar-folder-{action}-{folder_id}"));
         let focus = keyed_focus_handle(focus_id, window, cx);
+        has_focus |= focus.is_focused(window);
         div()
             .id(id)
             .test_support()
@@ -621,7 +623,7 @@ pub(crate) fn render_folder_row_buttons(
             .into_any_element()
     };
     let (view_new, view_edit) = (view.clone(), view.clone());
-    [
+    let buttons = [
         button(
             "new-chat",
             format!("New chat in folder {folder_name}"),
@@ -644,5 +646,6 @@ pub(crate) fn render_folder_row_buttons(
                 });
             }),
         ),
-    ]
+    ];
+    (buttons, has_focus)
 }

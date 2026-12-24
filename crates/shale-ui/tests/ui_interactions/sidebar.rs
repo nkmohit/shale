@@ -1155,6 +1155,56 @@ fn removed_folder_preset_keeps_the_text_and_sends_nothing(cx: &mut TestAppContex
     assert!(!commands.iter().any(is_select));
 }
 
+/// The invisible buttons of a folder row take no room from its name.
+#[gpui_kit::test]
+fn long_folder_name_uses_the_row_until_its_buttons_show(cx: &mut TestAppContext) {
+    let name = "Quarterly planning and research";
+    let mut state = demo_showcase_state();
+    state.folders[0].name = name.into();
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let row = window.find("sidebar-folder-0").bounds();
+        let shown = window.find(("sidebar-folder-name", 0usize)).bounds();
+        assert!(shown.size.width > px(120.), "{shown:?}");
+
+        let buttons = ["new-chat", "settings", "rename", "delete"]
+            .map(|action| gpui_kit::SharedString::from(format!("sidebar-folder-{action}-0")));
+        for button in &buttons {
+            let bounds = window.find(button.clone()).bounds();
+            assert!(row.contains(&bounds.center()));
+            assert!(bounds.size.width >= px(24.) && bounds.size.height >= px(24.));
+        }
+        let [new_chat, settings, rename, delete] = buttons;
+        window.hover("sidebar-folder-0", cx);
+        window.click(new_chat, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().active_conversation_id(),
+            None,
+            "clicked new"
+        );
+        window.hover("sidebar-folder-0", cx);
+        window.click(settings, cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-folder-editor").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.hover("sidebar-folder-0", cx);
+        window.click(rename, cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().renaming_folder_id.is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.hover("sidebar-folder-0", cx);
+        window.click(delete, cx);
+    })
+    .unwrap();
+    let commands = commands.lock().unwrap();
+    let is_delete = |c: &AppCommand| matches!(c, AppCommand::DeleteFolder { .. });
+    assert!(commands.iter().any(is_delete));
+}
+
 /// The folder dialog keeps the keyboard to itself. Only the global shortcut opens something above.
 #[gpui_kit::test]
 fn folder_dialog_keeps_focus_and_shortcuts_to_itself(cx: &mut TestAppContext) {
