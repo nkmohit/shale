@@ -88,7 +88,7 @@ use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
     McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, ModelSelection, PaidAction,
     PendingSend, PendingSendDispatch, ProviderPreset, QuickAskPaidAction, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem, join_drafts,
+    ShaleUiState, SidebarFocusTarget, SlashMenuItem, join_drafts,
 };
 use crate::status::AnnouncedAction;
 use crate::theme::{
@@ -283,6 +283,8 @@ pub struct ShaleRootView {
     /// Selected child and height of the palette list when it last scrolled to the selection.
     palette_scrolled_to: Option<(Option<usize>, Pixels)>,
     pub(crate) sidebar_list_focus: FocusHandle,
+    /// Focus of the action tray when the keyboard opens it, so that Tab goes on to its buttons.
+    pub(crate) sidebar_tray_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
     pane_cycle_index: usize,
@@ -394,6 +396,8 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
+    /// Pending refresh at the next local midnight. Replacing it cancels the previous one.
+    sidebar_day_timer: Option<Task<()>>,
     /// Running background parse of a pasted Zed theme.
     zed_theme_import_task: Option<Task<()>>,
     /// Focus handles of the toasts' buttons, keyed by toast id so focus stays with its toast when
@@ -534,16 +538,8 @@ impl ShaleRootView {
             window,
             |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.state.sidebar_search_query = state.read(cx).value().to_string();
-                    this.state.bump_sidebar_generation();
-                    let visible = this.state.visible_sidebar_conversation_ids();
-                    if let Some(idx) = this.state.sidebar_focused_index {
-                        this.state.sidebar_focused_index = if visible.is_empty() {
-                            None
-                        } else {
-                            Some(idx.min(visible.len() - 1))
-                        };
-                    }
+                    let query = state.read(cx).value().to_string();
+                    this.state.set_sidebar_search_query(query);
                     cx.notify();
                 }
             },
@@ -839,6 +835,19 @@ impl ShaleRootView {
             }
         }));
 
+        // The timer below does not run while the computer sleeps, so waking checks the day again.
+        let weak_view = cx.weak_entity();
+        subscriptions.push(cx.on_system_wake(move |cx| {
+            let _ = weak_view.update(cx, |view, cx| view.refresh_sidebar_day(cx));
+        }));
+        // No event reports a new time zone or a corrected clock. The user makes such a change in
+        // another program, so coming back to this window is the moment to pick it up.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_sidebar_day(cx);
+            }
+        }));
+
         focus_handle.focus(window, cx);
 
         let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(240.));
@@ -862,6 +871,7 @@ impl ShaleRootView {
             palette_scroll_handle: ScrollHandle::new(),
             palette_scrolled_to: None,
             sidebar_list_focus,
+            sidebar_tray_focus: cx.focus_handle(),
             thread_focus,
             inspector_focus,
             pane_cycle_index: 0,
@@ -947,6 +957,7 @@ impl ShaleRootView {
             live_rss_visible: false,
             latency_probe: None,
             zed_theme_import_task: None,
+            sidebar_day_timer: None,
             _subscriptions: subscriptions,
         };
         view.sync_live_rss_visibility(window);
@@ -959,6 +970,7 @@ impl ShaleRootView {
         view.join_workspaces(cx);
         view.sync_frame_sampler(window, cx);
         view.ensure_toast_timer(cx);
+        view.schedule_sidebar_day_refresh(cx);
         view
     }
 
@@ -1625,6 +1637,32 @@ impl ShaleRootView {
                     break;
                 }
             }
+        }));
+    }
+
+    /// Redraws the sidebar for the current local day and waits for the next one.
+    ///
+    /// The redraw also renews the age labels, and regroups the list only if the day or the time
+    /// zone changed.
+    fn refresh_sidebar_day(&mut self, cx: &mut Context<Self>) {
+        self.schedule_sidebar_day_refresh(cx);
+        cx.notify();
+    }
+
+    /// Starts the single timer that fires when the next local day begins, replacing any earlier
+    /// one. Nothing wakes the app in between.
+    fn schedule_sidebar_day_refresh(&mut self, cx: &mut Context<Self>) {
+        // Aim just past midnight, so that a timer that runs slightly fast does not fire on the
+        // old day.
+        const PAST_MIDNIGHT: Duration = Duration::from_secs(1);
+        let now = chrono::Utc::now();
+        let delay = (self.state.next_sidebar_day_start(now) - now)
+            .to_std()
+            .unwrap_or_default()
+            + PAST_MIDNIGHT;
+        self.sidebar_day_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| view.refresh_sidebar_day(cx));
         }));
     }
 
@@ -2344,8 +2382,40 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Starts the inline rename of a sidebar row, with its current name in the input.
+    pub(crate) fn begin_sidebar_rename(
+        &mut self,
+        target: SidebarFocusTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (folder_id, conversation_id, name) = match target {
+            SidebarFocusTarget::Folder(id) => {
+                let folder = self.state.folders.iter().find(|f| f.id == id);
+                (Some(id), None, folder.map(|f| f.name.clone()))
+            }
+            SidebarFocusTarget::Conversation(id) => {
+                let conversation = self.state.conversations.iter().find(|c| c.id == id);
+                (None, Some(id), conversation.map(|c| c.title.clone()))
+            }
+        };
+        let Some(name) = name else {
+            return;
+        };
+        self.state.renaming_folder_id = folder_id;
+        self.state.renaming_conversation_id = conversation_id;
+        let rename_input = self.ensure_rename_input(window, cx);
+        rename_input.update(cx, |input, cx| {
+            input.set_value(name, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Commits an inline rename for either a sidebar folder or conversation.
     pub(crate) fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The input disappears, so give its focus back to the list for the arrow keys.
+        self.sidebar_list_focus.focus(window, cx);
         let Some(input) = self.rename_input.clone() else {
             return;
         };
@@ -5690,8 +5760,8 @@ impl ShaleRootView {
         self.drop_draft_model_if_composer_empty(cx);
         let live_sidebar = self.sidebar_search_input.read(cx).value();
         if live_sidebar.as_ref() != self.state.sidebar_search_query.as_str() {
-            self.state.sidebar_search_query = live_sidebar.to_string();
-            self.state.bump_sidebar_generation();
+            let query = live_sidebar.to_string();
+            self.state.set_sidebar_search_query(query);
         }
         if self.state.in_chat_find_open
             && let Some(find_input) = &self.in_chat_find_input
@@ -5739,55 +5809,68 @@ impl ShaleRootView {
         }
     }
 
-    fn move_sidebar_focus(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let visible = self.state.visible_sidebar_conversation_ids();
-        if visible.is_empty() {
-            self.state.sidebar_focused_index = None;
-            return;
-        }
-        let len = visible.len() as isize;
-        let next = match self.state.sidebar_focused_index {
-            Some(cur) => ((cur.min(visible.len() - 1) as isize) + delta).rem_euclid(len) as usize,
-            None => {
-                let active_pos = self
-                    .state
-                    .active_tree
-                    .as_ref()
-                    .and_then(|t| visible.iter().position(|id| *id == t.conversation().id));
-                match active_pos {
-                    Some(pos) => ((pos as isize) + delta).rem_euclid(len) as usize,
-                    None if delta >= 0 => 0,
-                    None => visible.len() - 1,
-                }
-            }
-        };
-        self.state.sidebar_focused_index = Some(next);
+    fn move_sidebar_focus(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.state.move_sidebar_focus(forward);
+        self.reveal_sidebar_focus(cx);
+    }
+
+    /// Scrolls the focused sidebar row into view. A row that is in full view does not move.
+    fn reveal_sidebar_focus(&mut self, cx: &mut Context<Self>) {
         let row_count = self.state.sidebar_display_rows().len();
         self.sync_sidebar_list_state(row_count);
-        if let Some(display_ix) = self.state.sidebar_display_row_for_flat_index(next) {
-            if self
-                .sidebar_list_state
-                .bounds_for_item(display_ix)
-                .is_some()
-            {
-                self.sidebar_list_state.scroll_to_reveal_item(display_ix);
-            } else {
-                self.sidebar_list_state.scroll_to(ListOffset {
+        if let Some(display_ix) = self.state.sidebar_focus_display_row() {
+            let viewport = self.sidebar_list_state.viewport_bounds();
+            match self.sidebar_list_state.bounds_for_item(display_ix) {
+                Some(row) if row.top() >= viewport.top() && row.bottom() <= viewport.bottom() => {}
+                Some(_) => self.sidebar_list_state.scroll_to_reveal_item(display_ix),
+                None => self.sidebar_list_state.scroll_to(ListOffset {
                     item_ix: display_ix,
                     offset_in_item: px(0.),
-                });
+                }),
             }
         }
         cx.notify();
     }
 
-    fn open_focused_sidebar_thread(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(focused_idx) = self.state.sidebar_focused_index else {
+    /// Handles Left and Right on the focused sidebar row. Returns `false` if there was nothing to
+    /// close, open or move to.
+    fn step_sidebar_tree(&mut self, expand: bool, cx: &mut Context<Self>) -> bool {
+        let before = self.state.visible_sidebar_focus();
+        if matches!(before, Some(SidebarFocusTarget::Folder(_))) {
+            // Before the folder toggles: that drops the measured row heights, and without them
+            // the list would scroll the folder to its top even if it was in full view.
+            self.reveal_sidebar_focus(cx);
+        }
+        if !self.state.step_sidebar_tree(expand) {
             return false;
-        };
-        let visible = self.state.visible_sidebar_conversation_ids();
-        let Some(&conv_id) = visible.get(focused_idx) else {
-            return false;
+        }
+        if self.state.visible_sidebar_focus() == before {
+            cx.notify();
+        } else {
+            self.reveal_sidebar_focus(cx);
+        }
+        true
+    }
+
+    /// Closes the action tray under a sidebar row and gives the focus back to the list. The
+    /// focused tray button is no longer drawn, and without a drawn focus target no key would
+    /// reach this view.
+    pub(crate) fn close_sidebar_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.active_thread_menu_id = None;
+        self.sidebar_list_focus.focus(window, cx);
+    }
+
+    /// Opens the focused conversation or toggles the focused folder. Returns `false` if the
+    /// focused row is no longer listed, so that Enter never acts on another one.
+    fn activate_sidebar_focus(&mut self, cx: &mut Context<Self>) -> bool {
+        let conv_id = match self.state.visible_sidebar_focus() {
+            Some(SidebarFocusTarget::Conversation(id)) => id,
+            Some(SidebarFocusTarget::Folder(id)) => {
+                self.state.toggle_sidebar_folder(id);
+                cx.notify();
+                return true;
+            }
+            None => return false,
         };
         self.state.mode = AppMode::Chat;
         if self.state.active_tree.as_ref().map(|t| t.conversation().id) != Some(conv_id) {
@@ -5797,6 +5880,17 @@ impl ShaleRootView {
             conversation_id: conv_id,
         });
         cx.notify();
+        true
+    }
+
+    /// Opens the action tray of the focused conversation and moves the focus into it.
+    fn open_focused_sidebar_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(SidebarFocusTarget::Conversation(id)) = self.state.visible_sidebar_focus() else {
+            return false;
+        };
+        self.state.active_thread_menu_id = Some(id);
+        self.reveal_sidebar_focus(cx);
+        self.sidebar_tray_focus.focus(window, cx);
         true
     }
 
@@ -5856,10 +5950,16 @@ impl ShaleRootView {
                 return;
             }
         }
-        if !plain {
+        let key = ks.key.as_str();
+        // The usual shortcut for a context menu, next to the Menu key.
+        let shift_f10 = key == "f10"
+            && ks.modifiers.shift
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt;
+        if !plain && !shift_f10 {
             return;
         }
-        let key = ks.key.as_str();
 
         if self.state.pending_delete.is_some() {
             if key == "escape" {
@@ -6036,8 +6136,10 @@ impl ShaleRootView {
                 }) || self.new_folder_input.as_ref().is_some_and(|input| {
                     input.read(cx).focus_handle(cx).contains_focused(window, cx)
                 });
-            let sidebar_list_active = self.focus_handle.is_focused(window)
-                || self.sidebar_list_focus.is_focused(window)
+            // Keys that also edit text act on the focused row only while no input has the focus.
+            let sidebar_rows_active =
+                self.focus_handle.is_focused(window) || self.sidebar_list_focus.is_focused(window);
+            let sidebar_list_active = sidebar_rows_active
                 || self
                     .sidebar_search_input
                     .read(cx)
@@ -6051,22 +6153,53 @@ impl ShaleRootView {
                         if !sidebar_list_active {
                             self.sidebar_list_focus.focus(window, cx);
                         }
-                        self.move_sidebar_focus(1, cx);
+                        self.move_sidebar_focus(true, cx);
                         cx.stop_propagation();
                     }
                     "up" => {
                         if !sidebar_list_active {
                             self.sidebar_list_focus.focus(window, cx);
                         }
-                        self.move_sidebar_focus(-1, cx);
+                        self.move_sidebar_focus(false, cx);
                         cx.stop_propagation();
                     }
+                    // Not while it is held, or a folder would open and close with every repeat.
                     "enter"
                         if sidebar_list_active
-                            && self.state.sidebar_focused_index.is_some()
-                            && self.open_focused_sidebar_thread(cx) =>
+                            && !event.is_held
+                            && self.activate_sidebar_focus(cx) =>
                     {
                         cx.stop_propagation();
+                    }
+                    "left" | "right"
+                        if sidebar_rows_active && self.step_sidebar_tree(key == "right", cx) =>
+                    {
+                        cx.stop_propagation();
+                    }
+                    "f2" if sidebar_rows_active => {
+                        if let Some(target) = self.state.visible_sidebar_focus() {
+                            // The list draws only visible rows, and the input has to be drawn to
+                            // receive keys.
+                            self.reveal_sidebar_focus(cx);
+                            self.begin_sidebar_rename(target, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    "menu" | "f10"
+                        if (key == "menu" || shift_f10)
+                            && sidebar_rows_active
+                            && self.open_focused_sidebar_tray(window, cx) =>
+                    {
+                        cx.stop_propagation();
+                    }
+                    "delete" | "backspace" if sidebar_rows_active && !event.is_held => {
+                        if let Some(SidebarFocusTarget::Conversation(id)) =
+                            self.state.visible_sidebar_focus()
+                        {
+                            self.reveal_sidebar_focus(cx);
+                            self.request_delete_conversation(id, window, cx);
+                            cx.stop_propagation();
+                        }
                     }
                     _ => {}
                 }

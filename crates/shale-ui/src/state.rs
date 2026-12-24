@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::activity::{ActivityEvent, ActivitySource, ActivityTracker};
 use crate::status::{AnnouncedAction, AnnouncementQueue, NotificationLogEntry};
-use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike as _, Duration, FixedOffset, Local, NaiveDate, NaiveTime, Offset as _,
+    TimeZone, Utc,
+};
 use serde_json::json;
 use shale_core::late_keychain_note;
 use shale_core::mcp::parse_scoped_tool_key;
@@ -1882,13 +1885,119 @@ impl MessageTextCache {
     }
 }
 
+/// Heading of a group of conversations in the sidebar.
+///
+/// Everything but [`Self::Pinned`] is chosen by the calendar day of the last update in the
+/// user's time zone, not by the hours elapsed since then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSection {
+    Pinned,
+    Today,
+    Yesterday,
+    /// Two to seven calendar days ago.
+    Previous7Days,
+    /// Eight to thirty calendar days ago.
+    Previous30Days,
+    /// Older than that, one section per calendar month, identified by its first day.
+    Month(NaiveDate),
+}
+
+impl SidebarSection {
+    /// Section for a conversation last updated on `day`, seen on `today` (both local dates).
+    ///
+    /// Comparing dates keeps days with 23 or 25 hours correct. A day in the future, which a
+    /// corrected clock can leave behind, counts as today.
+    fn for_day(day: NaiveDate, today: NaiveDate) -> Self {
+        match today.signed_duration_since(day).num_days() {
+            i64::MIN..=0 => Self::Today,
+            1 => Self::Yesterday,
+            2..=7 => Self::Previous7Days,
+            8..=30 => Self::Previous30Days,
+            _ => Self::Month(day.with_day(1).unwrap_or(day)),
+        }
+    }
+
+    /// Sort key that lists newer sections first.
+    fn display_order(self) -> (u8, i32) {
+        match self {
+            Self::Pinned => (0, 0),
+            Self::Today => (1, 0),
+            Self::Yesterday => (2, 0),
+            Self::Previous7Days => (3, 0),
+            Self::Previous30Days => (4, 0),
+            Self::Month(first_day) => (5, -first_day.num_days_from_ce()),
+        }
+    }
+
+    /// Heading text, for example `"YESTERDAY"` or `"OCTOBER 2026"`.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Pinned => "PINNED".into(),
+            Self::Today => "TODAY".into(),
+            Self::Yesterday => "YESTERDAY".into(),
+            Self::Previous7Days => "PREVIOUS 7 DAYS".into(),
+            Self::Previous30Days => "PREVIOUS 30 DAYS".into(),
+            Self::Month(first_day) => first_day.format("%B %Y").to_string().to_uppercase(),
+        }
+    }
+}
+
+/// The local calendar day that the sidebar sections were computed for.
+///
+/// The UTC offset is part of it, so a changed time zone regroups the list even when the date
+/// stays the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalDay {
+    date: NaiveDate,
+    utc_offset: FixedOffset,
+}
+
+impl LocalDay {
+    fn containing<Tz: TimeZone>(now: &DateTime<Tz>) -> Self {
+        Self {
+            date: now.date_naive(),
+            utc_offset: now.offset().fix(),
+        }
+    }
+}
+
+/// Returns the instant at which the next calendar day starts in the time zone of `now`.
+///
+/// Where a clock change skips midnight, the day starts at the first local time that exists.
+pub(crate) fn next_local_day_start<Tz: TimeZone>(now: &DateTime<Tz>) -> DateTime<Utc> {
+    const PROBE_MINUTES: i64 = 15;
+    // Two days, because a zone that crosses the date line can skip a whole day.
+    const PROBES: i64 = 2 * 24 * 60 / PROBE_MINUTES;
+    let now_utc = now.with_timezone(&Utc);
+    let zone = now.timezone();
+    let next_midnight = now.date_naive().and_time(NaiveTime::MIN) + Duration::days(1);
+    (0..=PROBES)
+        .filter_map(|probe| {
+            zone.from_local_datetime(&(next_midnight + Duration::minutes(PROBE_MINUTES * probe)))
+                .earliest()
+        })
+        .map(|start| start.with_timezone(&Utc))
+        .find(|start| *start > now_utc)
+        .unwrap_or(now_utc + Duration::days(1))
+}
+
+/// Sidebar row that holds the keyboard focus, identified by what it shows.
+///
+/// A position would silently point at another row once the list is reordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarFocusTarget {
+    Conversation(ConversationId),
+    Folder(FolderId),
+}
+
 /// A single flattened display row in the virtualized sidebar list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarDisplayRow {
     /// Inline input row when creating a new folder.
     CreateFolderInput,
-    /// Static section heading (`"PINNED"`, `"TODAY"`, `"YESTERDAY"`, `"EARLIER"`).
-    SectionHeader(&'static str),
+    /// Heading above pinned conversations or above one date section.
+    SectionHeader(SidebarSection),
     /// `"FOLDERS"` section heading with the `+` add-folder button.
     FoldersHeader,
     /// Folder row with its index in `folders`, ID, name, item count, and collapsed flag.
@@ -1899,15 +2008,15 @@ pub enum SidebarDisplayRow {
         item_count: usize,
         collapsed: bool,
     },
-    /// Conversation row with its index in `conversations`, keyboard-nav flat index,
-    /// recency flag, folder-indentation flag, and cached relative time label.
+    /// Conversation row with its index in `conversations`, position among the visible
+    /// conversations, recency flag, and folder-indentation flag. The age label is not cached
+    /// here, because it depends on the time of the render.
     Conversation {
         conversation_index: usize,
         conversation_id: ConversationId,
         flat_index: usize,
         is_today: bool,
         in_folder: bool,
-        relative_time: String,
     },
 }
 
@@ -1922,13 +2031,13 @@ pub enum SidebarEmptyState {
 
 /// Cached grouped/filtered sidebar display rows and visible conversation IDs.
 ///
-/// Keyed by [`ShaleUiState::sidebar_generation`] and cheap structural guards so
-/// streaming token deltas never re-lowercase titles, call `Utc::now()`, or regroup
-/// thousands of conversations.
+/// Keyed by [`ShaleUiState::sidebar_generation`], the local day, and cheap structural guards so
+/// streaming token deltas never re-lowercase titles or regroup thousands of conversations.
 #[derive(Debug, Clone, Default)]
 struct SidebarCache {
     valid: bool,
     generation: u64,
+    day: Option<LocalDay>,
     conversations_len: usize,
     folders_len: usize,
     collapsed_folders_len: usize,
@@ -1938,13 +2047,15 @@ struct SidebarCache {
     visible_conversation_ids: Vec<ConversationId>,
     /// Conversations that pass the filter, including those inside collapsed folders.
     matched_conversation_count: usize,
-    flat_to_display_row: Vec<usize>,
+    /// Rows that the arrow keys visit, in display order, with their index in `rows`.
+    focus_targets: Vec<(SidebarFocusTarget, usize)>,
     rebuild_count: u64,
 }
 
 impl SidebarCache {
-    fn is_fresh_for(&self, state: &ShaleUiState) -> bool {
+    fn is_fresh_for(&self, state: &ShaleUiState, day: LocalDay) -> bool {
         self.valid
+            && self.day == Some(day)
             && self.generation == state.sidebar_generation
             && self.conversations_len == state.conversations.len()
             && self.folders_len == state.folders.len()
@@ -1953,15 +2064,16 @@ impl SidebarCache {
             && self.search_query == state.sidebar_search_query
     }
 
-    fn rebuild_from(&mut self, state: &ShaleUiState) {
+    /// Regroups the sidebar for the calendar day and time zone of `now`.
+    fn rebuild_from<Tz: TimeZone>(&mut self, state: &ShaleUiState, now: &DateTime<Tz>) {
         let query = state.sidebar_search_query.trim().to_lowercase();
-        let now = Utc::now();
+        let searching = state.is_sidebar_search_active();
+        let zone = now.timezone();
+        let today = now.date_naive();
 
         let mut pinned: Vec<usize> = Vec::new();
         let mut foldered: HashMap<FolderId, Vec<usize>> = HashMap::new();
-        let mut today: Vec<usize> = Vec::new();
-        let mut yesterday: Vec<usize> = Vec::new();
-        let mut earlier: Vec<usize> = Vec::new();
+        let mut dated: Vec<(SidebarSection, usize)> = Vec::new();
         let mut matched_conversation_count = 0usize;
 
         for (conv_idx, conv) in state.conversations.iter().enumerate() {
@@ -1974,39 +2086,33 @@ impl SidebarCache {
             } else if let Some(fid) = conv.folder_id {
                 foldered.entry(fid).or_default().push(conv_idx);
             } else {
-                let age = now - conv.updated_at;
-                if age < Duration::hours(24) {
-                    today.push(conv_idx);
-                } else if age < Duration::hours(48) {
-                    yesterday.push(conv_idx);
-                } else {
-                    earlier.push(conv_idx);
-                }
+                let updated_day = conv.updated_at.with_timezone(&zone).date_naive();
+                dated.push((SidebarSection::for_day(updated_day, today), conv_idx));
             }
         }
+        // Stable, so each section keeps the order of `conversations`.
+        dated.sort_by_key(|(section, _)| section.display_order());
 
         let mut rows = Vec::with_capacity(state.conversations.len() + state.folders.len() + 6);
         let mut visible_ids = Vec::with_capacity(state.conversations.len());
-        let mut flat_to_display = Vec::with_capacity(state.conversations.len());
+        let mut focus_targets = Vec::with_capacity(state.conversations.len() + state.folders.len());
 
         let push_conv = |rows: &mut Vec<SidebarDisplayRow>,
                          visible_ids: &mut Vec<ConversationId>,
-                         flat_to_display: &mut Vec<usize>,
+                         focus_targets: &mut Vec<(SidebarFocusTarget, usize)>,
                          conv_idx: usize,
                          is_today: bool,
                          in_folder: bool| {
             let conv = &state.conversations[conv_idx];
             let flat_index = visible_ids.len();
-            let display_ix = rows.len();
             visible_ids.push(conv.id);
-            flat_to_display.push(display_ix);
+            focus_targets.push((SidebarFocusTarget::Conversation(conv.id), rows.len()));
             rows.push(SidebarDisplayRow::Conversation {
                 conversation_index: conv_idx,
                 conversation_id: conv.id,
                 flat_index,
                 is_today,
                 in_folder,
-                relative_time: relative_time_short_at(conv.updated_at, now),
             });
         };
 
@@ -2015,12 +2121,12 @@ impl SidebarCache {
         }
 
         if !pinned.is_empty() {
-            rows.push(SidebarDisplayRow::SectionHeader("PINNED"));
+            rows.push(SidebarDisplayRow::SectionHeader(SidebarSection::Pinned));
             for conv_idx in pinned {
                 push_conv(
                     &mut rows,
                     &mut visible_ids,
-                    &mut flat_to_display,
+                    &mut focus_targets,
                     conv_idx,
                     true,
                     false,
@@ -2028,11 +2134,22 @@ impl SidebarCache {
             }
         }
 
-        if !state.folders.is_empty() {
+        // A search lists results: folders without a match are left out, and the others are shown
+        // open. `collapsed_folders` is not touched, so ending the search restores the folders.
+        let is_listed = |folder: &Folder| !searching || foldered.contains_key(&folder.id);
+        if state.folders.iter().any(is_listed) {
             rows.push(SidebarDisplayRow::FoldersHeader);
             for (folder_index, folder) in state.folders.iter().enumerate() {
+                if !is_listed(folder) {
+                    continue;
+                }
                 let items = foldered.get(&folder.id).map(Vec::as_slice).unwrap_or(&[]);
-                let collapsed = state.collapsed_folders.contains(&folder.id);
+                let collapsed = !searching && state.collapsed_folders.contains(&folder.id);
+                // Folders cannot be toggled during a search, so the arrow keys go from match
+                // to match.
+                if !searching {
+                    focus_targets.push((SidebarFocusTarget::Folder(folder.id), rows.len()));
+                }
                 rows.push(SidebarDisplayRow::Folder {
                     folder_index,
                     folder_id: folder.id,
@@ -2045,7 +2162,7 @@ impl SidebarCache {
                         push_conv(
                             &mut rows,
                             &mut visible_ids,
-                            &mut flat_to_display,
+                            &mut focus_targets,
                             conv_idx,
                             true,
                             true,
@@ -2055,49 +2172,24 @@ impl SidebarCache {
             }
         }
 
-        if !today.is_empty() {
-            rows.push(SidebarDisplayRow::SectionHeader("TODAY"));
-            for conv_idx in today {
-                push_conv(
-                    &mut rows,
-                    &mut visible_ids,
-                    &mut flat_to_display,
-                    conv_idx,
-                    true,
-                    false,
-                );
+        let mut open_section = None;
+        for (section, conv_idx) in dated {
+            if open_section != Some(section) {
+                rows.push(SidebarDisplayRow::SectionHeader(section));
+                open_section = Some(section);
             }
-        }
-
-        if !yesterday.is_empty() {
-            rows.push(SidebarDisplayRow::SectionHeader("YESTERDAY"));
-            for conv_idx in yesterday {
-                push_conv(
-                    &mut rows,
-                    &mut visible_ids,
-                    &mut flat_to_display,
-                    conv_idx,
-                    false,
-                    false,
-                );
-            }
-        }
-
-        if !earlier.is_empty() {
-            rows.push(SidebarDisplayRow::SectionHeader("EARLIER"));
-            for conv_idx in earlier {
-                push_conv(
-                    &mut rows,
-                    &mut visible_ids,
-                    &mut flat_to_display,
-                    conv_idx,
-                    false,
-                    false,
-                );
-            }
+            push_conv(
+                &mut rows,
+                &mut visible_ids,
+                &mut focus_targets,
+                conv_idx,
+                section == SidebarSection::Today,
+                false,
+            );
         }
 
         self.valid = true;
+        self.day = Some(LocalDay::containing(now));
         self.generation = state.sidebar_generation;
         self.conversations_len = state.conversations.len();
         self.folders_len = state.folders.len();
@@ -2107,7 +2199,7 @@ impl SidebarCache {
         self.rows = Arc::new(rows);
         self.visible_conversation_ids = visible_ids;
         self.matched_conversation_count = matched_conversation_count;
-        self.flat_to_display_row = flat_to_display;
+        self.focus_targets = focus_targets;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
 }
@@ -2326,7 +2418,9 @@ pub struct ShaleUiState {
     pub mode: AppMode,
     pub settings_tab: SettingsTab,
     pub sidebar_collapsed: bool,
-    pub sidebar_focused_index: Option<usize>,
+    /// Sidebar row with the keyboard focus. It may be hidden or gone: use
+    /// [`Self::visible_sidebar_focus`] before acting on it.
+    pub sidebar_focus: Option<SidebarFocusTarget>,
     pub inspector_collapsed: bool,
     pub inspector_user_pinned_open: bool,
     pub artifact_pane: ArtifactPaneState,
@@ -2620,6 +2714,9 @@ pub struct ShaleUiState {
     /// First messages whose create failed, kept until the user restores or discards them.
     pub failed_sends: Vec<PendingSend>,
     next_toast_id: u64,
+    /// Where [`Self::sidebar_focus`] was last seen among the focusable rows, so the arrow keys
+    /// continue from there after its row disappears.
+    sidebar_focus_position: usize,
     sidebar_generation: u64,
     branch_map_generation: u64,
     context_gauge: ContextGauge,
@@ -2640,7 +2737,7 @@ impl Default for ShaleUiState {
             mode: AppMode::Chat,
             settings_tab: SettingsTab::Providers,
             sidebar_collapsed: false,
-            sidebar_focused_index: None,
+            sidebar_focus: None,
             inspector_collapsed: true,
             inspector_user_pinned_open: false,
             artifact_pane: ArtifactPaneState::default(),
@@ -2835,6 +2932,7 @@ impl Default for ShaleUiState {
             pending_sends: Vec::new(),
             failed_sends: Vec::new(),
             next_toast_id: 1,
+            sidebar_focus_position: 0,
             sidebar_generation: 1,
             branch_map_generation: 1,
             context_gauge: ContextGauge::default(),
@@ -3066,9 +3164,158 @@ impl ShaleUiState {
     }
 
     fn ensure_sidebar_cache(&self) {
-        let is_fresh = self.sidebar_cache.borrow().is_fresh_for(self);
+        let now = Utc::now();
+        match self.timestamp_offset {
+            Some(offset) => self.ensure_sidebar_cache_at(&now.with_timezone(&offset)),
+            None => self.ensure_sidebar_cache_at(&now.with_timezone(&Local)),
+        }
+    }
+
+    fn ensure_sidebar_cache_at<Tz: TimeZone>(&self, now: &DateTime<Tz>) {
+        let day = LocalDay::containing(now);
+        let is_fresh = self.sidebar_cache.borrow().is_fresh_for(self, day);
         if !is_fresh {
-            self.sidebar_cache.borrow_mut().rebuild_from(self);
+            self.sidebar_cache.borrow_mut().rebuild_from(self, now);
+        }
+    }
+
+    /// Returns when the sidebar sections change next because a new local day starts.
+    pub(crate) fn next_sidebar_day_start(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        match self.timestamp_offset {
+            Some(offset) => next_local_day_start(&now.with_timezone(&offset)),
+            None => next_local_day_start(&now.with_timezone(&Local)),
+        }
+    }
+
+    /// Returns whether the sidebar shows search results instead of the full list.
+    #[must_use]
+    pub fn is_sidebar_search_active(&self) -> bool {
+        !self.sidebar_search_query.trim().is_empty()
+    }
+
+    /// Applies a new sidebar search text and drops the keyboard focus if its row is filtered out.
+    pub fn set_sidebar_search_query(&mut self, query: String) {
+        self.sidebar_search_query = query;
+        self.bump_sidebar_generation();
+        self.sidebar_focus = self.visible_sidebar_focus();
+    }
+
+    /// Returns the focused sidebar row, or `None` if no row is focused or it is not listed now.
+    #[must_use]
+    pub fn visible_sidebar_focus(&self) -> Option<SidebarFocusTarget> {
+        self.sidebar_focus
+            .filter(|target| self.sidebar_focus_target_position(*target).is_some())
+    }
+
+    fn sidebar_focus_target_position(&self, target: SidebarFocusTarget) -> Option<usize> {
+        self.ensure_sidebar_cache();
+        self.sidebar_cache
+            .borrow()
+            .focus_targets
+            .iter()
+            .position(|(candidate, _)| *candidate == target)
+    }
+
+    /// Gives the sidebar keyboard focus to `target`, if the arrow keys can reach it now.
+    pub fn focus_sidebar_row(&mut self, target: SidebarFocusTarget) {
+        if let Some(position) = self.sidebar_focus_target_position(target) {
+            self.sidebar_focus = Some(target);
+            self.sidebar_focus_position = position;
+        }
+    }
+
+    /// Moves the sidebar keyboard focus to the next or previous row, wrapping at the ends.
+    ///
+    /// Without a focused row it starts at the open conversation. If the focused row is gone, it
+    /// continues from the place where that row was.
+    pub fn move_sidebar_focus(&mut self, forward: bool) {
+        self.ensure_sidebar_cache();
+        let len = self.sidebar_cache.borrow().focus_targets.len();
+        if len == 0 {
+            self.sidebar_focus = None;
+            return;
+        }
+        let start = match self.sidebar_focus {
+            Some(target) => self.sidebar_focus_target_position(target),
+            None => self.active_tree.as_ref().and_then(|tree| {
+                self.sidebar_focus_target_position(SidebarFocusTarget::Conversation(
+                    tree.conversation().id,
+                ))
+            }),
+        };
+        let next = match (start, forward) {
+            (Some(position), true) => (position + 1) % len,
+            (Some(position), false) => (position + len - 1) % len,
+            (None, _) => {
+                // The row after a vanished one has moved up into its place.
+                let gap = if self.sidebar_focus.is_some() {
+                    self.sidebar_focus_position.min(len)
+                } else {
+                    0
+                };
+                if forward {
+                    gap % len
+                } else {
+                    (gap + len - 1) % len
+                }
+            }
+        };
+        let target = self.sidebar_cache.borrow().focus_targets[next].0;
+        self.focus_sidebar_row(target);
+    }
+
+    /// Opens or closes a sidebar folder. Does nothing during a search, which shows all folders
+    /// open, so that the user's own choice is not changed out of sight.
+    pub fn toggle_sidebar_folder(&mut self, folder_id: FolderId) {
+        if self.is_sidebar_search_active() {
+            return;
+        }
+        if !self.collapsed_folders.remove(&folder_id) {
+            self.collapsed_folders.insert(folder_id);
+        }
+        self.bump_sidebar_generation();
+    }
+
+    /// Handles Right (`expand`) or Left on the focused sidebar row like a tree view: a folder
+    /// opens or closes, an open folder leads to its first conversation, and a conversation leads
+    /// back to its folder. Returns whether anything changed.
+    pub fn step_sidebar_tree(&mut self, expand: bool) -> bool {
+        if self.is_sidebar_search_active() {
+            return false;
+        }
+        match self.visible_sidebar_focus() {
+            Some(SidebarFocusTarget::Folder(folder_id)) => {
+                let collapsed = self.collapsed_folders.contains(&folder_id);
+                if collapsed == expand {
+                    self.toggle_sidebar_folder(folder_id);
+                    return true;
+                }
+                let first_child = self
+                    .conversations
+                    .iter()
+                    .find(|c| !c.pinned && c.folder_id == Some(folder_id))
+                    .map(|c| c.id);
+                match first_child {
+                    Some(id) if expand => {
+                        self.focus_sidebar_row(SidebarFocusTarget::Conversation(id));
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Some(SidebarFocusTarget::Conversation(id)) if !expand => {
+                let parent = self
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == id && !c.pinned)
+                    .and_then(|c| c.folder_id);
+                let Some(folder_id) = parent else {
+                    return false;
+                };
+                self.focus_sidebar_row(SidebarFocusTarget::Folder(folder_id));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3081,8 +3328,8 @@ impl ShaleUiState {
 
     /// Returns why the sidebar lists no conversations, or `None` when it has some to show.
     ///
-    /// Counts matches rather than display rows: folder rows stay visible while filtering, and
-    /// a match inside a collapsed folder is reachable even though it has no row of its own.
+    /// Counts conversations rather than display rows: one inside a collapsed folder is reachable
+    /// even though it has no row of its own.
     #[must_use]
     pub fn sidebar_empty_state(&self) -> Option<SidebarEmptyState> {
         if self.conversations.is_empty() {
@@ -3095,15 +3342,15 @@ impl ShaleUiState {
             .then_some(SidebarEmptyState::NoMatches)
     }
 
-    /// Maps a flat keyboard-navigation conversation index to its row index in [`Self::sidebar_display_rows`].
+    /// Returns the index of the focused row in [`Self::sidebar_display_rows`], if it is listed.
     #[must_use]
-    pub fn sidebar_display_row_for_flat_index(&self, flat_index: usize) -> Option<usize> {
-        self.ensure_sidebar_cache();
+    pub fn sidebar_focus_display_row(&self) -> Option<usize> {
+        let position = self.sidebar_focus_target_position(self.sidebar_focus?)?;
         self.sidebar_cache
             .borrow()
-            .flat_to_display_row
-            .get(flat_index)
-            .copied()
+            .focus_targets
+            .get(position)
+            .map(|(_, display_row)| *display_row)
     }
 
     /// Returns how many times the grouped sidebar cache has been rebuilt.
@@ -6191,7 +6438,8 @@ impl ShaleUiState {
         Some(AppCommand::AcknowledgeStartupNotice { id })
     }
 
-    /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today -> Yesterday -> Earlier).
+    /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today ->
+    /// Yesterday -> Previous 7 days -> Previous 30 days -> months).
     #[must_use]
     pub fn visible_sidebar_conversation_ids(&self) -> Vec<ConversationId> {
         self.ensure_sidebar_cache();
@@ -9527,7 +9775,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     a2.latency = Some(ResponseLatency::from_metrics(138, 4_120, 348));
     let _ = tree.insert_message(a2);
 
-    // Sidebar conversations (12 realistic threads: 2 pinned, folder items, today, yesterday, earlier)
+    // Sidebar conversations (12 realistic threads: 2 pinned, folder items, and dated threads)
     let make_summary = |id: ConversationId,
                         title: &str,
                         folder_id: Option<FolderId>,
@@ -12567,6 +12815,13 @@ mod tests {
     fn sidebar_cache_memoizes_grouping_across_stream_deltas_and_invalidates_on_updates() {
         let mut state = ShaleUiState::default();
         let now = Utc::now();
+        // Noon in the state's time zone, so the ages below fall on the same days at any hour.
+        let seconds_to_noon = 12 * 3600
+            - now
+                .time()
+                .signed_duration_since(NaiveTime::MIN)
+                .num_seconds();
+        state.timestamp_offset = FixedOffset::east_opt(seconds_to_noon as i32);
         let folder = Folder::new("Projects", 0);
         let folder_id = folder.id;
 
@@ -12622,7 +12877,7 @@ mod tests {
         assert_eq!(rebuilds_after_load, 1);
         assert!(
             rows.iter()
-                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader("PINNED")))
+                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader(SidebarSection::Pinned)))
         );
         assert!(
             rows.iter()
@@ -12630,16 +12885,16 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader("TODAY")))
+                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader(SidebarSection::Today)))
         );
-        assert!(
-            rows.iter()
-                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader("YESTERDAY")))
-        );
-        assert!(
-            rows.iter()
-                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader("EARLIER")))
-        );
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            SidebarDisplayRow::SectionHeader(SidebarSection::Yesterday)
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            SidebarDisplayRow::SectionHeader(SidebarSection::Previous7Days)
+        )));
         assert_eq!(state.visible_sidebar_conversation_ids().len(), 500);
         assert_eq!(state.sidebar_cache_rebuilds(), rebuilds_after_load);
 
@@ -15613,5 +15868,392 @@ mod tests {
         let late_utc = Utc.with_ymd_and_hms(2026, 12, 19, 19, 30, 0).unwrap();
         assert_eq!(state.format_prompt_date(late_utc), "2026-12-20");
         assert_eq!(msg.created_at, ts_evening);
+    }
+
+    /// Time zone with clock changes, given as `(UTC instant, new offset in hours)`.
+    #[derive(Debug, Clone)]
+    struct ZoneWithTransitions {
+        initial_hours: i32,
+        transitions: Vec<(chrono::NaiveDateTime, i32)>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct OffsetInZone {
+        zone: ZoneWithTransitions,
+        fixed: FixedOffset,
+    }
+
+    impl chrono::Offset for OffsetInZone {
+        fn fix(&self) -> FixedOffset {
+            self.fixed
+        }
+    }
+
+    impl std::fmt::Display for OffsetInZone {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(&self.fixed, f)
+        }
+    }
+
+    impl TimeZone for ZoneWithTransitions {
+        type Offset = OffsetInZone;
+
+        fn from_offset(offset: &OffsetInZone) -> Self {
+            offset.zone.clone()
+        }
+
+        fn offset_from_local_date(
+            &self,
+            local: &NaiveDate,
+        ) -> chrono::MappedLocalTime<OffsetInZone> {
+            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<OffsetInZone> {
+            let mut hours: Vec<i32> = self.transitions.iter().map(|(_, h)| *h).collect();
+            hours.push(self.initial_hours);
+            // The larger offset is the earlier instant.
+            hours.sort_unstable_by(|a, b| b.cmp(a));
+            hours.dedup();
+            let valid: Vec<OffsetInZone> = hours
+                .into_iter()
+                .filter_map(|h| {
+                    let offset =
+                        self.offset_from_utc_datetime(&(*local - Duration::hours(h.into())));
+                    (offset.fixed.local_minus_utc() == h * 3600).then_some(offset)
+                })
+                .collect();
+            match valid.as_slice() {
+                [] => chrono::MappedLocalTime::None,
+                [only] => chrono::MappedLocalTime::Single(only.clone()),
+                [first, .., last] => {
+                    chrono::MappedLocalTime::Ambiguous(first.clone(), last.clone())
+                }
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> OffsetInZone {
+            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> OffsetInZone {
+            let hours = self
+                .transitions
+                .iter()
+                .rev()
+                .find(|(at, _)| at <= utc)
+                .map_or(self.initial_hours, |(_, hours)| *hours);
+            OffsetInZone {
+                zone: self.clone(),
+                fixed: FixedOffset::east_opt(hours * 3600).expect("valid offset"),
+            }
+        }
+    }
+
+    fn utc(text: &str) -> DateTime<Utc> {
+        text.parse().expect("valid UTC timestamp")
+    }
+
+    /// Central European Time in 2026: 29 March has 23 hours and 25 October has 25.
+    fn central_europe_2026() -> ZoneWithTransitions {
+        ZoneWithTransitions {
+            initial_hours: 1,
+            transitions: vec![
+                (utc("2026-03-29T01:00:00Z").naive_utc(), 2),
+                (utc("2026-10-25T01:00:00Z").naive_utc(), 1),
+            ],
+        }
+    }
+
+    fn sidebar_summary(title: &str, updated_at: DateTime<Utc>) -> ConversationSummary {
+        ConversationSummary {
+            id: ConversationId::new(),
+            title: title.into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: updated_at,
+            updated_at,
+            message_count: 1,
+            preview: None,
+        }
+    }
+
+    /// Heading above each conversation when the sidebar is built at `now`.
+    fn sidebar_sections_at<Tz: TimeZone>(
+        state: &ShaleUiState,
+        now: &DateTime<Tz>,
+    ) -> Vec<(String, String)> {
+        state.ensure_sidebar_cache_at(now);
+        let mut heading = String::new();
+        let mut sections = Vec::new();
+        for row in state.sidebar_cache.borrow().rows.iter() {
+            match row {
+                SidebarDisplayRow::SectionHeader(section) => heading = section.label(),
+                SidebarDisplayRow::Conversation {
+                    conversation_index, ..
+                } => sections.push((
+                    heading.clone(),
+                    state.conversations[*conversation_index].title.clone(),
+                )),
+                _ => {}
+            }
+        }
+        sections
+    }
+
+    fn assert_sections(actual: &[(String, String)], expected: &[(&str, &str)]) {
+        let actual: Vec<(&str, &str)> = actual
+            .iter()
+            .map(|(section, title)| (section.as_str(), title.as_str()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn sidebar_groups_by_local_calendar_day() {
+        let kolkata = FixedOffset::east_opt(5 * 3600 + 1800).expect("valid offset");
+        let local = |day: u32, month: u32, hour: u32, minute: u32| {
+            kolkata
+                .with_ymd_and_hms(2026, month, day, hour, minute, 0)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        // Monday 21 December 2026, 09:00.
+        let now = local(21, 12, 9, 0).with_timezone(&kolkata);
+        let state = ShaleUiState {
+            conversations: vec![
+                sidebar_summary("clock was ahead", local(22, 12, 10, 0)),
+                sidebar_summary("this morning", local(21, 12, 0, 5)),
+                sidebar_summary("23:30 last night", local(20, 12, 23, 30)),
+                sidebar_summary("Saturday", local(19, 12, 9, 30)),
+                sidebar_summary("7 days ago", local(14, 12, 0, 0)),
+                sidebar_summary("8 days ago", local(13, 12, 23, 59)),
+                sidebar_summary("30 days ago", local(21, 11, 0, 0)),
+                sidebar_summary("31 days ago", local(20, 11, 23, 59)),
+                sidebar_summary("early November", local(1, 11, 0, 0)),
+                sidebar_summary("end of October", local(31, 10, 23, 59)),
+            ],
+            ..ShaleUiState::default()
+        };
+        assert_sections(
+            &sidebar_sections_at(&state, &now),
+            &[
+                ("TODAY", "clock was ahead"),
+                ("TODAY", "this morning"),
+                ("YESTERDAY", "23:30 last night"),
+                ("PREVIOUS 7 DAYS", "Saturday"),
+                ("PREVIOUS 7 DAYS", "7 days ago"),
+                ("PREVIOUS 30 DAYS", "8 days ago"),
+                ("PREVIOUS 30 DAYS", "30 days ago"),
+                ("NOVEMBER 2026", "31 days ago"),
+                ("NOVEMBER 2026", "early November"),
+                ("OCTOBER 2026", "end of October"),
+            ],
+        );
+    }
+
+    #[test]
+    fn sidebar_days_follow_clock_changes() {
+        let zone = central_europe_2026();
+        // 00:30 after the 23-hour day: 23 h 45 min ago was already the day before yesterday.
+        let state = ShaleUiState {
+            conversations: vec![
+                sidebar_summary("29 March 00:10", utc("2026-03-28T23:10:00Z")),
+                sidebar_summary("28 March 23:45", utc("2026-03-28T22:45:00Z")),
+            ],
+            ..ShaleUiState::default()
+        };
+        assert_sections(
+            &sidebar_sections_at(&state, &utc("2026-03-29T22:30:00Z").with_timezone(&zone)),
+            &[
+                ("YESTERDAY", "29 March 00:10"),
+                ("PREVIOUS 7 DAYS", "28 March 23:45"),
+            ],
+        );
+        // 23:50 on the 25-hour day: 24 h 45 min ago is still today.
+        let state = ShaleUiState {
+            conversations: vec![
+                sidebar_summary("25 October 00:05", utc("2026-10-24T22:05:00Z")),
+                sidebar_summary("24 October 23:55", utc("2026-10-24T21:55:00Z")),
+            ],
+            ..ShaleUiState::default()
+        };
+        assert_sections(
+            &sidebar_sections_at(&state, &utc("2026-10-25T22:50:00Z").with_timezone(&zone)),
+            &[
+                ("TODAY", "25 October 00:05"),
+                ("YESTERDAY", "24 October 23:55"),
+            ],
+        );
+    }
+
+    #[test]
+    fn next_local_day_start_handles_short_long_and_missing_midnights() {
+        let zone = central_europe_2026();
+        let next = |now: &str| next_local_day_start(&utc(now).with_timezone(&zone));
+        assert_eq!(next("2026-03-28T23:00:00Z"), utc("2026-03-29T22:00:00Z"));
+        assert_eq!(next("2026-10-24T22:00:00Z"), utc("2026-10-25T23:00:00Z"));
+        assert_eq!(next("2026-12-21T22:59:59Z"), utc("2026-12-21T23:00:00Z"));
+
+        // Clocks go from 00:00 to 01:00, so the day starts at 01:00.
+        let skips_midnight = ZoneWithTransitions {
+            initial_hours: 2,
+            transitions: vec![(utc("2026-04-23T22:00:00Z").naive_utc(), 3)],
+        };
+        assert_eq!(
+            next_local_day_start(&utc("2026-04-23T12:00:00Z").with_timezone(&skips_midnight)),
+            utc("2026-04-23T22:00:00Z")
+        );
+    }
+
+    #[test]
+    fn cached_sidebar_regroups_at_midnight_and_after_a_time_zone_change() {
+        let state = ShaleUiState {
+            conversations: vec![sidebar_summary("chat", utc("2026-12-21T20:00:00Z"))],
+            ..ShaleUiState::default()
+        };
+        let evening = utc("2026-12-21T23:00:00Z");
+        assert_sections(&sidebar_sections_at(&state, &evening), &[("TODAY", "chat")]);
+        let before_midnight = utc("2026-12-21T23:59:59Z");
+        sidebar_sections_at(&state, &before_midnight);
+        assert_eq!(state.sidebar_cache_rebuilds(), 1, "same day, same groups");
+
+        let midnight = utc("2026-12-22T00:00:00Z");
+        assert_sections(
+            &sidebar_sections_at(&state, &midnight),
+            &[("YESTERDAY", "chat")],
+        );
+        assert_eq!(state.sidebar_cache_rebuilds(), 2);
+
+        // Five hours further east the chat is from 22 December, and so is `midnight`.
+        let east = FixedOffset::east_opt(5 * 3600).expect("valid offset");
+        assert_sections(
+            &sidebar_sections_at(&state, &midnight.with_timezone(&east)),
+            &[("TODAY", "chat")],
+        );
+    }
+
+    #[test]
+    fn sidebar_search_opens_folders_with_matches_and_leaves_out_the_others() {
+        let work = Folder::new("Work", 0);
+        let empty = Folder::new("Empty", 1);
+        let mut inside = sidebar_summary("needle chat", Utc::now());
+        inside.folder_id = Some(work.id);
+        let inside_id = inside.id;
+        let mut state = ShaleUiState {
+            conversations: vec![inside, sidebar_summary("other", Utc::now())],
+            collapsed_folders: HashSet::from([work.id]),
+            folders: vec![work.clone(), empty],
+            ..ShaleUiState::default()
+        };
+        assert!(
+            !state
+                .visible_sidebar_conversation_ids()
+                .contains(&inside_id)
+        );
+
+        state.set_sidebar_search_query("needle".into());
+        assert_eq!(state.visible_sidebar_conversation_ids(), vec![inside_id]);
+        let listed: Vec<(FolderId, usize, bool)> = state
+            .sidebar_display_rows()
+            .iter()
+            .filter_map(|row| match row {
+                SidebarDisplayRow::Folder {
+                    folder_id,
+                    item_count,
+                    collapsed,
+                    ..
+                } => Some((*folder_id, *item_count, *collapsed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(listed, vec![(work.id, 1, false)]);
+        state.move_sidebar_focus(true);
+        assert_eq!(
+            state.sidebar_focus,
+            Some(SidebarFocusTarget::Conversation(inside_id))
+        );
+
+        // A click on the folder during the search must not change it for later.
+        state.toggle_sidebar_folder(work.id);
+        state.set_sidebar_search_query("nothing like this".into());
+        assert_eq!(state.sidebar_focus, None);
+        assert!(state.sidebar_display_rows().is_empty());
+
+        state.set_sidebar_search_query(String::new());
+        assert_eq!(state.collapsed_folders, HashSet::from([work.id]));
+        assert!(
+            !state
+                .visible_sidebar_conversation_ids()
+                .contains(&inside_id)
+        );
+    }
+
+    #[test]
+    fn sidebar_focus_stays_on_its_conversation_when_the_list_changes() {
+        let now = Utc::now();
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationsLoaded {
+            conversations: (0..5)
+                .map(|i| sidebar_summary(&format!("chat {i}"), now - Duration::seconds(i)))
+                .collect(),
+            folders: Vec::new(),
+        });
+        let ids = state.visible_sidebar_conversation_ids();
+        let focus = |ix: usize| Some(SidebarFocusTarget::Conversation(ids[ix]));
+        for _ in 0..3 {
+            state.move_sidebar_focus(true);
+        }
+        assert_eq!(state.sidebar_focus, focus(2));
+
+        let mut summary = state.conversations[4].clone();
+        summary.updated_at = now + Duration::seconds(1);
+        state.apply_core_event(CoreEvent::ConversationSummaryUpdated { summary });
+        assert_eq!(state.visible_sidebar_conversation_ids()[0], ids[4]);
+        assert_eq!(state.visible_sidebar_focus(), focus(2));
+
+        // Order is now 4, 0, 1, 2, 3. A deleted row is not replaced by its neighbor, but the
+        // arrow keys go on from its place.
+        state.move_sidebar_focus(false);
+        assert_eq!(state.sidebar_focus, focus(1));
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: ids[1],
+        });
+        assert_eq!(state.visible_sidebar_focus(), None);
+        let mut backward = state.clone();
+        state.move_sidebar_focus(true);
+        assert_eq!(state.sidebar_focus, focus(2));
+        backward.move_sidebar_focus(false);
+        assert_eq!(backward.sidebar_focus, focus(0));
+    }
+
+    #[test]
+    fn left_and_right_walk_sidebar_folders_like_a_tree() {
+        let folder = Folder::new("Work", 0);
+        let mut child = sidebar_summary("child", Utc::now());
+        child.folder_id = Some(folder.id);
+        let child_target = SidebarFocusTarget::Conversation(child.id);
+        let folder_target = SidebarFocusTarget::Folder(folder.id);
+        let mut state = ShaleUiState {
+            conversations: vec![child],
+            folders: vec![folder.clone()],
+            ..ShaleUiState::default()
+        };
+        state.move_sidebar_focus(true);
+        assert_eq!(state.sidebar_focus, Some(folder_target));
+        assert!(state.step_sidebar_tree(true));
+        assert_eq!(state.sidebar_focus, Some(child_target));
+        assert!(!state.step_sidebar_tree(true));
+        assert!(state.step_sidebar_tree(false));
+        assert_eq!(state.sidebar_focus, Some(folder_target));
+        assert!(state.step_sidebar_tree(false));
+        assert!(state.collapsed_folders.contains(&folder.id));
+        assert!(!state.step_sidebar_tree(false));
+        assert!(state.step_sidebar_tree(true));
+        assert!(state.collapsed_folders.is_empty());
     }
 }
