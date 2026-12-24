@@ -466,8 +466,16 @@ struct EngineState {
     unsaved_knowledge_exclusions: Mutex<HashSet<(ConversationId, String)>>,
     /// Folders whose removal is queued or running. No conversation searches them.
     knowledge_folders_being_removed: Mutex<HashSet<String>>,
-    /// Whether the user was told that a search did not compare all passages.
-    partial_knowledge_search_reported: AtomicBool,
+    partial_knowledge_search_notices: PartialKnowledgeSearchNotices,
+}
+
+/// Which notices about searches that did not compare all passages were shown.
+#[derive(Debug, Default)]
+struct PartialKnowledgeSearchNotices {
+    /// The folders are larger than the memory for vectors.
+    over_limit: AtomicBool,
+    /// Other searches were using that memory.
+    memory_in_use: AtomicBool,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -558,7 +566,7 @@ impl ShaleEngine {
             knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
             unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
             knowledge_folders_being_removed: Mutex::new(HashSet::new()),
-            partial_knowledge_search_reported: AtomicBool::new(false),
+            partial_knowledge_search_notices: PartialKnowledgeSearchNotices::default(),
         });
 
         // Background task that samples RSS and frees idle vectors (runs off UI thread).

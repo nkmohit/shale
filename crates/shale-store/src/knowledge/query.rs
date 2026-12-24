@@ -193,7 +193,7 @@ impl Store {
         let fts_limit = (top_k.saturating_mul(8)).clamp(40, 200);
         let vec_limit = (top_k.saturating_mul(6)).clamp(30, 120);
 
-        let (passages, retrieval_mode, vector_coverage) = self.with_read_snapshot(|conn| {
+        let (passages, retrieval_mode, vector_coverage) = self.with_vectors(|conn, turn| {
             let searched_folders = searched_folder_ids(conn, filtered_folders.as_deref())?;
             let semantic_vectors = match &normalized_semantic {
                 Some((model_id, unit_vec)) => {
@@ -201,9 +201,12 @@ impl Store {
                         model_id: (*model_id).to_owned(),
                         dims: unit_vec.len(),
                     };
-                    let vectors = self
-                        .knowledge_vectors
-                        .load(conn, &searched_folders, &kind)?;
+                    let Some(vectors) =
+                        self.knowledge_vectors
+                            .load(conn, &searched_folders, &kind, turn)?
+                    else {
+                        return Ok(None);
+                    };
                     (vectors.rows > 0).then_some((*model_id, unit_vec.as_slice(), vectors))
                 }
                 None => None,
@@ -341,7 +344,7 @@ impl Store {
                         MAX_VECTOR_FALLBACK_SCAN,
                     )?,
                 };
-                coverage = KnowledgeVectorCoverage::new(compared, vectors.rows);
+                coverage = KnowledgeVectorCoverage::new(compared, vectors.rows, vectors.over_limit);
 
                 let missing_rowids: Vec<(i64, f32)> = top_sem_rowids
                     .into_iter()
@@ -362,11 +365,19 @@ impl Store {
                         || fts_order.len() < (top_k.saturating_mul(3)).max(15));
 
                 if need_vector_scan {
-                    let SearchVectors { rows, sets } = self.knowledge_vectors.load(
+                    let Some(SearchVectors {
+                        rows,
+                        sets,
+                        over_limit,
+                    }) = self.knowledge_vectors.load(
                         conn,
                         &searched_folders,
                         &VectorKind::Hashed,
-                    )?;
+                        turn,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
                     let (top_vec_rowids, compared) = match sets {
                         Some(sets) => (best_hashed(&sets, &query_vec, vec_limit), rows),
                         None => scan_vector_candidates(
@@ -377,7 +388,7 @@ impl Store {
                             MAX_VECTOR_FALLBACK_SCAN,
                         )?,
                     };
-                    coverage = KnowledgeVectorCoverage::new(compared, rows);
+                    coverage = KnowledgeVectorCoverage::new(compared, rows, over_limit);
 
                     let missing_rowids: Vec<(i64, f32)> = top_vec_rowids
                         .into_iter()
@@ -451,13 +462,14 @@ impl Store {
                 None => KnowledgeRetrievalMode::LexicalHybrid,
             };
 
-            Ok((passages, mode, coverage))
+            Ok(Some((passages, mode, coverage)))
         })?;
         if !vector_coverage.is_complete() {
             tracing::warn!(
                 compared = vector_coverage.compared,
                 total = vector_coverage.total,
-                "the searched knowledge folders do not fit into memory; only some chunks were compared by similarity"
+                over_limit = vector_coverage.over_limit,
+                "no room in memory for the vectors of the searched knowledge folders; only some chunks were compared by similarity"
             );
         }
 

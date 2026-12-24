@@ -257,7 +257,7 @@ fn test_engine_state_with_store(
         knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
         unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
         knowledge_folders_being_removed: Mutex::new(HashSet::new()),
-        partial_knowledge_search_reported: AtomicBool::new(false),
+        partial_knowledge_search_notices: PartialKnowledgeSearchNotices::default(),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
@@ -2161,18 +2161,71 @@ async fn folder_turned_off_but_not_saved_stays_out_of_retrieval_and_forks() {
 #[tokio::test]
 async fn search_that_compared_only_some_passages_is_reported_once() {
     let (state, mut rx) = test_engine_state();
-    let coverage = |compared| shale_store::KnowledgeVectorCoverage {
+    let coverage = |compared, over_limit| shale_store::KnowledgeVectorCoverage {
         compared,
         total: 130_000,
+        over_limit,
     };
-    state.report_partial_knowledge_search(coverage(130_000));
+    state.report_partial_knowledge_search(coverage(130_000, false));
     assert!(rx.try_recv().is_err());
-    state.report_partial_knowledge_search(coverage(12_000));
-    state.report_partial_knowledge_search(coverage(12_000));
-    let Ok(CoreEvent::Notification { level, message, .. }) = rx.try_recv() else {
+
+    // Folders that would fit are not called too large, and this does not use up
+    // the notice about folders that are.
+    for (over_limit, reason) in [
+        (false, "Other searches were using the memory"),
+        (true, "more than Shale can keep in memory"),
+    ] {
+        state.report_partial_knowledge_search(coverage(12_000, over_limit));
+        state.report_partial_knowledge_search(coverage(12_000, over_limit));
+        let Ok(CoreEvent::Notification { level, message, .. }) = rx.try_recv() else {
+            panic!("the user must be told");
+        };
+        assert_eq!(level, NotificationLevel::Warning);
+        assert!(message.contains(reason), "{message}");
+        assert!(message.contains("130000") && message.contains("among 12000 of"));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn incomplete_knowledge_preview_is_reported() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shale.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open(&path, Arc::clone(&secrets)).expect("store");
+    // One passage more than the scan of SQLite compares.
+    rusqlite::Connection::open(&path)
+        .expect("open")
+        .execute_batch(
+            "BEGIN;
+             INSERT INTO knowledge_folders (id, name, root_path, enabled, chunk_count)
+             VALUES ('big', 'big', 'big', 1, 12001);
+             INSERT INTO knowledge_documents
+                 (id, folder_id, relative_path, content_hash, byte_size, modified_unix, line_count)
+             VALUES ('doc', 'big', 'notes.md', '', 0, 0, 1);
+             WITH RECURSIVE numbers(n) AS (
+                 SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 12001
+             )
+             INSERT INTO knowledge_chunks
+                 (id, folder_id, document_id, relative_path, start_line, end_line, content, vector_blob)
+             SELECT 'chunk-' || n, 'big', 'doc', 'notes.md', 1, 1, 'entry', zeroblob(256)
+             FROM numbers;
+             COMMIT;",
+        )
+        .expect("add passages");
+    let (state, mut rx) = test_engine_state_with_store(store, secrets);
+
+    let preview =
+        || super::knowledge::handle_search_knowledge_preview(&state, "unrelated".into(), vec![], 5);
+    preview().await;
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(CoreEvent::KnowledgePreviewResults { .. })
+    ));
+    state.store.set_knowledge_vector_memory_limit(0);
+    preview().await;
+    let Ok(CoreEvent::Notification { message, .. }) = rx.try_recv() else {
         panic!("the user must be told");
     };
-    assert_eq!(level, NotificationLevel::Warning);
-    assert!(message.contains("130000 passages") && message.contains("12000 of them"));
-    assert!(rx.try_recv().is_err());
+    assert!(message.contains("among 12000 of"), "{message}");
 }

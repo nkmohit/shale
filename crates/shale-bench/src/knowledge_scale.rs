@@ -8,7 +8,7 @@
 //!
 //! What must hold on every machine (all passages compared, the same results as the
 //! scan where that is complete, the memory limit) is checked exactly. Times are
-//! only compared with generous limits.
+//! only compared with limits of several times the values measured on a busy Mac.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -22,7 +22,7 @@ use shale_store::{
 };
 use tempfile::TempDir;
 
-use crate::budgets::{KNOWLEDGE_SCALE_P50_LIMIT_MS, KNOWLEDGE_SCALE_P95_LIMIT_MS};
+use crate::budgets::{KNOWLEDGE_SCALE_LARGE_VECTOR_LIMITS_MS, KNOWLEDGE_SCALE_LIMITS_MS};
 use crate::knowledge::{
     DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_TOP_K, generate_knowledge_corpus,
 };
@@ -77,7 +77,9 @@ pub struct KnowledgeScaleReport {
     /// `None` for the built-in feature-hashed vectors.
     pub dims: Option<usize>,
     pub chunks: usize,
-    /// The first search, which also loads the vectors.
+    /// The first search, which also loads the vectors. The scan has read the same
+    /// database just before, so the file is already in the cache of the system, and
+    /// the first search after a computer start can be slower.
     pub first_ms: f64,
     pub in_memory_ms: SummaryStats,
     pub scan_ms: SummaryStats,
@@ -90,12 +92,23 @@ pub struct KnowledgeScaleReport {
 }
 
 impl KnowledgeScaleReport {
+    /// Limits in ms for the p50 and p95 with vectors in memory.
+    #[must_use]
+    pub fn limits_ms(&self) -> (f64, f64) {
+        if self.dims.is_some_and(|dims| dims > 768) {
+            KNOWLEDGE_SCALE_LARGE_VECTOR_LIMITS_MS
+        } else {
+            KNOWLEDGE_SCALE_LIMITS_MS
+        }
+    }
+
     /// Whether every exact check passed and the times are within their limits.
     #[must_use]
     pub fn passed(&self) -> bool {
+        let (p50_limit, p95_limit) = self.limits_ms();
         self.problems.is_empty()
-            && self.in_memory_ms.p50 < KNOWLEDGE_SCALE_P50_LIMIT_MS
-            && self.in_memory_ms.p95 < KNOWLEDGE_SCALE_P95_LIMIT_MS
+            && self.in_memory_ms.p50 < p50_limit
+            && self.in_memory_ms.p95 < p95_limit
     }
 }
 

@@ -16,11 +16,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::db::Store;
 use crate::error::StoreResult;
 
 use super::embeddings::{
@@ -127,9 +128,15 @@ pub struct KnowledgeVectorMemory {
 pub(super) struct SearchVectors {
     /// Number of matching vectors in the searched folders.
     pub(super) rows: i64,
-    /// One set per folder, or `None` if they do not fit into the memory limit.
+    /// One set per folder, or `None` if there is no room for them.
     pub(super) sets: Option<Vec<Arc<VectorSet>>>,
+    /// Whether the folders need more than the whole memory limit. If `false` while
+    /// `sets` is `None`, other running searches hold the room at the moment.
+    pub(super) over_limit: bool,
 }
+
+/// The right to load vectors, which one search at a time has.
+pub(super) type LoadingTurn<'a> = MutexGuard<'a, ()>;
 
 #[derive(Debug)]
 pub(crate) struct VectorMemory {
@@ -153,15 +160,44 @@ impl Default for VectorMemory {
     }
 }
 
+impl Store {
+    /// Runs `search` in a read snapshot. If it returns `None`, because
+    /// [`VectorMemory::load`] has to wait for another search, its connection is
+    /// given back first, and it runs again once it has the turn to load.
+    ///
+    /// Waiting inside the snapshot would let a few searches occupy every read
+    /// connection, so that nothing else could be read until the loads are done.
+    pub(super) fn with_vectors<'a, T>(
+        &'a self,
+        search: impl Fn(&Connection, &mut Option<LoadingTurn<'a>>) -> StoreResult<Option<T>>,
+    ) -> StoreResult<T> {
+        let mut turn = None;
+        loop {
+            if let Some(found) = self.with_read_snapshot(|conn| search(conn, &mut turn))? {
+                return Ok(found);
+            }
+            // The guard may not be taken twice by one thread.
+            drop(turn.take());
+            turn = Some(lock(&self.knowledge_vectors.loading));
+        }
+    }
+}
+
 impl VectorMemory {
     /// Returns the `kind` vectors of `folder_ids`, reading those that are not in
     /// memory yet. `conn` must be inside a read snapshot.
-    pub(super) fn load(
-        &self,
+    ///
+    /// Never waits. Returns `None` if vectors must be loaded while another search
+    /// has the turn, see [`Store::with_vectors`]. The turn is given up as
+    /// soon as vectors are found, and kept if there are none, because the caller
+    /// may then load another kind.
+    pub(super) fn load<'a>(
+        &'a self,
         conn: &Connection,
         folder_ids: &[String],
         kind: &VectorKind,
-    ) -> StoreResult<SearchVectors> {
+        turn: &mut Option<LoadingTurn<'a>>,
+    ) -> StoreResult<Option<SearchVectors>> {
         let mut folders: Vec<(SetKey, FolderVersion)> = Vec::with_capacity(folder_ids.len());
         for folder_id in folder_ids {
             let version = folder_version(conn, folder_id)?;
@@ -172,8 +208,14 @@ impl VectorMemory {
 
         let mut found = self.current_sets(&folders);
         if found.iter().any(Option::is_none) {
-            let _loading = lock(&self.loading);
-            // Another search may have loaded them while this one waited.
+            if turn.is_none() {
+                *turn = match self.loading.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                    Err(TryLockError::WouldBlock) => return Ok(None),
+                };
+            }
+            // Another search may have loaded them just before.
             found = self.current_sets(&folders);
 
             let mut rows = Vec::with_capacity(folders.len());
@@ -192,9 +234,10 @@ impl VectorMemory {
                 });
             }
             let total_rows = rows.iter().sum();
-            let too_large = SearchVectors {
+            let no_room = |over_limit| SearchVectors {
                 rows: total_rows,
                 sets: None,
+                over_limit,
             };
             let bytes_for = |rows: i64| {
                 usize::try_from(rows)
@@ -208,14 +251,16 @@ impl VectorMemory {
                 .iter()
                 .fold(0_usize, |sum, &rows| sum.saturating_add(bytes_for(rows)));
             if needed > self.limit.load(Ordering::Acquire) {
-                return Ok(too_large);
+                *turn = None;
+                return Ok(Some(no_room(true)));
             }
             for (((key, version), &rows), slot) in folders.iter().zip(&rows).zip(&mut found) {
                 if slot.is_some() {
                     continue;
                 }
                 let Some(reservation) = self.reserve(bytes_for(rows), &folders) else {
-                    return Ok(too_large);
+                    *turn = None;
+                    return Ok(Some(no_room(false)));
                 };
                 let set = Arc::new(read_set(conn, key, *version, rows, reservation)?);
                 let cached = CachedSet {
@@ -228,10 +273,15 @@ impl VectorMemory {
         }
 
         let sets: Vec<Arc<VectorSet>> = found.into_iter().flatten().collect();
-        Ok(SearchVectors {
-            rows: sets.iter().map(|set| set.rows).sum(),
+        let rows = sets.iter().map(|set| set.rows).sum();
+        if rows > 0 {
+            *turn = None;
+        }
+        Ok(Some(SearchVectors {
+            rows,
             sets: Some(sets),
-        })
+            over_limit: false,
+        }))
     }
 
     /// The sets in memory that match the given versions.
@@ -410,7 +460,7 @@ pub(super) fn best_hashed(
 ) -> Vec<(i64, f32)> {
     let mut best: Vec<(i64, f32)> = Vec::new();
     for set in sets {
-        let vectors = set.codes.chunks_exact(EMBEDDING_DIM);
+        let (vectors, _) = set.codes.as_chunks::<EMBEDDING_DIM>();
         for (&seq, vector) in set.seqs.iter().zip(vectors) {
             let similarity = cosine_similarity_quantized(query, vector);
             if similarity >= MIN_VECTOR_SIMILARITY {
@@ -517,7 +567,7 @@ mod tests {
         encode_semantic_vector,
     };
     use super::*;
-    use crate::{MemorySecretStore, Store};
+    use crate::MemorySecretStore;
 
     const DIMS: usize = 100;
     const WORDS: [&str; 12] = [
@@ -643,6 +693,19 @@ mod tests {
             .collect()
     }
 
+    /// Loads while no other search does.
+    fn load_now(
+        store: &Store,
+        conn: &Connection,
+        folders: &[String],
+        kind: &VectorKind,
+    ) -> StoreResult<SearchVectors> {
+        let loaded = store
+            .knowledge_vectors
+            .load(conn, folders, kind, &mut None)?;
+        Ok(loaded.expect("no other search is loading"))
+    }
+
     fn search(
         store: &Store,
         folders: Option<&[String]>,
@@ -695,7 +758,7 @@ mod tests {
                 .with_read_snapshot(|conn| {
                     let searched = searched_folder_ids(conn, folders)?;
                     let load = |kind| {
-                        let loaded = store.knowledge_vectors.load(conn, &searched, &kind)?;
+                        let loaded = load_now(&store, conn, &searched, &kind)?;
                         Ok::<_, crate::StoreError>(loaded.sets.expect("fits"))
                     };
                     for top_n in [1, 36, 120] {
@@ -798,6 +861,7 @@ mod tests {
         let coverage = |compared| KnowledgeVectorCoverage {
             compared,
             total: total as u64,
+            over_limit: compared < total as u64,
         };
         for (text, vector) in queries {
             assert_eq!(found(text, vector), (true, coverage(total as u64)));
@@ -866,7 +930,7 @@ mod tests {
         store
             .with_read_snapshot(|conn| {
                 let memory = &store.knowledge_vectors;
-                let load = |i: usize| memory.load(conn, &ids[i..=i], &kind);
+                let load = |i: usize| load_now(&store, conn, &ids[i..=i], &kind);
                 let first = load(0)?.sets.expect("fits");
                 let second = load(1)?.sets.expect("fits");
                 let set = &first[0];
@@ -874,13 +938,54 @@ mod tests {
                     + set.codes.capacity()
                     + (set.scales.capacity() + set.errors.capacity()) * size_of::<f32>();
                 assert_eq!(allocated + SET_OVERHEAD_BYTES, set_bytes);
-                assert!(load(2)?.sets.is_none());
+                let third = load(2)?;
+                assert!(third.sets.is_none());
+                assert!(!third.over_limit, "it would fit without the other two");
+                let all = load_now(&store, conn, &ids, &kind)?;
+                assert!(all.sets.is_none() && all.over_limit);
                 assert_eq!(memory.usage().used_bytes, 2 * set_bytes);
                 drop((first, second));
                 assert!(load(2)?.sets.is_some());
                 Ok(())
             })
             .expect("load");
+    }
+
+    #[test]
+    fn searches_that_wait_for_vectors_hold_no_read_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_store(Some(&dir.path().join("shale.db")));
+        add_folder(&store, "docs", true);
+        let vector = [1.0, 0.5, -0.5];
+        let chunk = ("first".to_owned(), Some(("model", stored(&vector))));
+        add_chunks(&store, "docs", &[chunk]);
+
+        let loading = lock(&store.knowledge_vectors.loading);
+        std::thread::scope(|scope| {
+            let store = &store;
+            let searches: Vec<_> = (0..store.read_pool_size() * 2)
+                .map(|i| {
+                    // Both kinds of vectors have to be loaded.
+                    let vector = (i % 2 == 0).then_some(vector.as_slice());
+                    let text = if i % 2 == 0 { "unrelated" } else { "firstt" };
+                    scope.spawn(move || search(store, None, text, vector).passages.len())
+                })
+                .collect();
+            // Time to reach the lock. If it is too short, the test still passes.
+            std::thread::sleep(Duration::from_millis(200));
+            let (sender, receiver) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let read = store.with_read_conn(|_| Ok(()));
+                sender.send(read.is_ok()).ok();
+            });
+            let other_read = receiver.recv_timeout(Duration::from_secs(20));
+            // Before any assertion, so that a failure does not leave threads waiting.
+            drop(loading);
+            assert_eq!(other_read, Ok(true), "a read waited for the vectors");
+            for search in searches {
+                assert_eq!(search.join().expect("search"), 1);
+            }
+        });
     }
 
     #[test]

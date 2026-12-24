@@ -232,5 +232,5 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](../crates/shale-be
 | SQLite FTS5 search (100,000 messages) | CI Gate (`shale-bench ci`) | `p50 < 50.0 ms` & `p95 < 100.0 ms` |
 | Loaded working-set RSS (50 chats × 500 messages) | CI Gate (`shale-bench ci`) | `< 250 MiB` |
 | Knowledge base hybrid search (1,000 docs) | CI Gate (`shale-bench ci`) | `p50 < 200.0 ms` & `p95 < 250.0 ms` |
-| Knowledge base vector search (10,000 and 50,000 chunks) | CI Gate (`shale-bench knowledge-scale`) | `p50 < 200.0 ms` & `p95 < 500.0 ms`, all chunks compared, `<= 96 MiB` of vectors |
+| Knowledge base vector search (10,000 and 50,000 chunks) | CI Gate (`shale-bench knowledge-scale`) | `p50 < 200.0 ms` & `p95 < 500.0 ms` up to 768 dimensions (`p50 < 500.0 ms` & `p95 < 1000.0 ms` above; CI runs 768), all chunks compared, `<= 96 MiB` of vectors |
 | Release download size (`target/release/shale`) | CI Gate (`shale-bench ci`) | `< 30 MB` gzip-9 (`< 60 MB` raw) with headroom tracking |

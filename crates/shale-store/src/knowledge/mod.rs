@@ -331,18 +331,24 @@ pub struct KnowledgeVectorCoverage {
     pub compared: u64,
     /// Vectors stored for the searched folders.
     pub total: u64,
+    /// Why some chunks were left out: `true` if the folders need more memory than
+    /// Shale may use for vectors, `false` if other searches were using it at that
+    /// moment. Always `false` if all were compared.
+    #[serde(default)]
+    pub over_limit: bool,
 }
 
 impl KnowledgeVectorCoverage {
-    fn new(compared: i64, total: i64) -> Self {
+    fn new(compared: i64, total: i64, over_limit: bool) -> Self {
         Self {
             compared: u64::try_from(compared).unwrap_or(0),
             total: u64::try_from(total).unwrap_or(0),
+            over_limit: over_limit && compared < total,
         }
     }
 
-    /// `false` if the folders need more memory than
-    /// [`Store::knowledge_vector_memory`] may use, and some chunks were left out.
+    /// `false` if there was no room in memory for the vectors of the folders, and
+    /// some chunks were left out.
     #[must_use]
     pub const fn is_complete(self) -> bool {
         self.compared >= self.total

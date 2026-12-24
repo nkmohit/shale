@@ -62,7 +62,7 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](crates/shale-bench
 | Conversation tree branch switch (depth 1,000) | `p50 < 1.0 ms` (`O(depth)`) |
 | Loaded working-set RSS (50 chats × 500 messages) | < 250 MiB |
 | Knowledge base hybrid search (1,000 docs) | `p50 < 200.0 ms` & `p95 < 250.0 ms` |
-| Knowledge base vector search (10,000 and 50,000 chunks) | `p50 < 200.0 ms` & `p95 < 500.0 ms`, `<= 96 MiB` of vectors |
+| Knowledge base vector search (10,000 and 50,000 chunks) | `p50 < 200.0 ms` & `p95 < 500.0 ms` up to 768 dimensions (`p50 < 500.0 ms` & `p95 < 1000.0 ms` above), `<= 96 MiB` of vectors |
 | Release download size (gzip-9 stripped binary) | < 30 MB compressed (< 60 MB raw) with headroom tracking |
 
 ## Build, Lint & Test Commands

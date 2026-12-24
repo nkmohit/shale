@@ -558,6 +558,7 @@ pub(super) async fn handle_search_knowledge_preview(
     .await
     {
         Ok(Ok((res, folder_names))) => {
+            state.report_partial_knowledge_search(res.vector_coverage);
             let hits = res
                 .passages
                 .into_iter()
@@ -681,26 +682,35 @@ impl EngineState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Tells the user, once per start, that the folders of a chat are too large to
-    /// compare every passage with the message.
+    /// Tells the user that a search could not compare every passage, once per start
+    /// for each of the two reasons.
     pub(super) fn report_partial_knowledge_search(
         &self,
         coverage: shale_store::KnowledgeVectorCoverage,
     ) {
-        if coverage.is_complete()
-            || self
-                .partial_knowledge_search_reported
-                .swap(true, Ordering::Relaxed)
-        {
+        let notices = &self.partial_knowledge_search_notices;
+        let shown = if coverage.over_limit {
+            &notices.over_limit
+        } else {
+            &notices.memory_in_use
+        };
+        if coverage.is_complete() || shown.swap(true, Ordering::Relaxed) {
             return;
         }
+        let (compared, total) = (coverage.compared, coverage.total);
+        let message = if coverage.over_limit {
+            format!(
+                "The searched knowledge folders have {total} passages, more than Shale can keep in memory. Passages that share no word with the search were only looked for among {compared} of them. To search all of them, turn off folders that you do not need."
+            )
+        } else {
+            format!(
+                "Other searches were using the memory for knowledge folders. Passages that share no word with this search were only looked for among {compared} of {total}. The next search can look at all of them again."
+            )
+        };
         self.notify(
             NotificationLevel::Warning,
             "Not All Passages Were Compared",
-            format!(
-                "The knowledge folders that are on in this chat have {} passages, more than Shale can keep in memory. Passages that share no word with your message were only looked for among {} of them. To search all of them, turn off folders that this chat does not need.",
-                coverage.total, coverage.compared
-            ),
+            message,
         );
     }
 
