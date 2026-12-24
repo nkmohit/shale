@@ -85,7 +85,7 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
                      request_count = CASE WHEN json_valid(m.tool_calls_json) AND json_array_length(m.tool_calls_json) > 0
                           THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
                                 FROM json_each(m.tool_calls_json) call)
-                               + 1 + (m.status = 'complete')
+                               + 1 + (m.status IN ('complete', 'ended_early'))
                           ELSE 1 END
                  FROM messages m
                  WHERE m.id = ?1 AND usage_ledger.id = m.usage_ledger_id",
@@ -105,7 +105,7 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
                      CASE WHEN json_valid(tool_calls_json) AND json_array_length(tool_calls_json) > 0
                           THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
                                 FROM json_each(tool_calls_json) call)
-                               + 1 + (status = 'complete')
+                               + 1 + (status IN ('complete', 'ended_early'))
                           ELSE 1 END
                  FROM messages WHERE id = ?1",
             )?

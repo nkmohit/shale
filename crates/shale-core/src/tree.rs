@@ -518,7 +518,11 @@ impl Message {
             .iter()
             .map(|call| call.round_index.unwrap_or(0))
             .max();
-        let requests = turn_request_count(last_tool_round, self.status == MessageStatus::Complete);
+        let answered = matches!(
+            self.status,
+            MessageStatus::Complete | MessageStatus::EndedEarly(_)
+        );
+        let requests = turn_request_count(last_tool_round, answered);
         let priced_at = self.created_at.min(Utc::now());
         crate::provider::pricing_for_model_at(provider, model_id, priced_at)
             .map(|pricing| pricing.estimate_turn_cost_usd(usage, requests))
@@ -528,13 +532,13 @@ impl Message {
 /// Number of model requests whose usage is summed on an assistant message.
 ///
 /// `last_tool_round` is the highest zero-based tool round on the message, if it called
-/// tools. A completed turn made one more request, for the answer after the last tool
-/// results. A turn that stopped early did not, or stopped before that request
-/// reported its usage.
+/// tools. An answered turn, also one that the provider ended early, made one more request,
+/// for the answer after the last tool results. A cancelled or failed turn did not, or
+/// stopped before that request reported its usage.
 #[must_use]
-pub fn turn_request_count(last_tool_round: Option<u32>, completed: bool) -> u64 {
+pub fn turn_request_count(last_tool_round: Option<u32>, answered: bool) -> u64 {
     match last_tool_round {
-        Some(round) => u64::from(round) + 1 + u64::from(completed),
+        Some(round) => u64::from(round) + 1 + u64::from(answered),
         None => 1,
     }
 }
