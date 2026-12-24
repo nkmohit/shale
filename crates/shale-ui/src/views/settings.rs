@@ -5038,6 +5038,7 @@ impl ShaleRootView {
                             .child(
                                 Switch::new("general-system-notifications")
                                     .small()
+                                    .accessibility_label("System notifications")
                                     .checked(self.state.system_notifications)
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.state.system_notifications = *checked;

@@ -895,7 +895,7 @@ fn sidebar_search_without_matches_shows_empty_state_and_clear_restores_list(
         window.render_frame(cx);
         assert_eq!(
             window.find("sidebar-thread-0").label(),
-            Some("zzqx in a folder")
+            Some("zzqx in a folder, Reply running")
         );
         assert!(window.try_find("sidebar-no-matches").is_none());
     })

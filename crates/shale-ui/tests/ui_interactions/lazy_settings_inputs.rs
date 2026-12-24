@@ -227,6 +227,8 @@ fn typed_budget_and_theme_survive_render_and_are_saved(cx: &mut TestAppContext) 
         window.click("apply-zed-theme-btn", cx);
     })
     .unwrap();
+    // The pasted theme is parsed in the background.
+    cx.run_until_parked();
 
     let commands = commands.lock().unwrap();
     assert!(commands.iter().any(|c| matches!(
