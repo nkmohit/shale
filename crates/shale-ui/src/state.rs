@@ -9320,7 +9320,8 @@ impl ShaleUiState {
         }
         // Models of these kinds are the same on every card. Other cards are different servers.
         let is_hosted_kind = !kind.is_local() && kind != ProviderKind::OpenAiCompatible;
-        self.card_for_model(kind, model_id)
+        // The message does not name its card, so it must not become a named request to a hosted one.
+        self.card_for_unnamed_model(kind, model_id)
             .map(|card| card.id)
             .or(active.filter(|_| is_hosted_kind))
     }
