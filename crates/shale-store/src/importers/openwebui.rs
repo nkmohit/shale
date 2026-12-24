@@ -5,10 +5,14 @@ use shale_core::Role;
 
 use crate::error::{StoreError, StoreResult};
 
+use super::attachments::{
+    listed_media, media_attachments, placeholder_if_empty, split_media_parts,
+};
 use super::common::{
     ParsedBody, ParsedConversation, ParsedGraphNode, ParsedMessage, extract_content_and_reasoning,
     extract_model_name, extract_str, infer_provider, parse_role, parse_timestamp,
 };
+use super::reasoning::separate_inline_reasoning;
 use super::types::ImportReport;
 
 pub(super) fn parse_open_webui(
@@ -60,6 +64,7 @@ pub(super) fn parse_open_webui(
             && let Some(msg_map) = history.get("messages").and_then(Value::as_object)
             && !msg_map.is_empty()
         {
+            let warnings = unread_reasoning_warning(msg_map.values());
             let active_leaf = extract_str(history, &["currentId", "current_id"]);
             let mut nodes = Vec::with_capacity(msg_map.len());
             for (map_key, mval) in msg_map {
@@ -99,7 +104,7 @@ pub(super) fn parse_open_webui(
                     nodes,
                     active_leaf_source_id: active_leaf,
                 },
-                warnings: Vec::new(),
+                warnings,
             });
             continue;
         }
@@ -122,7 +127,7 @@ pub(super) fn parse_open_webui(
                 created_at,
                 updated_at,
                 body: ParsedBody::Linear(linear),
-                warnings: Vec::new(),
+                warnings: unread_reasoning_warning(raw_msgs),
             });
         } else {
             report.skipped += 1;
@@ -131,6 +136,26 @@ pub(super) fn parse_open_webui(
     }
 
     Ok(out)
+}
+
+/// Newer releases keep the steps of an answer, reasoning included, in an `output` list
+/// next to the text. Shale reads only the text, so it says how much it left out.
+fn unread_reasoning_warning<'a>(messages: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
+    let count = messages
+        .into_iter()
+        .filter_map(|message| message.get("output").and_then(Value::as_array))
+        .filter(|output| {
+            output
+                .iter()
+                .any(|step| step.get("type").and_then(Value::as_str) == Some("reasoning"))
+        })
+        .count();
+    if count == 0 {
+        return Vec::new();
+    }
+    vec![format!(
+        "{count} answer(s) imported without the reasoning that the export keeps separately"
+    )]
 }
 
 fn parse_open_webui_message(
@@ -146,10 +171,20 @@ fn parse_open_webui_message(
         return None;
     };
 
-    let (content, mut reasoning) = extract_content_and_reasoning(mobj.get("content"));
+    let (text_parts, mut media) = split_media_parts(mobj.get("content"));
+    let (content, mut reasoning) = extract_content_and_reasoning(text_parts.as_deref());
     if reasoning.is_none() {
         reasoning = extract_str(mobj, &["reasoning", "reasoning_content", "thinking"]);
     }
+    let (content, reasoning) = separate_inline_reasoning(role, content, reasoning);
+
+    let source_id = extract_str(mobj, &["id"]);
+    media.extend(listed_media(mobj, &["files"]));
+    let attachments = media_attachments(
+        "openwebui",
+        source_id.as_deref().unwrap_or(&content),
+        &media,
+    );
 
     let model_id = if role == Role::Assistant {
         extract_model_name(mobj.get("model"))
@@ -166,13 +201,13 @@ fn parse_open_webui_message(
     );
 
     Some(ParsedMessage {
-        source_id: extract_str(mobj, &["id"]),
+        source_id,
         role,
-        content,
+        content: placeholder_if_empty(content, &attachments),
         reasoning,
         model_id,
         provider_id,
         created_at,
-        attachments: Vec::new(),
+        attachments,
     })
 }

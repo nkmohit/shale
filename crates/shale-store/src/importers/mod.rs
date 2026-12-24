@@ -5,7 +5,8 @@
 //! * **ChatGPT** (`conversations.json` and sharded `conversations-NNN.json` directories)
 //! * **Claude** (`conversations.json` with `chat_messages` arrays)
 //! * **Cherry Studio** (`indexedDB` backup JSON and flat `topics`/`conversations` exports)
-//! * **Chatbox** (`chat-sessions` JSON exports; settings/secrets are never read)
+//! * **Chatbox** (V1 JSON, V2 and V3 backups as ZIP or extracted folder, and older
+//!   `chat-sessions` JSON; settings/secrets are never read)
 //! * **Open WebUI** (chat exports, preserving branching trees in `chat.history.messages`)
 //! * **Shale native JSON** (lossless round-trip of [`crate::export_conversation_json`])
 //! * **Markdown** (`# Title` with `## User` / `## Assistant` or `**User:**` / `**Assistant:**` turns)
@@ -21,6 +22,7 @@
 //! [`crate::import_chatgpt`], which bounds and commits each conversation
 //! separately instead of buffering the whole archive.
 
+mod attachments;
 mod chatbox;
 mod cherry;
 mod claude;
@@ -31,12 +33,14 @@ mod markdown;
 mod materialize;
 mod openwebui;
 mod persist;
+mod reasoning;
 mod shale;
 mod types;
+mod zip;
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,10 +53,13 @@ use crate::import_chatgpt::{
     skip_bom_and_whitespace, stream_export_files,
 };
 
-use chatbox::parse_chatbox;
+use chatbox::{SessionLayout, parse_chatbox, parse_chatbox_session_file};
 use cherry::parse_cherry_studio;
 use claude::parse_claude;
-use common::{JsonLimits, check_json_depth, check_json_limits, strip_utf8_bom, trim_leading_ws};
+use common::{
+    JsonLimits, ParsedConversation, check_json_depth, check_json_limits, strip_utf8_bom,
+    trim_leading_ws,
+};
 use jsonl::parse_jsonl;
 use markdown::parse_markdown;
 pub(crate) use markdown::update_fence_state;
@@ -61,6 +68,7 @@ use openwebui::parse_open_webui;
 pub(crate) use persist::quoted_title;
 use persist::{PersistNotes, persist_tree_tx, shortened};
 use shale::parse_shale_json;
+use zip::{EntryError, ZipReader, has_zip_signature};
 
 pub use detect::detect_import_format;
 pub use types::{
@@ -198,6 +206,25 @@ fn import_path(
 
     let meta = std::fs::metadata(path)?;
     if meta.is_dir() {
+        if !has_chatgpt_shards(path)? {
+            let sessions = chatbox_session_files(path)?;
+            if sessions.is_empty() {
+                return Err(StoreError::Import(format!(
+                    "no conversations*.json or Chatbox session files found in {}",
+                    path.display()
+                )));
+            }
+            return import_chatbox_sessions(
+                store,
+                sessions,
+                |path, remaining| {
+                    let file = File::open(path).map_err(StoreError::from)?;
+                    Ok(read_bounded(file, remaining)?)
+                },
+                &options,
+                cancel,
+            );
+        }
         if options.allows_chatgpt_streaming() {
             let files = collect_input_files(path)?;
             let format = match options.format_override {
@@ -209,15 +236,18 @@ fn import_path(
         }
         return import_directory(store, path, &options, max_bytes, max_depth, max_messages);
     }
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-    {
-        return Err(StoreError::Import(
-            "zip archives are not read directly; extract the archive and import the JSON, \
-             Markdown, or JSONL file"
-                .to_owned(),
-        ));
+    if meta.is_file() {
+        let mut file = File::open(path)?;
+        let mut signature = Vec::with_capacity(4);
+        file.by_ref().take(4).read_to_end(&mut signature)?;
+        let has_zip_extension = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if has_zip_extension || has_zip_signature(&signature) {
+            // Read from the file directly: only session entries count towards the byte
+            // limit, so bundled images do not make a backup too large.
+            return import_zip(store, file, &options, cancel);
+        }
     }
     // The size limit protects the whole-file parsers below, so classify the file
     // first and let ChatGPT exports of any size take the streaming importer.
@@ -517,6 +547,10 @@ fn import_bytes(
     max_depth: usize,
     max_messages: usize,
 ) -> StoreResult<ImportReport> {
+    if has_zip_signature(&raw_bytes) {
+        let archive = Cursor::new(raw_bytes);
+        return import_zip(store, archive, options, &AtomicBool::new(false));
+    }
     let bytes = strip_utf8_bom(&raw_bytes);
     if trim_leading_ws(bytes).is_empty() {
         return Err(StoreError::Import("import input is empty".to_owned()));
@@ -539,16 +573,11 @@ fn import_bytes(
 
     if format == ImportSourceFormat::ShaleJson {
         check_json_limits(bytes, &JsonLimits::shale_json(max_depth)).map_err(StoreError::Import)?;
-    } else if matches!(
-        format,
-        ImportSourceFormat::ChatGpt
-            | ImportSourceFormat::Claude
-            | ImportSourceFormat::CherryStudio
-            | ImportSourceFormat::Chatbox
-            | ImportSourceFormat::OpenWebUi
-            | ImportSourceFormat::Jsonl
-    ) {
+    } else if format == ImportSourceFormat::ChatGpt {
+        // Its importer bounds the values of each conversation.
         check_json_depth(bytes, max_depth)?;
+    } else if format != ImportSourceFormat::Markdown {
+        check_json_limits(bytes, &JsonLimits::other_apps(max_depth)).map_err(StoreError::Import)?;
     }
 
     if format == ImportSourceFormat::ChatGpt {
@@ -595,19 +624,278 @@ fn import_bytes(
     // while they are saved.
     drop(raw_bytes);
 
+    persist_parsed_conversations(store, parsed_conversations, options, max_messages, report)
+}
+
+/// Whether `dir` directly holds at least one shard of a ChatGPT export.
+fn has_chatgpt_shards(dir: &Path) -> StoreResult<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with("conversations") && n.ends_with(".json"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// One session of a Chatbox backup.
+struct ChatboxSession {
+    /// File or folder name, which stands in for a missing session ID.
+    name: String,
+    layout: SessionLayout,
+}
+
+impl ChatboxSession {
+    /// Recognizes `sessions/<id>.jsonl` (V3) and `sessions/<path>/session.json` (V2),
+    /// possibly inside a wrapping folder.
+    fn from_path(path: &str) -> Option<Self> {
+        let (folder, file_name) = path.rsplit_once('/')?;
+        // Archives made with Finder hold a `._` companion for every file.
+        if file_name.starts_with("._") || path.split('/').any(|part| part == "__MACOSX") {
+            return None;
+        }
+        if file_name == "session.json" {
+            let start = folder.find("sessions/")?;
+            let is_whole_folder_name = start == 0 || folder[..start].ends_with('/');
+            return is_whole_folder_name.then(|| Self {
+                name: folder[start + "sessions/".len()..].to_owned(),
+                layout: SessionLayout::Whole,
+            });
+        }
+        let (stem, extension) = file_name.rsplit_once('.')?;
+        (folder.rsplit('/').next() == Some("sessions")
+            && extension.eq_ignore_ascii_case("jsonl")
+            && !stem.is_empty())
+        .then(|| Self {
+            name: stem.to_owned(),
+            layout: SessionLayout::Rows,
+        })
+    }
+}
+
+/// Finds the session files of an extracted Chatbox backup or of its `sessions` folder.
+///
+/// Nothing else in the backup is opened, in particular not `settings.json`. Symlinks
+/// are ignored because an untrusted archive can point them at unrelated files.
+fn chatbox_session_files(dir: &Path) -> StoreResult<Vec<(ChatboxSession, PathBuf)>> {
+    /// Folder levels searched below `sessions`.
+    const MAX_LEVELS: usize = 4;
+    const MAX_FILES: usize = 20_000;
+
+    let is_real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let nested = dir.join("sessions");
+    let sessions_dir = if is_real_dir(&nested) {
+        nested
+    } else if dir.file_name().is_some_and(|name| name == "sessions") {
+        dir.to_path_buf()
+    } else {
+        return Ok(Vec::new());
+    };
+
+    let mut found = Vec::new();
+    let mut folders = vec![(sessions_dir, "sessions".to_owned(), 0)];
+    while let Some((folder, folder_name, level)) = folders.pop() {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let relative = format!("{folder_name}/{name}");
+            if kind.is_dir() && level < MAX_LEVELS {
+                folders.push((entry.path(), relative, level + 1));
+            } else if kind.is_file()
+                && let Some(session) = ChatboxSession::from_path(&relative)
+            {
+                found.push((session, entry.path()));
+            }
+            if found.len() + folders.len() > MAX_FILES {
+                return Err(StoreError::Import(format!(
+                    "the folder has more than the maximum of {MAX_FILES} Chatbox sessions"
+                )));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(found)
+}
+
+/// Whether an archive entry may be a whole-export JSON file, as used by V1.
+///
+/// Files that can hold settings or credentials are excluded by name, so they are
+/// never decompressed.
+fn is_chatbox_json_candidate(entry_name: &str) -> bool {
+    let lower = entry_name.to_ascii_lowercase();
+    lower.ends_with(".json")
+        && !lower.starts_with("._")
+        && !lower.contains('/')
+        && !["setting", "config", "credential", "secret", "key", "token"]
+            .iter()
+            .any(|word| lower.contains(word))
+}
+
+/// Imports a Chatbox backup archive without extracting it to disk.
+fn import_zip<R: Read + Seek>(
+    store: &Store,
+    archive: R,
+    options: &ImportOptions,
+    cancel: &AtomicBool,
+) -> StoreResult<ImportReport> {
+    let (mut zip, mut entries) = ZipReader::open(archive)?;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let is_allowed_format = options
+        .format_override
+        .is_none_or(|format| format == ImportSourceFormat::Chatbox);
+    if is_allowed_format {
+        let sessions: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| Some((ChatboxSession::from_path(&entry.name)?, entry)))
+            .collect();
+        if !sessions.is_empty() {
+            return import_chatbox_sessions(
+                store,
+                sessions,
+                |entry, remaining| zip.read_entry(entry, remaining),
+                options,
+                cancel,
+            );
+        }
+
+        let mut remaining = options.effective_max_bytes();
+        let mut damaged = Vec::new();
+        for entry in entries
+            .iter()
+            .filter(|entry| is_chatbox_json_candidate(&entry.name))
+        {
+            let bytes = match zip.read_entry(entry, remaining) {
+                Ok(bytes) => bytes,
+                Err(EntryError::Fatal(err)) => return Err(err),
+                Err(EntryError::Damaged { reason, bytes_read }) => {
+                    remaining = remaining.saturating_sub(bytes_read);
+                    damaged.push(format!("{:?}: {reason}", shortened(&entry.name)));
+                    continue;
+                }
+            };
+            remaining -= bytes.len();
+            if matches!(
+                detect_import_format(&bytes),
+                Ok(ImportSourceFormat::Chatbox)
+            ) {
+                let mut report = import_bytes(
+                    store,
+                    Cow::Owned(bytes),
+                    options,
+                    options.effective_max_depth(),
+                    options.effective_max_messages(),
+                )?;
+                for file in damaged {
+                    report.push_warning(format!("skipped file {file}"));
+                }
+                return Ok(report);
+            }
+        }
+        if let Some(file) = damaged.first() {
+            return Err(StoreError::Import(format!(
+                "cannot read zip archive: file {file}"
+            )));
+        }
+    }
+    Err(StoreError::Import(
+        "zip archive contains no Chatbox sessions; for other apps, extract the archive and import \
+         the JSON, Markdown, or JSONL file"
+            .to_owned(),
+    ))
+}
+
+/// Imports the session files of a Chatbox backup.
+///
+/// `read` loads one source and must fail when it exceeds the given number of bytes. A
+/// source that it reports as damaged is skipped and named.
+/// Nothing is saved when `cancel` is set before all files are read.
+fn import_chatbox_sessions<S>(
+    store: &Store,
+    sessions: Vec<(ChatboxSession, S)>,
+    mut read: impl FnMut(S, usize) -> Result<Vec<u8>, EntryError>,
+    options: &ImportOptions,
+    cancel: &AtomicBool,
+) -> StoreResult<ImportReport> {
+    let mut report = ImportReport::new(ImportSourceFormat::Chatbox);
+    if let Some(format) = options.format_override
+        && format != ImportSourceFormat::Chatbox
+    {
+        return Err(StoreError::Import(format!(
+            "found Chatbox session files, but the import format is set to {format}"
+        )));
+    }
+
+    let limits = JsonLimits::other_apps(options.effective_max_depth());
+    let mut remaining = options.effective_max_bytes();
+    let mut conversations = Vec::new();
+    for (session, source) in sessions {
+        if cancel.load(Ordering::Acquire) {
+            report.cancelled = true;
+            return Ok(report);
+        }
+        // One damaged session must not block the others.
+        let bytes = match read(source, remaining) {
+            Ok(bytes) => bytes,
+            Err(EntryError::Fatal(err)) => return Err(err),
+            Err(EntryError::Damaged { reason, bytes_read }) => {
+                remaining = remaining.saturating_sub(bytes_read);
+                report.skipped += 1;
+                report.push_warning(format!(
+                    "skipped Chatbox session {:?}: {reason}",
+                    shortened(&session.name)
+                ));
+                continue;
+            }
+        };
+        remaining = remaining.saturating_sub(bytes.len());
+        let Ok(text) = std::str::from_utf8(strip_utf8_bom(&bytes)) else {
+            report.skipped += 1;
+            report.push_warning(format!(
+                "skipped Chatbox session {:?}: not valid UTF-8",
+                shortened(&session.name)
+            ));
+            continue;
+        };
+        conversations.extend(parse_chatbox_session_file(
+            &session.name,
+            session.layout,
+            text,
+            &limits,
+            &mut report,
+        ));
+    }
+    let max_messages = options.effective_max_messages();
+    persist_parsed_conversations(store, conversations, options, max_messages, report)
+}
+
+fn persist_parsed_conversations(
+    store: &Store,
+    parsed_conversations: Vec<ParsedConversation>,
+    options: &ImportOptions,
+    max_messages: usize,
+    mut report: ImportReport,
+) -> StoreResult<ImportReport> {
+    let format = report.format;
     let mut trees: Vec<(ConversationTree, Vec<String>)> =
         Vec::with_capacity(parsed_conversations.len());
     let mut cumulative_messages: usize = 0;
 
     for mut parsed in parsed_conversations {
-        let warnings = std::mem::take(&mut parsed.warnings);
+        let mut warnings = std::mem::take(&mut parsed.warnings);
         // Both come from the file, which can hold any length.
         let exported_name = format!(
             "{} (id {})",
             quoted_title(parsed.title.as_deref().unwrap_or("Untitled")),
             shortened(parsed.source_id.as_deref().unwrap_or("unknown"))
         );
-        let tree = match materialize_conversation(format, parsed, &mut report) {
+        let tree = match materialize_conversation(format, parsed, &exported_name, &mut report) {
             Some(tree) => tree,
             None => {
                 report.skipped += 1;
@@ -626,6 +914,7 @@ fn import_bytes(
                 "import exceeds maximum allowed message count of {max_messages}"
             )));
         }
+        warnings.extend(omitted_files_warning(format, &tree));
         trees.push((tree, warnings));
     }
 
@@ -673,6 +962,26 @@ fn import_bytes(
     }
 
     Ok(report)
+}
+
+/// Says how many attachments of a chat from another app arrive without their contents.
+/// The ChatGPT and Claude importers have remarks of their own.
+fn omitted_files_warning(format: ImportSourceFormat, tree: &ConversationTree) -> Option<String> {
+    if !matches!(
+        format,
+        ImportSourceFormat::OpenWebUi
+            | ImportSourceFormat::CherryStudio
+            | ImportSourceFormat::Chatbox
+    ) {
+        return None;
+    }
+    let omitted: usize = tree
+        .all_messages()
+        .map(|message| message.attachments.len())
+        .sum();
+    (omitted > 0).then(|| {
+        format!("{omitted} file(s) or image(s) imported by name only, without their contents")
+    })
 }
 
 #[cfg(test)]

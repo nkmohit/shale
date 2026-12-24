@@ -11,6 +11,7 @@ use super::common::{
     ParsedBody, ParsedConversation, ParsedMessage, extract_content_and_reasoning,
     extract_model_name, extract_str, infer_provider, parse_role, parse_timestamp,
 };
+use super::reasoning::separate_inline_reasoning;
 use super::types::ImportReport;
 
 pub(super) fn parse_jsonl(
@@ -162,6 +163,7 @@ fn parse_jsonl_message(
     if reasoning.is_none() {
         reasoning = extract_str(obj, &["reasoning", "reasoning_content", "thinking"]);
     }
+    let (content, reasoning) = separate_inline_reasoning(role, content, reasoning);
     if content.trim().is_empty() {
         report.push_warning("skipped JSONL message with empty content");
         return None;

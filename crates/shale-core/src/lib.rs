@@ -33,6 +33,7 @@ pub mod text;
 pub mod text_encoding;
 pub mod theme;
 pub mod theme_contrast;
+pub mod think;
 pub mod throughput;
 pub mod tokens;
 pub mod tree;
@@ -155,6 +156,7 @@ pub use theme::{
     contrasting_accent_foreground, import_zed_theme_json, import_zed_themes, is_builtin_theme_name,
 };
 pub use theme_contrast::ThemeContrastReport;
+pub use think::{ThinkSegment, ThinkTagSplitter};
 pub use throughput::{GenerationMeter, GenerationSample, MIN_GENERATION_WINDOW_MS};
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,

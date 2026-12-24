@@ -62,7 +62,8 @@ pub enum ImportSourceFormat {
     Claude,
     /// Cherry Studio IndexedDB backup or flat topics/conversations export.
     CherryStudio,
-    /// Chatbox `chat-sessions` JSON export.
+    /// Chatbox V1 JSON, V2 or V3 backup (ZIP or extracted folder), or legacy
+    /// `chat-sessions` JSON export.
     Chatbox,
     /// Open WebUI JSON export (with optional branching `chat.history.messages`).
     OpenWebUi,
@@ -276,7 +277,8 @@ impl ImportReport {
 
 /// Flexible input source accepted by [`crate::Store::import_auto`] and [`super::import_auto`].
 pub enum ImportInput<'a> {
-    /// A filesystem path to an export file (or a directory of sharded ChatGPT JSON files).
+    /// A filesystem path to an export file (or a directory of sharded ChatGPT JSON
+    /// files or Chatbox session files).
     Path(&'a Path),
     /// An in-memory byte slice.
     Bytes(&'a [u8]),
