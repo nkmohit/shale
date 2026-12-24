@@ -6,13 +6,13 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
     ConversationId, Message, MessageId, MessageStatus, ProviderKind, ResponseLatency, Role,
-    TokenUsage, ToolCallRecord,
+    TokenUsage, ToolCallRecord, UsageRecord,
 };
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
-use super::usage_ledger::{mark_message_usage_counted_tx, sync_message_usage_tx};
+use super::usage_ledger::{insert_entry, mark_message_usage_counted_tx, sync_message_usage_tx};
 use super::{
     bump_updated_at, enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json,
     parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros, validate_parent_in_conversation,
@@ -195,6 +195,43 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
     Ok(())
 }
 
+/// Overwrites the mutable fields of a message row without touching the usage ledger.
+fn write_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
+        usage_columns(m.usage.as_ref());
+    let n = conn
+        .prepare_cached(
+            "UPDATE messages SET content = ?2, reasoning = ?3, model_id = ?4, provider_id = ?5,
+                         attachments_json = ?6, tool_calls_json = ?7, usage_json = ?8,
+                         latency_json = ?9, status_json = ?10, status = ?11,
+                         usage_input_tokens = ?12, usage_output_tokens = ?13,
+                         usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
+                         usage_cache_creation_tokens = ?16, reasoning_origin = ?17
+                     WHERE id = ?1",
+        )?
+        .execute(params![
+            m.id.to_string(),
+            m.content,
+            m.reasoning,
+            m.model_id,
+            m.provider_id.as_ref().map(enum_to_string).transpose()?,
+            serde_json::to_string(&m.attachments)?,
+            serde_json::to_string(&m.tool_calls)?,
+            opt_to_json(&m.usage)?,
+            opt_to_json(&m.latency)?,
+            serde_json::to_string(&m.status)?,
+            message_status_kind(&m.status),
+            in_tok,
+            out_tok,
+            reason_tok,
+            cache_tok,
+            cache_create_tok,
+            m.reasoning_origin,
+        ])?;
+    expect_one(n, "message", m.id)?;
+    Ok(())
+}
+
 /// Messages.
 impl Store {
     /// Inserts one message, marks the conversation as active now, and returns its new
@@ -255,40 +292,28 @@ impl Store {
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
         self.with_tx(|conn| {
-            let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
-                usage_columns(m.usage.as_ref());
-            let n = conn
-                .prepare_cached(
-                    "UPDATE messages SET content = ?2, reasoning = ?3, model_id = ?4, provider_id = ?5,
-                         attachments_json = ?6, tool_calls_json = ?7, usage_json = ?8,
-                         latency_json = ?9, status_json = ?10, status = ?11,
-                         usage_input_tokens = ?12, usage_output_tokens = ?13,
-                         usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
-                         usage_cache_creation_tokens = ?16, reasoning_origin = ?17
-                     WHERE id = ?1",
-                )?
-                .execute(params![
-                    m.id.to_string(),
-                    m.content,
-                    m.reasoning,
-                    m.model_id,
-                    m.provider_id.as_ref().map(enum_to_string).transpose()?,
-                    serde_json::to_string(&m.attachments)?,
-                    serde_json::to_string(&m.tool_calls)?,
-                    opt_to_json(&m.usage)?,
-                    opt_to_json(&m.latency)?,
-                    serde_json::to_string(&m.status)?,
-                    message_status_kind(&m.status),
-                    in_tok,
-                    out_tok,
-                    reason_tok,
-                    cache_tok,
-                    cache_create_tok,
-                    m.reasoning_origin,
-                ])?;
-            expect_one(n, "message", m.id)?;
+            write_message_tx(conn, m)?;
             if m.usage.is_some() {
                 sync_message_usage_tx(conn, m.id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Like [`Store::update_message`], for a run that continued a reply whose earlier usage
+    /// is already counted. `m.usage` is the sum of both parts, so only `added` goes into the
+    /// usage ledger, as an entry of its own with its own date.
+    pub fn update_continued_message(
+        &self,
+        m: &Message,
+        added: Option<&UsageRecord>,
+    ) -> StoreResult<()> {
+        self.with_tx(|conn| {
+            write_message_tx(conn, m)?;
+            if let Some(added) = added {
+                insert_entry(conn, added)?;
+                // Later saves must not raise the first entry to the sum.
+                mark_message_usage_counted_tx(conn, m.id)?;
             }
             Ok(())
         })

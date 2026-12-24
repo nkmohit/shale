@@ -82,6 +82,11 @@ impl TurnMeter {
         self.first_token_ms.is_some()
     }
 
+    /// Output tokens and streaming time of all finished rounds.
+    pub(super) const fn finished_rounds(&self) -> GenerationSample {
+        self.finished_rounds
+    }
+
     /// Latency of the turn up to now, with throughput over all finished rounds.
     pub(super) fn latency(&self) -> ResponseLatency {
         let total_ms = self.elapsed_ms();

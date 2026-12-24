@@ -24,6 +24,7 @@ mod mcp_context;
 mod models;
 mod providers;
 mod quick_ask;
+mod resume;
 mod scheduler;
 mod secret_upgrade;
 mod settings;

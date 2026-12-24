@@ -70,10 +70,9 @@ async fn flush_command_queue_barrier(
 }
 
 /// Regression test for the review of issue #340:
-/// "Continue" on a stopped reply sends `SendMessage` with that reply as the explicit parent.
-/// When the stopped reply is the very leaf being compacted, Continue must still resume it:
-/// the new turn stays on the original branch and the provider request carries the partial
-/// reply, instead of asking the model to continue from the summary alone.
+/// When the stopped reply is the very leaf being compacted, "Continue" must still resume it:
+/// the text is added to that reply, its branch becomes the active one again, and the
+/// provider request carries the partial reply instead of the summary.
 #[tokio::test]
 async fn continue_on_cancelled_leaf_during_compaction_stays_on_that_leaf() {
     let summary_started = Arc::new(Notify::new());
@@ -171,27 +170,23 @@ async fn continue_on_cancelled_leaf_during_compaction_stays_on_that_leaf() {
 
     // Click Continue on the stopped reply BEFORE the summary arrives.
     handle
-        .send(AppCommand::SendMessage {
+        .send(AppCommand::ContinueReply {
             conversation_id: conv_id,
-            parent_id: Some(leaf_a),
-            content: "Continue".into(),
-            attachments: Vec::new(),
+            assistant_message_id: leaf_a,
             provider_id: None,
-            provider: ProviderKind::OpenAiCompatible,
-            model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
         })
         .expect("send Continue during compaction");
 
-    // Ensure run_engine_loop has dispatched and queued SendMessage while compaction is still blocked.
+    // Ensure run_engine_loop has dispatched and queued ContinueReply while compaction is still blocked.
     flush_command_queue_barrier(&handle, &mut rx, "compaction-race-continue-barrier").await;
 
     // Release the delayed mock summary response.
     release_summary.notify_one();
 
     let mut summary_message_id = None;
-    let mut continue_user_msg = None;
+    let mut announced_leaf = None;
     let continued_reply_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::BranchCompacted {
             conversation_id,
@@ -201,14 +196,11 @@ async fn continue_on_cancelled_leaf_during_compaction_stays_on_that_leaf() {
             summary_message_id = Some(sid);
             None
         }
-        CoreEvent::MessageAdded {
-            conversation_id,
-            message,
-        } if conversation_id == conv_id
-            && message.role == shale_core::Role::User
-            && message.content == "Continue" =>
-        {
-            continue_user_msg = Some(*message);
+        CoreEvent::MessageAdded { message, .. } if message.role == shale_core::Role::User => {
+            panic!("Continue must not add a user message: {}", message.content)
+        }
+        CoreEvent::ConversationUpdated { conversation } if conversation.id == conv_id => {
+            announced_leaf = conversation.active_leaf;
             None
         }
         CoreEvent::StreamFinished {
@@ -226,11 +218,14 @@ async fn continue_on_cancelled_leaf_during_compaction_stays_on_that_leaf() {
     .await;
 
     let summary_id = summary_message_id.expect("expected BranchCompacted event");
-    let continue_user = continue_user_msg.expect("expected Continue user MessageAdded");
     assert_eq!(
-        continue_user.parent_id,
+        continued_reply_id, leaf_a,
+        "Continue must extend the stopped reply"
+    );
+    assert_eq!(
+        announced_leaf,
         Some(leaf_a),
-        "Continue must stay on the stopped reply, not move to summary root {summary_id}"
+        "the view must return from summary {summary_id} to the continued reply"
     );
 
     {
@@ -262,15 +257,14 @@ async fn continue_on_cancelled_leaf_during_compaction_stays_on_that_leaf() {
         .iter()
         .flat_map(|(user_id, assistant_id)| [*user_id, *assistant_id])
         .collect();
-    expected_ids.extend([
-        stopped_user.id,
-        leaf_a,
-        continue_user.id,
-        continued_reply_id,
-    ]);
+    expected_ids.extend([stopped_user.id, leaf_a]);
     assert_eq!(
         active_ids, expected_ids,
-        "persisted active branch must extend the stopped reply"
+        "persisted active branch must end with the stopped reply"
+    );
+    assert_eq!(
+        reloaded.get(leaf_a).expect("continued reply").content,
+        "PARTIAL_REPLY_SENTINEL: the first half of the answerCONTINUED_REPLY"
     );
     assert!(
         reloaded.get(summary_id).is_some(),

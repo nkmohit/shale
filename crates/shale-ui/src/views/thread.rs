@@ -1057,7 +1057,9 @@ fn render_message_row(
                     }),
             );
 
-            if is_cancelled {
+            // Later messages answered the text as it stands, so only the last
+            // reply can be extended in place.
+            if is_last && msg.status.can_continue() {
                 let view_continue = view.clone();
                 secondary_left = secondary_left.child(
                     Button::new(SharedString::from(format!("msg-continue-{ix}")))
@@ -1069,14 +1071,19 @@ fn render_message_row(
                             view_continue.update(cx, |this, cx| {
                                 let use_knowledge = this.state.knowledge_rag_enabled
                                     && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                                let command = AppCommand::SendMessage {
+                                let provider_id = this
+                                    .state
+                                    .active_tree
+                                    .as_ref()
+                                    .and_then(|tree| tree.get(msg_id))
+                                    .and_then(|m| m.provider_id.zip(m.model_id.as_deref()))
+                                    .and_then(|(kind, model)| {
+                                        this.state.provider_id_for_model(kind, model)
+                                    });
+                                let command = AppCommand::ContinueReply {
                                     conversation_id: conv_id,
-                                    parent_id: Some(msg_id),
-                                    content: "Continue".into(),
-                                    attachments: Vec::new(),
-                                    provider_id: this.state.active_provider_id,
-                                    provider: this.state.active_provider,
-                                    model_id: this.state.active_model_id.clone(),
+                                    assistant_message_id: msg_id,
+                                    provider_id,
                                     params: this.state.model_params.clone(),
                                     use_knowledge,
                                 };

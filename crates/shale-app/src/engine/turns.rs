@@ -4,8 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, StopReason, TokenUsage, UsageRecord, UsageSource,
-    pricing_for_model_at, turn_request_count,
+    ProviderId, ProviderKind, StopReason, TokenUsage,
 };
 use shale_providers::FinishReason;
 use tokio::sync::Mutex as AsyncMutex;
@@ -13,9 +12,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::image_metadata::clean_message_images;
 use super::images::fit_new_attachments;
+use super::resume::{RunUsage, TurnProgress};
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
-use super::turn_meter::TurnMeter;
 use super::*;
 
 pub(super) struct SendMessageParams {
@@ -202,6 +201,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             model_id,
             params,
             use_knowledge,
+            resumed: None,
         },
     );
 
@@ -306,6 +306,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             model_id,
             params,
             use_knowledge,
+            resumed: None,
         },
     );
 }
@@ -403,6 +404,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             model_id,
             params,
             use_knowledge,
+            resumed: None,
         },
     );
 }
@@ -457,67 +459,46 @@ pub(super) fn resolve_partial_usage(
 }
 
 /// Records a finished, stopped or failed reply whose conversation was deleted mid-stream. There
-/// is no message row left to carry its usage, but the tokens were still billed. `requests` is
-/// the number of model requests that `usage` sums up.
+/// is no message row left to carry its usage, but the tokens were still billed. `usage` is what
+/// this run used, and `requests` is the number of model requests that it sums up.
 pub(super) async fn record_discarded_usage(
     state: &Arc<EngineState>,
     message: &Message,
+    progress: &TurnProgress,
     usage: Option<TokenUsage>,
     requests: u64,
 ) {
-    if let (Some(usage), Some(provider_kind), Some(model_id)) =
-        (usage, message.provider_id, message.model_id.clone())
-    {
-        let occurred_at = message.created_at.min(chrono::Utc::now());
-        let cost_usd = pricing_for_model_at(provider_kind, &model_id, occurred_at)
-            .map(|pricing| pricing.estimate_turn_cost_usd(&usage, requests));
-        state
-            .record_ledger_usage(UsageRecord {
-                source: UsageSource::Chat,
-                provider_kind,
-                model_id,
-                occurred_at,
-                usage,
-                cost_usd,
-            })
-            .await;
+    if let Some(record) = progress.usage_record(message, usage, requests) {
+        state.record_ledger_usage(record).await;
     }
-}
-
-/// Model requests of a reply that ended without an answer after its last tool results.
-fn interrupted_request_count(message: &Message) -> u64 {
-    let last_round = message
-        .tool_calls
-        .iter()
-        .map(|call| call.round_index.unwrap_or(0))
-        .max();
-    turn_request_count(last_round, false)
 }
 
 pub(super) async fn finalize_cancelled(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
     usage: Option<TokenUsage>,
-    turn_meter: &TurnMeter,
+    progress: &TurnProgress,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
 ) {
     let conversation_id = assistant_msg.conversation_id;
     let message_id = assistant_msg.id;
-    let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
+    let run_usage = progress.cancelled_run_usage(usage, assistant_msg);
+    let requests = progress.interrupted_request_count(assistant_msg);
     if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
-        record_discarded_usage(
-            state,
-            assistant_msg,
-            resolved_usage,
-            interrupted_request_count(assistant_msg),
-        )
-        .await;
+        record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
         return;
     }
 
-    let out_tokens = resolved_usage.map_or(0, |u| u.output_tokens);
-    let latency = (turn_meter.received_output() || out_tokens > 0).then(|| turn_meter.latency());
+    // `assistant_msg.latency` is `None` unless this run was resuming a reply.
+    let out_tokens = run_usage.map_or(0, |u| u.output_tokens);
+    let latency = if progress.meter.received_output() || out_tokens > 0 {
+        Some(progress.message_latency())
+    } else {
+        assistant_msg.latency
+    };
+    let resolved_usage = progress.message_usage(run_usage);
+    let counted = RunUsage::of(progress, assistant_msg, run_usage, requests);
     assistant_msg.status = MessageStatus::Cancelled;
     assistant_msg.usage = resolved_usage;
     assistant_msg.latency = latency;
@@ -526,30 +507,19 @@ pub(super) async fn finalize_cancelled(
         let _persist_guard = persist_lock.lock().await;
         if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
         {
-            record_discarded_usage(
-                state,
-                assistant_msg,
-                resolved_usage,
-                interrupted_request_count(assistant_msg),
-            )
-            .await;
+            record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
             return;
         }
         let store = Arc::clone(&state.store);
+        let to_save = counted.clone();
         let snap = assistant_msg.clone();
-        match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
+        match tokio::task::spawn_blocking(move || to_save.save(&store, &snap)).await {
             Ok(Ok(())) => {}
             Ok(Err(shale_store::StoreError::NotFound { .. }))
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id) =>
             {
-                record_discarded_usage(
-                    state,
-                    assistant_msg,
-                    resolved_usage,
-                    interrupted_request_count(assistant_msg),
-                )
-                .await;
+                record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
                 return;
             }
             Ok(Err(err)) => {
@@ -575,64 +545,61 @@ pub(super) async fn finalize_cancelled(
         },
     );
     if emitted {
-        state.record_message_cost(assistant_msg).await;
+        state.record_message_cost(assistant_msg, counted).await;
         state
             .emit_conversation_summary_updated(conversation_id)
             .await;
     }
 }
 
-/// Finishes a failed turn. The caller sets `assistant_msg.usage` to whatever the
-/// provider already reported, such as earlier tool rounds, so it is counted.
+/// Stores and announces a failed run. Returns `false` if events are suppressed.
+///
+/// A run that was resuming a reply puts the earlier status back and reports the
+/// failure as a notification. The text is still a usable partial reply, and an
+/// `Error` status would take away the **Continue** button needed to retry.
+///
+/// `run_usage` is whatever the provider already reported for this run, such as earlier
+/// tool rounds, so it is counted.
 pub(super) async fn persist_and_emit_stream_error(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
     error: String,
+    run_usage: Option<TokenUsage>,
+    progress: &TurnProgress,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
 ) -> bool {
     let conversation_id = assistant_msg.conversation_id;
     let message_id = assistant_msg.id;
+    let requests = progress.interrupted_request_count(assistant_msg);
     if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
-        record_discarded_usage(
-            state,
-            assistant_msg,
-            assistant_msg.usage,
-            interrupted_request_count(assistant_msg),
-        )
-        .await;
+        record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
         return false;
     }
 
-    assistant_msg.status = MessageStatus::Error(error.clone());
+    let counted = RunUsage::of(progress, assistant_msg, run_usage, requests);
+    assistant_msg.usage = progress.message_usage(run_usage);
+    let resumed_status = progress.resumed_status();
+    assistant_msg.status = resumed_status
+        .clone()
+        .unwrap_or_else(|| MessageStatus::Error(error.clone()));
     {
         let _persist_guard = persist_lock.lock().await;
         if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
         {
-            record_discarded_usage(
-                state,
-                assistant_msg,
-                assistant_msg.usage,
-                interrupted_request_count(assistant_msg),
-            )
-            .await;
+            record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
             return false;
         }
         let store = Arc::clone(&state.store);
+        let to_save = counted.clone();
         let snap = assistant_msg.clone();
-        match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
+        match tokio::task::spawn_blocking(move || to_save.save(&store, &snap)).await {
             Ok(Ok(())) => {}
             Ok(Err(shale_store::StoreError::NotFound { .. }))
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id) =>
             {
-                record_discarded_usage(
-                    state,
-                    assistant_msg,
-                    assistant_msg.usage,
-                    interrupted_request_count(assistant_msg),
-                )
-                .await;
+                record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
                 return false;
             }
             Ok(Err(err)) => {
@@ -644,27 +611,42 @@ pub(super) async fn persist_and_emit_stream_error(
         }
     }
 
+    let event = match &resumed_status {
+        Some(status) => CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            usage: assistant_msg.usage,
+            latency: assistant_msg.latency,
+            status: status.clone(),
+        },
+        None => CoreEvent::StreamError {
+            conversation_id,
+            message_id,
+            error: error.clone(),
+        },
+    };
     let emitted = state.finalize_stream_and_emit(
         conversation_id,
         message_id,
         suppress_events,
         assistant_msg,
-        CoreEvent::StreamError {
-            conversation_id,
-            message_id,
-            error,
-        },
+        event,
     );
     if emitted {
-        state.record_message_cost(assistant_msg).await;
+        state.record_message_cost(assistant_msg, counted).await;
+        if resumed_status.is_some() {
+            state.notify(NotificationLevel::Error, "Continue Failed", error);
+        }
     }
     emitted
 }
 
-/// Final status of a reply whose stream ended without an error, a user stop, or
+/// Final status of an answer whose stream ended without an error, a user stop, or
 /// pending tool calls.
 ///
-/// `Length` still counts as complete here; marking those replies is issue #467.
+/// Arena and Quick Ask use this directly. An answer cut off by a token limit still
+/// counts as complete there, because it can be compared, picked, and opened in chat.
+/// Chat replies use [`chat_status_for_finish`].
 pub(super) fn status_for_finish(finish: Option<&FinishReason>) -> MessageStatus {
     match finish {
         Some(FinishReason::ContentFilter(reason)) => {
@@ -675,9 +657,23 @@ pub(super) fn status_for_finish(finish: Option<&FinishReason>) -> MessageStatus 
         Some(FinishReason::Other(reason)) => MessageStatus::EndedEarly(StopReason::Other {
             provider_reason: reason.clone(),
         }),
-        Some(FinishReason::Stop | FinishReason::Length | FinishReason::ToolCalls) | None => {
-            MessageStatus::Complete
-        }
+        Some(
+            FinishReason::Stop
+            | FinishReason::Length
+            | FinishReason::ContextWindow
+            | FinishReason::ToolCalls,
+        )
+        | None => MessageStatus::Complete,
+    }
+}
+
+/// [`status_for_finish`] for a chat reply, which is also marked when a token limit
+/// cut it off.
+pub(super) fn chat_status_for_finish(finish: Option<&FinishReason>) -> MessageStatus {
+    match finish {
+        Some(FinishReason::Length) => MessageStatus::EndedEarly(StopReason::OutputLimit),
+        Some(FinishReason::ContextWindow) => MessageStatus::EndedEarly(StopReason::ContextWindow),
+        other => status_for_finish(other),
     }
 }
 

@@ -8,6 +8,7 @@ use shale_core::{
     SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord, estimate_cost_for_model_at,
 };
 
+use super::resume::RunUsage;
 use super::scheduler::{
     BackgroundTaskCancel, BackgroundTaskGuard, BackgroundTaskKey, TrackedBackgroundTask,
 };
@@ -380,23 +381,42 @@ impl EngineState {
     }
 
     /// Incrementally records a completed/cancelled/errored assistant message's
-    /// usage if present, doing zero work when `usage` is `None`.
-    pub(super) async fn record_message_cost(self: &Arc<Self>, message: &Message) {
-        if let (Some(usage), Some(provider_kind), Some(model_id)) = (
-            message.usage,
-            message.provider_id,
-            message.model_id.as_deref(),
-        ) {
-            // Price the whole message: a tool loop's usage covers several requests,
-            // which a cost estimated from `usage` alone would treat as one long prompt.
-            self.record_incremental_cost(
-                provider_kind,
-                model_id,
-                usage,
-                message.estimated_cost_usd(),
-                message.created_at,
-            )
-            .await;
+    /// usage if present, doing zero work when there is none.
+    pub(super) async fn record_message_cost(
+        self: &Arc<Self>,
+        message: &Message,
+        run_usage: RunUsage,
+    ) {
+        match run_usage {
+            RunUsage::Added(Some(added)) => {
+                self.record_incremental_cost(
+                    added.provider_kind,
+                    &added.model_id,
+                    added.usage,
+                    added.cost_usd,
+                    added.occurred_at,
+                )
+                .await;
+            }
+            RunUsage::Added(None) => {}
+            RunUsage::WholeMessage => {
+                if let (Some(usage), Some(provider_kind), Some(model_id)) = (
+                    message.usage,
+                    message.provider_id,
+                    message.model_id.as_deref(),
+                ) {
+                    // Price the whole message: a tool loop's usage covers several requests,
+                    // which a cost estimated from `usage` alone would treat as one long prompt.
+                    self.record_incremental_cost(
+                        provider_kind,
+                        model_id,
+                        usage,
+                        message.estimated_cost_usd(),
+                        message.created_at,
+                    )
+                    .await;
+                }
+            }
         }
     }
 

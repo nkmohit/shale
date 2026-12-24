@@ -45,6 +45,7 @@ use super::quick_ask::{
     PromoteQuickAskRequest, QuickAskStreamRequest, dispatch_cancel_quick_ask,
     dispatch_run_quick_ask, handle_promote_quick_ask,
 };
+use super::resume::{ContinueReplyParams, handle_continue_reply};
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
     dispatch_hotkey_command, handle_acknowledge_startup_notice, handle_check_for_updates,
@@ -148,6 +149,28 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         provider_id,
                         provider,
                         model_id,
+                        params,
+                        use_knowledge,
+                    },
+                )
+                .await;
+            });
+        }
+        AppCommand::ContinueReply {
+            conversation_id,
+            assistant_message_id,
+            provider_id,
+            params,
+            use_knowledge,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_turn_task(conversation_id, async move {
+                handle_continue_reply(
+                    &s,
+                    ContinueReplyParams {
+                        conversation_id,
+                        assistant_message_id,
+                        provider_id,
                         params,
                         use_knowledge,
                     },

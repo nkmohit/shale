@@ -30,7 +30,7 @@ impl Store {
     }
 }
 
-fn insert_entry(conn: &Connection, record: &UsageRecord) -> StoreResult<i64> {
+pub(super) fn insert_entry(conn: &Connection, record: &UsageRecord) -> StoreResult<i64> {
     let (input, output, reasoning, cached, cache_creation) = usage_columns(Some(&record.usage));
     conn.prepare_cached(
         "INSERT INTO usage_ledger (source, provider_id, model_id, occurred_at, input_tokens,

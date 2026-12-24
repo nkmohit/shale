@@ -10,6 +10,8 @@ fn every_message_status_variant_round_trips_through_json() {
         MessageStatus::Streaming,
         MessageStatus::Complete,
         MessageStatus::Cancelled,
+        MessageStatus::EndedEarly(StopReason::OutputLimit),
+        MessageStatus::EndedEarly(StopReason::ContextWindow),
         MessageStatus::EndedEarly(StopReason::ContentFilter {
             provider_reason: "SAFETY".into(),
         }),
@@ -32,6 +34,10 @@ fn every_message_status_variant_round_trips_through_json() {
     assert_eq!(
         serde_json::to_value(MessageStatus::Error("boom".into())).unwrap(),
         serde_json::json!({"status": "error", "message": "boom"})
+    );
+    assert_eq!(
+        serde_json::to_value(MessageStatus::EndedEarly(StopReason::OutputLimit)).unwrap(),
+        serde_json::json!({"status": "ended_early", "message": {"reason": "output_limit"}})
     );
     assert_eq!(
         serde_json::to_value(MessageStatus::EndedEarly(StopReason::ContentFilter {
