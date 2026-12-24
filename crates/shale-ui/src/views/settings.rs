@@ -1,6 +1,7 @@
 //! Settings workspace view with left sub-nav, General preferences, Providers + presets, MCP, 6-theme Appearance, and Usage & Cost.
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -12,7 +13,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    ParentElement as _, Pixels, SharedString, Styled as _, Window, canvas, div, prelude::*, px,
+    relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
@@ -175,17 +177,24 @@ impl ShaleRootView {
                     .min_w_0()
                     .min_h_0()
                     .h_full()
+                    .relative()
                     .overflow_hidden()
-                    .child(
-                        v_flex()
+                    // Built by hand rather than with `overflow_y_scrollbar`, which owns its scroll
+                    // handle: the provider deep link needs one it can move.
+                    .child(ScrollBounce::new(
+                        "settings-content-bounce",
+                        &self.settings_scroll_handle,
+                        div()
                             .id("settings-content-scroll")
                             .size_full()
                             .min_w_0()
-                            .overflow_y_scrollbar()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_scroll_handle)
                             .px(px(if compact_nav { 20. } else { 32. }))
                             .py(px(24.))
                             .child(div().w_full().min_w_0().max_w(px(880.)).child(body)),
-                    ),
+                    ))
+                    .vertical_scrollbar(&self.settings_scroll_handle),
             )
     }
 
@@ -499,6 +508,8 @@ impl ShaleRootView {
                 } else {
                     kind.display_name().to_owned()
                 };
+                let reveal_pending = self.pending_provider_reveal == Some(provider_id);
+                let reveal_view = cx.weak_entity();
                 let uses_default_key_slot = ShaleUiState::uses_default_key_slot(cfg);
                 // Shown whenever it is not the known address of the provider, so that the user
                 // can see where a key typed into this card will be sent.
@@ -516,6 +527,24 @@ impl ShaleRootView {
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
+                    .when(reveal_pending, |this| {
+                        // The card's position is only known during layout, so measure it there and
+                        // scroll once the frame, and with it the scroll area's size, is settled.
+                        this.relative().child(
+                            canvas(
+                                move |bounds, window, cx| {
+                                    window.defer(cx, move |_, cx| {
+                                        let _ = reveal_view.update(cx, |this, cx| {
+                                            this.finish_provider_reveal(bounds, cx);
+                                        });
+                                    });
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    })
                     .child(
                         h_flex()
                             .items_center()
@@ -780,7 +809,7 @@ impl ShaleRootView {
                                                 config: updated,
                                             });
                                         }
-                                        this.state.sync_quick_ask_model();
+                                        this.state.sync_active_model();
                                         this.state.sync_default_arena_slots();
                                         // The engine reports success once the
                                         // settings and key are really stored.

@@ -312,6 +312,22 @@ impl ModelBinding {
             .is_some_and(|id| id != ProviderId::UNRESOLVED)
     }
 
+    /// Whether the chat may be sent to `card` without asking the user.
+    ///
+    /// A chat that ran locally, or that may have done so, stays off hosted cards until the user
+    /// picks a hosted model for it. Such a pick replaces this binding before the next request.
+    /// For a card that the user picked by hand, an address that the user edited later counts.
+    #[must_use]
+    pub fn may_continue_on(&self, card: &ProviderConfig) -> bool {
+        let may_have_run_locally = match self.endpoint {
+            Some(class) => class == EndpointClass::Local,
+            None => !self.names_a_card() && self.provider.can_run_locally(),
+        };
+        !may_have_run_locally
+            || card.endpoint_class() == EndpointClass::Local
+            || (self.chosen_by_user && self.provider_id == Some(card.id))
+    }
+
     /// Returns where a request would go now, or `None` if the card is unclear or gone.
     #[must_use]
     pub fn current_endpoint(&self, cards: &[ProviderConfig]) -> Option<EndpointClass> {
@@ -561,6 +577,33 @@ pub struct ConversationTree {
 }
 
 impl ConversationTree {
+    /// Returns the model that this chat continues with: the recorded one, or for a chat from an
+    /// older version or an import the model that wrote the last answer on the active branch.
+    #[must_use]
+    pub fn bound_model(&self) -> Option<ModelBinding> {
+        if let Some(binding) = &self.conversation.model_binding {
+            return Some(binding.clone());
+        }
+        let mut cursor = self.conversation.active_leaf;
+        while let Some(message) = cursor.and_then(|id| self.get(id)) {
+            if message.role == Role::Assistant
+                && let (Some(provider), Some(model_id)) = (message.provider_id, &message.model_id)
+                && !model_id.trim().is_empty()
+            {
+                return Some(ModelBinding {
+                    provider_id: None,
+                    provider,
+                    model_id: model_id.clone(),
+                    endpoint: None,
+                    scanned_url: None,
+                    chosen_by_user: false,
+                });
+            }
+            cursor = message.parent_id;
+        }
+        None
+    }
+
     /// Creates an empty tree for `conversation`.
     #[must_use]
     pub fn new(conversation: Conversation) -> Self {

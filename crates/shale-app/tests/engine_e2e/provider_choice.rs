@@ -1,4 +1,6 @@
-use shale_core::{ConversationId, MessageId, ProviderId, ReturnedPromptSource};
+use shale_core::{
+    Conversation, ConversationId, Message, MessageId, ProviderId, ReturnedPromptSource,
+};
 
 use super::helpers::*;
 use super::*;
@@ -334,6 +336,136 @@ async fn arena_columns_carry_the_card_they_ran_on() {
 
     handle.shutdown();
     server.shutdown().await;
+}
+
+/// Whatever a window asks for, the engine keeps a chat that ran locally off a hosted card until
+/// the user has chosen a hosted model for it.
+#[tokio::test]
+async fn local_chat_reaches_a_hosted_card_only_after_the_user_chose_it() {
+    // `is_recorded` is false for a chat from an older version, which stored only its answers.
+    for is_recorded in [true, false] {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+        let server = spawn_mock_server(MockServerConfig::ephemeral(400.0, 1, 4))
+            .await
+            .expect("spawn mock server");
+        let mut hosted = ProviderConfig::for_kind(KIND);
+        hosted.display_name = "Hosted".into();
+        // Another spelling of 127.0.0.1. It is not plainly local, so it counts as hosted.
+        hosted.base_url = server.base_url_v1().replace("127.0.0.1", "2130706433");
+        assert_eq!(hosted.endpoint_class(), shale_core::EndpointClass::Hosted);
+        store.upsert_provider_config(&hosted).unwrap();
+
+        let mut conversation = Conversation::new("Private");
+        let conversation_id = conversation.id;
+        let binding = |provider_id, provider, endpoint, chosen_by_user| shale_core::ModelBinding {
+            provider_id: Some(provider_id),
+            provider,
+            model_id: "mock-model".into(),
+            endpoint: Some(endpoint),
+            scanned_url: None,
+            chosen_by_user,
+        };
+        if is_recorded {
+            conversation.model_binding = Some(binding(
+                ProviderId::new(),
+                ProviderKind::Ollama,
+                shale_core::EndpointClass::Local,
+                true,
+            ));
+            conversation.model_params = Some(ModelParams::default());
+        }
+        let mut tree = shale_core::ConversationTree::new(conversation);
+        let user_id = tree
+            .insert_message(Message::user(conversation_id, None, "secret"))
+            .unwrap();
+        let assistant_id = tree
+            .insert_message(Message::assistant(
+                conversation_id,
+                Some(user_id),
+                ProviderKind::Ollama,
+                "mock-model",
+                "answer",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        store.save_tree(&tree).unwrap();
+
+        let (handle, mut rx) = ShaleEngine::spawn_on(
+            &tokio::runtime::Handle::current(),
+            store.clone(),
+            secrets,
+            test_engine_config(),
+        );
+        wait_bootstrap(&mut rx).await;
+
+        let requests = all_requests(
+            conversation_id,
+            user_id,
+            assistant_id,
+            Some(hosted.id),
+            false,
+        );
+        for (label, command, _) in requests
+            .into_iter()
+            .filter(|(label, ..)| !matches!(*label, "quick ask" | "arena"))
+        {
+            handle.send(command).unwrap();
+            let message = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+                CoreEvent::Notification { title, message, .. } if title == "Choose a Provider" => {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .await;
+            assert!(
+                message.contains("This chat ran on this computer"),
+                "{label}"
+            );
+            assert_eq!(server.requests_served(), 0, "{label} reached the server");
+        }
+        assert_eq!(
+            store
+                .load_tree(conversation_id)
+                .unwrap()
+                .all_messages()
+                .count(),
+            2
+        );
+
+        handle
+            .send(AppCommand::SetConversationSelection {
+                conversation_id,
+                preset_id: None,
+                model: binding(hosted.id, KIND, shale_core::EndpointClass::Hosted, true),
+                params: ModelParams::default(),
+            })
+            .unwrap();
+        let (_, send, _) = all_requests(
+            conversation_id,
+            user_id,
+            assistant_id,
+            Some(hosted.id),
+            false,
+        )
+        .remove(0);
+        handle.send(send).unwrap();
+        recv_until(&mut rx, Duration::from_secs(5), |ev| {
+            matches!(
+                ev,
+                CoreEvent::StreamFinished {
+                    status: MessageStatus::Complete,
+                    ..
+                }
+            )
+            .then_some(())
+        })
+        .await;
+        assert_eq!(server.requests_served(), 1);
+
+        handle.shutdown();
+        server.shutdown().await;
+    }
 }
 
 /// A request marked as local only is refused if its card points to a hosted service. The window

@@ -10,9 +10,10 @@ use gpui_kit::{
 };
 use shale_core::NotificationLevel;
 
-use crate::state::AppMode;
+use crate::state::{AppMode, ModelPickerTarget};
 use crate::theme::{ShalePalette, popover_shadow, tabular_mono_features};
 use crate::views::ShaleRootView;
+use crate::views::provider_setup::PROVIDER_NOTICE_TOAST_INSET;
 
 /// Maximum number of notification pills rendered simultaneously in the stack.
 const MAX_VISIBLE_TOASTS: usize = 3;
@@ -45,7 +46,21 @@ impl ShaleRootView {
         let start = toasts.len().saturating_sub(MAX_VISIBLE_TOASTS);
         let visible = &toasts[start..];
         let shadow = popover_shadow(p);
-        let bottom_offset = toast_stack_bottom_offset(self.state.mode, self.state.quick_ask_open);
+        let notice_visible = !self.state.quick_ask_open
+            && match self.state.mode {
+                AppMode::Chat => {
+                    self.state.active_provider_setup_notice().is_some()
+                        || self.state.model_to_return_to().is_some()
+                }
+                AppMode::Arena => !self.state.unready_arena_targets().is_empty(),
+                AppMode::Settings => false,
+            };
+        let bottom_offset = toast_stack_bottom_offset(self.state.mode, self.state.quick_ask_open)
+            + if notice_visible {
+                PROVIDER_NOTICE_TOAST_INSET
+            } else {
+                0.0
+            };
 
         let mut stack = v_flex()
             .id("shale-toast-stack")
@@ -69,6 +84,7 @@ impl ShaleRootView {
             };
             let title = toast.title.clone();
             let message = toast.message.clone();
+            let missing_key_provider = self.state.provider_named_in_missing_key_error(&message);
             let a11y_label = if count > 1 {
                 format!("{title} (×{count}): {message}")
             } else {
@@ -182,7 +198,60 @@ impl ShaleRootView {
                                                 .line_height(px(16.))
                                                 .text_color(p.muted_foreground)
                                                 .child(message),
-                                        ),
+                                        )
+                                        .when_some(missing_key_provider, |el, provider| {
+                                            el.child(
+                                                h_flex()
+                                                    .pt(px(4.))
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "toast-add-api-key-{idx}"
+                                                        )))
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label("Add API key")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if let Some(command) = this
+                                                                    .state
+                                                                    .dismiss_notification(toast_id)
+                                                                {
+                                                                    this.emit_command(command);
+                                                                }
+                                                                this.ensure_toast_timer(cx);
+                                                                this.open_provider_settings(
+                                                                    None, provider, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "toast-switch-model-{idx}"
+                                                        )))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Switch model")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if let Some(command) = this
+                                                                    .state
+                                                                    .dismiss_notification(toast_id)
+                                                                {
+                                                                    this.emit_command(command);
+                                                                }
+                                                                this.ensure_toast_timer(cx);
+                                                                this.open_model_picker(
+                                                                    ModelPickerTarget::ActiveChat,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(

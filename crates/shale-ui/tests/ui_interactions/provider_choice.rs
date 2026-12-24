@@ -279,7 +279,8 @@ fn local_private_holds_back_an_arena_column_on_a_hosted_card(cx: &mut TestAppCon
         .id;
     let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
         providers,
-        configured_keys: Vec::new(),
+        // Run stays disabled while a column has no key.
+        configured_keys: vec![ProviderKind::Anthropic],
         configured_provider_ids: Vec::new(),
     });
     let column = |provider_id, provider_kind| shale_core::ArenaTarget {

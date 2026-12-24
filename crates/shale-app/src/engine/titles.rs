@@ -255,7 +255,7 @@ pub(super) async fn handle_regenerate_title(
     local_only: bool,
 ) {
     let provider_id = match state
-        .choose_provider(provider_id, provider, local_only)
+        .choose_chat_provider(conversation_id, provider_id, provider, local_only)
         .await
     {
         Ok(id) => id,

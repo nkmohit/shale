@@ -106,7 +106,7 @@ pub(super) async fn handle_compact_branch(
 
     // An offline summary would hide that the chosen model was never asked.
     let provider_id = match state
-        .choose_provider(provider_id, provider, params.local_only)
+        .choose_chat_provider(conversation_id, provider_id, provider, params.local_only)
         .await
     {
         Ok(id) => id,

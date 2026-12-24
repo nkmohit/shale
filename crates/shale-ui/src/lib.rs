@@ -6,6 +6,7 @@
 extern crate gpui_kit as gpui;
 
 pub mod actions;
+mod fallback;
 pub mod menus;
 pub mod motion;
 mod provider_choice;

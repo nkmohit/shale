@@ -23,12 +23,13 @@ use shale_core::{
     estimate_attachment_tokens,
 };
 
-use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem};
+use crate::state::{MentionEntry, ModelPickerTarget, SendMode, ShaleUiState, SlashMenuItem};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
     text_tooltip,
 };
+use crate::views::provider_setup::ProviderSetupTarget;
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
@@ -845,6 +846,22 @@ impl ShaleRootView {
                             })),
                     ),
             );
+        }
+
+        if let Some(message) = self.state.active_provider_setup_notice() {
+            card = card.child(self.render_provider_setup_notice(
+                "composer",
+                message,
+                ProviderSetupTarget {
+                    provider_id: self.state.active_provider_id,
+                    provider: self.state.active_provider,
+                    picker: ModelPickerTarget::ActiveChat,
+                    offer_rescan: self.state.active_provider.is_local(),
+                },
+                cx,
+            ));
+        } else if let Some(target) = self.state.model_to_return_to() {
+            card = card.child(self.render_stand_in_notice(target, cx));
         }
 
         if self.state.pending_over_budget_confirm {

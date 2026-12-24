@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use shale_core::late_keychain_note;
 use shale_core::{
-    CoreEvent, EndpointClass, ModelBinding, NotificationLevel, ProviderChoiceError, ProviderConfig,
-    ProviderId, ProviderKind, SecretKey, resolve_provider_card,
+    ConversationId, CoreEvent, EndpointClass, ModelBinding, NotificationLevel, ProviderChoiceError,
+    ProviderConfig, ProviderId, ProviderKind, SecretKey, resolve_provider_card,
 };
 use shale_providers::{
     build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
@@ -20,6 +20,16 @@ use super::*;
 pub(super) enum ProviderCacheKey {
     ById(ProviderId),
     DefaultKind(ProviderKind),
+}
+
+impl ProviderCacheKey {
+    /// The card, or `None` for the built-in defaults of a kind.
+    fn provider_id(self) -> Option<ProviderId> {
+        match self {
+            Self::ById(id) => Some(id),
+            Self::DefaultKind(_) => None,
+        }
+    }
 }
 
 pub(super) struct CachedProviderEntry {
@@ -474,6 +484,64 @@ impl EngineState {
         provider_kind: ProviderKind,
         local_only: bool,
     ) -> Result<Option<ProviderId>, String> {
+        let (key, _) = self
+            .choose_card(provider_id, provider_kind, local_only)
+            .await?;
+        Ok(key.provider_id())
+    }
+
+    /// [`Self::choose_provider`] for a request with the content of a chat.
+    ///
+    /// Also refuses to send a chat that ran locally to a hosted card, unless the user picked a
+    /// hosted model for it. The window records such a pick on the chat before it sends anything,
+    /// and the commands of one chat run in order, so the stored model is up to date here.
+    pub(super) async fn choose_chat_provider(
+        &self,
+        conversation_id: ConversationId,
+        provider_id: Option<ProviderId>,
+        provider_kind: ProviderKind,
+        local_only: bool,
+    ) -> Result<Option<ProviderId>, String> {
+        let (key, card) = self
+            .choose_card(provider_id, provider_kind, local_only)
+            .await?;
+        if card.endpoint_class() == EndpointClass::Hosted
+            && let Some(bound) = self.bound_model(conversation_id).await?
+            && !bound.may_continue_on(&card)
+        {
+            return Err(ProviderChoiceError::WouldLeaveDevice(provider_kind).to_string());
+        }
+        Ok(key.provider_id())
+    }
+
+    /// Returns the model that a stored chat continues with, if any is known.
+    async fn bound_model(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<ModelBinding>, String> {
+        if let Some(bound) = self.cached_bound_model(conversation_id) {
+            return Ok(bound);
+        }
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            match store.load_tree(conversation_id) {
+                Ok(tree) => Ok(tree.bound_model()),
+                // The request itself reports a missing chat.
+                Err(shale_store::StoreError::NotFound { .. }) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
+        .await
+        .map_err(|e| format!("failed to load the model of this chat: {e}"))?
+        .map_err(|e| format!("failed to load the model of this chat: {e}"))
+    }
+
+    async fn choose_card(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider_kind: ProviderKind,
+        local_only: bool,
+    ) -> Result<(ProviderCacheKey, ProviderConfig), String> {
         loop {
             let generation = {
                 let cache = self
@@ -481,13 +549,9 @@ impl EngineState {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(configs) = cache.configs.as_ref() {
-                    let chosen = select_provider_config(configs, provider_id, provider_kind)
-                        .and_then(|chosen| require_allowed_endpoint(chosen, local_only));
-                    return match chosen {
-                        Ok((ProviderCacheKey::ById(id), _)) => Ok(Some(id)),
-                        Ok((ProviderCacheKey::DefaultKind(_), _)) => Ok(None),
-                        Err(err) => Err(err.to_string()),
-                    };
+                    return select_provider_config(configs, provider_id, provider_kind)
+                        .and_then(|chosen| require_allowed_endpoint(chosen, local_only))
+                        .map_err(|err| err.to_string());
                 }
                 cache.generation
             };

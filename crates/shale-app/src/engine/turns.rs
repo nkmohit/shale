@@ -114,7 +114,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         use_knowledge,
     } = req;
     let provider_id = match state
-        .choose_provider(provider_id, provider, params.local_only)
+        .choose_chat_provider(conversation_id, provider_id, provider, params.local_only)
         .await
     {
         Ok(id) => id,
@@ -300,7 +300,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         use_knowledge,
     } = req;
     let provider_id = match state
-        .choose_provider(provider_id, provider, params.local_only)
+        .choose_chat_provider(conversation_id, provider_id, provider, params.local_only)
         .await
     {
         Ok(id) => id,
@@ -426,7 +426,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         use_knowledge,
     } = req;
     let provider_id = match state
-        .choose_provider(provider_id, provider, params.local_only)
+        .choose_chat_provider(conversation_id, provider_id, provider, params.local_only)
         .await
     {
         Ok(id) => id,
