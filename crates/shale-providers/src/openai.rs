@@ -561,6 +561,7 @@ impl LlmProvider for OpenAiProvider {
             self.label(),
             self.api_key.clone(),
             should_split_inline_think(self.kind, &req.model),
+            !req.tools.is_empty(),
         );
         Ok(drive_sse(
             bytes,
@@ -672,6 +673,12 @@ struct PendingToolCall {
     args: String,
 }
 
+impl PendingToolCall {
+    fn is_empty(&self) -> bool {
+        self.name.is_empty() && self.args.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct ToolCallAccumulator {
     calls: Vec<PendingToolCall>,
@@ -765,10 +772,15 @@ impl ToolCallAccumulator {
         Ok(())
     }
 
+    /// Whether [`Self::drain_into`] would emit a call.
+    fn has_calls(&self) -> bool {
+        self.calls.iter().any(|call| !call.is_empty())
+    }
+
     fn drain_into(&mut self, out: &mut VecDeque<StreamPart>, truncated: bool) -> bool {
         let mut emitted = false;
         for call in self.calls.drain(..) {
-            if call.name.is_empty() && call.args.is_empty() {
+            if call.is_empty() {
                 continue;
             }
             let provider_call_id = if call.id.is_empty() {
@@ -817,6 +829,8 @@ struct OpenAiSseDecoder {
     label: &'static str,
     secret: Option<SecretKey>,
     think: Option<ThinkTagSplitter>,
+    /// Whether the request offered tools. Without them, callers ignore tool calls.
+    offers_tools: bool,
     tool_calls: ToolCallAccumulator,
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
@@ -824,11 +838,17 @@ struct OpenAiSseDecoder {
 }
 
 impl OpenAiSseDecoder {
-    fn new(label: &'static str, secret: Option<SecretKey>, enable_inline_think: bool) -> Self {
+    fn new(
+        label: &'static str,
+        secret: Option<SecretKey>,
+        enable_inline_think: bool,
+        offers_tools: bool,
+    ) -> Self {
         Self {
             label,
             secret,
             think: enable_inline_think.then(ThinkTagSplitter::new),
+            offers_tools,
             tool_calls: ToolCallAccumulator::default(),
             last_usage: None,
             finish_reason: None,
@@ -862,6 +882,14 @@ impl OpenAiSseDecoder {
             return;
         }
         self.finished = true;
+        if self.offers_tools
+            && self.tool_calls.has_calls()
+            && let Some(mut think) = self.think.take()
+        {
+            let mut tail = Vec::new();
+            think.finish_before_tool_call(&mut tail);
+            Self::emit_think_segments(tail, out);
+        }
         self.finish_inline_think(out);
 
         let truncated = matches!(self.finish_reason, Some(FinishReason::Length));

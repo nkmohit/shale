@@ -225,6 +225,10 @@ enum ThinkState {
     /// No leading `<think>` was seen. Text is routed as answer text, but a lone
     /// `</think>` may still show that it was reasoning.
     Provisional,
+    /// A lone `</think>` ended the text, but only white space has followed it.
+    /// The tag and that white space are held back: if nothing else comes, the
+    /// text before the tag is all the user gets, so it stays the answer.
+    AwaitingAnswer,
     /// Inside the leading `<think>…</think>` block.
     Inside,
     /// Past the reasoning, or known to have none.
@@ -245,8 +249,12 @@ enum ThinkState {
 /// reasoning parser stream when the chat template already contains the opening
 /// tag. Its reasoning cannot be recognized before the closing tag, so it is
 /// routed as text at once and [`ThinkSegment::TextWasReasoning`] corrects that
-/// when the tag arrives. This needs no limit on the length of the reasoning:
-/// only the current line is kept.
+/// when the answer starts after the tag. This needs no limit on the length of
+/// the reasoning: only the current line is kept.
+///
+/// If the response ends with nothing but white space after the tag, there is no
+/// answer to separate from the reasoning. Everything then stays visible text,
+/// including the tag, which may itself be what the user asked for.
 #[derive(Debug, Default)]
 pub struct ThinkTagSplitter {
     state: ThinkState,
@@ -270,9 +278,18 @@ impl ThinkTagSplitter {
 
     /// Feeds a content delta and appends routed segments to `out`.
     pub fn push(&mut self, input: &str, out: &mut Vec<ThinkSegment>) {
-        if self.state == ThinkState::Done {
-            self.emit(input, out);
-            return;
+        match self.state {
+            ThinkState::Done => {
+                self.emit(input, out);
+                return;
+            }
+            // Without this, each piece of a long run of line breaks would scan
+            // all pieces before it again.
+            ThinkState::AwaitingAnswer if input.trim_start().is_empty() => {
+                self.pending.push_str(input);
+                return;
+            }
+            _ => {}
         }
         let mut buf = std::mem::take(&mut self.pending);
         buf.push_str(input);
@@ -298,7 +315,11 @@ impl ThinkTagSplitter {
                     self.state = ThinkState::Provisional;
                 }
                 ThinkState::Provisional => {
-                    self.route_provisional(rest, false, out);
+                    self.route_provisional(rest, out);
+                    break;
+                }
+                ThinkState::AwaitingAnswer => {
+                    self.move_text_to_reasoning(&rest[CLOSE_TAG.len()..], out);
                     break;
                 }
                 ThinkState::Inside => {
@@ -323,22 +344,45 @@ impl ThinkTagSplitter {
         }
     }
 
-    /// Ends the response: decides an undecided `</think>` and flushes any
-    /// held-back partial tag as literal text of the current mode.
+    /// Ends a response that made no tool call, or was cut short: flushes a
+    /// held-back tag, complete or not, as literal text of the current mode.
     pub fn finish(&mut self, out: &mut Vec<ThinkSegment>) {
         let pending = std::mem::take(&mut self.pending);
-        if self.state == ThinkState::Provisional {
-            self.route_provisional(&pending, true, out);
+        self.emit(&pending, out);
+        self.end_provisional();
+    }
+
+    /// Ends a response whose text is followed by a tool call. The call takes the
+    /// place of the answer, so text before a lone `</think>` was reasoning.
+    pub fn finish_before_tool_call(&mut self, out: &mut Vec<ThinkSegment>) {
+        let ends_reasoning = match self.state {
+            ThinkState::AwaitingAnswer => true,
+            ThinkState::Provisional => {
+                self.pending == CLOSE_TAG
+                    && self.context.close_tag_role("", true) == CloseTagRole::Delimiter
+            }
+            _ => false,
+        };
+        if ends_reasoning {
+            self.pending.clear();
+            self.move_text_to_reasoning("", out);
         } else {
-            self.emit(&pending, out);
+            self.finish(out);
         }
-        self.state = ThinkState::Done;
+    }
+
+    /// Corrects the routing of all text so far, and routes `answer` as text.
+    fn move_text_to_reasoning(&mut self, answer: &str, out: &mut Vec<ThinkSegment>) {
+        self.end_provisional();
+        out.push(ThinkSegment::TextWasReasoning);
+        self.trim_leading = true;
+        self.emit(answer, out);
     }
 
     /// Routes `rest` as text until the first think tag decides whether the text
     /// so far was reasoning. Holds back only a partial tag, or a `</think>`
     /// whose role depends on what follows.
-    fn route_provisional(&mut self, rest: &str, at_end: bool, out: &mut Vec<ThinkSegment>) {
+    fn route_provisional(&mut self, rest: &str, out: &mut Vec<ThinkSegment>) {
         let close = rest.find(CLOSE_TAG);
         // An opening tag this late is a literal mention, so its closing tag is too.
         if rest
@@ -350,11 +394,7 @@ impl ThinkTagSplitter {
             return;
         }
         let Some(close) = close else {
-            let held = if at_end {
-                0
-            } else {
-                partial_suffix_len(rest, CLOSE_TAG).max(partial_suffix_len(rest, OPEN_TAG))
-            };
+            let held = partial_suffix_len(rest, CLOSE_TAG).max(partial_suffix_len(rest, OPEN_TAG));
             let (text, partial_tag) = rest.split_at(rest.len() - held);
             self.context.push(text);
             self.emit(text, out);
@@ -366,18 +406,17 @@ impl ThinkTagSplitter {
         self.context.push(text);
         self.emit(text, out);
         let after = &tag_and_after[CLOSE_TAG.len()..];
-        match self.context.close_tag_role(after, at_end) {
+        match self.context.close_tag_role(after, false) {
             CloseTagRole::Undecided => self.pending = tag_and_after.to_owned(),
             CloseTagRole::Literal => {
                 self.end_provisional();
                 self.emit(tag_and_after, out);
             }
-            CloseTagRole::Delimiter => {
-                self.end_provisional();
-                out.push(ThinkSegment::TextWasReasoning);
-                self.trim_leading = true;
-                self.emit(after, out);
+            CloseTagRole::Delimiter if after.trim_start().is_empty() => {
+                self.state = ThinkState::AwaitingAnswer;
+                self.pending = tag_and_after.to_owned();
             }
+            CloseTagRole::Delimiter => self.move_text_to_reasoning(after, out),
         }
     }
 
@@ -498,9 +537,12 @@ impl CloseTagContext {
     /// 1. It stands at the very start of a line, or directly after the last
     ///    character of a line of plain text (not code, a block quote, or an open
     ///    quotation).
-    /// 2. A line break, the end of the response, or the start of the answer
-    ///    follows directly: a letter, a digit, a `#` heading or a code fence.
-    ///    After text that does not end a sentence, only a line break counts.
+    /// 2. A line break, a tool call, or the start of the answer follows directly:
+    ///    a letter, a digit, a `#` heading or a code fence. After text that does
+    ///    not end a sentence, only a line break counts.
+    ///
+    /// `at_end` tells that no more text follows, only a tool call. The caller
+    /// handles a response that ends at the tag without one.
     ///
     /// Anything else stays visible as text, because showing reasoning is a
     /// smaller fault than hiding part of an answer.
@@ -603,6 +645,21 @@ fn fence_marker(content: &str) -> Option<(char, usize)> {
     (len >= 3).then_some((marker, len))
 }
 
+/// Like [`fence_marker`], for a line that can open a fence.
+fn opening_fence(content: &str) -> Option<(char, usize)> {
+    // A backtick in the info string means an inline span such as ```x```.
+    fence_marker(content).filter(|&(marker, len)| marker == '~' || !content[len..].contains('`'))
+}
+
+/// Whether a fence with this info string may hold a Markdown document, which can
+/// contain fences itself.
+fn may_hold_markdown(info: &str) -> bool {
+    let language = info.split_whitespace().next().unwrap_or_default();
+    ["", "markdown", "md", "mdx", "text", "txt", "plaintext"]
+        .iter()
+        .any(|name| language.eq_ignore_ascii_case(name))
+}
+
 /// An open Markdown code fence.
 #[derive(Debug, Clone, Copy)]
 struct OpenFence {
@@ -611,6 +668,9 @@ struct OpenFence {
     /// Bytes before the marker on the opening line.
     indent: usize,
     quote_depth: usize,
+    may_hold_markdown: bool,
+    /// Fences opened inside this one and not closed yet.
+    nested: usize,
 }
 
 /// Follows code fences from line to line.
@@ -629,8 +689,13 @@ impl FenceScanner {
     /// In Markdown, a fence also ends with the list item or block quote that
     /// holds it (`ends_with_container`). Models often forget to indent or quote
     /// the code, so callers check both readings.
+    ///
+    /// In Markdown, fences of equal length do not nest either. Models still write
+    /// documents that way, so in a fence that may hold one, a marker with a
+    /// language opens an inner fence, and the next bare marker closes only that.
+    /// A bare inner opener looks like the end of the outer fence and stays so.
     fn scan_line(&mut self, line: &str, ends_with_container: bool) {
-        if let Some(fence) = self.open {
+        if let Some(fence) = self.open.as_mut() {
             // Only the quote markers of the opener are not part of the code.
             let mut code = line.trim_start();
             let mut quote_depth = 0;
@@ -643,26 +708,39 @@ impl FenceScanner {
             let left_container = quote_depth < fence.quote_depth
                 || (!code.is_empty() && line.len() - code.len() < fence.indent);
             if !(ends_with_container && left_container) {
-                let closes = fence_marker(code).is_some_and(|(marker, len)| {
-                    marker == fence.marker && len >= fence.len && code[len..].trim().is_empty()
-                });
-                if closes {
-                    self.open = None;
+                let block = BlockLine::parse(code);
+                if let Some((marker, len)) = fence_marker(code)
+                    && marker == fence.marker
+                    && len >= fence.len
+                    && code[len..].trim().is_empty()
+                {
+                    if fence.nested == 0 {
+                        self.open = None;
+                    } else {
+                        fence.nested -= 1;
+                    }
+                } else if fence.may_hold_markdown
+                    // The end of a quoted fence would not be recognized above.
+                    && block.quote_depth == 0
+                    && let Some((marker, len)) = opening_fence(block.content)
+                    && marker == fence.marker
+                    && len >= fence.len
+                {
+                    fence.nested += 1;
                 }
                 return;
             }
             self.open = None;
         }
         let block = BlockLine::parse(line);
-        if let Some((marker, len)) = fence_marker(block.content)
-            // A backtick in the info string means an inline span such as ```x```.
-            && (marker == '~' || !block.content[len..].contains('`'))
-        {
+        if let Some((marker, len)) = opening_fence(block.content) {
             self.open = Some(OpenFence {
                 marker,
                 len,
                 indent: block.indent,
                 quote_depth: block.quote_depth,
+                may_hold_markdown: may_hold_markdown(&block.content[len..]),
+                nested: 0,
             });
         }
     }
@@ -955,7 +1033,6 @@ mod tests {
             ("**Plan:**</think>\nDone", "**Plan:**", "Done"),
             ("答案是四十二</think>\n\n四十二", "答案是四十二", "四十二"),
             ("Ready 🤔</think>\nDone", "Ready 🤔", "Done"),
-            ("Cut off\n</think>", "Cut off\n", ""),
             ("</think>\n\nNo reasoning", "", "No reasoning"),
             (
                 "Try `x`:\n```rust\nlet x = 1;\n```\nGood.\n</think>\n\nUse `</think>`.",
@@ -976,6 +1053,18 @@ mod tests {
             (
                 "> ```\n> a\n> ```\n\nThe \"a\" and ``b`` fit.\n</think>\n\nYes",
                 "> ```\n> a\n> ```\n\nThe \"a\" and ``b`` fit.\n",
+                "Yes",
+            ),
+            // Fences in a Markdown example, all closed.
+            (
+                "```markdown\n```py\nx\n```\n```\nGood.\n</think>\n\nYes",
+                "```markdown\n```py\nx\n```\n```\nGood.\n",
+                "Yes",
+            ),
+            // Code that was started twice is not a nested fence.
+            (
+                "```py\nx\n```py\ny\n```\nGood.\n</think>\n\nYes",
+                "```py\nx\n```py\ny\n```\nGood.\n",
                 "Yes",
             ),
             // A complete leading block.
@@ -1011,6 +1100,10 @@ mod tests {
             "1. ```text\nstep 1\n</think>\n```\nDone.",
             "1. ```text\nstep 1.</think>\n```\nDone.",
             "- a\n    - ```\n      step 1.</think>\n      ```\nDone.",
+            // A Markdown example with a fence of the same length in it.
+            "Example:\n```markdown\n# Doc\n```python\nx = 1\n```\n</think>\n```\nDone.",
+            "Example:\n```\n- ```sh\n  ls\n  ```\nstep 1.</think>\n```\nDone.",
+            "~~~md\n~~~sh\nls\n~~~\n~~~sh\nls\n~~~\n</think>\n~~~\nDone.",
             // Indented code, with the tag after text.
             "Example:\n\n    step 1\n    step two</think>\n\nDone.",
             "Example:\n\n    step two.</think>\n\nDone.",
@@ -1153,21 +1246,66 @@ mod tests {
         }
     }
 
+    /// Without an answer after the tag, the text before it is all the user gets.
+    #[test]
+    fn response_that_ends_at_the_closing_tag_stays_text() {
+        for full in [
+            "The closing tag is:\n</think>",
+            "It is 42.</think>",
+            "It is 42.\n</think>\n\n",
+            "It is 42</think>\r\n \t\n",
+            "</think>\n",
+        ] {
+            let (text, reasoning) = split_at_every_offset(full);
+            assert_eq!(text, full);
+            assert!(reasoning.is_empty(), "{full:?}");
+        }
+    }
+
+    #[test]
+    fn tool_call_after_the_closing_tag_ends_the_reasoning() {
+        for (full, is_reasoning) in [
+            ("Look it up.</think>", true),
+            ("Look it up\n</think>", true),
+            ("Look it up</think>\n\n", true),
+            // The rule for what is not a delimiter still holds.
+            ("Look up `</think>", false),
+            ("Look up </think>", false),
+            ("Look up </thi", false),
+            ("Let me look.", false),
+        ] {
+            let mut splitter = ThinkTagSplitter::new();
+            let mut out = Vec::new();
+            splitter.push(full, &mut out);
+            assert!(!out.contains(&ThinkSegment::TextWasReasoning), "{full:?}");
+            splitter.finish_before_tool_call(&mut out);
+            if is_reasoning {
+                assert_eq!(
+                    out.last(),
+                    Some(&ThinkSegment::TextWasReasoning),
+                    "{full:?}"
+                );
+            } else {
+                assert_eq!(out, [ThinkSegment::Text(full.into())]);
+            }
+        }
+    }
+
     /// Stop or an error can end the response at any byte. No text may be lost,
-    /// and only a decided tag may move it.
+    /// and only the start of the answer may move it.
     #[test]
     fn response_cut_short_keeps_all_text() {
         let reasoning = "step 1\nIt is 42.";
         let full = format!("{reasoning}</think>\n\n## Answer");
-        let tag_end = reasoning.len() + CLOSE_TAG.len();
+        let answer_start = full.find("## Answer").expect("answer");
         for (cut, _) in full.char_indices().skip(1) {
             let received = &full[..cut];
             let (text, routed) = split_all(&[received]);
-            if cut < tag_end {
+            if cut <= answer_start {
                 assert_eq!((text.as_str(), routed.as_str()), (received, ""));
             } else {
                 assert_eq!(routed, reasoning, "cut={cut}");
-                assert_eq!(text, full[tag_end..cut].trim_start(), "cut={cut}");
+                assert_eq!(text, full[answer_start..cut], "cut={cut}");
             }
         }
     }

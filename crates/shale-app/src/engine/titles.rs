@@ -112,6 +112,10 @@ pub(super) async fn collect_provider_completion(
                 _ => {}
             }
         }
+        // The model stopped after its reasoning, so there is no completion.
+        if collected.trim_end().ends_with("</think>") {
+            return None;
+        }
         Some(collected)
     };
 

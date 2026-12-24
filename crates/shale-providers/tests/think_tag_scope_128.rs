@@ -384,8 +384,9 @@ async fn text_streams_at_once_and_survives_errors_and_stop() {
     let text = |text: &str| StreamPart::Text(text.into());
 
     for (tail, expected_tail) in [
-        // The tag is complete, so the rule decides without waiting for more.
-        ("</think>", StreamPart::TextWasReasoning),
+        // No answer follows the tag, so the text before it stays the answer.
+        ("</think>", text("</think>")),
+        ("</think>\n\n", text("</think>\n\n")),
         ("</thi", text("</thi")),
     ] {
         for is_stopped in [false, true] {

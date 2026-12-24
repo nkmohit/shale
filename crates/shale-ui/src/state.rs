@@ -3140,6 +3140,10 @@ impl ShaleUiState {
                         }
                     }
                     self.mark_message_text_dirty(message_id);
+                    if self.in_chat_find_open {
+                        // Matches in the moved text now point to the wrong place.
+                        self.recompute_in_chat_find_matches();
+                    }
                     effect.remeasure_row = row_ix;
                 }
             }
@@ -10204,6 +10208,13 @@ mod tests {
             )
         };
         assert_eq!(shown(&state).0, "Round 1\n\nstep 1\nstep 2.");
+        state.in_chat_find_open = true;
+        state.in_chat_find_query = "step 2".into();
+        state.recompute_in_chat_find_matches();
+        assert_eq!(
+            state.in_chat_find_matches[0].field,
+            InChatFindField::Content
+        );
 
         let effect = state.apply_core_event(CoreEvent::StreamTextWasReasoning {
             conversation_id: conv_id,
@@ -10215,6 +10226,11 @@ mod tests {
             shown(&state),
             ("Round 1\n\n".into(), "Before. step 1\nstep 2.".into())
         );
+        let [found] = state.in_chat_find_matches.as_slice() else {
+            panic!("one match: {:?}", state.in_chat_find_matches);
+        };
+        assert_eq!(found.field, InChatFindField::Reasoning);
+        assert_eq!(&shown(&state).1[found.start..found.end], "step 2");
         assert_eq!(
             state.active_history_tokens(),
             rescanned_history_tokens(&state)

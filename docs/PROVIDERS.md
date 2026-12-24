@@ -187,11 +187,11 @@ ollama serve
 
 ### Reasoning shown as part of the answer
 
-Some chat templates inject the opening tag, so a server without a reasoning parser (LM Studio, vLLM, llama.cpp, a gateway) streams only `reasoning...</think>answer`. Shale cannot know that such text is reasoning before `</think>` arrives. The reasoning therefore streams as part of the answer at first and moves into the reasoning block, whatever its length, as soon as the tag arrives. This works for every model on local runtimes and OpenAI-compatible endpoints, and for reasoning models on OpenRouter, and needs no setting.
+Some chat templates inject the opening tag, so a server without a reasoning parser (LM Studio, vLLM, llama.cpp, a gateway) streams only `reasoning...</think>answer`. Shale cannot know that such text is reasoning before `</think>` arrives. The reasoning therefore streams as part of the answer at first and moves into the reasoning block, whatever its length, as soon as the answer starts after the tag. The tag itself is removed. This works for every model on local runtimes and OpenAI-compatible endpoints, and for reasoning models on OpenRouter, and needs no setting.
 
-- `</think>` ends the reasoning only at the very start of a line or directly after plain text, and only if a line break, the end of the response, or the start of the answer (a letter, a digit, a `#` heading or a code fence) follows directly. After text that does not end a sentence, only a line break counts.
+- `</think>` ends the reasoning only at the very start of a line or directly after plain text, and only if a line break, a tool call, or the start of the answer (a letter, a digit, a `#` heading or a code fence) follows directly. After text that does not end a sentence, only a line break counts.
 - In code, block quotes, quotations and other unclear places, the tag stays in the answer as text, together with everything before it.
-- If you press **Stop** or the connection fails before `</think>` arrives, the text stays in the answer.
+- If the reply ends, you press **Stop**, or the connection fails before anything follows `</think>`, the text stays in the answer, together with the tag. Otherwise the answer would be empty.
 
 ---
 
