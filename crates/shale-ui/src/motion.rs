@@ -110,8 +110,14 @@ pub fn streaming_caret_opacity(delta: f32, reduced_motion: bool) -> f32 {
 
 /// Renders the blinking streaming caret shown at the end of actively streaming assistant output.
 ///
+/// The caret switches between dim and bright once per [`STREAM_CARET_BLINK_MS`]. Each switch draws
+/// the whole window, because GPUI draws a view together with all of its ancestors, so a smooth
+/// pulse would draw the window on every frame for as long as a reply runs. All carets follow one
+/// shared clock and switch in the same frame, so an Arena with several of them costs no more
+/// redraws than a single caret.
+///
 /// Respects `reduced_motion` by rendering a static caret at full opacity without scheduling
-/// repeating animation frames.
+/// any redraws.
 #[must_use]
 pub fn render_streaming_caret(
     id: impl Into<SharedString>,
@@ -136,8 +142,11 @@ pub fn render_streaming_caret(
     caret
         .with_animation(
             ElementId::Name(anim_id),
+            // The two steps are the start and the middle of the cycle, which `bounce` maps to
+            // 0.0 (dim) and 1.0 (bright).
             Animation::new(Duration::from_millis(STREAM_CARET_BLINK_MS * 2))
-                .repeat()
+                .repeat_synced()
+                .with_steps(2)
                 .with_easing(bounce(ease_in_out)),
             |el, delta| el.opacity(streaming_caret_opacity(delta, false)),
         )
