@@ -1742,7 +1742,9 @@ fn message_timestamps_switch_is_saved_575(cx: &mut TestAppContext) {
 fn temperature_press_survives_the_answer_to_an_earlier_prompt_save_573(cx: &mut TestAppContext) {
     use gpui_kit::component::slider::SliderEvent;
 
-    let (handle, view, commands) = mount_window(cx, inspector_state());
+    let mut state = inspector_state();
+    state.inspector_system_prompt_open = true;
+    let (handle, view, commands) = mount_window(cx, state);
     let prompt = PreferenceChange::SystemPrompt(Some("Answer in French.".into()));
     let slider = cx.read(|cx| view.read(cx).temp_slider().clone());
 
