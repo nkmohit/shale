@@ -1633,8 +1633,8 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
         let general_switches = window.find_all_by_role(gpui_kit::Role::Switch);
         assert_eq!(
             general_switches.len(),
-            3,
-            "expected all 3 Settings -> General switches to be observed"
+            4,
+            "expected all 4 Settings -> General switches to be observed"
         );
         assert_all_controls_have_distinct_names(
             &general_switches,
@@ -1657,6 +1657,11 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
                 "general-show-timestamps",
                 "Show message timestamps",
                 view.read(cx).state().show_timestamps,
+            ),
+            (
+                "general-system-notifications",
+                "System notifications",
+                view.read(cx).state().system_notifications,
             ),
         ];
 
@@ -1727,7 +1732,7 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
         // is exhaustive, so a new tab must state how many switches it is expected to show.
         for &tab in SettingsTab::ALL {
             let min_switches = match tab {
-                SettingsTab::General => 3,
+                SettingsTab::General => 4,
                 SettingsTab::Appearance | SettingsTab::Data => 2,
                 SettingsTab::Mcp | SettingsTab::Keybindings | SettingsTab::UsageCost => 1,
                 SettingsTab::Providers | SettingsTab::Presets | SettingsTab::Prompts => 0,
