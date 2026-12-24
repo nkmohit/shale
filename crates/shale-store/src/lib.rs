@@ -41,7 +41,10 @@ pub use backup::{
     cancel_pending_restore, finish_pending_restore, is_restore_prepared, prepare_restore,
     restore_database_from_backup, verify_backup_file,
 };
-pub use db::{Store, write_private_file, write_private_file_atomic, write_private_file_unique};
+pub use db::{
+    PermittedWrite, Store, permission_for_existing_file, write_permitted_file, write_private_file,
+    write_private_file_unique,
+};
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};
 pub use import_chatgpt::{ImportReport, import_chatgpt_export, import_chatgpt_reader};

@@ -45,7 +45,11 @@ fn should_deliver_event_to_window(
     is_primary: bool,
 ) -> bool {
     match event {
-        CoreEvent::SearchResults { window_id, .. } => *window_id == target_window_id,
+        CoreEvent::SearchResults { window_id, .. }
+        | CoreEvent::SaveDestinationChecked { window_id, .. }
+        | CoreEvent::ExportNeedsReplaceConfirmation { window_id, .. } => {
+            *window_id == target_window_id
+        }
         // The engine knows the primary window as `None`.
         CoreEvent::ConversationLoadFailed { window_id, .. } => {
             window_id.map_or(is_primary, |id| id == target_window_id)
@@ -971,6 +975,29 @@ mod tests {
         assert!(!should_deliver_event_to_window(&ev_b, win_a, false));
         assert!(should_deliver_event_to_window(&shared, win_a, false));
         assert!(should_deliver_event_to_window(&shared, win_b, false));
+
+        // Two windows can export the same thread to the same file, so only the window that sent
+        // the export may hear about the file that is in the way.
+        let checked = CoreEvent::SaveDestinationChecked {
+            window_id: win_a,
+            request_id: 1,
+            permission: shale_core::SavePermission::CreateOnly,
+        };
+        let question = CoreEvent::ExportNeedsReplaceConfirmation {
+            window_id: win_a,
+            conversation_id: ConversationId::new(),
+            format: shale_core::ExportFormat::Markdown,
+            destination: "notes.md".into(),
+            existing: shale_core::FileIdentity {
+                file_id: None,
+                size: 0,
+                modified: None,
+            },
+        };
+        for event in [checked, question] {
+            assert!(should_deliver_event_to_window(&event, win_a, false));
+            assert!(!should_deliver_event_to_window(&event, win_b, false));
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub mod mermaid;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
+pub mod save;
 pub mod text;
 pub mod text_encoding;
 pub mod theme;
@@ -140,6 +141,7 @@ pub use provider::{
     estimate_cost_for_model_at, pricing_change_instants, pricing_for_model_at,
     scheduled_model_pricing_at,
 };
+pub use save::{FileIdentity, SavePermission};
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use text_encoding::{BinaryContentError, DecodeDoubt, DecodedText, decode_text_bytes};
 pub use theme::{
