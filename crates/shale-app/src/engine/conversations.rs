@@ -164,6 +164,10 @@ pub(super) async fn handle_set_conversation_selection(
         model: Box::new(model.clone()),
         params: Box::new(params.clone()),
     };
+    // Before the save, because the window shows the choice even if the save fails.
+    if params.local_only {
+        state.keep_voice_on_local_network();
+    }
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         let mut model = complete_binding(&store, model)?;
