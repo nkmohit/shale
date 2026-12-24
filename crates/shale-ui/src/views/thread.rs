@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::ScrollableMask;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::message_scroller::MessageScroller;
@@ -13,9 +14,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString,
-    StyleRefinement, Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
+    App, Axis, ClipboardItem, Context, Display, Div, ElementId, Entity, FontWeight, HighlightStyle,
+    Hsla, InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder,
+    ScrollHandle, SharedString, StyleRefinement, Styled as _, StyledText, Window, canvas, div,
+    point, prelude::*, px,
 };
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
@@ -421,17 +423,21 @@ fn render_message_row(
                 .aria_label("Stopped")
                 .flex_shrink_0()
                 .child(
-                    Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                        .outline()
-                        .small()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .font_family(mono.clone())
-                                .whitespace_nowrap()
-                                .child("Stopped"),
-                        ),
+                    Tag::custom(
+                        p.warning_tint(0.14),
+                        p.warning_on_tint,
+                        p.warning.opacity(0.45),
+                    )
+                    .outline()
+                    .small()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(mono.clone())
+                            .whitespace_nowrap()
+                            .child("Stopped"),
+                    ),
                 )
         });
 
@@ -563,20 +569,7 @@ fn render_message_row(
                             .tooltip("Edit & branch")
                             .on_click(move |_, window, cx| {
                                 view_edit.update(cx, |this, cx| {
-                                    if let Some(content_for_edit) = this
-                                        .state
-                                        .active_tree
-                                        .as_ref()
-                                        .and_then(|t| t.get(msg_id))
-                                        .map(|m| m.content.clone())
-                                    {
-                                        this.state.editing_message_id = Some(msg_id);
-                                        this.composer_input.update(cx, |s, cx| {
-                                            s.set_value(content_for_edit, window, cx);
-                                            s.focus(window, cx);
-                                        });
-                                        cx.notify();
-                                    }
+                                    this.start_edit_and_branch(msg_id, window, cx);
                                 });
                             }),
                     ),
@@ -1620,18 +1613,20 @@ fn render_tool_call_card(
     let is_pending = tc.approval == ToolApprovalState::Pending;
 
     let state_tag = match &tc.approval {
-        ToolApprovalState::Pending => {
-            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                .outline()
-                .small()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .child("Pending approval"),
-                )
-        }
+        ToolApprovalState::Pending => Tag::custom(
+            p.warning_tint(0.14),
+            p.warning_on_tint,
+            p.warning.opacity(0.45),
+        )
+        .outline()
+        .small()
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child("Pending approval"),
+        ),
         ToolApprovalState::Approved => {
             Tag::custom(p.success.opacity(0.14), p.success, p.success.opacity(0.45))
                 .outline()
@@ -1656,18 +1651,20 @@ fn render_tool_call_card(
                         .child("Denied"),
                 )
         }
-        ToolApprovalState::Cancelled { .. } => {
-            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                .outline()
-                .small()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .child("Cancelled"),
-                )
-        }
+        ToolApprovalState::Cancelled { .. } => Tag::custom(
+            p.warning_tint(0.14),
+            p.warning_on_tint,
+            p.warning.opacity(0.45),
+        )
+        .outline()
+        .small()
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child("Cancelled"),
+        ),
     };
 
     let approve_id: gpui_kit::ElementId = if is_primary_pending {
@@ -2152,10 +2149,56 @@ fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla) -> impl IntoElement {
     .h(px(14.))
 }
 
+/// Keeps a sideways swipe over a code block with long lines inside that block, as tables do.
+///
+/// gpui-kit covers a code block with a wheel mask for the vertical axis only. gpui does not stop a
+/// scroll event at the element that used it, so without a horizontal mask one swipe would move the
+/// code and every scroller around it, such as the Arena column track. Blocks whose lines all fit
+/// get no mask, so a swipe over them still reaches the scroller outside.
+fn code_block_sideways_mask(
+    block: &gpui_kit::base::text::CodeBlock,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<impl IntoElement> {
+    // gpui-kit does not hand out the block's scroll handle. This is the key it stores the handle
+    // under, and the action bar is built in the same element scope, so both get the same handle.
+    let scroll_key = ("codeblock-scroll", block.span?.start);
+    let scroll_handle = window
+        .use_keyed_state(scroll_key, cx, |_, _| ScrollHandle::default())
+        .read(cx)
+        .clone();
+    // The action bar only covers a corner, so the mask is placed over the block by hand. The block
+    // is laid out before its actions, so the handle already has this frame's size.
+    let mask = canvas(
+        move |_, window, cx| {
+            if scroll_handle.max_offset().x <= px(0.5) {
+                return None;
+            }
+            let viewport = scroll_handle.bounds();
+            let mut mask = div()
+                .relative()
+                .w(viewport.size.width)
+                .h(viewport.size.height)
+                .child(ScrollableMask::new(Axis::Horizontal, &scroll_handle))
+                .into_any_element();
+            mask.prepaint_as_root(viewport.origin, viewport.size.into(), window, cx);
+            Some(mask)
+        },
+        |_, mask, window, cx| {
+            if let Some(mut mask) = mask {
+                mask.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .size_0();
+    Some(mask)
+}
+
 /// Shared corner action bar for Markdown fenced code blocks (`lang` pill + `Copy` button).
 pub fn code_block_copy_actions(
     block: &gpui_kit::base::text::CodeBlock,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
     let code = block.code();
@@ -2166,7 +2209,9 @@ pub fn code_block_copy_actions(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let sideways_mask = code_block_sideways_mask(block, window, cx);
     h_flex()
+        .children(sideways_mask)
         .gap(px(6.))
         .items_center()
         .px(px(4.))
@@ -2196,7 +2241,7 @@ pub(crate) fn code_block_actions_with_pane(
     block: &gpui_kit::base::text::CodeBlock,
     workspace: gpui_kit::WeakEntity<crate::views::ShaleRootView>,
     msg_id: shale_core::MessageId,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
     let code = block.code();
@@ -2209,7 +2254,9 @@ pub(crate) fn code_block_actions_with_pane(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let sideways_mask = code_block_sideways_mask(block, window, cx);
     h_flex()
+        .children(sideways_mask)
         .gap(px(4.))
         .items_center()
         .px(px(4.))
@@ -2268,12 +2315,12 @@ fn approval_note(
         .px(px(8.))
         .py(px(6.))
         .rounded(px(6.))
-        .bg(p.warning.opacity(0.12))
+        .bg(p.warning_tint(0.12))
         .border_1()
         .border_color(p.warning.opacity(0.45))
         .text_size(px(11.5))
         .font_family(mono)
-        .text_color(p.warning)
+        .text_color(p.warning_on_tint)
         .whitespace_normal()
         .child(text.into())
 }
@@ -2402,6 +2449,9 @@ pub fn build_markdown_style_with_typography(
         .border_1()
         .border_color(p.border)
         .bg(p.muted);
+    // As a plain block, the text is laid out at the width of the box, so gpui sees nothing to scroll
+    // sideways and cuts long lines. A grid column grows to the longest line instead.
+    code_block.display = Some(Display::Grid);
     code_block.overflow.x = Some(Overflow::Scroll);
     code_block.overflow.y = Some(Overflow::Scroll);
     code_block.text.white_space = Some(gpui_kit::WhiteSpace::Nowrap);
@@ -2413,6 +2463,13 @@ pub fn build_markdown_style_with_typography(
     table.overflow.x = Some(Overflow::Scroll);
 
     let table_head = StyleRefinement::default().bg(p.muted);
+    // Explicit pixel horizontal cell padding overrides `gpui-kit`'s default `.px_3()`
+    // (`0.75rem` per side) so `table_cell_padding_x` matches the actual rendered padding
+    // at every `rem_size` / UI font scale (85%–140% and 12px–20px prose). Without this,
+    // `gpui-kit` budgets a fixed `24px` (`CELL_PAD_PX`) while `.px_3()` expands with
+    // `rem_size` (e.g. `29.4px` at 140%), shrinking available cell text width and causing
+    // short words and numbers (`Budget`, `#9999`, `10,000`) to wrap mid-word / mid-digit.
+    let table_cell = StyleRefinement::default().px(px(12.)).py(px(7.));
 
     TextViewStyle::default()
         .paragraph_gap(gpui_kit::rems(gap_rem))
@@ -2426,6 +2483,7 @@ pub fn build_markdown_style_with_typography(
         .code_block(code_block)
         .table(table)
         .table_head(table_head)
+        .table_cell(table_cell)
 }
 
 /// Builds Shale's hanging blockquote container refinement (`border_l_2` primary accent + `14px` indent).
@@ -2532,7 +2590,9 @@ pub(crate) fn build_in_chat_highlight_styles(
             }
         } else {
             HighlightStyle {
-                background_color: Some(p.warning.opacity(0.32)),
+                background_color: Some(p.find_match_tint()),
+                // Reasoning and quotes use muted text, which is too faint on the highlight.
+                color: Some(p.foreground),
                 ..Default::default()
             }
         };
@@ -2929,6 +2989,7 @@ mod in_chat_find_highlight_tests {
             selection: primary,
             success: primary,
             warning,
+            warning_on_tint: warning,
             danger: warning,
             info: primary,
             syntax_key: primary,
@@ -2962,10 +3023,10 @@ mod in_chat_find_highlight_tests {
             "malformed, overlapping, non-char-boundary, and out-of-bounds ranges must be skipped"
         );
 
-        // Inactive match 0: translucent warning fill, no foreground override
+        // Inactive match 0: translucent warning fill with full-strength text
         assert_eq!(styles[0].0, 0..8);
-        assert_eq!(styles[0].1.background_color, Some(p.warning.opacity(0.32)));
-        assert_eq!(styles[0].1.color, None);
+        assert_eq!(styles[0].1.background_color, Some(p.find_match_tint()));
+        assert_eq!(styles[0].1.color, Some(p.foreground));
         assert_eq!(styles[0].1.font_weight, None);
 
         // Active match 1: strong primary accent fill + contrasting foreground + semibold
@@ -3021,5 +3082,40 @@ mod in_chat_find_highlight_tests {
         assert_eq!(format_tokens_per_sec(f64::INFINITY), None);
         assert_eq!(format_tokens_per_sec(42.4), Some("42 tok/s".to_string()));
         assert_eq!(format_tokens_per_sec(185.7), Some("186 tok/s".to_string()));
+    }
+
+    #[test]
+    fn build_markdown_style_uses_explicit_pixel_table_cell_padding_and_scroll() {
+        use gpui_kit::{AbsoluteLength, DefiniteLength};
+
+        let p = test_palette();
+        let expected_px = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(12.))));
+        let expected_py = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(7.))));
+
+        for style in [
+            build_markdown_style(p),
+            build_markdown_style_with_typography(p, 14.0, 1.55),
+            build_markdown_style_with_typography(p, 20.0, 1.90),
+        ] {
+            assert_eq!(
+                style.table.overflow.x,
+                Some(Overflow::Scroll),
+                "tables must scroll horizontally on genuine overflow"
+            );
+            assert_eq!(
+                style.table_cell.padding.left, expected_px,
+                "table_cell left padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(
+                style.table_cell.padding.right, expected_px,
+                "table_cell right padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(style.table_cell.padding.top, expected_py);
+            assert_eq!(style.table_cell.padding.bottom, expected_py);
+            assert_eq!(
+                style.table_cell.text.white_space, None,
+                "table cells should still allow long prose columns to wrap"
+            );
+        }
     }
 }

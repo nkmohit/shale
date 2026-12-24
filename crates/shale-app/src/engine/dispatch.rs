@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use shale_core::{AppCommand, Conversation, ConversationId, NotificationLevel};
 
+use crate::hotkey::HotkeyCommand;
+
 use super::EngineState;
 use super::arena::{dispatch_stop_arena, handle_pick_arena_winner, handle_run_arena};
 use super::attachments::{handle_attach_files, handle_fetch_url_context};
@@ -21,7 +23,7 @@ use super::import_export::{
 use super::knowledge::{
     handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
     handle_remove_knowledge_folder, handle_search_knowledge_preview,
-    handle_toggle_knowledge_folder,
+    handle_test_knowledge_embeddings, handle_toggle_knowledge_folder,
 };
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, handle_delete_mcp_server,
@@ -39,10 +41,10 @@ use super::quick_ask::{
 use super::resume::{ContinueReplyParams, handle_continue_reply};
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
-    dispatch_rebind_global_shortcut, dispatch_refresh_global_hotkey_status,
-    handle_check_for_updates, handle_delete_preset, handle_delete_prompt_template,
-    handle_import_prompt_templates, handle_import_zed_theme, handle_record_prompt_template_use,
-    handle_save_preferences, handle_save_preset, handle_save_prompt_template, handle_select_preset,
+    dispatch_hotkey_command, handle_check_for_updates, handle_delete_preset,
+    handle_delete_prompt_template, handle_import_prompt_templates, handle_import_zed_theme,
+    handle_record_prompt_template_use, handle_save_preferences, handle_save_preset,
+    handle_save_prompt_template, handle_select_preset,
 };
 use super::streaming::dispatch_stop_generation;
 use super::titles::handle_regenerate_title;
@@ -448,6 +450,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             format,
             destination_path,
+            overwrite_existing,
         } => {
             let s = Arc::clone(state);
             if !state.try_spawn_background_task(
@@ -458,6 +461,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         conversation_id,
                         format,
                         destination_path,
+                        overwrite_existing,
                         cancel,
                     )
                     .await;
@@ -536,6 +540,13 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Knowledge, async move {
                 handle_reindex_knowledge_folder(&s, folder_id).await;
+            });
+        }
+        AppCommand::TestKnowledgeEmbeddings { config } => {
+            // Not on the Knowledge lane: a long reindex must not delay the result.
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_test_knowledge_embeddings(&s, config).await;
             });
         }
         AppCommand::AttachFiles { paths } => {
@@ -648,10 +659,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             state.dispatch_cost_summary(period);
         }
         AppCommand::RebindGlobalShortcut { shortcut } => {
-            dispatch_rebind_global_shortcut(state, shortcut);
+            dispatch_hotkey_command(state, HotkeyCommand::RebindQuickAsk { shortcut });
         }
         AppCommand::RefreshGlobalHotkeyStatus => {
-            dispatch_refresh_global_hotkey_status(state);
+            dispatch_hotkey_command(state, HotkeyCommand::RefreshStatus);
         }
         AppCommand::SyncWindowState => {
             dispatch_sync_window_state(state);

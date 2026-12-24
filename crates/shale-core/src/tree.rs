@@ -154,10 +154,66 @@ pub struct Attachment {
     pub mime_type: String,
     pub kind: AttachmentKind,
     pub size_bytes: u64,
+    /// Where the content came from: the scheme and host of a web page, or a path
+    /// relative to a knowledge folder. Conversations saved by older versions can
+    /// still contain an absolute local path or a full URL, so use
+    /// [`Attachment::redacted_path`] for anything that leaves the database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_base64: Option<String>,
+}
+
+impl Attachment {
+    /// Returns the part of `path` that is safe to save or share.
+    ///
+    /// Only the scheme and host of a web URL are kept. Secret links often carry
+    /// their secret in the path (`/private-<token>/basic.ics`), where it cannot
+    /// be told apart from an ordinary word. Everything else is dropped, because
+    /// local paths take many forms (`/home/...`, `C:\...`, `\\server\share`,
+    /// `file://...`).
+    #[must_use]
+    pub fn redacted_path(&self) -> Option<String> {
+        web_origin(self.path.as_deref()?)
+    }
+
+    /// Returns `name` without the URL path that the name of a web page contains.
+    ///
+    /// Names of other attachments are returned unchanged.
+    #[must_use]
+    pub fn redacted_name(&self) -> Cow<'_, str> {
+        match self.name.split_once('/') {
+            Some((host, _)) if self.redacted_path().is_some() => {
+                Cow::Owned(format!("{host}/\u{2026}"))
+            }
+            _ => Cow::Borrowed(&self.name),
+        }
+    }
+
+    /// Whether [`Attachment::redact_source`] would leave this unchanged.
+    #[must_use]
+    pub fn is_source_redacted(&self) -> bool {
+        self.path == self.redacted_path() && self.name == self.redacted_name()
+    }
+
+    /// Removes local paths and URL secrets from `path` and `name`.
+    pub fn redact_source(&mut self) {
+        // The name is recognised as a URL label by the path, so it goes first.
+        self.name = self.redacted_name().into_owned();
+        self.path = self.redacted_path();
+    }
+}
+
+/// Returns `scheme://host[:port]` of an `http(s)` URL, or `None` for anything else.
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
 impl fmt::Debug for Attachment {
@@ -447,7 +503,7 @@ impl Message {
     }
 
     /// Estimates the USD cost for this message using its own recorded
-    /// `provider_id`, `model_id`, and `usage`.
+    /// `provider_id`, `model_id`, and `usage`, at the rates in effect when it was created.
     ///
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
@@ -456,7 +512,7 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_for_model(provider, model_id, usage)
+        crate::provider::estimate_cost_for_model_at(provider, model_id, usage, self.created_at)
     }
 }
 

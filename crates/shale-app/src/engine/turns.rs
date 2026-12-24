@@ -413,7 +413,8 @@ pub(super) fn resolve_cancelled_usage(
     )
 }
 
-/// [`resolve_cancelled_usage`] for explicit partial text.
+/// Text-based core of [`resolve_cancelled_usage`], shared with Arena columns,
+/// which are not [`Message`]s.
 pub(super) fn resolve_partial_usage(
     provider_usage: Option<TokenUsage>,
     content: &str,
