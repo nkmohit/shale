@@ -70,6 +70,7 @@ fn should_deliver_event_to_window(
         CoreEvent::SearchResults { window_id, .. }
         | CoreEvent::SearchFailed { window_id, .. }
         | CoreEvent::SaveDestinationChecked { window_id, .. }
+        | CoreEvent::LibraryTransferUpdated { window_id, .. }
         | CoreEvent::ArenaSessionsListed { window_id, .. }
         | CoreEvent::ArenaSessionsListFailed { window_id }
         | CoreEvent::ArenaSessionLoaded { window_id, .. }

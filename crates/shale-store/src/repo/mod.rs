@@ -18,7 +18,8 @@ mod usage_ledger;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shale_core::{ConversationId, CoreError, MessageId};
@@ -31,16 +32,17 @@ pub use mcp::{
     mcp_url_path_account, mcp_url_query_account,
 };
 
+pub(crate) use arena::{insert_arena_session_tx, visit_arena_sessions};
 pub(crate) use conversations::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
     imported_conversation_exists_tx, insert_branch_choices_tx, insert_conversation_tx,
-    keep_branch_choices_before_insert_tx,
+    keep_branch_choices_before_insert_tx, load_conversation,
 };
 pub(crate) use messages::{
-    imported_message_exists_tx, insert_message_tx, insert_message_without_spend_tx,
+    imported_message_exists_tx, insert_message_tx, insert_message_without_spend_tx, visit_messages,
 };
 pub(crate) use presets::upsert_preset_tx;
-pub(crate) use prompts::upsert_prompt_template_tx;
+pub(crate) use prompts::{decode_prompt_template_row, upsert_prompt_template_tx};
 pub(crate) use providers::upsert_provider_config_tx;
 pub(crate) use row_check::{KEYED_ROW_CHECKS, ROW_CHECKS, RowCheck};
 pub(crate) use settings::{get_setting_tx, set_setting_tx};
@@ -109,11 +111,39 @@ pub(super) fn opt_to_json<T: Serialize>(v: &Option<T>) -> StoreResult<Option<Str
         .transpose()
 }
 
+/// Whether `error` is about the content of one row, while the database itself works. An
+/// export can then leave out this row and go on.
+pub(crate) fn is_damaged_row(error: &StoreError) -> bool {
+    use rusqlite::Error;
+    matches!(
+        error,
+        StoreError::Json(_)
+            | StoreError::Corrupt { .. }
+            | StoreError::Core(_)
+            | StoreError::Sqlite(
+                Error::InvalidColumnType(..)
+                    | Error::FromSqlConversionFailure(..)
+                    | Error::IntegralValueOutOfRange(..)
+                    | Error::Utf8Error(..),
+            )
+    )
+}
+
+/// The start of a text column to name a row by, also if the row is damaged.
+pub(crate) fn readable_start(row: &Row<'_>, column: usize) -> String {
+    const MAX_BYTES: usize = 1000;
+    let bytes = match row.get_ref(column) {
+        Ok(ValueRef::Text(bytes) | ValueRef::Blob(bytes)) => bytes,
+        _ => return String::new(),
+    };
+    String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BYTES)]).into_owned()
+}
+
 // ---------------------------------------------------------------------------
 // Shared transaction helpers
 // ---------------------------------------------------------------------------
 
-pub(super) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i64> {
+pub(crate) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i64> {
     let sql = format!("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM {table}");
     Ok(conn.query_row(&sql, [], |r| r.get(0))?)
 }

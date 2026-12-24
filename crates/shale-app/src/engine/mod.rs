@@ -24,6 +24,7 @@ mod image_metadata;
 mod images;
 mod import_export;
 mod knowledge;
+mod library;
 mod local_models;
 mod local_runtime;
 mod mcp;

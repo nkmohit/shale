@@ -144,6 +144,25 @@ impl MessageRow {
     }
 }
 
+/// Calls `visit` for every message of a conversation, oldest first, with one in memory at
+/// a time.
+pub(crate) fn visit_messages(
+    conn: &Connection,
+    id: ConversationId,
+    mut visit: impl FnMut(Message) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let sql = format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1
+         ORDER BY created_at, seq"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut rows = statement.query(params![id.to_string()])?;
+    while let Some(row) = rows.next()? {
+        visit(MessageRow::read(row)?.into_message()?)?;
+    }
+    Ok(())
+}
+
 fn message_status_kind(status: &MessageStatus) -> &'static str {
     match status {
         MessageStatus::Pending => "pending",

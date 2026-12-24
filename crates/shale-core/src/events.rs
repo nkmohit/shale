@@ -24,6 +24,7 @@ use crate::ids::{
     PresetId, ProviderId, ToolCallId, VoiceSessionId, WindowId,
 };
 use crate::image_tokens::ImageSize;
+use crate::library::{LibraryImportChoices, LibraryTransferUpdate};
 use crate::local_models::{InstalledLocalModel, LocalModelPullOutcome, LocalModelPullProgress};
 use crate::local_runtime::OllamaSettings;
 use crate::mcp::{
@@ -1967,6 +1968,32 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         options: HtmlExportOptions,
     },
+    /// Writes the whole library to the file that the user chose in a save dialog.
+    ///
+    /// Replaces only the file that `permission` names. The engine answers this command and
+    /// the next two with [`CoreEvent::LibraryTransferUpdated`], and runs one at a time.
+    ExportLibrary {
+        window_id: WindowId,
+        destination: PathBuf,
+        permission: SavePermission,
+    },
+    /// Reads a library file and reports what an import would do, without changing anything.
+    PreviewLibraryImport {
+        window_id: WindowId,
+        source: PathBuf,
+    },
+    /// Imports the library file that a preview has read. Works in short steps, so that other
+    /// changes wait only for a moment.
+    ImportLibrary {
+        window_id: WindowId,
+        source: PathBuf,
+        /// The file from the preview. Any other file is refused.
+        file: FileIdentity,
+        choices: LibraryImportChoices,
+    },
+    /// Stops the running library export, preview or import. Nothing is kept of an export. An
+    /// import keeps what it has added, and importing the file again adds the rest.
+    StopLibraryTransfer,
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
     ///
     /// Never replaces an existing file: a taken name gets a number instead.
@@ -2964,6 +2991,12 @@ pub enum CoreEvent {
         destination: PathBuf,
         /// The file that the question is about. The answer covers no other file.
         existing: FileIdentity,
+    },
+    /// A library export, preview or import has ended or needs an answer. Meant for the
+    /// window that asked for it only.
+    LibraryTransferUpdated {
+        window_id: WindowId,
+        update: Box<LibraryTransferUpdate>,
     },
     /// User-facing status toast notification.
     ///

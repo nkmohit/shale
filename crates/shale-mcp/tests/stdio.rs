@@ -587,3 +587,48 @@ mod parent_death {
         assert!(stopped, "server {server} outlived its killed parent");
     }
 }
+
+#[tokio::test]
+async fn a_server_with_missing_parts_is_never_started() {
+    let fx = StdioFixture::new();
+    let without_argument = fx.config("ref", &["[REDACTED]"]);
+    let mut without_value = fx.config("ref", &[]);
+    let shale_core::McpTransport::Stdio { env, .. } = &mut without_value.transport else {
+        panic!("a command was expected");
+    };
+    env.insert("API_TOKEN".into(), "[REDACTED]".into());
+    let http = |url: &str, value: &str| shale_core::McpServerConfig {
+        transport: shale_core::McpTransport::Http {
+            url: url.into(),
+            headers: BTreeMap::from([("Authorization".into(), value.into())]),
+        },
+        ..without_argument.clone()
+    };
+    for (config, missing) in [
+        (without_argument.clone(), "argument "),
+        (without_value, "variable API_TOKEN"),
+        (
+            http("http://127.0.0.1:9/[REDACTED]/mcp", "x"),
+            "the address",
+        ),
+        (
+            http("http://127.0.0.1:9/mcp?[REDACTED]", "x"),
+            "the address",
+        ),
+        (
+            http("http://127.0.0.1:9/mcp", "[REDACTED]"),
+            "header Authorization",
+        ),
+    ] {
+        let manager = shale_mcp::McpManager::new();
+        manager.upsert_server(config).await;
+        let (_, reason) = manager.missing_parts_reason("ref").unwrap();
+        assert!(reason.contains(missing), "{reason}");
+        let error = manager.connect("ref").await.unwrap_err();
+        assert!(
+            matches!(&error, McpError::InvalidConfig(text) if *text == reason),
+            "{error}"
+        );
+    }
+    assert!(fx.log_lines().is_empty(), "nothing was started");
+}

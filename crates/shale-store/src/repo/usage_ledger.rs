@@ -138,6 +138,11 @@ pub(super) fn mark_message_usage_counted_tx(conn: &Connection, id: MessageId) ->
     set_message_link(conn, &id.to_string(), COUNTED_ELSEWHERE)
 }
 
+/// Key of one attempt of a column in `usage_ledger_ids_json`. Earlier attempts come first.
+pub(super) const fn arena_attempt_key(column: usize, attempt: usize) -> usize {
+    column + attempt * MAX_ARENA_COLUMNS
+}
+
 /// Adds or corrects one entry per finished attempt of a column of a just-saved session.
 ///
 /// Attempt `n` of a column is linked under the key `column + n * MAX_ARENA_COLUMNS`, so the first
@@ -204,7 +209,7 @@ pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> 
             let Some(entry) = entry else {
                 continue;
             };
-            let key = index + attempt * MAX_ARENA_COLUMNS;
+            let key = arena_attempt_key(index, attempt);
             if let Some(&ledger_id) = linked.get(&key) {
                 let (input, output, reasoning, cached, cache_creation) =
                     usage_columns(Some(&entry.usage));

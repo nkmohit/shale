@@ -21,6 +21,7 @@ pub mod ids;
 pub mod image;
 pub mod image_tokens;
 pub mod jsonc;
+pub mod library;
 pub mod local_models;
 pub mod local_runtime;
 pub mod markdown;

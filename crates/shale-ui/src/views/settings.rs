@@ -7025,6 +7025,7 @@ impl ShaleRootView {
             .child(migration_cards)
             .child(export_card)
             .child(self.render_database_backup_card(p, cx))
+            .child(self.render_library_card(cx))
     }
 
     /// Backup and restore of the whole database. A restore is confirmed here and happens at

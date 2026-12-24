@@ -45,6 +45,7 @@ use super::knowledge::{
     handle_set_conversation_knowledge_folder, handle_test_knowledge_embeddings,
     handle_toggle_knowledge_folder,
 };
+use super::library::{LibraryTransfer, dispatch_library_transfer};
 use super::local_models::{
     dispatch_delete_local_model, dispatch_list_local_models, dispatch_pull_local_model,
     stop_local_model_pull,
@@ -914,6 +915,38 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                     handle_count_html_export_redactions(&s, conversation_id, options, cancel).await;
                 },
             );
+        }
+        AppCommand::ExportLibrary {
+            window_id,
+            destination,
+            permission,
+        } => dispatch_library_transfer(
+            state,
+            window_id,
+            LibraryTransfer::Export {
+                destination,
+                permission,
+            },
+        ),
+        AppCommand::PreviewLibraryImport { window_id, source } => {
+            dispatch_library_transfer(state, window_id, LibraryTransfer::Preview { source });
+        }
+        AppCommand::ImportLibrary {
+            window_id,
+            source,
+            file,
+            choices,
+        } => dispatch_library_transfer(
+            state,
+            window_id,
+            LibraryTransfer::Import {
+                source,
+                file,
+                choices,
+            },
+        ),
+        AppCommand::StopLibraryTransfer => {
+            state.stop_background_task(BackgroundTaskKey::LibraryTransfer);
         }
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);

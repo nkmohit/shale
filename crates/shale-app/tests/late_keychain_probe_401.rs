@@ -138,18 +138,30 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
         }
         _ => None,
     };
-    let unreadable = recv_until(&mut events, |event| is_unreadable(event).is_some()).await;
+    let is_refused = |event: &CoreEvent| {
+        matches!(event, CoreEvent::McpServersUpdated { servers, .. }
+            if servers.iter().any(|(_, status)| matches!(status, McpServerStatus::Error(_))))
+    };
+    // The refusal of the server can come before or between the other events.
+    let mut was_refused = false;
+    let unreadable = recv_until(&mut events, |event| {
+        was_refused |= is_refused(event);
+        is_unreadable(event).is_some()
+    })
+    .await;
     assert_eq!(is_unreadable(&unreadable), Some(true), "not a missing key");
-    let before = recv_until(&mut events, |event| is_configured(event).is_some()).await;
+    let before = recv_until(&mut events, |event| {
+        was_refused |= is_refused(event);
+        is_configured(event).is_some()
+    })
+    .await;
     assert_eq!(is_configured(&before), Some(false));
-    let first_request = tokio::time::timeout(TEST_DEADLINE, mcp_requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!first_request.contains("saved-mcp-token"));
+    if !was_refused {
+        recv_until(&mut events, is_refused).await;
+    }
     assert!(
-        first_request.starts_with("POST /mcp HTTP/1.1"),
-        "the marker of an unreadable query must not be sent: {first_request}"
+        mcp_requests.try_recv().is_err(),
+        "nothing may be sent without the query"
     );
 
     answer.send(()).unwrap();

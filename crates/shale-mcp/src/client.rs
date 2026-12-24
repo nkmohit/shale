@@ -419,6 +419,8 @@ impl fmt::Debug for McpClient {
 impl McpClient {
     /// Connects to the server described by `config` and completes the handshake.
     ///
+    /// Fails before anything is started or sent if a part of the configuration is missing.
+    ///
     /// The client cannot ask the user anything, so it does not offer
     /// elicitation. See [`Self::connect_interactive`].
     pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
@@ -448,6 +450,9 @@ impl McpClient {
         broker: Option<ElicitationBroker>,
         known_legacy: bool,
     ) -> McpResult<Arc<Self>> {
+        if let Some(reason) = config.transport.missing_parts_reason() {
+            return Err(McpError::InvalidConfig(reason));
+        }
         reject_missing_credentials(&config.transport)?;
         let open = async || -> McpResult<(Arc<dyn Transport>, TransportEventReceiver)> {
             let (events_tx, events_rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);

@@ -58,7 +58,7 @@ pub(crate) fn upsert_prompt_template_tx(
     Ok(())
 }
 
-pub(super) fn decode_prompt_template_row(row: &Row<'_>) -> StoreResult<PromptTemplate> {
+pub(crate) fn decode_prompt_template_row(row: &Row<'_>) -> StoreResult<PromptTemplate> {
     let id: String = row.get(0)?;
     let slug: String = row.get(1)?;
     let title: String = row.get(2)?;

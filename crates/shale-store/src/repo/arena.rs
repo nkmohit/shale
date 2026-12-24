@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{ArenaSession, ArenaSessionId, ConversationId, CoreError, Message, MessageId};
 
 use crate::db::Store;
@@ -14,10 +14,10 @@ use super::conversations::{
 };
 use super::messages::insert_message_without_spend_tx;
 use super::ratings::arena_ratings;
-use super::usage_ledger::sync_arena_usage_tx;
+use super::usage_ledger::{arena_attempt_key, sync_arena_usage_tx};
 use super::{
-    bump_updated_at, from_micros, opt_to_json, parse_id, parse_json, parse_opt_json, to_micros,
-    validate_parent_in_conversation,
+    bump_updated_at, from_micros, opt_to_json, parse_id, parse_json, parse_opt_json,
+    readable_start, to_micros, validate_parent_in_conversation,
 };
 
 /// Arena sessions.
@@ -161,6 +161,65 @@ impl Store {
             )? > 0)
         })
     }
+}
+
+/// Calls `visit` for every arena session, oldest first, with one in memory at a time. A
+/// damaged row is passed on as an error with the start of its prompt, so that `visit` can
+/// name and skip it.
+pub(crate) fn visit_arena_sessions(
+    conn: &Connection,
+    mut visit: impl FnMut(&str, StoreResult<ArenaSession>) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let mut statement = conn.prepare(
+        "SELECT id, prompt, columns_json, winner, created_at, context_json
+         FROM arena_sessions
+         ORDER BY created_at, id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let prompt = readable_start(row, 1);
+        let run = arena_row(row)
+            .map_err(StoreError::from)
+            .and_then(arena_from_row);
+        visit(&prompt, run)?;
+    }
+    Ok(())
+}
+
+/// Inserts an arena session that was imported. Returns `false` if its id is stored already.
+///
+/// Its attempts never count as spending here, also when a column is retried later.
+pub(crate) fn insert_arena_session_tx(
+    conn: &Connection,
+    session: &ArenaSession,
+) -> StoreResult<bool> {
+    // No row of the ledger has the id 0.
+    let counted: BTreeMap<usize, i64> = session
+        .columns
+        .iter()
+        .enumerate()
+        .flat_map(|(index, column)| {
+            let attempts = column.prior_attempts.len() + usize::from(column.usage.is_some());
+            (0..attempts).map(move |attempt| (arena_attempt_key(index, attempt), 0))
+        })
+        .collect();
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO arena_sessions
+                 (id, prompt, columns_json, winner, created_at, context_json,
+                  usage_ledger_ids_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO NOTHING",
+        )?
+        .execute(params![
+            session.id.to_string(),
+            session.prompt,
+            serde_json::to_string(&session.columns)?,
+            session.winner.map(|w| w as i64),
+            to_micros(session.created_at),
+            opt_to_json(&session.context)?,
+            serde_json::to_string(&counted)?,
+        ])?;
+    Ok(inserted > 0)
 }
 
 pub(super) type ArenaRow = (String, String, String, Option<i64>, i64, Option<String>);
