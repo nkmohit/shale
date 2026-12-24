@@ -27,7 +27,7 @@ use shale_core::{
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
-use crate::export::{redact_attachment_sources, sanitize_markdown_heading};
+use crate::export::{redact_private_details, sanitize_markdown_heading};
 use crate::redaction::redact_text;
 
 /// Largest picture that is embedded, as base64 text.
@@ -229,9 +229,9 @@ impl<'a> Page<'a> {
             self.left_out.insert(hidden);
             return;
         }
-        // Older conversations can hold local paths and full addresses of attachments. These
+        // Older conversations can hold local paths and full addresses of attachments. Such details
         // never go into an export, with or without redaction of the text.
-        let message = &*redact_attachment_sources(message);
+        let message = &*redact_private_details(message);
         let number = self.numbers.len() + 1;
         self.numbers.insert(message.id, number);
 

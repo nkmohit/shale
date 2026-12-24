@@ -109,7 +109,7 @@ fn log_signal(signal: i32) {
     let _ = thread::Builder::new()
         .name("shale-signal-log".to_owned())
         .spawn(move || {
-            // A closed terminal fails this write; `init_logging` makes that harmless.
+            // A closed terminal fails this write; `diagnostics::init` makes that harmless.
             tracing::info!(signal, "termination signal received; shutting down");
         });
 }
@@ -336,6 +336,7 @@ mod tests {
                 "--nocapture",
             ])
             .env(CHILD_DIR_ENV, dir)
+            .env(shale_app::diagnostics::LOG_DIR_ENV, dir.join("logs"))
             // The default level logs the signal, which these tests rely on.
             .env_remove("RUST_LOG")
             .stdout(Stdio::null());
@@ -354,7 +355,7 @@ mod tests {
         let Some(dir) = std::env::var_os(CHILD_DIR_ENV).map(PathBuf::from) else {
             return;
         };
-        crate::init_logging();
+        let _diagnostics = shale_app::diagnostics::init();
         let first_signal = match std::env::var(CHILD_DEADLINE_MS_ENV) {
             Ok(millis) => watch_with_deadline(Duration::from_millis(
                 millis.parse().expect("parse deadline"),
