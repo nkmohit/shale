@@ -7352,6 +7352,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "minisign",
+ "rusqlite",
  "serde_json",
  "shale-bench",
  "shale-core",
