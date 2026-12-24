@@ -167,13 +167,20 @@ impl ShaleRootView {
         let needs_key = selected.keychain_account().is_some();
         let has_key = self.state.web_search_keys.contains(&selected);
 
-        let mut backends = h_flex().gap(px(6.)).flex_wrap();
+        let mut backends = h_flex()
+            .id("settings-web-search-backends")
+            .role(AccessRole::RadioGroup)
+            .aria_label("Search service")
+            .gap(px(6.))
+            .flex_wrap();
         for &backend in WebSearchBackend::ALL {
             backends = backends.child(
                 Button::new(("settings-web-search-backend", backend as usize))
                     .outline()
                     .xsmall()
                     .label(backend.label())
+                    .role(AccessRole::RadioButton)
+                    .toggled(backend == selected)
                     .selected(backend == selected)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         // A key typed for one service must not be saved for another.

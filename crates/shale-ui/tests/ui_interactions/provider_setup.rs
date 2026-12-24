@@ -82,7 +82,7 @@ fn unconfigured_profile_shows_setup_notice_that_deep_links_to_the_provider(
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            window.find("composer-provider-setup").label(),
+            window.find("composer-provider-setup-text").label(),
             Some("No model is ready yet. Choose a model or add an API key to start.")
         );
         window.click("composer-switch-model", cx);
@@ -248,7 +248,7 @@ fn arena_notice_rescans_for_a_local_runtime_started_after_launch(cx: &mut TestAp
         assert_eq!(window.find("arena-run-btn").disabled(), Some(true));
         assert!(
             window
-                .find("arena-provider-setup")
+                .find("arena-provider-setup-text")
                 .label()
                 .is_some_and(|label| label.contains("rescan"))
         );
@@ -319,7 +319,7 @@ fn local_stand_in_goes_back_to_the_default_only_with_a_click(cx: &mut TestAppCon
         assert_eq!(view.read(cx).state().active_provider, ProviderKind::Ollama);
         assert!(
             window
-                .find("composer-stand-in")
+                .find("composer-stand-in-text")
                 .label()
                 .is_some_and(|label| label.contains("Anthropic receives this whole chat"))
         );

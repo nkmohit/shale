@@ -608,7 +608,7 @@ fn dropped_folder_is_added_only_after_the_user_confirms_it(cx: &mut TestAppConte
 
         // Declining the first folder shows the second one and adds nothing.
         let label = window
-            .find("composer-folder-proposal")
+            .find("composer-folder-proposal-question")
             .label()
             .expect("prompt label")
             .to_owned();
@@ -618,7 +618,7 @@ fn dropped_folder_is_added_only_after_the_user_confirms_it(cx: &mut TestAppConte
         assert!(added().is_empty());
 
         let label = window
-            .find("composer-folder-proposal")
+            .find("composer-folder-proposal-question")
             .label()
             .expect("prompt label")
             .to_owned();

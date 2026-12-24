@@ -1,6 +1,5 @@
 //! Folder settings dialog, and the line that shows what a chat has from its folder.
 
-use crate::views::a11y::AccessRole;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,6 +16,7 @@ use shale_core::{
 
 use crate::folder_setup::{FolderEditor, FolderSetupAction};
 use crate::theme::{ShalePalette, UiFontScale, popover_shadow, text_tooltip};
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::composer::BANNER_TEXT_MIN_WIDTH;
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -287,7 +287,7 @@ impl ShaleRootView {
             .id(id)
             .test_support()
             .role(AccessRole::Group)
-            .aria_label(text.clone())
+            .aria_label("Folder settings of this chat")
             .w_full()
             .min_w_0()
             .px(px(10.))
@@ -306,6 +306,9 @@ impl ShaleRootView {
             .child(Icon::new(IconName::Folder).xsmall().flex_shrink_0())
             .child(
                 div()
+                    .id(SharedString::from(format!("{id}-text")))
+                    .test_support()
+                    .a11y_static_text(text.clone())
                     .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
                     .flex_1()
                     .when(!setup.shows_full_text, |text| text.truncate())
@@ -417,7 +420,12 @@ impl ShaleRootView {
                 .child(text)
         };
 
-        let mut presets = h_flex().gap(px(4.)).flex_wrap();
+        let mut presets = h_flex()
+            .id("folder-editor-presets")
+            .role(AccessRole::RadioGroup)
+            .aria_label("Default preset")
+            .gap(px(4.))
+            .flex_wrap();
         let is_known = |id: &PresetId| self.state.presets.iter().any(|preset| preset.id == *id);
         // Without this entry the dialog would claim that the folder has no preset.
         let deleted = editor.default_preset_id.filter(|id| !is_known(id));
@@ -432,6 +440,8 @@ impl ShaleRootView {
         for (idx, (preset_id, label)) in choices.enumerate() {
             let button = Button::new(SharedString::from(format!("folder-editor-preset-{idx}")))
                 .xsmall()
+                .role(AccessRole::RadioButton)
+                .toggled(editor.default_preset_id == preset_id)
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(editor) = &mut this.state.folder_ui.editor {
@@ -543,12 +553,20 @@ impl ShaleRootView {
                                 .id("folder-editor-changed-elsewhere")
                                 .test_support()
                                 .role(AccessRole::Group)
-                                .aria_label(text)
+                                .aria_label("Folder changed elsewhere")
                                 .gap(px(6.))
                                 .items_center()
                                 .text_size(px(12.))
                                 .text_color(p.foreground)
-                                .child(div().flex_1().min_w_0().child(text))
+                                .child(
+                                    div()
+                                        .id("folder-editor-changed-elsewhere-text")
+                                        .test_support()
+                                        .a11y_static_text(text)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(text),
+                                )
                                 .child(
                                     Button::new("folder-editor-load-other")
                                         .outline()

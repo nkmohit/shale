@@ -1,7 +1,6 @@
 //! Shared guidance for a model whose provider cannot take requests yet: the notice above the
 //! Chat and Arena composers, and the deep link to one provider's card in Settings.
 
-use crate::views::a11y::AccessRole;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex};
@@ -16,6 +15,7 @@ use crate::fallback::CardModel;
 use crate::state::{AppMode, ModelPickerTarget, SettingsTab, short_model_label};
 use crate::theme::{ShalePalette, UiFontScale};
 use crate::views::ShaleRootView;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::composer::BANNER_TEXT_MIN_WIDTH;
 
 /// Extra bottom inset for toasts while a setup notice makes the composer card taller, so a
@@ -146,6 +146,7 @@ impl ShaleRootView {
             );
         notice_strip(
             SharedString::from(format!("{id_prefix}-provider-setup")),
+            "Provider setup",
             message,
             actions.into_any_element(),
             cx,
@@ -195,6 +196,7 @@ impl ShaleRootView {
             );
         notice_strip(
             "composer-stand-in".into(),
+            "Model of this chat",
             message,
             actions.into_any_element(),
             cx,
@@ -216,19 +218,22 @@ impl ShaleRootView {
 }
 
 /// Lays out a warning strip at the top of a composer card: icon, message, then `actions`.
+/// `name` is its short name for screen readers, which read the message as a text of its own.
 fn notice_strip(
     id: SharedString,
+    name: &'static str,
     message: String,
     actions: AnyElement,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let p = ShalePalette::from_app(cx);
     let ui = UiFontScale::from_app(cx);
+    let text_id = SharedString::from(format!("{id}-text"));
     h_flex()
         .id(id)
         .test_support()
         .role(AccessRole::Group)
-        .aria_label(message.clone())
+        .aria_label(name)
         .px(px(12.))
         .py(px(6.))
         .bg(p.warning.opacity(0.10))
@@ -252,6 +257,9 @@ fn notice_strip(
                 )
                 .child(
                     div()
+                        .id(text_id)
+                        .test_support()
+                        .a11y_static_text(message.clone())
                         .flex_1()
                         .min_w_0()
                         .text_size(ui.px(11.5))
