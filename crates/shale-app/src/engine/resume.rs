@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use shale_core::{
-    ConversationId, CoreEvent, GenerationSample, Message, MessageId, MessageStatus, ModelParams,
-    NotificationLevel, ProviderId, ResponseLatency, Role, TokenUsage, UsageRecord, UsageSource,
-    estimate_cost_with_images_at, reply_cost_usd, turn_request_count,
+    ConversationId, ConversationTree, CoreEvent, EndpointClass, GenerationSample, Message,
+    MessageId, MessageStatus, ModelBinding, ModelParams, NotificationLevel, ProviderId,
+    ResponseLatency, Role, TokenUsage, UsageRecord, UsageSource, estimate_cost_with_images_at,
+    reply_cost_usd, turn_request_count,
 };
 
 use super::EngineState;
@@ -313,6 +314,31 @@ pub(super) struct ContinueReplyParams {
     pub(super) tool_scope: PendingToolScope,
 }
 
+/// Records that a turn of the chat ran on a local address, as `bind_turn_selection` does for a
+/// new turn. The model of the chat stays, because "Continue" does not change it. Returns whether
+/// the chat changed.
+fn mark_chat_as_local(
+    store: &shale_store::Store,
+    tree: &mut ConversationTree,
+) -> shale_store::StoreResult<bool> {
+    let conversation = tree.conversation_mut();
+    let Some(binding) = conversation
+        .model_binding
+        .as_mut()
+        .filter(|binding| binding.endpoint != Some(EndpointClass::Local))
+    else {
+        return Ok(false);
+    };
+    let marked = ModelBinding {
+        endpoint: Some(EndpointClass::Local),
+        ..binding.clone()
+    };
+    let params = conversation.model_params.clone().unwrap_or_default();
+    store.set_conversation_selection(conversation.id, conversation.preset_id, &marked, &params)?;
+    *binding = marked;
+    Ok(true)
+}
+
 pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: ContinueReplyParams) {
     let ContinueReplyParams {
         conversation_id,
@@ -330,6 +356,7 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
     let store = Arc::clone(&state.store);
     let stored = tokio::task::spawn_blocking(move || store.get_message(assistant_message_id)).await;
     let mut provider_id = provider_id;
+    let mut endpoint = None;
     if let Ok(Ok(Message {
         provider_id: Some(provider),
         model_id: Some(model_id),
@@ -340,7 +367,10 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
             .choose_chat_provider(conversation_id, provider_id, provider, params.local_only)
             .await
         {
-            Ok((id, _)) => id,
+            Ok((id, class)) => {
+                endpoint = Some(class);
+                id
+            }
             Err(reason) => {
                 state.ask_for_provider(format!("{model_id}: {reason}"));
                 return;
@@ -421,6 +451,8 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
             tree.switch_to_branch(assistant_message_id)?;
             store.set_active_leaf(conversation_id, Some(assistant_message_id))?;
         }
+        let is_marked_local =
+            endpoint == Some(EndpointClass::Local) && mark_chat_as_local(&store, &mut tree)?;
         let resumed = ResumedReply::capture(&message);
         store.update_message_status(assistant_message_id, &MessageStatus::Streaming)?;
         let mut assistant_msg = message;
@@ -430,13 +462,13 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
         }
         Ok::<_, shale_store::StoreError>((
             tree,
-            leaf_changed,
+            leaf_changed || is_marked_local,
             Ok((assistant_msg, history, provider_kind, model_id, resumed)),
         ))
     })
     .await;
 
-    let (tree, leaf_changed, outcome) = match prep {
+    let (tree, conversation_changed, outcome) = match prep {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(err)) => {
             state.notify(
@@ -452,7 +484,7 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
         }
     };
     let params = with_folder_setup(state, tree.conversation(), params).await;
-    let conversation = leaf_changed.then(|| tree.conversation().clone());
+    let conversation = conversation_changed.then(|| tree.conversation().clone());
     state.cache_loaded_tree_if_fresh(tree, stamp);
     let (assistant_msg, history, provider_kind, model_id, resumed) = match outcome {
         Ok(ready) => ready,
