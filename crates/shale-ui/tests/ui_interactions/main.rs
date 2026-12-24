@@ -46,6 +46,7 @@ mod damaged_database;
 mod delete_confirm;
 mod elicitation;
 mod helpers;
+mod html_export;
 mod layout_and_chrome;
 mod lazy_settings_inputs;
 mod mcp_context;

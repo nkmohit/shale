@@ -64,6 +64,7 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](crates/shale-bench
 | Conversation tree branch switch (depth 1,000) | `p50 < 1.0 ms` (`O(depth)`) |
 | Loaded working-set RSS (50 chats × 500 messages) | < 250 MiB |
 | Knowledge base hybrid search (1,000 docs) | `p50 < 200.0 ms` & `p95 < 250.0 ms` |
+| Shareable HTML export (1,000 messages) | `p50 < 500 ms` goal (`p50 < 1500 ms` CI gate), and at most 3 times as long for 2,000 messages |
 | Engine soak (`shale-bench soak --engine`) | registries drained or within their caps, `<= 4` new live tasks & `<= 15 MiB` / `15%` post-warmup RSS growth |
 | Release download size (gzip-9 stripped binary) | < 30 MB compressed (< 60 MB raw) with headroom tracking |
 

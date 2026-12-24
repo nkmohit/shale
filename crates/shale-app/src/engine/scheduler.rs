@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shale_core::{
-    ConversationId, CoreEvent, CostPeriod, NoticeScope, ProviderId, ProviderKind,
-    SearchIndexStatus, WindowId,
+    ConversationId, CoreEvent, CostPeriod, HtmlExportOptions, NotificationLevel, ProviderId,
+    ProviderKind, SearchIndexStatus, WindowId,
 };
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -225,6 +225,7 @@ pub(super) enum BackgroundTaskKey {
     ImportChatGpt,
     ImportAuto,
     ExportConversation(ConversationId),
+    CountHtmlExportRedactions(ConversationId, HtmlExportOptions),
     ExportArtifact(u64),
     /// Keyed by run as well: a stopped run may still be winding down when the next one starts.
     CompactBranch {

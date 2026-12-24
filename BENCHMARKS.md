@@ -2,7 +2,7 @@
 
 All numbers below are real measurements captured directly by `shale-bench`.
 
-**Measurement Scope:** Section 1 covers all 13 `shale-bench ci` gates in two tables. The first reports **headless library and storage microbenchmarks** plus release binary size captured on the host disclosed below. The second reports headless GPUI and Xvfb/Lavapipe **proxies** captured on a CI runner. Neither table measures full-GUI application RAM (GPUI runtime, fonts, text layout, GPU textures/buffers), end-to-end token-to-pixel latency, GPU scroll/streaming frame pacing (FPS or dropped frames), or Electron competitor baselines. Hardware-dependent GUI and cross-application metrics are listed separately in Section 4 as **not yet measured** until captured on real desktop GPU hardware.
+**Measurement Scope:** Section 1 covers all 14 `shale-bench ci` gates in three tables. The first reports **headless library and storage microbenchmarks** plus release binary size captured on the host disclosed below. The second reports headless GPUI and Xvfb/Lavapipe **proxies** captured on a CI runner. The third is the shareable HTML export, which has no recorded figure yet. No table measures full-GUI application RAM (GPUI runtime, fonts, text layout, GPU textures/buffers), end-to-end token-to-pixel latency, GPU scroll/streaming frame pacing (FPS or dropped frames), or Electron competitor baselines. Hardware-dependent GUI and cross-application metrics are listed separately in Section 4 as **not yet measured** until captured on real desktop GPU hardware.
 
 ## Host & Build Environment Disclosure
 
@@ -51,11 +51,19 @@ All six are **headless or software-rendered proxies**. Gates 8a–8c time CPU la
 
 > **Known instability:** gates 9a–9c do not pass on every run. At the same commit, the scheduled runs [`50830923637`](https://github.com/nkmohit/shale/actions/runs/50830923637) and [`51075644716`](https://github.com/nkmohit/shale/actions/runs/51075644716) failed them because 2 of 5 and 1 of 5 launches did not signal a first frame within 15 s. Those runs kept no app output. The first failure with output, [run `51348221743`](https://github.com/nkmohit/shale/actions/runs/51348221743), shows that launch 4 of 5 did not hang: it aborted after 224 ms with `failed to connect to X server ":99"`. The likely cause is the test display, not a slow start. By default Xvfb resets when its last client disconnects and drops clients that are still connecting, and the app's global hotkey probe opens and closes a connection while the window backend connects. CI now starts Xvfb with `-noreset`. This explanation comes from the Xvfb and app sources and has not been reproduced in isolation. CI keeps the output of every launch in the `benchmark-report` artifact, so a new failure can be diagnosed.
 
+### Shareable HTML Export (Gate 10)
+
+This gate is newer than the captures above, so its release figure is **not recorded yet**. The next full capture must fill it in. The goal is `p50 < 500 ms`; the budget is wider because shared CI runners differ a lot in speed.
+
+| Gate | Workload | Budget | p50 | p95 | p99 | Max | Status | Notes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | :---: | --- |
+| **Shareable HTML Export** | 1000 messages with lists, code and links, but no tool calls, reasoning or attachments; redaction on | `p50 < 1500 ms & < 3.0x for twice the messages` | not recorded | not recorded | not recorded | not recorded | not recorded | headless `shale-store` export with redaction, without writing the file |
+
 ### Methodology & Scope Notes
 
 - **Store Working-Set RSS (Headless)**: Runs `shale-bench working-set-probe` in an isolated child process that only calls `Store::list_conversations` and `Store::load_tree`. It does **not** initialize GPUI, load fonts, run text layout, or allocate GPU buffers; full-GUI application RAM with 50 chats × 500 messages loaded is **not yet measured**.
 - **4-Way Arena Flush CPU, Tokens Dropped (Headless)**: Measures only headless 8 ms coalescer flush CPU (string append + incremental Markdown block splitting) and verifies dropped *tokens* against a local mock SSE server. It does **not** measure end-to-end token-to-pixel latency or UI dropped frames; both are **not yet measured**.
-- **Core & Storage Microbenchmarks**: `ConversationTree` load/switch, SQLite FTS5 search, and Local Knowledge Base hybrid search time headless `shale-core` and `shale-store` crate paths directly without GUI rendering.
+- **Core & Storage Microbenchmarks**: `ConversationTree` load/switch, SQLite FTS5 search, Local Knowledge Base hybrid search, and the shareable HTML export time headless `shale-core` and `shale-store` crate paths directly without GUI rendering.
 
 ## 2. 4-Way Parallel Arena SSE Stream Telemetry (Headless)
 
@@ -157,7 +165,7 @@ Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and d
 ### Reproducing Benchmarks Locally
 
 ```bash
-# 1. Run all 13 CI performance gates (gates 9a-9c launch the release app and need a display)
+# 1. Run all 14 CI performance gates (gates 9a-9c launch the release app and need a display)
 cargo build --release -p shale-app
 cargo run --release -p shale-bench -- ci --app-gates --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget
 

@@ -1,4 +1,4 @@
-//! Conversation export to Markdown and JSON.
+//! Conversation export to Markdown and JSON. [`crate::export_html`] writes HTML.
 //!
 //! Exports contain conversation content only: they never include API keys or
 //! MCP secrets (those never enter the database), and Markdown omits attachment
@@ -275,7 +275,7 @@ fn role_heading(role: Role) -> &'static str {
     }
 }
 
-fn sanitize_markdown_heading(raw: &str) -> String {
+pub(crate) fn sanitize_markdown_heading(raw: &str) -> String {
     raw.split(['\r', '\n', '\u{2028}', '\u{2029}'])
         .map(str::trim)
         .filter(|part| !part.is_empty())

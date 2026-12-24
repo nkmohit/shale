@@ -15,6 +15,7 @@ pub mod db;
 mod embedded_document;
 pub mod error;
 pub mod export;
+pub mod export_html;
 mod fts_text;
 pub mod import_chatgpt;
 pub mod importers;
@@ -24,6 +25,7 @@ pub mod maintenance;
 pub mod migrations;
 pub mod pdf;
 mod profile;
+mod redaction;
 pub mod relocate;
 pub mod repo;
 pub mod salvage;
@@ -48,6 +50,7 @@ pub use db::{
 };
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};
+pub use export_html::{CleanPicture, HtmlExport, export_conversation_html, html_export_title};
 pub use import_chatgpt::{ImportReport, import_chatgpt_export, import_chatgpt_reader};
 pub use importers::{
     FORMAT_SNIFF_PREFIX_BYTES, ImportInput, ImportOptions, ImportReport as UniversalImportReport,

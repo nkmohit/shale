@@ -57,12 +57,12 @@ All numbers below are reproducible **headless library and storage microbenchmark
 
 > **Measurement scope:** The CI gate table above covers headless crate operations and binary size on a 2-vCPU Lavapipe VM. **Hardware-GPU full-GUI working-set RAM** (50 chats × 500 messages including GPUI, fonts, text layout, and GPU buffers), **end-to-end token-to-pixel latency**, **GPU frame pacing / FPS** (and dropped frames), and **native Metal/DirectX Electron competitor baselines** are **not yet measured** and are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
 
-`shale-bench ci` runs 13 gates in total. The other six are CPU or software-rendering proxies: headless GPUI scroll, token-to-pixel and keystroke-to-glyph timings (8a–8c), and cold start, idle RSS and idle CPU of the real binary under Xvfb/Lavapipe (9a–9c). Their CI results are in [`BENCHMARKS.md`](BENCHMARKS.md#gpui-and-app-runtime-proxies-gates-8a9c).
+`shale-bench ci` runs 14 gates in total. The other seven are the shareable HTML export (10), whose release figure is not recorded yet, and CPU or software-rendering proxies: headless GPUI scroll, token-to-pixel and keystroke-to-glyph timings (8a–8c), and cold start, idle RSS and idle CPU of the real binary under Xvfb/Lavapipe (9a–9c). Their CI results are in [`BENCHMARKS.md`](BENCHMARKS.md#gpui-and-app-runtime-proxies-gates-8a9c).
 
-Reproduce all 13 CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
+Reproduce all 14 CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
 
 ```bash
-# Run all 13 CI gates (on a headless Linux host, prefix the second command with
+# Run all 14 CI gates (on a headless Linux host, prefix the second command with
 # `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`)
 cargo build --release -p shale-app -p shale-bench --locked
 ./target/release/shale-bench ci --messages 100000 --binary target/release/shale --app-gates --fail-on-budget
@@ -185,7 +185,7 @@ crates/
 ├── shale-mcp        # JSON-RPC 2.0 MCP client (stdio & Streamable HTTP), .env_clear() isolation, Pending -> Approved gate
 ├── shale-ui         # GPUI views, virtualized chat timeline, Arena, Inspector, Quick Ask, `/` slash picker, cheat-sheet, themes (zero network/disk I/O)
 ├── shale-app        # Desktop binary wiring GPUI event loop to dedicated Tokio ShaleEngine, global hotkey/Wayland XDG portal, and live RSS telemetry
-└── shale-bench      # Deterministic corpus generator, mock SSE server, 13-gate CI & headline budget verifier, and process-tree comparison harness
+└── shale-bench      # Deterministic corpus generator, mock SSE server, 14-gate CI & headline budget verifier, and process-tree comparison harness
 ```
 
 Deep dive: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -267,7 +267,7 @@ SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots cargo test -p shale-ui --test render
 - [`docs/WEB_SEARCH.md`](docs/WEB_SEARCH.md) — Built-in web search and page fetch tools, search backends, and provider-native search
 - [`docs/THEMES.md`](docs/THEMES.md) — 8 built-in themes, design tokens, and live Zed theme JSON import
 - [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md) — Complete keyboard shortcuts reference
-- [`BENCHMARKS.md`](BENCHMARKS.md) — Full reproducible 13-gate benchmark disclosure, headline budgets, scope notes, and methodology
+- [`BENCHMARKS.md`](BENCHMARKS.md) — Full reproducible 14-gate benchmark disclosure, headline budgets, scope notes, and methodology
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) & [`SECURITY.md`](SECURITY.md) — Contribution guidelines and security policy
 
 ## License

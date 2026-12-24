@@ -15,8 +15,7 @@ use crate::artifact::{
     ARTIFACT_PANE_DEFAULT_WIDTH, ARTIFACT_PANE_MAX_WIDTH, ARTIFACT_PANE_MIN_WIDTH,
 };
 use crate::context_budget::SpendScope;
-use crate::draft::{ComposerTarget, UnsentDraft};
-use crate::elicitation::{ElicitationRequest, ElicitationResponse};
+use crate::html_export::{HtmlExportOptions, HtmlExportReport};
 use crate::ids::{
     ArenaSessionId, AttachmentId, ConversationId, ElicitationId, FolderId, McpRequestId, MessageId,
     PresetId, ProviderId, ToolCallId, VoiceSessionId, WindowId,
@@ -51,6 +50,8 @@ use crate::web_search::{BUILTIN_WEB_SERVER_ID, WebSearchBackend, WebSearchConfig
 pub enum ExportFormat {
     Markdown,
     Json,
+    /// One self-contained web page for people who do not have Shale.
+    Html(HtmlExportOptions),
 }
 
 /// External desktop app or IDE configuration format supported for import.
@@ -1794,10 +1795,7 @@ pub enum AppCommand {
     },
     /// Removes a web search backend API key from the OS keychain.
     DeleteWebSearchKey { backend: WebSearchBackend },
-    /// Exports a conversation to Markdown or JSON on disk.
-    ///
-    /// Never replaces an existing file: if the name is taken, the export gets a numbered
-    /// name such as `name (2).md`.
+    /// Exports a conversation to Markdown, JSON, or HTML on disk.
     ExportConversation {
         conversation_id: ConversationId,
         format: ExportFormat,
@@ -1828,6 +1826,13 @@ pub enum AppCommand {
         format: ExportFormat,
         destination: PathBuf,
         permission: SavePermission,
+    },
+    /// Counts what an HTML export with `options` would redact, without writing a file.
+    ///
+    /// Answered by [`CoreEvent::HtmlExportReported`].
+    CountHtmlExportRedactions {
+        conversation_id: ConversationId,
+        options: HtmlExportOptions,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
     ///
@@ -2604,6 +2609,8 @@ pub enum CoreEvent {
         mcp_servers_imported: usize,
         providers_imported: usize,
     },
+    /// An HTML export was saved, or its redactions were counted.
+    HtmlExportReported { report: HtmlExportReport },
     /// Universal chat migration import completed.
     ImportCompleted { summary: ImportSummary },
     /// Whether a database restore now waits for the next start.

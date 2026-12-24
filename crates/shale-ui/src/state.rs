@@ -30,17 +30,17 @@ use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostPeriod,
     CostSummary, DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImageUsage, ImportSummary,
-    IndexedFileEntry, KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState,
-    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
-    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec,
-    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
-    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, RequestLimits,
-    ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
-    SpendScope, SpendStatus, TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId,
-    ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, estimate_cost_for_model, estimate_message_tokens,
+    GlobalHotkeyState, GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport, ImageSize,
+    ImageTokenRule, ImageUsage, ImportSummary, IndexedFileEntry, KnowledgeFileStatus,
+    KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog,
+    McpPromptSpec, McpRequestId, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig,
+    McpServerStatus, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message,
+    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
+    PresetId, PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind,
+    ReasoningEffort, RequestLimits, ResponseLatency, Role, SearchHit, SearchIndexStatus,
+    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenMeasurement,
+    TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId,
+    builtin_model_catalog, builtin_presets, estimate_cost_for_model, estimate_message_tokens,
     estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
     estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
     is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char, request_limits,
@@ -2701,6 +2701,10 @@ pub struct ShaleUiState {
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
+    /// What the next HTML export includes.
+    pub html_export_options: HtmlExportOptions,
+    /// The latest HTML export or redaction count of any conversation.
+    pub last_html_export: Option<HtmlExportReport>,
     pub last_external_config_import: Option<(String, usize, usize)>,
     /// A database restore waits for the next start.
     pub database_restore_prepared: bool,
@@ -3006,6 +3010,8 @@ impl Default for ShaleUiState {
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
             last_import_summary: None,
+            html_export_options: HtmlExportOptions::default(),
+            last_html_export: None,
             last_external_config_import: None,
             database_restore_prepared: false,
             database_restore_candidate: None,
@@ -6466,6 +6472,9 @@ impl ShaleUiState {
                 self.last_external_config_import =
                     Some((source_app, mcp_servers_imported, providers_imported));
             }
+            CoreEvent::HtmlExportReported { report } => {
+                self.apply_html_export_report(report);
+            }
             CoreEvent::ImportCompleted { summary } => {
                 // The engine follows only the newest selection, so a reload must not
                 // replace a chat that was just clicked or is being created.
@@ -6848,6 +6857,25 @@ impl ShaleUiState {
                 "This reply could not be converted to plain text, so it was copied with its Markdown formatting.",
             );
         }
+    }
+
+    /// Keeps the saved file of the last export when the same export is only counted again, and
+    /// ignores a count that the user has made obsolete by choosing something else. Counts run at
+    /// the same time, so an older one can end last.
+    fn apply_html_export_report(&mut self, mut report: HtmlExportReport) {
+        let is_current = report.options == self.html_export_options
+            && Some(report.conversation_id) == self.active_conversation_id();
+        if report.saved_path.is_none() && !is_current {
+            return;
+        }
+        if report.saved_path.is_none()
+            && let Some(last) = &self.last_html_export
+            && last.conversation_id == report.conversation_id
+            && last.options == report.options
+        {
+            report.saved_path.clone_from(&last.saved_path);
+        }
+        self.last_html_export = Some(report);
     }
 
     /// Appends a transient notification toast, coalescing identical active toasts with a count
@@ -9780,6 +9808,7 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
     let ext = match format {
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
+        ExportFormat::Html(_) => "html",
     };
     let stem = shale_core::export_filename_stem(title)
         .filter(|stem| stem != "conversation")

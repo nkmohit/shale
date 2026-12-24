@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use shale_core::usage_by_day::{usage_csv, usage_csv_file_name};
 use shale_core::{
-    ConversationId, CoreEvent, CostPeriod, ExportFormat, ExternalAppKind, FileIdentity,
-    ImportSummary, McpServerConfig, NotificationLevel, ProviderConfig, SavePermission, SecretKey,
-    WindowId, is_portal_document,
+    ConversationId, ConversationTree, CoreEvent, CostPeriod, ExportFormat, ExternalAppKind,
+    HtmlExportOptions, HtmlExportReport, ImportSummary, McpServerConfig, McpTransport,
+    NotificationLevel, ProviderConfig, RedactionCounts, SecretKey,
 };
 use shale_providers::{
     ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, current_target_platform,
@@ -20,11 +20,13 @@ use shale_providers::{
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::repo::McpServerImport;
 use shale_store::{
-    ImportOptions, export_conversation_json, export_conversation_markdown,
+    HtmlExport, ImportOptions, Store, StoreError, export_conversation_html,
+    export_conversation_json, export_conversation_markdown, html_export_title,
     write_private_file_atomic, write_private_file_unique, write_untrusted_file_unique,
 };
 
 use super::costs::{local_day_of, local_offset_at};
+use super::image_metadata::clean_base64_image;
 use super::mcp::prune_saved_always_allow_for_server;
 use super::scheduler::BackgroundTaskCancel;
 use super::secret_upgrade::SessionOnly;
@@ -178,17 +180,14 @@ async fn handle_export_conversation(
             return Ok(ExportOutcome::Cancelled);
         }
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
-        let title = tree.conversation().title.as_str();
-        let resolved = match &destination {
-            ExportDestination::Requested(raw) => {
-                resolve_export_path(raw, title, format, export_dir_override.as_deref())?
-            }
-            ExportDestination::Picked { path, .. } => path.clone(),
-        };
-        let payload = match format {
-            ExportFormat::Markdown => export_conversation_markdown(&tree),
-            ExportFormat::Json => export_conversation_json(&tree)?,
-        };
+        let title = export_title(&tree, format);
+        let resolved = resolve_export_path(
+            &destination_path,
+            &title,
+            format,
+            export_dir_override.as_deref(),
+        )?;
+        let (payload, redactions) = render_export(&store, &tree, format)?;
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(ExportOutcome::Cancelled);
         }
@@ -197,21 +196,12 @@ async fn handle_export_conversation(
         let written = if overwrite_existing && Path::new(destination_path.trim()).is_absolute() {
             write_private_file_atomic(&resolved, payload.as_bytes())?;
             resolved.clone()
-        } else if is_generated_export_name(&destination_path, &tree.conversation().title, format) {
+        } else if is_generated_export_name(&destination_path, &title, format) {
             write_generated_file(&resolved, "conversation", payload.as_bytes(), false)?
         } else {
             write_private_file_unique(&resolved, payload.as_bytes())?
         };
-        Ok::<_, shale_store::StoreError>(match result {
-            Ok(written) => ExportOutcome::Written {
-                requested: resolved,
-                written,
-            },
-            Err(error) => ExportOutcome::WriteFailed {
-                path: resolved,
-                error,
-            },
-        })
+        Ok::<_, shale_store::StoreError>(Some((resolved, written, redactions)))
     })
     .await;
 
@@ -221,16 +211,22 @@ async fn handle_export_conversation(
         return;
     }
     match res {
-        Ok(Ok(ExportOutcome::Written { requested, written })) => {
-            state.notify(
-                NotificationLevel::Success,
-                "Export Complete",
-                format!(
-                    "Exported conversation to {}{}",
-                    shown_path(&written),
-                    kept_existing_note(&requested, &written)
-                ),
+        Ok(Ok(Some((requested, written, redactions)))) => {
+            let mut message = format!(
+                "Exported conversation to {}{}",
+                written.display(),
+                kept_existing_note(&requested, &written)
             );
+            if let ExportFormat::Html(options) = format {
+                message.push_str(&report_html_export(
+                    state,
+                    conversation_id,
+                    options,
+                    redactions,
+                    &written,
+                ));
+            }
+            state.notify(NotificationLevel::Success, "Export Complete", message);
         }
         Ok(Ok(ExportOutcome::Cancelled)) => {}
         Ok(Ok(ExportOutcome::NeedsReplaceConfirmation {
@@ -257,6 +253,123 @@ async fn handle_export_conversation(
         }
         Err(err) => tracing::error!(error = %err, "export task panicked"),
     }
+}
+
+/// Returns the title that names the exported file. The name is shared too, so for HTML it must
+/// not hold what redaction removes.
+fn export_title(tree: &ConversationTree, format: ExportFormat) -> String {
+    match format {
+        ExportFormat::Html(options) => html_export_title(tree, &options),
+        ExportFormat::Markdown | ExportFormat::Json => tree.conversation().title.clone(),
+    }
+}
+
+/// Returns the contents of the exported file and what redaction replaced in them.
+fn render_export(
+    store: &Store,
+    tree: &ConversationTree,
+    format: ExportFormat,
+) -> shale_store::StoreResult<(String, RedactionCounts)> {
+    Ok(match format {
+        ExportFormat::Markdown => (
+            export_conversation_markdown(tree),
+            RedactionCounts::default(),
+        ),
+        ExportFormat::Json => (export_conversation_json(tree)?, RedactionCounts::default()),
+        ExportFormat::Html(options) => {
+            let export = render_html_export(store, tree, &options)?;
+            (export.html, export.redactions)
+        }
+    })
+}
+
+/// Tells the views about a saved HTML file and returns what to add to the notification.
+fn report_html_export(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    options: HtmlExportOptions,
+    redactions: RedactionCounts,
+    written: &Path,
+) -> String {
+    state.emit(CoreEvent::HtmlExportReported {
+        report: HtmlExportReport {
+            conversation_id,
+            options,
+            redactions,
+            saved_path: Some(written.display().to_string()),
+        },
+    });
+    if options.redact {
+        format!(
+            ". Redaction replaced: {}. Read the file before you share it.",
+            redactions.summary()
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Counts what an HTML export with `options` would redact, without writing a file.
+///
+/// It renders the whole export, so the count is the one that the saved file will have.
+pub(super) async fn handle_count_html_export_redactions(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    options: HtmlExportOptions,
+    cancel: BackgroundTaskCancel,
+) {
+    let cached = state.cached_tree_clone(conversation_id);
+    let store = Arc::clone(&state.store);
+    let state_for_overlay = Arc::clone(state);
+    let result = tokio::task::spawn_blocking(move || {
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
+        state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
+        render_html_export(&store, &tree, &options)
+    })
+    .await;
+    if cancel.is_cancelled() {
+        return;
+    }
+    match result {
+        Ok(Ok(export)) => state.emit(CoreEvent::HtmlExportReported {
+            report: HtmlExportReport {
+                conversation_id,
+                options,
+                redactions: export.redactions,
+                saved_path: None,
+            },
+        }),
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Error, "Count Failed", format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "redaction count task panicked"),
+    }
+}
+
+/// Renders the HTML export with the system prompt of the conversation's preset.
+fn render_html_export(
+    store: &Store,
+    tree: &ConversationTree,
+    options: &HtmlExportOptions,
+) -> shale_store::StoreResult<HtmlExport> {
+    let preset = match tree.conversation().preset_id.map(|id| store.get_preset(id)) {
+        Some(Ok(preset)) => Some(preset),
+        // The preset was deleted after the conversation was loaded.
+        None | Some(Err(StoreError::NotFound { .. })) => None,
+        Some(Err(err)) => return Err(err),
+    };
+    let system_prompt = preset.as_ref().map(|preset| preset.system_prompt.as_str());
+    // Older and imported conversations can hold pictures with their original metadata.
+    let clean_picture = |data: &str| Ok(clean_base64_image(data)?.map(|image| image.data_base64));
+    Ok(export_conversation_html(
+        tree,
+        system_prompt,
+        options,
+        &clean_picture,
+    ))
 }
 
 /// Returns `true` if the export name comes from the title, not from the user. The settings
@@ -345,6 +458,7 @@ pub(super) fn sanitize_export_filename(title: &str, format: ExportFormat) -> Str
     let ext = match format {
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
+        ExportFormat::Html(_) => "html",
     };
     let stem = shale_core::export_filename_stem(title).unwrap_or_else(|| "conversation".to_owned());
     format!("{stem}.{ext}")

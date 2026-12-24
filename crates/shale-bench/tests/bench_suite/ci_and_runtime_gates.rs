@@ -33,7 +33,7 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     }
 
     let report = run_ci_suite(&cfg).await.expect("run ci suite");
-    assert_eq!(report.gates.len(), 13);
+    assert_eq!(report.gates.len(), 14);
     for expected_id in [
         "gate7_knowledge_hybrid_search",
         "gate8a_scroll_10k_frame_pacing",
@@ -42,6 +42,7 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
         "gate9a_cold_start_first_frame",
         "gate9b_idle_rss",
         "gate9c_idle_cpu",
+        "gate10_html_export",
     ] {
         assert!(
             report.gates.iter().any(|g| g.gate_id == expected_id),
@@ -171,7 +172,7 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     );
 
     let csv = format_ci_csv(&report);
-    assert_eq!(csv.lines().count(), 14); // header + 13 gates
+    assert_eq!(csv.lines().count(), 15); // header + 14 gates
     assert!(csv.contains("gate7_knowledge_hybrid_search"));
     assert!(csv.contains("gate8a_scroll_10k_frame_pacing"));
     assert!(csv.contains("gate8b_token_to_pixels"));
@@ -399,7 +400,7 @@ async fn ci_suite_reports_failure_when_gate7_exceeds_budget() {
     let report = run_ci_suite(&cfg)
         .await
         .expect("run ci suite with tight gate 7 budget");
-    assert_eq!(report.gates.len(), 13);
+    assert_eq!(report.gates.len(), 14);
     let gate7 = report
         .gates
         .iter()

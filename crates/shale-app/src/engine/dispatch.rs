@@ -31,9 +31,9 @@ use super::database_backup::{
 };
 use super::drafts::{SendOutcome, end_send};
 use super::import_export::{
-    ExportDestination, dispatch_check_save_destination, dispatch_export_artifact,
-    dispatch_export_conversation, dispatch_export_usage_csv, handle_import_auto,
-    handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
+    dispatch_export_artifact, dispatch_export_usage_csv, handle_count_html_export_redactions,
+    handle_export_conversation, handle_import_auto, handle_import_chatgpt,
+    handle_import_default_external_config, handle_import_external_config,
 };
 use super::knowledge::{
     IndexRunKind, dispatch_cancel_knowledge_index, enqueue_add_knowledge_folder,
@@ -737,33 +737,42 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             conversation_id,
             format,
             destination_path,
-        } => dispatch_export_conversation(
-            state,
+            overwrite_existing,
+        } => {
+            let s = Arc::clone(state);
+            if !state.try_spawn_background_task(
+                BackgroundTaskKey::ExportConversation(conversation_id),
+                move |cancel| async move {
+                    handle_export_conversation(
+                        &s,
+                        conversation_id,
+                        format,
+                        destination_path,
+                        overwrite_existing,
+                        cancel,
+                    )
+                    .await;
+                },
+            ) {
+                tracing::debug!(
+                    %conversation_id,
+                    "deduplicated in-flight ExportConversation request"
+                );
+            }
+        }
+        AppCommand::CountHtmlExportRedactions {
             conversation_id,
-            format,
-            ExportDestination::Requested(destination_path),
-        ),
-        AppCommand::CheckSaveDestination {
-            window_id,
-            request_id,
-            destination,
-        } => dispatch_check_save_destination(state, window_id, request_id, destination),
-        AppCommand::ExportConversationToConfirmedPath {
-            window_id,
-            conversation_id,
-            format,
-            destination,
-            permission,
-        } => dispatch_export_conversation(
-            state,
-            conversation_id,
-            format,
-            ExportDestination::Picked {
-                path: destination,
-                permission,
-                window_id,
-            },
-        ),
+            options,
+        } => {
+            let s = Arc::clone(state);
+            // A repeated request while the same count is running gets the same answer.
+            state.try_spawn_background_task(
+                BackgroundTaskKey::CountHtmlExportRedactions(conversation_id, options),
+                move |cancel| async move {
+                    handle_count_html_export_redactions(&s, conversation_id, options, cancel).await;
+                },
+            );
+        }
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);
         }

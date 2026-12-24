@@ -35,6 +35,14 @@ pub struct CiBudgets {
     /// Maximum `p95` hybrid BM25+vector query latency in ms over 1,000 local knowledge documents.
     #[serde(default = "default_knowledge_1k_p95_ms")]
     pub knowledge_1k_p95_ms: f64,
+    /// Maximum median (`p50`) time in ms to export 1,000 messages as one HTML file
+    /// (`1500.0 ms` release ceiling for shared CI hosts; `60000.0 ms` debug).
+    /// The goal is `DesktopBudgets::html_export_1k_p50_ms` = `500.0 ms`.
+    #[serde(default = "default_html_export_1k_p50_ms")]
+    pub html_export_1k_p50_ms: f64,
+    /// Most times longer that the HTML export may take for twice as many messages.
+    #[serde(default = "default_html_export_growth_max")]
+    pub html_export_growth_max: f64,
     /// Maximum headless GPUI 10k-message scroll CPU frame time `p50` in ms
     /// (`12.0 ms` release CI proxy ceiling; `350.0 ms` debug).
     /// Hardware desktop target is `DesktopBudgets::scroll_frame_p50_ms` = `8.3 ms` (120 FPS).
@@ -104,6 +112,18 @@ const fn default_release_binary_raw_max_bytes() -> u64 {
 
 const fn default_knowledge_1k_p95_ms() -> f64 {
     250.0
+}
+
+const fn default_html_export_1k_p50_ms() -> f64 {
+    if cfg!(debug_assertions) {
+        60_000.0
+    } else {
+        1_500.0
+    }
+}
+
+const fn default_html_export_growth_max() -> f64 {
+    3.0
 }
 
 const fn default_scroll_10k_headless_p50_ms() -> f64 {
@@ -184,6 +204,8 @@ impl Default for CiBudgets {
             release_binary_raw_max_bytes: default_release_binary_raw_max_bytes(),
             knowledge_1k_p50_ms: 200.0,
             knowledge_1k_p95_ms: default_knowledge_1k_p95_ms(),
+            html_export_1k_p50_ms: default_html_export_1k_p50_ms(),
+            html_export_growth_max: default_html_export_growth_max(),
             scroll_10k_headless_p50_ms: default_scroll_10k_headless_p50_ms(),
             scroll_10k_headless_p95_ms: default_scroll_10k_headless_p95_ms(),
             token_to_pixels_p50_ms: default_token_to_pixels_p50_ms(),
@@ -249,6 +271,13 @@ pub struct DesktopBudgets {
     /// Idle CPU utilization in background (`< 1.0%` / ~0%).
     #[serde(default = "default_desktop_idle_cpu_max_pct")]
     pub idle_cpu_max_pct: f64,
+    /// Export of 1,000 messages as one HTML file (`p50 < 500 ms`).
+    #[serde(default = "default_desktop_html_export_1k_p50_ms")]
+    pub html_export_1k_p50_ms: f64,
+}
+
+const fn default_desktop_html_export_1k_p50_ms() -> f64 {
+    500.0
 }
 
 const fn default_desktop_token_to_pixels_p95_ms() -> f64 {
@@ -273,6 +302,7 @@ impl Default for DesktopBudgets {
             token_to_pixels_p95_ms: default_desktop_token_to_pixels_p95_ms(),
             keystroke_to_glyph_p95_ms: default_desktop_keystroke_to_glyph_p95_ms(),
             idle_cpu_max_pct: default_desktop_idle_cpu_max_pct(),
+            html_export_1k_p50_ms: default_desktop_html_export_1k_p50_ms(),
         }
     }
 }

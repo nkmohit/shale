@@ -6372,7 +6372,8 @@ impl ShaleRootView {
                                 }
                             })),
                     ),
-            );
+            )
+            .child(self.render_html_export(active_id, p, cx));
 
         let migration_cards = if stack_cards {
             v_flex()
