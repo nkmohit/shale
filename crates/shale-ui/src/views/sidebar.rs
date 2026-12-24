@@ -479,7 +479,7 @@ impl ShaleRootView {
                         div()
                             .id("sidebar-thread-scroll")
                             .role(AccessRole::List)
-                            .aria_label(l.t("sidebar-label"))
+                            .aria_label(l.t("sidebar-list"))
                             .track_focus(&self.sidebar_list_focus)
                             .size_full()
                             .child(list_el),
@@ -787,7 +787,7 @@ fn render_sidebar_row(
                 .id("sidebar-folders-header")
                 .test_support()
                 .role(AccessRole::Group)
-                .aria_label(l.t("sidebar-folders"))
+                .aria_label(l.t("sidebar-folders-label"))
                 .px(px(12.))
                 .pt(section_pt)
                 .pb(section_pb)
