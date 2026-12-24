@@ -1551,6 +1551,7 @@ fn convert(
         id: conv_id,
         title,
         folder_id: None,
+        folder_context: None,
         pinned: false,
         preset_id: None,
         created_at: micros_to_dt(raw.create_time.and_then(secs_to_micros).unwrap_or(min_time)),

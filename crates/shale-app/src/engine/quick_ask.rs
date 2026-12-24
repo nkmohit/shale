@@ -3,8 +3,9 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use shale_core::{
-    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    Conversation, ConversationId, CoreEvent, InstructionLayers, Message, MessageStatus,
+    ModelParams, NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency,
+    TokenUsage, resolve_instructions,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -115,11 +116,16 @@ pub(super) fn resolve_active_preset_params(
                 .into_iter()
                 .find(|p| p.id == pid)
                 .map(|p| {
-                    let mut params = p.default_params;
-                    if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty() {
-                        params.system_prompt = Some(p.system_prompt);
+                    // Quick Ask belongs to no chat and no folder.
+                    let system_prompt = resolve_instructions(InstructionLayers {
+                        preset: Some(&p),
+                        ..InstructionLayers::default()
+                    })
+                    .system_prompt();
+                    ModelParams {
+                        system_prompt,
+                        ..p.default_params
                     }
-                    params
                 })
         });
     Ok(params)

@@ -5,6 +5,7 @@ mod arena;
 mod artifact_pane;
 mod composer;
 mod empty_state;
+mod folder_setup;
 mod inspector;
 pub mod overlays;
 mod quick_ask;
@@ -163,6 +164,7 @@ pub struct ShaleRootView {
     pub(crate) zed_theme_input: Entity<TextareaState>,
     pub(crate) max_tokens_input: Entity<InputState>,
     pub(crate) inspector_system_prompt_input: Entity<TextareaState>,
+    pub(crate) folder_instructions_input: Entity<TextareaState>,
     pub(crate) temp_slider: Entity<SliderState>,
     pub(crate) top_p_slider: Entity<SliderState>,
     pub(crate) provider_key_inputs: HashMap<ProviderId, Entity<InputState>>,
@@ -450,6 +452,12 @@ impl ShaleRootView {
                 s = s.default_value(initial_sys_prompt);
             }
             s
+        });
+        let folder_instructions_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("What every chat in this folder should know...")
+                .auto_grow(4, 12)
+                .soft_wrap(true)
         });
         let new_preset_name_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Preset name (e.g. SQL Architect)"));
@@ -975,6 +983,7 @@ impl ShaleRootView {
             zed_theme_input,
             max_tokens_input,
             inspector_system_prompt_input,
+            folder_instructions_input,
             temp_slider,
             top_p_slider,
             provider_key_inputs,
@@ -1064,7 +1073,7 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
-        let mut effect = self.state.apply_core_event(event);
+        let mut effect = self.state.apply_engine_event(event);
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
         }
@@ -1182,8 +1191,9 @@ impl ShaleRootView {
             });
         }
         if let Some(persisted_conv_id) = effect.flush_pending_send
-            && let Some(pending) = self.state.pending_send.take()
+            && let Some(mut pending) = self.state.pending_send.take()
         {
+            self.state.apply_folder_preset_to_pending(&mut pending);
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: persisted_conv_id,
                 parent_id: None,
@@ -1761,6 +1771,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         self.state.apply_preset(preset);
+        self.save_preset_pick_on_folder_chat(preset.id);
         self.sync_model_param_widgets(window, cx);
         self.persist_preferences();
     }
@@ -2492,6 +2503,7 @@ impl ShaleRootView {
         self.state.presets.push(preset.clone());
         self.state.active_preset_id = Some(pid);
         self.emit_command(AppCommand::SavePreset { preset });
+        self.save_preset_pick_on_folder_chat(pid);
         self.emit_command(AppCommand::SelectPreset { preset_id: pid });
         self.sync_model_param_widgets(window, cx);
         self.state.push_notification(
@@ -3285,6 +3297,7 @@ impl ShaleRootView {
             || self.state.quick_ask_open
             || self.state.model_picker_target.is_some()
             || self.state.keyboard_cheatsheet_open
+            || self.state.folder_ui.editor.is_some()
     }
 
     /// Returns `true` when keyboard focus is inside one of the active inline prompt-variable inputs.
@@ -3859,7 +3872,8 @@ impl ShaleRootView {
         let provider = self.state.quick_ask.provider;
         let provider_id = self.resolved_quick_ask_provider_id();
         let model_id = self.state.quick_ask.model_id.clone();
-        let params = self.state.model_params.clone();
+        // Quick Ask is not part of the open chat, so it does not use its folder's preset.
+        let params = self.state.workspace_selection().params;
 
         self.state.quick_ask.clear_answer();
         self.state.quick_ask.prompt = prompt.clone();
@@ -3940,19 +3954,20 @@ impl ShaleRootView {
         if response.trim().is_empty() {
             // Queue pending send so the engine creates a persisted conversation and immediately streams a reply
             let title: String = prompt.chars().take(48).collect();
+            let workspace = self.state.workspace_selection();
             self.state.pending_send = Some(PendingSend {
                 content: prompt,
                 attachments: Vec::new(),
                 provider_id,
                 provider,
                 model_id,
-                params: self.state.model_params.clone(),
+                params: workspace.params,
                 use_knowledge: false,
             });
             self.emit_command(AppCommand::CreateConversation {
                 title: Some(title),
                 folder_id: None,
-                preset_id: self.state.active_preset_id,
+                preset_id: workspace.preset_id,
             });
         } else {
             self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
@@ -4638,6 +4653,14 @@ impl ShaleRootView {
         }
         let key = ks.key.as_str();
 
+        if self.state.folder_ui.editor.is_some() {
+            if key == "escape" {
+                self.close_folder_editor(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if self.state.keyboard_cheatsheet_open {
             if key == "escape" {
                 self.state.keyboard_cheatsheet_open = false;
@@ -5197,6 +5220,16 @@ impl ShaleRootView {
     }
 
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_new_chat_in(None, window, cx);
+    }
+
+    /// Starts a chat in `folder_id`, where the folder's preset applies if it has one.
+    pub(crate) fn create_new_chat_in(
+        &mut self,
+        folder_id: Option<FolderId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_quick_ask_state(cx);
         self.active_prompt_vars = None;
         self.state.mode = AppMode::Chat;
@@ -5206,11 +5239,15 @@ impl ShaleRootView {
         self.state.highlighted_message_id = None;
         self.state.pending_send = None;
         self.state.awaiting_new_conversation = true;
+        self.state.folder_ui.new_chat_folder = folder_id;
+        if self.state.sync_folder_preset() {
+            self.sync_model_param_widgets(window, cx);
+        }
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         self.emit_command(AppCommand::CreateConversation {
             title: None,
-            folder_id: None,
-            preset_id: self.state.active_preset_id,
+            folder_id,
+            preset_id: self.state.preset_for_new_chat(folder_id),
         });
         self.composer_input
             .update(cx, |input, cx| input.focus(window, cx));
@@ -5326,10 +5363,11 @@ impl ShaleRootView {
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });
+            let folder_id = self.state.folder_ui.new_chat_folder;
             self.emit_command(AppCommand::CreateConversation {
                 title,
-                folder_id: None,
-                preset_id: self.state.active_preset_id,
+                folder_id,
+                preset_id: self.state.preset_for_new_chat(folder_id),
             });
         }
         cx.notify();
@@ -5614,6 +5652,7 @@ impl ShaleRootView {
 
     fn select_preset_hotkey(&mut self, slot: u8, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(preset_id) = self.state.select_preset_slot(slot) {
+            self.save_preset_pick_on_folder_chat(preset_id);
             self.sync_model_param_widgets(window, cx);
             self.emit_command(AppCommand::SelectPreset { preset_id });
             self.persist_preferences();
@@ -5928,6 +5967,10 @@ impl Render for ShaleRootView {
                 this.regenerate_active_title(cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.state.folder_ui.editor.is_some() {
+                    this.close_folder_editor(window, cx);
+                    return;
+                }
                 if this.state.quick_ask_open
                     && !this.state.command_palette_open
                     && this.state.model_picker_target.is_none()
@@ -6079,6 +6122,10 @@ impl Render for ShaleRootView {
 
         if self.state.keyboard_cheatsheet_open {
             root = root.child(self.render_keyboard_cheatsheet(window, cx));
+        }
+
+        if let Some(editor) = self.state.folder_ui.editor {
+            root = root.child(self.render_folder_editor(editor, cx));
         }
 
         if !self.state.notifications.is_empty() {

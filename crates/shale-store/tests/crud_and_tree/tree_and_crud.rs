@@ -502,3 +502,40 @@ fn presets_providers_arena_and_settings_crud() {
     assert!(store.delete_setting("theme").unwrap());
     assert_eq!(store.get_setting("theme").unwrap(), None);
 }
+
+#[test]
+fn folder_setup_is_copied_on_move_and_survives_folder_changes() {
+    let store = mem_store();
+    let preset_id = PresetId::new();
+    let mut folder = Folder::new("Client X", 0);
+    folder.instructions = Some("Be brief.".into());
+    store.create_folder(&folder).unwrap();
+    store
+        .set_folder_setup(folder.id, Some("  Be formal.\n"), Some(preset_id))
+        .unwrap();
+    let saved = store.list_folders().unwrap().remove(0);
+    assert_eq!(saved.instructions.as_deref(), Some("Be formal."));
+    assert_eq!(saved.default_preset_id, Some(preset_id));
+
+    let chat = Conversation::new("chat");
+    store.create_conversation(&chat).unwrap();
+    store
+        .move_conversation_to_folder(chat.id, Some(folder.id))
+        .unwrap();
+    let moved = store.get_conversation(chat.id).unwrap();
+    assert_eq!(moved.preset_id, Some(preset_id));
+    let copy = moved.folder_context.clone().unwrap();
+    assert_eq!(copy.folder_name, "Client X");
+    assert_eq!(copy.instructions.as_deref(), Some("Be formal."));
+
+    store.set_folder_setup(folder.id, Some(" "), None).unwrap();
+    assert_eq!(store.list_folders().unwrap()[0].instructions, None);
+    store.delete_folder(folder.id).unwrap();
+    let kept = store.load_tree(chat.id).unwrap().conversation().clone();
+    assert_eq!(kept.folder_id, None);
+    assert_eq!(kept.folder_context, Some(copy));
+
+    store.move_conversation_to_folder(chat.id, None).unwrap();
+    let cleared = store.get_conversation(chat.id).unwrap();
+    assert_eq!((cleared.folder_context, cleared.preset_id), (None, None));
+}

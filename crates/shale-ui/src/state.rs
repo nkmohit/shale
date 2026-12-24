@@ -21,14 +21,16 @@ use shale_core::{
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
     MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
+    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptSource,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
+    TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId,
+    builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
+    estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
+
+use crate::folder_setup::FolderUiState;
 
 pub use shale_core::SendMode;
 
@@ -1834,6 +1836,7 @@ pub struct ShaleUiState {
     pub global_shortcut_conflict: Option<String>,
     pub conversations: Vec<ConversationSummary>,
     pub folders: Vec<Folder>,
+    pub folder_ui: FolderUiState,
     pub collapsed_folders: HashSet<FolderId>,
     pub creating_folder: bool,
     pub renaming_folder_id: Option<FolderId>,
@@ -2007,6 +2010,7 @@ impl Default for ShaleUiState {
             collapsed_folders: HashSet::new(),
             creating_folder: false,
             renaming_folder_id: None,
+            folder_ui: FolderUiState::default(),
             active_thread_menu_id: None,
             renaming_conversation_id: None,
             active_tree: None,
@@ -2698,6 +2702,7 @@ impl ShaleUiState {
             && !self.command_palette_open
             && !self.global_search_open
             && !self.keyboard_cheatsheet_open
+            && self.folder_ui.editor.is_none()
             && self.model_picker_target.is_none()
             && self.first_pending_tool_call().is_some()
     }
@@ -4572,6 +4577,7 @@ impl ShaleUiState {
     /// Snapshots current workspace settings into a sanitized [`AppPreferences`] ready for persistence.
     #[must_use]
     pub fn to_preferences(&self) -> AppPreferences {
+        let workspace = self.workspace_selection();
         let mut always_allow: Vec<String> = self
             .always_allow_tools
             .iter()
@@ -4604,38 +4610,29 @@ impl ShaleUiState {
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
             always_allow_tools: always_allow,
-            active_provider_id: self.active_provider_id,
-            active_provider: self.active_provider,
-            active_model_id: self.active_model_id.clone(),
-            model_params: self.model_params.clone(),
+            active_provider_id: workspace.provider_id,
+            active_provider: workspace.provider,
+            active_model_id: workspace.model_id,
+            model_params: workspace.params,
         };
         prefs.sanitize();
         prefs
     }
 
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's
-    /// system prompt (`model_params.system_prompt` with fallback to the active preset),
+    /// instructions ([`Self::next_turn_instructions`], which include those of its folder),
     /// the `O(1)` cached active conversation path token sum, staged draft attachments,
     /// and current composer `draft_text`.
     #[must_use]
     pub fn next_turn_context_budget(&self, draft_text: &str) -> ContextWindowBudget {
-        let system_prompt = self
-            .model_params
-            .system_prompt
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                self.active_preset()
-                    .map(|p| p.system_prompt.as_str())
-                    .filter(|s| !s.trim().is_empty())
-            });
+        let system_prompt = self.next_turn_instructions().system_prompt();
         let ctx_window = self
             .active_model_info()
             .map_or(200_000usize, |m| m.context_window as usize);
         let history_tokens = self.active_history_tokens();
 
         calculate_context_budget_from_history_tokens(
-            system_prompt,
+            system_prompt.as_deref(),
             history_tokens,
             draft_text,
             &self.composer_attachments,
@@ -5953,6 +5950,11 @@ impl ShaleUiState {
             .as_deref()
             .unwrap_or("")
             .trim();
+        if self.next_turn_instructions().source == PromptSource::Folder
+            && let Some(preset) = self.active_preset()
+        {
+            return (format!("{} from the folder", preset.name), false);
+        }
         if let Some(preset) = self.active_preset() {
             let preset_prompt = preset.system_prompt.trim();
             if active_prompt.is_empty() || active_prompt == preset_prompt {

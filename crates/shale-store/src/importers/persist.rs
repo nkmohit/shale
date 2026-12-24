@@ -69,6 +69,18 @@ pub(super) fn persist_tree_tx(
         }
     }
 
+    // The chat goes on as it was told to, but the text did not come from this workspace,
+    // so say that it is there.
+    if let Some(context) = &conv.folder_context
+        && context.instructions.is_some()
+    {
+        report.push_warning(format!(
+            "imported conversation {} keeps the instructions it had from folder \"{}\"; \
+             the Inspector shows them and can remove them",
+            conv.id, context.folder_name
+        ));
+    }
+
     let mut messages: Vec<&Message> = tree.all_messages().collect();
     messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
 

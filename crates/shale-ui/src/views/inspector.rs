@@ -385,6 +385,8 @@ impl ShaleRootView {
                     })
             });
 
+        let params_section = params_section.children(self.render_folder_setup_details(cx));
+
         // 2. Context Budget & Session Usage
         let draft_text = self.composer_input.read(cx).value();
         let next_budget = self.state.next_turn_context_budget(draft_text.as_ref());

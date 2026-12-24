@@ -5,6 +5,7 @@ use shale_core::{
     MessageStatus, NotificationLevel,
 };
 
+use super::folder_setup::folder_move_notice;
 use super::*;
 
 pub(super) async fn handle_select_conversation(
@@ -69,9 +70,21 @@ pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: C
     let epoch = state.tree_cache_epoch();
     let store = Arc::clone(&state.store);
     let conv_id = conv.id;
-    let conv_clone = conv.clone();
-    match tokio::task::spawn_blocking(move || store.create_conversation(&conv_clone)).await {
-        Ok(Ok(())) => {
+    match tokio::task::spawn_blocking(move || {
+        let mut conv = conv;
+        if let Some(folder_id) = conv.folder_id {
+            let folders = store.list_folders()?;
+            let chosen_preset = conv.preset_id;
+            // A folder that was deleted meanwhile leaves the chat unfiled.
+            conv.join_folder(folders.iter().find(|folder| folder.id == folder_id));
+            conv.preset_id = chosen_preset.or(conv.preset_id);
+        }
+        store.create_conversation(&conv)?;
+        Ok::<_, shale_store::StoreError>(conv)
+    })
+    .await
+    {
+        Ok(Ok(conv)) => {
             let tree = ConversationTree::new(conv);
             state.cache_tree_if_fresh(tree.clone(), epoch);
             state.emit(CoreEvent::ConversationLoaded {
@@ -362,12 +375,7 @@ pub(super) async fn handle_create_folder(state: &Arc<EngineState>, name: String)
             .map(|f| f.sort_order)
             .max()
             .map_or(0, |m| m.saturating_add(1));
-        let folder = Folder {
-            id: FolderId::new(),
-            name: trimmed,
-            sort_order: next_order,
-        };
-        store.create_folder(&folder)
+        store.create_folder(&Folder::new(trimmed, next_order))
     })
     .await
     {
@@ -440,12 +448,18 @@ pub(super) async fn handle_move_conversation_to_folder(
 ) {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
+        let before = store.get_conversation(conversation_id)?;
         store.move_conversation_to_folder(conversation_id, folder_id)?;
-        store.get_conversation(conversation_id)
+        let after = store.get_conversation(conversation_id)?;
+        let notice = folder_move_notice(&before, &after);
+        Ok::<_, shale_store::StoreError>((after, notice))
     })
     .await
     {
-        Ok(Ok(conversation)) => {
+        Ok(Ok((conversation, notice))) => {
+            if let Some(notice) = notice {
+                state.notify(NotificationLevel::Info, "Chat Instructions Changed", notice);
+            }
             state.update_cached_conversation(&conversation);
             state.emit(CoreEvent::ConversationUpdated { conversation });
             state

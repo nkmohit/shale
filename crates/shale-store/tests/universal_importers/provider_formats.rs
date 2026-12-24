@@ -469,3 +469,23 @@ fn import_shale_json_bulk_array() {
     assert_eq!(report.conversations_imported, 2);
     assert_eq!(report.messages_imported, 6);
 }
+
+#[test]
+fn shale_json_keeps_folder_instructions_without_the_folder() {
+    let mut folder = Folder::new("Client X", 0);
+    folder.instructions = Some("Be formal.".into());
+    let (mut tree, _) = sample_shale_tree_and_json();
+    tree.conversation_mut().join_folder(Some(&folder));
+    let exported = export_conversation_json(&tree).unwrap();
+
+    let store = mem_store();
+    let report = store
+        .import_auto(exported.as_bytes(), ImportOptions::default())
+        .unwrap();
+    // The text will be sent to a provider, so the import has to mention it.
+    assert!(report.warnings.iter().any(|w| w.contains("\"Client X\"")));
+    let id = tree.conversation().id;
+    let imported = store.load_tree(id).unwrap().conversation().clone();
+    assert_eq!(imported.folder_id, None);
+    assert_eq!(imported.folder_context, tree.conversation().folder_context);
+}

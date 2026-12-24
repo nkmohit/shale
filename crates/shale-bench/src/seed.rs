@@ -462,6 +462,8 @@ pub fn generate_folders(seed: u64) -> Vec<Folder> {
             id: FolderId::from_uuid(rng.next_uuid()),
             name: name.to_owned(),
             sort_order: idx as i32,
+            instructions: None,
+            default_preset_id: None,
         })
         .collect()
 }
@@ -618,6 +620,7 @@ pub fn generate_single_branching_tree(
         id: conv_id,
         title: format!("Branching Architecture Session ({count} msgs)"),
         folder_id: None,
+        folder_context: None,
         pinned: true,
         preset_id: None,
         created_at,
@@ -703,6 +706,7 @@ fn build_one_conversation(
         id: conv_id,
         title,
         folder_id,
+        folder_context: None,
         pinned,
         preset_id: None,
         created_at,

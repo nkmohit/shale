@@ -11,6 +11,7 @@ pub mod diff;
 pub mod error;
 pub mod events;
 pub mod filename;
+pub mod folder_setup;
 pub mod ids;
 pub mod markdown;
 pub mod math;
@@ -61,6 +62,10 @@ pub use events::{
     NotificationLevel, SearchIndexStatus, SendMode, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
+pub use folder_setup::{
+    FolderContext, FolderSetup, InstructionLayers, PromptSource, ResolvedInstructions,
+    folder_setup, resolve_instructions,
+};
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
     ToolCallId, WindowId,

@@ -538,11 +538,7 @@ fn sidebar_preserves_scroll_position_across_updates_and_keyboard_reveal(cx: &mut
     let mut state = shale_ui::ShaleUiState::default();
     let now = chrono::Utc::now();
 
-    let folder = shale_core::Folder {
-        id: shale_core::FolderId::new(),
-        name: "Projects".into(),
-        sort_order: 0,
-    };
+    let folder = shale_core::Folder::new("Projects", 0);
     let folder_id = folder.id;
     state.folders = vec![folder];
 
@@ -984,4 +980,60 @@ fn sidebar_empty_state_does_not_rewrap_while_the_sidebar_animates_open(cx: &mut 
         assert_eq!(animating, resting);
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn folder_settings_and_new_chat_in_folder(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let folder_id = state.folders[0].id;
+    let preset_id = state.presets[0].id;
+    let mut chat = shale_core::Conversation::new("chat");
+    chat.folder_id = Some(folder_id);
+    state.active_tree = Some(shale_core::ConversationTree::new(chat.clone()));
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("composer-folder-setup").is_none());
+
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-settings-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-folder-editor").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-folder-editor").is_none());
+
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-settings-0", cx);
+        window.render_frame(cx);
+        window.click("folder-editor-preset-1", cx);
+        let input = view.read(cx).folder_instructions_input().clone();
+        input.update(cx, |s, cx| s.set_value("Be formal.", window, cx));
+        window.render_frame(cx);
+        window.click("folder-editor-save", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-folder-editor").is_none());
+
+        // The open chat was in the folder before, so it offers the new instructions.
+        window.click("composer-folder-setup-action", cx);
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-new-chat-0", cx);
+        assert!(view.read(cx).state().active_tree.is_none());
+    })
+    .unwrap();
+
+    let commands = commands.lock().unwrap();
+    assert!(commands.iter().any(|c| matches!(c,
+        AppCommand::SaveFolderSetup { folder_id: id, instructions: Some(text), default_preset_id }
+            if *id == folder_id && text == "Be formal." && *default_preset_id == Some(preset_id)
+    )));
+    assert!(commands.iter().any(|c| matches!(c,
+        AppCommand::MoveConversationToFolder { conversation_id, folder_id: Some(id) }
+            if *conversation_id == chat.id && *id == folder_id
+    )));
+    assert!(commands.iter().any(|c| matches!(c,
+        AppCommand::CreateConversation { folder_id: Some(id), preset_id: None, .. }
+            if *id == folder_id
+    )));
 }

@@ -10,14 +10,15 @@ use shale_core::{
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::folders::load_folder;
 use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_tx};
 use super::{
-    enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, to_micros,
+    enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, parse_opt_json, to_micros,
     validate_message_in_conversation, validate_parent_in_conversation,
 };
 
-const CONVERSATION_COLUMNS: &str =
-    "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf";
+const CONVERSATION_COLUMNS: &str = "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf, \
+     folder_context_json";
 
 struct ConversationRow {
     id: String,
@@ -28,6 +29,7 @@ struct ConversationRow {
     created_at: i64,
     updated_at: i64,
     active_leaf: Option<String>,
+    folder_context_json: Option<String>,
 }
 
 impl ConversationRow {
@@ -41,6 +43,7 @@ impl ConversationRow {
             created_at: r.get(5)?,
             updated_at: r.get(6)?,
             active_leaf: r.get(7)?,
+            folder_context_json: r.get(8)?,
         })
     }
 
@@ -49,6 +52,7 @@ impl ConversationRow {
             id: parse_id("conversation id", &self.id)?,
             title: self.title,
             folder_id: parse_opt_id("conversation folder", self.folder_id)?,
+            folder_context: parse_opt_json("conversation folder setup", self.folder_context_json)?,
             pinned: self.pinned,
             preset_id: parse_opt_id("conversation preset", self.preset_id)?,
             created_at: from_micros("conversation created_at", self.created_at)?,
@@ -69,10 +73,15 @@ pub(crate) fn conversation_exists_tx(conn: &Connection, id: ConversationId) -> S
         .is_some())
 }
 
+fn folder_context_json(conversation: &Conversation) -> StoreResult<Option<String>> {
+    let context = conversation.folder_context.as_ref();
+    Ok(context.map(serde_json::to_string).transpose()?)
+}
+
 pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> StoreResult<()> {
     conn.prepare_cached(
-        "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf, folder_context_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?
     .execute(params![
         c.id.to_string(),
@@ -83,6 +92,7 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
         to_micros(c.created_at),
         to_micros(c.updated_at),
         c.active_leaf.map(|m| m.to_string()),
+        folder_context_json(c)?,
     ])?;
     Ok(())
 }
@@ -285,16 +295,27 @@ impl Store {
         })
     }
 
-    /// Moves a conversation into `folder` (`None` removes it from any folder).
+    /// Moves a conversation into `folder` (`None` removes it from any folder) and
+    /// replaces its copy of the folder setup, see [`Conversation::join_folder`].
     pub fn move_conversation_to_folder(
         &self,
         id: ConversationId,
         folder: Option<FolderId>,
     ) -> StoreResult<()> {
-        self.with_conn(|conn| {
-            let n = conn.execute(
-                "UPDATE conversations SET folder_id = ?2 WHERE id = ?1",
-                params![id.to_string(), folder.map(|f| f.to_string())],
+        self.with_tx(|tx| {
+            let folder = folder.map(|id| load_folder(tx, id)).transpose()?;
+            let mut conversation = load_conversation(tx, id)?;
+            conversation.join_folder(folder.as_ref());
+            let n = tx.execute(
+                "UPDATE conversations
+                 SET folder_id = ?2, preset_id = ?3, folder_context_json = ?4
+                 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    conversation.folder_id.map(|f| f.to_string()),
+                    conversation.preset_id.map(|p| p.to_string()),
+                    folder_context_json(&conversation)?,
+                ],
             )?;
             expect_one(n, "conversation", id)
         })

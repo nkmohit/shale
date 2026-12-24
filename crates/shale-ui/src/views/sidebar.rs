@@ -20,6 +20,7 @@ use crate::state::{AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
 };
+use crate::views::folder_setup::render_folder_row_buttons;
 use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
 impl ShaleRootView {
@@ -654,6 +655,8 @@ fn render_sidebar_row(
                 keyed_focus_handle(("focus-sidebar-folder-rename", f_idx), window, cx);
             let delete_focus =
                 keyed_focus_handle(("focus-sidebar-folder-delete", f_idx), window, cx);
+            let folder_row_buttons =
+                render_folder_row_buttons(view, f_idx, folder_id, &folder_group, window, cx);
             let view_toggle = view.clone();
             let view_rename = view.clone();
             let view_delete = view.clone();
@@ -718,6 +721,7 @@ fn render_sidebar_row(
                         .gap(px(2.))
                         .items_center()
                         .flex_shrink_0()
+                        .children(folder_row_buttons)
                         .child(
                             div()
                                 .id(SharedString::from(format!("sidebar-folder-rename-{f_idx}")))
@@ -1210,6 +1214,9 @@ fn render_sidebar_row(
                                     .is_some_and(|t| t.conversation().id == conv_id)
                                 {
                                     this.state.active_tree = None;
+                                    if this.state.sync_folder_preset() {
+                                        this.sync_model_param_widgets(window, cx);
+                                    }
                                     this.state.invalidate_active_path_cache();
                                     this.cancel_edit_and_branch(window, cx);
                                     this.scroller.update(cx, |s, cx| s.reset(0, cx));
