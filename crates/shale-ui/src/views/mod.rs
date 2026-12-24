@@ -3893,6 +3893,8 @@ impl ShaleRootView {
         let item = items[idx].clone();
         self.state.slash_menu_open = false;
         self.state.slash_menu_selected = 0;
+        // A held key would go on to send an attachment, or the draft that a command brings back.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
 
         match item {
             SlashMenuItem::Action(cmd) => {

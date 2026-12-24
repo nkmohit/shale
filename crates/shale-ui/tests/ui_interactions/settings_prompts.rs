@@ -1403,6 +1403,34 @@ fn issue_588_escape_puts_the_typed_line_above_newer_text(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn a_held_enter_on_a_built_in_command_runs_it_once_and_sends_nothing(cx: &mut TestAppContext) {
+    // The composer holds a picture, which could be sent without any text.
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    assert!(view.read_with(cx, |view, _| !view.state().composer_attachments.is_empty()));
+    type_line(cx, handle, &view, "/theme");
+    hold_key(cx, handle, "enter");
+    assert_eq!(composer_text(cx, &view), "");
+    assert!(sent_messages(&commands).is_empty());
+    send_key_event(cx, handle, "enter", false);
+
+    // The command replaces the text of an edit, and the draft from before comes back.
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    type_line(cx, handle, &view, "unfinished draft");
+    press_key(cx, handle, &mod_shortcut("e"));
+    type_line(cx, handle, &view, "/clear");
+    hold_key(cx, handle, "enter");
+    assert!(sent_messages(&commands).is_empty());
+    let created = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| matches!(command, AppCommand::CreateConversation { .. }))
+        .count();
+    assert_eq!(created, 1);
+    send_key_event(cx, handle, "enter", false);
+}
+
+#[gpui_kit::test]
 fn a_held_send_key_does_not_send_the_draft_that_returns_after_an_edit(cx: &mut TestAppContext) {
     for mode in SEND_MODES {
         let mut state = demo_showcase_state();
