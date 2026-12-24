@@ -74,6 +74,74 @@ fn fts5_search_ranking_snippets_stemming_and_trigger_sync() {
     assert!(store.search_messages("borrowing", 10).unwrap().0.is_empty());
 }
 
+/// Stores `content` as the only message and returns its snippet for `query`, with the
+/// highlight markers shown as `[` and `]`.
+fn snippet_for(content: &str, query: &str) -> String {
+    let store = mem_store();
+    let conv = Conversation::new("Snippets");
+    store.create_conversation(&conv).unwrap();
+    store
+        .insert_message(&Message::user(conv.id, None, content))
+        .unwrap();
+    let (hits, _) = store.search_messages(query, 10).unwrap();
+    assert_eq!(hits.len(), 1, "{query:?} must match {content:?}");
+    hits[0]
+        .snippet
+        .replace(SNIPPET_OPEN, "[")
+        .replace(SNIPPET_CLOSE, "]")
+}
+
+#[test]
+fn snippets_highlight_exactly_the_tokens_fts5_matched() {
+    // Stemmed matches, far behind the first words of the message.
+    let filler = "unrelated ".repeat(30);
+    let snippet = snippet_for(
+        &format!("{filler}two independent studies confirmed it"),
+        "study",
+    );
+    assert!(snippet.starts_with('…'), "{snippet}");
+    assert!(
+        snippet.ends_with("two independent [studies] confirmed it"),
+        "{snippet}"
+    );
+
+    for (content, query, expected) in [
+        ("she runs daily", "running", "she [runs] daily"),
+        ("one policy, two", "policies", "one [policy], two"),
+        // Short terms match whole tokens only, unless a prefix is asked for.
+        ("an apple a day", "a", "an apple [a] day"),
+        (
+            "C++ tips: call clang",
+            "c++ tips",
+            "[C]++ [tips]: call clang",
+        ),
+        ("an apple a day", "app*", "an [apple] a day"),
+        // Diacritics are folded, and phrases must match as a whole.
+        ("Le Café ouvre", "cafe", "Le [Café] ouvre"),
+        ("foo then foo-bar", "foo-bar", "foo then [foo-bar]"),
+        // The tokenizer ends these words before their last vowel sign.
+        ("हिन्दी भाषा में", "भाषा", "हिन्दी [भाषा] में"),
+        ("বাংলা ভাষা শেখা", "ভাষা", "বাংলা [ভাষা] শেখা"),
+        ("தமிழ் மொழி பேசு", "மொழி", "தமிழ் [மொழி] பேசு"),
+        ("อากาศ ดี มาก", "ดี", "อากาศ [ดี] มาก"),
+        // Text after a NUL character is indexed and found too.
+        ("bin\0ary needle here", "needle", "bin\0ary [needle] here"),
+    ] {
+        assert_eq!(snippet_for(content, query), expected, "query {query:?}");
+    }
+}
+
+#[test]
+fn snippets_keep_literal_mark_tags_as_text() {
+    assert_eq!(
+        snippet_for(
+            "Use the <mark>tag</mark> element to highlight text",
+            "highlight"
+        ),
+        "Use the <mark>tag</mark> element to [highlight] text"
+    );
+}
+
 #[test]
 fn fts5_never_indexes_attachment_base64_blobs() {
     let store = mem_store();
@@ -214,6 +282,57 @@ fn fts5_search_performance_smoke_10k_messages() {
     let (common_hits, common_ms) = store.search_messages("sqlite fts5 ranking", 50).unwrap();
     assert_eq!(common_hits.len(), 50);
     assert!(common_ms < 100, "common query took {common_ms}ms");
+}
+
+/// `highlight()` takes time in proportion to matches times length, which was seconds for
+/// a few long logs. Only the text around the first match may be highlighted.
+#[test]
+fn fts5_search_stays_fast_when_long_messages_match_often() {
+    let store = mem_store();
+    let conv = Conversation::new("Logs");
+    store.create_conversation(&conv).unwrap();
+    let log = |lines: usize| {
+        (0..lines)
+            .map(|n| format!("12:00:00 worker {n} error: connection to upstream was reset\n"))
+            .collect::<String>()
+    };
+    let common = "error word word word word word word word word word word word word word word \
+                  word word word word word "
+        .repeat(200);
+    let mut late = "nothing to see here ".repeat(50_000);
+    late.push_str("finally a xylophone");
+    let mut messages: Vec<Message> = (0..3)
+        .map(|_| Message::user(conv.id, None, log(5_000)))
+        .collect();
+    messages.extend((0..47).map(|_| Message::user(conv.id, None, common.as_str())));
+    messages.push(Message::user(conv.id, None, late));
+    // In unspaced scripts, a query of one character matches all over a text.
+    let chinese = "我们的项目的日志里的错误".repeat(1_000);
+    messages.extend((0..50).map(|_| Message::user(conv.id, None, chinese.as_str())));
+    // A word at the very end, whose characters are all over the text.
+    let late_word = format!("{}一致", "这是一个不同的例子，导致结果改变。".repeat(600));
+    messages.extend((0..50).map(|_| Message::user(conv.id, None, late_word.as_str())));
+    store.insert_messages(&messages).unwrap();
+
+    for (query, expected_hits) in [
+        ("一致", 50),
+        ("error", 50),
+        ("connections", 3),
+        ("xylophones", 1),
+        ("的", 50),
+    ] {
+        let mut fastest_ms = u64::MAX;
+        for _ in 0..5 {
+            let (hits, ms) = store.search_messages(query, 50).unwrap();
+            assert_eq!(hits.len(), expected_hits);
+            assert!(hits.iter().all(|hit| hit.snippet.contains(SNIPPET_OPEN)));
+            fastest_ms = fastest_ms.min(ms);
+        }
+        eprintln!("long messages, {query:?}: {fastest_ms}ms");
+        // Far above the usual time, for slow hosts and debug builds, but below the
+        // seconds that highlighting whole messages takes.
+        assert!(fastest_ms < 1_000, "{query:?} took {fastest_ms}ms");
+    }
 }
 
 const FTS5_100K_RELEASE_P50_BUDGET_MS: u64 = 50;

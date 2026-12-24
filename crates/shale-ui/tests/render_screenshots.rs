@@ -155,7 +155,7 @@ fn run_screenshots() {
         },
     );
 
-    // 8. Global Search Dark (parsed <mark> highlight spans & filter chips)
+    // 8. Global Search Dark (parsed highlight spans & filter chips)
     let search_state = demo_showcase_state();
     capture_state(
         &mut cx,

@@ -46,6 +46,7 @@ fn should_deliver_event_to_window(
 ) -> bool {
     match event {
         CoreEvent::SearchResults { window_id, .. }
+        | CoreEvent::SearchFailed { window_id, .. }
         | CoreEvent::SaveDestinationChecked { window_id, .. }
         | CoreEvent::ExportNeedsReplaceConfirmation { window_id, .. } => {
             *window_id == target_window_id
@@ -219,6 +220,21 @@ pub(crate) fn spawn_rss_fanout_task(
     .detach();
 }
 
+/// Tells the engine once `window` has closed, so it can drop that window's queued
+/// work. Stops observing when the returned subscription is dropped.
+fn report_window_closed(
+    cx: &gpui::App,
+    window: AnyWindowHandle,
+    window_id: WindowId,
+    on_command: CommandCallback,
+) -> gpui::Subscription {
+    cx.on_window_closed(move |_, closed| {
+        if closed == window.window_id() {
+            on_command(AppCommand::WindowClosed { window_id });
+        }
+    })
+}
+
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: LazyEventBroadcaster,
     pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
@@ -374,6 +390,10 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
             rss_coordinator.attach_window(sec_rss_slot, win_handle, win_view.downgrade());
 
+            let close_cmd = Arc::clone(&on_command);
+            let close_subscription = cx
+                .update(|cx| report_window_closed(cx, win_handle, win_id, close_cmd));
+
             // Hydrate SecretStoreStatus on the secondary window without duplicating
             // the startup warning notification toast.
             let probe_view = win_view.clone();
@@ -408,6 +428,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             // Per-window broadcast CoreEvent consumer.
             let resync_cmd = Arc::clone(&on_command);
             cx.spawn(async move |cx| {
+                let _close_subscription = close_subscription;
                 loop {
                     let mut lagged_skipped: u64 = 0;
                     let first_event = tokio::select! {
@@ -619,6 +640,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let primary_rss_slot = (!quick_ask).then(|| rss_coordinator.allocate_slot());
     let primary_rss_cb = primary_rss_slot.map(|slot| rss_coordinator.visibility_callback(slot));
     let primary_hotkeys = hotkey_router.clone();
+    let close_cmd = Arc::clone(&on_command);
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
             if quick_ask {
@@ -724,6 +746,11 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         if let Some(slot) = primary_rss_slot {
             rss_coordinator.attach_window(slot, window_handle, view.downgrade());
         }
+
+        // Held until this task ends, which is after the window has closed.
+        let _close_subscription = cx.update(|cx| {
+            report_window_closed(cx, window_handle, primary_window_id, close_cmd)
+        });
 
         // Monitor background OS keychain probe, inform the UI of the
         // resolved backend mode (keychain vs volatile session-only), and
@@ -945,7 +972,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_bridge_filters_cross_window_search_results_only() {
+    fn window_bridge_filters_cross_window_search_events_only() {
         let win_a = WindowId::new();
         let win_b = WindowId::new();
 
@@ -963,6 +990,11 @@ mod tests {
             hits: Vec::new(),
             elapsed_ms: 3,
         };
+        let failed_a = CoreEvent::SearchFailed {
+            window_id: win_a,
+            request_seq: 2,
+            message: "disk I/O error".into(),
+        };
         let shared = CoreEvent::Notification {
             level: NotificationLevel::Info,
             title: "Info".into(),
@@ -973,6 +1005,8 @@ mod tests {
         assert!(!should_deliver_event_to_window(&ev_a, win_b, false));
         assert!(should_deliver_event_to_window(&ev_b, win_b, false));
         assert!(!should_deliver_event_to_window(&ev_b, win_a, false));
+        assert!(should_deliver_event_to_window(&failed_a, win_a, false));
+        assert!(!should_deliver_event_to_window(&failed_a, win_b, false));
         assert!(should_deliver_event_to_window(&shared, win_a, false));
         assert!(should_deliver_event_to_window(&shared, win_b, false));
 
