@@ -31,7 +31,7 @@
 //! A "top-level" fence is one that also opens a block when lists are ignored: at most three
 //! columns deep and not on the line of a list marker.
 
-use super::{
+use super::blocks::{
     LineSpan, is_blank, is_fence_close, is_thematic_break, parse_atx_heading, parse_fence_open,
     scan_lines,
 };
