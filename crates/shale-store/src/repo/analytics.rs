@@ -343,7 +343,7 @@ fn for_each_cost_group(
         let pricing = stored_pricing(row.get(11)?);
         let cost = row.get::<_, Option<f64>>(8)?.or_else(|| {
             if let Some(pricing) = pricing {
-                return pricing.cost_usd(&entry_usage);
+                return pricing.cost_usd(&entry_usage, turn_requests);
             }
             if images > 0 {
                 let model_id = &models[model].1;

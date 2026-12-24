@@ -35,7 +35,7 @@ mod image_generation;
 mod local_models;
 mod local_runtime;
 mod multi_window;
-mod new_profile_theme;
+mod openrouter_live_prices;
 mod output_limit;
 mod provider_choice;
 mod reasoning_without_open_tag;

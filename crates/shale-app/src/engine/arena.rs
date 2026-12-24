@@ -1037,7 +1037,7 @@ impl ArenaColumnCompletion {
             }
         }
         if let Some(pricing) = self.reply_pricing {
-            self.cost_usd = self.usage.and_then(|usage| pricing.cost_usd(&usage));
+            self.cost_usd = self.usage.and_then(|usage| pricing.cost_usd(&usage, 1));
         } else if self.cost_usd.is_none()
             && let Some(usage) = self.usage
         {

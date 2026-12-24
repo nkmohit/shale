@@ -22,7 +22,7 @@ use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
 use crate::outside_text::{EXTERNAL_PROMPT_LABEL, TextOrigin};
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
-use crate::reply_pricing::ReplyPricing;
+use crate::reply_pricing::{ReplyPricing, reply_cost_usd};
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
 ///
@@ -464,7 +464,8 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency: Option<ResponseLatency>,
     /// Price decided when the request was sent. `None` means that the usual price of the
-    /// model applies, as for hosted providers and for replies of older versions.
+    /// model applies, as for hosted providers other than OpenRouter and for replies of
+    /// older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ReplyPricing>,
     pub created_at: DateTime<Utc>,
@@ -668,12 +669,9 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        if let Some(pricing) = self.pricing {
-            return pricing.cost_usd(usage);
-        }
         let images = self.generated_image_count();
         let priced_at = self.created_at.min(Utc::now());
-        if images > 0 {
+        if self.pricing.is_none() && images > 0 {
             return crate::provider::estimate_cost_with_images_at(
                 provider, model_id, usage, images, priced_at,
             );
@@ -688,8 +686,7 @@ impl Message {
             MessageStatus::Complete | MessageStatus::EndedEarly(_)
         );
         let requests = turn_request_count(last_tool_round, answered);
-        crate::provider::pricing_for_model_at(provider, model_id, priced_at)
-            .map(|pricing| pricing.estimate_turn_cost_usd(usage, requests))
+        reply_cost_usd(self.pricing, provider, model_id, usage, requests, priced_at)
     }
 
     /// Number of images the model generated in this message.

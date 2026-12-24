@@ -8785,11 +8785,14 @@ impl ShaleUiState {
         let model = self.composer_model();
         let pricing = self.request_pricing(model.provider_id, model.provider, &model.model_id);
         match pricing {
-            Some(pricing) => pricing.cost_usd(&TokenUsage {
-                input_tokens: u64::try_from(estimated_input_tokens).unwrap_or(u64::MAX),
-                output_tokens: u64::from(max_out),
-                ..TokenUsage::default()
-            }),
+            Some(pricing) => pricing.cost_usd(
+                &TokenUsage {
+                    input_tokens: u64::try_from(estimated_input_tokens).unwrap_or(u64::MAX),
+                    output_tokens: u64::from(max_out),
+                    ..TokenUsage::default()
+                },
+                1,
+            ),
             None => estimate_turn_cost_usd(
                 model.provider,
                 &model.model_id,

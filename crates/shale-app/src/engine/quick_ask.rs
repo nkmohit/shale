@@ -329,7 +329,10 @@ pub(super) async fn run_quick_ask_stream(
     }
 
     if let Some(usage) = final_usage {
-        let cost_usd = state.discovered_cost(&resolved_cfg, req.provider, &req.model_id, &usage);
+        let cost_usd = match pricing {
+            Some(pricing) => pricing.cost_usd(&usage, 1),
+            None => state.discovered_cost(&resolved_cfg, req.provider, &req.model_id, &usage),
+        };
         state
             .record_ledger_usage(UsageRecord {
                 source: UsageSource::QuickAsk,

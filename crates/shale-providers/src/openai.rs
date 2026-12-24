@@ -2225,8 +2225,11 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
                         .is_some_and(|s| s == "reasoning" || s == "include_reasoning")
                 })
             });
-            let pricing =
-                parse_openrouter_pricing(item.get("pricing")).or_else(|| default_model_pricing(id));
+            // Replies store this price, so a paid model that is listed without one must not
+            // get a guess from the built-in table.
+            let pricing = parse_openrouter_pricing(item.get("pricing")).or_else(|| {
+                default_model_pricing(id).filter(|rates| *rates == ModelPricing::free())
+            });
             Some(ModelInfo {
                 id: id.to_owned(),
                 provider_kind: ProviderKind::OpenRouter,
@@ -2244,6 +2247,9 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
 }
 
 /// Converts OpenRouter per-token USD pricing strings into per-million-token [`ModelPricing`].
+///
+/// Returns `None` for a model that also bills each request, because its token rates alone,
+/// which can be zero, would show a cost that is too low.
 fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
     let obj = pricing?.as_object()?;
     let parse_per_million = |rates: &Map<String, Value>, field: &str| -> Option<f64> {
@@ -2258,6 +2264,9 @@ fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
         }
         Some(per_token * 1_000_000.0)
     };
+    if parse_per_million(obj, "request").is_some_and(|fee| fee > 0.0) {
+        return None;
+    }
     let input = parse_per_million(obj, "prompt")?;
     let output = parse_per_million(obj, "completion")?;
     let cached = parse_per_million(obj, "input_cache_read");
@@ -3245,28 +3254,44 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_models_that_bill_each_request_have_no_known_price() {
+        let price = |request: Value| {
+            let pricing =
+                serde_json::json!({ "prompt": "0", "completion": "0", "request": request });
+            parse_openrouter_pricing(Some(&pricing))
+        };
+        // As `google/lyria-4` is listed: no price per token, $0.10 per request.
+        assert_eq!(price("0.1".into()), None);
+        assert_eq!(price(0.04.into()), None);
+        assert_eq!(price("0".into()), Some(ModelPricing::free()));
+        assert_eq!(price(Value::Null), Some(ModelPricing::free()));
+    }
+
+    #[test]
     fn model_listings_price_free_variants_at_zero() {
-        // No `pricing` object, so both parsers fall back to the built-in table.
+        // No `pricing` object. The compatible parser falls back to the built-in table. The
+        // OpenRouter parser does so only for free variants, because replies store its price.
         let listing = serde_json::json!({
             "data": [
                 { "id": "deepseek/deepseek-r1:free" },
                 { "id": "deepseek/deepseek-r1" },
             ]
         });
-        for models in [
-            parse_compat_models(
-                &ProviderConfig::for_kind(ProviderKind::OpenAiCompatible),
-                &listing,
+        let table_price = default_model_pricing("deepseek/deepseek-r1");
+        assert!(table_price.is_some_and(|rates| rates != ModelPricing::free()));
+        for (models, paid) in [
+            (
+                parse_compat_models(
+                    &ProviderConfig::for_kind(ProviderKind::OpenAiCompatible),
+                    &listing,
+                ),
+                table_price,
             ),
-            parse_openrouter_models(&listing),
+            (parse_openrouter_models(&listing), None),
         ] {
             assert_eq!(models.len(), 2);
             assert_eq!(models[0].pricing, Some(ModelPricing::free()));
-            assert_eq!(
-                models[1].pricing,
-                default_model_pricing("deepseek/deepseek-r1")
-            );
-            assert_ne!(models[1].pricing, Some(ModelPricing::free()));
+            assert_eq!(models[1].pricing, paid);
         }
     }
 

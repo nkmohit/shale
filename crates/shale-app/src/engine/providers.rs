@@ -236,6 +236,10 @@ pub(super) async fn handle_save_provider_config(
             state.forget_sizes_of_other_server(&saved);
             if let Some((provider_id, kind)) = changed_server {
                 state.reset_tool_support(provider_id, kind);
+                // The list belongs to the old address, and replies would store its prices.
+                if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
+                    by_id.remove(&provider_id);
+                }
             }
             state.emit_providers_updated().await;
             state.resize_ollama_catalogs();

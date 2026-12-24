@@ -472,7 +472,7 @@ impl EngineState {
         let resolved_cost = explicit_cost_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
             .or_else(|| match pricing {
-                Some(pricing) => pricing.cost_usd(&usage),
+                Some(pricing) => pricing.cost_usd(&usage, 1),
                 None => estimate_cost_with_images_at(
                     provider_kind,
                     model_id,
