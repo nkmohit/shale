@@ -31,6 +31,8 @@ pub struct EngineRegistrySnapshot {
     pub http_clients: usize,
     /// Arena runs with at least one unfinished column.
     pub active_arenas: usize,
+    /// Branch compactions that are running.
+    pub active_compactions: usize,
     /// Tracked import, export, model refresh, and cost summary tasks.
     pub background_tasks: usize,
     /// Cost summaries cached per period.
@@ -48,6 +50,7 @@ impl EngineRegistrySnapshot {
             && self.command_lanes == 0
             && self.provider_resolutions == 0
             && self.active_arenas == 0
+            && self.active_compactions == 0
             && self.background_tasks == 0
     }
 }
@@ -89,6 +92,7 @@ impl EngineState {
             provider_resolutions,
             http_clients: self.http_client_pool.len(),
             active_arenas: lock_for_count(&self.active_arenas).len(),
+            active_compactions: self.active_compaction_count(),
             background_tasks: lock_for_count(&self.background_tasks).tasks.len(),
             cost_summaries: lock_for_count(&self.cost_cache)
                 .as_ref()

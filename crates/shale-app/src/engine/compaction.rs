@@ -209,6 +209,10 @@ impl Drop for CompactionRun {
 }
 
 impl EngineState {
+    pub(super) fn active_compaction_count(&self) -> usize {
+        self.lock_compactions().runs.len()
+    }
+
     fn lock_compactions(&self) -> MutexGuard<'_, CompactionRegistry> {
         self.compactions
             .lock()
