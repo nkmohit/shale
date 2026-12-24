@@ -13,10 +13,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
-use super::drafts::flush_drafts_for_shutdown;
+use super::drafts::{SendOutcome, end_send, flush_drafts_for_shutdown};
 use super::knowledge::resume_interrupted_indexing;
 use super::mcp::reconcile_saved_always_allow;
 use super::preferences::{load_preferences, send_preferences_to_new_window};
+use super::quick_ask::report_failed_promotion;
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -26,7 +27,7 @@ pub(super) async fn run_engine_loop(
     startup_max_seq: Option<i64>,
 ) {
     if state.shutdown.is_cancelled() {
-        take_in_last_commands(&state, &mut cmd_rx);
+        take_in_last_commands(&state, &mut cmd_rx, &refused_tx);
         flush_drafts_for_shutdown(&state).await;
         shutdown_engine(&state).await;
         return;
@@ -53,7 +54,7 @@ pub(super) async fn run_engine_loop(
     }
 
     state.shutdown.cancel();
-    take_in_last_commands(&state, &mut cmd_rx);
+    take_in_last_commands(&state, &mut cmd_rx, &refused_tx);
     for task in bootstrap_tasks {
         task.abort();
     }
@@ -63,7 +64,11 @@ pub(super) async fn run_engine_loop(
 }
 
 /// Saves what the user sent or typed right before quitting. Drops all other commands.
-fn take_in_last_commands(state: &Arc<EngineState>, cmd_rx: &mut mpsc::Receiver<WindowCommand>) {
+fn take_in_last_commands(
+    state: &Arc<EngineState>,
+    cmd_rx: &mut mpsc::Receiver<WindowCommand>,
+    refused_tx: &watch::Sender<RefusedCommands>,
+) {
     cmd_rx.close();
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd.command {
@@ -76,17 +81,28 @@ fn take_in_last_commands(state: &Arc<EngineState>, cmd_rx: &mut mpsc::Receiver<W
             _ => {}
         }
     }
+    // No window is left that could take these back.
+    let mut texts = Vec::new();
+    refused_tx.send_if_modified(|refused| {
+        texts = std::mem::take(&mut refused.texts);
+        false
+    });
+    for command in texts {
+        dispatch_command(state, command);
+    }
 }
 
 /// Tells the windows about commands that were refused since the last call, if any.
 fn announce_refused_commands(
-    state: &EngineState,
+    state: &Arc<EngineState>,
     refused_tx: &watch::Sender<RefusedCommands>,
     announced: &mut u64,
 ) {
     let mut creations = Vec::new();
+    let mut texts = Vec::new();
     let has_new = refused_tx.send_if_modified(|refused| {
         creations = std::mem::take(&mut refused.creations);
+        texts = std::mem::take(&mut refused.texts);
         let has_new = refused.total != *announced;
         *announced = refused.total;
         has_new
@@ -98,12 +114,56 @@ fn announce_refused_commands(
             error: "Shale was too busy to create the conversation.".into(),
         });
     }
+    for command in texts {
+        give_back_refused_text(state, command);
+    }
     if has_new {
         state.notify(
             NotificationLevel::Error,
             "Action Not Carried Out",
             "Shale was too busy to accept your last action. Please check the result and try again.",
         );
+    }
+}
+
+/// Answers a refused command like one that could not be saved, so that the user gets the text
+/// back.
+fn give_back_refused_text(state: &Arc<EngineState>, refused: WindowCommand) {
+    match refused.command {
+        AppCommand::SendMessage {
+            conversation_id,
+            content,
+            attachments,
+            ..
+        } => {
+            let send_id = state.begin_send(Some(conversation_id), &content, &attachments);
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                end_send(&s, send_id, conversation_id, SendOutcome::Rejected).await;
+            });
+        }
+        AppCommand::EditAndBranch {
+            conversation_id,
+            target_message_id,
+            new_content,
+            attachments,
+            ..
+        } => state.emit(CoreEvent::EditRejected {
+            conversation_id,
+            target_message_id,
+            content: new_content,
+            attachments,
+        }),
+        AppCommand::PromoteQuickAsk {
+            conversation_id: Some(conversation_id),
+            ..
+        } => report_failed_promotion(
+            state,
+            refused.window_id,
+            conversation_id,
+            "Shale was too busy.".into(),
+        ),
+        _ => {}
     }
 }
 

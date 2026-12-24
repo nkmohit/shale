@@ -101,8 +101,8 @@ use crate::bench_probe::{
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
     McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, ModelSelection, PaidAction,
-    PendingSend, ProviderPreset, QuickAskPaidAction, SendMode, SettingsTab, ShaleUiState,
-    SidebarFocusTarget, SlashMenuItem,
+    PendingSend, ProviderPreset, QuickAskPaidAction, QuickAskState, SendMode, SettingsTab,
+    ShaleUiState, SidebarFocusTarget, SlashMenuItem,
 };
 use crate::status::AnnouncedAction;
 use crate::theme::{
@@ -301,8 +301,12 @@ pub struct ShaleRootView {
     delete_confirm_previous_focus: Option<FocusHandle>,
     /// Conversation that the standalone Quick Ask window is saving before it closes.
     standalone_save: Option<ConversationId>,
-    /// That save failed, so the answer on screen is the only copy and edits must not clear it.
+    /// That save, or the one of `promoting_quick_ask`, failed, so the answer on screen is the
+    /// only copy and edits must not clear it.
     standalone_save_failed: bool,
+    /// Quick Ask answer that the main window opens as a chat, kept until the engine confirms
+    /// that it is saved.
+    promoting_quick_ask: Option<(ConversationId, Box<QuickAskState>)>,
     /// Focus scope of the open dialog overlay (Command Palette, model picker, Global Search, or
     /// Keyboard Cheat-Sheet). At most one of them is open at a time, so they share one handle.
     pub(crate) dialog_overlay_focus: FocusHandle,
@@ -991,6 +995,7 @@ impl ShaleRootView {
             delete_confirm_previous_focus: None,
             standalone_save: None,
             standalone_save_failed: false,
+            promoting_quick_ask: None,
             dialog_overlay_focus: cx.focus_handle(),
             quick_ask_focus: cx.focus_handle(),
             dialog_overlay_origin: None,
@@ -1253,6 +1258,7 @@ impl ShaleRootView {
                 _ => {}
             }
         }
+        self.settle_quick_ask_promotion(&event);
         if matches!(event, CoreEvent::ArenaStarted { window_id, .. } if window_id == self.state.window_id)
         {
             self.bump_arena_entrance_generation();
@@ -5842,9 +5848,11 @@ impl ShaleRootView {
         let provider_id = self.resolved_quick_ask_provider_id();
         let provider = self.state.quick_ask.provider;
         let model_id = self.state.quick_ask.model_id.clone();
+        let kept = Box::new(self.state.quick_ask.clone());
 
         // Clear stale answer state so reopening Quick Ask never pairs an old answer with a new prompt.
         self.state.quick_ask.clear_answer();
+        self.standalone_save_failed = false;
 
         if response.trim().is_empty() {
             // The engine creates a persisted conversation and immediately streams a reply.
@@ -5894,6 +5902,7 @@ impl ShaleRootView {
                 Some(answer),
                 unsent_draft.clone(),
             );
+            self.promoting_quick_ask = Some((conversation_id, kept));
             if let Some(text) = unsent_draft {
                 self.keep_quick_ask_draft(conversation_id, None, text);
             }
@@ -5904,6 +5913,41 @@ impl ShaleRootView {
         self.set_mode(AppMode::Chat, window, cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    /// Drops the kept answer once its chat is stored, or shows it again if that failed.
+    fn settle_quick_ask_promotion(&mut self, event: &CoreEvent) {
+        let failed = match event {
+            CoreEvent::ConversationLoaded { tree } => Some((tree.conversation().id, false)),
+            CoreEvent::QuickAskPromotionFailed {
+                conversation_id, ..
+            } => Some((*conversation_id, true)),
+            _ => None,
+        };
+        let Some((_, failed)) = failed.filter(|(id, _)| {
+            self.promoting_quick_ask
+                .as_ref()
+                .is_some_and(|(promoting, _)| promoting == id)
+        }) else {
+            return;
+        };
+        let kept = self.promoting_quick_ask.take();
+        if let Some((_, kept)) = kept.filter(|_| failed) {
+            let quick_ask = &mut self.state.quick_ask;
+            // A question asked since then has its own answer.
+            if quick_ask.answered_prompt.is_none() {
+                quick_ask.answered_prompt = kept.answered_prompt;
+                quick_ask.response = kept.response;
+                quick_ask.response_status = kept.response_status;
+                quick_ask.usage = kept.usage;
+                quick_ask.latency = kept.latency;
+                quick_ask.provider_id = kept.provider_id;
+                quick_ask.provider = kept.provider;
+                quick_ask.model_id = kept.model_id;
+                quick_ask.custom_model_selected = kept.custom_model_selected;
+                self.standalone_save_failed = true;
+            }
+        }
     }
 
     /// Saves the standalone window's exchange as a conversation. The window has no thread to

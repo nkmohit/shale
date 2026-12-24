@@ -418,7 +418,7 @@ pub(super) async fn handle_promote_quick_ask(
 }
 
 /// Tells the window that asked for this save, and shows a toast in the main windows.
-fn report_failed_promotion(
+pub(super) fn report_failed_promotion(
     state: &Arc<EngineState>,
     window_id: Option<WindowId>,
     conversation_id: ConversationId,
