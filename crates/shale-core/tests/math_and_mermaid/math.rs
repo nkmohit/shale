@@ -294,6 +294,12 @@ fn math_common_commands_render_without_raw_latex() {
         (r"a \not{\;=\;} b", "a ≠ b"),
         (r"a \not\text{ in } b", "a i\u{338}n b"),
         (r"a \cancel{=} b", "a ≠ b"),
+        (r"a \cancel{\;=\;} b", "a ≠ b"),
+        (r"X \cancel{\perp} Y", "X⊥\u{338}Y"),
+        (r"X \cancel{\perp\!\!\!\perp} Y", "X⊥\u{338}⊥Y"),
+        (r"a \cancel{\parallel} b", "a ∦ b"),
+        (r"\cancel{\sin x} + y", "sin x + y"),
+        (r"\cancel{2} + y", "2 + y"),
         // Punctuation and signs next to a box
         (r"\boxed{42}.", "42."),
         (r"\boxed{50}\%", "50%"),
@@ -306,6 +312,10 @@ fn math_common_commands_render_without_raw_latex() {
         (r"E = m \tag*{A 1}", "E = m A 1"),
         (r"E = m \tag{$\ast$}", "E = m (∗)"),
         (r"\label{eq:1} E = m", "E = m"),
+        // Without the closing brace, nothing may disappear.
+        (r"\color{red x + y", "redx + y"),
+        (r"\textcolor{red x + y", "redx + y"),
+        (r"a = \label{eq b + c", "a = eqb + c"),
     ];
     for (latex, expected) in cases {
         let rendered = render_latex_unicode(latex);

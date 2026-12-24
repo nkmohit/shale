@@ -21,6 +21,7 @@
 //! - Strict input, token, nesting-depth, and matrix-cell bounds with zero panics on
 //!   malformed or adversarial input.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -514,6 +515,7 @@ pub fn parse_latex_detailed(input: &str) -> ParsedMath {
         depth: 0,
         truncated,
         warnings,
+        group_ends: None,
     };
 
     let ast = parser.parse_sequence(&[]);
@@ -2027,6 +2029,8 @@ struct Parser<'a> {
     depth: usize,
     truncated: bool,
     warnings: Vec<String>,
+    /// For each `{` that is closed, the position after its `}`. Filled on first use.
+    group_ends: Option<HashMap<usize, usize>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2199,9 +2203,35 @@ impl<'a> Parser<'a> {
     }
 
     /// Consumes a `{...}` argument that is never displayed, such as a label key or color name.
+    /// If the closing brace is missing, nothing is consumed: the argument would reach to the
+    /// end, and the rest of the formula would disappear without a trace.
     fn skip_braced_arg(&mut self) {
-        if matches!(self.peek(), Some(Token::LBrace)) {
-            let _ = self.parse_group_as_plain_string();
+        if !matches!(self.peek(), Some(Token::LBrace)) {
+            return;
+        }
+        // All groups are matched at once, so that many unclosed ones do not each read to the end.
+        let tokens = self.tokens;
+        let ends = self.group_ends.get_or_insert_with(|| {
+            let mut ends = HashMap::new();
+            let mut open = Vec::new();
+            for (position, token) in tokens.iter().enumerate() {
+                match token {
+                    Token::LBrace => open.push(position),
+                    Token::RBrace => {
+                        if let Some(start) = open.pop() {
+                            ends.insert(start, position + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ends
+        });
+        match ends.get(&self.pos) {
+            Some(end) => self.pos = *end,
+            None => self
+                .warnings
+                .push("unclosed '{' in a hidden argument".to_owned()),
         }
     }
 
@@ -2497,11 +2527,11 @@ impl<'a> Parser<'a> {
                 Some(negate(self.parse_required_arg()))
             }
 
-            // Strikes and colors have no Unicode equivalent, so the body passes through. A struck
-            // relation is a negated one, though: `a \cancel{=} b` must not read `a = b`.
+            // Strikes and colors have no Unicode equivalent, so the body passes through. Struck
+            // symbols are negated, though: `a \cancel{=} b` must not read `a = b`.
             "cancel" | "bcancel" | "xcancel" => {
                 let body = self.parse_required_arg();
-                Some(if body.is_spaced_operator() {
+                Some(if body.is_spaced_operator() || holds_only_symbols(&body) {
                     negate(body)
                 } else {
                     body
@@ -2754,6 +2784,29 @@ fn negate(mut node: MathNode) -> MathNode {
             MathNode::Row(items)
         }
         node => MathNode::Row(vec![command, node]),
+    }
+}
+
+/// Whether `node` has only operators and relations such as `⊥`, with or without space around
+/// them. Letters, numbers, brackets and named functions such as `sin` are none.
+fn holds_only_symbols(node: &MathNode) -> bool {
+    match node {
+        MathNode::Operator(symbol) => !symbol
+            .chars()
+            .any(|c| c.is_alphanumeric() || "()[]{},;.".contains(c)),
+        MathNode::Row(items) => {
+            let mut shown = items
+                .iter()
+                .filter(|item| !matches!(item, MathNode::Space(_)))
+                .peekable();
+            shown.peek().is_some() && shown.all(holds_only_symbols)
+        }
+        MathNode::Styled { body: inner, .. }
+        | MathNode::Stacked { base: inner, .. }
+        | MathNode::Subscript { base: inner, .. }
+        | MathNode::Superscript { base: inner, .. }
+        | MathNode::SubSuperscript { base: inner, .. } => holds_only_symbols(inner),
+        _ => false,
     }
 }
 
