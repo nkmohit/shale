@@ -641,6 +641,9 @@ fn choices_made_of_kit_buttons_tell_which_one_is_chosen(cx: &mut TestAppContext)
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(chosen(window, "settings-web-search-backend"), ["Tavily"]);
+        view.update(cx, |v, _| v.state_mut().settings_tab = SettingsTab::General);
+        window.render_frame(cx);
+        assert_eq!(chosen(window, "language-"), ["English"]);
 
         view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
         window.render_frame(cx);

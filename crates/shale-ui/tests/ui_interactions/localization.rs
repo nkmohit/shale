@@ -196,8 +196,10 @@ fn every_locale_fits_compact_windows(cx: &mut TestAppContext) {
         gpui_kit::init(cx);
         register_keybindings(cx);
     });
-    for (locale, (width, height)) in UiLocale::ALL.iter().flat_map(|&locale| {
-        [(1024_f32, 700_f32), (900., 600.)].map(|window_size| (locale, window_size))
+    for (locale, (width, height), zoom) in UiLocale::ALL.iter().flat_map(|&locale| {
+        [(1024_f32, 700_f32), (900., 600.)]
+            .into_iter()
+            .flat_map(move |window_size| [1.0, 1.4].map(|zoom| (locale, window_size, zoom)))
     }) {
         for (mode, tab, ids) in [
             (
@@ -205,7 +207,11 @@ fn every_locale_fits_compact_windows(cx: &mut TestAppContext) {
                 SettingsTab::General,
                 &[
                     "mode-switcher",
+                    "mode-chat",
+                    "mode-arena",
                     "titlebar-settings",
+                    "sidebar-new-chat",
+                    "sidebar-new-chat-label",
                     "sidebar-cost-meter",
                     "sidebar-settings",
                     "empty-card-import",
@@ -243,6 +249,7 @@ fn every_locale_fits_compact_windows(cx: &mut TestAppContext) {
             state.active_tree = None;
             state.mode = mode;
             state.settings_tab = tab;
+            state.ui_font_scale = zoom;
             let mut content = None;
             let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
                 let view =
@@ -257,7 +264,21 @@ fn every_locale_fits_compact_windows(cx: &mut TestAppContext) {
                     let (left, right): (f32, f32) = (bounds.left().into(), bounds.right().into());
                     assert!(
                         left >= 0.0 && right <= width + 0.5 && right > left,
-                        "{} at {width}x{height}: {id} is cut off ({left}..{right})",
+                        "{} at {width}x{height}, zoom {zoom}: {id} is cut off ({left}..{right})",
+                        locale.tag()
+                    );
+                    let container = match id {
+                        "mode-chat" | "mode-arena" => "mode-switcher",
+                        "sidebar-new-chat-label" => "sidebar-new-chat",
+                        id if id.starts_with("sidebar-") => "shale-sidebar",
+                        id if id.starts_with("settings-nav-") => "settings-nav",
+                        _ => continue,
+                    };
+                    let outer = window.find(container).bounds();
+                    assert!(
+                        bounds.left() >= outer.left() && bounds.right() <= outer.right(),
+                        "{} at {width}x{height}, zoom {zoom}: {id} leaves {container} \
+                         ({bounds:?} in {outer:?})",
                         locale.tag()
                     );
                 }

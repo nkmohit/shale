@@ -42,6 +42,7 @@ titlebar-open-settings = Open Settings
 
 sidebar-collapsed = Sidebar collapsed
 sidebar-label = Conversation sidebar
+sidebar-list = Conversations
 sidebar-new-chat = New Chat
 sidebar-search-all = Search all chats
 sidebar-arena-mode = Arena mode
@@ -53,6 +54,7 @@ sidebar-spend-warning = warning
 sidebar-spend-over = over-budget
 sidebar-pinned = PINNED
 sidebar-folders = FOLDERS
+sidebar-folders-label = Folders
 sidebar-today = TODAY
 sidebar-yesterday = YESTERDAY
 sidebar-create-folder = Create new folder

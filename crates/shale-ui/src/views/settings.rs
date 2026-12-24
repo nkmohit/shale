@@ -65,6 +65,10 @@ pub(crate) const fn settings_tab_icon(tab: SettingsTab) -> IconName {
     }
 }
 
+/// What the zoom setting in Appearance applies to.
+const UI_ZOOM_SCOPE: &str = "Scales the title bar, sidebar, Settings navigation, messages, \
+    tool calls, composer, and buttons (85%–140%). Diagrams keep their drawn size.";
+
 /// Import warnings shown at full height. Longer lists scroll inside the import card.
 const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
 
@@ -117,6 +121,7 @@ impl ShaleRootView {
 
         let mut nav = v_flex()
             .id("settings-nav")
+            .test_support()
             .role(AccessRole::TabList)
             .aria_label("Settings sections")
             .aria_orientation(Orientation::Vertical)
@@ -2726,7 +2731,29 @@ impl ShaleRootView {
                     .justify_between()
                     .gap(px(12.))
                     .child(
-v_flex() .gap(px(2.)) .min_w_0() .child( div() .text_size(px(12.5)) .font_weight(FontWeight::MEDIUM) .text_color(p.foreground) .child(l.t_with( "appearance-zoom", &[ ("increase", platform_shortcut("⌘=", "Ctrl+=").into()), ("decrease", platform_shortcut("⌘-", "Ctrl+-").into()), ("reset", platform_shortcut("⌘0", "Ctrl+0").into()), ], )), ) .child( div() .text_size(px(11.5)) .text_color(p.muted_foreground) .child("Scales the title bar, sidebar, Settings navigation, messages, tool calls, composer, and buttons (85%–140%). Diagrams keep their drawn size."), ),
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.foreground)
+                                    .child(l.t_with(
+                                        "appearance-zoom",
+                                        &[
+                                            ("increase", platform_shortcut("⌘=", "Ctrl+=").into()),
+                                            ("decrease", platform_shortcut("⌘-", "Ctrl+-").into()),
+                                            ("reset", platform_shortcut("⌘0", "Ctrl+0").into()),
+                                        ],
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.muted_foreground)
+                                    .child(UI_ZOOM_SCOPE),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -5481,7 +5508,7 @@ v_flex() .gap(px(2.)) .min_w_0() .child( div() .text_size(px(12.5)) .font_weight
 
         let mut picker = h_flex()
             .id("settings-language")
-            .role(AccessRole::Group)
+            .role(AccessRole::RadioGroup)
             .test_support()
             .aria_label(l.t("general-language"))
             .flex_wrap()
@@ -5495,7 +5522,12 @@ v_flex() .gap(px(2.)) .min_w_0() .child( div() .text_size(px(12.5)) .font_weight
             };
             let button = Button::new(SharedString::from(format!("language-{}", option.tag())))
                 .xsmall()
+                .role(AccessRole::RadioButton)
+                .toggled(option == l)
+                // A long note after the name is shortened, so the whole button stays in the card.
+                .max_w_full()
                 .label(label.clone())
+                .tooltip(label.clone())
                 .accessibility_label(label)
                 .selected(option == l);
             let button = if option == l {
