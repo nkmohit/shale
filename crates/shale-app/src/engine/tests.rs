@@ -1141,6 +1141,7 @@ async fn a_message_sent_during_a_deletion_replies_to_the_surviving_branch() {
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            tool_scope: sending.request_tool_scope(),
         };
         handle_send_message(&sending, request).await;
     });
@@ -3282,6 +3283,7 @@ async fn assert_next_send_keeps_reply(
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            tool_scope: state.request_tool_scope(),
         },
     )
     .await;
@@ -3346,6 +3348,7 @@ async fn failed_selection_and_promotion_name_the_conversation_and_window() {
             model_id: "gpt-4.1".into(),
             usage: None,
             latency: None,
+            tool_scope: state.request_tool_scope(),
         },
     )
     .await;
@@ -4140,6 +4143,7 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
             model_id: "local".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            tool_scope: state.request_tool_scope(),
         },
     )
     .await;

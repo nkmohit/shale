@@ -670,6 +670,71 @@ async fn start_claude(base: &str, prefer_native: bool) -> (EngineHandle, Events)
     (engine, events)
 }
 
+/// Web tools have their own switch, so a preset that binds MCP servers neither hides them
+/// nor refuses an approved call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_tools_stay_available_with_a_preset_bound_to_mcp_servers() {
+    let (base, log) = spawn_mock().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (engine, mut events) = start(store, secrets, &base).await;
+
+    let mut preset = shale_core::builtin_presets().remove(0);
+    preset.enabled_mcp_servers = vec!["files".into()];
+    let preset_id = preset.id;
+    for command in [
+        AppCommand::SavePreset { preset },
+        AppCommand::SelectPreset { preset_id },
+        AppCommand::SaveWebSearchKey {
+            backend: WebSearchBackend::Brave,
+            api_key: SecretKey::new(SEARCH_KEY),
+        },
+    ] {
+        engine.send(command).unwrap();
+    }
+    events
+        .until(|ev| match ev {
+            CoreEvent::WebSearchKeysUpdated { configured, .. } => {
+                configured.contains(&WebSearchBackend::Brave).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+    engine
+        .send(preferences(WebSearchConfig {
+            enabled: true,
+            backend: WebSearchBackend::Brave,
+            ..WebSearchConfig::default()
+        }))
+        .unwrap();
+    ask(&engine);
+    for _ in ["web_search", "web_fetch"] {
+        let (conversation_id, message_id, tool_call_id) = events
+            .until(|ev| match ev {
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id,
+                    message_id,
+                    tool_call,
+                } => Some((*conversation_id, *message_id, tool_call.id)),
+                _ => None,
+            })
+            .await;
+        engine
+            .send(AppCommand::ApproveToolCall {
+                conversation_id,
+                message_id,
+                tool_call_id,
+            })
+            .unwrap();
+    }
+    assert_eq!(events.until(finished).await, MessageStatus::Complete);
+    assert!(
+        paths(&log).iter().any(|path| path.starts_with("/search")),
+        "the approved search must run"
+    );
+    engine.shutdown_and_wait().await;
+}
+
 fn message_requests(log: &RequestLog) -> Vec<Value> {
     log.lock()
         .unwrap()

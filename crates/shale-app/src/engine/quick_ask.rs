@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::streaming::next_stream_event;
 use super::titles::derive_conversation_title;
+use super::tool_scope::PendingToolScope;
 use super::turns::status_for_finish;
 use super::*;
 
@@ -337,6 +338,7 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) model_id: String,
     pub(super) usage: Option<TokenUsage>,
     pub(super) latency: Option<ResponseLatency>,
+    pub(super) tool_scope: PendingToolScope,
 }
 
 pub(super) async fn handle_promote_quick_ask(
@@ -354,6 +356,7 @@ pub(super) async fn handle_promote_quick_ask(
         model_id,
         usage,
         latency,
+        tool_scope,
     } = req;
     let store = Arc::clone(&state.store);
     // A stopped or failed reply can be empty and still be final, so a known status is
@@ -421,6 +424,7 @@ pub(super) async fn handle_promote_quick_ask(
                         params,
                         use_knowledge: false,
                         resumed: None,
+                        tool_scope,
                     },
                 );
             } else {

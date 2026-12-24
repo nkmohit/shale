@@ -29,6 +29,26 @@ pub(crate) fn upsert_preset_tx(
     Ok(())
 }
 
+/// Clears `slot` from every preset except `keeper`.
+///
+/// Reads the stored rows, so only the slot of the other preset changes, whatever version of it
+/// the window that asked for the save was showing.
+fn release_hotkey_slot_tx(conn: &Connection, slot: u8, keeper: PresetId) -> StoreResult<()> {
+    let holders = conn
+        .prepare("SELECT data_json FROM presets WHERE hotkey_slot = ?1 AND id <> ?2")?
+        .query_map(params![slot, keeper.to_string()], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for json in holders {
+        let mut holder: AssistantPreset = parse_json("preset", &json)?;
+        holder.hotkey_slot = None;
+        conn.execute(
+            "UPDATE presets SET hotkey_slot = NULL, data_json = ?2 WHERE id = ?1",
+            params![holder.id.to_string(), serde_json::to_string(&holder)?],
+        )?;
+    }
+    Ok(())
+}
+
 /// Presets.
 impl Store {
     /// Lists presets in display order.
@@ -59,8 +79,13 @@ impl Store {
     }
 
     /// Inserts or updates a preset (new presets are appended to the end).
+    ///
+    /// A hotkey slot belongs to one preset, so saving a preset on a taken slot moves the slot.
     pub fn upsert_preset(&self, preset: &AssistantPreset) -> StoreResult<()> {
         self.with_tx(|tx| {
+            if let Some(slot) = preset.hotkey_slot {
+                release_hotkey_slot_tx(tx, slot, preset.id)?;
+            }
             let order = next_sort(tx, "presets")?;
             upsert_preset_tx(tx, preset, order)
         })

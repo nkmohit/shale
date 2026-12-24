@@ -1,6 +1,6 @@
 //! Multi-server MCP manager with an explicit tool-call approval gate.
 //!
-//! `tools/call` is only ever dispatched from [`McpManager::await_and_execute`],
+//! `tools/call` is only ever dispatched from [`McpManager::await_and_execute_if`],
 //! after the exact [`ToolCallId`] has gone through `Pending → Approved` in the
 //! [`ApprovalGate`].
 
@@ -1353,11 +1353,12 @@ impl McpManager {
             .cancel_pending_for_conversation(conversation_id, reason)
     }
 
-    /// Waits for the user's decision and, when approved, re-checks the
-    /// authorization under the gate's lock right before dispatch.
+    /// Waits for the user's decision and, when approved, runs `permit` and then re-checks
+    /// the authorization under the gate's lock right before dispatch.
     async fn await_decision(
         &self,
         tool_call_id: ToolCallId,
+        permit: impl Future<Output = Result<(), String>>,
     ) -> Result<DecidedCall<'_>, ApprovalError> {
         let gate = &self.inner.gate;
         let receiver = gate.take_receiver(tool_call_id)?;
@@ -1376,6 +1377,13 @@ impl McpManager {
                 guard.armed = false;
                 return Ok(DecidedCall::Denied(Box::new(record)));
             }
+        }
+        if let Err(reason) = permit.await {
+            let record = gate
+                .finish_refused(tool_call_id, &reason)
+                .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+            guard.armed = false;
+            return Ok(DecidedCall::Denied(Box::new(record)));
         }
         let (record, auto_approved_schema) =
             match gate.authorize_execution_with_schema(tool_call_id) {
@@ -1414,7 +1422,8 @@ impl McpManager {
         F: FnOnce(ToolCallRecord) -> Fut,
         Fut: Future<Output = ToolCallOutput>,
     {
-        let (mut guard, record) = match self.await_decision(tool_call_id).await? {
+        let permitted = std::future::ready(Ok(()));
+        let (mut guard, record) = match self.await_decision(tool_call_id, permitted).await? {
             DecidedCall::Denied(record) => return Ok(*record),
             DecidedCall::Authorized { guard, record, .. } => (guard, *record),
         };
@@ -1455,9 +1464,22 @@ impl McpManager {
         tool_call_id: ToolCallId,
         timeout: Duration,
     ) -> Result<ToolCallRecord, ApprovalError> {
+        self.await_and_execute_if(tool_call_id, timeout, std::future::ready(Ok(())))
+            .await
+    }
+
+    /// Like [`Self::await_and_execute`], but runs `permit` once the call is approved and before
+    /// anything is sent. `Err(reason)` returns the call as denied with that reason, whether the
+    /// user or an `Always allow` grant approved it.
+    pub async fn await_and_execute_if(
+        &self,
+        tool_call_id: ToolCallId,
+        timeout: Duration,
+        permit: impl Future<Output = Result<(), String>>,
+    ) -> Result<ToolCallRecord, ApprovalError> {
         let gate = &self.inner.gate;
         let (mut guard, record, auto_approved_schema) =
-            match self.await_decision(tool_call_id).await? {
+            match self.await_decision(tool_call_id, permit).await? {
                 DecidedCall::Denied(record) => return Ok(*record),
                 DecidedCall::Authorized {
                     guard,

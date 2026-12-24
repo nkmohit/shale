@@ -164,7 +164,7 @@ Open fields stay as they are when you switch to another chat, Arena, or Settings
 
 ## Assistant Presets
 
-Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bind slots `1`–`9` (`SelectPreset1`–`SelectPreset9`):
+Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bind slots `1`–`9` (`SelectPreset1`–`SelectPreset9`). A slot belongs to one preset: saving a preset on a slot that is in use moves the slot to it.
 
 | Preset | macOS | Windows / Linux | Default Profile |
 | --- | --- | --- | --- |

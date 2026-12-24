@@ -52,6 +52,7 @@ mod menus;
 mod over_budget;
 mod overlays;
 mod pointer_targets;
+mod preset_lifecycle;
 mod quick_ask;
 mod quick_ask_models;
 mod settings;

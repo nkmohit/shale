@@ -35,6 +35,7 @@ mod helpers;
 mod local_models;
 mod multi_window;
 mod output_limit;
+mod preset_tool_scope;
 mod reasoning_without_open_tag;
 mod refused_background_requests;
 mod safety_stop;

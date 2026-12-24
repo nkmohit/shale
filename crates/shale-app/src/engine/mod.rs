@@ -36,6 +36,7 @@ mod streaming;
 mod terminal_snapshots;
 mod themes;
 mod titles;
+mod tool_scope;
 mod tree_cache;
 mod turn_meter;
 mod turns;
