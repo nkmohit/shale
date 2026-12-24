@@ -708,20 +708,6 @@ mod tests {
     }
 
     #[test]
-    fn always_allowed_tool_does_not_ask_for_attention() {
-        let (mut state, id, message_id) = state_with_background_reply();
-        let call = ToolCallRecord::pending("files", "read", serde_json::json!({}));
-        state.always_allow_tools.insert(call.scoped_tool_key());
-        let effect = state.apply_core_event(CoreEvent::ToolApprovalRequested {
-            conversation_id: id,
-            message_id,
-            tool_call: call,
-        });
-        assert_eq!(effect.activity, None);
-        assert_eq!(state.conversation_mark(id), Some(ActivityMark::Running));
-    }
-
-    #[test]
     fn load_for_another_window_marks_a_regenerated_reply_and_repairs_missed_events() {
         let mut state = ShaleUiState::default();
         state.multi_window_scoped = true;

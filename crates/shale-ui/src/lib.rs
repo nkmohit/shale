@@ -44,4 +44,5 @@ pub use theme::{
 };
 pub use views::activity::register_system_notification_responses;
 pub use views::overlays::parse_highlighted_snippet;
+pub use views::startup_error::{StartupErrorAction, StartupErrorView};
 pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView};

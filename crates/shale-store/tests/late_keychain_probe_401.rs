@@ -99,6 +99,7 @@ fn late_probe_success_upgrades_to_the_keychain_and_moves_session_changes() {
             status: SecretBackendStatus::Keychain,
             saved_keys: 2,
             unsaved_accounts: Vec::new(),
+            unremoved_accounts: Vec::new(),
         }
     );
     assert_eq!(deferred.try_status(), Some(SecretBackendStatus::Keychain));
@@ -145,7 +146,8 @@ fn rejected_session_changes_are_reported_and_stay_in_effect_for_the_session() {
     let report = reports.recv_timeout(TEST_DEADLINE).unwrap();
     assert_eq!(report.status, SecretBackendStatus::Keychain);
     assert_eq!(report.saved_keys, 1);
-    assert_eq!(report.unsaved_accounts, ["key", "removed"]);
+    assert_eq!(report.unsaved_accounts, ["key"]);
+    assert_eq!(report.unremoved_accounts, ["removed"]);
     assert!(!format!("{report:?}").contains("sk-session"));
     assert_eq!(value(&*deferred, "key").as_deref(), Some("sk-session"));
     assert_eq!(value(&*deferred, "removed"), None);

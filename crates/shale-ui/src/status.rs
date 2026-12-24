@@ -646,6 +646,7 @@ mod tests {
         };
         let mut state = started();
         let _ = state.apply_core_event(CoreEvent::QuickAskError {
+            window_id: state.window_id,
             request_id: 7,
             error: "Connection refused".into(),
         });
@@ -661,6 +662,7 @@ mod tests {
 
         let mut state = started();
         let _ = state.apply_core_event(CoreEvent::QuickAskCompleted {
+            window_id: state.window_id,
             request_id: 7,
             usage: None,
             latency: None,
