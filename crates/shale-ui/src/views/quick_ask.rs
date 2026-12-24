@@ -5,7 +5,6 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
@@ -20,14 +19,17 @@ use crate::theme::{
     shale_strata_mark, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::model_markdown::model_markdown;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
     format_tokens_per_sec, render_ended_early_notice,
 };
 
 /// Smallest size (width, height) of the standalone Quick Ask window. It fits the header, the
-/// missing-key banner, two rows of the model picker and the footer at every UI zoom.
-pub const STANDALONE_QUICK_ASK_MIN_SIZE: (f32, f32) = (520., 300.);
+/// missing-key banner, two rows of the model picker and the footer at every UI zoom. The height
+/// also leaves room for the question before a link opens: with the longest host name in its title,
+/// the address must still be in view above the buttons.
+pub const STANDALONE_QUICK_ASK_MIN_SIZE: (f32, f32) = (520., 320.);
 
 /// Missing-key banner with its text on two lines, which is the most it can take.
 const MISSING_KEY_BANNER_H: f32 = 57.;
@@ -509,7 +511,7 @@ impl ShaleRootView {
                                             .w_full()
                                             .min_w_0()
                                             .child(
-                                                TextView::markdown("quick-ask-md", response_text)
+                                                model_markdown("quick-ask-md", response_text)
                                                     .style(build_markdown_style_with_typography(
                                                         p,
                                                         self.state.prose_size_px,

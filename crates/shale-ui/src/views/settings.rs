@@ -38,27 +38,8 @@ use crate::theme::{
     format_count, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
-use crate::views::overlays::shortcut_reference_rows;
-use crate::views::thread::{render_syntax_json_box, render_tool_hints};
-use crate::views::{
-    MIN_POINTER_TARGET, McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, approval_args,
-    arrow_key_step, keyed_focus_handle, wrapping_step,
-};
-
-/// Icon shown for a Settings section in the navigation and the Command Palette.
-pub(crate) const fn settings_tab_icon(tab: SettingsTab) -> IconName {
-    match tab {
-        SettingsTab::General => IconName::Settings2,
-        SettingsTab::Providers => IconName::Globe,
-        SettingsTab::Mcp => IconName::SquareTerminal,
-        SettingsTab::Appearance => IconName::Palette,
-        SettingsTab::Presets => IconName::Bot,
-        SettingsTab::Prompts => IconName::File,
-        SettingsTab::Keybindings => IconName::Menu,
-        SettingsTab::UsageCost => IconName::LayoutDashboard,
-        SettingsTab::Data => IconName::Inbox,
-    }
-}
+use crate::views::model_markdown::open_fixed_page;
+use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
 
 /// Import warnings shown at full height. Longer lists scroll inside the import card.
 const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
@@ -1109,7 +1090,7 @@ impl ShaleRootView {
                                 .icon(IconName::ExternalLink)
                                 .label("MCP Documentation")
                                 .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.open_url("https://modelcontextprotocol.io/docs");
+                                    open_fixed_page("https://modelcontextprotocol.io/docs", cx);
                                 })),
                         )
                         .child(

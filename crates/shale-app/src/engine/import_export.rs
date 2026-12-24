@@ -20,8 +20,8 @@ use shale_providers::{
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::repo::McpServerImport;
 use shale_store::{
-    ImportOptions, PermittedWrite, export_conversation_json, export_conversation_markdown,
-    permission_for_existing_file, write_permitted_file, write_private_file_unique,
+    ImportOptions, export_conversation_json, export_conversation_markdown,
+    write_private_file_atomic, write_private_file_unique, write_untrusted_file_unique,
 };
 
 use super::costs::{local_day_of, local_offset_at};
@@ -192,28 +192,15 @@ async fn handle_export_conversation(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(ExportOutcome::Cancelled);
         }
-        let result = match &destination {
-            ExportDestination::Picked {
-                permission,
-                window_id,
-                ..
-            } => match write_permitted_file(&resolved, payload.as_bytes(), permission) {
-                Ok(PermittedWrite::Written(written)) => Ok(written),
-                Ok(PermittedWrite::Taken(existing)) => {
-                    return Ok(ExportOutcome::NeedsReplaceConfirmation {
-                        path: resolved,
-                        existing,
-                        window_id: *window_id,
-                    });
-                }
-                Err(error) => Err(error),
-            },
-            ExportDestination::Requested(raw) if is_generated_export_name(raw, title, format) => {
-                write_generated_file(&resolved, "conversation", payload.as_bytes())
-            }
-            ExportDestination::Requested(_) => {
-                write_private_file_unique(&resolved, payload.as_bytes())
-            }
+        // Save dialogs return absolute paths. Any other path is a default or a bare name
+        // that nobody confirmed, so it never replaces a file even if the flag is set.
+        let written = if overwrite_existing && Path::new(destination_path.trim()).is_absolute() {
+            write_private_file_atomic(&resolved, payload.as_bytes())?;
+            resolved.clone()
+        } else if is_generated_export_name(&destination_path, &tree.conversation().title, format) {
+            write_generated_file(&resolved, "conversation", payload.as_bytes(), false)?
+        } else {
+            write_private_file_unique(&resolved, payload.as_bytes())?
         };
         Ok::<_, shale_store::StoreError>(match result {
             Ok(written) => ExportOutcome::Written {
@@ -284,17 +271,27 @@ fn is_generated_export_name(destination: &str, title: &str, format: ExportFormat
 /// Some file systems reject names that are valid elsewhere. macOS, for example, refuses
 /// characters that are newer than its Unicode tables. The user did not choose the name, so
 /// this retries once with an ASCII name instead of failing.
+///
+/// Set `is_untrusted` for content that a model wrote, to mark the file as a download.
 pub(super) fn write_generated_file(
     target: &Path,
     default_stem: &str,
     contents: &[u8],
+    is_untrusted: bool,
 ) -> shale_store::StoreResult<PathBuf> {
-    match write_private_file_unique(target, contents) {
+    let write = |path: &Path| {
+        if is_untrusted {
+            write_untrusted_file_unique(path, contents)
+        } else {
+            write_private_file_unique(path, contents)
+        }
+    };
+    match write(target) {
         Err(err) if is_rejected_name_error(&err) => {
             let name = target.file_name().unwrap_or_default().to_string_lossy();
             let fallback = shale_core::ascii_fallback_file_name(&name, default_stem);
             tracing::warn!(error = %err, "file system rejected a generated file name");
-            write_private_file_unique(target.with_file_name(fallback), contents)
+            write(&target.with_file_name(fallback))
         }
         result => result,
     }
@@ -1071,6 +1068,19 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
     }
 }
 
+/// Explains a `.txt` that Shale added to an extension it does not trust. Empty if it did not.
+fn added_txt_note(requested: &str, saved: &str) -> &'static str {
+    let is_added = saved
+        .strip_suffix(".txt")
+        .is_some_and(|original| original.contains('.'))
+        && !requested.to_ascii_lowercase().ends_with(".txt");
+    if is_added {
+        ". Added .txt so that it cannot run by accident. Rename the file to use it."
+    } else {
+        ""
+    }
+}
+
 pub(super) fn dispatch_export_artifact(
     state: &Arc<EngineState>,
     filename: String,
@@ -1081,6 +1091,7 @@ pub(super) fn dispatch_export_artifact(
     let flatpak_sandbox = state.config.flatpak_sandbox;
     let safe_name =
         shale_core::sanitize_artifact_filename(&filename, None, shale_core::ArtifactKind::Code);
+    let note = added_txt_note(&filename, &safe_name);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     // Include the content: a repeated click is a duplicate, but another artifact with the
     // same name is not, and it gets its own numbered file.
@@ -1096,7 +1107,7 @@ pub(super) fn dispatch_export_artifact(
             }
             let base = default_export_dir(export_dir_override.as_deref());
             let target = base.join(&safe_name);
-            let written = write_generated_file(&target, "artifact", content.as_bytes())?;
+            let written = write_generated_file(&target, "artifact", content.as_bytes(), true)?;
             Ok::<_, shale_store::StoreError>((target, written))
         })
         .await;
@@ -1106,7 +1117,7 @@ pub(super) fn dispatch_export_artifact(
                     NotificationLevel::Success,
                     "Artifact Saved",
                     format!(
-                        "Saved artifact to {}{}",
+                        "Saved artifact to {}{}{note}",
                         written.display(),
                         kept_existing_note(&requested, &written)
                     ),
@@ -1158,7 +1169,7 @@ pub(super) fn dispatch_export_usage_csv(state: &Arc<EngineState>, period: CostPe
             let name = usage_csv_file_name(period, local_day_of(now));
             let target = default_export_dir(export_dir_override.as_deref()).join(name);
             let written =
-                write_generated_file(&target, "shale-usage", usage_csv(&rows).as_bytes())?;
+                write_generated_file(&target, "shale-usage", usage_csv(&rows).as_bytes(), false)?;
             Ok::<_, shale_store::StoreError>(Some((target, written)))
         })
         .await;

@@ -811,6 +811,10 @@ fn measure_markdown_table_layout(
     }
 
     impl Render for TableHarness {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "only the table layout is measured, and the text is fixed"
+        )]
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let p = shale_ui::ShalePalette::from_app(cx);
             let mut style = shale_ui::views::thread::build_markdown_style_with_typography(

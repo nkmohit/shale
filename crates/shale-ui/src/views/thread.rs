@@ -11,7 +11,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
@@ -39,6 +39,7 @@ use crate::theme::{
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
+use crate::views::model_markdown::{describe_destination, follow_link, model_markdown};
 use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
 use crate::views::{
     MIN_POINTER_TARGET, ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview,
@@ -1780,11 +1781,16 @@ fn render_message_row(
                         .when_some(
                             cite.url.clone().zip(link_focus.as_ref()),
                             |row, (url, link_focus)| {
+                                // Citation URLs come from search services and providers. The row
+                                // cuts long ones, so the tooltip and the label show the real
+                                // address too.
+                                let destination = describe_destination(&url);
                                 row.child(
                                     div()
                                         .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
                                         .test_support()
-                                        .aria_label(format!("Open {url}"))
+                                        .aria_label(format!("Open {destination}"))
+                                        .tooltip(text_tooltip(destination.clone()))
                                         .track_focus(link_focus)
                                         .tab_index(0)
                                         .tab_stop(true)
@@ -1797,15 +1803,9 @@ fn render_message_row(
                                         .text_color(p.primary)
                                         .truncate()
                                         .shale_focus_ring(p)
-                                        .child(url.clone())
-                                        .on_click(move |_, _, cx| {
-                                            // Citation URLs come from search services and
-                                            // providers, so never hand other schemes to the OS.
-                                            if url.starts_with("https://")
-                                                || url.starts_with("http://")
-                                            {
-                                                cx.open_url(&url);
-                                            }
+                                        .child(destination)
+                                        .on_click(move |event, window, cx| {
+                                            follow_link(&url, event, window, cx);
                                         }),
                                 )
                             },
@@ -3349,7 +3349,7 @@ fn render_highlighted_message_body(
                     )
                         .into();
                     children.push(
-                        TextView::markdown(id, find_view_markdown(&mb, &markdown))
+                        model_markdown(id, find_view_markdown(&mb, &markdown))
                             .style(md_style.clone())
                             .blockquote_style(bq_style.clone())
                             .selectable(true)

@@ -50,6 +50,7 @@ mod layout_and_chrome;
 mod lazy_settings_inputs;
 mod mcp_context;
 mod menus;
+mod message_links;
 mod over_budget;
 mod overlays;
 mod pointer_targets;

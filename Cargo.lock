@@ -7775,6 +7775,7 @@ dependencies = [
  "oo7 0.7.3",
  "proptest",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "shale-core",
@@ -7798,6 +7799,7 @@ dependencies = [
  "serde_json",
  "shale-core",
  "tracing",
+ "url",
  "uuid",
 ]
 

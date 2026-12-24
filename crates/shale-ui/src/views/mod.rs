@@ -20,7 +20,7 @@ mod inspector;
 mod knowledge;
 mod lazy_inputs;
 mod mcp_context;
-mod notification_history;
+pub(crate) mod model_markdown;
 pub mod overlays;
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 mod primary_selection;
