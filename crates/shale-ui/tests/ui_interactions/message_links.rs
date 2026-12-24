@@ -315,27 +315,39 @@ fn a_double_click_on_a_link_keeps_the_question_open(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_address_is_in_view_in_the_smallest_quick_ask_window(cx: &mut TestAppContext) {
-    // Close to the longest host name that DNS allows.
-    let host = format!("{}evil.example", format!("{}.", "a".repeat(59)).repeat(4));
-    let mut state = shale_ui::ShaleUiState::default();
-    state.standalone_quick_ask = true;
-    state.quick_ask.response = format!("[DOCS link](https://{host}/login) here");
-    let (width, height) = STANDALONE_QUICK_ASK_MIN_SIZE;
-    let (window, _view, _commands) = mount_window_with_size(cx, state, size(px(width), px(height)));
-    cx.update(|cx| cx.set_reduce_motion(true));
-    click_docs_text(cx, window);
-
-    assert!(shown_text(cx, window).contains(&host));
-    cx.update_window(window.into(), |_, window, _| {
-        let address = window.find("link-address").bounds();
-        let buttons = window.find(CANCEL).bounds();
-        assert!(
-            address.top() + px(24.) <= buttons.top(),
-            "a line of the address {address:?} shows above the buttons {buttons:?}"
+    // Close to the longest host name that DNS allows, with narrow and with wide letters.
+    for (letter, scale) in [("a", 1.0_f32), ("a", 1.4), ("m", 1.4)] {
+        let host = format!(
+            "{}evil.example",
+            format!("{}.", letter.repeat(59)).repeat(4)
         );
-        assert!(buttons.bottom() <= px(height));
-    })
-    .unwrap();
+        let mut state = shale_ui::ShaleUiState::default();
+        state.standalone_quick_ask = true;
+        state.quick_ask.response = format!("[DOCS link](https://{host}/login) here");
+        let (width, height) = STANDALONE_QUICK_ASK_MIN_SIZE;
+        let (window, view, _commands) =
+            mount_window_with_size(cx, state, size(px(width), px(height)));
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            view.update(cx, |view, cx| view.set_ui_font_scale(scale, cx));
+        });
+        click_docs_text(cx, window);
+
+        assert!(is_asking(cx, window));
+        cx.update_window(window.into(), |_, window, _| {
+            let texts = test_support::texts(window);
+            assert!(texts.iter().any(|text| text.text().contains(&host)));
+            let address = window.find("link-address").bounds();
+            let buttons = window.find(CANCEL).bounds();
+            assert!(
+                address.top() + px(40.) * scale <= buttons.top(),
+                "{letter} at {scale}: a line of the address {address:?} shows above the buttons \
+                 {buttons:?}"
+            );
+            assert!(buttons.bottom() <= px(height));
+        })
+        .unwrap();
+    }
 }
 
 /// Shows a message with one web source at `url` and opens its Sources list.
