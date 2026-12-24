@@ -2238,6 +2238,12 @@ impl ShaleUiState {
         self.attachment_token_cache.borrow().computations()
     }
 
+    /// Number of times the token estimate of a composer attachment was asked for.
+    #[cfg(test)]
+    pub(crate) fn attachment_token_lookups(&self) -> u64 {
+        self.attachment_token_cache.borrow().lookups()
+    }
+
     /// Number of times a thread message body `Arc<str>` snapshot was allocated (diagnostic/test metric).
     #[must_use]
     pub fn message_content_cache_allocations(&self) -> u64 {

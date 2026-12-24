@@ -17,10 +17,13 @@ use shale_core::{
 };
 
 use super::{FRAME_SAMPLER_SETTLE_FRAMES, ShaleRootView};
-use crate::motion::render_streaming_caret;
+use crate::motion::{STREAM_CARET_BLINK_MS, render_streaming_caret};
 use crate::state::ShaleUiState;
 
-const FRAMES_PER_SECOND: u32 = 120;
+/// Frame interval of the simulated 125 Hz display. Two blink cycles of the streaming caret are a
+/// whole number of these frames.
+const FRAME: Duration = Duration::from_millis(8);
+const FRAMES_PER_SECOND: usize = 125;
 
 fn mount(
     cx: &mut TestAppContext,
@@ -36,12 +39,11 @@ fn mount(
     (handle, root.expect("root view mounted"))
 }
 
-/// Lets one second pass on a simulated 120 Hz display. A test window draws whenever a view in
-/// it was notified, as a real window does on its next frame.
-fn pass_one_second<V: 'static>(cx: &mut TestAppContext, handle: WindowHandle<V>) {
-    for _frame in 0..FRAMES_PER_SECOND {
-        cx.executor()
-            .advance_clock(Duration::from_secs(1) / FRAMES_PER_SECOND);
+/// Lets `frames` frames pass on a simulated display. A test window draws whenever a view in it
+/// was notified, as a real window does on its next frame.
+fn pass_frames<V: 'static>(cx: &mut TestAppContext, handle: WindowHandle<V>, frames: usize) {
+    for _frame in 0..frames {
+        cx.executor().advance_clock(FRAME);
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.simulate_next_frame(cx);
@@ -72,33 +74,59 @@ fn reply_tree(
     (tree, conversation_id, reply_id)
 }
 
-/// Counts its own renders, standing in for the root view around one element.
+/// Counts its own renders, standing in for the root view around one or more elements.
 struct CountingView {
     renders: usize,
-    child: fn() -> AnyElement,
+    children: usize,
+    child: fn(usize) -> AnyElement,
 }
 
 impl Render for CountingView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
-        div().size_full().child((self.child)())
+        div()
+            .size_full()
+            .children((0..self.children).map(self.child))
     }
 }
 
-fn renders_in_one_second(cx: &mut TestAppContext, child: fn() -> AnyElement) -> usize {
+/// Mounts `children` elements 15 frames apart, then counts the renders during `frames` frames.
+fn count_renders(
+    cx: &mut TestAppContext,
+    children: usize,
+    frames: usize,
+    child: fn(usize) -> AnyElement,
+) -> usize {
     let handle = cx.open_window(size(px(200.), px(100.)), |_, _| CountingView {
         renders: 0,
+        children: 0,
         child,
     });
+    for mounted in 1..=children {
+        handle
+            .update(cx, |view, _, cx| {
+                view.children = mounted;
+                cx.notify();
+            })
+            .unwrap();
+        pass_frames(cx, handle, 15);
+    }
     let before = handle.update(cx, |view, _, _| view.renders).unwrap();
-    pass_one_second(cx, handle);
+    pass_frames(cx, handle, frames);
     handle.update(cx, |view, _, _| view.renders).unwrap() - before
 }
 
 #[gpui_kit::test]
-fn streaming_caret_never_redraws_the_view_around_it(cx: &mut TestAppContext) {
-    // Shows that the simulated display does drive animations that need a redraw.
-    let element_animation = renders_in_one_second(cx, || {
+fn streaming_carets_redraw_the_view_around_them_twice_per_cycle(cx: &mut TestAppContext) {
+    fn caret(ix: usize, reduced_motion: bool) -> AnyElement {
+        render_streaming_caret(format!("caret-{ix}"), hsla(0., 1., 0.5, 1.), reduced_motion)
+    }
+    let cycle = Duration::from_millis(2 * STREAM_CARET_BLINK_MS);
+    let two_cycles = (2 * cycle.as_millis() / FRAME.as_millis()) as usize;
+    assert_eq!(FRAME * two_cycles as u32, 2 * cycle);
+
+    // Shows that the simulated display does drive animations that redraw on every frame.
+    let smooth = count_renders(cx, 1, two_cycles, |_| {
         div()
             .with_animation(
                 "pulse",
@@ -107,40 +135,69 @@ fn streaming_caret_never_redraws_the_view_around_it(cx: &mut TestAppContext) {
             )
             .into_any_element()
     });
-    assert!(element_animation >= 100, "{element_animation} renders");
+    assert!(smooth >= two_cycles - 1, "{smooth} renders");
 
-    for caret in [
-        (|| render_streaming_caret("caret", hsla(0., 1., 0.5, 1.), false)) as fn() -> AnyElement,
-        || render_streaming_caret("caret", hsla(0., 1., 0.5, 1.), true),
-    ] {
-        assert_eq!(renders_in_one_second(cx, caret), 0);
+    // Four carets, as in an Arena, start at different times but blink together.
+    for carets in [1, 4] {
+        let blinking = count_renders(cx, carets, two_cycles, |ix| caret(ix, false));
+        assert_eq!(blinking, 4, "{carets} blinking carets");
+        let steady = count_renders(cx, carets, two_cycles, |ix| caret(ix, true));
+        assert_eq!(steady, 0, "{carets} steady carets");
     }
 }
 
 #[gpui_kit::test]
-fn waiting_for_the_first_token_does_not_redraw_the_root_view(cx: &mut TestAppContext) {
-    let (tree, _, reply_id) = reply_tree("", None, MessageStatus::Pending);
+fn waiting_for_the_first_token_hardly_redraws_the_root_view(cx: &mut TestAppContext) {
+    let (tree, conversation_id, reply_id) = reply_tree("", None, MessageStatus::Pending);
     let mut state = ShaleUiState::default();
     state.active_tree = Some(tree);
     let (handle, view) = mount(cx, state);
     // Entrance transitions end within the first second.
-    pass_one_second(cx, handle);
+    pass_frames(cx, handle, FRAMES_PER_SECOND);
 
-    cx.update_window(handle.into(), |_, window, _| {
-        let caret = format!("stream-caret-msg-{}", reply_id.as_uuid());
-        assert!(window.try_find(caret).is_some(), "caret must be on screen");
+    let caret_is_shown = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, _| {
+            let caret = format!("stream-caret-msg-{}", reply_id.as_uuid());
+            window.try_find(caret).is_some()
+        })
+        .unwrap()
+    };
+    let renders_in_one_second = |cx: &mut TestAppContext| {
+        let before = cx.read_entity(&view, |view, _| view.render_count);
+        pass_frames(cx, handle, FRAMES_PER_SECOND);
+        cx.read_entity(&view, |view, _| view.render_count) - before
+    };
+    assert!(caret_is_shown(cx), "caret must be on screen");
+    let renders = renders_in_one_second(cx);
+    assert!(
+        (1..=2).contains(&renders),
+        "{renders} root renders in one second"
+    );
+
+    // Once the reply has ended, nothing is drawn any more.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            let finished = CoreEvent::StreamFinished {
+                conversation_id,
+                message_id: reply_id,
+                usage: None,
+                latency: None,
+                status: MessageStatus::Complete,
+            };
+            view.apply_core_event(finished, window, cx);
+        });
     })
     .unwrap();
-    let before = cx.read_entity(&view, |view, _| view.render_count);
-    pass_one_second(cx, handle);
-    let renders = cx.read_entity(&view, |view, _| view.render_count) - before;
-    assert!(renders <= 4, "{renders} root renders in one second");
+    pass_frames(cx, handle, FRAMES_PER_SECOND);
+    assert!(!caret_is_shown(cx), "caret must be gone");
+    assert_eq!(renders_in_one_second(cx), 0);
 }
 
 #[gpui_kit::test]
 fn repeated_frames_do_not_recount_the_draft_or_its_attachments(cx: &mut TestAppContext) {
     let text = "2026-01-01 a log line of ordinary length\n".repeat(12_000);
     let mut state = ShaleUiState::default();
+    state.inspector_collapsed = false;
     state.composer_attachments = vec![Attachment {
         id: AttachmentId::new(),
         name: "large.log".into(),
@@ -158,13 +215,24 @@ fn repeated_frames_do_not_recount_the_draft_or_its_attachments(cx: &mut TestAppC
             input.set_value("Explain this log", window, cx);
         });
         window.render_frame(cx);
+        assert!(
+            window.try_find("inspector-context-budget").is_some(),
+            "the Inspector must show the budget too"
+        );
         let scans = view.read(cx).composer_turn.draft_scans();
         let renders = view.read(cx).render_count;
+        let lookups = view.read(cx).state.attachment_token_lookups();
         for _frame in 0..20 {
             view.update(cx, |_, cx| cx.notify());
             window.render_frame(cx);
         }
-        assert!(view.read(cx).render_count >= renders + 20);
+        let renders = view.read(cx).render_count - renders;
+        assert!(renders >= 20);
+        // One lookup each for the composer's token label, the budget and the attachment's chip.
+        // Fewer means that one of them counts the attachment itself, and more that the Inspector
+        // works out a budget of its own.
+        let lookups = view.read(cx).state.attachment_token_lookups() - lookups;
+        assert_eq!(lookups, 3 * renders as u64);
         assert_eq!(view.read(cx).state.attachment_token_computations(), 1);
         assert_eq!(view.read(cx).composer_turn.draft_scans(), scans);
 
@@ -270,7 +338,7 @@ fn perf_chip_lets_an_idle_window_sleep(cx: &mut TestAppContext) {
             })
             .expect("the window must run out of requested frames")
     };
-    pass_one_second(cx, handle);
+    pass_frames(cx, handle, FRAMES_PER_SECOND);
     assert_eq!(
         frames_until_idle(cx),
         0,

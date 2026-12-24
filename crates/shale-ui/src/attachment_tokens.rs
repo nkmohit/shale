@@ -54,11 +54,17 @@ impl AttachmentVersion {
 pub(crate) struct AttachmentTokenCache {
     entries: HashMap<AttachmentId, (AttachmentVersion, usize)>,
     computations: u64,
+    #[cfg(test)]
+    lookups: u64,
 }
 
 impl AttachmentTokenCache {
     /// Returns the estimate for `attachment`, computing it when it is new or was changed.
     pub(crate) fn tokens(&mut self, attachment: &Attachment) -> usize {
+        #[cfg(test)]
+        {
+            self.lookups += 1;
+        }
         if let Some((version, tokens)) = self.entries.get(&attachment.id)
             && version.matches(attachment)
         {
@@ -87,6 +93,12 @@ impl AttachmentTokenCache {
     #[cfg(test)]
     pub(crate) fn computations(&self) -> u64 {
         self.computations
+    }
+
+    /// Number of times an estimate was asked for, whether or not it was already known.
+    #[cfg(test)]
+    pub(crate) fn lookups(&self) -> u64 {
+        self.lookups
     }
 }
 
