@@ -106,9 +106,10 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
         AssistantPreset {
             id: LOCAL_PRIVATE_PRESET_ID,
             name: "Local Private".into(),
-            description: "100% offline assistant running against a local Ollama model.".into(),
+            description: "Uses a local Ollama model. Web search, @url links, and MCP servers can still go online."
+                .into(),
             icon: "shield".into(),
-            system_prompt: "You are a fast, private, local assistant running completely offline. Keep answers concise, practical, and directly actionable."
+            system_prompt: "You are a fast assistant running on a local model. Keep answers concise, practical, and directly actionable."
                 .into(),
             default_provider: Some(ProviderKind::Ollama),
             default_model: Some(DEFAULT_LOCAL_MODEL_ID.into()),

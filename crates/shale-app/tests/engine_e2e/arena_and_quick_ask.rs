@@ -144,6 +144,7 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
 
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: "What is the complexity of Vec::push?".into(),
             response: "Amortized O(1) time.".into(),
@@ -590,9 +591,12 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     .await;
     let model = MOCK_ARENA_MODELS[0].0.to_owned();
 
+    let window_id = WindowId::new();
+
     // 1. RunQuickAsk streams deltas in place without creating any persisted conversation.
     handle
         .send(AppCommand::RunQuickAsk {
+            window_id,
             request_id: 1,
             prompt: "Explain Rust Pin in one sentence.".into(),
             provider_id: None,
@@ -649,6 +653,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     .await;
     handle
         .send(AppCommand::RunQuickAsk {
+            window_id,
             request_id: 2,
             prompt: "Write a long treatise on B-trees.".into(),
             provider_id: None,
@@ -673,6 +678,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
 
     handle
         .send(AppCommand::CancelQuickAsk {
+            window_id,
             request_id: Some(2),
         })
         .unwrap();
@@ -700,6 +706,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     let expected_latency = shale_core::ResponseLatency::from_metrics(55, 420, 42);
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: "Explain Rust Pin in one sentence.".into(),
             response: streamed.clone(),
@@ -735,6 +742,122 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     );
 
     drop(handle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quick_asks_in_two_windows_run_independently() {
+    // About 1.6 s per answer, so the runs overlap for certain.
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(25.0, 5, 40))
+        .await
+        .expect("spawn mock server");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    let window_a = WindowId::new();
+    let window_b = WindowId::new();
+    let run = |window_id, request_id| {
+        handle
+            .send(AppCommand::RunQuickAsk {
+                window_id,
+                request_id,
+                prompt: "Explain Rust Pin.".into(),
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: MOCK_ARENA_MODELS[0].0.to_owned(),
+                params: ModelParams::default(),
+            })
+            .unwrap();
+    };
+
+    // Both windows use request id 1, as real windows do. B starts while A is streaming.
+    run(window_a, 1);
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::QuickAskDelta { window_id, .. } if window_id == window_a => Some(()),
+        _ => None,
+    })
+    .await;
+    run(window_b, 1);
+
+    // Once B streams, a newer request in A supersedes only A's first one.
+    let mut a_sent_second = false;
+    let mut b_text = String::new();
+    let mut completed = Vec::new();
+    while completed.len() < 3 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timed out waiting for both Quick Ask streams")
+            .expect("event channel closed");
+        match ev {
+            CoreEvent::QuickAskDelta {
+                window_id,
+                text_delta,
+                ..
+            } if window_id == window_b => {
+                b_text.push_str(&text_delta);
+                if !a_sent_second {
+                    a_sent_second = true;
+                    run(window_a, 2);
+                }
+            }
+            CoreEvent::QuickAskCompleted {
+                window_id,
+                request_id,
+                status,
+                ..
+            } => {
+                completed.push((window_id, request_id, status));
+                // Neither a cancel without a request id nor a promotion in A may stop B.
+                let from_a = match completed.len() {
+                    1 => AppCommand::CancelQuickAsk {
+                        window_id: window_a,
+                        request_id: None,
+                    },
+                    2 => AppCommand::PromoteQuickAsk {
+                        window_id: window_a,
+                        conversation_id: None,
+                        prompt: "Earlier question".into(),
+                        response: "Earlier answer".into(),
+                        provider_id: None,
+                        provider: ProviderKind::OpenAiCompatible,
+                        model_id: MOCK_ARENA_MODELS[0].0.to_owned(),
+                        model_chosen: false,
+                        preset_id: None,
+                        params: None,
+                        usage: None,
+                        latency: None,
+                    },
+                    _ => continue,
+                };
+                handle.send(from_a).unwrap();
+            }
+            CoreEvent::QuickAskError { error, .. } => panic!("unexpected error: {error}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        completed,
+        vec![
+            (window_a, 1, MessageStatus::Cancelled),
+            (window_a, 2, MessageStatus::Cancelled),
+            (window_b, 1, MessageStatus::Complete),
+        ]
+    );
+    assert!(!b_text.trim().is_empty(), "B must receive its own answer");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1014,6 +1137,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
     win1.pending_conversation_id = Some(arena_conv_id);
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: win1.window_id,
             conversation_id: Some(arena_conv_id),
             prompt: "Compare lock-free queues and mutex queues".into(),
             response: "Lock-free queues avoid blocking but require careful memory reclamation."
@@ -1086,6 +1210,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
     win1.pending_conversation_id = Some(qa_conv_id);
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: win1.window_id,
             conversation_id: Some(qa_conv_id),
             prompt: "How does SQLite FTS5 tokenize text?".into(),
             response: "FTS5 defaults to the unicode61 tokenizer with prefix indexing.".into(),
@@ -1283,6 +1408,7 @@ async fn promoted_arena_winner_answers_the_next_message() {
 
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: session.prompt.clone(),
             response: "Winning answer".into(),
