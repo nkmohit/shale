@@ -1962,7 +1962,7 @@ impl ShaleRootView {
                 self.state.push_notification(
                     NotificationLevel::Warning,
                     "Price Not Saved",
-                    "Enter both prices in USD per million tokens, for example 0 and 0 for a server that costs nothing.",
+                    "Enter both prices in USD per million tokens, for example 0 and 0 for a server that costs nothing. The highest price is 100000.",
                 );
                 self.ensure_toast_timer(cx);
                 return;

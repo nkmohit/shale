@@ -3628,6 +3628,11 @@ impl ShaleUiState {
                 configured_keys,
                 configured_provider_ids,
             } => {
+                let shown_prices: HashMap<ProviderId, [String; 2]> = self
+                    .providers
+                    .iter()
+                    .map(|card| (card.id, self.provider_price_texts(card)))
+                    .collect();
                 self.providers = providers;
                 self.providers_loaded = true;
                 self.configured_keys = configured_keys;
@@ -3636,6 +3641,14 @@ impl ShaleUiState {
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
+                // A price belongs to an address, so a new address can show or hide it. The
+                // preferences often arrive before the real cards. Without a change, the fields
+                // stay as they are, because the user may be typing in them.
+                effect.sync_provider_prices = self.providers.iter().any(|card| {
+                    shown_prices
+                        .get(&card.id)
+                        .is_some_and(|shown| *shown != self.provider_price_texts(card))
+                });
             }
             CoreEvent::PresetsUpdated {
                 presets,

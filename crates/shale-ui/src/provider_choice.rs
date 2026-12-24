@@ -359,8 +359,14 @@ impl ShaleUiState {
         kind: ProviderKind,
         model_id: &str,
     ) -> bool {
-        self.request_pricing(provider_id, kind, model_id)
-            .is_some_and(|pricing| pricing.is_free())
+        match self.request_pricing(provider_id, kind, model_id) {
+            Some(pricing) => pricing.is_free(),
+            // OpenRouter marks the variants that it does not charge for.
+            None => {
+                kind == ProviderKind::OpenRouter
+                    && model_id.trim().to_ascii_lowercase().ends_with(":free")
+            }
+        }
     }
 
     /// [`Self::request_provider_id`] for the model selected in Chat.
@@ -444,6 +450,29 @@ mod tests {
             provider: COMPATIBLE,
             models: vec![model(model_id)],
         });
+    }
+
+    #[test]
+    fn free_openrouter_variants_and_local_runtimes_skip_the_budget_question() {
+        let state = state_with(&[]);
+        for (kind, model_id, is_free) in [
+            (ProviderKind::OpenRouter, "deepseek/deepseek-r1:free", true),
+            (ProviderKind::OpenRouter, "deepseek/deepseek-r1", false),
+            (
+                ProviderKind::OpenRouter,
+                "deepseek/deepseek-r1:freeform",
+                false,
+            ),
+            (ProviderKind::OpenAi, "gpt-6.2-sol", false),
+            (ProviderKind::Ollama, "qwen4:35b-a3b", true),
+            (ProviderKind::Ollama, "glm-5:cloud", false),
+        ] {
+            assert_eq!(
+                state.is_free_request(None, kind, model_id),
+                is_free,
+                "{kind:?} {model_id}"
+            );
+        }
     }
 
     #[test]

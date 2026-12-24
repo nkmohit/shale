@@ -148,6 +148,96 @@ fn price_of_a_gateway_can_be_set_and_is_dropped_with_its_address(cx: &mut TestAp
     .unwrap();
 }
 
+/// The address of a built-in card arrives after the preferences at startup and in every further
+/// window, and the other way round if another window saves address and price together. The form
+/// must show the saved price in both cases, or the next Save would delete it.
+#[gpui_kit::test]
+fn saved_price_survives_a_restart_and_a_second_window(cx: &mut TestAppContext) {
+    let built_in = shale_core::ProviderConfig::default_configs();
+    let index = built_in
+        .iter()
+        .position(|card| card.kind == ProviderKind::OpenAiCompatible)
+        .expect("general card");
+    let card_id = built_in[index].id;
+    let save_button = gpui_kit::SharedString::from(format!(
+        "provider-save-{}-{index}",
+        built_in[index].display_name
+    ));
+    let mut saved_cards = built_in;
+    saved_cards[index].base_url = "http://127.0.0.1:4000/v1".into();
+    let price = shale_core::ProviderPrice {
+        provider_id: card_id,
+        base_url: saved_cards[index].base_url.clone(),
+        rates: shale_core::ModelPricing::new(1.0, 2.0),
+    };
+
+    for preferences_first in [true, false] {
+        let state = shale_ui::ShaleUiState::default();
+        assert!(state.providers[index].base_url.is_empty());
+        let (handle, view, commands) =
+            mount_window_with_size(cx, state, size(px(1440.), px(3000.)));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-settings", cx);
+            window.click("settings-nav-Providers", cx);
+            let providers_updated = || CoreEvent::ProvidersUpdated {
+                providers: saved_cards.clone(),
+                configured_keys: Vec::new(),
+                configured_provider_ids: Vec::new(),
+            };
+            let shown = |cx: &gpui_kit::App| {
+                view.read(cx)
+                    .provider_price_inputs_by_id(card_id)
+                    .expect("price inputs")
+                    .each_ref()
+                    .map(|input| input.read(cx).value().to_string())
+            };
+            view.update(cx, |view, cx| {
+                let preferences = CoreEvent::PreferencesLoaded {
+                    preferences: shale_core::AppPreferences {
+                        provider_prices: vec![price.clone()],
+                        ..view.state().to_preferences()
+                    },
+                };
+                let mut events = [preferences, providers_updated()];
+                if !preferences_first {
+                    events.reverse();
+                }
+                for event in events {
+                    view.apply_core_event(event, window, cx);
+                }
+            });
+            window.render_frame(cx);
+            assert_eq!(shown(cx), ["1", "2"], "{preferences_first}");
+
+            commands.lock().unwrap().clear();
+            window.click(save_button.clone(), cx);
+            let sent = commands.lock().unwrap();
+            assert!(!sent.is_empty(), "Save must send the card");
+            assert!(
+                !sent
+                    .iter()
+                    .any(|command| matches!(command, AppCommand::SetProviderPrice { .. })),
+                "{sent:?}"
+            );
+            drop(sent);
+
+            // The cards are sent again for many reasons. That must not undo what the user types.
+            let [input, _] = view
+                .read(cx)
+                .provider_price_inputs_by_id(card_id)
+                .expect("price inputs")
+                .clone();
+            input.update(cx, |s, cx| s.set_value("7", window, cx));
+            view.update(cx, |view, cx| {
+                view.apply_core_event(providers_updated(), window, cx);
+            });
+            assert_eq!(shown(cx), ["7", "2"]);
+        })
+        .unwrap();
+    }
+}
+
 #[gpui_kit::test]
 fn second_card_of_a_built_in_kind_saves_its_own_key_and_can_be_removed(cx: &mut TestAppContext) {
     for kind in [

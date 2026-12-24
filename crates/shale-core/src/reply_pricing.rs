@@ -29,8 +29,12 @@ pub const LOCAL_RUNTIME_ACCOUNTS: [&str; 6] = [
 /// Keychain account of the LiteLLM preset, a gateway without prices of its own.
 const LITELLM_ACCOUNT: &str = "provider:litellm";
 
-/// Port that LiteLLM uses by default. No local runtime preset uses it.
-const LITELLM_DEFAULT_PORT: &str = "4000";
+/// Port that LiteLLM uses by default. No local runtime uses it by default.
+const LITELLM_DEFAULT_PORT: u16 = 4000;
+
+/// Highest price per million tokens that the user can set, in USD. It is far above any published
+/// price, so a higher number is a typing error.
+const MAX_USER_PRICE_USD: f64 = 100_000.0;
 
 /// Price of a reply, fixed when the request was sent and never recalculated.
 ///
@@ -123,7 +127,7 @@ impl ProviderPrice {
         ]
         .into_iter()
         .flatten()
-        .all(|usd| usd.is_finite() && usd >= 0.0)
+        .all(|usd| (0.0..=MAX_USER_PRICE_USD).contains(&usd))
     }
 }
 
@@ -159,25 +163,27 @@ impl ProviderConfig {
 
     /// Whether the card was set up for software that runs models itself.
     ///
-    /// The address is no proof: llama.cpp and a relay can both listen on `127.0.0.1:8080`.
+    /// The address is no proof: llama.cpp and a relay can both listen on `127.0.0.1:8080`. The
+    /// port of LiteLLM does count against it, for every kind of card: LiteLLM answers the
+    /// requests that Shale sends to Ollama and LM Studio too.
     fn is_local_runtime(&self) -> bool {
-        self.kind.is_local()
-            || (LOCAL_RUNTIME_ACCOUNTS.contains(&self.keychain_account.as_str())
-                && port_of(&self.base_url) != Some(LITELLM_DEFAULT_PORT))
+        (self.kind.is_local() || LOCAL_RUNTIME_ACCOUNTS.contains(&self.keychain_account.as_str()))
+            && port_of(self.effective_base_url()) != Some(LITELLM_DEFAULT_PORT)
     }
 }
 
-fn port_of(url: &str) -> Option<&str> {
+fn port_of(url: &str) -> Option<u16> {
     let (_, rest) = url.trim().split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let (_, port) = authority.rsplit_once(':')?;
-    Some(port)
+    port.parse().ok()
 }
 
 /// Whether the model exists only as a paid service, so that a server which offers it on this
 /// computer must be forwarding the request.
 ///
-/// Ollama marks models that run on its own servers with a `cloud` tag.
+/// Ollama marks models that run on its own servers with a `cloud` tag. Gateways also list names
+/// with a prefix, such as `ft:gpt-4o:acme` or `us.anthropic.claude-opus-5-5`.
 fn is_hosted_only_model(model_id: &str) -> bool {
     let id = model_id.trim().to_ascii_lowercase();
     let name = id.rsplit('/').next().unwrap_or_default();
@@ -187,6 +193,10 @@ fn is_hosted_only_model(model_id: &str) -> bool {
     {
         return true;
     }
+    name.split([':', '.']).any(is_hosted_only_name)
+}
+
+fn is_hosted_only_name(name: &str) -> bool {
     let is_numbered_gpt = name
         .strip_prefix("gpt-")
         .is_some_and(|rest| rest.starts_with(|c: char| ('3'..='9').contains(&c)));
@@ -223,6 +233,7 @@ mod tests {
     fn only_a_recognised_local_runtime_on_a_private_address_is_free() {
         let custom = COMPATIBLE.default_keychain_account();
         let ollama = ProviderKind::Ollama.default_keychain_account();
+        let lm_studio = ProviderKind::LmStudio.default_keychain_account();
         for (kind, base_url, account, expected) in [
             (
                 COMPATIBLE,
@@ -257,6 +268,25 @@ mod tests {
                 None,
             ),
             (ProviderKind::Ollama, "https://ollama.com", ollama, UNKNOWN),
+            // LiteLLM answers the requests of these cards too.
+            (
+                ProviderKind::Ollama,
+                "http://localhost:4000",
+                ollama,
+                UNKNOWN,
+            ),
+            (
+                ProviderKind::LmStudio,
+                "http://127.0.0.1:4000/v1",
+                lm_studio,
+                UNKNOWN,
+            ),
+            (
+                ProviderKind::LmStudio,
+                "http://127.0.0.1:1234/v1",
+                lm_studio,
+                FREE,
+            ),
             // Any other server on this computer or network may forward to a paid API.
             (COMPATIBLE, "http://127.0.0.1:8000/v1", custom, UNKNOWN),
             (COMPATIBLE, "https://192.168.1.20:4000/v1", custom, UNKNOWN),
@@ -307,10 +337,23 @@ mod tests {
             "gemini-4-hydrogen",
             "glm-5:cloud",
             "gpt-oss:120b-cloud",
+            "ft:gpt-4o:acme::abc123",
+            "ft:o4-mini:acme::abc123",
+            "us.anthropic.claude-opus-5-5-v1:0",
+            "bedrock/anthropic.claude-haiku-5-5",
         ] {
             assert_eq!(vllm.reply_pricing(model, &[]), UNKNOWN, "{model}");
         }
-        for model in ["gpt-oss-120b", "gpt-2", "gemma-4-27b", "o1js", "default"] {
+        for model in [
+            "gpt-oss-120b",
+            "gpt-oss:120b",
+            "gpt-2",
+            "gemma-4-27b",
+            "qwen4:35b-a3b",
+            "Llama-3.3-70B-Instruct.Q4_K_M.gguf",
+            "o1js",
+            "default",
+        ] {
             assert_eq!(vllm.reply_pricing(model, &[]), FREE, "{model}");
         }
     }
@@ -334,11 +377,20 @@ mod tests {
         gateway.keychain_account = "provider:vllm".into();
         assert_eq!(gateway.reply_pricing("gpt-6.2-sol", &prices), None);
 
-        let negative = ProviderPrice {
-            rates: ModelPricing::new(-1.0, 2.0),
-            ..price
-        };
-        assert!(!negative.is_valid());
+        for (input, is_valid) in [
+            (0.0, true),
+            (MAX_USER_PRICE_USD, true),
+            (MAX_USER_PRICE_USD + 1.0, false),
+            (1e300, false),
+            (-1.0, false),
+            (f64::NAN, false),
+        ] {
+            let price = ProviderPrice {
+                rates: ModelPricing::new(input, 2.0),
+                ..price.clone()
+            };
+            assert_eq!(price.is_valid(), is_valid, "{input}");
+        }
     }
 
     #[test]
