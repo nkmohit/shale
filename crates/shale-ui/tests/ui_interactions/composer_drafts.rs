@@ -214,6 +214,30 @@ fn quitting_reports_the_draft_without_waiting_for_a_pause(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn quitting_reports_a_system_prompt_that_was_just_typed(cx: &mut TestAppContext) {
+    let a = chat("chat a");
+    let mut state = state_with_chat(&a);
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("inspector-system-prompt-toggle", cx);
+        window.render_frame(cx);
+        let input = view.read(cx).inspector_system_prompt_input().clone();
+        input.update(cx, |s, cx| s.replace_all("Answer in French.", window, cx));
+    })
+    .unwrap();
+    commands.lock().unwrap().clear();
+    cx.update(shale_ui::flush_composer_drafts);
+    assert!(commands.lock().unwrap().iter().any(|command| matches!(
+        command,
+        AppCommand::SetConversationSelection { params, .. }
+            if params.system_prompt.as_deref() == Some("Answer in French.")
+    )));
+}
+
+#[gpui_kit::test]
 fn undo_brings_a_sent_message_back(cx: &mut TestAppContext) {
     let a = chat("chat a");
     let (handle, view, commands) = mount_window(cx, state_with_chat(&a));
