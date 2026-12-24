@@ -56,6 +56,54 @@ fn math_currency_and_escaped_dollar_safety() {
 }
 
 #[test]
+fn math_in_blockquotes_drops_quote_markers_from_latex() {
+    let cases = [
+        // The reported theorem callout, and its CRLF form.
+        (
+            "> **Theorem.**\n> $$\n> a^2 + b^2 = c^2\n> $$",
+            "> **Theorem.**\n> a² + b² = c²",
+        ),
+        (
+            "> **Theorem.**\r\n> $$\r\n> a^2 + b^2 = c^2\r\n> $$\r\n",
+            "> **Theorem.**\r\n> a² + b² = c²\r\n",
+        ),
+        ("> $$\n> x^2 + y^2\n> $$\n", "> x² + y²\n"),
+        (
+            "> \\[\n> x^2\n> \\]\n> Therefore done.",
+            "> x²\n> Therefore done.",
+        ),
+        // Markers without a following space, nested quotes, and quotes indented in a list.
+        (">$$\n>x^2\n>$$", ">x²"),
+        ("> > $$\n> > x^2\n> > $$", "> > x²"),
+        ("- item\n    > $$\n    > x^2\n    > $$", "- item\n    > x²"),
+        // A list inside a quote.
+        (
+            "> - item\n>     $$\n>     x^2\n>     $$\n> - next",
+            "> - item\n>     x²\n> - next",
+        ),
+        // Inline math that wraps onto the next quoted line.
+        ("> so $x^2 +\n> y^2$ holds", "> so x² + y² holds"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(render_inline_math_unicode(input), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn math_in_blockquotes_keeps_greater_than_relations() {
+    // Only the container's own marker is removed; a second `>` is part of the formula.
+    let quoted = render_inline_math_unicode("> $$\n> a\n> > b\n> $$");
+    assert_eq!(quoted, render_inline_math_unicode("> $$a > b$$"));
+    assert_eq!(quoted.matches('>').count(), 2);
+
+    // Outside a quote, a line that starts with `>` is an ordinary relation.
+    assert_eq!(
+        render_inline_math_unicode("where $$a\n> b$$"),
+        render_inline_math_unicode("where $$a > b$$")
+    );
+}
+
+#[test]
 fn math_superscripts_subscripts_and_combined() {
     let ast = parse_latex(r"x_i^2 + y^2_i = r^{n+1}");
     assert_eq!(ast.render_unicode(), "xᵢ² + yᵢ² = rⁿ⁺¹");

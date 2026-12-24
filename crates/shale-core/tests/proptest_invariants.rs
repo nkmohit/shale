@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use proptest::prelude::*;
-use shale_core::markdown::split_markdown_blocks;
+use shale_core::markdown::{split_markdown_blocks, split_rich_blocks, split_rich_frozen_and_tail};
 use shale_core::math::{find_math_spans, parse_latex_detailed, render_inline_math_unicode};
 use shale_core::mermaid::parse_and_layout_mermaid;
 use shale_core::provider::{ProviderKind, TokenUsage};
@@ -255,6 +255,43 @@ proptest! {
         let _ = parse_latex_detailed(&joined);
         let _ = render_inline_math_unicode(&joined);
         let _ = parse_and_layout_mermaid(&joined);
+    }
+
+    #[test]
+    fn rich_blocks_cover_all_text_in_order_for_nested_math(
+        tokens in prop::collection::vec(
+            prop_oneof![
+                3 => Just("\n"),
+                2 => Just("$$"),
+                1 => Just("\\["),
+                1 => Just("\\]"),
+                2 => Just("  "),
+                2 => Just("    "),
+                1 => Just("\t"),
+                2 => Just("- "),
+                1 => Just("10. "),
+                1 => Just("> "),
+                1 => Just("```"),
+                1 => Just("`"),
+                1 => Just("x"),
+                1 => Just("α"),
+                1 => Just("\r\n"),
+            ],
+            0..60
+        )
+    ) {
+        let input = tokens.concat();
+        let mut cursor = 0usize;
+        for block in split_rich_blocks(&input) {
+            let range = block.byte_range();
+            prop_assert!(range.start >= cursor && range.end > range.start);
+            // Nothing but blank lines and list indentation may fall between blocks.
+            prop_assert!(input[cursor..range.start].trim().is_empty());
+            cursor = range.end;
+        }
+        prop_assert!(input[cursor..].trim().is_empty());
+        let (frozen, tail) = split_rich_frozen_and_tail(&input);
+        prop_assert_eq!(&input[frozen..], tail);
     }
 
     #[test]
