@@ -199,7 +199,7 @@ pub(super) enum RunUsage {
     /// The entry of the message itself covers it.
     WholeMessage,
     /// The run resumed a reply whose earlier usage is already counted. Only this is new.
-    Added(Option<UsageRecord>),
+    Added(Option<Box<UsageRecord>>),
 }
 
 impl RunUsage {
@@ -210,7 +210,11 @@ impl RunUsage {
         requests: u64,
     ) -> Self {
         if progress.is_resumed() {
-            Self::Added(progress.usage_record(message, run_usage, requests))
+            Self::Added(
+                progress
+                    .usage_record(message, run_usage, requests)
+                    .map(Box::new),
+            )
         } else {
             Self::WholeMessage
         }
@@ -224,7 +228,7 @@ impl RunUsage {
     ) -> shale_store::StoreResult<()> {
         match self {
             Self::WholeMessage => store.update_message(message),
-            Self::Added(added) => store.update_continued_message(message, added.as_ref()),
+            Self::Added(added) => store.update_continued_message(message, added.as_deref()),
         }
     }
 }

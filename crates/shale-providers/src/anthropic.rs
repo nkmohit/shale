@@ -353,7 +353,7 @@ impl AnthropicProvider {
         }
 
         let mut serialized =
-            serialize_messages(req, opts, &self.reasoning_origin, &self.chat_base.current())?;
+            serialize_messages(req, opts, &self.reasoning_origin, self.chat_base.current())?;
         let cache_messages = match req.prompt_reuse {
             PromptReuse::Conversation => true,
             PromptReuse::Turn { cache_messages } => cache_messages,
