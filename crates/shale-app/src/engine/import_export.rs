@@ -2,17 +2,23 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use shale_core::{
-    ConversationId, CoreEvent, ExportFormat, ImportSummary, McpTransport, NotificationLevel,
+    ConversationId, CoreEvent, ExportFormat, ImportSummary, McpServerConfig, McpTransport,
+    NotificationLevel,
 };
-use shale_providers::{MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config};
+use shale_providers::{
+    ExternalConfigImport, MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config,
+};
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
+use shale_store::repo::McpServerImport;
 use shale_store::{
     ImportOptions, export_conversation_json, export_conversation_markdown,
-    write_private_file_atomic,
+    write_private_file_atomic, write_private_file_unique,
 };
 
+use super::mcp::prune_saved_always_allow_for_server;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
 
@@ -21,6 +27,7 @@ pub(super) async fn handle_export_conversation(
     conversation_id: ConversationId,
     format: ExportFormat,
     destination_path: String,
+    overwrite_existing: bool,
     cancel: BackgroundTaskCancel,
 ) {
     if cancel.is_cancelled() {
@@ -60,8 +67,17 @@ pub(super) async fn handle_export_conversation(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
-        write_private_file_atomic(&resolved, payload.as_bytes())?;
-        Ok::<_, shale_store::StoreError>(Some(resolved))
+        // Save dialogs return absolute paths. Any other path is a default or a bare name
+        // that nobody confirmed, so it never replaces a file even if the flag is set.
+        let written = if overwrite_existing && Path::new(destination_path.trim()).is_absolute() {
+            write_private_file_atomic(&resolved, payload.as_bytes())?;
+            resolved.clone()
+        } else if is_generated_export_name(&destination_path, &tree.conversation().title, format) {
+            write_generated_file(&resolved, "conversation", payload.as_bytes())?
+        } else {
+            write_private_file_unique(&resolved, payload.as_bytes())?
+        };
+        Ok::<_, shale_store::StoreError>(Some((resolved, written)))
     })
     .await;
 
@@ -71,11 +87,15 @@ pub(super) async fn handle_export_conversation(
         return;
     }
     match res {
-        Ok(Ok(Some(resolved))) => {
+        Ok(Ok(Some((requested, written)))) => {
             state.notify(
                 NotificationLevel::Success,
                 "Export Complete",
-                format!("Exported conversation to {}", resolved.display()),
+                format!(
+                    "Exported conversation to {}{}",
+                    written.display(),
+                    kept_existing_note(&requested, &written)
+                ),
             );
         }
         Ok(Ok(None)) => {}
@@ -83,6 +103,68 @@ pub(super) async fn handle_export_conversation(
             state.notify(NotificationLevel::Error, "Export Failed", format!("{err}"));
         }
         Err(err) => tracing::error!(error = %err, "export task panicked"),
+    }
+}
+
+/// Returns `true` if the export name comes from the title, not from the user. The settings
+/// page sends the default name as a bare name when the destination field is empty.
+fn is_generated_export_name(destination: &str, title: &str, format: ExportFormat) -> bool {
+    let destination = destination.trim();
+    destination.is_empty() || destination == sanitize_export_filename(title, format)
+}
+
+/// Writes a file whose name Shale generated, without replacing an existing file.
+///
+/// Some file systems reject names that are valid elsewhere. macOS, for example, refuses
+/// characters that are newer than its Unicode tables. The user did not choose the name, so
+/// this retries once with an ASCII name instead of failing.
+pub(super) fn write_generated_file(
+    target: &Path,
+    default_stem: &str,
+    contents: &[u8],
+) -> shale_store::StoreResult<PathBuf> {
+    match write_private_file_unique(target, contents) {
+        Err(err) if is_rejected_name_error(&err) => {
+            let name = target.file_name().unwrap_or_default().to_string_lossy();
+            let fallback = shale_core::ascii_fallback_file_name(&name, default_stem);
+            tracing::warn!(error = %err, "file system rejected a generated file name");
+            write_private_file_unique(target.with_file_name(fallback), contents)
+        }
+        result => result,
+    }
+}
+
+/// Returns `true` if the OS refused the file name itself, rather than the folder or disk.
+fn is_rejected_name_error(err: &shale_store::StoreError) -> bool {
+    use std::io::ErrorKind;
+    // `EILSEQ`, "Illegal byte sequence", has no `ErrorKind` of its own.
+    const ILLEGAL_BYTE_SEQUENCE: Option<i32> = if cfg!(target_os = "macos") {
+        Some(92)
+    } else if cfg!(target_os = "linux") {
+        Some(84)
+    } else {
+        None
+    };
+    let shale_store::StoreError::Io(err) = err else {
+        return false;
+    };
+    // Shale's own refusals, such as a symbolic link at the target, carry no OS error code.
+    err.raw_os_error().is_some_and(|code| {
+        matches!(
+            err.kind(),
+            ErrorKind::InvalidFilename | ErrorKind::InvalidInput
+        ) || Some(code) == ILLEGAL_BYTE_SEQUENCE
+    })
+}
+
+/// Explains a numbered file name in a success message. Empty if the requested name was free
+/// or was rejected by the file system.
+fn kept_existing_note(requested: &Path, written: &Path) -> String {
+    match requested.file_name() {
+        Some(name) if requested != written && requested.exists() => {
+            format!(" (kept the existing file {})", Path::new(name).display())
+        }
+        _ => String::new(),
     }
 }
 
@@ -101,26 +183,7 @@ pub(super) fn sanitize_export_filename(title: &str, format: ExportFormat) -> Str
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
     };
-    let mut slug = String::with_capacity(64);
-    let mut last_dash = false;
-    for ch in title.trim().chars() {
-        if slug.len() >= 60 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !last_dash {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    let stem = if trimmed.is_empty() {
-        "conversation"
-    } else {
-        trimmed
-    };
+    let stem = shale_core::export_filename_stem(title).unwrap_or_else(|| "conversation".to_owned());
     format!("{stem}.{ext}")
 }
 
@@ -223,12 +286,14 @@ pub(super) async fn handle_import_chatgpt(
                 ),
             );
             if !state.shutdown.is_cancelled() {
+                state.clear_deletion_marks_of_stored_conversations().await;
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
             }
         }
         Ok(Ok(report)) => {
             state.clear_tree_cache();
+            state.clear_deletion_marks_of_stored_conversations().await;
             if !state.shutdown.is_cancelled() && !cancel.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
@@ -240,6 +305,8 @@ pub(super) async fn handle_import_chatgpt(
             );
         }
         Ok(Err(err)) => {
+            // Batches saved before the failure stay stored.
+            state.clear_deletion_marks_of_stored_conversations().await;
             if !cancel.is_cancelled() {
                 state.notify(
                     NotificationLevel::Error,
@@ -261,12 +328,18 @@ pub(super) async fn handle_import_auto(
         return;
     }
     let store = Arc::clone(&state.store);
+    let progress_state = Arc::clone(state);
     let path = PathBuf::from(&source_path);
     let cancel_flag = cancel.flag();
     let bridge_cancel = cancel.clone();
     let bridge = tokio::spawn(async move {
         bridge_cancel.cancelled().await;
     });
+    // Large exports report every few conversations; limit how often that updates the
+    // progress toast, which the UI replaces in place.
+    const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_secs(2);
+    let mut last_notified: Option<Instant> = None;
+
     let res = tokio::task::spawn_blocking(move || {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
@@ -285,38 +358,184 @@ pub(super) async fn handle_import_auto(
             return Ok(None);
         }
         store
-            .import_auto_path(&path, ImportOptions::default())
+            .import_auto_path_with_progress_cancellable(
+                &path,
+                ImportOptions::default(),
+                &cancel_flag,
+                |report| {
+                    if last_notified.is_some_and(|at| at.elapsed() < PROGRESS_NOTIFY_INTERVAL) {
+                        return;
+                    }
+                    last_notified = Some(Instant::now());
+                    progress_state.notify(
+                        NotificationLevel::Info,
+                        format!("Importing {} Export", report.format),
+                        report.summary(),
+                    );
+                },
+            )
             .map(Some)
     })
     .await;
 
     bridge.abort();
 
-    if cancel.is_cancelled() {
-        return;
-    }
     match res {
+        Ok(Ok(Some(report))) if report.cancelled => {
+            state.clear_tree_cache();
+            state.notify(
+                NotificationLevel::Warning,
+                "Import Cancelled",
+                format!(
+                    "Import cancelled before completion (partially imported): {}",
+                    report.summary()
+                ),
+            );
+            state.clear_deletion_marks_of_stored_conversations().await;
+            if !state.shutdown.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+            }
+            emit_partial_import(state, report, "the import was cancelled before the end");
+        }
         Ok(Ok(Some(report))) => {
             state.clear_tree_cache();
-            let summary_text = report.summary();
-            let summary = ImportSummary {
-                format: report.format.display_name().to_owned(),
-                conversations_imported: report.conversations_imported,
-                messages_imported: report.messages_imported,
-                skipped: report.skipped,
-                warnings: report.warnings,
-            };
-            state.emit_conversations_loaded().await;
-            state.emit_cost_summary().await;
+            state.clear_deletion_marks_of_stored_conversations().await;
+            let mut summary_text = report.summary();
+            let summary = import_summary(report);
+            if let Some(details) = summary.details() {
+                summary_text.push('\n');
+                summary_text.push_str(&details);
+            }
+            if !state.shutdown.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+            }
             state.emit(CoreEvent::ImportCompleted { summary });
             state.notify(NotificationLevel::Success, "Import Complete", summary_text);
         }
         Ok(Ok(None)) => {}
         Ok(Err(err)) => {
-            state.notify(NotificationLevel::Error, "Import Failed", format!("{err}"));
+            // Large imports are saved in batches or one conversation at a time, so
+            // earlier ones can be stored already.
+            state.clear_tree_cache();
+            state.clear_deletion_marks_of_stored_conversations().await;
+            if !state.shutdown.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+            }
+            let message = err.to_string();
+            if let shale_store::StoreError::ImportInterrupted { source, report } = err {
+                emit_partial_import(
+                    state,
+                    *report,
+                    &format!("the import stopped early: {source}"),
+                );
+            }
+            state.notify(NotificationLevel::Error, "Import Failed", message);
         }
         Err(err) => tracing::error!(error = %err, "import_auto task panicked"),
     }
+}
+
+fn import_summary(report: shale_store::UniversalImportReport) -> ImportSummary {
+    ImportSummary {
+        format: report.format.display_name().to_owned(),
+        conversations_imported: report.conversations_imported,
+        messages_imported: report.messages_imported,
+        merged_conversations: report.merged_conversations,
+        messages_merged: report.messages_merged,
+        skipped: report.skipped,
+        warnings: report.warnings,
+    }
+}
+
+/// Shows what an import saved before it ended early.
+///
+/// The next run skips the conversations that are saved, so this is the only time their
+/// warnings can be shown.
+fn emit_partial_import(
+    state: &Arc<EngineState>,
+    report: shale_store::UniversalImportReport,
+    reason: &str,
+) {
+    let mut summary = import_summary(report);
+    summary.warnings.insert(0, reason.to_owned());
+    state.emit(CoreEvent::ImportCompleted { summary });
+}
+
+/// What an external config import has written so far.
+#[derive(Default)]
+struct StoredExternalConfig {
+    added_servers: Vec<McpServerConfig>,
+    /// `(requested id, assigned id)` for servers whose id was already taken.
+    renamed_servers: Vec<(String, String)>,
+    /// Servers that were already configured identically.
+    unchanged_servers: usize,
+    providers_imported: usize,
+}
+
+/// Writes an imported config to the stores. Each entry commits on its own, so
+/// `stored` is filled in as it goes and stays accurate when a later entry fails.
+fn store_external_config(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    imported: ExternalConfigImport,
+    stored: &mut StoredExternalConfig,
+) -> shale_store::StoreResult<()> {
+    for srv in imported.mcp_servers {
+        let mut full_cfg = srv.to_mcp_server_config();
+        // Merge extracted secret env/headers transiently ONLY to hand them to
+        // `Store::import_mcp_server`, which writes all values exclusively into
+        // `SecretStore` and strips every secret from SQLite `transport_json`.
+        match &mut full_cfg.transport {
+            McpTransport::Stdio { env, .. } => {
+                for (k, secret) in &srv.secret_env_vars {
+                    env.insert(k.clone(), secret.expose().to_owned());
+                }
+            }
+            McpTransport::Http { headers, .. } => {
+                for (k, secret) in &srv.secret_headers {
+                    headers.insert(k.clone(), secret.expose().to_owned());
+                }
+            }
+        }
+        match store.import_mcp_server(&full_cfg)? {
+            McpServerImport::Added(added) => {
+                if added.id != full_cfg.id {
+                    stored.renamed_servers.push((full_cfg.id, added.id.clone()));
+                }
+                stored.added_servers.push(added);
+            }
+            McpServerImport::AlreadyPresent(_) => stored.unchanged_servers += 1,
+        }
+    }
+
+    if !imported.provider_models.is_empty() {
+        let mut existing = store.list_provider_configs()?;
+        for pm in imported.provider_models {
+            let Some(mut pcfg) = pm.to_provider_config() else {
+                continue;
+            };
+            if let Some(ref api_key) = pm.api_key
+                && !api_key.is_empty()
+            {
+                secrets.set(&pcfg.keychain_account, api_key)?;
+            }
+            if let Some(matched) = existing.iter().find(|c| {
+                c.kind == pcfg.kind
+                    && c.base_url == pcfg.base_url
+                    && c.keychain_account == pcfg.keychain_account
+            }) {
+                pcfg.id = matched.id;
+            } else {
+                existing.push(pcfg.clone());
+            }
+            store.upsert_provider_config(&pcfg)?;
+            stored.providers_imported += 1;
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
@@ -357,87 +576,91 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             .map_err(|e| shale_store::StoreError::Import(e.to_string()))?;
 
         let source_app = imported.source.display_name().to_owned();
-        let mut rehydrated_servers = Vec::with_capacity(imported.mcp_servers.len());
-
-        for srv in imported.mcp_servers {
-            let mut full_cfg = srv.to_mcp_server_config();
-            // Merge extracted secret env/headers transiently ONLY to hand them to
-            // `Store::upsert_mcp_server`, which writes all values exclusively into
-            // `SecretStore` and strips every secret from SQLite `transport_json`.
-            match &mut full_cfg.transport {
-                McpTransport::Stdio { env, .. } => {
-                    for (k, secret) in &srv.secret_env_vars {
-                        env.insert(k.clone(), secret.expose().to_owned());
-                    }
-                }
-                McpTransport::Http { headers, .. } => {
-                    for (k, secret) in &srv.secret_headers {
-                        headers.insert(k.clone(), secret.expose().to_owned());
-                    }
-                }
-            }
-            store.upsert_mcp_server(&full_cfg)?;
-            let rehydrated = store.get_mcp_server(&full_cfg.id)?;
-            rehydrated_servers.push(rehydrated);
-        }
-
-        let mut providers_imported = 0usize;
-        if !imported.provider_models.is_empty() {
-            let mut existing = store.list_provider_configs()?;
-            for pm in imported.provider_models {
-                let Some(mut pcfg) = pm.to_provider_config() else {
-                    continue;
-                };
-                if let Some(ref api_key) = pm.api_key
-                    && !api_key.is_empty()
-                {
-                    secrets.set(&pcfg.keychain_account, api_key)?;
-                }
-                if let Some(matched) = existing.iter().find(|c| {
-                    c.kind == pcfg.kind
-                        && c.base_url == pcfg.base_url
-                        && c.keychain_account == pcfg.keychain_account
-                }) {
-                    pcfg.id = matched.id;
-                } else {
-                    existing.push(pcfg.clone());
-                }
-                store.upsert_provider_config(&pcfg)?;
-                providers_imported += 1;
-            }
-        }
-
-        Ok::<_, shale_store::StoreError>((source_app, rehydrated_servers, providers_imported))
+        let mut stored = StoredExternalConfig::default();
+        let result = store_external_config(&store, secrets.as_ref(), imported, &mut stored);
+        Ok::<_, shale_store::StoreError>((source_app, stored, result))
     })
     .await;
 
     match res {
-        Ok(Ok((source_app, rehydrated_servers, providers_imported))) => {
-            let mcp_servers_imported = rehydrated_servers.len();
-            for srv in rehydrated_servers {
+        Ok(Ok((source_app, stored, result))) => {
+            let StoredExternalConfig {
+                added_servers,
+                renamed_servers,
+                unchanged_servers,
+                providers_imported,
+            } = stored;
+            let mcp_servers_imported = added_servers.len();
+            // Servers stored before a later entry failed are settled too: a retry
+            // or restart sees them as existing servers and would not do it.
+            for srv in added_servers {
+                // Drop grants left over from an earlier server with this id, so
+                // the imported one always starts without "Always allow" tools.
+                prune_saved_always_allow_for_server(state, &srv.id).await;
                 state.mcp.upsert_server(srv).await;
             }
             if mcp_servers_imported > 0 {
                 state.emit_mcp_snapshot();
             }
-            if providers_imported > 0 {
+            // A failure can also leave a new key without its provider row.
+            if providers_imported > 0 || result.is_err() {
                 state.invalidate_provider_cache();
                 state.emit_providers_updated().await;
+            }
+            let renames = (!renamed_servers.is_empty()).then(|| {
+                let renames = renamed_servers
+                    .iter()
+                    .map(|(requested, assigned)| format!("`{requested}` as `{assigned}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    " Existing servers were not replaced; added {renames}. Imported servers do not reuse stored secrets or tool approvals."
+                )
+            });
+            if let Err(err) = result {
+                let mut message = err.to_string();
+                if mcp_servers_imported > 0 || providers_imported > 0 {
+                    message.push_str(&format!(
+                        " (after importing {mcp_servers_imported} MCP server{} and {providers_imported} provider{}).",
+                        if mcp_servers_imported == 1 { "" } else { "s" },
+                        if providers_imported == 1 { "" } else { "s" },
+                    ));
+                }
+                message.push_str(renames.as_deref().unwrap_or_default());
+                state.notify(
+                    NotificationLevel::Error,
+                    "External Config Import Failed",
+                    message,
+                );
+                return;
             }
             state.emit(CoreEvent::ExternalConfigImported {
                 source_app: source_app.clone(),
                 mcp_servers_imported,
                 providers_imported,
             });
-            state.notify(
-                NotificationLevel::Success,
-                format!("Imported {source_app} Config"),
-                format!(
-                    "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
-                    if mcp_servers_imported == 1 { "" } else { "s" },
-                    if providers_imported == 1 { "" } else { "s" },
-                ),
+            let mut message = format!(
+                "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
+                if mcp_servers_imported == 1 { "" } else { "s" },
+                if providers_imported == 1 { "" } else { "s" },
             );
+            if unchanged_servers > 0 {
+                message.push_str(&format!(
+                    " {unchanged_servers} MCP server{} already configured and left unchanged.",
+                    if unchanged_servers == 1 {
+                        " was"
+                    } else {
+                        "s were"
+                    },
+                ));
+            }
+            let level = if let Some(renames) = renames {
+                message.push_str(&renames);
+                NotificationLevel::Warning
+            } else {
+                NotificationLevel::Success
+            };
+            state.notify(level, format!("Imported {source_app} Config"), message);
         }
         Ok(Err(err)) => {
             state.invalidate_provider_cache();
@@ -464,23 +687,29 @@ pub(super) fn dispatch_export_artifact(
     let safe_name =
         shale_core::sanitize_artifact_filename(&filename, None, shale_core::ArtifactKind::Code);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&safe_name, &mut hasher);
+    // Include the content: a repeated click is a duplicate, but another artifact with the
+    // same name is not, and it gets its own numbered file.
+    std::hash::Hash::hash(&(&safe_name, &content), &mut hasher);
     let task_key =
         super::scheduler::BackgroundTaskKey::ExportArtifact(std::hash::Hasher::finish(&hasher));
     if !state.try_spawn_background_task(task_key, move |_cancel| async move {
         let res = tokio::task::spawn_blocking(move || {
             let base = default_export_dir(export_dir_override.as_deref());
             let target = base.join(&safe_name);
-            write_private_file_atomic(&target, content.as_bytes())?;
-            Ok::<_, shale_store::StoreError>(target)
+            let written = write_generated_file(&target, "artifact", content.as_bytes())?;
+            Ok::<_, shale_store::StoreError>((target, written))
         })
         .await;
         match res {
-            Ok(Ok(path)) => {
+            Ok(Ok((requested, written))) => {
                 s.notify(
                     NotificationLevel::Success,
                     "Artifact Saved",
-                    format!("Saved artifact to {}", path.display()),
+                    format!(
+                        "Saved artifact to {}{}",
+                        written.display(),
+                        kept_existing_note(&requested, &written)
+                    ),
                 );
             }
             Ok(Err(err)) => {

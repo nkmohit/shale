@@ -297,6 +297,7 @@ jobs:
             mesa-vulkan-drivers \
             appstream \
             desktop-file-utils \
+            patchelf \
             zsync \
             file
 
@@ -351,6 +352,7 @@ jobs:
           test -s dist/notices/THIRD_PARTY_LICENSES
           cp dist/notices/THIRD_PARTY_LICENSES "${STAGE}/THIRD_PARTY_LICENSES"
           cp packaging/linux/dev.shale.app.desktop "${STAGE}/dev.shale.app.desktop"
+          bash packaging/linux/stage-tarball.sh "${STAGE}" "${VERSION}"
 
           tar -C dist -czf "dist/artifacts/shale-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             "shale-${VERSION}-x86_64-unknown-linux-gnu"
@@ -363,6 +365,7 @@ jobs:
 
           test -s "${APPIMAGE_OUT}"
           test -s "${APPIMAGE_OUT}.zsync"
+          bash packaging/linux/smoke-appimage.sh "${APPIMAGE_OUT}"
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -375,6 +378,9 @@ jobs:
     name: Windows (x86_64-pc-windows-msvc)
     needs: [verify-tag-version, third-party-licenses]
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      wix_version: ${{ steps.wix.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -420,14 +426,9 @@ jobs:
         # x86_64-pc-windows-msvc requires SEH unwind tables; do not pass -C force-unwind-tables=no.
         run: cargo build --release -p shale-app --locked --target x86_64-pc-windows-msvc
 
-      - name: Generate Windows application icon
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          python packaging/scripts/generate_icons.py --ico dist/shale.ico
-          if (-not (Test-Path "dist/shale.ico")) {
-            throw "Expected generated icon at dist/shale.ico"
-          }
+      - name: Verify shale.exe subsystem, icon and version resources
+        shell: bash
+        run: bash packaging/scripts/release_guards.sh verify-windows-exe target/x86_64-pc-windows-msvc/release/shale.exe
 
       - name: Sign shale.exe
         shell: pwsh
@@ -491,6 +492,7 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/artifacts/shale-$version-x86_64-pc-windows-msvc.zip" -Force
 
       - name: Build MSI installer via WiX Toolset
+        id: wix
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -499,20 +501,16 @@ jobs:
           $ErrorActionPreference = "Stop"
           $version = $env:VERSION
           $msiVersion = $env:MSI_VERSION
-          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          $hasWix5 = (dotnet tool list --global | Select-String -Pattern '^wix\s+5\.')
-          if (-not $hasWix5) {
-            dotnet tool update --global wix --version 5.*
-            if ($LASTEXITCODE -ne 0) { throw "Failed to install/update WiX Toolset v5 (exit $LASTEXITCODE)" }
-          }
-          wix --version
-          wix build packaging/windows/shale.wxs `
+          $wix = & packaging/scripts/install-pinned-wix.ps1 -Destination (Join-Path $env:RUNNER_TEMP "wix-pinned")
+          $wixVersion = ([string](& $wix --version)).Trim()
+          "version=$wixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          & $wix build packaging/windows/shale.wxs `
             -arch x64 `
             -d Version="$msiVersion" `
             -d BinaryPath="target/x86_64-pc-windows-msvc/release/shale.exe" `
             -d LicensePath="LICENSE" `
             -d ThirdPartyLicensesPath="dist/notices/THIRD_PARTY_LICENSES" `
-            -d IconPath="dist/shale.ico" `
+            -d IconPath="packaging/windows/shale.ico" `
             -o "dist/artifacts/shale-$version-x86_64.msi"
           if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit $LASTEXITCODE)" }
 
@@ -565,6 +563,46 @@ jobs:
           path: dist/artifacts/*
           if-no-files-found: error
 
+  sbom:
+    name: CycloneDX SBOM
+    # Waits for the Windows build so the SBOM can name the WiX Toolset that
+    # produced the MSI.
+    needs: [verify-tag-version, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Generate CycloneDX SBOM
+        env:
+          VERSION: ${{ needs.build-windows.outputs.version }}
+          WIX_VERSION: ${{ needs.build-windows.outputs.wix_version }}
+        run: |
+          set -euo pipefail
+          bash packaging/scripts/install-pinned-crate-tool.sh cargo-cyclonedx "${RUNNER_TEMP}/supply-chain-bin"
+          export PATH="${RUNNER_TEMP}/supply-chain-bin:${PATH}"
+          # One SBOM covers every platform, so it lists the dependencies of all targets.
+          cargo cyclonedx --manifest-path crates/shale-app/Cargo.toml \
+            --format json --spec-version 1.5 --target all \
+            --override-filename shale-sbom
+          # cargo-cyclonedx has no --locked flag.
+          git diff --exit-code -- Cargo.lock
+          python3 packaging/scripts/finalize_sbom.py \
+            --input crates/shale-app/shale-sbom.json \
+            --output "dist/artifacts/shale-${VERSION}-sbom.cdx.json" \
+            --source-root "${GITHUB_WORKSPACE}" \
+            --wix-version "${WIX_VERSION}"
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sbom
+          path: dist/artifacts/*
+          if-no-files-found: error
+
   verify-tag-version:
     name: Verify tag matches workspace version
     runs-on: ubuntu-latest
@@ -585,10 +623,31 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: bash packaging/scripts/release_guards.sh assert-tag-version
 
+      # Checked here, before any build starts, because the publish job that
+      # signs the manifest runs last. This job is outside the `release`
+      # environment, so it must not see the signing secrets at all. The
+      # expression only passes on true or false, never a secret value.
+      - name: Check checksum signing plan
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MINISIGN_SECRETS_EXPOSED: ${{ secrets.MINISIGN_SECRET_KEY != '' || secrets.MINISIGN_PASSWORD != '' }}
+        run: bash packaging/scripts/release_guards.sh checksums-plan
+
   test:
-    name: Test
+    name: Test (${{ matrix.os }})
     needs: [verify-tag-version]
-    runs-on: ubuntu-latest
+    # ci.yml does not run for tags, and its run for the tagged commit may have been
+    # cancelled by a later push to main. Test every published platform here instead of
+    # assuming that main already did.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        # The Windows default, pwsh, would ignore a failure of the first test command.
+        shell: bash
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
@@ -599,9 +658,11 @@ jobs:
           toolchain: "1.100.1"
 
       - name: Setup mold linker
+        if: runner.os == 'Linux'
         uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
 
       - name: Install Linux build & GPUI dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -618,7 +679,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: release-test
+          shared-key: release-test-${{ matrix.os }}
 
       - name: Run workspace tests
         run: |
@@ -688,30 +749,139 @@ jobs:
             exit 1
           fi
 
-      - name: Run deterministic CI benchmark gates
+      - name: Run deterministic CI & headline app benchmark gates
+        # Without --app-gates the cold start, idle RSS and idle CPU gates report SKIPPED,
+        # which --fail-on-budget accepts. Keep these flags in step with ci.yml.
         run: |
           set -euo pipefail
-          if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
-            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+            for icd in \
+              /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+              /usr/share/vulkan/icd.d/lvp_icd.json
+            do
+              if [ -f "$icd" ]; then
+                export VK_ICD_FILENAMES="$icd"
+                break
+              fi
+            done
           fi
-          xvfb-run -a cargo run --release -p shale-bench --locked -- ci --fail-on-budget
+          # By default Xvfb resets, and drops clients that are still connecting, whenever its last
+          # client disconnects. The app's hotkey probe opens and closes a connection while the
+          # window backend is connecting, so without `-noreset` a launch can lose its display.
+          # `-s` replaces xvfb-run's default arguments, so the default screen is repeated.
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
+            cargo run --release -p shale-bench --locked -- ci \
+            --binary target/release/shale \
+            --require-binary \
+            --app-gates \
+            --require-app-gates \
+            --app-log-dir "${RUNNER_TEMP}/bench-report/app-gate-logs" \
+            --out-md "${RUNNER_TEMP}/bench-report/BENCHMARKS.md" \
+            --out-csv "${RUNNER_TEMP}/bench-report/ci_results.csv" \
+            --fail-on-budget
+
+      # Also on failure: the app logs show why a launch missed its ready file.
+      - name: Upload benchmark report & app gate logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-report
+          path: ${{ runner.temp }}/bench-report
+          if-no-files-found: ignore
+
+      - name: Run memory & WAL soak smoke (50 cycles)
+        run: cargo run --release -p shale-bench --locked -- soak --cycles 50 --warmup 10 --fail-on-budget
+
+  render-screenshots:
+    name: Headless render_screenshots (xvfb/lavapipe)
+    needs: [verify-tag-version]
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Setup mold linker
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+
+      - name: Install Linux build, GPUI, and headless Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libzstd-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            xvfb
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-render-screenshots
+
+      - name: Run render_screenshots under xvfb and lavapipe
+        run: |
+          set -euo pipefail
+          if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+            for icd in \
+              /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+              /usr/share/vulkan/icd.d/lvp_icd.json
+            do
+              if [ -f "$icd" ]; then
+                export VK_ICD_FILENAMES="$icd"
+                break
+              fi
+            done
+          fi
+          if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+            echo "::error::lavapipe Vulkan ICD not found (install mesa-vulkan-drivers)"
+            exit 1
+          fi
+          case "${VK_ICD_FILENAMES}" in
+            *lvp_icd*|*lavapipe*) ;;
+            *)
+              echo "::error::VK_ICD_FILENAMES must select lavapipe, got ${VK_ICD_FILENAMES}"
+              exit 1
+              ;;
+          esac
+          echo "Using lavapipe ICD ${VK_ICD_FILENAMES}"
+          xvfb-run -a cargo test -p shale-ui --test render_screenshots --locked
 
   publish:
     name: Publish GitHub Release
-    # Tag pushes publish only after the workspace version matches, tests pass,
-    # the performance gate passes, and every platform artifact exists.
+    # Tag pushes publish only after the workspace version matches, tests pass on every
+    # platform, the performance and headless render gates pass, and every platform
+    # artifact exists.
     # workflow_dispatch never publishes, including when it is started from a tag.
     needs:
       - verify-tag-version
       - test
       - perf-gate
+      - render-screenshots
       - build-macos
       - build-linux
       - build-windows
+      - sbom
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # Holds the checksum signing secrets and waits for a required reviewer, so a
+    # pushed tag alone cannot reach the key. No other job may use it. See
+    # "Release Signing" in CONTRIBUTING.md for the setup.
+    environment: release
     permissions:
       contents: write
+      # Both are needed to sign and store the build provenance attestation.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -729,6 +899,18 @@ jobs:
           LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Install minisign
+        run: |
+          set -euo pipefail
+          bash packaging/scripts/install-pinned-crate-tool.sh minisign "${RUNNER_TEMP}/supply-chain-bin"
+          echo "${RUNNER_TEMP}/supply-chain-bin" >> "$GITHUB_PATH"
+
+      - name: Sign SHA256SUMS.txt
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: bash packaging/scripts/sign_checksums.sh release-assets/SHA256SUMS.txt "${GITHUB_REF_NAME}"
+
       - name: Render Homebrew and WinGet manifests from SHA256SUMS.txt
         run: |
           set -euo pipefail
@@ -738,9 +920,21 @@ jobs:
             --checksums release-assets/SHA256SUMS.txt \
             --output-dir release-assets
 
+      # Runs last so the attestation covers every published file, including the
+      # signed manifest and the SBOM.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/*
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
+          # Prepended to the generated notes.
+          body: |
+            Windows installer built with WiX Toolset ${{ needs.build-windows.outputs.wix_version }}.
+
+            Verify a download with `gh attestation verify <file> --repo ${{ github.repository }}`.
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: release-assets/*

@@ -184,6 +184,7 @@ fn parse_cherry_indexeddb(
                 created_at: None,
                 updated_at: None,
                 body: ParsedBody::Linear(parsed_msgs),
+                warnings: Vec::new(),
             });
         }
     }
@@ -251,6 +252,7 @@ fn parse_cherry_topic_entry_with_block_index(
         created_at,
         updated_at,
         body: ParsedBody::Linear(parsed_msgs),
+        warnings: Vec::new(),
     })
 }
 

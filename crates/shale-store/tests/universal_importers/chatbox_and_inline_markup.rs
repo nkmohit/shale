@@ -558,7 +558,7 @@ fn open_webui_moves_inline_reasoning_and_maps_files() {
         report
             .warnings
             .iter()
-            .any(|w| w.starts_with("2 attachment(s)")),
+            .any(|w| w.contains("\"Sky\": 2 file(s) or image(s) imported by name only")),
         "{:?}",
         report.warnings
     );
@@ -637,4 +637,266 @@ fn chatbox_and_jsonl_split_think_and_chatbox_keeps_attachment_metadata() {
     let answer = message_by_role(&tree, Role::Assistant);
     assert_eq!(answer.content, "Hello.");
     assert_eq!(answer.reasoning.as_deref(), Some("Greet."));
+}
+
+#[test]
+fn open_webui_escaped_reasoning_and_separate_reasoning_lists() {
+    let payload = json!([{
+        "id": "ow",
+        "title": "Sky",
+        "chat": { "messages": [
+            { "id": "u", "role": "user", "content": "Why is the sky blue?" },
+            {
+                "id": "a", "role": "assistant",
+                "content": "<details type=\"reasoning\" done=\"true\" duration=\"2\">\n<summary>Thought for 2 seconds</summary>\n&gt; Rayleigh scattering\n</details>\nBecause of Rayleigh scattering."
+            },
+            {
+                "id": "b", "role": "assistant", "content": "Yes.",
+                "output": [{ "type": "reasoning" }, { "type": "message" }]
+            }
+        ] }
+    }]);
+    let store = mem_store();
+    let report = import(&store, &payload);
+    let tree = only_tree(&store);
+    let answer = message_by_role(&tree, Role::Assistant);
+    assert_eq!(answer.content, "Because of Rayleigh scattering.");
+    assert_eq!(answer.reasoning.as_deref(), Some("Rayleigh scattering"));
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("1 answer(s) imported without the reasoning"));
+}
+
+fn import_sessions(files: &[(&str, String)]) -> (Store, ImportReport) {
+    let members: Vec<Member> = files
+        .iter()
+        .map(|(name, text)| Member::new(name, text.as_str()))
+        .collect();
+    let store = mem_store();
+    let report = store
+        .import_auto(&build_zip(&members), ImportOptions::default())
+        .unwrap();
+    (store, report)
+}
+
+fn rows(records: &[Value]) -> String {
+    let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+    lines.join("\n")
+}
+
+/// A message row with the links of a V3 backup next to the message.
+fn row(id: &str, role: &str, content: &str, links: Value) -> Value {
+    let mut row = message(id, role, content);
+    row.as_object_mut()
+        .unwrap()
+        .extend(links.as_object().unwrap().clone());
+    row
+}
+
+#[test]
+fn chatbox_v3_linked_rows_keep_threads_branches_and_the_name_of_the_chat() {
+    let link = |thread: &str, parent: Option<&str>, order: u32| json!({ "threadId": thread, "parentId": parent, "siblingOrder": order });
+    let text = rows(&[
+        json!({ "type": "session", "id": "s1", "name": "Trip plan", "activeThreadId": "now" }),
+        json!({ "type": "thread", "id": "now", "name": "Current thread", "threadOrder": 1 }),
+        json!({ "id": "old", "name": "Older thread", "threadOrder": 0 }),
+        json!({ "type": "summary", "id": "x", "name": "Summary" }),
+        // Rows can come in any order, also with the message in an object of its own.
+        row("a2", "assistant", "Regenerated", link("now", Some("q2"), 1)),
+        json!({
+            "type": "message", "threadId": "now", "parentId": "q2", "siblingOrder": 0,
+            "message": message("a1", "assistant", "First answer")
+        }),
+        row("q2", "user", "Current question", link("now", None, 0)),
+        row("q1", "user", "Older question", link("old", None, 0)),
+        row(
+            "a0",
+            "assistant",
+            "Older answer",
+            link("old", Some("q1"), 0),
+        ),
+        row(
+            "lost",
+            "assistant",
+            "Reply to nothing",
+            link("old", Some("gone"), 1),
+        ),
+        row("q1", "user", "Same ID again", link("old", None, 0)),
+    ]);
+    let (store, report) = import_sessions(&[("sessions/file.jsonl", text.clone())]);
+    assert_eq!(report.messages_imported, 6, "{report:?}");
+    let tree = only_tree(&store);
+    assert_eq!(tree.conversation().title, "Trip plan");
+    assert_eq!(active_texts(&tree), ["Current question", "Regenerated"]);
+    let path: Vec<_> = tree.current_active_path().iter().map(|m| m.id).collect();
+    assert_eq!(
+        sibling_texts(&tree, path[0]),
+        ["Older question", "Reply to nothing", "Current question"]
+    );
+    assert_eq!(
+        sibling_texts(&tree, path[1]),
+        ["First answer", "Regenerated"]
+    );
+    for expected in [
+        "1 record(s) of an unknown type not imported, such as \"summary\"",
+        "1 message(s) with a repeated ID skipped",
+        "1 message(s) start a branch of their own",
+        "2 alternative message(s) imported as branches",
+    ] {
+        assert!(
+            report.warnings.iter().any(
+                |w| w.starts_with("Chatbox conversation \"Trip plan\"") && w.contains(expected)
+            ),
+            "{expected}: {:?}",
+            report.warnings
+        );
+    }
+
+    // The ID comes from the head row, not from the file or a thread.
+    let again = store
+        .import_auto(
+            &build_zip(&[Member::new("sessions/renamed.jsonl", text)]),
+            ImportOptions::default(),
+        )
+        .unwrap();
+    assert_eq!((again.conversations_imported, again.skipped), (0, 1));
+}
+
+#[test]
+fn chatbox_v3_rows_with_unknown_links_are_not_flattened_silently() {
+    let link = |order: u32| json!({ "threadId": "t", "siblingOrder": order, "previous": "?" });
+    let (store, report) = import_sessions(&[(
+        "sessions/s1.jsonl",
+        rows(&[
+            json!({ "id": "s1", "name": "Unknown links" }),
+            row("u1", "user", "Question", link(0)),
+            row("a1", "assistant", "One", link(0)),
+            row("a2", "assistant", "Two", link(1)),
+        ]),
+    )]);
+    assert_eq!(active_texts(&only_tree(&store)), ["Question", "One", "Two"]);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("\"Unknown links\": 2 message(s) imported in the order"));
+}
+
+#[test]
+fn chatbox_v2_backup_imports_from_zip_and_folder() {
+    let mut session = v1_export()["session:s1"].clone();
+    session["name"] = json!("Forked chat");
+    let session = serde_json::to_string_pretty(&session).unwrap();
+    let files = [
+        ("manifest.json", json!({ "version": 2 }).to_string()),
+        ("sessions/000/session.json", session),
+    ];
+    let (store, report) = import_sessions(&files);
+    assert_forked_chat(&store, &report);
+
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("sessions/000")).unwrap();
+    for (name, text) in &files {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    let store = mem_store();
+    let report = import_auto_file(&store, dir.path(), ImportOptions::default()).unwrap();
+    assert_forked_chat(&store, &report);
+}
+
+#[test]
+fn chatbox_damaged_sessions_and_finder_files_do_not_block_the_backup() {
+    let deep = format!("{{\"x\":{}{}}}", "[".repeat(200), "]".repeat(200));
+    // The line is cut inside a text, so the brackets of the next one are not structure.
+    let cut = format!(
+        "{{\"id\": \"cut\", \"name\": \"Cut\n{}",
+        message("m", "user", &"{".repeat(140))
+    );
+    let (store, report) = import_sessions(&[
+        ("__MACOSX/sessions/._s1.jsonl", "\u{0}Mac".to_owned()),
+        ("sessions/._s1.jsonl", "\u{0}Mac".to_owned()),
+        ("sessions/cut.jsonl", cut),
+        ("sessions/deep.jsonl", deep.clone()),
+        ("sessions/deep/session.json", deep),
+        ("sessions/s1.jsonl", v3_session_jsonl()),
+    ]);
+    let titles: Vec<String> = store
+        .list_conversations()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.title)
+        .collect();
+    assert!(titles.contains(&"Forked chat".to_owned()), "{titles:?}");
+    assert_eq!((report.conversations_imported, report.skipped), (2, 2));
+    let warnings = report.warnings.join("\n");
+    assert!(
+        warnings.contains("1 unreadable line(s) skipped"),
+        "{warnings}"
+    );
+    assert!(warnings.contains("nesting depth"), "{warnings}");
+    assert!(!warnings.contains("._s1"), "{warnings}");
+}
+
+#[test]
+fn chatbox_ids_that_look_derived_do_not_take_quadratic_time() {
+    // Searching from the start for every message without an ID would need more than a
+    // billion steps here.
+    const COUNT: usize = 40_000;
+    let mut messages: Vec<Value> = (0..COUNT)
+        .map(|n| message(&format!("message#{}", COUNT + n), "user", "a"))
+        .collect();
+    messages.extend(vec![json!({ "role": "user", "content": "b" }); COUNT]);
+    let payload = json!({ "session:s1": {
+        "messages": messages,
+        "threads": [{ "messages": [message("t", "user", "Thread")] }]
+    } });
+    let report = import(&mem_store(), &payload);
+    assert_eq!(report.messages_imported, 2 * COUNT as u64 + 1);
+}
+
+#[test]
+fn zip_entries_that_share_their_data_are_refused() {
+    let mut archive = build_zip(&[
+        Member::new("sessions/a.jsonl", v3_session_jsonl()),
+        Member::new("sessions/b.jsonl", v3_session_jsonl()),
+    ]);
+    // Let both entries claim nearly the whole file as their data.
+    let claimed = u32::try_from(archive.len() - 100).unwrap().to_le_bytes();
+    let headers: Vec<usize> = (0..archive.len() - 4)
+        .filter(|&at| archive[at..].starts_with(b"PK\x01\x02"))
+        .collect();
+    assert_eq!(headers.len(), 2);
+    for at in headers {
+        archive[at + 20..at + 24].copy_from_slice(&claimed);
+    }
+    let error = zip_error(&archive, ImportOptions::default());
+    assert!(error.contains("larger than the file"), "{error}");
+}
+
+#[test]
+fn json_of_other_apps_with_too_many_values_is_refused_before_it_is_parsed() {
+    let payload = format!("{{\"chat-sessions\": [{}0]}}", "[],".repeat(2_100_000));
+    let error = zip_error(payload.as_bytes(), ImportOptions::default());
+    assert!(error.contains("too many separate values"), "{error}");
+}
+
+#[test]
+fn many_messages_below_a_long_chain_of_empty_ones_import_quickly() {
+    const COUNT: usize = 20_000;
+    let mut messages = serde_json::Map::new();
+    let mut add = |id: String, parent: Option<String>, content: &str| {
+        let node = json!({
+            "id": id, "parentId": parent, "childrenIds": [], "role": "user", "content": content
+        });
+        messages.insert(id, node);
+    };
+    for n in 0..COUNT {
+        add(
+            format!("e{n}"),
+            n.checked_sub(1).map(|p| format!("e{p}")),
+            "",
+        );
+        add(format!("m{n}"), Some(format!("e{}", COUNT - 1)), "text");
+    }
+    let payload = json!([{
+        "id": "chain", "title": "Chain", "chat": { "history": { "messages": messages } }
+    }]);
+    let report = import(&mem_store(), &payload);
+    assert_eq!(report.messages_imported, COUNT as u64);
 }

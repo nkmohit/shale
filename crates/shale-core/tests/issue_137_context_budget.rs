@@ -46,7 +46,7 @@ fn make_attachment(
         mime_type: mime_type.into(),
         kind,
         size_bytes,
-        path: None,
+        path: Some(name.into()),
         data_base64,
     }
 }
@@ -256,6 +256,20 @@ fn image_attachments_use_vision_tile_estimate_not_raw_bytes() {
         estimate_attachment_tokens(&file_with_image_mime),
         IMAGE_ATTACHMENT_ESTIMATE_TOKENS
     );
+}
+
+#[test]
+fn attachments_without_data_or_path_count_nothing() {
+    // Imported chats keep only the name and size; the text is in the message itself.
+    for (kind, name, mime_type) in [
+        (AttachmentKind::File, "paste.txt", "text/plain"),
+        (AttachmentKind::Image, "photo.png", "image/png"),
+    ] {
+        let mut record = make_attachment(kind, name, mime_type, 100_000, None);
+        assert!(estimate_attachment_tokens(&record) > 0);
+        record.path = None;
+        assert_eq!(estimate_attachment_tokens(&record), 0, "{name}");
+    }
 }
 
 #[test]

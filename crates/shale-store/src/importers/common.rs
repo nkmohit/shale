@@ -4,12 +4,13 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
 use shale_core::{
     Attachment, ConversationId, ConversationTree, Message, MessageId, ProviderKind, Role,
+    truncate_conversation_title,
 };
 use uuid::Uuid;
 
 use crate::error::{StoreError, StoreResult};
 
-use super::types::ImportSourceFormat;
+use super::types::{ImportSourceFormat, MAX_SHALE_JSON_STRING_BYTES, MAX_SHALE_JSON_STRUCTURE};
 
 // ---------------------------------------------------------------------------
 // Input safety guards
@@ -26,13 +27,68 @@ pub(super) fn trim_leading_ws(bytes: &[u8]) -> &[u8] {
     }
 }
 
+/// Bounds checked on raw JSON before anything is allocated for its content.
+#[derive(Clone, Copy)]
+pub(super) struct JsonLimits {
+    pub(super) max_depth: usize,
+    /// Upper bound on the number of values, where a list or object counts
+    /// [`CONTAINER_WEIGHT`] times.
+    pub(super) max_structure: usize,
+    /// Upper bound on the bytes of one string, as written in the file.
+    pub(super) max_string_bytes: usize,
+}
+
+impl JsonLimits {
+    /// Limits for Shale's own export. The exporter checks the same ones, so that it
+    /// never writes a file the importer refuses.
+    pub(super) fn shale_json(max_depth: usize) -> Self {
+        Self {
+            max_depth,
+            max_structure: MAX_SHALE_JSON_STRUCTURE,
+            max_string_bytes: MAX_SHALE_JSON_STRING_BYTES,
+        }
+    }
+}
+
+impl JsonLimits {
+    /// Limits for the exports of other apps, which are parsed as a whole. Their texts can
+    /// hold images, so only the number of values is bounded.
+    pub(super) fn other_apps(max_depth: usize) -> Self {
+        Self {
+            max_depth,
+            max_structure: MAX_SHALE_JSON_STRUCTURE,
+            max_string_bytes: usize::MAX,
+        }
+    }
+}
+
+/// A small list or object takes several hundred bytes in memory, about four times
+/// as much as a plain value inside a longer list.
+const CONTAINER_WEIGHT: usize = 4;
+
 /// Verifies that raw JSON/JSONL bytes never exceed `max_depth` nested containers.
 pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> StoreResult<()> {
+    let limits = JsonLimits {
+        max_depth,
+        max_structure: usize::MAX,
+        max_string_bytes: usize::MAX,
+    };
+    check_json_limits(bytes, &limits)
+        .map(|_| ())
+        .map_err(StoreError::Import)
+}
+
+/// Scans raw JSON without allocating. Returns the amount of structure that counts towards
+/// `max_structure`, or the reason if the JSON exceeds `limits`.
+pub(super) fn check_json_limits(bytes: &[u8], limits: &JsonLimits) -> Result<usize, String> {
+    let max_depth = limits.max_depth;
     let mut in_string = false;
     let mut escaped = false;
+    let mut string_start = 0;
     let mut depth: usize = 0;
+    let mut structure: usize = 0;
 
-    for &b in bytes {
+    for (position, &b) in bytes.iter().enumerate() {
         if in_string {
             if escaped {
                 escaped = false;
@@ -40,26 +96,43 @@ pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> StoreResult<()
                 escaped = true;
             } else if b == b'"' {
                 in_string = false;
+                if position - string_start > limits.max_string_bytes {
+                    return Err(format!(
+                        "a single text is longer than the maximum of {} bytes",
+                        limits.max_string_bytes
+                    ));
+                }
             }
             continue;
         }
         match b {
-            b'"' => in_string = true,
+            b'"' => {
+                in_string = true;
+                string_start = position + 1;
+            }
             b'{' | b'[' => {
                 depth = depth.saturating_add(1);
                 if depth > max_depth {
-                    return Err(StoreError::Import(format!(
+                    return Err(format!(
                         "JSON nesting depth exceeds maximum allowed limit of {max_depth}"
-                    )));
+                    ));
                 }
+                structure = structure.saturating_add(CONTAINER_WEIGHT);
             }
             b'}' | b']' => {
                 depth = depth.saturating_sub(1);
             }
+            b',' => structure = structure.saturating_add(1),
             _ => {}
         }
+        if structure > limits.max_structure {
+            return Err(
+                "the JSON contains too many separate values to load without using too much memory"
+                    .to_owned(),
+            );
+        }
     }
-    Ok(())
+    Ok(structure)
 }
 
 // ---------------------------------------------------------------------------
@@ -72,10 +145,17 @@ pub(super) struct ParsedConversation {
     pub(super) created_at: Option<DateTime<Utc>>,
     pub(super) updated_at: Option<DateTime<Utc>>,
     pub(super) body: ParsedBody,
+    /// Content that could not be kept in full, without naming the chat: its final
+    /// title and ID are added when it is stored. Not reported when the chat exists
+    /// already, so a repeated import does not repeat old warnings.
+    pub(super) warnings: Vec<String>,
 }
 
 pub(super) enum ParsedBody {
     Linear(Vec<ParsedMessage>),
+    /// Turns read from explicit Shale export delimiters. Blank ones are real
+    /// messages (for example only reasoning or a tool call), so they are kept.
+    DelimitedLinear(Vec<ParsedMessage>),
     Graph {
         nodes: Vec<ParsedGraphNode>,
         active_leaf_source_id: Option<String>,
@@ -172,15 +252,10 @@ pub(super) fn resolve_message_id(
     MessageId::from_uuid(derive_uuid(&ns, &conv_key, &format!("idx:{index}")))
 }
 
-pub(super) fn truncate_title(text: &str) -> String {
+/// Builds a one-line conversation title from message text.
+pub(crate) fn truncate_title(text: &str) -> String {
     let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single_line.chars();
-    let head: String = chars.by_ref().take(60).collect();
-    if chars.next().is_some() {
-        format!("{}…", head.trim_end())
-    } else {
-        head
-    }
+    truncate_conversation_title(&single_line)
 }
 
 pub(super) fn derive_title(explicit: Option<&str>, messages: &[Message]) -> String {
@@ -362,6 +437,17 @@ pub(super) fn extract_model_name(val: Option<&Value>) -> Option<String> {
 /// Extracts text and optional reasoning from either a plain string or an array
 /// of structured content blocks (`text`, `main_text`, `thinking`, `reasoning`).
 pub(super) fn extract_content_and_reasoning(value: Option<&Value>) -> (String, Option<String>) {
+    extract_content_blocks(value, "\n", |_| None)
+}
+
+/// Like [`extract_content_and_reasoning`], joining text blocks with `separator`
+/// and offering every block of an unknown type to `render_other`, whose text is
+/// inserted at the position of that block.
+pub(super) fn extract_content_blocks(
+    value: Option<&Value>,
+    separator: &str,
+    mut render_other: impl FnMut(&serde_json::Map<String, Value>) -> Option<String>,
+) -> (String, Option<String>) {
     let Some(val) = value else {
         return (String::new(), None);
     };
@@ -404,7 +490,7 @@ pub(super) fn extract_content_and_reasoning(value: Option<&Value>) -> (String, O
                             "image" | "image_url" => {
                                 text_parts.push("*[image omitted]*".to_owned());
                             }
-                            _ => {}
+                            _ => text_parts.extend(render_other(obj)),
                         }
                     }
                     _ => {}
@@ -415,7 +501,7 @@ pub(super) fn extract_content_and_reasoning(value: Option<&Value>) -> (String, O
             } else {
                 Some(reasoning_parts.join("\n\n"))
             };
-            (text_parts.join("\n"), reasoning)
+            (text_parts.join(separator), reasoning)
         }
         Value::Object(obj) => {
             let text = obj

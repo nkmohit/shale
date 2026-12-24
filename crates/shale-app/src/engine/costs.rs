@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use chrono::{DateTime, Datelike, Utc};
 use shale_core::{
     CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderKind, SpendGuardrail,
-    SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model,
+    SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model_at,
 };
 
 use super::scheduler::{
@@ -204,6 +204,7 @@ impl EngineState {
         }
         match res {
             Ok(Ok(Some((summary, monthly_summary)))) => {
+                self.cost_failure_notified.store(false, Ordering::Release);
                 if let Ok(mut guard) = self.cost_cache.lock() {
                     let mut summaries = HashMap::new();
                     summaries.insert(CostPeriod::Last30Days, monthly_summary.clone());
@@ -229,12 +230,25 @@ impl EngineState {
                 }
             }
             Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "failed to compute cost summary");
-            }
+            Ok(Err(err)) => self.report_cost_summary_failure(&err),
             Err(err) => {
                 tracing::error!(error = %err, "blocking task panicked while computing cost summary");
             }
+        }
+    }
+
+    /// Tells the user that usage totals and the budget check are not working.
+    ///
+    /// The summary is recomputed after every turn while it keeps failing, so only the
+    /// first failure since the last success is shown.
+    pub(super) fn report_cost_summary_failure(&self, err: &shale_store::StoreError) {
+        tracing::warn!(error = %err, "failed to compute cost summary");
+        if !self.cost_failure_notified.swap(true, Ordering::AcqRel) {
+            self.notify(
+                NotificationLevel::Error,
+                "Usage & Cost Unavailable",
+                format!("Could not compute usage totals, so budget limits are not checked: {err}"),
+            );
         }
     }
 
@@ -317,13 +331,15 @@ impl EngineState {
 
     /// Incrementally applies a single newly finished request's usage to the
     /// in-memory [`CostSummaryCache`] and emits [`CoreEvent::CostSummaryUpdated`]
-    /// without acquiring the SQLite store lock.
+    /// without acquiring the SQLite store lock. `requested_at` selects the rates when
+    /// `explicit_cost_usd` is absent.
     pub(super) async fn record_incremental_cost(
         self: &Arc<Self>,
         provider_kind: ProviderKind,
         model_id: &str,
         usage: TokenUsage,
         explicit_cost_usd: Option<f64>,
+        requested_at: DateTime<Utc>,
     ) {
         if model_id.is_empty() {
             return;
@@ -335,7 +351,7 @@ impl EngineState {
             .unwrap_or_default();
         let resolved_cost = explicit_cost_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
-            .or_else(|| estimate_cost_for_model(provider_kind, model_id, &usage));
+            .or_else(|| estimate_cost_for_model_at(provider_kind, model_id, &usage, requested_at));
 
         let cached_event = self.cost_cache.lock().ok().and_then(|mut guard| {
             let cache = guard.as_mut()?;
@@ -373,7 +389,7 @@ impl EngineState {
             message.provider_id,
             message.model_id.as_deref(),
         ) {
-            self.record_incremental_cost(provider_kind, model_id, usage, None)
+            self.record_incremental_cost(provider_kind, model_id, usage, None, message.created_at)
                 .await;
         }
     }
@@ -406,7 +422,7 @@ impl EngineState {
                 let cutoff = period.since(as_of);
                 for (created_at, kind, model, usage) in removed {
                     if cutoff.is_none_or(|c| *created_at >= c) {
-                        let cost = estimate_cost_for_model(*kind, model, usage);
+                        let cost = estimate_cost_for_model_at(*kind, model, usage, *created_at);
                         summary.remove_entry(*kind, model, *usage, cost);
                     }
                 }

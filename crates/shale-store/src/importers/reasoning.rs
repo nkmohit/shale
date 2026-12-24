@@ -196,6 +196,14 @@ fn details_reasoning_text(body: &str) -> String {
         .and_then(|rest| rest.split_once("</summary>"))
         .map_or(body, |(_, after)| after)
         .trim();
+    // Newer Open WebUI releases escape the text, so its quote prefix is `&gt;`. Older ones
+    // do not, and there an entity is what the model wrote.
+    let is_escaped = !text.is_empty()
+        && text
+            .lines()
+            .all(|line| line.trim().is_empty() || line.starts_with("&gt;"));
+    let unescaped = is_escaped.then(|| unescape_html(text));
+    let text = unescaped.as_deref().unwrap_or(text);
     let is_quoted = text
         .lines()
         .all(|line| line.trim().is_empty() || line.starts_with('>'));
@@ -210,6 +218,30 @@ fn details_reasoning_text(body: &str) -> String {
         })
         .collect();
     lines.join("\n").trim().to_owned()
+}
+
+/// Reverts the escaping of `&`, `<`, `>` and quotation marks, once.
+fn unescape_html(text: &str) -> String {
+    const ENTITIES: [(&str, char); 6] = [
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+        ("&#x27;", '\''),
+        ("&#39;", '\''),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let entity = ENTITIES.iter().find(|(name, _)| rest.starts_with(name));
+        let (name, character) = entity.copied().unwrap_or(("&", '&'));
+        out.push(character);
+        rest = &rest[name.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -233,6 +265,28 @@ mod tests {
                 "{content}"
             );
         }
+    }
+
+    #[test]
+    fn unescapes_reasoning_only_when_its_quote_prefix_is_escaped() {
+        let details = |body: &str| {
+            split(&format!(
+                "<details type=\"reasoning\" done=\"true\">\n<summary>Thought for 2 seconds</summary>\n{body}\n</details>\nAnswer."
+            ))
+            .1
+            .unwrap_or_default()
+        };
+        assert_eq!(
+            details(
+                "&gt; It&#x27;s &lt;b&gt; &amp;amp; &quot;c&quot; &copy;\n&gt;\n\n&gt; &gt; End"
+            ),
+            "It's <b> &amp; \"c\" &copy;\n\n\n> End"
+        );
+        assert_eq!(
+            details("> Write &gt; as &amp;gt;"),
+            "Write &gt; as &amp;gt;"
+        );
+        assert_eq!(details("Plain &gt; text"), "Plain &gt; text");
     }
 
     #[test]

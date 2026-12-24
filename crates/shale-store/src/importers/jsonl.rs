@@ -76,6 +76,7 @@ pub(super) fn parse_jsonl(
                 created_at: record_time,
                 updated_at: None,
                 body: ParsedBody::Linear(msgs),
+                warnings: Vec::new(),
             });
             continue;
         }
@@ -118,6 +119,7 @@ pub(super) fn parse_jsonl(
                 created_at: None,
                 updated_at: None,
                 body: ParsedBody::Linear(msgs),
+                warnings: Vec::new(),
             });
         }
     }
@@ -132,6 +134,7 @@ pub(super) fn parse_jsonl(
             created_at: None,
             updated_at: None,
             body: ParsedBody::Linear(ungrouped_msgs),
+            warnings: Vec::new(),
         });
     }
 

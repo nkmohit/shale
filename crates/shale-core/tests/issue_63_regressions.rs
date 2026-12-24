@@ -404,8 +404,13 @@ fn default_model_pricing_enforces_delimiter_boundaries_and_prices_o1_pro() {
         default_model_pricing("gpt-5.2")
     );
     assert_eq!(
-        default_model_pricing("deepseek-r1:free"),
+        default_model_pricing("deepseek-r1:14b"),
         default_model_pricing("deepseek-r1")
+    );
+    // OpenRouter `:free` variants cost $0 rather than the base model's rates (#400).
+    assert_eq!(
+        default_model_pricing("deepseek-r1:free"),
+        Some(ModelPricing::free())
     );
 
     // Un-delimited prefixes must NOT match unrelated identifiers.
@@ -478,6 +483,43 @@ fn default_model_pricing_enforces_delimiter_boundaries_and_prices_o1_pro() {
             estimate_cost_for_model(ProviderKind::OpenAiCompatible, local, &probe_usage),
             None,
             "hosted OpenAiCompatible model {local:?} must be unpriced"
+        );
+    }
+}
+
+#[test]
+fn openrouter_free_variants_cost_nothing() {
+    let usage = TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        ..Default::default()
+    };
+    for free_id in [
+        "deepseek/deepseek-r1:free",
+        " DeepSeek/DeepSeek-R1:FREE ",
+        // No table entry for the base model: still known to be free, not unpriced.
+        "meta-llama/llama-3.3-70b-instruct:free",
+    ] {
+        assert_eq!(
+            estimate_cost_for_model(ProviderKind::OpenRouter, free_id, &usage),
+            Some(0.0),
+            "{free_id:?} must be free on OpenRouter"
+        );
+    }
+
+    // Paid ids, other variants, and names that merely contain "free" keep the base rates.
+    let paid = estimate_cost_for_model(ProviderKind::OpenRouter, "deepseek/deepseek-r1", &usage);
+    assert!(paid.is_some_and(|usd| usd > 0.0));
+    for paid_id in [
+        "deepseek/deepseek-r1:nitro",
+        "deepseek/deepseek-r1:14b",
+        "deepseek/deepseek-r1-free",
+        "deepseek/deepseek-r1:freeform",
+    ] {
+        assert_eq!(
+            estimate_cost_for_model(ProviderKind::OpenRouter, paid_id, &usage),
+            paid,
+            "{paid_id:?} must keep the base model's pricing"
         );
     }
 }

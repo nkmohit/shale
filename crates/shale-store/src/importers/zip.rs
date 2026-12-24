@@ -81,6 +81,12 @@ impl<R: Read + Seek> ZipReader<R> {
             });
             rest = &rest[record_len..];
         }
+        // Entries never share data in a real archive. In a crafted one, thousands of them
+        // can point at the same data and keep the reader busy without producing output.
+        let compressed: u64 = entries.iter().map(|e| u64::from(e.compressed_size)).sum();
+        if compressed > directory.file_len {
+            return Err(malformed("its entries are larger than the file"));
+        }
         Ok((Self { reader }, entries))
     }
 
@@ -151,6 +157,8 @@ impl<R: Read + Seek> ZipReader<R> {
 
 struct CentralDirectory {
     bytes: Vec<u8>,
+    /// Size of the whole archive.
+    file_len: u64,
     entry_count: usize,
 }
 
@@ -199,7 +207,11 @@ fn read_central_directory<R: Read + Seek>(reader: &mut R) -> StoreResult<Central
         .by_ref()
         .take(u64::from(directory_size))
         .read_to_end(&mut bytes)?;
-    Ok(CentralDirectory { bytes, entry_count })
+    Ok(CentralDirectory {
+        bytes,
+        file_len,
+        entry_count,
+    })
 }
 
 /// Normalizes an entry path, rejecting anything that could leave the archive root.

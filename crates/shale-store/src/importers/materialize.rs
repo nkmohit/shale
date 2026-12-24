@@ -25,6 +25,7 @@ pub(super) fn materialize_conversation(
     parsed: ParsedConversation,
     report: &mut ImportReport,
 ) -> Option<ConversationTree> {
+    let keep_blank = matches!(parsed.body, ParsedBody::DelimitedLinear(_));
     match parsed.body {
         ParsedBody::NativeTree(tree) => {
             if tree.is_empty() {
@@ -33,10 +34,10 @@ pub(super) fn materialize_conversation(
             }
             Some(tree)
         }
-        ParsedBody::Linear(raw_msgs) => {
+        ParsedBody::Linear(raw_msgs) | ParsedBody::DelimitedLinear(raw_msgs) => {
             let visible: Vec<ParsedMessage> = raw_msgs
                 .into_iter()
-                .filter(|m| !m.content.trim().is_empty())
+                .filter(|m| keep_blank || !m.content.trim().is_empty())
                 .collect();
             if visible.is_empty() {
                 report.push_warning("skipped conversation with no visible messages");
@@ -229,22 +230,33 @@ fn materialize_graph_conversation(
     }
 
     // Resolve each kept node's nearest kept ancestor, walking through dropped nodes safely.
-    let hop_cap = node_map.len().saturating_add(1);
-    let resolve_ancestor = |start: Option<&str>| -> Option<String> {
+    // The dropped nodes on the way are remembered, because a crafted file can hang very
+    // many messages below one long chain of them.
+    let mut ancestor_of_dropped: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut resolve_ancestor = |start: Option<&str>| -> Option<String> {
+        let mut passed: Vec<&str> = Vec::new();
         let mut visited: HashSet<&str> = HashSet::new();
         let mut cursor = start;
-        for _ in 0..hop_cap {
-            let key = cursor?;
-            let node = node_map.get(key)?;
-            if !visited.insert(key) {
-                return None;
-            }
+        let found = loop {
+            let Some((key, node)) = cursor.and_then(|key| node_map.get_key_value(key)) else {
+                break None;
+            };
             if kept_keys.contains(key) {
-                return Some(key.to_owned());
+                break Some(key.as_str());
             }
+            if let Some(&known) = ancestor_of_dropped.get(key.as_str()) {
+                break known;
+            }
+            if !visited.insert(key) {
+                break None;
+            }
+            passed.push(key);
             cursor = node.parent_source_id.as_deref();
+        };
+        for key in passed {
+            ancestor_of_dropped.insert(key, found);
         }
-        None
+        found.map(str::to_owned)
     };
 
     let mut kept_parent: HashMap<String, Option<String>> = HashMap::with_capacity(kept_keys.len());
