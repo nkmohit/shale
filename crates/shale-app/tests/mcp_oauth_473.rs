@@ -83,7 +83,15 @@ async fn sign_in_command_connects_and_tokens_stay_out_of_sqlite() {
     };
     assert!(has_tokens(&secrets));
     for entry in std::fs::read_dir(dir.path()).unwrap() {
-        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let path = entry.unwrap().path();
+        // The lock file is always empty, and Windows refuses to read it while the engine runs.
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "lock")
+        {
+            continue;
+        }
+        let bytes = std::fs::read(path).unwrap();
         for needle in [&b"access-token"[..], b"refresh-token", b"dcr-client"] {
             assert!(!bytes.windows(needle.len()).any(|w| w == needle));
         }
