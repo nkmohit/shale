@@ -556,6 +556,9 @@ struct EngineState {
     /// Requested message deletions that have not been answered yet. Events about them are
     /// emitted while this is locked, so a repeated announcement cannot follow the answer.
     pending_message_deletions: Mutex<HashSet<(ConversationId, MessageId)>>,
+    /// Messages deleted since the start. An Arena run on screen can still hold their text and
+    /// must not add it again. No run can be reopened after a restart, so memory is enough.
+    deleted_messages: Mutex<HashSet<MessageId>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
@@ -664,6 +667,7 @@ impl ShaleEngine {
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             pending_message_deletions: Mutex::new(HashSet::new()),
+            deleted_messages: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
