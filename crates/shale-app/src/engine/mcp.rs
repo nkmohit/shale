@@ -1029,8 +1029,16 @@ pub(super) async fn handle_set_mcp_servers_paused(state: &Arc<EngineState>, paus
             Vec::new()
         }
     };
-    for server_id in &changed {
-        if state.mcp.set_enabled(server_id, !paused).await.is_ok() {
+    // All at once: closing a server can take seconds, and until its turn came the next one
+    // would still accept calls.
+    let switched = futures::future::join_all(
+        changed
+            .iter()
+            .map(|server_id| state.mcp.set_enabled(server_id, !paused)),
+    )
+    .await;
+    for (server_id, result) in changed.iter().zip(switched) {
+        if result.is_ok() {
             continue;
         }
         // Not loaded yet, for example because loading it failed at startup.

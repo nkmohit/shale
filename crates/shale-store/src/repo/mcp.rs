@@ -676,11 +676,11 @@ impl Store {
         self.with_read_conn(paused_server_ids)
     }
 
-    /// Switches every enabled MCP server off and remembers exactly those, in one
-    /// transaction. Returns their ids.
+    /// Switches every enabled MCP server off and remembers them, in one transaction.
+    /// Returns their ids.
     ///
-    /// When no server is enabled, nothing changes: pausing twice, for example from two
-    /// windows, keeps the list of the first time.
+    /// Servers that are still paused from an earlier time stay on the list, so pausing
+    /// again, for example after an import or from a second window, forgets none.
     pub fn pause_mcp_servers(&self) -> StoreResult<Vec<String>> {
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -692,7 +692,10 @@ impl Store {
                 return Ok(enabled);
             }
             tx.execute("UPDATE mcp_servers SET enabled = 0 WHERE enabled = 1", [])?;
-            set_paused_server_ids(&tx, &enabled)?;
+            let mut paused = paused_server_ids(&tx)?;
+            paused.retain(|id| !enabled.contains(id));
+            paused.extend_from_slice(&enabled);
+            set_paused_server_ids(&tx, &paused)?;
             tx.commit()?;
             Ok(enabled)
         })

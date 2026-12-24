@@ -612,6 +612,28 @@ fn resuming_mcp_after_a_restart_leaves_servers_off_that_the_user_switched_off() 
 }
 
 #[test]
+fn pausing_again_after_an_import_keeps_the_servers_paused_before() {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    for id in ["a", "b", "switched"] {
+        store.upsert_mcp_server(&mcp_server(id, true)).unwrap();
+    }
+    store.pause_mcp_servers().unwrap();
+
+    // Both count as on for the button, which therefore pauses once more.
+    store
+        .upsert_mcp_server(&mcp_server("imported", true))
+        .unwrap();
+    store.set_mcp_server_enabled("switched", true).unwrap();
+    let mut paused_now = store.pause_mcp_servers().unwrap();
+    paused_now.sort_unstable();
+    assert_eq!(paused_now, ["imported", "switched"]);
+
+    let mut resumed = store.resume_mcp_servers().unwrap();
+    resumed.sort_unstable();
+    assert_eq!(resumed, ["a", "b", "imported", "switched"]);
+}
+
+#[test]
 fn a_paused_mcp_server_that_the_user_changes_is_not_resumed() {
     let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
     for id in ["kept", "switched", "edited", "deleted"] {
