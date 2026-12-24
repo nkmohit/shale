@@ -311,9 +311,10 @@ fn image_over_budget_question(
     }
 }
 
-/// Over-budget banner with `question` and the buttons to confirm or cancel.
-fn over_budget_banner(
-    surface: &'static str,
+/// Banner with `question` and the buttons to confirm or cancel. The element ids are
+/// `{prefix}-{banner,question,confirm,cancel}`.
+pub(super) fn confirm_banner(
+    prefix: &str,
     confirm_label: &'static str,
     question: String,
     on_confirm: fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>),
@@ -321,7 +322,7 @@ fn over_budget_banner(
     cx: &mut Context<ShaleRootView>,
 ) -> impl IntoElement + use<> {
     h_flex()
-        .id(SharedString::from(format!("{surface}-over-budget-banner")))
+        .id(SharedString::from(format!("{prefix}-banner")))
         .test_support()
         .w_full()
         .px(px(12.))
@@ -335,9 +336,7 @@ fn over_budget_banner(
         .child(
             // Wraps instead of truncating: the model name is at the end of the question.
             div()
-                .id(SharedString::from(format!(
-                    "{surface}-over-budget-question"
-                )))
+                .id(SharedString::from(format!("{prefix}-question")))
                 .test_support()
                 .aria_label(question.clone())
                 .flex_1()
@@ -353,7 +352,7 @@ fn over_budget_banner(
                 .items_center()
                 .flex_shrink_0()
                 .child(
-                    Button::new(SharedString::from(format!("{surface}-over-budget-confirm")))
+                    Button::new(SharedString::from(format!("{prefix}-confirm")))
                         .outline()
                         .xsmall()
                         .label(confirm_label)
@@ -362,7 +361,7 @@ fn over_budget_banner(
                         })),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("{surface}-over-budget-cancel")))
+                    Button::new(SharedString::from(format!("{prefix}-cancel")))
                         .ghost()
                         .xsmall()
                         .label("Cancel")
@@ -493,7 +492,8 @@ impl ShaleRootView {
             format_usd(spend),
             format_usd(limit),
         );
-        over_budget_banner(surface, confirm_label, question, on_confirm, p, cx)
+        let prefix = format!("{surface}-over-budget");
+        confirm_banner(&prefix, confirm_label, question, on_confirm, p, cx)
     }
 
     /// Closes the attachment preview and returns the focus handle of the chip that opened it.
@@ -1210,8 +1210,8 @@ impl ShaleRootView {
                     },
                     confirm_label,
                 );
-                card.child(over_budget_banner(
-                    "composer",
+                card.child(confirm_banner(
+                    "composer-over-budget",
                     confirm_label,
                     question,
                     Self::confirm_over_budget_send,

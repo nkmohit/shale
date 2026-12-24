@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use shale_core::{
-    ArenaColumn, ArenaContext, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId,
-    CoreEvent, GenerationMeter, ImageTokenRule, LOCAL_PRIVATE_PRESET_ID, MAX_ARENA_COLUMNS,
-    Message, MessageId, MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, ProviderId,
-    ReplyPricing, RequestLimits, ResponseLatency, ReturnedPromptSource, TokenUsage,
-    clean_imported_messages, estimate_cost_with_images,
+    ArenaColumn, ArenaContext, ArenaRequest, ArenaSession, ArenaSessionId, ArenaTarget,
+    ConversationId, CoreEvent, GenerationMeter, ImageTokenRule, LOCAL_PRIVATE_PRESET_ID,
+    MAX_ARENA_COLUMNS, Message, MessageId, MessageStatus, ModelPricing, NotificationLevel,
+    ProviderConfig, ProviderId, ReplyPricing, RequestLimits, ResponseLatency, ReturnedPromptSource,
+    TokenUsage, clean_imported_messages, estimate_cost_with_images,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -156,6 +156,31 @@ async fn is_local_only_chat(state: &Arc<EngineState>, conversation_id: Conversat
         })
 }
 
+/// Decides which card a column goes to. The second value says whether the user has to agree
+/// first, because the chat in `context` ran locally and the card is hosted.
+///
+/// An image model gets only the prompt, not the chat.
+async fn choose_column_provider(
+    state: &EngineState,
+    context: Option<ArenaContext>,
+    target: &ArenaTarget,
+) -> Result<(Option<ProviderId>, bool), String> {
+    let (id, kind, local_only) = (
+        target.provider_id,
+        target.provider_kind,
+        target.params.local_only,
+    );
+    match context {
+        Some(context) if !state.is_image_output_model(id, kind, &target.model_id) => {
+            let (id, _, leaves_device) = state
+                .choose_provider_and_ask(context.conversation_id, id, kind, local_only)
+                .await?;
+            Ok((id, leaves_device))
+        }
+        _ => Ok((state.choose_provider(id, kind, local_only).await?, false)),
+    }
+}
+
 /// Adds what the chat that `session` continues has from its folder to the request of a column.
 /// The stored column keeps its own parameters.
 async fn add_folder_setup(
@@ -243,6 +268,7 @@ pub(super) async fn handle_run_arena(
     prompt: String,
     mut targets: Vec<ArenaTarget>,
     context: Option<ArenaContext>,
+    may_leave_device: &[usize],
 ) {
     if targets.is_empty() || targets.len() > MAX_ARENA_COLUMNS {
         state.notify(
@@ -265,16 +291,15 @@ pub(super) async fn handle_run_arena(
     // An unclear column holds back only itself: it keeps its ID, is refused again when it starts
     // and shows the reason. If no column has a card, nothing runs and the prompt goes back.
     let mut refused = Vec::new();
+    let mut leaving = Vec::new();
     for (index, target) in targets.iter_mut().enumerate() {
-        match state
-            .choose_provider(
-                target.provider_id,
-                target.provider_kind,
-                target.params.local_only,
-            )
-            .await
-        {
-            Ok(id) => target.provider_id = id,
+        match choose_column_provider(state, context, target).await {
+            Ok((id, leaves_device)) => {
+                target.provider_id = id;
+                if leaves_device && !may_leave_device.contains(&index) {
+                    leaving.push(index);
+                }
+            }
             Err(reason) => {
                 // Without this, a card added in the meantime could take a column that named none.
                 target.provider_id.get_or_insert(ProviderId::UNRESOLVED);
@@ -293,6 +318,23 @@ pub(super) async fn handle_run_arena(
             attachments: Vec::new(),
         });
         state.ask_for_provider(refused.join("\n"));
+        return;
+    }
+    if let Some(context) = context
+        && !leaving.is_empty()
+    {
+        state.emit(CoreEvent::PromptReturned {
+            source: ReturnedPromptSource::Arena,
+            content: prompt.clone(),
+            attachments: Vec::new(),
+        });
+        state.emit(CoreEvent::ArenaLeavesDevice {
+            request: ArenaRequest::Run {
+                conversation_id: context.conversation_id,
+                prompt,
+            },
+            columns: leaving,
+        });
         return;
     }
 
@@ -394,6 +436,7 @@ pub(super) async fn handle_retry_arena_column(
     session_id: ArenaSessionId,
     column_index: usize,
     mut target: ArenaTarget,
+    may_leave_device: bool,
 ) {
     // Waiting for a column that is just finishing guarantees that a run missing from
     // `active_arenas` has its final snapshot in the store.
@@ -438,20 +481,20 @@ pub(super) async fn handle_retry_arena_column(
         target.params.local_only = true;
     }
     // Checked before anything changes, so that a column whose provider is unclear keeps its answer.
-    target.provider_id = match state
-        .choose_provider(
-            target.provider_id,
-            target.provider_kind,
-            target.params.local_only,
-        )
-        .await
-    {
-        Ok(id) => id,
+    match choose_column_provider(state, stored.context, &target).await {
+        Ok((_, true)) if !may_leave_device => {
+            state.emit(CoreEvent::ArenaLeavesDevice {
+                request: ArenaRequest::Retry { session_id },
+                columns: vec![column_index],
+            });
+            return;
+        }
+        Ok((id, _)) => target.provider_id = id,
         Err(reason) => {
             state.ask_for_provider(format!("{}: {reason}", target.model_id));
             return;
         }
-    };
+    }
     let history = match load_arena_history(state, &stored).await {
         Ok(history) => Arc::new(history),
         Err(err) => {

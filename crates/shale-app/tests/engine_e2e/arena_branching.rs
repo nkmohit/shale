@@ -254,6 +254,7 @@ async fn arena_from_conversation_sends_history_and_keeps_answers_as_siblings() {
             prompt: "follow-up".into(),
             targets: models.map(target).to_vec(),
             use_knowledge: false,
+            may_leave_device: Vec::new(),
         })
         .unwrap();
     let session_id = h.started().await;
@@ -343,6 +344,7 @@ async fn column_finishing_after_the_pick_joins_as_a_branch_without_taking_over()
             prompt: "follow-up".into(),
             targets: vec![target("model-a"), target(STALLS_ONCE)],
             use_knowledge: false,
+            may_leave_device: Vec::new(),
         })
         .unwrap();
     let session_id = h.started().await;
@@ -371,6 +373,7 @@ async fn column_finishing_after_the_pick_joins_as_a_branch_without_taking_over()
             session_id,
             column_index: 1,
             target: target(STALLS_ONCE),
+            may_leave_device: false,
         })
         .unwrap();
     assert_eq!(h.branches_added().await, (1, None));
@@ -404,6 +407,7 @@ async fn picking_a_winner_keeps_a_running_reply_in_the_same_chat() {
             prompt: "follow-up".into(),
             targets: vec![target("model-a"), target("model-b")],
             use_knowledge: false,
+            may_leave_device: Vec::new(),
         })
         .unwrap();
     let session_id = h.started().await;
@@ -531,6 +535,7 @@ async fn stopping_one_column_leaves_the_others_and_retry_sends_one_request() {
                 session_id,
                 column_index: 1,
                 target: target(models[1]),
+                may_leave_device: false,
             })
             .unwrap();
     }
@@ -571,6 +576,7 @@ async fn failed_column_can_be_retried_while_another_column_streams() {
             session_id,
             column_index: 1,
             target: target(FAILS_ONCE),
+            may_leave_device: false,
         })
         .unwrap();
     let statuses = h.finished(&[1]).await;
@@ -608,6 +614,7 @@ async fn pick_while_a_column_runs(h: &mut Harness) -> (ArenaSessionId, Conversat
             prompt: "follow-up".into(),
             targets: vec![target("model-a"), target("model-b"), target(WAITS)],
             use_knowledge: false,
+            may_leave_device: Vec::new(),
         })
         .unwrap();
     let session_id = h.started().await;
@@ -732,6 +739,7 @@ async fn retry_respects_a_chat_that_was_marked_local_after_the_run() {
             prompt: "follow-up".into(),
             targets: vec![hosted_target.clone()],
             use_knowledge: false,
+            may_leave_device: Vec::new(),
         })
         .unwrap();
     let session_id = h.started().await;
@@ -760,6 +768,7 @@ async fn retry_respects_a_chat_that_was_marked_local_after_the_run() {
             session_id,
             column_index: 0,
             target: hosted_target,
+            may_leave_device: false,
         })
         .unwrap();
     recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
@@ -771,5 +780,124 @@ async fn retry_respects_a_chat_that_was_marked_local_after_the_run() {
     assert_eq!(server.requests().len(), 1);
     let kept = h.store.load_arena_session(session_id).unwrap();
     assert_eq!(kept.columns[0].content, "answer from model-a");
+    h.handle.shutdown();
+}
+
+/// Every message of the chat goes to every column. A chat that ran locally therefore reaches a
+/// hosted column only after the user agreed to exactly that column.
+#[tokio::test]
+async fn arena_asks_before_a_chat_that_ran_locally_reaches_a_hosted_column() {
+    let server = RecordingServer::spawn().await;
+    let mut h = Harness::new(server.base_url.clone()).await;
+    let card = hosted_card(&server);
+    h.handle
+        .send(AppCommand::SaveProviderConfig {
+            config: card.clone(),
+        })
+        .unwrap();
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| p.id == card.id))
+        .then_some(())
+    })
+    .await;
+    let local_id = h
+        .store
+        .list_provider_configs()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.base_url == server.base_url)
+        .map(|c| c.id);
+    assert!(local_id.is_some());
+    let on_card = |provider_id, model_id: &str| ArenaTarget {
+        provider_id,
+        ..target(model_id)
+    };
+    // An older version stored only the answer, which may come from a local server.
+    let seeded = seed_conversation(&h.store, 1);
+    let conversation_id = seeded.conversation().id;
+    let run = |may_leave_device| AppCommand::RunArenaFromConversation {
+        conversation_id,
+        leaf_id: seeded.conversation().active_leaf.unwrap(),
+        prompt: "follow-up".into(),
+        targets: vec![
+            on_card(local_id, "local-model"),
+            on_card(Some(card.id), "hosted-model"),
+        ],
+        use_knowledge: false,
+        may_leave_device,
+    };
+    async fn asked(h: &mut Harness) -> (shale_core::ArenaRequest, Vec<usize>) {
+        recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ArenaLeavesDevice { request, columns } => Some((request, columns)),
+            CoreEvent::ArenaStarted { .. } | CoreEvent::ArenaColumnRestarted { .. } => {
+                panic!("the chat was sent without a question")
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    // Agreeing to another column does not count.
+    for agreed in [vec![], vec![0]] {
+        h.handle.send(run(agreed)).unwrap();
+        let request = shale_core::ArenaRequest::Run {
+            conversation_id,
+            prompt: "follow-up".into(),
+        };
+        assert_eq!(asked(&mut h).await, (request, vec![1]));
+        assert!(
+            server.requests().is_empty(),
+            "nothing is sent, not even locally"
+        );
+    }
+    h.handle.send(run(vec![1])).unwrap();
+    let session_id = h.started().await;
+    h.finished(&[0, 1]).await;
+    assert_eq!(server.requests().len(), 2);
+
+    // The agreement was for that run only.
+    let retry = |may_leave_device| AppCommand::RetryArenaColumn {
+        session_id,
+        column_index: 1,
+        target: on_card(Some(card.id), "hosted-model"),
+        may_leave_device,
+    };
+    h.handle.send(retry(false)).unwrap();
+    let request = shale_core::ArenaRequest::Retry { session_id };
+    assert_eq!(asked(&mut h).await, (request, vec![1]));
+    assert_eq!(server.requests().len(), 2);
+    h.handle.send(retry(true)).unwrap();
+    h.finished(&[1]).await;
+    assert_eq!(server.requests().len(), 3);
+
+    // "Local Private" cannot be overruled here.
+    let mut private = Conversation::new("Private");
+    private.preset_id = Some(shale_core::LOCAL_PRIVATE_PRESET_ID);
+    let private_id = private.id;
+    let mut tree = ConversationTree::new(private);
+    let leaf_id = tree
+        .insert_message(Message::user(private_id, None, "secret"))
+        .unwrap();
+    h.store.save_tree(&tree).unwrap();
+    h.handle
+        .send(AppCommand::RunArenaFromConversation {
+            conversation_id: private_id,
+            leaf_id,
+            prompt: "follow-up".into(),
+            targets: vec![on_card(Some(card.id), "hosted-model")],
+            use_knowledge: false,
+            may_leave_device: vec![0],
+        })
+        .unwrap();
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, .. } if title == "Choose a Provider" => Some(()),
+        CoreEvent::ArenaStarted { .. } | CoreEvent::ArenaLeavesDevice { .. } => {
+            panic!("a private chat must not be offered to a hosted model")
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(server.requests().len(), 3);
     h.handle.shutdown();
 }

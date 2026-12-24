@@ -4624,6 +4624,7 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
             params: ModelParams::default(),
         }],
         None,
+        &[],
     )
     .await;
     super::quick_ask::dispatch_run_quick_ask(

@@ -8704,16 +8704,23 @@ impl ShaleRootView {
         };
         // Compare like with like: the retry uses the parameters the column first ran with.
         target.params = params;
-        // The answer stays on screen if the provider is unclear.
-        let model = ModelSelection {
-            provider_id: target.provider_id,
-            provider: target.provider_kind,
-            model_id: target.model_id.clone(),
-        };
-        let Ok(provider_id) = self.request_provider_for(&model, cx) else {
+        // The answer stays on screen if the provider is unclear. Whether the chat of this run may
+        // go to a hosted card is up to the engine, because another chat can be open here.
+        if let Some(message) = self.state.loading_message(NOTHING_SENT) {
+            self.ask_for_provider(message, cx);
             return;
-        };
-        target.provider_id = provider_id;
+        }
+        match self.state.request_provider_id(
+            target.provider_id,
+            target.provider_kind,
+            &target.model_id,
+        ) {
+            Ok(id) => target.provider_id = id,
+            Err(err) => {
+                self.ask_for_provider(format!("{}: {err}", target.model_id), cx);
+                return;
+            }
+        }
         if !bypass_budget_confirm
             && self.arena_send_needs_budget_confirm(std::slice::from_ref(&target))
         {
@@ -8722,12 +8729,54 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
-        self.emit_command(AppCommand::RetryArenaColumn {
-            window_id: self.state.window_id,
+        self.emit_arena_command(AppCommand::RetryArenaColumn {
             session_id,
             column_index,
             target,
+            may_leave_device: false,
         });
+        cx.notify();
+    }
+
+    /// Emits an Arena request and keeps it in case the engine asks about it.
+    fn emit_arena_command(&mut self, command: AppCommand) {
+        self.state.pending_arena_leave = None;
+        self.state.submitted_arena_command = Some(command.clone());
+        self.emit_command(command);
+    }
+
+    /// Sends the Arena request that was held because its chat ran locally.
+    pub(crate) fn confirm_arena_leaves_device(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.ensure_arena_composer_input(window, cx);
+        let is_current = self
+            .state
+            .active_arena_leave(&input.read(cx).value())
+            .is_some();
+        let Some(pending) = self.state.pending_arena_leave.take().filter(|_| is_current) else {
+            cx.notify();
+            return;
+        };
+        let mut command = pending.command;
+        match &mut command {
+            AppCommand::RunArenaFromConversation {
+                prompt,
+                may_leave_device,
+                ..
+            } => {
+                *may_leave_device = pending.columns;
+                self.state.submitted_arena_prompt = Some(prompt.clone());
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            AppCommand::RetryArenaColumn {
+                may_leave_device, ..
+            } => *may_leave_device = true,
+            _ => {}
+        }
+        self.emit_arena_command(command);
         cx.notify();
     }
 
@@ -8859,8 +8908,9 @@ impl ShaleRootView {
                 // not be the open one.
                 use_knowledge: self.state.knowledge_rag_enabled
                     && !self.state.knowledge_folders.is_empty(),
+                may_leave_device: Vec::new(),
             };
-            self.emit_command(run);
+            self.emit_arena_command(run);
         } else {
             self.emit_command(AppCommand::RunArena {
                 window_id: self.state.window_id,
@@ -9667,6 +9717,7 @@ impl Render for ShaleRootView {
                     || this.state.pending_over_budget_confirm
                     || this.state.pending_text_only_images_confirm
                     || this.state.pending_arena_over_budget_confirm
+                    || this.state.pending_arena_leave.is_some()
                     || this.state.active_pending_paid_command().is_some()
                     || this.state.pending_delete_message_id.is_some()
                     || this.state.creating_folder
