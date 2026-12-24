@@ -1536,7 +1536,7 @@ impl ShaleRootView {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(p.muted_foreground)
-                                        .child("Model Context Protocol (MCP) lets models call local stdio tools or remote HTTP APIs with your explicit approval before every call."),
+                                        .child("Model Context Protocol (MCP) lets models call local stdio tools or remote HTTP APIs. Each call asks for your approval unless you chose Always allow for that tool."),
                                 ),
                         ),
                 )
@@ -2335,7 +2335,7 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "MCP Servers",
-                "Connect local stdio or remote HTTP tool servers. Every tool call asks your permission before running.",
+                "Connect local stdio or remote HTTP tool servers. Each call asks for your approval unless you chose Always allow for that tool.",
                 p,
             ))
             .child(self.render_web_search_settings_card(cx))

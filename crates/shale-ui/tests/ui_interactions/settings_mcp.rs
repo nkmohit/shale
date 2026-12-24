@@ -295,6 +295,7 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
         let ext_in = view.read(cx).external_config_path_input().clone();
         ext_in.update(cx, |s, cx| s.set_value("/tmp/custom-mcp.json", window, cx));
         window.render_frame(cx);
+        scroll_settings_until_visible(window, "settings-mcp-import-custom-btn", cx);
         window.click("settings-mcp-import-custom-btn", cx);
 
         view.update(cx, |root, cx| {

@@ -357,11 +357,14 @@ async fn fetch_url_context_blocks_ssrf_targets_and_reports_to_requesting_window(
     wait_bootstrap(&mut rx).await;
 
     let window_id = WindowId::new();
-    for blocked in [
-        "http://127.0.0.1/admin",
-        "http://169.254.169.254/latest/meta-data/",
-        "file:///etc/passwd",
-        "https://user:pass@example.com/docs",
+    for (blocked, expected_label) in [
+        ("http://127.0.0.1/admin?sig=s3cr3t", "http://127.0.0.1"),
+        (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254",
+        ),
+        ("file:///etc/passwd", "Web page"),
+        ("https://user:pass@example.com/docs", "https://example.com"),
     ] {
         engine
             .send(AppCommand::FetchUrlContext {
@@ -371,13 +374,13 @@ async fn fetch_url_context_blocks_ssrf_targets_and_reports_to_requesting_window(
             .expect("send fetch url context");
         // The requesting window raises the warning toast from this event. A `Notification`
         // would be shown by every window, so the engine must not send one before it.
-        let (target, err) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        let (target, label, err) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
             CoreEvent::ContextAttachmentFailed {
                 window_id,
+                label,
                 error,
                 source_url: Some(u),
-                ..
-            } if u == blocked => Some((window_id, error)),
+            } if u == blocked => Some((window_id, label, error)),
             CoreEvent::Notification { title, .. } if title == "URL Context Error" => {
                 panic!("URL failure for {blocked} was broadcast to every window")
             }
@@ -385,6 +388,7 @@ async fn fetch_url_context_blocks_ssrf_targets_and_reports_to_requesting_window(
         })
         .await;
         assert_eq!(target, window_id);
+        assert_eq!(label, expected_label);
         assert!(!err.is_empty(), "expected non-empty error for {blocked}");
     }
 }

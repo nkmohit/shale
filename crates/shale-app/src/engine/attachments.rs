@@ -430,7 +430,8 @@ pub(super) async fn handle_fetch_url_context(
         Err(err) => {
             state.emit(CoreEvent::ContextAttachmentFailed {
                 window_id,
-                label: url.clone(),
+                // `source_url` stays complete: the UI matches it with its pending fetch.
+                label: shale_core::web_origin(&url).unwrap_or_else(|| "Web page".into()),
                 error: err,
                 source_url: Some(url),
             });
