@@ -14,6 +14,9 @@
 
 use markup5ever::data::{C1_REPLACEMENTS, NAMED_ENTITIES};
 
+/// How much of an unclosed tag is read again before checking whether to stop.
+const REREAD_PIECE_BYTES: usize = 64 * 1024;
+
 /// Longest entity name in the HTML standard, without `&` and `;`.
 const MAX_ENTITY_NAME_BYTES: usize = 31;
 
@@ -29,7 +32,7 @@ const MAX_FENCE_LEN: usize = 32;
 pub fn strip_html_to_text(html: &str) -> String {
     let mut extractor = HtmlTextExtractor::new(usize::MAX);
     extractor.push(html);
-    extractor.finish(false).0
+    extractor.finish(false, || false).0
 }
 
 /// Where the tokenizer is within an open tag. Needed to tell a `>` or `/` that belongs to an
@@ -283,7 +286,14 @@ impl HtmlTextExtractor {
     ///
     /// `input_truncated` says that the input was cut off rather than complete. A half-received
     /// tag is then dropped. In a complete document a `<` that never finds its `>` is text.
-    pub(crate) fn finish(mut self, input_truncated: bool) -> (String, bool) {
+    ///
+    /// `is_stopped` is asked between pieces of an unclosed tag, which can be most of the page.
+    /// Once it returns `true`, the rest is skipped.
+    pub(crate) fn finish(
+        mut self,
+        input_truncated: bool,
+        is_stopped: impl Fn() -> bool,
+    ) -> (String, bool) {
         if !input_truncated {
             if let State::Tag(_) = self.state
                 && self.buf.contains('>')
@@ -294,7 +304,13 @@ impl HtmlTextExtractor {
                 let swallowed = std::mem::take(&mut self.buf);
                 self.honor_quotes = false;
                 self.state = State::Text;
-                self.push(&swallowed);
+                let mut rest = swallowed.as_str();
+                while !rest.is_empty() && !self.sink.full && !is_stopped() {
+                    let (piece, after) =
+                        rest.split_at(rest.floor_char_boundary(REREAD_PIECE_BYTES));
+                    self.push(piece);
+                    rest = after;
+                }
             }
             match self.state {
                 State::Entity => self.end_entity(false),
@@ -397,6 +413,9 @@ impl TextSink {
 
     fn push_text(&mut self, text: &str) {
         for c in text.chars() {
+            if self.full {
+                return;
+            }
             self.push_char(c);
         }
     }
@@ -634,7 +653,7 @@ mod tests {
         for chunk in chars.chunks(chunk_chars) {
             extractor.push(&chunk.iter().collect::<String>());
         }
-        extractor.finish(false)
+        extractor.finish(false, || false)
     }
 
     #[test]
@@ -786,5 +805,28 @@ mod tests {
                 assert_eq!(text.len(), SIZE);
             }
         }
+    }
+
+    /// Stop must not wait until a page that never closes a quote has been read twice.
+    #[test]
+    fn unclosed_tag_is_not_read_to_the_end_after_stop() {
+        let page = format!("<a href=\"{}", "<p>word</p>".repeat(100_000));
+        let extract = |pieces_before_stop: usize| {
+            let mut extractor = HtmlTextExtractor::new(usize::MAX);
+            extractor.push(&page);
+            let checks = std::cell::Cell::new(0);
+            let (text, _) = extractor.finish(false, || {
+                checks.set(checks.get() + 1);
+                checks.get() > pieces_before_stop
+            });
+            text.matches("word").count()
+        };
+        assert_eq!(extract(usize::MAX), 100_000);
+        assert_eq!(extract(0), 0);
+        let after_one_piece = extract(1);
+        assert!(
+            (1..=REREAD_PIECE_BYTES / "<p>word</p>".len() + 1).contains(&after_one_piece),
+            "{after_one_piece}"
+        );
     }
 }

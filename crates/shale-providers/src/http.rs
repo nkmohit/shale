@@ -1154,6 +1154,26 @@ fn is_retryable_transport_error(err: &reqwest::Error, retry_connect_timeout: boo
     false
 }
 
+/// Which failed answers [`send_request_with_retries`] may follow with the same request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryRule {
+    /// Any status that may be temporary. The server may already have done the work.
+    Transient,
+    /// Only an answer which says that the request was not carried out: `429`, or `503` with
+    /// the time to come back. Gateways also send a plain `503`, `500`, `502`, or `504` after
+    /// they lost the answer to a request that did run.
+    NotCarriedOut,
+}
+
+impl RetryRule {
+    fn allows(self, status: u16, has_retry_after: bool) -> bool {
+        match self {
+            Self::Transient => is_transient_status(status),
+            Self::NotCarriedOut => status == 429 || (status == 503 && has_retry_after),
+        }
+    }
+}
+
 /// Returns a uniform pseudo-random value in `[0.0, 1.0)` for retry jitter.
 fn jitter_unit() -> f64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1330,6 +1350,29 @@ pub(crate) async fn send_request<F>(
 where
     F: Fn() -> HardenedRequest,
 {
+    send_request_with_retries(
+        make,
+        ctx,
+        cancel,
+        attempts,
+        header_timeout,
+        RetryRule::Transient,
+    )
+    .await
+}
+
+/// [`send_request`] with a choice of which answers are retried.
+async fn send_request_with_retries<F>(
+    make: F,
+    ctx: &ReqCtx<'_>,
+    cancel: &CancellationToken,
+    attempts: &mut u32,
+    header_timeout: Option<Duration>,
+    retry_rule: RetryRule,
+) -> Result<reqwest::Response, ProviderError>
+where
+    F: Fn() -> HardenedRequest,
+{
     loop {
         let send = make().send();
         let fut = async {
@@ -1354,7 +1397,8 @@ where
                     return Err(ProviderError::Network(format!("{}: {err}", ctx.label)));
                 }
                 Err(HttpSendError::Transport(err)) => {
-                    let retry = is_retryable_transport_error(&err, header_timeout.is_some())
+                    let retry = (retry_rule == RetryRule::Transient
+                        && is_retryable_transport_error(&err, header_timeout.is_some()))
                         .then(|| take_retry(attempts, None))
                         .flatten();
                     let err = from_reqwest(err, ctx.label, ctx.secret);
@@ -1392,7 +1436,7 @@ where
             retry_after = body_retry_delay(&body);
         }
 
-        if is_transient_status(status_code)
+        if retry_rule.allows(status_code, retry_after.is_some())
             && let Some(wait) = take_retry(attempts, retry_after)
         {
             drop(unread);
@@ -1432,6 +1476,22 @@ where
 {
     let cancel = CancellationToken::new();
     let resp = send_request(make, ctx, &cancel, &mut 0, None).await?;
+    parse_json_body(resp, ctx).await
+}
+
+/// Like [`get_json`], for requests that cost money each time they run: sends the request again
+/// only after an answer which says that it was not carried out.
+pub(crate) async fn get_json_billed<F>(
+    make: F,
+    ctx: &ReqCtx<'_>,
+) -> Result<serde_json::Value, ProviderError>
+where
+    F: Fn() -> HardenedRequest,
+{
+    let cancel = CancellationToken::new();
+    let resp =
+        send_request_with_retries(make, ctx, &cancel, &mut 0, None, RetryRule::NotCarriedOut)
+            .await?;
     parse_json_body(resp, ctx).await
 }
 

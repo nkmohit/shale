@@ -188,6 +188,7 @@ pub(super) async fn handle_save_preferences(
 ) -> bool {
     preferences.voice = state.chosen_voice_settings();
     preferences.sanitize();
+    state.keep_latest_web_search(&mut preferences);
     let listed_by_ui = preferences.always_allow_tools.clone();
     state.bind_always_allow_preferences(&mut preferences);
     let store = Arc::clone(&state.store);
@@ -206,7 +207,8 @@ pub(super) async fn handle_save_preferences(
     .and_then(|written| written.map_err(|err| err.to_string()));
     match result {
         Ok(embeddings_changed) => {
-            state.set_cached_preferences(&preferences);
+            // The user may have changed it again while this was being written.
+            state.cache_saved_preferences(&mut preferences);
             state.adopt_always_allow_preferences(&preferences);
             state.emit_preferences(preferences);
             state.reevaluate_monthly_spend_guardrail_from_cache();
@@ -221,6 +223,7 @@ pub(super) async fn handle_save_preferences(
         }
         Err(err) => {
             state.report_persistence_error("Failed to persist preferences", err);
+            state.keep_latest_web_search(&mut preferences);
             // Withdrawn grants must ask again even though they are still on disk.
             state.withdraw_unlisted_always_allow(&preferences);
             if preferences.always_allow_tools != listed_by_ui {
@@ -567,6 +570,15 @@ impl EngineState {
         }
     }
 
+    /// Replaces the web search settings in `preferences`, which may be older, with the ones in
+    /// effect. Each change takes effect before its save is queued, so without this an earlier
+    /// save that is still in line would turn web search on again after the user turned it off.
+    pub(super) fn keep_latest_web_search(&self, preferences: &mut AppPreferences) {
+        if let Ok(guard) = self.preferences.lock() {
+            preferences.web_search = guard.web_search.clone();
+        }
+    }
+
     /// How long a chat request may wait for response headers, from preferences.
     pub(super) fn response_header_timeout(&self) -> Duration {
         Duration::from_secs(u64::from(
@@ -574,10 +586,27 @@ impl EngineState {
         ))
     }
 
+    /// Replaces the cached preferences after `saved` was written, except for the web
+    /// search settings, which take their latest value from the cache.
+    ///
+    /// Both happen under one lock. Otherwise a change between them, such as turning web
+    /// search off, would be undone here and then also in the save that is waiting for it.
+    fn cache_saved_preferences(&self, saved: &mut AppPreferences) {
+        if let Ok(mut guard) = self.preferences.lock() {
+            saved.web_search = guard.web_search.clone();
+            *guard = saved.clone();
+        }
+        self.reset_monthly_alert_floor(saved);
+    }
+
     pub(super) fn set_cached_preferences(&self, prefs: &AppPreferences) {
         if let Ok(mut guard) = self.preferences.lock() {
             *guard = prefs.clone();
         }
+        self.reset_monthly_alert_floor(prefs);
+    }
+
+    fn reset_monthly_alert_floor(&self, prefs: &AppPreferences) {
         // Reset monthly alert floor if the user raised their budget above current spend,
         // so future crossings against the new budget fire cleanly.
         if let Some(spend) = self.cached_monthly_spend() {

@@ -13,7 +13,8 @@ use url::Url;
 use crate::error::ProviderError;
 use crate::html_text::strip_html_to_text;
 use crate::http::{
-    HardenedClient, HttpClientPool, ReqCtx, get_json, join_url, sensitive_header, validate_base_url,
+    HardenedClient, HttpClientPool, ReqCtx, get_json_billed, join_url, sensitive_header,
+    validate_base_url,
 };
 
 /// Results returned when the model does not ask for a specific number.
@@ -106,7 +107,10 @@ impl WebSearchClient {
         }
     }
 
-    /// Runs one search and returns at most `max_results` (capped at
+    /// Runs one search. Most backends charge for each one, so it is sent again only if the
+    /// service says that it did not run.
+    ///
+    /// Returns at most `max_results` (capped at
     /// [`MAX_WEB_SEARCH_RESULTS`]) HTTP(S) results.
     ///
     /// # Errors
@@ -138,7 +142,7 @@ impl WebSearchClient {
                         params.append_pair("count", &limit.to_string());
                     }
                 }
-                get_json(|| self.http.get(url.clone()).headers(headers.clone()), &ctx).await
+                get_json_billed(|| self.http.get(url.clone()).headers(headers.clone()), &ctx).await
             }
             WebSearchBackend::Tavily | WebSearchBackend::Kagi => {
                 let limit_field = if self.backend == WebSearchBackend::Tavily {
@@ -147,7 +151,7 @@ impl WebSearchClient {
                     "limit"
                 };
                 let body = json!({ "query": query, limit_field: limit });
-                get_json(
+                get_json_billed(
                     || {
                         self.http
                             .post(&endpoint)
@@ -361,6 +365,68 @@ mod tests {
                 let body: Value = serde_json::from_str(body).unwrap();
                 assert_eq!(body["query"], "rust ui");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn search_that_may_have_run_is_not_sent_again() {
+        for status in [500, 502, 503, 504, 529] {
+            let status = StatusCode::from_u16(status).unwrap();
+            for backend in [WebSearchBackend::Brave, WebSearchBackend::Tavily] {
+                let (url, seen) = mock_backend(status, json!({})).await;
+                client(backend, &url).search("q", 1).await.unwrap_err();
+                assert_eq!(seen.lock().unwrap().len(), 1, "{backend:?} {status}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn search_without_an_answer_is_not_sent_again() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                *counter.lock().unwrap() += 1;
+            }
+        });
+        client(WebSearchBackend::Brave, &url)
+            .search("q", 1)
+            .await
+            .unwrap_err();
+        assert_eq!(*requests.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn search_that_did_not_run_is_sent_again() {
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let requests = Arc::new(Mutex::new(0));
+            let counter = Arc::clone(&requests);
+            let app = Router::new().fallback(move || {
+                let mut requests = counter.lock().unwrap();
+                *requests += 1;
+                let reply = if *requests == 1 {
+                    (status, [("retry-after", "0")]).into_response()
+                } else {
+                    axum::Json(json!({})).into_response()
+                };
+                async move { reply }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+
+            client(WebSearchBackend::Brave, &url)
+                .search("q", 1)
+                .await
+                .unwrap();
+            assert_eq!(*requests.lock().unwrap(), 2, "{status}");
         }
     }
 

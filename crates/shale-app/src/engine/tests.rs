@@ -2513,6 +2513,106 @@ async fn grant_saved_without_its_transport_asks_again_once_and_says_why() {
     app.state.mcp.shutdown().await;
 }
 
+fn preferences_with_web_search(enabled: bool) -> AppPreferences {
+    let mut preferences = AppPreferences::default();
+    preferences.web_search.enabled = enabled;
+    preferences
+}
+
+#[tokio::test]
+async fn waiting_older_save_does_not_turn_web_search_on_again() {
+    let (state, mut event_rx) = test_engine_state();
+    state
+        .preferences_loaded
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Both saves have to wait until the lane is free.
+    let (free_tx, free_rx) = tokio::sync::oneshot::channel::<()>();
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = free_rx.await;
+    });
+    for enabled in [true, false] {
+        dispatch_from_main_window(
+            &state,
+            AppCommand::SavePreferences {
+                preferences: preferences_with_web_search(enabled),
+            },
+        );
+    }
+    assert!(!state.current_preferences().web_search.enabled);
+
+    free_tx.send(()).expect("free the lane");
+    let mut finished_saves = 0;
+    while finished_saves < 2 {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv())
+            .await
+            .expect("both saves finish")
+            .expect("engine is running");
+        if let CoreEvent::PreferencesLoaded { preferences } = event {
+            finished_saves += 1;
+            assert!(!preferences.web_search.enabled, "save {finished_saves}");
+            assert!(!state.current_preferences().web_search.enabled);
+            let stored = state
+                .store
+                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+                .expect("read preferences")
+                .expect("saved preferences");
+            assert!(!stored.web_search.enabled, "save {finished_saves}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_edit_of_web_search_is_saved_and_takes_effect() {
+    let (state, _event_rx) = test_engine_state();
+    for enabled in [true, false] {
+        let steps = [
+            preferences_with_web_search(!enabled),
+            preferences_with_web_search(enabled),
+        ];
+        super::preferences::handle_save_preference_changes(&state, &steps).await;
+        assert_eq!(state.current_preferences().web_search.enabled, enabled);
+        let stored = state
+            .store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            .expect("read preferences")
+            .expect("saved preferences");
+        assert_eq!(stored.web_search.enabled, enabled);
+    }
+}
+
+#[tokio::test]
+async fn save_in_progress_does_not_turn_web_search_on_again() {
+    let mut app = UnreliableStorage::new().await;
+    let from_ui = preferences_with_web_search(true);
+    app.state.apply_web_search_preference(&from_ui);
+    // Holding the write lock keeps the save from finishing in its first poll.
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let mut save = std::pin::pin!(handle_save_preferences(&app.state, from_ui));
+    tokio::select! {
+        biased;
+        _ = &mut save => unreachable!("the write lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    app.state
+        .apply_web_search_preference(&preferences_with_web_search(false));
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+    save.await;
+
+    assert!(!app.state.current_preferences().web_search.enabled);
+    let mut loaded = 0;
+    while let Ok(event) = app.event_rx.try_recv() {
+        if let CoreEvent::PreferencesLoaded { preferences } = event {
+            loaded += 1;
+            assert!(!preferences.web_search.enabled);
+        }
+    }
+    assert!(loaded > 0, "windows are told about the save");
+}
+
 #[tokio::test]
 async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_back() {
     let mut app = UnreliableStorage::new().await;

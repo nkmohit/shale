@@ -683,7 +683,8 @@ pub(super) fn saved_grant_fingerprint(binding: &Value) -> String {
 }
 
 /// Writes the pending withdrawals, plus `granted` as a key with its
-/// fingerprint, to the saved preferences. Returns the preferences on disk.
+/// fingerprint, to the saved preferences. Returns the preferences on disk, with
+/// the web search settings that are in effect.
 ///
 /// Must run on the preferences lane, like every change to the saved grants. A
 /// save that is in progress would otherwise adopt its older list afterwards and
@@ -697,7 +698,7 @@ async fn write_always_allow_change(
 ) -> Result<AppPreferences, String> {
     let withdrawals = state.saved_always_allow().unsaved_withdrawals;
     let store = Arc::clone(&state.store);
-    let preferences = tokio::task::spawn_blocking(move || {
+    let mut preferences = tokio::task::spawn_blocking(move || {
         let mut prefs = read_preferences(&store)?
             .map(|decoded| decoded.preferences)
             .unwrap_or_default();
@@ -722,6 +723,8 @@ async fn write_always_allow_change(
     if let Ok(mut saved) = state.saved_always_allow.lock() {
         *saved = SavedAlwaysAllow::from_preferences(&preferences);
     }
+    // A later change may still be waiting for its save.
+    state.keep_latest_web_search(&mut preferences);
     state.set_cached_preferences(&preferences);
     Ok(preferences)
 }

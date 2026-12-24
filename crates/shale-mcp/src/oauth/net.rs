@@ -17,7 +17,9 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use shale_net::{DnsPolicy, DnsProxyGuard, is_loopback_host, is_loopback_ip, is_private_ip};
+use shale_net::{
+    DnsPolicy, DnsProxyGuard, is_loopback_host, is_loopback_ip, is_on_own_network, is_private_ip,
+};
 
 use crate::error::{McpError, McpResult};
 use crate::http::{build_guarded_client, validate_endpoint_url};
@@ -45,7 +47,10 @@ impl NetworkReach {
     pub(crate) fn of_server(url: &Url, peer: Option<IpAddr>) -> Self {
         if is_loopback_host(url) {
             Self::Loopback
-        } else if ip_literal(url).or(peer).is_some_and(is_private_ip) {
+        } else if ip_literal(url)
+            .or(peer)
+            .is_some_and(|ip| is_private_ip(ip) || (!is_loopback_ip(ip) && is_on_own_network(ip)))
+        {
             Self::Private
         } else {
             Self::Public
@@ -56,7 +61,7 @@ impl NetworkReach {
         match self {
             Self::Loopback => true,
             Self::Private => !is_loopback_ip(ip),
-            Self::Public => !is_loopback_ip(ip) && !is_private_ip(ip),
+            Self::Public => DnsPolicy::PublicSite.allows(ip),
         }
     }
 
@@ -65,7 +70,7 @@ impl NetworkReach {
         if is_loopback_host(url) {
             DnsPolicy::LoopbackOnly
         } else if self == Self::Public {
-            DnsPolicy::PublicOnly
+            DnsPolicy::PublicSite
         } else {
             DnsPolicy::PrivateOrPublic
         }
