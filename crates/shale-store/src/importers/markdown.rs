@@ -603,5 +603,6 @@ pub(super) fn parse_markdown(
         } else {
             ParsedBody::Linear(messages)
         },
+        warnings: Vec::new(),
     }])
 }

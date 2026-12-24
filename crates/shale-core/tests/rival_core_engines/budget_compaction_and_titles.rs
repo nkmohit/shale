@@ -14,7 +14,7 @@ fn sample_attachment(kind: AttachmentKind, name: &str, size_bytes: u64) -> Attac
         },
         kind,
         size_bytes,
-        path: None,
+        path: Some(name.into()),
         data_base64: None,
     }
 }
