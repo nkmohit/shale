@@ -40,4 +40,5 @@ pub use theme::{
     shale_light_tokens, shale_strata_mark, tabular_mono_features,
 };
 pub use views::overlays::parse_highlighted_snippet;
+pub use views::startup_error::{StartupErrorAction, StartupErrorView};
 pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView, SidebarMetrics};
