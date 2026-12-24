@@ -67,7 +67,8 @@ pub use ids::{
 };
 pub use markdown::{
     ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
-    split_frozen_and_tail, split_markdown_blocks, split_rich_blocks, split_rich_frozen_and_tail,
+    split_finished_rich_blocks, split_frozen_and_tail, split_markdown_blocks, split_rich_blocks,
+    split_rich_frozen_and_tail,
 };
 pub use math::{
     AccentKind, MAX_MATH_DEPTH, MAX_MATH_INPUT_BYTES, MAX_MATH_TOKENS, MAX_MATRIX_CELLS, MathNode,

@@ -277,6 +277,13 @@ fn rich_blocks_unclosed_nested_math_ends_with_its_list_item() {
     let streaming = "- a\n    $$\n    x^2 +";
     assert_eq!(math_sources(streaming), [("x^2 +".to_owned(), false)]);
 
+    // A finished message gets no closing delimiter any more. Math at the top level is not affected.
+    let finished = split_finished_rich_blocks(streaming);
+    assert!(finished.iter().all(|b| matches!(b, RichBlock::Markdown(_))));
+    for doc in ["- a\n    $$\n    x^2\n    $$", "$$\nx^2 +"] {
+        assert_eq!(split_finished_rich_blocks(doc), split_rich_blocks(doc));
+    }
+
     // The item is over, so the delimiter cannot be closed any more and the text stays as written.
     for doc in [
         "- a\n    $$\n    x^2\n\n- b\n\nAfter.\n",
@@ -298,6 +305,7 @@ fn rich_blocks_prose_with_display_delimiters_never_opens_a_nested_block() {
         "- Shell\n    $$ is the PID\n\n    More about it",
         "1. Step\n\n    \\[Optional] Do this first\n\n2. Next step",
         "1. Step\n\n    \\[Optional] Do this first",
+        "1. Step\n    \\[\n    costs $5",
         "- Shell\n    $$ is the PID\n    ```sh\n    echo $$\n    ```\n",
     ];
     for doc in docs {
@@ -333,6 +341,8 @@ fn rich_blocks_inline_math_does_not_reach_into_the_next_list_item() {
         "- $$ is the PID\n- $$ again\n",
         "- a\n    $$ is the PID\n- b\n    $$ again\n",
         "> - \\[a] b\n> - c \\]\n",
+        "    > - $$ a\n    > - b $$\n",
+        "- $$ a\n    > ```\n    > $$\n",
     ];
     for doc in text {
         assert_eq!(find_math_spans(doc), [], "{doc:?}");
@@ -446,6 +456,7 @@ fn escape_math_fences_changes_only_delimiters_that_would_open_a_fence() {
             "- where $$\n  x\n  \\$\\$ and y",
         ),
         ("- a\n\n    - $$x +", "- a\n\n    - \\$\\$x +"),
+        ("a\n1.\n      - $$x", "a\n1.\n      - \\$\\$x"),
     ];
     for (input, expected) in cases {
         assert_eq!(escape_math_fences(input), expected, "input: {input:?}");

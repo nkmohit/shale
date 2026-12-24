@@ -701,16 +701,31 @@ impl RichBlock {
 /// block.
 ///
 /// Display math in a list item is a block only if its closing delimiter is inside the same item.
-/// Without one its lines stay list text. While the end of the item has not arrived, the math is
-/// an unclosed block as long as the text after the delimiter can still be a formula.
+/// Without one its lines stay list text. If `input` ends before the item does, the math is an
+/// unclosed block as long as the text after the delimiter can still be a formula. For a message
+/// that is complete, use [`split_finished_rich_blocks`].
 ///
 /// Unclosed display math at the top level and Mermaid fences remain classified as [`RichBlock::MathDisplay`]
 /// / [`RichBlock::Mermaid`] with `closed: false` so streaming renderers can show raw source
 /// safely until the closing delimiter arrives.
 #[must_use]
 pub fn split_rich_blocks(input: &str) -> Vec<RichBlock> {
+    split_blocks(input, false)
+}
+
+/// Like [`split_rich_blocks`], for a message that gets no more text.
+///
+/// Display math in a list item that is still unclosed at the end of `input` can no longer be
+/// closed, so its lines are list text.
+#[must_use]
+pub fn split_finished_rich_blocks(input: &str) -> Vec<RichBlock> {
+    split_blocks(input, true)
+}
+
+fn split_blocks(input: &str, is_finished: bool) -> Vec<RichBlock> {
     let lines = scan_lines(input);
-    parse_rich_blocks(input, &lines, &ListMathLayout::scan(input, &lines))
+    let list_math = ListMathLayout::scan(input, &lines, is_finished);
+    parse_rich_blocks(input, &lines, &list_math)
         .into_iter()
         .map(|pb| pb.block)
         .collect()
@@ -726,7 +741,7 @@ pub fn split_rich_frozen_and_tail(input: &str) -> (usize, &str) {
         return (0, input);
     }
     let lines = scan_lines(input);
-    let list_math = ListMathLayout::scan(input, &lines);
+    let list_math = ListMathLayout::scan(input, &lines, false);
     let parsed = parse_rich_blocks(input, &lines, &list_math);
     // Text from here on can still turn into display math.
     let undecided_start = list_math
@@ -962,8 +977,10 @@ fn read_display_math_body(
 
 /// What the lines after a multi-line display math opener in a list item say about it.
 enum NestedMath {
-    /// A block that ends on this line: closed there, or still open at the end of the input.
+    /// A block that is closed on this line.
     Block { last_idx: usize },
+    /// A block that is still open at the end of the input.
+    Unclosed,
     /// Text, because the item ended before the closing delimiter.
     ItemEnded,
     /// Text, because a line in the item cannot be part of the expression.
@@ -993,9 +1010,8 @@ fn check_nested_math(
 ) -> NestedMath {
     let is_input_end = |line: &LineSpan| line.end == input.len() && !line.has_newline;
     let mut has_body = !first_line_inner.is_empty();
-    let mut reads_like_prose = has_stray_delimiter(
+    let mut reads_like_prose = has_stray_dollar(
         first_line_inner,
-        delim,
         lines.get(open_idx).is_some_and(is_input_end),
     ) || (delim == DisplayMathDelim::Bracket
         && first_line_inner
@@ -1054,30 +1070,27 @@ fn check_nested_math(
                 decided(NestedMath::NotMath)
             };
         }
-        reads_like_prose |= seen_blank
-            || starts_other_block
-            || has_stray_delimiter(text, delim, is_input_end(line));
+        reads_like_prose |=
+            seen_blank || starts_other_block || has_stray_dollar(text, is_input_end(line));
         after_text = true;
     }
 
     if has_body && !reads_like_prose {
-        NestedMath::Block {
-            last_idx: lines.len() - 1,
-        }
+        NestedMath::Unclosed
     } else {
         NestedMath::Undecided
     }
 }
 
-/// Returns `true` if `text` has a single `$`, which has no place directly in a `$$` expression.
-/// At the end of the input it can be the first half of the closing delimiter.
-fn has_stray_delimiter(text: &str, delim: DisplayMathDelim, is_input_end: bool) -> bool {
+/// Returns `true` if `text` has a `$`, which has no place directly in a display expression. At the
+/// end of the input it can be the first half of the closing delimiter.
+fn has_stray_dollar(text: &str, is_input_end: bool) -> bool {
     let text = if is_input_end {
         text.strip_suffix('$').unwrap_or(text)
     } else {
         text
     };
-    delim == DisplayMathDelim::DoubleDollar && contains_unescaped_token(text, "$")
+    contains_unescaped_token(text, "$")
 }
 
 /// Position of a display math opener relative to the list item that contains it.
@@ -1249,7 +1262,7 @@ struct ListMathLayout {
 }
 
 impl ListMathLayout {
-    fn scan(input: &str, lines: &[LineSpan]) -> Self {
+    fn scan(input: &str, lines: &[LineSpan], is_finished: bool) -> Self {
         if !input.contains("$$") && !input.contains(r"\[") {
             return Self {
                 lines: Vec::new(),
@@ -1356,18 +1369,23 @@ impl ListMathLayout {
                             first_line_inner,
                         } => check_nested_math(input, lines, i, delim, first_line_inner, nesting),
                     };
+                    let block_end = match verdict {
+                        NestedMath::Block { last_idx } => Some(last_idx + 1),
+                        NestedMath::Unclosed if !is_finished => Some(lines.len()),
+                        _ => None,
+                    };
+                    if let Some(block_end) = block_end {
+                        kinds[i] = ListMathLine::NestedOpen(nesting);
+                        items.after_text = true;
+                        i = block_end;
+                        continue;
+                    }
                     match verdict {
-                        NestedMath::Block { last_idx } => {
-                            kinds[i] = ListMathLine::NestedOpen(nesting);
-                            items.after_text = true;
-                            i = last_idx + 1;
-                            continue;
-                        }
                         NestedMath::ItemEnded => {
                             has_unpaired_dollars = closes_dollars && indent <= 3;
                         }
-                        NestedMath::NotMath => {}
-                        NestedMath::Undecided => {
+                        NestedMath::Block { .. } | NestedMath::NotMath => {}
+                        NestedMath::Unclosed | NestedMath::Undecided => {
                             undecided_from.get_or_insert(i);
                         }
                     }
@@ -1926,6 +1944,9 @@ pub(crate) fn inline_math_limit(text: &str, start: usize, end: usize) -> Option<
 
     let first_line = lines.next().unwrap_or("");
     let mut opener = LineCursor::new(first_line.trim_end_matches(['\r', '\n']));
+    // The items and quotes around this text are not known here, so its own indentation counts as
+    // the edge of the innermost one.
+    opener.base = opener.column;
     let mut quote_depth = 0usize;
     while let Some((container, inner)) = opener.open(false) {
         quote_depth += usize::from(matches!(container, Container::Quote));
@@ -1935,7 +1956,6 @@ pub(crate) fn inline_math_limit(text: &str, start: usize, end: usize) -> Option<
     for line in lines {
         let mut cursor = LineCursor::new(line.trim_end_matches(['\r', '\n']));
         for _ in 0..quote_depth {
-            // Quotes in list items are indented, so the indentation of the marker is ignored.
             cursor.base = cursor.column;
             let Some(inner) = cursor.enter_quote() else {
                 break;
@@ -1945,6 +1965,7 @@ pub(crate) fn inline_math_limit(text: &str, start: usize, end: usize) -> Option<
         let ends_item = cursor.column < opener.column
             && list_marker_len(cursor.rest).is_some()
             && !cursor.rest.starts_with('+');
+        cursor.base = cursor.column;
         while let Some((_, inner)) = cursor.open(false) {
             cursor = inner;
         }
@@ -2011,20 +2032,27 @@ pub fn escape_math_fences(markdown: &str) -> Cow<'_, str> {
             after_text = false;
         }
 
-        let text = cursor.rest;
-        if text.is_empty() {
+        if cursor.rest.is_empty() {
             after_text = false;
             continue;
         }
         if cursor.indent() > 3 {
-            // Indented code, or more text of the paragraph above. A fence cannot start here.
-            continue;
-        }
-        if let Some((fence_char, fence_len, _)) = parse_fence_open(text) {
+            if !after_text {
+                // Indented code.
+                continue;
+            }
+            // More text of the paragraph above, even with a list or quote marker in front. The
+            // parser can see a container there instead, and escaping changes nothing for text.
+            cursor.base = cursor.column;
+            while let Some((_, inner)) = cursor.open(false) {
+                cursor = inner;
+            }
+        } else if let Some((fence_char, fence_len, _)) = parse_fence_open(cursor.rest) {
             fence = Some((fence_char, fence_len));
             after_text = false;
             continue;
         }
+        let text = cursor.rest;
         after_text = parse_atx_heading(text).is_none() && !is_thematic_break(text);
 
         let after_dollars = text.trim_start_matches('$');

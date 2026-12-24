@@ -177,8 +177,8 @@ impl Sample {
 }
 
 /// Texts that [`render_rich_message_body`] shows for `content`, in order.
-pub(super) fn message_parts(content: &str) -> Vec<RichPart> {
-    let blocks = split_rich_blocks(content);
+pub(super) fn message_parts(content: &str, is_streaming: bool) -> Vec<RichPart> {
+    let blocks = split_message_blocks(content, is_streaming);
     let (_, _, rendered) = analyze_rich_blocks(content, &blocks, render_inline_math_block);
     rich_message_parts(content, blocks, rendered)
 }
@@ -222,9 +222,9 @@ fn push_shown_card(card: &RichBlock, out: &mut Vec<(String, Shown)>) {
     }
 }
 
-fn shown_in_message(content: &str) -> Vec<(String, Shown)> {
+fn shown_in_message(content: &str, is_streaming: bool) -> Vec<(String, Shown)> {
     let mut out = Vec::new();
-    for part in message_parts(content) {
+    for part in message_parts(content, is_streaming) {
         match part {
             RichPart::Markdown(text) => push_shown_markdown(&text, &mut out),
             RichPart::Card(_, card) => push_shown_card(&card, &mut out),
@@ -234,10 +234,10 @@ fn shown_in_message(content: &str) -> Vec<(String, Shown)> {
 }
 
 /// What the in-chat find view shows for the blocks without a match.
-fn shown_in_find(content: &str) -> Vec<(String, Shown)> {
+fn shown_in_find(content: &str, is_streaming: bool) -> Vec<(String, Shown)> {
     let mut out = Vec::new();
     let mut dedenter = ListTextDedenter::for_single_blocks();
-    for block in split_rich_blocks(content) {
+    for block in split_message_blocks(content, is_streaming) {
         let markdown = dedenter.dedent(content, &block, block.as_str(content));
         if let RichBlock::Markdown(block) = &block {
             push_shown_markdown(&find_view_markdown(block, &markdown), &mut out);
@@ -307,7 +307,7 @@ fn mixed_content_shows_every_word_once_and_in_its_style() {
     let samples = Sample::all();
     let mut failures = Vec::new();
     for sample in &samples {
-        let shown = shown_in_message(&sample.source);
+        let shown = shown_in_message(&sample.source, false);
         let mut result = check_complete(sample, &shown);
         // Delimiters, fences and quote markers are syntax and must not be visible.
         let stray = shown.iter().find(|(text, seen)| {
@@ -331,7 +331,7 @@ fn mixed_content_keeps_its_style_in_the_find_view() {
     let samples = Sample::all();
     let mut failures = Vec::new();
     for sample in &samples {
-        if let Err(error) = check_complete(sample, &shown_in_find(&sample.source)) {
+        if let Err(error) = check_complete(sample, &shown_in_find(&sample.source, false)) {
             failures.push(format!("{}: {error}\n{:?}", sample.name, sample.source));
         }
     }
@@ -353,7 +353,7 @@ fn mixed_content_loses_nothing_while_streaming() {
                 .iter()
                 .take_while(|(word, _)| source.contains(word.as_str()));
             let words: Vec<&str> = arrived.clone().map(|(word, _)| word.as_str()).collect();
-            let shown = shown_in_message(source);
+            let shown = shown_in_message(source, true);
             let mut result = locate_words(&words, &shown).and_then(|found| {
                 for ((word, style), (text, seen)) in arrived.zip(found) {
                     let is_right = match style {
@@ -430,8 +430,8 @@ fn text_delimiter_samples() -> impl Iterator<Item = Sample> {
 fn delimiters_without_a_block_stay_text() {
     for sample in text_delimiter_samples() {
         for shown in [
-            shown_in_message(&sample.source),
-            shown_in_find(&sample.source),
+            shown_in_message(&sample.source, false),
+            shown_in_find(&sample.source, false),
         ] {
             if let Err(error) = check_complete(&sample, &shown) {
                 panic!("{error}\n{:?}\n{shown:?}", sample.source);
@@ -451,10 +451,16 @@ fn delimiters_without_a_block_hide_nothing_while_streaming() {
                 .map(|(word, _)| word.as_str())
                 .take_while(|word| source.contains(word))
                 .collect();
-            for shown in [shown_in_message(source), shown_in_find(source)] {
-                let is_right = locate_words(&words, &shown)
-                    .is_ok_and(|found| found.iter().all(|(_, seen)| *seen != Shown::Code));
-                assert!(is_right, "{words:?} in {source:?}, but shown is {shown:?}");
+            // The message can also stop here.
+            for is_streaming in [true, false] {
+                for shown in [
+                    shown_in_message(source, is_streaming),
+                    shown_in_find(source, is_streaming),
+                ] {
+                    let is_right = locate_words(&words, &shown)
+                        .is_ok_and(|found| found.iter().all(|(_, seen)| *seen != Shown::Code));
+                    assert!(is_right, "{words:?} in {source:?}, but shown is {shown:?}");
+                }
             }
         }
     }

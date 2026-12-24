@@ -21,7 +21,6 @@ use gpui_kit::{
 };
 use shale_core::markdown::{
     ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
-    split_rich_blocks,
 };
 use shale_core::{
     AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
@@ -40,7 +39,7 @@ use crate::theme::{
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
-use crate::views::rich_blocks::uuid_element_key;
+use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
 /// Estimates the inner width available to full-width Mermaid cards inside
@@ -2669,7 +2668,7 @@ fn render_highlighted_message_body(
     let mono = cx.theme().mono_font_family.clone();
     let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height);
     let bq_style = build_blockquote_style(p);
-    let blocks = split_rich_blocks(content);
+    let blocks = split_message_blocks(content, is_streaming);
 
     // Verify every match falls inside at least one parsed block; otherwise fall back
     // to highlighting the full message string so no counted occurrence is ever dropped.

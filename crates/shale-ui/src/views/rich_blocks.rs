@@ -23,7 +23,8 @@ use gpui_kit::{
 };
 use shale_core::MessageId;
 use shale_core::markdown::{
-    ListTextDedenter, MarkdownBlockKind, RichBlock, escape_math_fences, split_rich_blocks,
+    ListTextDedenter, MarkdownBlockKind, RichBlock, escape_math_fences, split_finished_rich_blocks,
+    split_rich_blocks,
 };
 use shale_core::math::{
     AccentKind, MathNode, MathSpace, MathStyle, MatrixStyle, ParsedMath, find_math_spans,
@@ -527,6 +528,15 @@ fn analyze_rich_blocks(
     (has_rich_card, has_inline_math, inline_math_rendered)
 }
 
+/// Splits a message into blocks. Only a streaming message can still close a formula in a list.
+pub(super) fn split_message_blocks(content: &str, is_streaming: bool) -> Vec<RichBlock> {
+    if is_streaming {
+        split_rich_blocks(content)
+    } else {
+        split_finished_rich_blocks(content)
+    }
+}
+
 /// One piece of a rich message body, in display order.
 #[derive(Debug)]
 enum RichPart {
@@ -618,7 +628,7 @@ pub(crate) fn render_rich_message_body(
     }
 
     let raw_content = content.as_str();
-    let blocks = split_rich_blocks(raw_content);
+    let blocks = split_message_blocks(raw_content, is_streaming);
 
     let (has_rich_card, has_inline_math, inline_math_rendered) =
         analyze_rich_blocks(raw_content, &blocks, cached_inline_math_block);
@@ -2143,7 +2153,7 @@ mod tests {
     }
 
     fn markdown_after_first_card(content: &str) -> String {
-        let mut parts = message_parts(content).into_iter();
+        let mut parts = message_parts(content, false).into_iter();
         parts
             .by_ref()
             .find(|part| matches!(part, RichPart::Card(..)))
