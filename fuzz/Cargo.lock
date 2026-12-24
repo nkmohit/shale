@@ -1329,6 +1329,7 @@ name = "shale-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "serde_json",
  "shale-core",
  "shale-mcp",
  "shale-providers",
