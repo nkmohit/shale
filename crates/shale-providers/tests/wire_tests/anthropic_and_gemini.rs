@@ -763,6 +763,85 @@ async fn anthropic_cache_write_and_opus_4_8_coalesced_cost_billing() {
     assert!((cost - 4.35).abs() < 1e-9, "expected $4.35, got {cost}");
 }
 
+/// Anthropic rejects an image over its limit, or one whose `media_type` does not match
+/// the bytes, and replays make either failure permanent for the conversation.
+#[tokio::test]
+async fn anthropic_image_blocks_respect_size_limit_and_carry_the_sniffed_media_type() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use shale_core::ids::AttachmentId;
+    use shale_core::tree::{Attachment, AttachmentKind};
+
+    let limit = shale_providers::image_limits(ProviderKind::Anthropic).max_bytes;
+    // The documented limit is 10 MB for the base64 text, not for the decoded bytes.
+    assert_eq!(limit.div_ceil(3) * 4, 10_000_000);
+
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let app = Router::new()
+        .route(
+            "/v1/messages",
+            post(move |body: String| {
+                let captured_srv = Arc::clone(&captured_srv);
+                async move {
+                    let parsed = serde_json::from_str(&body).expect("valid json");
+                    captured_srv.lock().await.push(parsed);
+                    sse_response(vec![Bytes::from(
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    )])
+                }
+            }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let base = spawn_mock(app).await;
+    let anthropic = build_provider(
+        &provider_cfg(ProviderKind::Anthropic, format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-test")),
+    )
+    .expect("build anthropic");
+
+    for (size, accepted) in [(limit, true), (limit + 1, false)] {
+        let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        webp.resize(size, 0);
+        let mut user = Message::user(ConversationId::new(), None, "describe");
+        user.attachments.push(Attachment {
+            id: AttachmentId::new(),
+            name: "photo.jpg".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            kind: AttachmentKind::Image,
+            size_bytes: size as u64,
+            path: None,
+            data_base64: Some(STANDARD.encode(&webp)),
+        });
+        let result = anthropic
+            .stream_chat(
+                ChatRequest::new("claude-sonnet-4-5", vec![user], ModelParams::default()),
+                CancellationToken::new(),
+            )
+            .await;
+        match result {
+            Ok(mut stream) => {
+                assert!(accepted, "{size} bytes must be rejected before sending");
+                while stream.next().await.is_some() {}
+            }
+            Err(ProviderError::InvalidConfig(message)) => {
+                assert!(!accepted, "{size} bytes must be accepted: {message}");
+                assert!(message.contains("7.5 MB limit for Anthropic"), "{message}");
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    let requests = captured.lock().await;
+    assert_eq!(requests.len(), 1);
+    let source = &requests[0]["messages"][0]["content"][0]["source"];
+    assert_eq!(source["media_type"], "image/webp");
+    let sent = STANDARD
+        .decode(source["data"].as_str().expect("image data"))
+        .expect("valid base64");
+    assert!(sent.len() <= limit);
+}
+
 /// Every JSON pointer in `value` that carries an ephemeral `cache_control` marker.
 fn cache_breakpoints(value: &Value) -> Vec<String> {
     fn walk(value: &Value, path: &str, found: &mut Vec<String>) {

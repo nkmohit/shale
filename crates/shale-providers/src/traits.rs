@@ -35,8 +35,9 @@ pub enum FinishReason {
     Length,
     /// The model requested one or more tool calls.
     ToolCalls,
-    /// Output blocked by a provider safety/content filter.
-    ContentFilter,
+    /// Output blocked by a provider safety/content filter, or refused by the
+    /// model. Holds the provider's own reason, such as `SAFETY` or `refusal`.
+    ContentFilter(String),
     /// Any other provider-specific reason.
     Other(String),
 }
@@ -52,7 +53,7 @@ pub(crate) fn finish_reason_for_turn(
 ) -> FinishReason {
     match reported {
         Some(FinishReason::Length) => FinishReason::Length,
-        Some(FinishReason::ContentFilter) => FinishReason::ContentFilter,
+        Some(FinishReason::ContentFilter(reason)) => FinishReason::ContentFilter(reason),
         _ if saw_tool_calls => FinishReason::ToolCalls,
         Some(other) => other,
         None => FinishReason::Stop,
@@ -63,12 +64,15 @@ impl FinishReason {
     /// Maps an OpenAI-style `finish_reason` string.
     #[must_use]
     pub fn from_openai(reason: &str) -> Self {
-        match reason {
-            "stop" | "end_turn" | "eos" => Self::Stop,
+        // Compatible servers differ in case and in their names for a natural end.
+        // An unknown name is shown to the user as an early stop. `complete` is Cohere's
+        // name for a normal end (https://docs.cohere.com/reference/chat).
+        match reason.to_ascii_lowercase().as_str() {
+            "stop" | "end_turn" | "eos" | "eos_token" | "stop_sequence" | "complete" => Self::Stop,
             "length" | "max_tokens" | "model_context_window_exceeded" => Self::Length,
             "tool_calls" | "function_call" | "tool_use" => Self::ToolCalls,
-            "content_filter" | "safety" | "refusal" => Self::ContentFilter,
-            other => Self::Other(other.to_owned()),
+            "content_filter" | "safety" | "refusal" => Self::ContentFilter(reason.to_owned()),
+            _ => Self::Other(reason.to_owned()),
         }
     }
 }
@@ -286,4 +290,26 @@ pub trait LlmProvider: Send + Sync {
     /// when it is unreachable, and `Err` for actionable failures such as
     /// rejected credentials.
     async fn health_check(&self) -> Result<bool, ProviderError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_finish_reasons_keep_the_provider_wording_and_accept_natural_end_synonyms() {
+        for natural in ["stop", "STOP", "eos_token", "stop_sequence", "COMPLETE"] {
+            assert_eq!(FinishReason::from_openai(natural), FinishReason::Stop);
+        }
+        for blocked in ["content_filter", "SAFETY", "refusal"] {
+            assert_eq!(
+                FinishReason::from_openai(blocked),
+                FinishReason::ContentFilter(blocked.into())
+            );
+        }
+        assert_eq!(
+            FinishReason::from_openai("Insufficient_Resource"),
+            FinishReason::Other("Insufficient_Resource".into())
+        );
+    }
 }

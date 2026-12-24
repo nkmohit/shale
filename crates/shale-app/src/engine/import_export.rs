@@ -25,6 +25,7 @@ use shale_store::{
 use super::image_metadata::clean_base64_image;
 use super::mcp::prune_saved_always_allow_for_server;
 use super::scheduler::BackgroundTaskCancel;
+use super::secret_upgrade::SessionOnly;
 use super::*;
 
 pub(super) async fn handle_export_conversation(
@@ -537,6 +538,22 @@ struct StoredExternalConfig {
     providers_imported: usize,
     /// Name servers, providers and keys, but never contain a secret value.
     warnings: Vec<String>,
+    /// Keychain accounts of the imported provider keys.
+    key_accounts: Vec<String>,
+}
+
+impl StoredExternalConfig {
+    /// Returns `true` if an imported secret is held in memory only. Ask after the
+    /// whole import: a keyring created for a later secret also saves earlier ones.
+    fn has_session_only_secrets(&self, store: &Store, secrets: &dyn SecretStore) -> bool {
+        self.added_servers
+            .iter()
+            .any(|server| store.mcp_server_has_session_only_secret(server))
+            || self
+                .key_accounts
+                .iter()
+                .any(|account| secrets.is_session_only(account))
+    }
 }
 
 /// What an import can tell about the key in one keychain account.
@@ -606,7 +623,7 @@ fn import_provider_model(
     existing: &mut Vec<ProviderConfig>,
     model: &ImportedProviderModel,
     reported_accounts: &mut Vec<String>,
-    warnings: &mut Vec<String>,
+    stored: &mut StoredExternalConfig,
 ) -> shale_store::StoreResult<()> {
     let mut config = model
         .to_provider_config()
@@ -632,7 +649,7 @@ fn import_provider_model(
                 && config.kind.requires_api_key()
                 && !is_endpoint_keychain_account(&config.keychain_account)
             {
-                warnings.push(format!(
+                stored.warnings.push(format!(
                     "Model `{}`: imported without an API key, because the stored key may belong to another base URL; enter one in Shale settings",
                     model.title
                 ));
@@ -648,13 +665,17 @@ fn import_provider_model(
         return Ok(());
     };
     let problem = match stored_key {
-        StoredKey::Missing => secrets.set(&config.keychain_account, api_key).err().map(|err| {
-            format!(
+        StoredKey::Missing => match secrets.set(&config.keychain_account, api_key) {
+            Ok(()) => {
+                stored.key_accounts.push(config.keychain_account.clone());
+                None
+            }
+            Err(err) => Some(format!(
                 "Model `{}`: its API key could not be saved ({err}); enter it in Shale settings",
                 model.title
-            )
-        }),
-        StoredKey::Present(stored) if stored.expose().trim() == api_key.expose() => None,
+            )),
+        },
+        StoredKey::Present(key) if key.expose().trim() == api_key.expose() => None,
         StoredKey::Present(_) => Some(format!(
             "Provider `{}`: kept the API key stored in Shale; the file has a different one for `{}`, enter it in Shale settings if you want to use it",
             config.display_name, model.title
@@ -667,7 +688,7 @@ fn import_provider_model(
     if let Some(problem) = problem
         && !reported_accounts.contains(&config.keychain_account)
     {
-        warnings.push(problem);
+        stored.warnings.push(problem);
         reported_accounts.push(config.keychain_account);
     }
     Ok(())
@@ -736,7 +757,7 @@ fn store_external_config(
             &mut existing,
             model,
             &mut reported_accounts,
-            &mut stored.warnings,
+            &mut stored,
         ) {
             Ok(()) => stored.providers_imported += 1,
             Err(err) => stored
@@ -746,6 +767,9 @@ fn store_external_config(
     }
     stored
 }
+
+/// Most import warnings listed in the notification.
+const MAX_LISTED_IMPORT_WARNINGS: usize = 8;
 
 pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
     let store = Arc::clone(&state.store);
@@ -786,18 +810,23 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
 
         let source_app = imported.source.display_name().to_owned();
         let stored = store_external_config(&store, secrets.as_ref(), imported);
-        Ok::<_, shale_store::StoreError>((source_app, stored))
+        let session_only = stored
+            .has_session_only_secrets(&store, secrets.as_ref())
+            .then(|| SessionOnly::cause(secrets.as_ref()).notice());
+        Ok::<_, shale_store::StoreError>((source_app, stored, session_only))
     })
     .await;
+    state.refresh_session_only_keys();
 
     match res {
-        Ok(Ok((source_app, stored))) => {
+        Ok(Ok((source_app, stored, session_only))) => {
             let StoredExternalConfig {
                 added_servers,
                 renamed_servers,
                 unchanged_servers,
                 providers_imported,
                 warnings,
+                key_accounts: _,
             } = stored;
             let mcp_servers_imported = added_servers.len();
             for srv in added_servers {
@@ -847,16 +876,26 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                     " Existing servers were not replaced; added {renames}. Imported servers do not reuse stored secrets or tool approvals."
                 ));
             }
-            // Listed in full: the log goes to stdout, which most users never see.
-            for warning in &warnings {
+            if let Some(notice) = session_only {
+                message.push(' ');
+                message.push_str(notice);
+            }
+            // Bounded, so that a large config cannot make the notification taller than the
+            // window. The log has all of them.
+            for warning in warnings.iter().take(MAX_LISTED_IMPORT_WARNINGS) {
                 message.push('\n');
                 message.push_str(warning);
             }
-            let level = if warnings.is_empty() && renamed_servers.is_empty() {
-                NotificationLevel::Success
-            } else {
-                NotificationLevel::Warning
-            };
+            let hidden = warnings.len().saturating_sub(MAX_LISTED_IMPORT_WARNINGS);
+            if hidden > 0 {
+                message.push_str(&format!("\nand {hidden} more"));
+            }
+            let level =
+                if warnings.is_empty() && renamed_servers.is_empty() && session_only.is_none() {
+                    NotificationLevel::Success
+                } else {
+                    NotificationLevel::Warning
+                };
             state.notify(level, format!("Imported {source_app} Config"), message);
         }
         Ok(Err(err)) => {

@@ -32,6 +32,7 @@ pub(super) async fn handle_select_conversation(
             selection_seq,
             pre_load_terminal_seq,
         );
+        emit_composer_draft(state, conversation_id).await;
         return;
     }
 
@@ -49,6 +50,7 @@ pub(super) async fn handle_select_conversation(
                 selection_seq,
                 pre_load_terminal_seq,
             );
+            emit_composer_draft(state, conversation_id).await;
         }
         Ok(Err(shale_store::StoreError::NotFound { .. }))
             if state.is_conversation_deleted(conversation_id) => {}
@@ -65,7 +67,43 @@ pub(super) async fn handle_select_conversation(
     }
 }
 
-pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: Conversation) {
+/// Offers the draft stored with a conversation to the window that just selected it. The window
+/// answers with `ClearComposerDraft` once its composer holds the text.
+async fn emit_composer_draft(state: &Arc<EngineState>, conversation_id: ConversationId) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.composer_draft(conversation_id)).await {
+        Ok(Ok(Some(text))) => state.emit(CoreEvent::ComposerDraftLoaded {
+            conversation_id,
+            text,
+        }),
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => state.notify(
+            NotificationLevel::Error,
+            "Draft Not Loaded",
+            format!("Could not load the unsent draft: {err}"),
+        ),
+        Err(err) => tracing::error!(error = %err, "composer_draft panicked"),
+    }
+}
+
+pub(super) async fn handle_clear_composer_draft(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.clear_composer_draft(conversation_id)).await {
+        // The text is in the composer. At worst it is offered again next time.
+        Ok(Err(err)) => tracing::warn!(error = %err, "could not clear a stored composer draft"),
+        Err(err) => tracing::error!(error = %err, "clear_composer_draft panicked"),
+        Ok(Ok(_)) => {}
+    }
+}
+
+pub(super) async fn handle_create_conversation(
+    state: &Arc<EngineState>,
+    conv: Conversation,
+    request_id: Option<u64>,
+) {
     let epoch = state.tree_cache_epoch();
     let store = Arc::clone(&state.store);
     let conv_id = conv.id;
@@ -74,19 +112,25 @@ pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: C
         Ok(Ok(())) => {
             let tree = ConversationTree::new(conv);
             state.cache_tree_if_fresh(tree.clone(), epoch);
-            state.emit(CoreEvent::ConversationLoaded {
+            state.emit(CoreEvent::ConversationCreated {
+                request_id,
                 tree: Box::new(tree),
             });
             state.emit_conversation_summary_updated(conv_id).await;
         }
         Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Create Failed",
-                format!("Could not create conversation: {err}"),
-            );
+            state.emit(CoreEvent::ConversationCreateFailed {
+                request_id,
+                error: format!("Could not create conversation: {err}"),
+            });
         }
-        Err(err) => tracing::error!(error = %err, "create conversation panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "create conversation panicked");
+            state.emit(CoreEvent::ConversationCreateFailed {
+                request_id,
+                error: "Could not create conversation: worker task failed.".to_owned(),
+            });
+        }
     }
 }
 
@@ -141,14 +185,15 @@ pub(super) async fn handle_delete_conversation(
 
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
-        store.delete_conversation_returning_usage(conversation_id)
+        let deleted = store.delete_conversation(conversation_id)?;
+        let _ = store.shrink_memory();
+        Ok::<_, shale_store::StoreError>(deleted)
     })
     .await
     {
-        Ok(Ok((_deleted, removed_usage))) => {
+        Ok(Ok(_deleted)) => {
             state.invalidate_cached_tree(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
-            state.remove_incremental_cost(&removed_usage).await;
         }
         Ok(Err(err)) => {
             state.clear_conversation_deleted(conversation_id);
@@ -162,6 +207,29 @@ pub(super) async fn handle_delete_conversation(
             state.clear_conversation_deleted(conversation_id);
             tracing::error!(error = %err, "delete task panicked");
         }
+    }
+}
+
+pub(super) async fn handle_count_conversation_branches(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.count_conversation_branches(conversation_id))
+        .await
+    {
+        Ok(Ok(branch_count)) => state.emit(CoreEvent::ConversationBranchesCounted {
+            conversation_id,
+            branch_count,
+        }),
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Branch Count Failed",
+                format!("Could not count the branches of this conversation: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "count conversation branches panicked"),
     }
 }
 
@@ -265,10 +333,11 @@ async fn activate_branch<F>(
     let stamp = state.tree_cache_stamp(conversation_id);
 
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     match tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => task_state.load_tree_blocking(conversation_id)?,
         };
         let leaf = select_leaf(&mut tree)?;
         store.set_active_leaf(conversation_id, Some(leaf))?;
@@ -288,6 +357,89 @@ async fn activate_branch<F>(
             state.notify(NotificationLevel::Warning, failure_title, format!("{err}"));
         }
         Err(err) => tracing::error!(error = %err, "activate_branch panicked"),
+    }
+}
+
+/// Shows `message_id`, activating the branch that contains it if it is not on the active path.
+///
+/// A live stream keeps running, and the tree cache is kept in step with it in the same way as
+/// in [`activate_branch`]. Unlike a branch switch, this gives way to a newer selection.
+pub(super) async fn handle_reveal_message(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    selection_seq: u64,
+) {
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
+    // Takes the persist lock itself, so it must run before that lock is held below.
+    state.flush_dirty_active_streams().await;
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
+
+    let pre_load_terminal_seq = state.current_terminal_seq();
+    let cached = state.cached_tree_clone(conversation_id);
+    let loads_from_store = cached.is_none();
+    let _persist_guard = match state.active_stream_persist_lock(conversation_id) {
+        Some(persist_lock) if loads_from_store => Some(persist_lock.lock_owned().await),
+        _ => None,
+    };
+    // Captured under the persist lock, for the reason given in `activate_branch`.
+    let stamp = state.tree_cache_stamp(conversation_id);
+
+    let task_state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => task_state.load_tree_blocking(conversation_id)?,
+        };
+        let on_active_path = tree
+            .current_active_path()
+            .iter()
+            .any(|msg| msg.id == message_id);
+        let new_leaf = if on_active_path {
+            None
+        } else {
+            let leaf = tree.switch_to_branch(message_id)?;
+            task_state
+                .store
+                .set_active_leaf(conversation_id, Some(leaf))?;
+            Some(leaf)
+        };
+        Ok::<_, shale_store::StoreError>((tree, new_leaf))
+    })
+    .await
+    {
+        Ok(Ok((tree, new_leaf))) => {
+            if loads_from_store {
+                state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+            } else if let Some(leaf) = new_leaf {
+                state.set_cached_active_branch(conversation_id, leaf);
+            }
+            if new_leaf.is_some() {
+                state.emit(CoreEvent::ConversationUpdated {
+                    conversation: tree.conversation().clone(),
+                });
+            }
+            state.overlay_and_emit_selected_conversation(
+                tree,
+                conversation_id,
+                selection_seq,
+                pre_load_terminal_seq,
+            );
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Could Not Show Message",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "reveal_message panicked"),
     }
 }
 

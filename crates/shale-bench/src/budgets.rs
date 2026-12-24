@@ -220,6 +220,33 @@ impl Default for CiBudgets {
     }
 }
 
+/// Default maximum post-warmup RSS growth in MiB for `shale-bench soak`.
+pub const DEFAULT_SOAK_MAX_RSS_GROWTH_MIB: f64 = 15.0;
+/// Default maximum post-warmup RSS growth percentage relative to warmup RSS.
+pub const DEFAULT_SOAK_MAX_RSS_GROWTH_PCT: f64 = 15.0;
+/// Default maximum SQLite WAL file size in MiB across sampled soak checkpoints.
+pub const DEFAULT_SOAK_MAX_WAL_MIB: f64 = 16.0;
+
+// Registry ceilings reuse the product's own caps, so a soak gate cannot drift from the
+// limit the application enforces.
+
+/// Maximum per-message citation entries cached by `ShaleUiState` during a soak run.
+pub const SOAK_MAX_UI_CITATIONS: usize = shale_ui::MAX_CACHED_MESSAGE_CITATIONS;
+/// Maximum finished-stream snapshots retained by the engine's stream registry.
+pub const SOAK_MAX_ENGINE_TERMINAL_SNAPSHOTS: usize = shale_app::MAX_TERMINAL_SNAPSHOTS;
+/// Maximum conversation trees retained by the engine's LRU tree cache.
+pub const SOAK_MAX_ENGINE_CACHED_TREES: usize = shale_app::MAX_CACHED_TREES;
+/// Maximum resolved provider clients: one per provider the engine soak configures.
+pub const SOAK_MAX_ENGINE_PROVIDER_CLIENTS: usize = 2;
+/// Maximum pooled HTTP client pairs. Both soak providers are loopback servers and share one.
+pub const SOAK_MAX_ENGINE_HTTP_CLIENTS: usize = 1;
+/// Maximum cached cost summaries: one per `CostPeriod` variant.
+pub const SOAK_MAX_ENGINE_COST_SUMMARIES: usize = 3;
+/// Maximum growth in live engine runtime tasks between the warmup anchor and the final
+/// sample. A 4-column Arena run can leave four idle keep-alive connections, each of which is
+/// one task; anything beyond that is a detached task that never finished.
+pub const SOAK_MAX_ENGINE_TASK_GROWTH: usize = 4;
+
 /// Hardware-dependent desktop targets evaluated via `shale-bench compare` / `ci --app-gates` on real GPU hosts.
 ///
 /// This struct is the single source of truth for Shale's headline desktop performance budgets

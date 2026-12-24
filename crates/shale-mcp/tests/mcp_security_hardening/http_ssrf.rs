@@ -316,7 +316,7 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
         );
     }
 
-    // ValidatingDnsResolver directly allows loopback when `loopback_only = true`
+    // ValidatingDnsResolver allows loopback under `DnsPolicy::LoopbackOnly`
     // and connects cleanly to a local server via `http://localhost:<port>/mcp`.
     let app = Router::new().route(
         "/mcp",
@@ -357,7 +357,8 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
 
     // Ensure ValidatingDnsResolver rejects empty address lists as well.
     let (empty_resolver, _) = StaticResolver::new(vec![]);
-    let _ = ValidatingDnsResolver::with_resolver(empty_resolver.clone(), false);
+    let _ =
+        ValidatingDnsResolver::with_resolver(empty_resolver.clone(), DnsPolicy::PrivateOrPublic);
     let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport = HttpTransport::new_with_resolver(
         "https://empty.example.com/mcp",
@@ -367,6 +368,41 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
     )
     .unwrap();
     assert!(transport.request(1, "ping", None).await.is_err());
+}
+
+/// A remote `https://` name must not reach a service on this machine, and a
+/// loopback name must not leave it, matching the provider clients (issue #422).
+#[tokio::test]
+async fn https_names_cannot_rebind_across_the_loopback_boundary() {
+    for (url, ip) in [
+        ("https://rebind.example.com/mcp", "127.0.0.1"),
+        ("https://rebind.example.com/mcp", "::1"),
+        ("https://rebind.example.com/mcp", "::ffff:127.0.0.1"),
+        ("https://localhost/mcp", "192.168.1.50"),
+        ("https://dev.localhost/mcp", "93.184.216.34"),
+    ] {
+        let (resolver, calls) = StaticResolver::new(vec![ip.parse().unwrap()]);
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        // The proxied path surfaces the resolver's own message, and nothing
+        // listens on the proxy port, so only the policy can produce it.
+        let transport = HttpTransport::new_with_resolver_and_proxy(
+            url,
+            &BTreeMap::new(),
+            tx,
+            resolver,
+            "http://127.0.0.1:9",
+        )
+        .unwrap();
+        let err = transport
+            .request(1, "ping", None)
+            .await
+            .expect_err(&format!("expected DNS block for {url} -> {ip}"));
+        assert!(
+            matches!(err, McpError::Http(ref msg) if msg.contains("blocked by SSRF policy")),
+            "unexpected error for {url} -> {ip}: {err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]
@@ -457,4 +493,82 @@ async fn http_proxy_preflight_blocks_metadata_rebinding_before_connect() {
         "allowed target never reached the proxy"
     );
     open_handle.abort();
+}
+
+/// Resolves the proxy's name to loopback and every other name to `target`.
+struct NamedProxyResolver {
+    proxy_host: &'static str,
+    target: IpAddr,
+}
+
+impl Resolve for NamedProxyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let ip = if name.as_str() == self.proxy_host {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            self.target
+        };
+        Box::pin(async move { Ok(Box::new(std::iter::once(SocketAddr::new(ip, 0))) as Addrs) })
+    }
+}
+
+/// A proxy given by name may run on this machine, but only the proxy: the
+/// server's own address is still checked first (review of #729).
+#[tokio::test]
+async fn proxy_configured_by_name_may_be_on_loopback_but_the_target_may_not() {
+    let public = "93.184.216.34";
+    for (proxy_host, url, target, reaches_proxy) in [
+        ("localhost", "https://mcp.example.com/mcp", public, true),
+        (
+            "proxy.internal",
+            "https://mcp.example.com/mcp",
+            public,
+            true,
+        ),
+        (
+            "localhost",
+            "https://mcp.example.com/mcp",
+            "127.0.0.1",
+            false,
+        ),
+        // Sharing the proxy's hostname does not exempt the target.
+        (
+            "proxy.internal",
+            "https://proxy.internal/mcp",
+            public,
+            false,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let port = listener.local_addr().expect("proxy addr").port();
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport = HttpTransport::new_with_resolver_and_proxy(
+            url,
+            &BTreeMap::new(),
+            tx,
+            Arc::new(NamedProxyResolver {
+                proxy_host,
+                target: target.parse().expect("target IP"),
+            }),
+            &format!("http://{proxy_host}:{port}"),
+        )
+        .expect("construct proxied transport");
+
+        // The fake proxy closes the connection, so the request always fails.
+        let (accepted, result) = tokio::join!(
+            async {
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_ok()
+            },
+            transport.request(1, "ping", None),
+        );
+        let err = result.expect_err("fake proxy does not complete the HTTPS tunnel");
+        assert_eq!(accepted, reaches_proxy, "{url} via {proxy_host}: {err:?}");
+        assert_eq!(
+            matches!(err, McpError::Http(ref msg) if msg.contains("blocked by SSRF policy")),
+            !reaches_proxy,
+            "{url} via {proxy_host}: {err:?}"
+        );
+    }
 }

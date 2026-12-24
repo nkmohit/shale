@@ -20,6 +20,7 @@ use shale_core::ids::ProviderId;
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey, default_model_pricing,
 };
+use shale_core::vision::vision_support_by_name;
 use url::Url;
 
 use crate::catalog::local_model;
@@ -318,7 +319,13 @@ fn preset_model_for(
         display_name: display_name.to_owned(),
         context_window,
         max_output_tokens,
-        supports_vision,
+        // Presets are static, so a missing vision flag only counts as "text-only" when the
+        // model family confirms it. Placeholders such as `default` stay unknown.
+        supports_vision: if supports_vision {
+            Some(true)
+        } else {
+            vision_support_by_name(provider_kind, id).filter(|supported| !supported)
+        },
         supports_tools,
         supports_reasoning,
         pricing,
@@ -329,11 +336,16 @@ fn preset_model_for(
 // Original 4 Cloud Presets (order and fields preserved 100% backward-compatible)
 // ---------------------------------------------------------------------------
 
+/// Last verified 2026-12-23 against `console.groq.com/docs/models` and
+/// `console.groq.com/docs/deprecations`.
+///
+/// Only Groq's production, self-serve chat models are listed. The Llama ids are
+/// enterprise-only since 2026-08-16, and `qwen/qwen3.8-27b` is a preview model.
 fn groq_preset() -> ProviderPreset {
     ProviderPreset {
         id: "groq".to_owned(),
         display_name: "Groq".to_owned(),
-        description: "Ultra-low-latency LPU inference for Llama, DeepSeek, and Qwen models."
+        description: "Ultra-low-latency LPU inference for OpenAI gpt-oss open-weight models."
             .to_owned(),
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.groq.com/openai/v1".to_owned(),
@@ -342,44 +354,24 @@ fn groq_preset() -> ProviderPreset {
         docs_url: "https://console.groq.com/docs/openai".to_owned(),
         default_models: vec![
             preset_model(
-                "llama-3.3-70b-versatile",
-                "Llama 3.3 70B Versatile",
-                128_000,
-                32_768,
+                "openai/gpt-oss-120b",
+                "GPT-OSS 120B",
+                131_072,
+                65_536,
                 false,
                 true,
-                false,
-                Some(ModelPricing::new(0.59, 0.79)),
+                true,
+                Some(ModelPricing::with_cached(0.33, 0.71, 0.17)),
             ),
             preset_model(
-                "llama-3.1-8b-instant",
-                "Llama 3.1 8B Instant",
-                128_000,
-                8_192,
-                false,
-                true,
-                false,
-                Some(ModelPricing::new(0.05, 0.08)),
-            ),
-            preset_model(
-                "deepseek-r1-distill-llama-70b",
-                "DeepSeek R1 Distill Llama 70B",
-                128_000,
-                16_384,
+                "openai/gpt-oss-20b",
+                "GPT-OSS 20B",
+                131_072,
+                65_536,
                 false,
                 true,
                 true,
-                Some(ModelPricing::new(0.75, 0.99)),
-            ),
-            preset_model(
-                "qwen-qwq-32b",
-                "Qwen QwQ 32B",
-                128_000,
-                16_384,
-                false,
-                true,
-                true,
-                Some(ModelPricing::new(0.29, 0.39)),
+                Some(ModelPricing::with_cached(0.17, 0.36, 0.09)),
             ),
         ],
         category: PresetCategory::Cloud,
@@ -388,12 +380,18 @@ fn groq_preset() -> ProviderPreset {
     }
 }
 
+/// Last verified 2026-12-23 against `api-docs.deepseek.com/quick_start/pricing`
+/// and `api-docs.deepseek.com/updates`.
+///
+/// `deepseek-chat` and `deepseek-reasoner` were discontinued on 2026-07-24. Prices
+/// come from the core table, which holds DeepSeek's peak rates.
 fn deepseek_preset() -> ProviderPreset {
     ProviderPreset {
         id: "deepseek".to_owned(),
         display_name: "DeepSeek".to_owned(),
-        description: "DeepSeek-V3 chat and DeepSeek-R1 reasoning models with prompt caching."
-            .to_owned(),
+        description:
+            "DeepSeek V4.1 Flash and V4 Pro reasoning models with 1M context and prompt caching."
+                .to_owned(),
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.deepseek.com/v1".to_owned(),
         keychain_account: "provider:deepseek".to_owned(),
@@ -401,26 +399,24 @@ fn deepseek_preset() -> ProviderPreset {
         docs_url: "https://api-docs.deepseek.com".to_owned(),
         default_models: vec![
             preset_model(
-                "deepseek-chat",
-                "DeepSeek Chat (V3)",
-                64_000,
-                8_192,
-                false,
+                "deepseek-flash",
+                "DeepSeek V4.1 Flash",
+                1_000_000,
+                384_000,
                 true,
-                false,
-                default_model_pricing("deepseek-chat")
-                    .or(Some(ModelPricing::with_cached(0.27, 1.10, 0.07))),
+                true,
+                true,
+                default_model_pricing("deepseek-flash"),
             ),
             preset_model(
-                "deepseek-reasoner",
-                "DeepSeek Reasoner (R1)",
-                64_000,
-                8_192,
-                false,
+                "deepseek-v4-pro",
+                "DeepSeek V4 Pro",
+                1_000_000,
+                384_000,
                 false,
                 true,
-                default_model_pricing("deepseek-reasoner")
-                    .or(Some(ModelPricing::with_cached(0.55, 2.19, 0.14))),
+                true,
+                default_model_pricing("deepseek-v4-pro"),
             ),
         ],
         category: PresetCategory::Cloud,
@@ -429,11 +425,17 @@ fn deepseek_preset() -> ProviderPreset {
     }
 }
 
+/// Last verified 2026-12-23 against `docs.together.ai/docs/serverless-models`,
+/// `/docs/recommended-models`, and `/docs/deprecations`.
+///
+/// The ids are Together's own picks for chat, coding agents, mid-size general
+/// purpose, and small and fast. Together publishes no per-model output limit, so
+/// 16,384 is Shale's conservative placeholder rather than a provider limit.
 fn together_preset() -> ProviderPreset {
     ProviderPreset {
         id: "together".to_owned(),
         display_name: "Together AI".to_owned(),
-        description: "Hosted open-weights cloud for Llama, DeepSeek R1, and Qwen Coder models."
+        description: "Hosted open-weights cloud for Kimi, GLM, DeepSeek, and Qwen models."
             .to_owned(),
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.together.xyz/v1".to_owned(),
@@ -442,34 +444,44 @@ fn together_preset() -> ProviderPreset {
         docs_url: "https://docs.together.ai/docs/openai-api-compatibility".to_owned(),
         default_models: vec![
             preset_model(
-                "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-                "Llama 3.3 70B Instruct Turbo",
-                131_072,
-                8_192,
-                false,
+                "moonshotai/Kimi-K3.1-Pro",
+                "Kimi K3.1 Pro",
+                1_048_576,
+                16_384,
                 true,
-                false,
-                Some(ModelPricing::new(0.88, 0.88)),
+                true,
+                true,
+                Some(ModelPricing::with_cached(2.00, 10.00, 0.20)),
             ),
             preset_model(
-                "deepseek-ai/DeepSeek-R1",
-                "DeepSeek R1",
-                128_000,
+                "zai-org/GLM-5.3",
+                "GLM-5.3",
+                1_048_575,
                 16_384,
                 false,
-                false,
                 true,
-                Some(ModelPricing::new(3.00, 7.00)),
+                true,
+                Some(ModelPricing::with_cached(1.26, 3.96, 0.234)),
             ),
             preset_model(
-                "Qwen/Qwen2.5-Coder-32B-Instruct",
-                "Qwen 2.5 Coder 32B Instruct",
-                32_768,
-                8_192,
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "DeepSeek V4.1 Flash 1017",
+                1_000_000,
+                16_384,
                 false,
                 true,
-                false,
-                Some(ModelPricing::new(0.80, 0.80)),
+                true,
+                Some(ModelPricing::with_cached(0.30, 1.20, 0.006)),
+            ),
+            preset_model(
+                "Qwen/Qwen3.5-9B",
+                "Qwen3.5 9B",
+                262_144,
+                16_384,
+                true,
+                true,
+                true,
+                Some(ModelPricing::new(0.17, 0.25)),
             ),
         ],
         category: PresetCategory::Cloud,
@@ -478,12 +490,19 @@ fn together_preset() -> ProviderPreset {
     }
 }
 
+/// Last verified 2026-12-23 against `docs.mistral.ai/models` and
+/// `docs.mistral.ai/inference/pricing`.
+///
+/// `mistral-large-latest` is Mistral Large 4 and `mistral-small-latest` is Mistral
+/// Small 4. `codestral-latest` is omitted because it retires on 2026-12-31 with no
+/// named replacement. Mistral publishes no output limit for these two models, so
+/// 16,384 is Shale's conservative placeholder rather than a provider limit.
 fn mistral_preset() -> ProviderPreset {
     ProviderPreset {
         id: "mistral".to_owned(),
         display_name: "Mistral".to_owned(),
         description:
-            "Mistral Large, Codestral, and Mistral Small models via Mistral La Plateforme."
+            "Mistral Large and Mistral Small multimodal reasoning models via Mistral La Plateforme."
                 .to_owned(),
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.mistral.ai/v1".to_owned(),
@@ -494,34 +513,22 @@ fn mistral_preset() -> ProviderPreset {
             preset_model(
                 "mistral-large-latest",
                 "Mistral Large",
-                128_000,
+                1_000_000,
                 16_384,
-                false,
                 true,
-                false,
-                default_model_pricing("mistral-large-latest")
-                    .or(Some(ModelPricing::new(2.00, 6.00))),
-            ),
-            preset_model(
-                "codestral-latest",
-                "Codestral",
-                256_000,
-                16_384,
-                false,
                 true,
-                false,
-                default_model_pricing("codestral-latest").or(Some(ModelPricing::new(0.30, 0.90))),
+                true,
+                default_model_pricing("mistral-large-latest"),
             ),
             preset_model(
                 "mistral-small-latest",
                 "Mistral Small",
-                128_000,
+                256_000,
                 16_384,
                 true,
                 true,
-                false,
-                default_model_pricing("mistral-small-latest")
-                    .or(Some(ModelPricing::new(0.10, 0.30))),
+                true,
+                default_model_pricing("mistral-small-latest"),
             ),
         ],
         category: PresetCategory::Cloud,
@@ -682,11 +689,15 @@ fn fireworks_preset() -> ProviderPreset {
     }
 }
 
+/// Last verified 2026-12-23 against `inference-docs.cerebras.ai/models/overview`,
+/// the per-model pages it links, and `/support/deprecation`.
+///
+/// Limits are for paid tiers. The free tier allows about 64K context and 32K output.
 fn cerebras_preset() -> ProviderPreset {
     ProviderPreset {
         id: "cerebras".to_owned(),
         display_name: "Cerebras".to_owned(),
-        description: "Wafer-scale ultra-fast inference for Llama and Qwen models.".to_owned(),
+        description: "Wafer-scale ultra-fast inference for gpt-oss and Qwen models.".to_owned(),
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.cerebras.ai/v1".to_owned(),
         keychain_account: "provider:cerebras".to_owned(),
@@ -694,34 +705,24 @@ fn cerebras_preset() -> ProviderPreset {
         docs_url: "https://inference-docs.cerebras.ai/openai".to_owned(),
         default_models: vec![
             preset_model(
-                "llama-3.3-70b",
-                "Llama 3.3 70B",
-                128_000,
-                8_192,
+                "gpt-oss-120b",
+                "GPT-OSS 120B",
+                131_072,
+                40_960,
                 false,
                 true,
-                false,
-                Some(ModelPricing::new(0.85, 1.20)),
+                true,
+                Some(ModelPricing::new(0.35, 0.75)),
             ),
             preset_model(
-                "llama3.1-8b",
-                "Llama 3.1 8B",
-                128_000,
-                8_192,
-                false,
-                true,
-                false,
-                Some(ModelPricing::new(0.10, 0.10)),
-            ),
-            preset_model(
-                "qwen-3-32b",
-                "Qwen 3 32B",
-                128_000,
-                16_384,
-                false,
+                "qwen-3.8-27b",
+                "Qwen 3.8 27B",
+                131_072,
+                40_960,
                 true,
                 true,
-                Some(ModelPricing::new(0.40, 0.80)),
+                true,
+                Some(ModelPricing::new(0.99, 1.49)),
             ),
         ],
         category: PresetCategory::Cloud,

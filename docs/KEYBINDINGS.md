@@ -20,7 +20,7 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 | Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message and its attachments into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel. Any unsent draft is set aside and comes back after you cancel or send |
 | Toggle theme | `⌘⇧T` | `Ctrl+Shift+T` | `ToggleTheme` | Toggles between Dark and Light color themes |
 | Toggle performance chip | `⌘⇧P` | `Ctrl+Shift+P` | `TogglePerfChip` | Shows or hides the live RSS & FPS indicator in the title bar |
-| Dismiss overlay / cancel edit | `Esc` | `Esc` | `DismissOverlay` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels active Edit & Branch mode |
+| Dismiss overlay / cancel edit | `Esc` | `Esc` | `DismissOverlay` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, cancels a pending delete confirmation, or cancels active Edit & Branch mode |
 
 > **Exporting conversations:** Export the active thread to Markdown, lossless branched JSON, or a shareable HTML file from **Settings → Data & Portability** (`⌘,` / `Ctrl+,`). An existing file is never replaced: if the name is taken, the export is saved as `name (2).md`. Individual named themes can also be switched from the Command Palette (`⌘K` / `Ctrl+K`) or **Settings → Appearance**.
 
@@ -45,7 +45,7 @@ On macOS these commands are also in the native menu bar, next to their key equiv
 | Send message | `↵` | `Enter` | Submits the composer or Arena prompt (`submit_on_enter` via `InputEvent::PressEnter`) |
 | Insert newline | `⇧↵` | `Shift+Enter` | Inserts a line break without submitting |
 | Send prompt (global) | `⌘↵` | `Ctrl+Enter` | Registered as `SendPrompt` in `"Shale"` context; submits the active chat or Arena composer |
-| Stop generation | `⌘.` | `Ctrl+.` | Cancels active chat or Arena streams (`StopGeneration` → `AppCommand::StopGeneration`) |
+| Stop generation | `⌘.` | `Ctrl+.` | Cancels active chat or Arena streams, or a running branch compaction or title regeneration (`StopGeneration` → `AppCommand::StopGeneration`) |
 
 **MCP tool approvals:** Pending MCP tool calls pause execution and display an inline approval card with the server name, tool name, and pretty-printed JSON arguments. Click **Approve** (`AppCommand::ApproveToolCall`) or **Deny** (`AppCommand::DenyToolCall`) on the card, or press `⌘.` / `Ctrl+.` (`StopGeneration`) to cancel the turn. (Global approve/deny keybindings are not currently bound in `actions.rs`.)
 
@@ -84,7 +84,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
 | Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |
 
-**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it.
+**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it. Opening a Global Search hit on an inactive branch also switches to that branch (`AppCommand::RevealMessage`).
 
 ---
 
@@ -95,8 +95,8 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 | Action | macOS | Windows / Linux | Behavior |
 | --- | --- | --- | --- |
 | Open / toggle Quick Ask | `⌘⇧Space` | `Ctrl+Shift+Space` | Opens the 680 px floating overlay (or launch directly with `shale --quick-ask`) |
-| Submit & promote to full chat | `↵` | `Enter` | Persists the Quick Ask exchange into SQLite and opens it in the main thread (`AppCommand::PromoteQuickAsk`) |
-| Switch to Arena | `⌘⇧A` | `Ctrl+Shift+A` | Toggles to the 4-model Arena workspace |
+| Submit & promote to full chat | `↵` | `Enter` | Persists the Quick Ask exchange into SQLite and opens it in the main thread (`AppCommand::PromoteQuickAsk`). The standalone `--quick-ask` window saves the exchange and closes; an answer that was stopped, failed or cut short is saved with that status. Text typed since the question was asked becomes the unsent draft of that chat |
+| Switch to Arena | `⌘⇧A` | `Ctrl+Shift+A` | Opens the prompt in the 4-model Arena workspace (overlay only; not available in the standalone `--quick-ask` window) |
 | Dismiss | `Esc` | `Esc` | Closes Quick Ask without persisting an unsubmitted scratch turn |
 
 ---

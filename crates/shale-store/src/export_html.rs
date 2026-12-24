@@ -339,6 +339,7 @@ impl<'a> Page<'a> {
                 "Generation in progress at export time.".to_owned()
             }
             MessageStatus::Cancelled => "This reply was stopped before it was complete.".to_owned(),
+            MessageStatus::EndedEarly(reason) => reason.notice().into_owned(),
             MessageStatus::Error(error) => format!("This reply failed: {error}"),
         };
         self.out.push_str("<p class=\"note\" dir=\"auto\">");

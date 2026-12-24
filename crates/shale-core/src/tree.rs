@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
@@ -165,6 +165,18 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// Returns `true` for an image whose data is stored, so that it can be sent to a model.
+    ///
+    /// Imported chats keep image attachments without data. No provider ever receives those.
+    #[must_use]
+    pub fn has_image_data(&self) -> bool {
+        self.kind == AttachmentKind::Image
+            && self
+                .data_base64
+                .as_deref()
+                .is_some_and(|data| !data.trim().is_empty())
+    }
+
     /// Returns the part of `path` that is safe to save or share.
     ///
     /// Only the scheme and host of a web URL are kept. Secret links often carry
@@ -241,15 +253,54 @@ impl fmt::Debug for Attachment {
 /// (`cannot serialize tagged newtype variant`). Unit variants stay
 /// `{"status":"<name>"}`, which is the shape already written for pending,
 /// streaming, complete, and cancelled rows, so those rows load without a
-/// migration. `Error` is `{"status":"error","message":"<text>"}`.
+/// migration. `Error` is `{"status":"error","message":"<text>"}` and
+/// `EndedEarly` is `{"status":"ended_early","message":{"reason":"<name>",...}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "message", rename_all = "snake_case")]
 pub enum MessageStatus {
     Pending,
     Streaming,
     Complete,
+    /// Stopped by the user, or interrupted by an app exit.
     Cancelled,
+    /// The provider ended the reply before the model was done. The text so far
+    /// is valid but incomplete, and may be empty.
+    EndedEarly(StopReason),
     Error(String),
+}
+
+/// Why a provider ended a reply before the model was done.
+///
+/// Tagged by name inside an object, so each reason can carry its own details
+/// without changing the stored form of the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum StopReason {
+    /// A safety filter blocked the reply, or the model refused to go on.
+    ContentFilter {
+        /// The provider's own wording, such as `SAFETY` or `refusal`.
+        provider_reason: String,
+    },
+    /// Any other reason that is not a natural end of the reply.
+    Other {
+        /// The provider's own wording, such as `LANGUAGE`.
+        provider_reason: String,
+    },
+}
+
+impl StopReason {
+    /// Short sentence shown under the reply and in exports.
+    #[must_use]
+    pub fn notice(&self) -> Cow<'static, str> {
+        match self {
+            Self::ContentFilter { provider_reason } => {
+                format!("Stopped by the provider's safety filter ({provider_reason})").into()
+            }
+            Self::Other { provider_reason } => {
+                format!("Stopped early by the provider ({provider_reason})").into()
+            }
+        }
+    }
 }
 
 impl MessageStatus {
@@ -441,8 +492,19 @@ impl Message {
         }
     }
 
+    /// First non-empty line of the content, cut to `max_chars` characters.
+    #[must_use]
+    pub fn preview_line(&self, max_chars: usize) -> String {
+        snippet_preview(&self.content, max_chars)
+    }
+
     /// Estimates the USD cost for this message using its own recorded
-    /// `provider_id`, `model_id`, and `usage`, at the rates in effect when it was created.
+    /// `provider_id`, `model_id`, and `usage`, which sums every request of a
+    /// tool-calling turn, at the rates in effect when it was created.
+    ///
+    /// `created_at` can lie in the future: after a clock jump,
+    /// [`ConversationTree::insert_new_message`] stamps messages later than the latest one
+    /// in the conversation. Such a message gets today's rates, not announced later ones.
     ///
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
@@ -451,7 +513,33 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_for_model_at(provider, model_id, usage, self.created_at)
+        let last_tool_round = self
+            .tool_calls
+            .iter()
+            .map(|call| call.round_index.unwrap_or(0))
+            .max();
+        let answered = matches!(
+            self.status,
+            MessageStatus::Complete | MessageStatus::EndedEarly(_)
+        );
+        let requests = turn_request_count(last_tool_round, answered);
+        let priced_at = self.created_at.min(Utc::now());
+        crate::provider::pricing_for_model_at(provider, model_id, priced_at)
+            .map(|pricing| pricing.estimate_turn_cost_usd(usage, requests))
+    }
+}
+
+/// Number of model requests whose usage is summed on an assistant message.
+///
+/// `last_tool_round` is the highest zero-based tool round on the message, if it called
+/// tools. An answered turn, also one that the provider ended early, made one more request,
+/// for the answer after the last tool results. A cancelled or failed turn did not, or
+/// stopped before that request reported its usage.
+#[must_use]
+pub fn turn_request_count(last_tool_round: Option<u32>, answered: bool) -> u64 {
+    match last_tool_round {
+        Some(round) => u64::from(round) + 1 + u64::from(answered),
+        None => 1,
     }
 }
 
@@ -470,6 +558,20 @@ pub struct SubtreeNode {
     pub model_id: Option<String>,
     pub status: MessageStatus,
     pub children: Vec<MessageId>,
+}
+
+/// Topology-only row of the inspector branch map, in the same pre-order as [`SubtreeNode`].
+///
+/// Owns no heap data, so a map of a 10,000-message tree stays cheap to build and cache;
+/// text is resolved through [`Message::preview_line`] only for the rows actually drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchMapRow {
+    pub message_id: MessageId,
+    pub depth: usize,
+    pub sibling_index: usize,
+    pub sibling_count: usize,
+    pub is_on_active_path: bool,
+    pub is_active_leaf: bool,
 }
 
 /// Search match result within a single message on the active conversation path.
@@ -496,6 +598,19 @@ pub struct ConversationTree {
     messages: IdMap<MessageId, Message>,
     children: IdMap<Option<MessageId>, Vec<MessageId>>,
     preferred_child: IdMap<MessageId, MessageId>,
+}
+
+/// Returns `proposed`, or one microsecond after `latest` if `proposed` is not later.
+///
+/// Compares whole microseconds because that is the precision storage keeps: two
+/// timestamps that differ only below it would become a tie after a reload.
+fn stamp_after(proposed: DateTime<Utc>, latest: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    match latest.map(|at| at.timestamp_micros()) {
+        Some(latest) if proposed.timestamp_micros() <= latest => {
+            DateTime::from_timestamp_micros(latest.saturating_add(1)).unwrap_or(proposed)
+        }
+        _ => proposed,
+    }
 }
 
 impl ConversationTree {
@@ -682,6 +797,15 @@ impl ConversationTree {
         self.messages.values()
     }
 
+    /// Returns the number of branches, i.e. messages without a reply. Empty trees have none.
+    #[must_use]
+    pub fn branch_count(&self) -> usize {
+        self.messages
+            .keys()
+            .filter(|id| self.children_of(Some(**id)).is_empty())
+            .count()
+    }
+
     /// Returns ordered direct children of `parent_id` (`None` for root messages).
     #[must_use]
     pub fn children_of(&self, parent_id: Option<MessageId>) -> &[MessageId] {
@@ -690,6 +814,11 @@ impl ConversationTree {
 
     /// Inserts a message into the tree, updating sibling order, preferred path,
     /// and setting it as the conversation's `active_leaf`.
+    ///
+    /// `created_at` is trusted, so siblings sort the same way as in
+    /// [`from_messages`](Self::from_messages). Use this for messages that already
+    /// have a place in history, and [`insert_new_message`](Self::insert_new_message)
+    /// for messages that are being written now.
     pub fn insert_message(&mut self, message: Message) -> CoreResult<MessageId> {
         if message.conversation_id != self.conversation.id {
             return Err(CoreError::ConversationMismatch {
@@ -751,6 +880,58 @@ impl ConversationTree {
             self.conversation.updated_at = created_at;
         }
         Ok(id)
+    }
+
+    /// Inserts a message that is being written now, and returns it as stored in the tree.
+    ///
+    /// Sibling order and the sidebar preview both derive from `created_at`, but the
+    /// system clock can move backwards (a corrected clock, dual boot, a bad NTP
+    /// source). If `created_at` is not later than every message already in the
+    /// conversation, it is moved to just after the latest one, so the newest message
+    /// always sorts last. Callers must persist the returned message, not the one they
+    /// passed in, or the order would change on reload.
+    ///
+    /// `updated_at` keeps the unadjusted time: it ranks this conversation against
+    /// others, so an old message stamped in the future must not hold it at the top. The
+    /// store knows those others and may choose a later time, which the caller takes over.
+    ///
+    /// Reads every message of the conversation to find the latest one: `O(N)`.
+    pub fn insert_new_message(&mut self, mut message: Message) -> CoreResult<Message> {
+        let written_at = message.created_at;
+        let latest = self.messages.values().map(|m| m.created_at).max();
+        message.created_at = stamp_after(written_at, latest);
+        self.insert_message(message.clone())?;
+        self.conversation.updated_at = written_at;
+        Ok(message)
+    }
+
+    /// Moves timestamps later than `now` back to `now` or just before it, keeping the
+    /// relative order of all messages.
+    ///
+    /// For imported conversations, whose timestamps come from another machine's clock.
+    /// Without this, every later message would have to be stamped in the future too.
+    pub fn clamp_future_timestamps(&mut self, now: DateTime<Utc>) {
+        self.conversation.created_at = self.conversation.created_at.min(now);
+        self.conversation.updated_at = self.conversation.updated_at.min(now);
+
+        let mut newest_first: Vec<(DateTime<Utc>, MessageId)> = self
+            .messages
+            .values()
+            .map(|m| (m.created_at, m.id))
+            .collect();
+        newest_first.sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut ceiling = now;
+        for (created_at, id) in newest_first {
+            // Everything after this in the list is older still.
+            if created_at <= ceiling {
+                break;
+            }
+            if let Some(message) = self.messages.get_mut(&id) {
+                message.created_at = ceiling;
+            }
+            ceiling -= Duration::microseconds(1);
+        }
     }
 
     /// Computes the ordered root-to-`leaf` message path in `O(depth)` time.
@@ -823,7 +1004,8 @@ impl ConversationTree {
     }
 
     /// Non-destructively edits `target_id` by creating a new sibling branch sharing
-    /// the same parent and role, making the new message the active leaf.
+    /// the same parent and role, making the new message the active leaf. `O(N)`, like
+    /// [`insert_new_message`](Self::insert_new_message).
     pub fn edit_and_branch(
         &mut self,
         target_id: MessageId,
@@ -852,7 +1034,7 @@ impl ConversationTree {
             status: MessageStatus::Complete,
         };
 
-        self.insert_message(branched)
+        Ok(self.insert_new_message(branched)?.id)
     }
 
     /// Forks a brand-new independent [`ConversationTree`] containing a clean copy of
@@ -882,7 +1064,9 @@ impl ConversationTree {
             preferred_child: IdMap::default(),
         };
 
+        let forked_at = forked.conversation.updated_at;
         let mut new_parent: Option<MessageId> = None;
+        let mut latest: Option<DateTime<Utc>> = None;
         for orig in path {
             let mut cloned = orig.clone();
             cloned.id = MessageId::new();
@@ -890,9 +1074,14 @@ impl ConversationTree {
             cloned.parent_id = new_parent;
             cloned.usage = None;
             cloned.latency = None;
+            // The source path may contain a clock jump; keep the copy in path order so
+            // that its preview shows the last message.
+            cloned.created_at = stamp_after(cloned.created_at, latest);
+            latest = Some(cloned.created_at);
             let inserted_id = forked.insert_message(cloned)?;
             new_parent = Some(inserted_id);
         }
+        forked.conversation.updated_at = forked_at;
 
         Ok(forked)
     }
@@ -962,12 +1151,43 @@ impl ConversationTree {
         Ok(cursor)
     }
 
-    /// Generates a pre-order flattened branch tree map for the right inspector panel.
+    /// Returns the remembered `(parent, child)` branch choices that a tree rebuilt by
+    /// [`Self::from_messages`] would not reproduce, because the chosen child is not the
+    /// newest sibling.
+    #[must_use]
+    pub fn branch_choices(&self) -> Vec<(MessageId, MessageId)> {
+        self.preferred_child
+            .iter()
+            .map(|(&parent, &child)| (parent, child))
+            .filter(|&(parent, child)| self.children_of(Some(parent)).last() != Some(&child))
+            .collect()
+    }
+
+    /// Reapplies choices from [`Self::branch_choices`] to a rebuilt tree.
+    ///
+    /// Choices whose messages are gone are ignored, and the current `active_leaf` wins
+    /// over an older choice on its path.
+    pub fn restore_branch_choices(&mut self, choices: &[(MessageId, MessageId)]) {
+        for &(parent, child) in choices {
+            if self
+                .messages
+                .get(&child)
+                .is_some_and(|message| message.parent_id == Some(parent))
+            {
+                self.preferred_child.insert(parent, child);
+            }
+        }
+        if let Some(leaf) = self.conversation.active_leaf {
+            self.record_preferred_ancestry(leaf);
+        }
+    }
+
+    /// Walks the whole tree in pre-order and returns one topology-only row per message.
     ///
     /// Uses an explicit heap-allocated stack (zero recursion), so trees of arbitrary
     /// depth (10,000+ messages) are traversed safely without risking call-stack overflow.
     #[must_use]
-    pub fn subtree_map(&self) -> Vec<SubtreeNode> {
+    pub fn branch_map_rows(&self) -> Vec<BranchMapRow> {
         let total = self.messages.len();
         if total == 0 {
             return Vec::new();
@@ -1009,9 +1229,9 @@ impl ConversationTree {
             if out.len() >= total {
                 break;
             }
-            let Some(msg) = self.messages.get(&frame.message_id) else {
+            if !self.messages.contains_key(&frame.message_id) {
                 continue;
-            };
+            }
             let kids = self.children_of(Some(frame.message_id));
             let kid_count = kids.len();
             if kid_count > 0 {
@@ -1025,22 +1245,43 @@ impl ConversationTree {
                     });
                 }
             }
-            out.push(SubtreeNode {
+            out.push(BranchMapRow {
                 message_id: frame.message_id,
-                parent_id: msg.parent_id,
-                role: msg.role,
-                preview: snippet_preview(&msg.content, 64),
                 depth: frame.depth,
                 sibling_index: frame.sibling_index,
                 sibling_count: frame.sibling_count,
                 is_on_active_path: active_set.contains(&frame.message_id),
                 is_active_leaf: active_leaf == Some(frame.message_id),
-                model_id: msg.model_id.clone(),
-                status: msg.status.clone(),
-                children: kids.to_vec(),
             });
         }
         out
+    }
+
+    /// Generates a pre-order flattened branch tree map with message previews and metadata.
+    ///
+    /// Same rows and order as [`Self::branch_map_rows`], with owned text per message.
+    #[must_use]
+    pub fn subtree_map(&self) -> Vec<SubtreeNode> {
+        self.branch_map_rows()
+            .into_iter()
+            .filter_map(|row| {
+                let msg = self.messages.get(&row.message_id)?;
+                Some(SubtreeNode {
+                    message_id: row.message_id,
+                    parent_id: msg.parent_id,
+                    role: msg.role,
+                    preview: msg.preview_line(64),
+                    depth: row.depth,
+                    sibling_index: row.sibling_index,
+                    sibling_count: row.sibling_count,
+                    is_on_active_path: row.is_on_active_path,
+                    is_active_leaf: row.is_active_leaf,
+                    model_id: msg.model_id.clone(),
+                    status: msg.status.clone(),
+                    children: self.children_of(Some(row.message_id)).to_vec(),
+                })
+            })
+            .collect()
     }
 
     /// Searches all messages on the current active path for case-insensitive occurrences

@@ -741,7 +741,16 @@ fn attachment_sources_and_unfinished_replies_follow_the_other_exports() {
     running.attachments = vec![local, web];
     let mut pending = assistant("");
     pending.status = MessageStatus::Pending;
-    let html = export(&tree_with("T", vec![running, pending]), &EVERYTHING).html;
+    let mut filtered = assistant("");
+    filtered.status = MessageStatus::EndedEarly(shale_core::StopReason::ContentFilter {
+        provider_reason: "<SAFETY>".into(),
+    });
+    let html = export(
+        &tree_with("T", vec![running, pending, filtered]),
+        &EVERYTHING,
+    )
+    .html;
+    assert!(html.contains("safety filter (&lt;SAFETY&gt;)"));
     assert!(!html.contains("jane") && !html.contains("private-token"));
     assert_eq!(
         html.matches("Generation in progress at export time.")

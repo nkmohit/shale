@@ -28,6 +28,10 @@ pub(crate) fn set_setting_tx(conn: &Connection, key: &str, value: &str) -> Store
     Ok(())
 }
 
+pub(crate) fn delete_setting_tx(conn: &Connection, key: &str) -> StoreResult<bool> {
+    Ok(conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])? > 0)
+}
+
 /// Application settings (small key/value pairs; never put secrets here).
 impl Store {
     /// Reads a setting.
@@ -42,9 +46,7 @@ impl Store {
 
     /// Removes a setting. Returns `false` if absent.
     pub fn delete_setting(&self, key: &str) -> StoreResult<bool> {
-        self.with_conn(|conn| {
-            Ok(conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])? > 0)
-        })
+        self.with_conn(|conn| delete_setting_tx(conn, key))
     }
 
     /// Reads and deserializes a JSON setting.

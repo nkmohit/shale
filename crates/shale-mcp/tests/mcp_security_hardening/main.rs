@@ -40,7 +40,8 @@ use shale_mcp::client::{
 };
 
 use shale_mcp::http::{
-    HttpTransport, MAX_SERVER_REQUESTS_PER_RESPONSE, ValidatingDnsResolver, is_blocked_ip,
+    DnsPolicy, HttpTransport, MAX_SERVER_REQUESTS_PER_RESPONSE, ValidatingDnsResolver,
+    is_blocked_ip,
 };
 
 use shale_mcp::jsonrpc;

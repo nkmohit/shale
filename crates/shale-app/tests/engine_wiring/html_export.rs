@@ -33,10 +33,11 @@ async fn html_export_counts_first_then_saves_without_replacing_a_file_655() {
             title: Some("Notes for jane@example.com".into()),
             folder_id: None,
             preset_id: Some(preset.id),
+            request_id: None,
         })
         .unwrap();
     let conversation_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;

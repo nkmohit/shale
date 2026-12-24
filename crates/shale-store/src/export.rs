@@ -554,6 +554,10 @@ fn write_message(
     }
     match &msg.status {
         MessageStatus::Cancelled => trailers.push("_(generation cancelled)_".to_owned()),
+        MessageStatus::EndedEarly(reason) => trailers.push(format!(
+            "_({})_",
+            sanitize_markdown_heading(&reason.notice())
+        )),
         MessageStatus::Error(e) => {
             trailers.push(format!(
                 "_(generation failed: {})_",
@@ -669,6 +673,26 @@ mod tests {
         assert!(md.contains("1 branch point on the exported path"));
         assert!(md.contains("branch 1 of 2"));
         assert!(md.contains("Earlier reply"));
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_export_marks_replies_stopped_by_a_safety_filter() -> StoreResult<()> {
+        let conv = Conversation::new("Blocked Export");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            "Here is how",
+            MessageStatus::EndedEarly(shale_core::StopReason::ContentFilter {
+                provider_reason: "SAFETY".into(),
+            }),
+        ))?;
+        let md = export_conversation_markdown(&tree);
+        assert!(md.contains("_(Stopped by the provider's safety filter (SAFETY))_"));
         Ok(())
     }
 }

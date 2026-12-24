@@ -1381,3 +1381,54 @@ time.sleep(10)
         .expect("Full-GUI working-set RAM row");
     assert!(ws_row.contains("| Not yet measured | Not yet measured |"));
 }
+
+/// Issue #361: switching across a 50 x 500 profile must not retain memory per chat.
+///
+/// The probe runs in its own process, so neither the seeding below nor tests running in
+/// parallel count towards the resident memory it reports.
+#[test]
+fn chat_switch_50x500_rss_stays_under_budget_and_bounded_across_chats() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("loaded_50x500.db");
+    let cfg = SeedConfig::custom(DEFAULT_SEED ^ 0xABCD_0025, 25_000, 500);
+    assert_eq!(
+        seed_sqlite_database(cfg, &db_path).expect("seed 50x500 db"),
+        (50, 25_000)
+    );
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_shale-bench"))
+        .args(["chat-switch-rss-probe", "--chats", "25", "--cycles", "2"])
+        .arg("--db")
+        .arg(&db_path)
+        .output()
+        .expect("run chat-switch RSS probe");
+    assert!(
+        output.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let probe: ChatSwitchRssProbeResult =
+        serde_json::from_slice(&output.stdout).expect("parse probe JSON");
+    assert_eq!(probe.chats_available, 50);
+    assert_eq!(probe.total_switches, 50);
+    assert!(
+        probe.branch_switches > 0,
+        "the profile must exercise sibling branch switches"
+    );
+    // RSS reads as 0 where the platform cannot report it, which would pass every bound.
+    assert!(probe.rss_before_kb > 0 && probe.rss_after_8_chats_kb > 0);
+
+    let mib = |kb: u64| kb as f64 / 1024.0;
+    let budget_mib = CiBudgets::default().working_set_rss_max_mib;
+    assert!(
+        mib(probe.rss_peak_kb) < budget_mib,
+        "peak RSS exceeded {budget_mib:.0} MiB: {probe:?}"
+    );
+    // Eight chats warm every bounded cache, so the later 42 switches should add almost
+    // nothing. Per-chat retention, as in issue #361, added about 80 MiB here.
+    let growth_mib = mib(probe.rss_peak_kb) - mib(probe.rss_after_8_chats_kb);
+    assert!(
+        growth_mib < 30.0,
+        "RSS grew by {growth_mib:.1} MiB after the first 8 chats: {probe:?}"
+    );
+}
