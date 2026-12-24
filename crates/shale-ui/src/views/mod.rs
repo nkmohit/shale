@@ -2266,7 +2266,11 @@ impl ShaleRootView {
             // The dialog's own buttons are not rendered once Quick Ask replaces it.
             self.cancel_pending_delete(window, cx);
         }
-        if !self.state.quick_ask_open {
+        // The folder dialog stays open below Quick Ask, and keeps the control it returns to.
+        let is_above_folder_editor = self.is_folder_editor_on_top();
+        if is_above_folder_editor {
+            self.quick_ask_previous_focus = window.focused(cx);
+        } else if !self.state.quick_ask_open {
             let qa_fh = self
                 .quick_ask_input
                 .as_ref()
@@ -2280,7 +2284,9 @@ impl ShaleRootView {
                 .map(|(_, handle)| handle)
                 .filter(|handle| qa_fh.as_ref() != Some(handle));
         }
-        self.dialog_overlay_origin = None;
+        if self.state.folder_ui.editor.is_none() {
+            self.dialog_overlay_origin = None;
+        }
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
         self.state.recording_global_shortcut = false;
@@ -7435,7 +7441,7 @@ impl ShaleRootView {
             return;
         }
 
-        if self.state.folder_ui.editor.is_some() {
+        if self.is_folder_editor_on_top() {
             if key == "escape" {
                 self.dismiss_folder_editor(window, cx);
                 cx.stop_propagation();
@@ -9598,7 +9604,7 @@ impl Render for ShaleRootView {
             && self.state.settings_tab == SettingsTab::Keybindings;
         let key_ctx = if recording_global_shortcut {
             "ShaleRecordingShortcut"
-        } else if self.state.pending_delete.is_some() {
+        } else if self.state.pending_delete.is_some() || self.state.folder_ui.editor.is_some() {
             // No workspace shortcut may act behind the dialog; Escape is handled in
             // `handle_capture_key_down`.
             "ShaleConfirmingDelete"
@@ -9853,7 +9859,7 @@ impl Render for ShaleRootView {
                 }),
             )
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                if this.state.folder_ui.editor.is_some() {
+                if this.is_folder_editor_on_top() {
                     this.dismiss_folder_editor(window, cx);
                     return;
                 }
@@ -10041,6 +10047,10 @@ impl Render for ShaleRootView {
 
         root = root.children(primary_selection_listeners(cx));
 
+        if let Some(editor) = self.state.folder_ui.editor.clone() {
+            root = root.child(self.render_folder_editor(editor, cx));
+        }
+
         if self.state.quick_ask_open {
             root = root.child(
                 div()
@@ -10068,10 +10078,6 @@ impl Render for ShaleRootView {
 
         if let Some(pending) = &self.state.pending_delete {
             root = root.child(self.render_delete_confirm(pending, cx));
-        }
-
-        if let Some(editor) = self.state.folder_ui.editor.clone() {
-            root = root.child(self.render_folder_editor(editor, cx));
         }
 
         if self.state.notification_history_open {

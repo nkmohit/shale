@@ -1,6 +1,7 @@
 //! Folder settings dialog, and the line that shows what a chat has from its folder.
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -58,6 +59,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_dialog_overlay_origin(window, cx);
         let Some(folder) = self.state.folders.iter().find(|f| f.id == folder_id) else {
             return;
         };
@@ -80,8 +82,13 @@ impl ShaleRootView {
 
     pub(crate) fn close_folder_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.folder_ui.editor = None;
-        self.sidebar_list_focus.focus(window, cx);
+        self.restore_dialog_overlay_origin(window, cx);
         cx.notify();
+    }
+
+    /// Whether the folder dialog takes Escape. The global shortcut can open Quick Ask above it.
+    pub(crate) fn is_folder_editor_on_top(&self) -> bool {
+        self.state.folder_ui.editor.is_some() && !self.state.quick_ask_open
     }
 
     /// The settings as they are in the open dialog.
@@ -569,7 +576,8 @@ impl ShaleRootView {
                                         this.save_folder_editor(cx);
                                     })),
                             ),
-                    ),
+                    )
+                    .focus_trap("folder-editor-card", &self.dialog_overlay_focus),
             )
     }
 }
