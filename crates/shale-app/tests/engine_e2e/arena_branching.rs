@@ -586,3 +586,88 @@ async fn failed_column_can_be_retried_while_another_column_streams() {
     );
     h.handle.shutdown();
 }
+
+/// Runs two quick columns and one that waits for the server, and picks the first one.
+async fn pick_while_a_column_runs(h: &mut Harness) -> (ArenaSessionId, ConversationTree) {
+    let seeded = seed_conversation(&h.store, 1);
+    let conversation_id = seeded.conversation().id;
+    h.handle
+        .send(AppCommand::RunArenaFromConversation {
+            conversation_id,
+            leaf_id: seeded.conversation().active_leaf.unwrap(),
+            prompt: "follow-up".into(),
+            targets: vec![target("model-a"), target("model-b"), target(WAITS)],
+            use_knowledge: false,
+        })
+        .unwrap();
+    let session_id = h.started().await;
+    h.finished(&[0, 1]).await;
+    h.pick(session_id, 0);
+    assert_eq!(h.branches_added().await.0, 3);
+    (session_id, h.store.load_tree(conversation_id).unwrap())
+}
+
+async fn delete_message(h: &mut Harness, tree: &ConversationTree, message_id: MessageId) {
+    h.handle
+        .send(AppCommand::DeleteMessage {
+            conversation_id: tree.conversation().id,
+            message_id,
+        })
+        .unwrap();
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::MessageDeleted { .. }).then_some(())
+    })
+    .await;
+}
+
+async fn branch_error(h: &mut Harness) -> String {
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, message, .. } if title == "Arena Branches" => {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_late_column_does_not_bring_a_deleted_answer_back() {
+    let server = RecordingServer::spawn().await;
+    let mut h = Harness::new(server.base_url.clone()).await;
+    let (session_id, tree) = pick_while_a_column_runs(&mut h).await;
+    let loser = tree
+        .all_messages()
+        .find(|m| m.model_id.as_deref() == Some("model-b"))
+        .unwrap()
+        .id;
+    delete_message(&mut h, &tree, loser).await;
+
+    server.release.notify_one();
+    assert_eq!(h.branches_added().await, (1, None));
+    h.pick(session_id, 1);
+    assert!(branch_error(&mut h).await.contains("was deleted"));
+
+    let after = h.store.load_tree(tree.conversation().id).unwrap();
+    assert!(after.get(loser).is_none());
+    assert_eq!(after.len(), tree.len());
+    h.handle.shutdown();
+}
+
+#[tokio::test]
+async fn a_late_column_does_not_bring_a_deleted_prompt_back() {
+    let server = RecordingServer::spawn().await;
+    let mut h = Harness::new(server.base_url.clone()).await;
+    let (session_id, tree) = pick_while_a_column_runs(&mut h).await;
+    let winner = tree.get(tree.conversation().active_leaf.unwrap()).unwrap();
+    delete_message(&mut h, &tree, winner.parent_id.unwrap()).await;
+
+    server.release.notify_one();
+    h.finished(&[2]).await;
+    // Runs behind the late column, so its error shows that both have been handled.
+    h.pick(session_id, 0);
+    assert!(branch_error(&mut h).await.contains("was deleted"));
+
+    let after = h.store.load_tree(tree.conversation().id).unwrap();
+    assert_eq!(after.len(), 2, "only the seeded messages are left");
+    h.handle.shutdown();
+}

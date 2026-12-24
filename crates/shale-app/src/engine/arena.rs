@@ -1101,7 +1101,26 @@ async fn add_arena_branches(
         Ok(Err(err)) => return report(err.to_string()),
         Err(err) => return report(err.to_string()),
     };
-    let messages = session.branch_messages(tree.next_message_time(), |id| tree.get(id).is_some());
+    // Deletions run on the same lane, so none can happen between this check and the insert.
+    let messages = {
+        let Ok(deleted) = state.deleted_messages.lock() else {
+            return;
+        };
+        let prompt_id = session.context.map(|context| context.user_message_id);
+        if [prompt_id, activate]
+            .iter()
+            .flatten()
+            .any(|id| deleted.contains(id))
+        {
+            if activate.is_some() {
+                report("the message was deleted".into());
+            }
+            return;
+        }
+        session.branch_messages(tree.next_message_time(), |id| {
+            tree.get(id).is_some() || deleted.contains(&id)
+        })
+    };
     let active_path: HashSet<MessageId> = tree.current_active_path().iter().map(|m| m.id).collect();
     let activate = activate.filter(|id| !active_path.contains(id));
     if messages.is_empty() && activate.is_none() {

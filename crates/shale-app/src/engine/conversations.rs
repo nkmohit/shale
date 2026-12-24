@@ -551,11 +551,14 @@ pub(super) async fn handle_delete_message(
                 .map(|(title, source)| (title.as_str(), *source)),
         )?;
         let retitled = replacement_title.map(|(title, _)| title);
-        Ok::<_, shale_store::StoreError>(Some((active_leaf, retitled)))
+        Ok::<_, shale_store::StoreError>(Some((active_leaf, retitled, removed)))
     })
     .await
     {
-        Ok(Ok(Some((active_leaf, retitled)))) => {
+        Ok(Ok(Some((active_leaf, retitled, removed)))) => {
+            if let Ok(mut deleted) = state.deleted_messages.lock() {
+                deleted.extend(removed);
+            }
             state.remove_cached_subtree(conversation_id, message_id);
             state.answer_message_deletion(
                 conversation_id,
