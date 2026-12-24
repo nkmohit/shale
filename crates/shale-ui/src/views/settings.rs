@@ -1551,7 +1551,7 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "MCP Servers",
-                "Connect local stdio or remote HTTP tool servers. Every tool call asks your permission before running.",
+                "Connect local stdio or remote HTTP tool servers. Each call asks for your approval unless you chose Always allow for that tool.",
                 p,
             ))
             .child(self.render_web_search_settings_card(cx))
