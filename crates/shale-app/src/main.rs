@@ -13,6 +13,7 @@ mod damaged_database_window;
 mod hotkey_router;
 #[cfg(target_os = "macos")]
 mod key_repeat;
+mod notice_router;
 mod startup_error_window;
 #[cfg(unix)]
 mod termination_signals;
@@ -227,6 +228,7 @@ struct PreparedApp {
     startup_trace: StartupTracer,
     event_broadcaster: LazyEventBroadcaster,
     primary_event_rx: mpsc::UnboundedReceiver<CoreEvent>,
+    notice_rx: Option<mpsc::UnboundedReceiver<shale_core::Notice>>,
     new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
     on_command: CommandCallback,
     on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
@@ -287,11 +289,12 @@ impl PreparedApp {
             hotkey_requests: Some(hotkey_requests),
             ..EngineConfig::default()
         };
-        let (engine_handle, primary_event_rx) =
+        let (mut engine_handle, primary_event_rx) =
             ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
         // Reload credentials if the keychain probe answers after its timeout.
         engine_handle.follow_secret_store(&deferred_secrets);
 
+        let notice_rx = engine_handle.take_notices();
         let event_broadcaster = engine_handle.event_broadcaster();
         let command_sender = engine_handle.command_sender();
         let primary_sender = command_sender.clone();
@@ -366,6 +369,7 @@ impl PreparedApp {
             startup_trace,
             event_broadcaster,
             primary_event_rx,
+            notice_rx,
             new_window_rx,
             on_command,
             on_window_command,
@@ -414,6 +418,7 @@ impl PreparedApp {
                 on_command: self.on_command,
                 on_new_window: Arc::clone(&self.on_new_window),
                 event_rx: self.primary_event_rx,
+                notice_rx: self.notice_rx,
                 hotkey_rx: self.hotkey_rx,
                 hotkey_router: hotkey_router.clone(),
                 deferred_hotkey_inline: self.deferred_hotkey_inline,

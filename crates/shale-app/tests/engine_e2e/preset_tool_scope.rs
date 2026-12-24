@@ -4,7 +4,7 @@ use super::helpers::*;
 use super::*;
 
 use shale_app::EngineHandle;
-use shale_core::{AssistantPreset, ConversationId, ToolCallRecord, builtin_presets};
+use shale_core::{AssistantPreset, ConversationId, PresetId, ToolCallRecord, builtin_presets};
 
 type Events = mpsc::UnboundedReceiver<CoreEvent>;
 
@@ -22,7 +22,7 @@ fn start_engine() -> (EngineHandle, Events, Arc<Store>) {
 
 fn preset_bound_to(servers: &[&str]) -> AssistantPreset {
     let mut preset = builtin_presets().remove(0);
-    preset.id = shale_core::PresetId::new();
+    preset.id = PresetId::new();
     preset.name = "Scoped".into();
     preset.hotkey_slot = None;
     preset.enabled_mcp_servers = servers.iter().map(|id| (*id).to_owned()).collect();
@@ -46,7 +46,7 @@ async fn connect_server(
     .await
 }
 
-fn send_message(handle: &EngineHandle) -> ConversationId {
+fn send_message(handle: &EngineHandle, preset_id: PresetId) -> ConversationId {
     let conversation_id = ConversationId::new();
     handle
         .send(AppCommand::SendMessage {
@@ -59,6 +59,7 @@ fn send_message(handle: &EngineHandle) -> ConversationId {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: Some(preset_id),
         })
         .unwrap();
     conversation_id
@@ -137,7 +138,7 @@ async fn requests_offer_only_the_tools_of_servers_bound_to_the_active_preset() {
         let preset_id = preset.id;
         handle.send(AppCommand::SavePreset { preset }).unwrap();
         handle.send(AppCommand::SelectPreset { preset_id }).unwrap();
-        let conversation_id = send_message(&handle);
+        let conversation_id = send_message(&handle, preset_id);
         let calls = finished_tool_calls(&mut rx, &store, conversation_id).await;
         assert_eq!(
             called_servers(&calls),
@@ -162,11 +163,28 @@ async fn requests_offer_only_the_tools_of_servers_bound_to_the_active_preset() {
             unsent_draft: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
+            preset_id: Some(preset_id),
         })
         .unwrap();
     let calls = finished_tool_calls(&mut rx, &store, promoted_id).await;
+    assert_eq!(called_servers(&calls), ["files"]);
+
+    // Another window chooses a preset without a limit. This window still shows its own.
+    let unlimited = preset_bound_to(&[]);
+    let chosen_elsewhere = unlimited.id;
+    handle
+        .send(AppCommand::SavePreset { preset: unlimited })
+        .unwrap();
+    handle
+        .send(AppCommand::SelectPreset {
+            preset_id: chosen_elsewhere,
+        })
+        .unwrap();
+    let conversation_id = send_message(&handle, preset_id);
+    let calls = finished_tool_calls(&mut rx, &store, conversation_id).await;
     assert_eq!(called_servers(&calls), ["files"]);
 
     handle.shutdown();
@@ -197,7 +215,7 @@ async fn unbinding_a_server_while_its_call_waits_for_approval_stops_the_call() {
         })
         .unwrap();
     handle.send(AppCommand::SelectPreset { preset_id }).unwrap();
-    let conversation_id = send_message(&handle);
+    let conversation_id = send_message(&handle, preset_id);
     let (message_id, tool_call_id) = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
         CoreEvent::ToolApprovalRequested {
             message_id,

@@ -4,14 +4,15 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use shale_core::{
-    ConversationId, CoreEvent, ImageTokenRule, Message, MessageId, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, Role, UsageSource, build_compaction_prompt,
+    ConversationId, CoreEvent, ImageTokenRule, Message, MessageId, ModelParams, NoticeScope,
+    NotificationLevel, ProviderId, ProviderKind, Role, UsageSource, build_compaction_prompt,
     estimate_message_tokens_for, truncate_graphemes,
 };
 use shale_mcp::apply_tool_output_budget;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use super::notices::with_notice_scope;
 use super::scheduler::{BackgroundTaskKey, BoxedTask};
 use super::titles::{CompletionRequest, collect_provider_completion};
 use super::*;
@@ -496,7 +497,12 @@ pub(super) fn dispatch_compact_branch(state: &Arc<EngineState>, req: CompactBran
         conversation_id,
         run_id: run.run_id,
     };
-    if !state.try_spawn_background_task(key, move |_| run_branch_compaction(run, req, snapshot)) {
+    if !state.try_spawn_background_task(key, move |_| {
+        with_notice_scope(
+            NoticeScope::Conversation(conversation_id),
+            run_branch_compaction(run, req, snapshot),
+        )
+    }) {
         tracing::debug!(%conversation_id, "compaction not started because the engine is stopping");
     }
 }

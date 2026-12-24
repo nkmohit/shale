@@ -23,6 +23,7 @@ mod knowledge;
 mod mcp;
 mod mcp_context;
 mod models;
+mod notices;
 mod preferences;
 mod providers;
 mod quick_ask;
@@ -69,7 +70,7 @@ use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod,
-    McpOAuthIndexStore, MessageId, ModelInfo, ModelParams, NotificationLevel, ProviderId,
+    McpOAuthIndexStore, MessageId, ModelInfo, ModelParams, Notice, NotificationLevel, ProviderId,
     ProviderKind, SecretStore, ToolRefusal, WindowId,
 };
 use shale_mcp::{McpManager, OAuthOptions, ToolOutputBudget};
@@ -421,6 +422,7 @@ impl CommandSender {
 pub struct EngineHandle {
     commands: CommandSender,
     event_broadcaster: LazyEventBroadcaster,
+    notice_rx: Option<mpsc::UnboundedReceiver<Notice>>,
     rss_bytes: Arc<AtomicU64>,
     rss_control: RssTelemetryControl,
     rss_update_tx: watch::Sender<RssSnapshot>,
@@ -458,6 +460,12 @@ impl EngineHandle {
     #[must_use]
     pub fn event_broadcaster(&self) -> LazyEventBroadcaster {
         self.event_broadcaster.clone()
+    }
+
+    /// Takes the receiver of every [`Notice`] since the engine started. The app reads it
+    /// once for all windows; later calls return `None`.
+    pub fn take_notices(&mut self) -> Option<mpsc::UnboundedReceiver<Notice>> {
+        self.notice_rx.take()
     }
 
     /// Returns a shared atomic holding the latest sampled process RSS in bytes.
@@ -602,6 +610,7 @@ struct EngineState {
     mcp: Arc<McpManager>,
     event_tx: mpsc::UnboundedSender<CoreEvent>,
     event_broadcaster: LazyEventBroadcaster,
+    notice_tx: mpsc::UnboundedSender<Notice>,
     config: EngineConfig,
     shutdown: CancellationToken,
     /// Lock order invariant: whenever both `streams` and `tree_cache` are acquired,
@@ -713,6 +722,7 @@ impl ShaleEngine {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let event_broadcaster = LazyEventBroadcaster::default();
+        let (notice_tx, notice_rx) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         // Starts at 0: the RSS sampler takes the first sample off this cold-start thread, as
         // soon as a visible window shows it.
@@ -749,6 +759,7 @@ impl ShaleEngine {
             mcp: Arc::new(mcp),
             event_tx,
             event_broadcaster: event_broadcaster.clone(),
+            notice_tx,
             config,
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
@@ -832,6 +843,7 @@ impl ShaleEngine {
         let handle = EngineHandle {
             commands: CommandSender { cmd_tx },
             event_broadcaster,
+            notice_rx: Some(notice_rx),
             rss_bytes,
             rss_control,
             rss_update_tx,
@@ -880,6 +892,7 @@ async fn report_panics_to_user(
 
 impl EngineState {
     fn emit(&self, event: CoreEvent) {
+        self.forward_notice(&event);
         self.emit_image_sizes_for(&event);
         self.event_broadcaster.send(&event);
         if !self.event_tx.is_closed() {

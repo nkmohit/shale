@@ -6,8 +6,8 @@ use std::time::Instant;
 use shale_core::{
     ArenaColumn, ArenaContext, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId,
     CoreEvent, GenerationMeter, ImageTokenRule, MAX_ARENA_COLUMNS, Message, MessageId,
-    MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, ResponseLatency, TokenUsage,
-    estimate_cost_for_model,
+    MessageStatus, ModelPricing, NoticeScope, NotificationLevel, ProviderConfig, ResponseLatency,
+    TokenUsage, WindowId, estimate_cost_for_model,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -20,12 +20,15 @@ use super::assistant_stream::omit_images_for_text_only_model;
 use super::image_metadata::clean_history_images;
 use super::images::fit_history_images;
 use super::knowledge::inject_knowledge_context;
+use super::notices::with_notice_scope;
 use super::streaming::next_stream_event;
 use super::turns::{resolve_partial_usage, status_for_finish};
 use super::*;
 
 pub(super) struct ArenaRun {
-    session: ArenaSession,
+    /// Window that started the run and that alone may replace it.
+    window_id: WindowId,
+    pub(super) session: ArenaSession,
     pub(super) cancel: CancellationToken,
     /// Child tokens of `cancel`, indexed like the session's columns.
     column_cancels: Vec<CancellationToken>,
@@ -63,6 +66,7 @@ impl ArenaColumnGuard {
 #[cfg(test)]
 pub(super) fn register_test_run(state: &EngineState, session: ArenaSession) {
     let run = ArenaRun {
+        window_id: WindowId::new(),
         remaining_columns: session.columns.len(),
         cancel: CancellationToken::new(),
         column_cancels: session
@@ -112,6 +116,10 @@ impl Drop for ArenaColumnGuard {
 
 pub(super) fn dispatch_stop_arena(state: &Arc<EngineState>, session_id: ArenaSessionId) {
     state.cancel_arena_session(session_id);
+    // A window that missed the end of the run still offers Stop for it. Tell it again.
+    if !state.is_arena_session_active(session_id) {
+        state.emit(CoreEvent::ArenaRunEnded { session_id });
+    }
 }
 
 pub(super) fn dispatch_stop_arena_column(
@@ -190,6 +198,7 @@ async fn load_arena_history(
 
 pub(super) async fn handle_run_arena(
     state: &Arc<EngineState>,
+    window_id: WindowId,
     prompt: String,
     targets: Vec<ArenaTarget>,
     context: Option<ArenaContext>,
@@ -251,15 +260,16 @@ pub(super) async fn handle_run_arena(
         }
     }
 
-    // Atomically cancel any previously streaming Arena run, register the new session,
+    // Atomically cancel this window's previous Arena run, register the new session,
     // and emit ArenaStarted before superseded columns can finish and emit ArenaColumnFinished.
     if let Ok(mut guard) = state.active_arenas.lock() {
-        for run in guard.values() {
+        for run in guard.values().filter(|run| run.window_id == window_id) {
             run.cancel.cancel();
         }
         guard.insert(
             session_id,
             ArenaRun {
+                window_id,
                 session: session.clone(),
                 cancel,
                 column_cancels: column_cancels.clone(),
@@ -269,19 +279,24 @@ pub(super) async fn handle_run_arena(
         );
         state.sync_active_arena_count(guard.len());
         state.emit(CoreEvent::ArenaStarted {
+            window_id,
             session: Box::new(session),
         });
     }
 
     // Spawn up to 4 concurrent streaming column tasks, each with its own 8 ms coalescer.
     for (request, col_cancel) in requests.into_iter().zip(column_cancels) {
-        tokio::spawn(run_arena_column(Arc::clone(state), request, col_cancel));
+        tokio::spawn(with_notice_scope(
+            NoticeScope::Window(window_id),
+            run_arena_column(Arc::clone(state), request, col_cancel),
+        ));
     }
 }
 
 /// Runs one column of an Arena session again. The other columns keep their answers or streams.
 pub(super) async fn handle_retry_arena_column(
     state: &Arc<EngineState>,
+    window_id: WindowId,
     session_id: ArenaSessionId,
     column_index: usize,
     target: ArenaTarget,
@@ -340,6 +355,7 @@ pub(super) async fn handle_retry_arena_column(
         let run = arenas.entry(session_id).or_insert_with(|| {
             let cancel = state.shutdown.child_token();
             ArenaRun {
+                window_id,
                 column_cancels: stored
                     .columns
                     .iter()
@@ -399,7 +415,10 @@ pub(super) async fn handle_retry_arena_column(
         Ok(Err(err)) => state.report_persistence_error("Failed to persist Arena session", err),
         Err(err) => state.report_persistence_error("Arena session persistence task failed", err),
     }
-    tokio::spawn(run_arena_column(Arc::clone(state), request, col_cancel));
+    tokio::spawn(with_notice_scope(
+        NoticeScope::Window(window_id),
+        run_arena_column(Arc::clone(state), request, col_cancel),
+    ));
 }
 
 /// Everything one column task needs to send its request.
@@ -958,6 +977,8 @@ async fn finish_arena_column(
     if let Ok(mut arenas) = state.active_arenas.lock() {
         if arenas.get(&session_id).is_some_and(ArenaRun::is_finished) {
             arenas.remove(&session_id);
+            // Sent under the lock, so that a retry starting now reports its start after this.
+            state.emit(CoreEvent::ArenaRunEnded { session_id });
         }
         state.sync_active_arena_count(arenas.len());
     }
@@ -1058,9 +1079,15 @@ fn enqueue_arena_branches(
     };
     let s = Arc::clone(state);
     // A pick moves the active leaf, so it must not overtake a message that waits for a compaction.
-    state.enqueue_branch_switch_task(context.conversation_id, async move {
-        add_arena_branches(&s, context.conversation_id, &session, activate).await;
-    });
+    state.enqueue_branch_switch_task(
+        context.conversation_id,
+        with_notice_scope(
+            NoticeScope::Conversation(context.conversation_id),
+            async move {
+                add_arena_branches(&s, context.conversation_id, &session, activate).await;
+            },
+        ),
+    );
 }
 
 /// Adds the prompt and completed columns of `session` that are not yet in the conversation as
@@ -1207,6 +1234,7 @@ impl EngineState {
             };
             if remove {
                 arenas.remove(&session_id);
+                self.emit(CoreEvent::ArenaRunEnded { session_id });
             }
             self.sync_active_arena_count(arenas.len());
         }
@@ -1235,6 +1263,7 @@ mod tests {
         state.active_arenas.lock().unwrap().insert(
             session_id,
             ArenaRun {
+                window_id: WindowId::new(),
                 session,
                 cancel: CancellationToken::new(),
                 column_cancels: vec![CancellationToken::new(); 2],
@@ -1243,6 +1272,45 @@ mod tests {
             },
         );
         session_id
+    }
+
+    #[tokio::test]
+    async fn list_and_stop_report_what_is_really_running() {
+        let (state, mut rx) = test_engine_state();
+        let session_id = register_live_run(&state);
+        // As if the first save had failed: the run still costs money, so it must be listed.
+        state.store.delete_arena_session(session_id).unwrap();
+        let window_id = WindowId::new();
+        super::super::arena_history::handle_list_arena_sessions(&state, window_id, 10).await;
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            matches!(
+                &events[..],
+                [CoreEvent::ArenaSessionsListed { sessions, .. }]
+                    if sessions.len() == 1 && sessions[0].id == session_id && sessions[0].is_running
+            ),
+            "{events:?}"
+        );
+
+        // A live run reports its own end, once its columns have stopped.
+        dispatch_stop_arena(&state, session_id);
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state.active_arenas.lock().unwrap()[&session_id]
+                .cancel
+                .is_cancelled()
+        );
+
+        // A window that missed that end still offers Stop, and must learn that the run is over.
+        state.active_arenas.lock().unwrap().clear();
+        dispatch_stop_arena(&state, session_id);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CoreEvent::ArenaRunEnded { session_id: ended }) if ended == session_id
+        ));
     }
 
     fn completion(session_id: ArenaSessionId, status: MessageStatus) -> ArenaColumnCompletion {

@@ -25,19 +25,7 @@ async fn stop_generation_on_conversation_a_leaves_conversation_b_pending_mcp_app
             config: mock_stdio_mcp_config("mock-fs", &crash_flag),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, tools }
-            if servers.iter().any(|(cfg, st)| {
-                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && tools
-                .iter()
-                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    wait_mcp_connected(&mut rx, "mock-fs").await;
 
     let conv_a = shale_core::ConversationId::new();
     let conv_b = shale_core::ConversationId::new();
@@ -54,6 +42,7 @@ async fn stop_generation_on_conversation_a_leaves_conversation_b_pending_mcp_app
                 model_id: "gpt-4.1".into(),
                 params: ModelParams::default(),
                 use_knowledge: false,
+                preset_id: None,
             })
             .unwrap();
     }
@@ -185,22 +174,7 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
             config: mock_stdio_mcp_config("mock-multi", &crash_flag),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, tools }
-            if servers.iter().any(|(cfg, st)| {
-                cfg.id == "mock-multi"
-                    && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && tools
-                .iter()
-                .filter(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID)
-                .count()
-                >= 2 =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    wait_mcp_connected(&mut rx, "mock-multi").await;
 
     let conv_id = shale_core::ConversationId::new();
     handle
@@ -214,6 +188,7 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -294,19 +269,7 @@ async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denie
             config: mock_stdio_slow_mcp_config("mock-slow", &started_flag, &cancel_log),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, tools }
-            if servers.iter().any(|(cfg, st)| {
-                cfg.id == "mock-slow" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && tools
-                .iter()
-                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    wait_mcp_connected(&mut rx, "mock-slow").await;
 
     let conv_id = shale_core::ConversationId::new();
     handle
@@ -320,6 +283,7 @@ async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denie
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -517,6 +481,7 @@ async fn unsent_auto_approved_call() -> UnsentAutoApprovedCall {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -728,19 +693,7 @@ async fn branch_navigation_keeps_pending_mcp_approval_on_streaming_branch() {
             config: mock_stdio_mcp_config("mock-fs", &crash_flag),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, tools }
-            if servers.iter().any(|(cfg, st)| {
-                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && tools
-                .iter()
-                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    wait_mcp_connected(&mut rx, "mock-fs").await;
 
     handle
         .send(AppCommand::Regenerate {
@@ -751,6 +704,7 @@ async fn branch_navigation_keeps_pending_mcp_approval_on_streaming_branch() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
     let (new_id, call_id) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {

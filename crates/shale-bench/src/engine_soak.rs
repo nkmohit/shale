@@ -615,6 +615,7 @@ impl EngineDriver {
                 .to_owned(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })?;
 
         if stop_mid_stream {
@@ -708,12 +709,13 @@ impl EngineDriver {
             .collect();
         let column_count = targets.len();
         self.send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: format!("Engine soak cycle {cycle}: compare eviction strategies."),
             targets,
         })?;
         let arena = self
             .wait_for("ArenaStarted", |event| match event {
-                CoreEvent::ArenaStarted { session } => Some(Ok(session.id)),
+                CoreEvent::ArenaStarted { session, .. } => Some(Ok(session.id)),
                 _ => None,
             })
             .await?;

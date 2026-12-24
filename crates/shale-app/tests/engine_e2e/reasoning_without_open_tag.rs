@@ -211,6 +211,7 @@ fn send_message_after(
             model_id: MODEL.into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 }
@@ -474,6 +475,7 @@ async fn arena_column_that_ends_at_the_closing_tag_keeps_its_text() {
         session
             .handle
             .send(AppCommand::RunArena {
+                window_id: shale_core::WindowId::new(),
                 prompt: "Hi".into(),
                 // The server answers only one of them.
                 targets: vec![

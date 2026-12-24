@@ -18,7 +18,9 @@ use shale_app::{
     APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, LazyEventBroadcaster,
     RssDemandTracker, RssSnapshot, RssTelemetryControl, StartupTracer, rss_bytes_to_mib,
 };
-use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
+use shale_core::{
+    AppCommand, ConversationId, CoreEvent, Notice, NoticeScope, NotificationLevel, WindowId,
+};
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
     run_throttled_integrity_check_weak,
@@ -33,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
 use crate::hotkey_router::{HotkeyWindowRouter, run_hotkey_event_loop};
+use crate::notice_router::{NoticeRouter, run_notice_loop};
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
@@ -48,9 +51,14 @@ fn should_deliver_event_to_window(
         CoreEvent::SearchResults { window_id, .. }
         | CoreEvent::SearchFailed { window_id, .. }
         | CoreEvent::SaveDestinationChecked { window_id, .. }
+        | CoreEvent::ArenaSessionsListed { window_id, .. }
+        | CoreEvent::ArenaSessionsListFailed { window_id }
+        | CoreEvent::ArenaSessionLoaded { window_id, .. }
         | CoreEvent::ExportNeedsReplaceConfirmation { window_id, .. } => {
             *window_id == target_window_id
         }
+        // `NoticeRouter` picks the window for these.
+        CoreEvent::Notification { .. } => false,
         // The engine knows the primary window as `None`.
         CoreEvent::ConversationLoadFailed { window_id, .. } => {
             window_id.map_or(is_primary, |id| id == target_window_id)
@@ -262,6 +270,7 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
+    pub(crate) notice_rx: Option<mpsc::UnboundedReceiver<Notice>>,
     pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
     pub(crate) hotkey_router: HotkeyWindowRouter,
     /// Optional main-thread hotkey starter scheduled after the first frame
@@ -381,6 +390,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
             win_state.multi_window_scoped = true;
             win_state.inherit_global_theme = true;
+            win_state.notices_shown_by_app = true;
             win_state.pending_conversation_id = target_conv;
             win_state.perf.rss_mb = rss_bytes_to_mib(rss_atomic.load(Ordering::Relaxed));
 
@@ -595,6 +605,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         on_command,
         on_new_window,
         mut event_rx,
+        notice_rx,
         hotkey_rx,
         hotkey_router,
         deferred_hotkey_inline,
@@ -609,6 +620,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let mut initial_state = ShaleUiState::default();
     let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
+    initial_state.notices_shown_by_app = true;
     initial_state.accept_initial_conversation = !quick_ask;
     initial_state.perf.rss_mb = rss_bytes_to_mib(rss_atomic.load(Ordering::Relaxed));
 
@@ -655,6 +667,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         (None, None)
     };
 
+    let notices = NoticeRouter::new(hotkey_router.clone(), Arc::clone(&deferred_secrets), cx);
     let options = primary_window_options(quick_ask, cx);
     let primary_rss_slot = (!quick_ask).then(|| rss_coordinator.allocate_slot());
     let primary_rss_cb = primary_rss_slot.map(|slot| rss_coordinator.visibility_callback(slot));
@@ -780,38 +793,34 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         let probe_view = view.clone();
         let probe_secrets = Arc::clone(&deferred_secrets);
         let status_secrets = Arc::clone(&deferred_secrets);
+        let status_notices = notices.clone();
         cx.spawn(async move |cx| {
             let status = cx
                 .background_executor()
                 .spawn(async move { probe_secrets.wait_status() })
                 .await;
+            // A late probe may have upgraded the store since the wait ended;
+            // never overwrite its event with the older status.
+            let status = status_secrets.try_status().unwrap_or(status);
+            let status_event = secret_store_status_event(&status);
             let _ = window_handle.update(cx, |_, window, cx| {
-                // A late probe may have upgraded the store since the wait ended;
-                // never overwrite its event with the older status.
-                let status = status_secrets.try_status().unwrap_or(status);
-                let status_event = secret_store_status_event(&status);
-                let warning = status.warning_message();
-                if warning.is_some() {
-                    tracing::warn!(
-                        backend = status.label(),
-                        "running with volatile in-memory secret store"
-                    );
-                }
                 let _ = probe_view.update(cx, |v, cx| {
                     v.apply_core_event(status_event, window, cx);
-                    if let Some(warning) = warning {
-                        v.apply_core_event(
-                            CoreEvent::Notification {
-                                level: NotificationLevel::Warning,
-                                title: "OS Keychain Unavailable".to_owned(),
-                                message: warning,
-                            },
-                            window,
-                            cx,
-                        );
-                    }
                 });
             });
+            if let Some(message) = status.warning_message() {
+                tracing::warn!(
+                    backend = status.label(),
+                    "running with volatile in-memory secret store"
+                );
+                let notice = Notice {
+                    scope: NoticeScope::App,
+                    level: NotificationLevel::Warning,
+                    title: "OS Keychain Unavailable".to_owned(),
+                    message,
+                };
+                cx.update(|cx| status_notices.show(notice, cx));
+            }
         })
         .detach();
 
@@ -821,7 +830,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         // connection + sqlite3_interrupt handle so it never blocks
         // interactive queries or shutdown drain / WAL checkpoint.
         let maintenance_store = Weak::clone(&integrity_store);
-        let integrity_view = view.clone();
+        let integrity_notices = notices.clone();
         let integrity_stop = shutdown.ui_stop_token();
         let integrity_cancel = shutdown.integrity_cancel_handle();
         cx.spawn(async move |cx| {
@@ -868,12 +877,11 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                             );
                         }
                     }
-                    if let Some(event) = integrity_check_notification(&integrity_db_path, &outcome) {
-                        let _ = window_handle.update(cx, |_, window, cx| {
-                            let _ = integrity_view.update(cx, |v, cx| {
-                                v.apply_core_event(event, window, cx);
-                            });
-                        });
+                    if let Some(notice) =
+                        integrity_check_notification(&integrity_db_path, &outcome)
+                            .and_then(|event| event.notice())
+                    {
+                        cx.update(|cx| integrity_notices.show(notice, cx));
                     }
                 }
                 Err(err) => {
@@ -931,6 +939,16 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             run_hotkey_event_loop(hotkey_router, hotkey_rx, hotkey_stop, cx).await;
         })
         .detach();
+
+        // Show the engine's notices. Like the hotkey loop, this starts once the primary
+        // window exists, so earlier notices stay queued, and it outlives that window.
+        if let Some(notice_rx) = notice_rx {
+            let notice_stop = shutdown.ui_stop_token();
+            cx.spawn(async move |cx| {
+                run_notice_loop(notices, notice_rx, notice_stop, cx).await;
+            })
+            .detach();
+        }
 
         // Stream CoreEvents from the primary unbounded mpsc channel (created prior
         // to startup bootstrap so no early bootstrap events are missed, and dropped
@@ -1101,6 +1119,7 @@ mod tests {
                     on_command: Arc::new(|_| {}),
                     on_new_window: Arc::new(|_| {}),
                     event_rx,
+                    notice_rx: None,
                     hotkey_rx,
                     hotkey_router: router.clone(),
                     deferred_hotkey_inline: None,
@@ -1134,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn window_bridge_filters_cross_window_search_events_only() {
+    fn window_bridge_filters_events_of_other_windows_and_all_notices() {
         let win_a = WindowId::new();
         let win_b = WindowId::new();
 
@@ -1157,10 +1176,18 @@ mod tests {
             request_seq: 2,
             message: "disk I/O error".into(),
         };
-        let shared = CoreEvent::Notification {
+        let list_a = CoreEvent::ArenaSessionsListed {
+            window_id: win_a,
+            sessions: Vec::new(),
+            has_more: false,
+        };
+        let shared = CoreEvent::ArenaRunEnded {
+            session_id: shale_core::ArenaSessionId::new(),
+        };
+        let notice = CoreEvent::Notification {
             level: NotificationLevel::Info,
             title: "Info".into(),
-            message: "Shared event".into(),
+            message: "Shown by the notice router".into(),
         };
 
         assert!(should_deliver_event_to_window(&ev_a, win_a, false));
@@ -1194,6 +1221,25 @@ mod tests {
             assert!(should_deliver_event_to_window(&event, win_a, false));
             assert!(!should_deliver_event_to_window(&event, win_b, false));
         }
+        // Every window lists a run that is going, so that it can be stopped from there.
+        let started = CoreEvent::ArenaStarted {
+            window_id: win_a,
+            session: Box::new(
+                shale_core::ArenaSession::new(
+                    "Compare",
+                    vec![shale_core::ArenaColumn::new(
+                        shale_core::ProviderKind::OpenAi,
+                        "gpt-4.1",
+                        shale_core::ModelParams::default(),
+                    )],
+                )
+                .expect("valid session"),
+            ),
+        };
+        assert!(should_deliver_event_to_window(&started, win_b, false));
+        assert!(should_deliver_event_to_window(&list_a, win_a, false));
+        assert!(!should_deliver_event_to_window(&list_a, win_b, false));
+        assert!(!should_deliver_event_to_window(&notice, win_a, false));
     }
 
     #[test]

@@ -120,6 +120,7 @@ async fn assert_chat_reply_is_flagged(
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
     let (message_id, status) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -260,6 +261,7 @@ async fn arena_column_and_quick_ask_flag_a_safety_stop() {
     };
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "Tell me".into(),
             targets: vec![target("mock-a"), target("mock-b")],
         })

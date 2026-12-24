@@ -275,11 +275,9 @@ fn arena_empty_slots_choose_add_remove_and_run_selected_targets(cx: &mut TestApp
 
         let recorded = commands.lock().unwrap();
         let run_targets = recorded.iter().find_map(|c| match c {
-            AppCommand::RunArena { prompt, targets }
-                if prompt == "Compare error handling in Rust vs Go" =>
-            {
-                Some(targets.clone())
-            }
+            AppCommand::RunArena {
+                prompt, targets, ..
+            } if prompt == "Compare error handling in Rust vs Go" => Some(targets.clone()),
             _ => None,
         });
         let run_targets = run_targets.expect("RunArena command must be emitted");
@@ -449,7 +447,7 @@ fn arena_enforces_over_budget_confirmation_for_remote_models(cx: &mut TestAppCon
         assert_eq!(emitted.len(), 1);
         assert!(matches!(
             &emitted[0],
-            AppCommand::RunArena { prompt, targets }
+            AppCommand::RunArena { prompt, targets, .. }
                 if prompt == "Compare Rust async runtimes" && targets.len() == 2
         ));
     })
@@ -557,6 +555,7 @@ fn arena_history_lists_reopens_and_deletes_past_runs(cx: &mut TestAppContext) {
     }
     session.winner = Some(0);
     let session_id = session.id;
+    let window_id = state.window_id;
     let (handle, view, commands) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -565,12 +564,13 @@ fn arena_history_lists_reopens_and_deletes_past_runs(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(matches!(
             commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
-            [AppCommand::ListArenaSessions { limit: 100 }]
+            [AppCommand::ListArenaSessions { limit: 100, .. }]
         ));
 
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ArenaSessionsListed {
+                    window_id,
                     sessions: vec![shale_core::ArenaSessionSummary::new(&session, false)],
                     has_more: false,
                 },
@@ -589,11 +589,13 @@ fn arena_history_lists_reopens_and_deletes_past_runs(cx: &mut TestAppContext) {
         window.click("arena-history-open-0", cx);
         assert!(matches!(
             commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
-            [AppCommand::OpenArenaSession { session_id: id }] if id == session_id
+            [AppCommand::OpenArenaSession { window_id: asking, session_id: id }]
+                if asking == window_id && id == session_id
         ));
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ArenaSessionLoaded {
+                    window_id,
                     session: Box::new(session.clone()),
                     context_message_count: None,
                 },
@@ -627,6 +629,74 @@ fn arena_history_lists_reopens_and_deletes_past_runs(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn arena_history_stops_a_run_of_another_window(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    let column = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default());
+    let session = ArenaSession::new("Costly question", vec![column.clone(), column])
+        .expect("valid arena session");
+    let session_id = session.id;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("arena-history-toggle", cx);
+        view.update(cx, |v, cx| {
+            let window_id = v.state().window_id;
+            v.apply_core_event(
+                CoreEvent::ArenaSessionsListed {
+                    window_id,
+                    sessions: Vec::new(),
+                    has_more: false,
+                },
+                window,
+                cx,
+            );
+            // The run starts elsewhere while the list is open here.
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: shale_core::WindowId::new(),
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            assert!(v.state().arena_session.is_none());
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history-open-0").is_none());
+        assert!(window.try_find("arena-history-delete-0").is_none());
+        assert_eq!(
+            window
+                .find("arena-history-stop-0")
+                .label()
+                .map(|l| l.to_string()),
+            Some("Stop Arena run: Costly question".to_owned())
+        );
+
+        commands.lock().unwrap().clear();
+        window.click("arena-history-stop-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
+            [AppCommand::StopArena { session_id: id }] if id == session_id
+        ));
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::ArenaRunEnded { session_id }, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history-stop-0").is_none());
+        commands.lock().unwrap().clear();
+        window.click("arena-history-open-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
+            [AppCommand::OpenArenaSession { session_id: id, .. }] if id == session_id
+        ));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn reopening_an_arena_run_restores_its_prompt_only_in_the_window_that_asked(
     cx: &mut TestAppContext,
 ) {
@@ -652,12 +722,18 @@ fn reopening_an_arena_run_restores_its_prompt_only_in_the_window_that_asked(
                     window: &mut gpui_kit::Window,
                     cx: &mut gpui_kit::App| {
             view.update(cx, |v, cx| {
-                if asked {
-                    v.state_mut().arena_history.pending_reopen = Some(session.id);
-                }
+                // Also when another window asks: a refused request of this window can still be
+                // pending for the same run.
+                v.state_mut().arena_history.pending_reopen = Some(session.id);
+                let window_id = if asked {
+                    v.state().window_id
+                } else {
+                    shale_core::WindowId::new()
+                };
                 let session = Box::new(session.clone());
                 v.apply_core_event(
                     CoreEvent::ArenaSessionLoaded {
+                        window_id,
                         session,
                         context_message_count: None,
                     },
@@ -707,7 +783,13 @@ fn arena_history_stops_loading_when_the_list_fails(cx: &mut TestAppContext) {
         window.click("arena-history-toggle", cx);
         view.update(cx, |v, cx| {
             assert!(!v.state().arena_history.load_failed);
-            v.apply_core_event(CoreEvent::ArenaSessionsListFailed, window, cx);
+            v.apply_core_event(
+                CoreEvent::ArenaSessionsListFailed {
+                    window_id: v.state().window_id,
+                },
+                window,
+                cx,
+            );
             assert!(v.state().arena_history.load_failed);
         });
         window.render_frame(cx);

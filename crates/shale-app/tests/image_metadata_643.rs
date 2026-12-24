@@ -205,6 +205,7 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
             model_id: "claude-sonnet-4-5".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("send");
     let (body, warnings) = finish_turn(&listener, &mut events).await;
@@ -294,6 +295,7 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
             model_id: "claude-sonnet-4-5".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("edit");
     let (body, warnings) = finish_turn(&listener, &mut events).await;

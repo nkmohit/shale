@@ -4,40 +4,63 @@ use std::sync::Arc;
 
 use shale_core::{
     ArenaSessionId, ArenaSessionSummary, CoreEvent, MIN_GENERATION_WINDOW_MS, NotificationLevel,
+    WindowId,
 };
 
 use super::*;
 
 impl EngineState {
-    fn is_arena_session_active(&self, session_id: ArenaSessionId) -> bool {
+    pub(super) fn is_arena_session_active(&self, session_id: ArenaSessionId) -> bool {
         self.active_arenas
             .lock()
             .is_ok_and(|arenas| arenas.contains_key(&session_id))
     }
 }
 
-pub(super) async fn handle_list_arena_sessions(state: &Arc<EngineState>, limit: usize) {
+pub(super) async fn handle_list_arena_sessions(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    limit: usize,
+) {
     let store = Arc::clone(&state.store);
     // One extra row tells the UI whether there is an older page to offer.
     let fetch = limit.saturating_add(1);
     let error = match tokio::task::spawn_blocking(move || store.list_arena_sessions(fetch)).await {
         Ok(Ok(rows)) => {
             let has_more = rows.len() > limit;
+            // Held until the list is sent: a run that ends meanwhile reports its end after the
+            // list, so no window keeps showing it as running.
+            let active_runs = state.active_arenas.lock().ok();
+            let is_active = |id: &ArenaSessionId| {
+                active_runs
+                    .as_ref()
+                    .is_some_and(|runs| runs.contains_key(id))
+            };
             let mut sessions = Vec::with_capacity(rows.len().min(limit));
             let mut unreadable = 0_usize;
             for row in rows.into_iter().take(limit) {
                 match row {
-                    Ok(s) => sessions.push(ArenaSessionSummary::new(
-                        &s,
-                        state.is_arena_session_active(s.id),
-                    )),
+                    Ok(s) => sessions.push(ArenaSessionSummary::new(&s, is_active(&s.id))),
                     Err(err) => {
                         tracing::warn!(error = %err, "skipping unreadable arena session");
                         unreadable += 1;
                     }
                 }
             }
-            state.emit(CoreEvent::ArenaSessionsListed { sessions, has_more });
+            // A live run is billed, so it must be listed, and so be stoppable, even if its row
+            // could not be stored or lies beyond this page.
+            for run in active_runs.iter().flat_map(|runs| runs.values()) {
+                if sessions.iter().all(|s| s.id != run.session.id) {
+                    sessions.push(ArenaSessionSummary::new(&run.session, true));
+                }
+            }
+            sessions.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+            state.emit(CoreEvent::ArenaSessionsListed {
+                window_id,
+                sessions,
+                has_more,
+            });
+            drop(active_runs);
             if unreadable > 0 {
                 let runs = if unreadable == 1 {
                     "1 past Arena run".to_owned()
@@ -56,7 +79,7 @@ pub(super) async fn handle_list_arena_sessions(state: &Arc<EngineState>, limit: 
         Err(err) => err.to_string(),
     };
     tracing::error!(%error, "listing arena sessions failed");
-    state.emit(CoreEvent::ArenaSessionsListFailed);
+    state.emit(CoreEvent::ArenaSessionsListFailed { window_id });
     state.notify(
         NotificationLevel::Error,
         "Arena History",
@@ -66,6 +89,7 @@ pub(super) async fn handle_list_arena_sessions(state: &Arc<EngineState>, limit: 
 
 pub(super) async fn handle_open_arena_session(
     state: &Arc<EngineState>,
+    window_id: WindowId,
     session_id: ArenaSessionId,
 ) {
     // The stored copy of a live run lags its stream, so a snapshot of it would miss deltas.
@@ -110,6 +134,7 @@ pub(super) async fn handle_open_arena_session(
                 }
             }
             state.emit(CoreEvent::ArenaSessionLoaded {
+                window_id,
                 session: Box::new(session),
                 context_message_count,
             });

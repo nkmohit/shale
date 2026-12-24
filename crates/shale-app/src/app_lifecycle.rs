@@ -790,6 +790,7 @@ mod tests {
                 model_id: "test-model".to_owned(),
                 params: ModelParams::default(),
                 use_knowledge: false,
+                preset_id: None,
             })?;
         }
         // The engine may not even have taken the commands from its channel yet.

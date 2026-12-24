@@ -74,6 +74,34 @@ impl HotkeyWindowRouter {
         Some((entry.handle, entry.view.clone()))
     }
 
+    /// Returns the open windows, starting with the focused or most recently active one.
+    pub(crate) fn open_windows(
+        &self,
+        cx: &mut App,
+    ) -> Vec<(AnyWindowHandle, Entity<ShaleRootView>)> {
+        if let Some(focused) = cx.active_window() {
+            self.mark_most_recent(focused.window_id());
+        }
+        let open = cx.windows();
+        let windows = self.windows.borrow();
+        windows
+            .iter()
+            .rev()
+            .filter(|entry| open.contains(&entry.handle))
+            .filter_map(|entry| Some((entry.handle, entry.view.upgrade()?)))
+            .collect()
+    }
+
+    /// Returns the view of a window, which can outlive the window for a moment.
+    pub(crate) fn view_of(&self, window_id: WindowId) -> Option<Entity<ShaleRootView>> {
+        let windows = self.windows.borrow();
+        windows
+            .iter()
+            .find(|entry| entry.handle.window_id() == window_id)?
+            .view
+            .upgrade()
+    }
+
     fn mark_most_recent(&self, window_id: WindowId) {
         let mut windows = self.windows.borrow_mut();
         if let Some(index) = windows

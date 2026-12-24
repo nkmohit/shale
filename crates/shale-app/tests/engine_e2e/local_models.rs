@@ -183,6 +183,7 @@ impl TestEngine {
                 model_id: model_id.into(),
                 params,
                 use_knowledge: false,
+                preset_id: None,
             })
             .unwrap();
         let mut warnings = Vec::new();
@@ -549,6 +550,7 @@ async fn background_auto_title_works_for_reasoning_models() {
             model_id: REASONING_MODEL.into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 

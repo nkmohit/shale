@@ -187,7 +187,7 @@ impl Harness {
 
     async fn started(&mut self) -> ArenaSessionId {
         recv_until(&mut self.rx, Duration::from_secs(5), |ev| match ev {
-            CoreEvent::ArenaStarted { session } => Some(session.id),
+            CoreEvent::ArenaStarted { session, .. } => Some(session.id),
             _ => None,
         })
         .await
@@ -248,6 +248,7 @@ async fn arena_from_conversation_sends_history_and_keeps_answers_as_siblings() {
     let models = ["model-a", "model-b", "model-c", "model-d"];
     h.handle
         .send(AppCommand::RunArenaFromConversation {
+            window_id: shale_core::WindowId::new(),
             conversation_id,
             leaf_id,
             prompt: "follow-up".into(),
@@ -336,6 +337,7 @@ async fn column_finishing_after_the_pick_joins_as_a_branch_without_taking_over()
     let conversation_id = seeded.conversation().id;
     h.handle
         .send(AppCommand::RunArenaFromConversation {
+            window_id: shale_core::WindowId::new(),
             conversation_id,
             leaf_id: seeded.conversation().active_leaf.unwrap(),
             prompt: "follow-up".into(),
@@ -365,6 +367,7 @@ async fn column_finishing_after_the_pick_joins_as_a_branch_without_taking_over()
     );
     h.handle
         .send(AppCommand::RetryArenaColumn {
+            window_id: shale_core::WindowId::new(),
             session_id,
             column_index: 1,
             target: target(STALLS_ONCE),
@@ -395,6 +398,7 @@ async fn picking_a_winner_keeps_a_running_reply_in_the_same_chat() {
     let leaf_id = seeded.conversation().active_leaf.unwrap();
     h.handle
         .send(AppCommand::RunArenaFromConversation {
+            window_id: shale_core::WindowId::new(),
             conversation_id,
             leaf_id,
             prompt: "follow-up".into(),
@@ -416,6 +420,7 @@ async fn picking_a_winner_keeps_a_running_reply_in_the_same_chat() {
             model_id: WAITS.into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
     let reply_id = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
@@ -488,6 +493,7 @@ async fn stopping_one_column_leaves_the_others_and_retry_sends_one_request() {
     let models: Vec<&str> = MOCK_ARENA_MODELS.iter().map(|m| m.0).collect();
     h.handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "compare".into(),
             targets: models.iter().map(|m| target(m)).collect(),
         })
@@ -521,6 +527,7 @@ async fn stopping_one_column_leaves_the_others_and_retry_sends_one_request() {
     for _ in 0..2 {
         h.handle
             .send(AppCommand::RetryArenaColumn {
+                window_id: shale_core::WindowId::new(),
                 session_id,
                 column_index: 1,
                 target: target(models[1]),
@@ -547,6 +554,7 @@ async fn failed_column_can_be_retried_while_another_column_streams() {
     let mut h = Harness::new(server.base_url.clone()).await;
     h.handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "compare".into(),
             targets: vec![target(STALLS_ONCE), target(FAILS_ONCE)],
         })
@@ -559,6 +567,7 @@ async fn failed_column_can_be_retried_while_another_column_streams() {
 
     h.handle
         .send(AppCommand::RetryArenaColumn {
+            window_id: shale_core::WindowId::new(),
             session_id,
             column_index: 1,
             target: target(FAILS_ONCE),
@@ -593,6 +602,7 @@ async fn pick_while_a_column_runs(h: &mut Harness) -> (ArenaSessionId, Conversat
     let conversation_id = seeded.conversation().id;
     h.handle
         .send(AppCommand::RunArenaFromConversation {
+            window_id: shale_core::WindowId::new(),
             conversation_id,
             leaf_id: seeded.conversation().active_leaf.unwrap(),
             prompt: "follow-up".into(),

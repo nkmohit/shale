@@ -277,6 +277,7 @@ async fn send_turn(
             model_id: model_id.into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
     finish_turn(rx, conversation, false).await.1
@@ -431,6 +432,7 @@ async fn wait_for_titled_chat(handle: &EngineHandle, rx: &mut Events, provider: 
             model_id: "blind".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
     // The server answers every request, also the one for a title, with "ok".
@@ -472,6 +474,7 @@ async fn the_image_note_reaches_only_the_model() {
         model_id: "blind".into(),
         params: ModelParams::default(),
         use_knowledge: false,
+        preset_id: None,
     };
 
     // Both prompts are too short to need a title from the model. The first reply succeeds on a
@@ -491,6 +494,7 @@ async fn the_image_note_reaches_only_the_model() {
                 model_id: model_id.into(),
                 params: ModelParams::default(),
                 use_knowledge: false,
+                preset_id: None,
             })
             .unwrap();
         let (reply, warned) = finish_turn(&mut rx, conversation, should_fail).await;

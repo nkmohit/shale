@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use shale_core::{
-    AppCommand, ArenaContext, Conversation, ConversationId, MessageId, NotificationLevel,
+    AppCommand, ArenaContext, Conversation, ConversationId, MessageId, NoticeScope,
+    NotificationLevel,
 };
 
 use crate::hotkey::HotkeyCommand;
@@ -50,6 +51,7 @@ use super::mcp_context::{
     handle_complete_mcp_argument, handle_get_mcp_prompt, handle_read_mcp_resource,
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
+use super::notices::{asking_window, with_notice_scope};
 use super::preferences::{handle_save_preference_changes, reject_change_based_on_defaults};
 use super::providers::{
     handle_delete_api_key, handle_delete_provider_config, handle_install_provider_preset,
@@ -107,10 +109,11 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             model_id,
             params,
             use_knowledge,
+            preset_id,
         } => {
-            let tool_scope = state.request_tool_scope();
+            let tool_scope = state.request_tool_scope(preset_id);
             let s = Arc::clone(state);
-            state.enqueue_turn_task(conversation_id, async move {
+            state.enqueue_reply_task(conversation_id, async move {
                 handle_send_message(
                     &s,
                     SendMessageParams {
@@ -139,10 +142,11 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             model_id,
             params,
             use_knowledge,
+            preset_id,
         } => {
-            let tool_scope = state.request_tool_scope();
+            let tool_scope = state.request_tool_scope(preset_id);
             let s = Arc::clone(state);
-            state.enqueue_turn_task(conversation_id, async move {
+            state.enqueue_reply_task(conversation_id, async move {
                 handle_edit_and_branch(
                     &s,
                     EditAndBranchParams {
@@ -169,10 +173,11 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             model_id,
             params,
             use_knowledge,
+            preset_id,
         } => {
-            let tool_scope = state.request_tool_scope();
+            let tool_scope = state.request_tool_scope(preset_id);
             let s = Arc::clone(state);
-            state.enqueue_turn_task(conversation_id, async move {
+            state.enqueue_reply_task(conversation_id, async move {
                 handle_regenerate(
                     &s,
                     RegenerateParams {
@@ -195,10 +200,11 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             provider_id,
             params,
             use_knowledge,
+            preset_id,
         } => {
-            let tool_scope = state.request_tool_scope();
+            let tool_scope = state.request_tool_scope(preset_id);
             let s = Arc::clone(state);
-            state.enqueue_turn_task(conversation_id, async move {
+            state.enqueue_reply_task(conversation_id, async move {
                 handle_continue_reply(
                     &s,
                     ContinueReplyParams {
@@ -222,13 +228,21 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         AppCommand::StopArena { session_id } => {
             dispatch_stop_arena(state, session_id);
         }
-        AppCommand::RunArena { prompt, targets } => {
+        AppCommand::RunArena {
+            window_id,
+            prompt,
+            targets,
+        } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_run_arena(&s, prompt, targets, None).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_run_arena(&s, window_id, prompt, targets, None).await;
+                }),
+            );
         }
         AppCommand::RunArenaFromConversation {
+            window_id,
             conversation_id,
             leaf_id,
             prompt,
@@ -242,9 +256,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 use_knowledge,
             };
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_run_arena(&s, prompt, targets, Some(context)).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_run_arena(&s, window_id, prompt, targets, Some(context)).await;
+                }),
+            );
         }
         AppCommand::StopArenaColumn {
             session_id,
@@ -253,14 +270,19 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             dispatch_stop_arena_column(state, session_id, column_index);
         }
         AppCommand::RetryArenaColumn {
+            window_id,
             session_id,
             column_index,
             target,
         } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_retry_arena_column(&s, session_id, column_index, target).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_retry_arena_column(&s, window_id, session_id, column_index, target)
+                        .await;
+                }),
+            );
         }
         AppCommand::PickArenaWinner {
             session_id,
@@ -271,17 +293,26 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_pick_arena_winner(&s, session_id, column_index).await;
             });
         }
-        AppCommand::ListArenaSessions { limit } => {
+        AppCommand::ListArenaSessions { window_id, limit } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_list_arena_sessions(&s, limit).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_list_arena_sessions(&s, window_id, limit).await;
+                }),
+            );
         }
-        AppCommand::OpenArenaSession { session_id } => {
+        AppCommand::OpenArenaSession {
+            window_id,
+            session_id,
+        } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_open_arena_session(&s, session_id).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_open_arena_session(&s, window_id, session_id).await;
+                }),
+            );
         }
         AppCommand::DeleteArenaSession { session_id } => {
             let s = Arc::clone(state);
@@ -318,7 +349,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             dispatch_cancel_quick_ask(state, window_id, request_id);
         }
         AppCommand::PromoteQuickAsk {
-            window_id,
+            window_id: asking_id,
             conversation_id,
             prompt,
             response,
@@ -326,21 +357,23 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             unsent_draft,
             provider,
             model_id,
+            params,
             usage,
             latency,
+            preset_id,
         } => {
             // Stop this window's in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
             // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive
             // within a window, but another window may still be waiting for its own answer.
-            dispatch_cancel_quick_ask(state, window_id, None);
+            dispatch_cancel_quick_ask(state, asking_id, None);
             let conv_id = conversation_id.unwrap_or_else(ConversationId::new);
-            let tool_scope = state.request_tool_scope();
+            let tool_scope = state.request_tool_scope(preset_id);
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conv_id, async move {
+            let promote = async move {
                 handle_promote_quick_ask(
                     &s,
                     PromoteQuickAskRequest {
-                        window_id: selection.window_id,
+                        window_id,
                         conversation_id: conv_id,
                         prompt,
                         response,
@@ -348,13 +381,18 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                         unsent_draft,
                         provider,
                         model_id,
+                        params,
                         usage,
                         latency,
                         tool_scope,
                     },
                 )
                 .await;
-            });
+            };
+            state.enqueue_conversation_task(
+                conv_id,
+                with_notice_scope(NoticeScope::Window(asking_id), promote),
+            );
         }
         AppCommand::SearchConversations {
             window_id,
@@ -372,9 +410,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         }
         AppCommand::SelectConversation { conversation_id } => {
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
-                handle_select_conversation(&s, conversation_id, selection).await;
-            });
+            state.enqueue_conversation_task(
+                conversation_id,
+                with_notice_scope(asking_window(window_id), async move {
+                    handle_select_conversation(&s, conversation_id, selection).await;
+                }),
+            );
         }
         AppCommand::CreateConversation {
             title,
@@ -416,9 +457,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             );
             conv.id = conversation_id;
             conv.preset_id = preset_id;
-            let tool_scope = state.request_tool_scope();
+            let tool_scope = state.request_tool_scope(preset_id);
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
+            let start = async move {
                 // After a failure the window gives the text back to the user, so a second try
                 // here could save a message that the user then sends again.
                 if !handle_create_conversation(&s, window_id, conv, request_id).await {
@@ -449,7 +490,11 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                     },
                 )
                 .await;
-            });
+            };
+            state.enqueue_conversation_task(
+                conversation_id,
+                with_notice_scope(NoticeScope::Conversation(conversation_id), start),
+            );
         }
         AppCommand::RenameConversation {
             conversation_id,

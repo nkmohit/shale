@@ -32,6 +32,7 @@ fn arena_four_column_streaming_pick_winner_and_sync_scroll_toggle(cx: &mut TestA
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
                     session: Box::new(session),
                 },
                 window,
@@ -300,6 +301,7 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
                     session: Box::new(session),
                 },
                 window,
@@ -526,6 +528,7 @@ fn arena_zero_clone_render_reuses_column_buffers_and_reads_live_state_on_click(
         ArenaSession::new("Compare zero-copy arena rendering", cols).expect("valid arena session");
     let session_id = session.id;
     state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
         session: Box::new(session),
     });
 
@@ -1326,6 +1329,7 @@ fn arena_narrow_wraps_three_badges_without_clipping_and_resets_track_when_widene
     }
     let session = ArenaSession::new("Compare badge wrapping and code blocks", cols).unwrap();
     state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
         session: Box::new(session),
     });
 
@@ -1694,6 +1698,7 @@ fn arena_column_stopped_by_safety_filter_shows_notice_and_is_not_a_candidate(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
                     session: Box::new(session),
                 },
                 window,

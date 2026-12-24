@@ -311,6 +311,7 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -564,13 +565,14 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
     ];
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: prompt.clone(),
             targets,
         })
         .unwrap();
 
     let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => Some(session.id),
+        CoreEvent::ArenaStarted { session, .. } => Some(session.id),
         _ => None,
     })
     .await;
@@ -687,8 +689,10 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
             unsent_draft: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4o".into(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
+            preset_id: None,
         })
         .unwrap();
     let promoted_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
