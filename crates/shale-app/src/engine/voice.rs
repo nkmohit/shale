@@ -865,6 +865,7 @@ pub(super) fn dispatch_list_audio_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::conversations::handle_set_conversation_selection;
     use crate::engine::settings::handle_select_preset;
     use crate::engine::tests::test_engine_state;
 
@@ -897,14 +898,18 @@ mod tests {
     #[tokio::test]
     async fn choosing_a_local_only_preset_restricts_the_message_being_read_aloud() {
         let (state, _events) = test_engine_state();
-        let (sender, restricted) = watch::channel(false);
-        state.with_voice_runs(|runs| {
-            runs.read_aloud = Some(ReadAloudRun {
-                session_id: VoiceSessionId::new(),
-                cancel: CancellationToken::new(),
-                local_network_only: sender,
+        let read_aloud = || {
+            let (sender, restricted) = watch::channel(false);
+            state.with_voice_runs(|runs| {
+                runs.read_aloud = Some(ReadAloudRun {
+                    session_id: VoiceSessionId::new(),
+                    cancel: CancellationToken::new(),
+                    local_network_only: sender,
+                });
             });
-        });
+            restricted
+        };
+        let restricted = read_aloud();
         let presets = shale_core::builtin_presets();
         for preset in &presets {
             state.store.upsert_preset(preset).expect("save preset");
@@ -921,6 +926,42 @@ mod tests {
         assert!(!*restricted.borrow());
         handle_select_preset(&state, id_of(true)).await;
         assert!(*restricted.borrow());
+
+        // A copy of "Local Private" on a compatible server has only the promise.
+        let mut copy = presets
+            .iter()
+            .find(|preset| preset.id == shale_core::LOCAL_PRIVATE_PRESET_ID)
+            .expect("Local Private")
+            .clone();
+        copy.id = shale_core::PresetId::new();
+        copy.default_provider = Some(shale_core::ProviderKind::OpenAiCompatible);
+        copy.default_params.local_only = true;
+        assert!(!copy.is_local_only());
+        state.store.upsert_preset(&copy).expect("save copy");
+        let restricted = read_aloud();
+        handle_select_preset(&state, copy.id).await;
+        assert!(*restricted.borrow());
+
+        // In a chat with a preset from its folder, the choice is stored in the chat only.
+        let chat = shale_core::Conversation::new("Client");
+        state.store.create_conversation(&chat).expect("save chat");
+        let restricted = read_aloud();
+        for local_only in [false, true] {
+            let model = shale_core::ModelBinding {
+                provider_id: None,
+                provider: shale_core::ProviderKind::Ollama,
+                model_id: "llama".into(),
+                endpoint: None,
+                scanned_url: None,
+                chosen_by_user: true,
+            };
+            let params = shale_core::ModelParams {
+                local_only,
+                ..Default::default()
+            };
+            handle_set_conversation_selection(&state, chat.id, Some(copy.id), model, params).await;
+            assert_eq!(*restricted.borrow(), local_only);
+        }
 
         let hosted = "https://voice.example.com/v1";
         assert!(state.resolve_audio_client(hosted, true).await.is_err());

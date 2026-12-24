@@ -19,6 +19,12 @@ use super::preferences::{
 use super::tool_scope::remember_server_limit;
 use super::*;
 
+/// Whether speech must not go to a hosted service while `preset` is active. A copy of "Local
+/// Private" on a compatible server only has the promise and no local provider.
+fn keeps_voice_local(preset: &AssistantPreset) -> bool {
+    preset.is_local_only() || preset.stays_local()
+}
+
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
     let store = Arc::clone(&state.store);
     let id_str = preset_id.to_string();
@@ -29,7 +35,7 @@ pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: Pr
         if store.list_presets().is_ok_and(|presets| {
             presets
                 .iter()
-                .any(|preset| preset.id == preset_id && preset.is_local_only())
+                .any(|preset| preset.id == preset_id && keeps_voice_local(preset))
         }) {
             voice_state.keep_voice_on_local_network();
         }
@@ -587,7 +593,7 @@ impl EngineState {
             Ok(Ok((presets, active_preset_id))) => {
                 if presets
                     .iter()
-                    .any(|preset| Some(preset.id) == active_preset_id && preset.is_local_only())
+                    .any(|preset| Some(preset.id) == active_preset_id && keeps_voice_local(preset))
                 {
                     self.keep_voice_on_local_network();
                 }
