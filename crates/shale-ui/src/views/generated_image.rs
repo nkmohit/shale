@@ -1,21 +1,26 @@
 //! Native rendering of model-generated images in the chat timeline and the Arena.
 //!
-//! Images arrive as base64 attachments. Decoding can take tens of milliseconds for
-//! a large file, so it runs on the background executor and the result is kept in a
-//! small cache. Each image sits in a box of fixed height, so a finished decode never
-//! changes the height of a virtualized row.
+//! Images arrive as base64 attachments, some from imported chats, so the file is not
+//! trusted. The background executor reads the size from the header, refuses more than
+//! [`MAX_IMAGE_PIXELS`], decodes the first frame, and shrinks it to what the box can show.
+//! GPUI's own decoder has no limit and keeps every frame, so it never sees the file. The
+//! small result is kept in a cache. Each image sits in a box of fixed height, so a finished
+//! decode never changes the height of a virtualized row.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::io::Cursor;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Image, ImageFormat, ObjectFit, SharedString, TestSupportExt as _,
-    div, img, prelude::*, px,
+    AnyElement, App, Context, ObjectFit, RenderImage, SharedString, TestSupportExt as _, div, img,
+    prelude::*, px,
 };
+use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, RgbaImage};
 use shale_core::{
-    AppCommand, ArenaSessionId, Attachment, AttachmentId, AttachmentKind, MessageId, Role,
+    AppCommand, ArenaSessionId, Attachment, AttachmentId, AttachmentKind, MAX_IMAGE_PIXELS,
+    MessageId, Role,
 };
 
 use crate::theme::ShalePalette;
@@ -28,6 +33,15 @@ const MAX_CACHED_IMAGES: usize = 32;
 /// Height of the image box in logical pixels.
 const IMAGE_BOX_HEIGHT: f32 = 360.;
 
+/// Width of the image box in logical pixels.
+const IMAGE_BOX_WIDTH: f32 = 560.;
+
+/// Largest picture kept in memory, in device pixels: the image box on a 3x display.
+const MAX_SHOWN_SIZE: (u32, u32) = (1680, 1080);
+
+/// Most bytes one picture may take while it is decoded: 16-bit RGBA at the pixel limit.
+const MAX_DECODED_BYTES: u64 = MAX_IMAGE_PIXELS * 8;
+
 /// Where a generated image is stored in the UI state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageOwner {
@@ -38,7 +52,7 @@ pub(crate) enum ImageOwner {
 #[derive(Clone)]
 enum CachedImage {
     Loading,
-    Ready(Arc<Image>),
+    Ready(Arc<RenderImage>),
     Failed,
 }
 
@@ -59,7 +73,7 @@ impl GeneratedImageCache {
 
     /// Stores an entry and returns the image it pushed out, whose GPU texture the
     /// caller must release.
-    fn insert(&mut self, id: AttachmentId, image: CachedImage) -> Option<Arc<Image>> {
+    fn insert(&mut self, id: AttachmentId, image: CachedImage) -> Option<Arc<RenderImage>> {
         self.entries.retain(|(key, _)| *key != id);
         self.entries.push_back((id, image));
         if self.entries.len() <= MAX_CACHED_IMAGES {
@@ -78,23 +92,53 @@ fn decode_attachment(mime_type: &str, data_base64: &str) -> CachedImage {
     let format = match mime_type {
         "image/png" => ImageFormat::Png,
         "image/jpeg" => ImageFormat::Jpeg,
-        "image/webp" => ImageFormat::Webp,
+        "image/webp" => ImageFormat::WebP,
         "image/gif" => ImageFormat::Gif,
         _ => return CachedImage::Failed,
     };
-    match shale_core::decode_base64(data_base64) {
-        Some(bytes) if !bytes.is_empty() => {
-            CachedImage::Ready(Arc::new(Image::from_bytes(format, bytes)))
-        }
-        _ => CachedImage::Failed,
+    shale_core::decode_base64(data_base64)
+        .and_then(|bytes| decode_picture(&bytes, format))
+        .map_or(CachedImage::Failed, |picture| {
+            CachedImage::Ready(Arc::new(RenderImage::new(vec![Frame::new(picture)])))
+        })
+}
+
+/// Decodes the first frame of an image file, shrunk to [`MAX_SHOWN_SIZE`], in the BGRA
+/// order that GPUI draws. Returns `None` for a damaged file and for one whose header
+/// declares too many pixels, which is refused before any pixel is decoded.
+fn decode_picture(bytes: &[u8], format: ImageFormat) -> Option<RgbaImage> {
+    // One at a time: several large pictures can become visible together.
+    static DECODING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format)
+        .into_decoder()
+        .ok()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
+        || decoder.total_bytes() > MAX_DECODED_BYTES
+    {
+        return None;
     }
+    let orientation = decoder.orientation().ok()?;
+    let mut picture = DynamicImage::from_decoder(decoder).ok()?;
+    let (max_width, max_height) = MAX_SHOWN_SIZE;
+    if width > max_width || height > max_height {
+        picture = picture.thumbnail(max_width, max_height);
+    }
+    picture.apply_orientation(orientation);
+    let mut pixels = picture.into_rgba8();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(pixels)
 }
 
 impl ShaleRootView {
     fn cache_generated_image(&self, id: AttachmentId, image: CachedImage, cx: &mut App) {
         let evicted = self.generated_image_cache.borrow_mut().insert(id, image);
         if let Some(evicted) = evicted {
-            evicted.remove_asset(cx);
+            cx.drop_image(evicted, None);
         }
     }
 
@@ -189,7 +233,6 @@ impl ShaleRootView {
                 CachedImage::Ready(image) => img(image)
                     .size_full()
                     .object_fit(ObjectFit::Contain)
-                    .with_fallback(move || note("This image could not be displayed."))
                     .into_any_element(),
             };
             list = list.child(
@@ -198,7 +241,7 @@ impl ShaleRootView {
                     .test_support()
                     .aria_label(format!("Generated image {}", att.name))
                     .w_full()
-                    .max_w(px(560.))
+                    .max_w(px(IMAGE_BOX_WIDTH))
                     .gap(px(4.))
                     .child(
                         h_flex()
@@ -239,7 +282,7 @@ mod tests {
     #[test]
     fn cache_is_bounded_and_evicts_the_least_recently_used_image() {
         let mut cache = GeneratedImageCache::default();
-        let ready = || CachedImage::Ready(Arc::new(Image::empty()));
+        let ready = || CachedImage::Ready(Arc::new(RenderImage::new(Vec::new())));
         let ids: Vec<AttachmentId> = (0..=MAX_CACHED_IMAGES)
             .map(|_| AttachmentId::new())
             .collect();
@@ -265,9 +308,62 @@ mod tests {
             decode_attachment("image/png", "%%%"),
             CachedImage::Failed
         ));
+    }
+
+    /// Encodes a plain picture of the given size.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut file = Cursor::new(Vec::new());
+        RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut file, ImageFormat::Png)
+            .expect("encode");
+        file.into_inner()
+    }
+
+    #[test]
+    fn pictures_are_shrunk_to_the_box_and_keep_their_colors() {
+        let shown = decode_picture(&png(3360, 400), ImageFormat::Png).expect("picture");
+        assert_eq!(shown.dimensions(), (1680, 200));
+        assert_eq!(shown.get_pixel(5, 5).0, [30, 20, 10, 255], "BGRA");
+        let small = decode_picture(&png(4, 2), ImageFormat::Png).expect("picture");
+        assert_eq!(small.dimensions(), (4, 2));
+    }
+
+    #[test]
+    fn a_small_file_with_huge_dimensions_is_not_decoded() {
+        // 68 bytes that declare 65,000 x 65,000 pixels, or 17 GB when drawn.
+        const HUGE: &str = "iVBORw0KGgoAAAANSUhEUgAA/egAAP3oAQAAAACKLOSnAAAACElEQVR4nAMAAAAAAUgGidIAAAAASUVORK5CYII=";
+        let bytes = shale_core::decode_base64(HUGE).expect("base64");
+        let declared = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png)
+            .into_dimensions()
+            .expect("the header itself is valid");
+        assert_eq!(declared, (65_000, 65_000));
         assert!(matches!(
-            decode_attachment("image/png", "iVBORw0KGgo="),
-            CachedImage::Ready(_)
+            decode_attachment("image/png", HUGE),
+            CachedImage::Failed
         ));
+    }
+
+    #[test]
+    fn only_the_first_frame_of_an_animation_is_kept() {
+        let mut file = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut file);
+            let frame = |shade| {
+                Frame::new(RgbaImage::from_pixel(
+                    3,
+                    2,
+                    image::Rgba([shade, shade, shade, 255]),
+                ))
+            };
+            encoder
+                .encode_frames([frame(0), frame(255)])
+                .expect("encode");
+        }
+        let base64 = shale_core::encode_base64(&file);
+        let CachedImage::Ready(image) = decode_attachment("image/gif", &base64) else {
+            panic!("the first frame should be shown");
+        };
+        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.as_bytes(0).expect("frame")[..4], [0, 0, 0, 255]);
     }
 }

@@ -1,4 +1,9 @@
-use shale_core::{Attachment, ConversationId, CostSummary, Message, Role};
+use std::sync::Mutex;
+
+use shale_core::{
+    Attachment, AttachmentId, AttachmentKind, Conversation, ConversationId, CostSummary, Message,
+    Role,
+};
 
 use super::helpers::*;
 use super::*;
@@ -192,4 +197,276 @@ async fn generated_images_are_stored_priced_shown_in_arena_and_saved() {
 
     handle.shutdown();
     mock.shutdown().await;
+}
+
+/// A picture server that records the body of every request and answers only once `true` is
+/// sent on the returned gate. It speaks both the OpenAI and the Gemini format.
+async fn spawn_gated_picture_server() -> (
+    String,
+    Arc<Mutex<Vec<serde_json::Value>>>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind picture server");
+    let base_url = format!("http://{}/v1", listener.local_addr().expect("local_addr"));
+    let requests: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let seen = Arc::clone(&requests);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut gate = gate_rx.clone();
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let (head, body) = loop {
+                    match socket.read(&mut tmp).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                        _ => return,
+                    }
+                    // The JSON body is complete once it parses.
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(json) =
+                            serde_json::from_slice::<serde_json::Value>(&buf[pos + 4..])
+                    {
+                        break (String::from_utf8_lossy(&buf[..pos]).into_owned(), json);
+                    }
+                };
+                let is_picture =
+                    head.contains("/images/generations") || head.contains("-image:stream");
+                if !is_picture {
+                    // Requests for a title and the like are not what these tests count.
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                }
+                seen.lock().unwrap().push(body);
+                if gate.wait_for(|open| *open).await.is_err() {
+                    return;
+                }
+                let png = shale_bench::mock_server::MOCK_IMAGE_PNG_BASE64;
+                let (content_type, reply) = if head.contains("/images/generations") {
+                    let reply = serde_json::json!({
+                        "data": [{ "b64_json": png }],
+                        "usage": { "input_tokens": 10, "output_tokens": 1_000 },
+                    });
+                    ("application/json", reply.to_string())
+                } else {
+                    let event = serde_json::json!({
+                        "candidates": [{
+                            "content": { "parts": [
+                                { "inlineData": { "mimeType": "image/png", "data": png } },
+                            ] },
+                            "finishReason": "STOP",
+                        }],
+                        "usageMetadata": { "promptTokenCount": 10, "candidatesTokenCount": 1_120 },
+                    });
+                    ("text/event-stream", format!("data: {event}\n\n"))
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    reply.len()
+                );
+                let _ = socket.write_all((head + &reply).as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (base_url, requests, gate_tx)
+}
+
+/// Waits until the server has received `count` picture requests.
+async fn wait_for_requests(requests: &Mutex<Vec<serde_json::Value>>, count: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while requests.lock().unwrap().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the picture request should arrive");
+}
+
+#[tokio::test]
+async fn regenerating_twice_orders_one_picture() {
+    let (base_url, requests, gate) = spawn_gated_picture_server().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    gate.send_replace(true);
+    let conversation_id = ConversationId::new();
+    handle.send(send(conversation_id, "gpt-image-2")).unwrap();
+    assert_eq!(finish_turn(&mut rx).await.len(), 1);
+    let first_reply = store
+        .load_tree(conversation_id)
+        .unwrap()
+        .all_messages()
+        .find(|m| m.role == Role::Assistant)
+        .expect("reply")
+        .clone();
+    assert_eq!(
+        first_reply.latency.expect("latency").tokens_per_sec,
+        0.0,
+        "a picture has no speed"
+    );
+
+    // Every window sends its commands through a sender of the one engine.
+    gate.send_replace(false);
+    let regenerate = || AppCommand::Regenerate {
+        conversation_id,
+        assistant_message_id: first_reply.id,
+        provider_id: None,
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "gpt-image-2".into(),
+        params: ModelParams::default(),
+        use_knowledge: false,
+    };
+    let second_window = handle.command_sender();
+    handle.send(regenerate()).unwrap();
+    handle.send(regenerate()).unwrap();
+    second_window.send(regenerate()).unwrap();
+    for _ in 0..2 {
+        recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+            CoreEvent::Notification { title, .. } if title == "Image in Progress" => Some(()),
+            CoreEvent::StreamFinished { status, .. } => panic!("picture was given up: {status:?}"),
+            _ => None,
+        })
+        .await;
+    }
+    wait_for_requests(&requests, 2).await;
+    gate.send_replace(true);
+    assert_eq!(finish_turn(&mut rx).await.len(), 1);
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        2,
+        "the first picture and one more"
+    );
+
+    // Once it is done, the user can ask for another one.
+    handle.send(regenerate()).unwrap();
+    assert_eq!(finish_turn(&mut rx).await.len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn a_gemini_picture_request_holds_the_prompt_and_nothing_else_from_the_chat() {
+    let (base_url, requests, gate) = spawn_gated_picture_server().await;
+    gate.send_replace(true);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+
+    let picture = |name: &str| Attachment {
+        id: AttachmentId::new(),
+        name: name.into(),
+        mime_type: "image/png".into(),
+        kind: AttachmentKind::Image,
+        size_bytes: 70,
+        path: None,
+        data_base64: Some(shale_bench::mock_server::MOCK_IMAGE_PNG_BASE64.into()),
+    };
+    // A chat with a local model, with a picture in it.
+    let conversation = Conversation::new("Private");
+    let conversation_id = conversation.id;
+    store.create_conversation(&conversation).unwrap();
+    let mut question = Message::user(conversation_id, None, "PRIVATE question");
+    question.attachments.push(picture("private.png"));
+    store.insert_message(&question).unwrap();
+    let answer = Message::assistant(
+        conversation_id,
+        Some(question.id),
+        ProviderKind::Ollama,
+        "llama3.3",
+        "PRIVATE answer",
+        MessageStatus::Complete,
+    );
+    store.insert_message(&answer).unwrap();
+    store
+        .set_active_leaf(conversation_id, Some(answer.id))
+        .unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::Google);
+    cfg.base_url = base_url.clone();
+    cfg.enabled = true;
+    handle
+        .send(AppCommand::SaveProviderConfig {
+            config: cfg.clone(),
+        })
+        .unwrap();
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: None,
+            provider: ProviderKind::Google,
+            account: cfg.keychain_account.clone(),
+            api_key: SecretKey::new("test-key"),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ProvidersUpdated {
+            providers,
+            configured_keys,
+            ..
+        } if configured_keys.contains(&ProviderKind::Google)
+            && providers.iter().any(|p| p.base_url == base_url) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let ask = |attachments| AppCommand::SendMessage {
+        conversation_id,
+        parent_id: None,
+        content: "a red kite".into(),
+        attachments,
+        provider_id: None,
+        provider: ProviderKind::Google,
+        model_id: "gemini-3.1-flash-image".into(),
+        params: ModelParams {
+            system_prompt: Some("PRIVATE instructions".into()),
+            ..ModelParams::default()
+        },
+        use_knowledge: false,
+    };
+    handle.send(ask(Vec::new())).unwrap();
+    assert_eq!(finish_turn(&mut rx).await.len(), 1);
+    handle.send(ask(vec![picture("mine.png")])).unwrap();
+    assert_eq!(finish_turn(&mut rx).await.len(), 1);
+
+    let bodies = requests.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[0]["contents"],
+        serde_json::json!([{ "role": "user", "parts": [{ "text": "a red kite" }] }])
+    );
+    let parts = bodies[1]["contents"][0]["parts"].as_array().expect("parts");
+    assert_eq!(bodies[1]["contents"].as_array().map(Vec::len), Some(1));
+    assert_eq!(parts.len(), 2, "the prompt and its own picture: {parts:?}");
+    assert!(parts[1].get("inlineData").is_some());
+    for body in &bodies {
+        assert!(body.get("systemInstruction").is_none(), "{body}");
+        assert!(!body.to_string().contains("PRIVATE"), "{body}");
+    }
+    handle.shutdown();
 }

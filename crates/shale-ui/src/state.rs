@@ -27,7 +27,8 @@ use shale_core::{
     TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
     builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts, fold_for_match, is_image_generation_model, normalize_lowercase_char,
+    extract_tree_artifacts, fold_for_match, is_image_generation_model, next_image_price_usd,
+    normalize_lowercase_char,
 };
 
 pub use shale_core::SendMode;
@@ -2746,10 +2747,13 @@ impl ShaleUiState {
             ));
         }
         let options = self.model_picker_options();
+        let local_only = self.stays_on_this_computer();
         let usable = || {
-            options
-                .iter()
-                .filter(|opt| opt.supports_image_output && opt.is_configured)
+            options.iter().filter(move |opt| {
+                opt.supports_image_output
+                    && opt.is_configured
+                    && (!local_only || opt.provider.is_local())
+            })
         };
         usable()
             .find(|opt| {
@@ -2759,6 +2763,69 @@ impl ShaleUiState {
             })
             .or_else(|| usable().next())
             .map(|opt| (opt.provider_id, opt.provider, opt.model_id.clone()))
+    }
+
+    /// Returns `true` while a local model is used under a preset made for local models, such
+    /// as Local Private. `/image` must not pick a hosted model then.
+    #[must_use]
+    pub fn stays_on_this_computer(&self) -> bool {
+        self.active_provider.is_local()
+            && self
+                .active_preset()
+                .and_then(|preset| preset.default_provider)
+                .is_some_and(|kind| kind.is_local())
+    }
+
+    /// Returns `true` when sending `draft` asks for a picture: through `/image`, or because
+    /// an image model is selected.
+    #[must_use]
+    pub fn draft_makes_image(&self, draft: &str) -> bool {
+        is_image_command(draft) || self.is_image_model(self.active_provider, &self.active_model_id)
+    }
+
+    /// Resolves the image model that `draft` goes to, or `None` when the draft is not for a
+    /// picture or no image model is available.
+    #[must_use]
+    pub fn draft_image_target(
+        &self,
+        draft: &str,
+    ) -> Option<(Option<ProviderId>, ProviderKind, String)> {
+        if is_image_command(draft) {
+            return self.composer_image_target();
+        }
+        self.draft_makes_image(draft).then(|| {
+            (
+                self.active_provider_id,
+                self.active_provider,
+                self.active_model_id.clone(),
+            )
+        })
+    }
+
+    /// Says what a picture request made from `draft` sends, and to whom. Returns `None` when
+    /// `draft` does not ask for a picture or nothing can answer it.
+    #[must_use]
+    pub fn image_send_summary(&self, draft: &str) -> Option<String> {
+        let (provider_id, provider, model_id) = self.draft_image_target(draft)?;
+        let provider_label = provider_id
+            .and_then(|id| self.providers.iter().find(|cfg| cfg.id == id))
+            .map_or_else(
+                || provider.display_name().to_owned(),
+                |cfg| cfg.display_name.clone(),
+            );
+        let model_label = self
+            .models
+            .iter()
+            .find(|m| m.provider_kind == provider && m.id == model_id)
+            .map_or(model_id.as_str(), |m| m.display_name.as_str());
+        let attached = match self.composer_attachments.len() {
+            0 => String::new(),
+            1 => " and 1 attachment".to_owned(),
+            n => format!(" and {n} attachments"),
+        };
+        Some(format!(
+            "Sends only this prompt{attached} to {provider_label} ({model_label}), not the rest of the chat."
+        ))
     }
 
     /// Resolves the model that regenerates `message`.
@@ -2827,7 +2894,10 @@ impl ShaleUiState {
                 self.model_picker_options()
                     .into_iter()
                     .find(|opt| {
-                        opt.is_configured && opt.provider == provider && opt.model_id == model_id
+                        opt.is_configured
+                            && opt.provider == provider
+                            && opt.model_id == model_id
+                            && (provider.is_local() || !self.stays_on_this_computer())
                     })
                     .map(|opt| (opt.provider_id, opt.provider, opt.model_id))
             })
@@ -4816,10 +4886,28 @@ impl ShaleUiState {
         )
     }
 
+    /// Estimates the USD cost of sending `draft`: the price of one picture when it asks for
+    /// one, else [`estimated_next_turn_cost_usd`](Self::estimated_next_turn_cost_usd).
+    /// `None` means that the price is unknown.
+    #[must_use]
+    pub fn draft_cost_usd(&self, draft: &str, estimated_input_tokens: usize) -> Option<f64> {
+        if self.draft_makes_image(draft) {
+            let (_, provider, model_id) = self.draft_image_target(draft)?;
+            return next_image_price_usd(provider, &model_id);
+        }
+        self.estimated_next_turn_cost_usd(estimated_input_tokens)
+    }
+
     /// Evaluates the current rolling-30-day monthly spend against `monthly_budget_usd`
     /// and `budget_warning_pct`.
     #[must_use]
     pub fn monthly_spend_status(&self) -> SpendStatus {
+        self.monthly_spend_status_with(0.0)
+    }
+
+    /// [`monthly_spend_status`](Self::monthly_spend_status) after spending `next_usd` more.
+    #[must_use]
+    pub fn monthly_spend_status_with(&self, next_usd: f64) -> SpendStatus {
         if self.monthly_budget_usd <= 0.0 || !self.monthly_budget_usd.is_finite() {
             return SpendStatus::Ok;
         }
@@ -4829,7 +4917,7 @@ impl ShaleUiState {
             .evaluate(
                 SpendScope::Monthly,
                 self.monthly_cost_summary().total_cost_usd,
-                0.0,
+                next_usd,
             )
             .status
     }
@@ -5825,6 +5913,11 @@ pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
             }
         })
         .collect()
+}
+
+/// Returns `true` when `draft` starts with the `/image` command.
+fn is_image_command(draft: &str) -> bool {
+    shale_core::parse_slash_invocation(draft).is_some_and(|(command, _)| command == "/image")
 }
 
 /// Derives a safe, path-traversal-free export filename from a conversation title.

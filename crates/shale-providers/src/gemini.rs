@@ -30,9 +30,9 @@ use crate::convert::{
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
-    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse_with_parser, is_api_version_segment, join_url,
-    sensitive_header, validate_base_url, with_api_version,
+    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, RetryRule,
+    SseDecoder, build_provider_clients, byte_stream, drive_sse_with_parser, is_api_version_segment,
+    join_url, sensitive_header, validate_base_url, with_api_version,
 };
 use crate::images::{
     IMAGE_REQUEST_TIMEOUT, MAX_GENERATED_IMAGES_PER_TURN, MAX_IMAGE_RESPONSE_BYTES,
@@ -928,6 +928,7 @@ impl LlmProvider for GeminiProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
 
         let mut models = Vec::new();
@@ -1005,6 +1006,11 @@ impl LlmProvider for GeminiProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: if req.wants_image_output() {
+                RetryRule::OnlyIfNotStarted
+            } else {
+                RetryRule::Transient
+            },
         };
 
         let mut mode = if is_gemini_3_or_newer(&req.model) {
@@ -1114,6 +1120,7 @@ impl LlmProvider for GeminiProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
         let result = self
             .models_base

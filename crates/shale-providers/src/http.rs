@@ -1264,6 +1264,33 @@ pub(crate) async fn read_body_strict(
 pub(crate) struct ReqCtx<'a> {
     pub label: &'a str,
     pub secret: Option<&'a SecretKey>,
+    pub retry: RetryRule,
+}
+
+/// Which failed requests may be sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryRule {
+    /// Any failure that usually clears up on its own.
+    Transient,
+    /// Only answers which say that the server did not start. For requests where every
+    /// attempt is a full charge, such as a picture: the headers arrive when the picture is
+    /// done, so a gateway can answer 504 while the server is still drawing it.
+    OnlyIfNotStarted,
+}
+
+impl RetryRule {
+    /// `states_wait` tells whether the answer names a time to wait. A 503 without one can
+    /// also come from a gateway that lost a server which was already working.
+    fn allows(self, status: u16, states_wait: bool) -> bool {
+        match self {
+            Self::Transient => is_transient_status(status),
+            Self::OnlyIfNotStarted => match status {
+                429 | 529 => true,
+                503 => states_wait,
+                _ => false,
+            },
+        }
+    }
 }
 
 /// Sends a request, mapping non-success statuses to scrubbed errors.
@@ -1272,7 +1299,7 @@ pub(crate) struct ReqCtx<'a> {
 /// up to [`MAX_TRANSIENT_RETRIES`] times. Honours `Retry-After` /
 /// `retry-after-ms` when present and at most [`MAX_AUTO_RETRY_WAIT_SECS`],
 /// otherwise applies bounded exponential backoff with jitter. Both error-body
-/// reads and retry sleeps respect `cancel`.
+/// reads and retry sleeps respect `cancel`. [`ReqCtx::retry`] can narrow this down.
 ///
 /// `header_timeout` bounds each attempt from the start of the send until the
 /// response headers arrive, and expiry is not retried. Streaming clients have
@@ -1353,7 +1380,9 @@ where
         let retry_after_dur = retry_after_duration(resp.headers());
         let retry_after = retry_after_dur.map(duration_to_ceil_secs);
 
-        if attempt < MAX_TRANSIENT_RETRIES && is_transient_status(status_code) {
+        if attempt < MAX_TRANSIENT_RETRIES
+            && ctx.retry.allows(status_code, retry_after_dur.is_some())
+        {
             let wait = match retry_after_dur {
                 Some(d) if d <= max_auto_wait => Some(d),
                 Some(_) => None,
@@ -2225,6 +2254,7 @@ mod tests {
         let ctx = ReqCtx {
             label: "TestProvider",
             secret: None,
+            retry: RetryRule::Transient,
         };
 
         let resp1 = client.get(&url).send().await.unwrap();

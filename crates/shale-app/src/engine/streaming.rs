@@ -24,6 +24,8 @@ pub(super) struct ActiveStream {
     reasoning: Option<String>,
     tool_calls: Vec<ToolCallRecord>,
     attachments: Vec<Attachment>,
+    /// The reply is a paid picture that a second Regenerate must not order again.
+    makes_image: bool,
     persisted_content_len: usize,
     persisted_reasoning_len: usize,
 }
@@ -230,6 +232,7 @@ impl EngineState {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 attachments: Vec::new(),
+                makes_image: false,
                 persisted_content_len: 0,
                 persisted_reasoning_len: 0,
             };
@@ -237,6 +240,30 @@ impl EngineState {
                 prev.cancel.cancel();
             }
         }
+    }
+
+    /// Marks a registered stream as one that generates a picture.
+    pub(super) fn mark_stream_makes_image(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) {
+        if let Ok(mut reg) = self.streams.lock()
+            && let Some(active) = reg.active.get_mut(&conversation_id)
+            && active.message_id == message_id
+        {
+            active.makes_image = true;
+        }
+    }
+
+    /// Returns `true` while a picture is being generated in this conversation and the user
+    /// has not stopped it.
+    pub(super) fn is_generating_image(&self, conversation_id: ConversationId) -> bool {
+        self.streams.lock().is_ok_and(|reg| {
+            reg.active
+                .get(&conversation_id)
+                .is_some_and(|active| active.makes_image && !active.cancel.is_cancelled())
+        })
     }
 
     pub(super) fn remove_active_stream(

@@ -26,9 +26,9 @@ use crate::convert::{
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
-    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, join_url, sensitive_header, validate_base_url,
-    with_api_version,
+    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, RetryRule,
+    SseDecoder, build_provider_clients, byte_stream, drive_sse, join_url, sensitive_header,
+    validate_base_url, with_api_version,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
@@ -736,6 +736,7 @@ impl LlmProvider for AnthropicProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
 
         let mut models = Vec::new();
@@ -824,6 +825,7 @@ impl LlmProvider for AnthropicProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
 
         let mut opts = RequestOptions::default();
@@ -980,6 +982,7 @@ impl LlmProvider for AnthropicProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
         let result = self
             .models_base

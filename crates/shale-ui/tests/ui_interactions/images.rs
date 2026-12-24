@@ -296,3 +296,140 @@ fn arena_column_shows_its_image_and_can_win_without_text(cx: &mut TestAppContext
     })
     .unwrap();
 }
+
+/// Configures Google next to a chat with a local model.
+fn local_chat_with_google() -> shale_ui::ShaleUiState {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_provider = ProviderKind::Ollama;
+    state.active_model_id = "llama3.3".into();
+    state.configured_keys = vec![ProviderKind::Google];
+    state
+}
+
+#[gpui_kit::test]
+fn composer_names_recipient_and_price_and_the_budget_question_uses_that_price(
+    cx: &mut TestAppContext,
+) {
+    let mut state = local_chat_with_google();
+    state.monthly_budget_usd = 10.0;
+    state.confirm_over_budget_send = true;
+    // Below the budget, but one picture for $0.0336 crosses it.
+    state.monthly_cost_summary = CostSummary {
+        total_cost_usd: 9.98,
+        ..CostSummary::default()
+    };
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        let set = |text: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            composer.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+            window.render_frame(cx);
+        };
+        set("a red kite", window, cx);
+        assert!(window.try_find("composer-image-notice").is_none());
+        assert_eq!(
+            view.read(cx).state().draft_cost_usd("a red kite", 9),
+            Some(0.0)
+        );
+
+        set("/image a red kite", window, cx);
+        assert_eq!(
+            window.find("composer-image-notice").label(),
+            Some(
+                "Sends only this prompt to Google Gemini (Gemini Nano Banana 3), not the rest \
+                 of the chat. Price: ~$0.034 per image."
+            )
+        );
+
+        commands.lock().unwrap().clear();
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert!(commands.lock().unwrap().is_empty(), "must ask first");
+        assert_eq!(
+            window.find("composer-over-budget-banner").label(),
+            Some(
+                "This image: ~$0.034 per image. With it, monthly spend ($9.98) reaches your \
+                 $10.00 budget. Send anyway?"
+            )
+        );
+        window.click("composer-over-budget-confirm", cx);
+        let cmds = commands.lock().unwrap();
+        let sent = cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                AppCommand::CreateConversation { .. } | AppCommand::SendMessage { .. }
+            )
+        });
+        assert!(sent, "{cmds:?}");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_unpublished_image_price_is_shown_as_unknown(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.configured_keys = vec![ProviderKind::OpenAi];
+    state.active_provider = ProviderKind::OpenAi;
+    state.active_model_id = "gpt-image-2.6-flare".into();
+    assert_eq!(state.draft_cost_usd("a red kite", 100), None);
+    let (handle, view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("a red kite", window, cx));
+        window.render_frame(cx);
+        let node = window.find("composer-image-notice");
+        let label = node.label().expect("label");
+        assert!(label.contains("to OpenAI"), "{label}");
+        assert!(label.ends_with("Price: Unknown."), "{label}");
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_local_preset_never_sends_an_image_prompt_to_a_hosted_model() {
+    let mut state = local_chat_with_google();
+    let (_, provider, _) = state.image_generation_target().expect("hosted model");
+    assert_eq!(provider, ProviderKind::Google);
+
+    state.active_preset_id = state
+        .presets
+        .iter()
+        .find(|p| p.default_provider == Some(ProviderKind::Ollama))
+        .map(|p| p.id);
+    assert!(state.stays_on_this_computer());
+    assert_eq!(state.image_generation_target(), None);
+    assert_eq!(state.image_send_summary("/image a red kite"), None);
+}
+
+#[gpui_kit::test]
+fn a_stopped_picture_offers_no_continue(cx: &mut TestAppContext) {
+    // `image_reply` is who answered, `image_selected` what would answer "Continue".
+    for (image_reply, image_selected, offered) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (mut state, reply) = image_chat(MessageStatus::Cancelled);
+        state.active_provider = ProviderKind::OpenAi;
+        state.active_model_id = if image_selected {
+            "gpt-image-2"
+        } else {
+            "gpt-5.2"
+        }
+        .into();
+        if !image_reply {
+            let tree = state.active_tree.as_mut().expect("tree");
+            tree.get_mut(reply.id).expect("reply").model_id = Some("gpt-5.2".into());
+        }
+        let (handle, _view, _commands) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.try_find("msg-continue-1").is_some(),
+                offered,
+                "image reply {image_reply}, image model selected {image_selected}"
+            );
+        })
+        .unwrap();
+    }
+}

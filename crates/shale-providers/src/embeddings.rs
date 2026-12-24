@@ -14,8 +14,9 @@ use url::Url;
 
 use crate::error::ProviderError;
 use crate::http::{
-    FallbackUrl, HardenedClient, HostClass, HttpClientPool, ReqCtx, build_provider_clients,
-    classify_host, join_url, sensitive_header, validate_base_url, with_api_version,
+    FallbackUrl, HardenedClient, HostClass, HttpClientPool, ReqCtx, RetryRule,
+    build_provider_clients, classify_host, join_url, sensitive_header, validate_base_url,
+    with_api_version,
 };
 
 /// Maximum number of texts accepted in a single `/v1/embeddings` request.
@@ -128,6 +129,7 @@ impl OpenAiEmbeddingClient {
         let ctx = ReqCtx {
             label: "Embeddings",
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
 
         let mut all_vectors = Vec::with_capacity(inputs.len());

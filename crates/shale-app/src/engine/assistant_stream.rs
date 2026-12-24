@@ -143,6 +143,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         Arc::clone(&suppress_events),
         Arc::clone(&persist_lock),
     );
+    if state.is_image_output_model(provider_id, provider_kind, &model_id) {
+        state.mark_stream_makes_image(conversation_id, message_id);
+    }
 
     tokio::spawn(async move {
         let _stream_guard = ActiveStreamGuard {
@@ -202,9 +205,17 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         };
 
-        let own_system_prompt = params.system_prompt.clone();
         let image_output =
             state.is_image_output_model(Some(resolved_cfg.id), provider_kind, &model_id);
+        let user_turn_count = history.iter().filter(|m| m.role == Role::User).count();
+        if image_output {
+            // A picture is made from one prompt and what the user attached to it. The rest of
+            // the chat may be private or come from a local model, and `/image` can go to
+            // another provider, so it stays here.
+            history.drain(..history.len().saturating_sub(1));
+            params.system_prompt = None;
+        }
+        let own_system_prompt = params.system_prompt.clone();
 
         // Retrieved passages would become part of the picture, not grounding for an answer.
         if use_knowledge
@@ -585,7 +596,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 let total_ms = overall_started.elapsed().as_millis() as u64;
                 let ttft_ms = first_token_ms.unwrap_or(total_ms);
                 let out_tokens = total_usage.map_or(0, |u| u.output_tokens);
-                let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, out_tokens);
+                let latency = if image_output {
+                    ResponseLatency::without_speed(ttft_ms, total_ms)
+                } else {
+                    ResponseLatency::from_metrics(ttft_ms, total_ms, out_tokens)
+                };
 
                 assistant_msg.status = MessageStatus::Complete;
                 assistant_msg.usage = total_usage;
@@ -641,7 +656,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     state
                         .emit_conversation_summary_updated(conversation_id)
                         .await;
-                    let user_turn_count = history.iter().filter(|m| m.role == Role::User).count();
                     if user_turn_count == 1
                         && let Some(first_user) = history.iter().find(|m| m.role == Role::User)
                     {

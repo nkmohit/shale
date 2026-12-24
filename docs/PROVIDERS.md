@@ -69,7 +69,9 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 Models that produce images carry a separate capability (`ModelInfo::supports_image_output`) and an **Image** tag in the model picker. There are two ways to use one:
 
 - Select an image model. Every message then generates an image, in Chat and in Arena columns.
-- Type `/image <description>` in the composer. That one prompt goes to an image model and the selected chat model does not change. Shale uses the active provider's first image model, or the first one of another configured provider.
+- Type `/image <description>` in the composer. That one prompt goes to an image model and the selected chat model does not change. Shale uses the active provider's first image model, or the first one of another configured provider. With a local model under a preset made for local models (**Local Private**), it uses local image models only.
+
+Before you send, the composer says which provider and model get the prompt and what the picture costs.
 
 | Provider | Request | How image models are found |
 | --- | --- | --- |
@@ -78,11 +80,13 @@ Models that produce images carry a separate capability (`ModelInfo::supports_ima
 | OpenRouter | `POST {base}/images/generations` | `output_modalities` from `GET {base}/models?output_modalities=image` |
 | Google Gemini | `streamGenerateContent` with `responseModalities: ["TEXT", "IMAGE"]` | `gemini-*-image*` and `gemini-nano-banana-*` |
 
-- **Input**: `/images/generations` receives the text of the latest message only. An attached image is reported as an error, and system prompts, knowledge passages, and MCP tools are not sent.
-- **Limits**: An image may be at most 20 MiB and must be PNG, JPEG, WebP, or GIF, judged by its content. A turn keeps at most 4 images.
+- **Input**: An image model receives the latest prompt and the files attached to it, whichever way it was chosen and also with Gemini. Earlier messages, the system prompt, knowledge passages, and MCP tools are not sent, so an image model does not remember the chat. `/images/generations` takes text only and reports an attached image as an error.
+- **One charge per request**: A picture request is sent again only after an answer which says that the server did not start: `429`, `529`, or `503` with a stated wait. After `500`, `502`, `504`, or a lost connection the picture may already be billed, so Shale reports the error instead. **Regenerate** does nothing while the chat is still generating an image, in any window.
+- **Limits**: An image may be at most 20 MiB and must be PNG, JPEG, WebP, or GIF, judged by its content. Its header may declare at most 67 megapixels (8192 x 8192 in any shape), which includes 8K. A turn keeps at most 4 images. Animations show their first frame.
 - **Image URLs**: A reply that links to an image is downloaded without credentials, from public hosts only. Every redirect is checked again. The configured endpoint's own origin is also allowed, so local servers can link to files they host.
 - **Storage**: Images are saved with the assistant message in SQLite. **Save image** writes a copy to the export folder.
-- **Cost**: `dall-e-*` and Gemini image models are priced per image at the default size. `gpt-image-*` models are priced by the output tokens they report. Other models count as unpriced.
+- **Price before sending**: Shown for Gemini image models, at Google's published price for 1K, the size used when a request names none. It does not include the few tokens of the prompt. OpenAI bills by output tokens, whose number depends on the picture when Shale leaves size and quality to the model, so the price is shown as unknown. The same goes for resellers and compatible servers. The monthly budget question uses the number shown.
+- **Cost after sending**: `dall-e-*` and Gemini image models are priced per image at the default size. `gpt-image-*` models are priced by the output tokens they report. Other models count as unpriced.
 
 ---
 

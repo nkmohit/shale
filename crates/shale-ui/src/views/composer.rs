@@ -243,6 +243,45 @@ pub(crate) fn cached_attachment_preview_body(
     build_attachment_preview_body(att)
 }
 
+/// Text for the estimated cost of the next message. Pictures get a third decimal, because
+/// most cost a few cents.
+fn next_cost_label(cost_usd: Option<f64>, makes_image: bool) -> String {
+    match cost_usd {
+        Some(usd) if usd <= 0.0 => "Local ($0.00)".to_owned(),
+        Some(usd) if makes_image => format!("~${usd:.3} per image"),
+        Some(usd) => format!("~{}", format_usd(usd)),
+        None => "Unknown".to_owned(),
+    }
+}
+
+/// The over-budget question for the current draft.
+fn over_budget_question(
+    spend: f64,
+    limit: f64,
+    makes_image: bool,
+    cost_usd: Option<f64>,
+) -> String {
+    let (spend_text, limit_text) = (format_usd(spend), format_usd(limit));
+    if !makes_image {
+        return format!(
+            "Monthly spend ({spend_text}) reached your {limit_text} budget. Send anyway?"
+        );
+    }
+    let price = match cost_usd {
+        Some(_) => format!("This image: {}.", next_cost_label(cost_usd, true)),
+        None => "The price of this image is unknown.".to_owned(),
+    };
+    if spend < limit {
+        format!(
+            "{price} With it, monthly spend ({spend_text}) reaches your {limit_text} budget. Send anyway?"
+        )
+    } else {
+        format!(
+            "Monthly spend ({spend_text}) reached your {limit_text} budget. {price} Send anyway?"
+        )
+    }
+}
+
 impl ShaleRootView {
     pub(crate) fn render_composer(
         &self,
@@ -255,9 +294,11 @@ impl ShaleRootView {
         let has_text = !text_value.trim().is_empty();
         let tok_est = self.state.composer_token_estimate(&text_value);
         let next_budget = self.state.next_turn_context_budget(text_value.as_ref());
+        let makes_image = self.state.draft_makes_image(text_value.as_ref());
         let next_turn_cost = self
             .state
-            .estimated_next_turn_cost_usd(next_budget.used_tokens);
+            .draft_cost_usd(text_value.as_ref(), next_budget.used_tokens);
+        let next_cost_text = next_cost_label(next_turn_cost, makes_image);
         let has_branch_messages = self
             .state
             .active_tree
@@ -853,10 +894,12 @@ impl ShaleRootView {
         if self.state.pending_over_budget_confirm {
             let spend = self.state.monthly_cost_summary().total_cost_usd;
             let limit = self.state.monthly_budget_usd;
+            let question = over_budget_question(spend, limit, makes_image, next_turn_cost);
             card = card.child(
                 h_flex()
                     .id("composer-over-budget-banner")
                     .test_support()
+                    .aria_label(question.clone())
                     .px(px(12.))
                     .py(px(6.))
                     .bg(p.danger.opacity(0.10))
@@ -870,12 +913,10 @@ impl ShaleRootView {
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.danger)
-                            .truncate()
-                            .child(format!(
-                                "Monthly spend ({}) reached your {} budget. Send anyway?",
-                                format_usd(spend),
-                                format_usd(limit),
-                            )),
+                            // Wraps, because the price can be at the end.
+                            .flex_1()
+                            .min_w_0()
+                            .child(question),
                     )
                     .child(
                         h_flex()
@@ -902,6 +943,23 @@ impl ShaleRootView {
                                     })),
                             ),
                     ),
+            );
+        }
+
+        if let Some(summary) = self.state.image_send_summary(text_value.as_ref()) {
+            let notice = format!("{summary} Price: {next_cost_text}.");
+            card = card.child(
+                div()
+                    .id("composer-image-notice")
+                    .test_support()
+                    .aria_label(notice.clone())
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .text_size(px(11.5))
+                    .text_color(p.muted_foreground)
+                    .child(notice),
             );
         }
 
@@ -1678,9 +1736,9 @@ impl ShaleRootView {
                             )
                         };
                         let cost_suffix = match next_turn_cost {
-                            Some(usd) if usd <= 0.0 => " · Local ($0.00)".to_owned(),
-                            Some(usd) => format!(" · ~{}", format_usd(usd)),
+                            None if makes_image => " · Price unknown".to_owned(),
                             None => String::new(),
+                            Some(_) => format!(" · {next_cost_text}"),
                         };
                         let gauge_tooltip = format!(
                             "System {} + History {} + Attachments {} + Draft {} = {} / {}{}",
@@ -1956,11 +2014,6 @@ impl ShaleRootView {
                             .child(value),
                     )
             };
-            let cost_str = match next_turn_cost {
-                Some(usd) if usd <= 0.0 => "Local ($0.00)".to_owned(),
-                Some(usd) => format!("~{}", format_usd(usd)),
-                None => "Unknown".to_owned(),
-            };
             v_flex()
                 .id("context-budget-popover")
                 .test_support()
@@ -2018,7 +2071,7 @@ impl ShaleRootView {
                     "Remaining headroom",
                     format!("{} tok", format_number(next_budget.remaining_tokens as u64)),
                 ))
-                .child(row("Est. next turn cost", cost_str))
+                .child(row("Est. next turn cost", next_cost_text.clone()))
                 .when(has_branch_messages, |this| {
                     let compacting = self.state.compaction_in_progress;
                     this.child(

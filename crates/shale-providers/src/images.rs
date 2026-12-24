@@ -4,25 +4,28 @@
 //! A generated image is untrusted input. Whatever its transport (`b64_json`, a
 //! URL, or a Gemini `inlineData` part), it must decode to one of
 //! [`ALLOWED_IMAGE_MIMES`] and stay within [`MAX_IMAGE_BYTES`], the limits already
-//! applied to vision attachments.
+//! applied to vision attachments. Its header may declare at most [`MAX_IMAGE_PIXELS`].
 
+use std::io::Cursor;
 use std::time::Duration;
 
 use base64::Engine as _;
+use image::{ImageFormat, ImageReader};
 use reqwest::header::{HeaderMap, LOCATION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use shale_core::ids::AttachmentId;
 use shale_core::provider::TokenUsage;
-use shale_core::tree::{Attachment, AttachmentKind, Role};
+use shale_core::tree::{Attachment, AttachmentKind, MAX_IMAGE_PIXELS, Role};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::convert::{MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, attachment_text};
 use crate::error::{ProviderError, redact};
 use crate::http::{
-    CONNECT_TIMEOUT, DnsPolicy, HardenedClient, ProxyMode, ReqCtx, build_hardened_client, join_url,
-    read_body_strict, send_request, send_request_no_redirect_error,
+    CONNECT_TIMEOUT, DnsPolicy, HardenedClient, ProxyMode, ReqCtx, RetryRule,
+    build_hardened_client, join_url, read_body_strict, send_request,
+    send_request_no_redirect_error,
 };
 use crate::traits::{ChatRequest, FinishReason, PartStream, StreamPart};
 use crate::url_context::{MAX_URL_REDIRECTS, validate_context_url};
@@ -44,17 +47,17 @@ pub(crate) const IMAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// Total time allowed for downloading one image returned as a URL.
 const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Identifies an image by its leading bytes and returns its MIME type and file
+/// Identifies an image by its leading bytes and returns its format, MIME type, and file
 /// extension. The type a server declares is not trusted.
-fn sniff_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+fn sniff_image(bytes: &[u8]) -> Option<(ImageFormat, &'static str, &'static str)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some(("image/png", "png"))
+        Some((ImageFormat::Png, "image/png", "png"))
     } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some(("image/jpeg", "jpg"))
+        Some((ImageFormat::Jpeg, "image/jpeg", "jpg"))
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some(("image/gif", "gif"))
+        Some((ImageFormat::Gif, "image/gif", "gif"))
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some(("image/webp", "webp"))
+        Some((ImageFormat::WebP, "image/webp", "webp"))
     } else {
         None
     }
@@ -72,11 +75,20 @@ fn image_attachment(bytes: &[u8], label: &str) -> Result<Attachment, ProviderErr
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(too_large(label));
     }
-    let Some((mime_type, extension)) = sniff_image(bytes) else {
+    let Some((format, mime_type, extension)) = sniff_image(bytes) else {
         return Err(ProviderError::Protocol(format!(
             "{label}: generated image is not a PNG, JPEG, WebP, or GIF file"
         )));
     };
+    // This reads the header only. The size of the file says nothing about its dimensions.
+    let (width, height) = ImageReader::with_format(Cursor::new(bytes), format)
+        .into_dimensions()
+        .map_err(|_| ProviderError::Protocol(format!("{label}: generated image is damaged")))?;
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return Err(ProviderError::Protocol(format!(
+            "{label}: generated image has too many pixels ({width} x {height})"
+        )));
+    }
     let id = AttachmentId::new();
     // Ids are time-ordered, so only the tail differs between images of one turn.
     let compact = id.to_string().replace('-', "");
@@ -239,12 +251,22 @@ pub(crate) async fn generate_images(
         )));
     }
 
+    // The picture is paid for by now and fetching it again is free, so a download may be
+    // repeated after any passing failure.
+    let download_ctx = ReqCtx {
+        retry: RetryRule::Transient,
+        ..ctx
+    };
     let mut parts = Vec::new();
     for item in parsed.data.into_iter().take(MAX_GENERATED_IMAGES_PER_TURN) {
         let attachment = match (item.b64_json, item.url) {
             (Some(data), _) if !data.trim().is_empty() => image_from_base64(&data, ctx.label)?,
             (_, Some(url)) if !url.trim().is_empty() => {
-                cancellable(cancel, download_image(client, api_base, &url, &ctx, cancel)).await?
+                cancellable(
+                    cancel,
+                    download_image(client, api_base, &url, &download_ctx, cancel),
+                )
+                .await?
             }
             _ => continue,
         };
@@ -364,7 +386,8 @@ mod tests {
     #[test]
     fn payload_type_comes_from_the_bytes_and_other_formats_are_rejected() {
         let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-        let webp = image_from_base64(&encode(b"RIFF\x04\0\0\0WEBPVP8 "), "Test").expect("webp");
+        let webp = image_from_base64("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==", "Test")
+            .expect("webp");
         assert_eq!(webp.mime_type, "image/webp");
         assert!(webp.name.ends_with(".webp"), "{}", webp.name);
         assert_eq!(webp.kind, AttachmentKind::Image);
@@ -373,6 +396,7 @@ mod tests {
             &b"<svg xmlns='http://www.w3.org/2000/svg'/>"[..],
             b"",
             b"RIFF",
+            b"\x89PNG\r\n\x1a\nno header",
         ] {
             assert!(image_from_base64(&encode(bad), "Test").is_err());
         }

@@ -5255,6 +5255,12 @@ impl ShaleRootView {
         let image_prompt = shale_core::parse_slash_invocation(&content)
             .filter(|(command, _)| command == "/image")
             .map(|(_, prompt)| prompt.to_owned());
+        let makes_image = self.state.draft_makes_image(&content);
+        // The number that the composer shows for this picture. An unknown price adds nothing.
+        let image_cost = makes_image
+            .then(|| self.state.draft_cost_usd(&content, 0))
+            .flatten()
+            .unwrap_or(0.0);
         if let Some(prompt) = image_prompt {
             if prompt.is_empty() {
                 self.state.push_notification(
@@ -5269,7 +5275,11 @@ impl ShaleRootView {
                 self.state.push_notification(
                     NotificationLevel::Warning,
                     "No Image Model",
-                    "Add a key for a provider with image models in Settings → Providers, then refresh its models.",
+                    if self.state.stays_on_this_computer() {
+                        "This preset keeps your chat on this computer, and no local image model is available. Select another preset to use a hosted one."
+                    } else {
+                        "Add a key for a provider with image models in Settings → Providers, then refresh its models."
+                    },
                 );
                 cx.notify();
                 return;
@@ -5281,7 +5291,8 @@ impl ShaleRootView {
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
             && !provider.is_local()
-            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
+            && self.state.monthly_spend_status_with(image_cost)
+                == shale_core::SpendStatus::HardLimitReached
         {
             self.state.pending_over_budget_confirm = true;
             cx.notify();

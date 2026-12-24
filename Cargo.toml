@@ -72,8 +72,11 @@ flate2 = "1"
 # Verifies the minisign signature on release checksum manifests (no dependencies)
 minisign-verify = "0.3.2"
 
+# Size check and bounded decoding of generated images, screenshots in tests. The version
+# and the decoders are the ones that gpui already links.
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+
 # Testing & screenshot tooling
-image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
 # Signs mock release manifests with throwaway keys in updater tests (dev-dependency only)
 minisign = "0.11"

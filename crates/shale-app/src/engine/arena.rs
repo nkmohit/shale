@@ -204,7 +204,17 @@ pub(super) async fn run_arena_column(
 
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
-    let req = ChatRequest::new(target.model_id.clone(), vec![user_msg], target.params)
+    let image_output = state.is_image_output_model(
+        Some(resolved_cfg.id),
+        target.provider_kind,
+        &target.model_id,
+    );
+    let mut params = target.params;
+    if image_output {
+        // As in Chat, only the prompt is sent.
+        params.system_prompt = None;
+    }
+    let req = ChatRequest::new(target.model_id.clone(), vec![user_msg], params)
         .with_prompt_reuse(PromptReuse::OneOff)
         .with_response_header_timeout(state.response_header_timeout())
         .with_discovered_max_output_tokens(state.cached_max_output_tokens(
@@ -212,11 +222,7 @@ pub(super) async fn run_arena_column(
             target.provider_kind,
             &target.model_id,
         ))
-        .with_image_output(state.is_image_output_model(
-            Some(resolved_cfg.id),
-            target.provider_kind,
-            &target.model_id,
-        ));
+        .with_image_output(image_output);
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(req, cancel.clone()).await {
@@ -351,7 +357,10 @@ pub(super) async fn run_arena_column(
         Some(ResponseLatency::from_metrics(
             first_token_ms.unwrap_or(total_ms),
             total_ms,
-            final_usage.map_or(0, |u| u.output_tokens),
+            // A picture has no speed.
+            final_usage
+                .filter(|_| !image_output)
+                .map_or(0, |u| u.output_tokens),
         ))
     });
 
@@ -400,7 +409,11 @@ impl ArenaColumnCompletion {
                 self.usage = resolved;
                 // Both were derived from the usage that was just replaced.
                 self.cost_usd = None;
-                let output_tokens = resolved.map_or(0, |u| u.output_tokens);
+                let output_tokens = if column.generated_image_count() > 0 {
+                    0
+                } else {
+                    resolved.map_or(0, |u| u.output_tokens)
+                };
                 self.latency = self
                     .latency
                     .map(|l| ResponseLatency::from_metrics(l.ttft_ms, l.total_ms, output_tokens));

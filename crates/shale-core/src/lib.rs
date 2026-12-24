@@ -103,7 +103,7 @@ pub use provider::{
     builtin_model_catalog, default_image_price_usd, default_model_pricing,
     default_model_pricing_at, estimate_cost_for_model, estimate_cost_for_model_at,
     estimate_cost_with_images, estimate_cost_with_images_at, is_image_generation_model,
-    pricing_change_instants, scheduled_model_pricing_at,
+    next_image_price_usd, pricing_change_instants, scheduled_model_pricing_at,
 };
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{
@@ -116,8 +116,8 @@ pub use tokens::{
     estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
 };
 pub use tree::{
-    Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
-    MessageStatus, Role, SubtreeNode,
+    Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch,
+    MAX_IMAGE_PIXELS, Message, MessageStatus, Role, SubtreeNode,
 };
 
 #[cfg(test)]

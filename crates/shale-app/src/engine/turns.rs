@@ -305,6 +305,17 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         params,
         use_knowledge,
     } = req;
+    // The request for the running picture has left and will be billed. Cancelling it for a
+    // second click would pay twice. Every window sends its commands to this engine, one
+    // after the other for each conversation, so this also covers a click in another window.
+    if state.is_generating_image(conversation_id) {
+        state.notify(
+            NotificationLevel::Info,
+            "Image in Progress",
+            "This chat is still generating an image. Wait for it or stop it first.",
+        );
+        return;
+    }
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -457,7 +468,11 @@ pub(super) async fn finalize_cancelled(
     }
 
     let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
-    let out_tokens = resolved_usage.map_or(0, |u| u.output_tokens);
+    let out_tokens = if assistant_msg.generated_image_count() > 0 {
+        0
+    } else {
+        resolved_usage.map_or(0, |u| u.output_tokens)
+    };
     let total_ms = started.elapsed().as_millis() as u64;
     let latency = if first_token_ms.is_some() || out_tokens > 0 {
         Some(ResponseLatency::from_metrics(

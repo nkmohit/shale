@@ -2,6 +2,7 @@
 //!
 //! Every test runs against a local `axum` server on `127.0.0.1:0`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -21,7 +22,12 @@ use shale_providers::{
 };
 use tokio_util::sync::CancellationToken;
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot a full picture, but a valid signature";
+/// A 1x1 PNG.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\xdacd\xf8\xcfP\x0f\0\x03\x86\x01\x80Z4}k\0\0\0\0IEND\xaeB`\x82";
+
+/// A valid PNG header for 65,000 x 65,000 pixels in a file of 68 bytes.
+const HUGE_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAA/egAAP3oAQAAAACKLOSnAAAACElEQVR4nAMAAAAAAUgGidIAAAAASUVORK5CYII=";
 
 async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -130,6 +136,10 @@ async fn b64_json_reply_becomes_an_image_attachment_with_usage() {
     let Some(CoalescedEvent::Finished(summary)) = events.last() else {
         panic!("expected a finish event, got {events:?}");
     };
+    assert_eq!(
+        summary.latency.tokens_per_sec, 0.0,
+        "a picture arrives in one piece and has no speed"
+    );
     let cost = summary.cost_usd.expect("priced");
     assert!((cost - 0.045).abs() < 1e-12, "{cost}");
 }
@@ -262,6 +272,7 @@ async fn unusable_requests_and_replies_are_errors() {
     for reply in [
         json!({ "data": [] }),
         json!({ "data": [{ "b64_json": encode_base64(b"<html></html>") }] }),
+        json!({ "data": [{ "b64_json": HUGE_PNG_BASE64 }] }),
         json!({ "error": { "message": "quota for sk-image-secret-415 is used up" } }),
     ] {
         let base = serve_reply(reply.clone()).await;
@@ -329,6 +340,106 @@ async fn gemini_image_parts_are_requested_and_parsed() {
     assert_eq!(found.len(), 1, "thought images are drafts and are dropped");
     assert_eq!(found[0].size_bytes, large.len() as u64);
     assert!(parts.contains(&StreamPart::Text("Here it is.".into())));
+}
+
+/// Serves pictures for both APIs. The first request gets `first`, every later one a
+/// picture. Returns the base URL and the number of picture requests received.
+async fn serve_after_failure(
+    first: StatusCode,
+    retry_after: Option<&'static str>,
+) -> (String, Arc<AtomicUsize>) {
+    let hits: Arc<AtomicUsize> = Arc::default();
+    let counter = Arc::clone(&hits);
+    let app = Router::new().fallback(post(move |uri: axum::http::Uri| {
+        let earlier = counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if earlier == 0 {
+                let mut reply = first.into_response();
+                if let Some(wait) = retry_after {
+                    reply
+                        .headers_mut()
+                        .insert("retry-after", axum::http::HeaderValue::from_static(wait));
+                }
+                return reply;
+            }
+            let data = encode_base64(PNG);
+            if uri.path().ends_with("images/generations") {
+                return axum::Json(json!({ "data": [{ "b64_json": data }] })).into_response();
+            }
+            let event = json!({ "candidates": [{
+                "content": { "parts": [{ "inlineData": { "mimeType": "image/png", "data": data } }] },
+                "finishReason": "STOP",
+            }] });
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {event}\n\n"),
+            )
+                .into_response()
+        }
+    }));
+    (serve(app).await, hits)
+}
+
+#[tokio::test]
+async fn a_paid_picture_is_requested_again_only_if_the_server_did_not_start() {
+    for (kind, model) in [
+        (ProviderKind::OpenAi, "gpt-image-2"),
+        (ProviderKind::Google, "gemini-nano-banana-3"),
+    ] {
+        // The server may still be drawing, or may have finished and been cut off.
+        for status in [500, 502, 503, 504] {
+            let status = StatusCode::from_u16(status).unwrap();
+            let (base, hits) = serve_after_failure(status, None).await;
+            let result = run(&provider(kind, format!("{base}/v1")), request(model)).await;
+            assert!(result.is_err(), "{kind:?} {status}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{kind:?} {status}");
+        }
+        // The server says that it turned the request away.
+        for (status, wait) in [(429, None), (529, None), (503, Some("0"))] {
+            let status = StatusCode::from_u16(status).unwrap();
+            let (base, hits) = serve_after_failure(status, wait).await;
+            let parts = run(&provider(kind, format!("{base}/v1")), request(model))
+                .await
+                .unwrap_or_else(|err| panic!("{kind:?} {status}: {err}"));
+            assert_eq!(images(&parts).len(), 1, "{kind:?} {status}");
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{kind:?} {status}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_download_is_repeated_without_paying_again() {
+    let paid: Arc<AtomicUsize> = Arc::default();
+    let downloads: Arc<AtomicUsize> = Arc::default();
+    let (paid_counter, download_counter) = (Arc::clone(&paid), Arc::clone(&downloads));
+    let app = Router::new()
+        .route(
+            "/v1/images/generations",
+            post(move |headers: HeaderMap| {
+                paid_counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let host = headers["host"].to_str().unwrap().to_owned();
+                    axum::Json(json!({ "data": [{ "url": format!("http://{host}/a.png") }] }))
+                }
+            }),
+        )
+        .route(
+            "/a.png",
+            get(move || {
+                let earlier = download_counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if earlier == 0 {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    PNG.into_response()
+                }
+            }),
+        );
+    let openai = provider(ProviderKind::OpenAi, format!("{}/v1", serve(app).await));
+    let parts = run(&openai, request("gpt-image-2")).await.expect("parts");
+    assert_eq!(images(&parts).len(), 1);
+    assert_eq!(paid.load(Ordering::SeqCst), 1);
+    assert_eq!(downloads.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

@@ -301,6 +301,17 @@ fn render_message_row(
             MessageStatus::Pending | MessageStatus::Streaming
         );
         let is_cancelled = matches!(msg.status, MessageStatus::Cancelled);
+        let is_image_reply = is_assistant
+            && msg
+                .provider_id
+                .zip(msg.model_id.as_deref())
+                .is_some_and(|(provider, model_id)| root.state.is_image_model(provider, model_id));
+        // A picture cannot be continued, and an image model would draw the word "Continue".
+        let can_continue = is_cancelled
+            && !is_image_reply
+            && !root
+                .state
+                .is_image_model(root.state.active_provider, &root.state.active_model_id);
 
         let copied = root.state.copied_message_id == Some(msg_id);
         let copied_plain = root.state.copied_plain_message_id == Some(msg_id);
@@ -411,7 +422,12 @@ fn render_message_row(
         let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
         if is_assistant && is_streaming {
             let reduced_motion = root.is_reduced_motion(cx);
-            let sparkline_samples = root.state.token_rate_samples.clone();
+            // The samples come from earlier text replies. A picture has no speed.
+            let sparkline_samples = if is_image_reply {
+                Vec::new()
+            } else {
+                root.state.token_rate_samples.clone()
+            };
             let current_tps = sparkline_samples
                 .last()
                 .copied()
@@ -1007,7 +1023,7 @@ fn render_message_row(
                     }),
             );
 
-            if is_cancelled {
+            if can_continue {
                 let view_continue = view.clone();
                 secondary_left = secondary_left.child(
                     Button::new(SharedString::from(format!("msg-continue-{ix}")))
@@ -1136,13 +1152,7 @@ fn render_message_row(
                 .collect()
         };
 
-        let awaiting_image = is_assistant
-            && is_streaming
-            && msg.attachments.is_empty()
-            && msg
-                .provider_id
-                .zip(msg.model_id.as_deref())
-                .is_some_and(|(provider, model_id)| root.state.is_image_model(provider, model_id));
+        let awaiting_image = is_image_reply && is_streaming && msg.attachments.is_empty();
 
         (
             conv_id,

@@ -584,6 +584,7 @@ impl ShaleRootView {
                                     .whitespace_nowrap()
                                     .child(
                                         col.latency
+                                            .filter(|l| l.tokens_per_sec > 0.0)
                                             .map(|l| format!("{:.0} tok/s", l.tokens_per_sec))
                                             .unwrap_or_else(|| "streaming".into()),
                                     ),
@@ -725,6 +726,8 @@ impl ShaleRootView {
                     .unwrap_or_else(|| "—".into());
                 let tps_str = col
                     .latency
+                    // A picture has no speed.
+                    .filter(|l| l.tokens_per_sec > 0.0)
                     .map(|l| {
                         if layout.compact_telemetry {
                             format!("{:.0}/s", l.tokens_per_sec)

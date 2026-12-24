@@ -7435,6 +7435,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures",
+ "image",
  "minisign",
  "minisign-verify",
  "proptest",

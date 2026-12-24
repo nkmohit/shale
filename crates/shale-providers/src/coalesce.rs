@@ -247,7 +247,11 @@ impl CoalesceState {
                 let total_ms = self.config.started_at.elapsed().as_millis() as u64;
                 let ttft_ms = self.ttft_ms.unwrap_or(total_ms).min(total_ms);
                 let output_tokens = self.last_usage.map_or(0, |u| u.output_tokens);
-                let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, output_tokens);
+                let latency = if self.image_count > 0 {
+                    ResponseLatency::without_speed(ttft_ms, total_ms)
+                } else {
+                    ResponseLatency::from_metrics(ttft_ms, total_ms, output_tokens)
+                };
                 let cost_usd = self.estimate_cost(self.last_usage);
                 self.ready
                     .push_back(Ok(CoalescedEvent::Finished(StreamSummary {

@@ -164,6 +164,13 @@ pub struct Attachment {
     pub data_base64: Option<String>,
 }
 
+/// Most pixels a generated image may have, in any shape. The largest size sold today, 8K,
+/// is just below it.
+///
+/// A file of a few hundred kilobytes can declare gigabytes of pixels, so this is checked
+/// against the size in the file header before anything is decoded.
+pub const MAX_IMAGE_PIXELS: u64 = 8192 * 8192;
+
 /// Counts the image attachments in `attachments`.
 pub(crate) fn count_images(attachments: &[Attachment]) -> u64 {
     attachments

@@ -31,7 +31,7 @@ use crate::convert::{
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
-    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
+    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, RetryRule, SseDecoder,
     build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
     sensitive_header, validate_base_url,
 };
@@ -437,6 +437,7 @@ impl LlmProvider for OpenAiProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
 
         if self.kind == ProviderKind::Ollama {
@@ -503,6 +504,7 @@ impl LlmProvider for OpenAiProvider {
                     ctx: ReqCtx {
                         label: self.label(),
                         secret: self.api_key.as_ref(),
+                        retry: RetryRule::OnlyIfNotStarted,
                     },
                 },
                 &req,
@@ -515,6 +517,7 @@ impl LlmProvider for OpenAiProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
 
         let mut opts = OpenAiRequestOptions::default();

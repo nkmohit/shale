@@ -465,6 +465,13 @@ impl ResponseLatency {
             tokens_per_sec,
         }
     }
+
+    /// Timing of a reply that is a picture. It has no speed: the picture and its token
+    /// count arrive in one piece at the end, so a rate would only measure the download.
+    #[must_use]
+    pub fn without_speed(ttft_ms: u64, total_ms: u64) -> Self {
+        Self::from_metrics(ttft_ms, total_ms, 0)
+    }
 }
 
 /// Capabilities and metadata describing an available model.
@@ -573,7 +580,8 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         ("gpt-image-2", ModelPricing::new(5.00, 30.00)),
         // Gemini image models: text rates only. Images are priced per image by
         // `default_image_price_usd`.
-        ("gemini-nano-banana", ModelPricing::new(1.50, 7.50)),
+        ("gemini-nano-banana-3", ModelPricing::new(1.50, 7.50)),
+        ("gemini-nano-banana-2.1", ModelPricing::new(1.50, 7.50)),
         ("gemini-3.1-flash-image", ModelPricing::new(0.50, 3.00)),
         // OpenAI standard short-context rates, checked 2026-12-23 against
         // https://developers.openai.com/api/docs/pricing. GPT-5.6 and later also bill
@@ -1067,6 +1075,7 @@ const SINGLE_VERSION_ROWS: &[&str] = &[
     "claude-mythos-5",
     "claude-opus-5",
     "claude-sonnet-5",
+    "gemini-nano-banana-3",
 ];
 
 /// Rows for an alias of another model. Longer ids (`gpt-5.6-cyber`) are other models with
@@ -1164,6 +1173,11 @@ pub fn is_image_generation_model(model_id: &str) -> bool {
 /// Published USD price of one generated image at the model's default size and
 /// quality, for models that are sold per image.
 ///
+/// The Gemini rows are the 1K prices, checked 2026-12-24 against
+/// <https://aistudio.google.com/docs/pricing>. 1K is the size the API uses when a
+/// request names none, and Shale names none. The `dall-e-*` rows are historical: OpenAI
+/// has shut those models down, and compatible servers may still report the ids.
+///
 /// `gpt-image-*` models are absent because OpenAI bills them by output token.
 #[must_use]
 pub fn default_image_price_usd(model_id: &str) -> Option<f64> {
@@ -1172,7 +1186,8 @@ pub fn default_image_price_usd(model_id: &str) -> Option<f64> {
     const TABLE: &[(&str, f64)] = &[
         ("dall-e-3", 0.04),
         ("dall-e-2", 0.02),
-        ("gemini-nano-banana", 0.0336),
+        ("gemini-nano-banana-3", 0.0336),
+        ("gemini-nano-banana-2.1", 0.0336),
         ("gemini-3.1-flash-lite-image", 0.0336),
         ("gemini-3.1-flash-image", 0.067),
         ("gemini-3-pro-image", 0.134),
@@ -1180,8 +1195,27 @@ pub fn default_image_price_usd(model_id: &str) -> Option<f64> {
     ];
     TABLE
         .iter()
-        .find(|(prefix, _)| matches_model_prefix(bare, prefix))
+        .find(|(prefix, _)| matches_pricing_row(bare, prefix))
         .map(|&(_, usd)| usd)
+}
+
+/// Price in USD of the next picture from `model_id`, to show before it is requested.
+///
+/// Returns a price only when the provider's own current price list names one for the size
+/// and quality that Shale asks for, so a caller must show `None` as unknown:
+///
+/// - Google sells pictures at a fixed price per size.
+/// - OpenAI bills output tokens. Shale leaves size and quality to the model, and OpenAI
+///   states that the token count then depends on the picture.
+/// - Resellers and compatible servers set their own prices.
+#[must_use]
+pub fn next_image_price_usd(provider: ProviderKind, model_id: &str) -> Option<f64> {
+    if provider.is_local() {
+        return Some(0.0);
+    }
+    (provider == ProviderKind::Google)
+        .then(|| default_image_price_usd(model_id))
+        .flatten()
 }
 
 /// [`estimate_cost_with_images_at`] at the current rates.
@@ -1447,8 +1481,32 @@ pub fn builtin_model_catalog() -> Vec<ModelInfo> {
 mod image_tests {
     use super::{
         ProviderKind, TokenUsage, builtin_model_catalog, estimate_cost_with_images,
-        is_image_generation_model,
+        is_image_generation_model, next_image_price_usd,
     };
+
+    #[test]
+    fn a_price_is_named_before_sending_only_when_the_provider_publishes_it() {
+        let price = |provider, model: &str| next_image_price_usd(provider, model);
+        assert_eq!(
+            price(ProviderKind::Google, "gemini-nano-banana-3"),
+            Some(0.0336)
+        );
+        assert_eq!(
+            price(ProviderKind::Google, "gemini-3-pro-image"),
+            Some(0.134)
+        );
+        assert_eq!(price(ProviderKind::Ollama, "flux"), Some(0.0));
+        // Newer models must not inherit the price of an older one.
+        assert_eq!(price(ProviderKind::Google, "gemini-nano-banana-3.5"), None);
+        assert_eq!(price(ProviderKind::Google, "gemini-nano-banana-4"), None);
+        // Token-billed, shut down, or resold.
+        assert_eq!(price(ProviderKind::OpenAi, "gpt-image-2.6-flare"), None);
+        assert_eq!(price(ProviderKind::OpenAi, "dall-e-3"), None);
+        assert_eq!(
+            price(ProviderKind::OpenRouter, "google/gemini-3-pro-image"),
+            None
+        );
+    }
 
     #[test]
     fn image_families_are_recognized_and_chat_models_are_not() {
