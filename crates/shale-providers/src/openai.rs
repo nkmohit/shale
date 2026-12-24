@@ -3,9 +3,9 @@
 //! Supports `OpenAi`, `OpenRouter`, `OpenAiCompatible`, `Ollama` (with `/v1`
 //! path normalization and `/api/tags` model discovery), and `LmStudio`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,12 +14,13 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use shale_core::provider::{
-    LongContextPricing, ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey,
-    TokenUsage, default_model_pricing,
+    LongContextPricing, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
+    ReasoningEffort, SecretKey, TokenUsage, default_model_pricing,
 };
 use shale_core::tree::{Message, Role};
 use shale_core::vision::vision_support_by_name;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::catalog::{
     compat_meta, emits_inline_think, is_compat_chat_model, is_openai_chat_model,
@@ -27,7 +28,7 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, call_id, has_origin, inline_image,
+    assistant_replay_rounds, attachment_text, bare_model, call_id, has_origin, inline_image,
     message_matches_provider_model, next_synthetic_call_id, object_schema, parse_tool_arguments,
     reasoning_origin, system_text, tool_replay_state, tool_result,
 };
@@ -45,6 +46,18 @@ use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
 };
 
+/// Model, reasoning effort, and whether Shale asked for as little reasoning as possible: what a
+/// server accepts can differ between them.
+type RequestKey = (String, Option<ReasoningEffort>, bool);
+
+fn request_key(req: &ChatRequest) -> RequestKey {
+    (
+        req.model.clone(),
+        req.params.reasoning_effort,
+        req.minimize_reasoning,
+    )
+}
+
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
 pub struct OpenAiProvider {
     kind: ProviderKind,
@@ -55,6 +68,21 @@ pub struct OpenAiProvider {
     stream_client: HardenedClient,
     meta_client: HardenedClient,
     idle_timeout: Duration,
+    /// Request options that this endpoint accepted after it rejected others,
+    /// so that only the first message pays for the extra round trips. The effort
+    /// is part of the key because some models accept `temperature` only without
+    /// reasoning.
+    accepted_options: Mutex<HashMap<RequestKey, OpenAiRequestOptions>>,
+    ignored_params: Mutex<IgnoredParams>,
+}
+
+/// Parameters that the user set but that accepted requests left out.
+#[derive(Default)]
+struct IgnoredParams {
+    /// From the latest accepted request of each model and reasoning effort.
+    latest: HashMap<RequestKey, Vec<&'static str>>,
+    /// Model and parameter pairs that the user has been told about.
+    reported: HashSet<(String, &'static str)>,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -163,6 +191,8 @@ impl OpenAiProvider {
             stream_client,
             meta_client,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            accepted_options: Mutex::default(),
+            ignored_params: Mutex::default(),
         })
     }
 
@@ -243,6 +273,52 @@ impl OpenAiProvider {
         Ok(headers)
     }
 
+    /// Whether `model` is hosted by OpenAI, directly or behind a gateway, and
+    /// belongs to a reasoning family. Ollama and LM Studio serve local models,
+    /// which take the ordinary parameters whatever they are called.
+    fn is_reasoning_family(&self, model: &str) -> bool {
+        !self.kind.is_local() && is_openai_reasoning_model(model)
+    }
+
+    /// Whether requests go to OpenAI itself, including its regional hosts such
+    /// as `eu.api.openai.com`. The provider kind does not tell: its base URL can
+    /// be changed, and a compatible provider can point at OpenAI.
+    fn is_openai_address(&self) -> bool {
+        Url::parse(&self.base_url.url).is_ok_and(|url| {
+            url.host_str()
+                .is_some_and(|host| host == "api.openai.com" || host.ends_with(".api.openai.com"))
+        })
+    }
+
+    /// Options for the first attempt: what the endpoint accepted before, or
+    /// else a guess from the model name.
+    ///
+    /// On an unknown server the name decides only how the limit is called. A
+    /// value that the user set is left out there only after the server rejects
+    /// it, because a gateway may accept it or the name may mean another model.
+    fn initial_options(&self, req: &ChatRequest) -> OpenAiRequestOptions {
+        let accepted = self
+            .accepted_options
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&request_key(req))
+            .copied();
+        if let Some(options) = accepted {
+            return options;
+        }
+        let mut options = OpenAiRequestOptions::default();
+        if self.is_reasoning_family(&req.model) {
+            options.token_cap = TokenCap::MaxCompletionTokens;
+        }
+        if self.is_openai_address()
+            && openai_refuses_sampling(&req.model, req.params.reasoning_effort)
+        {
+            options.include_temperature = false;
+            options.include_top_p = false;
+        }
+        options
+    }
+
     fn build_request_body(
         &self,
         req: &ChatRequest,
@@ -266,37 +342,25 @@ impl OpenAiProvider {
         let messages = serialize_messages(req, self.kind, reasoning_replay)?;
         body.insert("messages".into(), Value::Array(messages));
 
-        let is_reasoning_family =
-            self.kind == ProviderKind::OpenAi && is_openai_reasoning_model(&req.model);
-
-        if is_reasoning_family {
-            if let Some(max_tokens) = req.params.max_tokens {
-                body.insert("max_completion_tokens".into(), json!(max_tokens.max(1)));
-            }
-            if let Some(effort) = self.reasoning_effort_value(req, opts) {
-                body.insert("reasoning_effort".into(), Value::String(effort));
-            }
-        } else {
-            if opts.include_temperature
-                && let Some(temp) = req.params.temperature
-            {
-                body.insert("temperature".into(), json!(temp));
-            }
-            if opts.include_top_p
-                && let Some(top_p) = req.params.top_p
-            {
-                body.insert("top_p".into(), json!(top_p));
-            }
-            if let Some(max_tokens) = req.params.max_tokens {
-                body.insert("max_tokens".into(), json!(max_tokens.max(1)));
-            }
-            // Non-reasoning OpenAI models reject `reasoning_effort` with HTTP 400;
-            // only forward it to non-OpenAI OpenAI-compatible gateways when enabled.
-            if self.kind != ProviderKind::OpenAi
-                && let Some(effort) = self.reasoning_effort_value(req, opts)
-            {
-                body.insert("reasoning_effort".into(), Value::String(effort));
-            }
+        if opts.include_temperature
+            && let Some(temp) = req.params.temperature
+        {
+            body.insert("temperature".into(), json!(temp));
+        }
+        if opts.include_top_p
+            && let Some(top_p) = req.params.top_p
+        {
+            body.insert("top_p".into(), json!(top_p));
+        }
+        if let Some(max_tokens) = req.params.max_tokens {
+            body.insert(opts.token_cap.name().into(), json!(max_tokens.max(1)));
+        }
+        // Non-reasoning OpenAI models reject `reasoning_effort` with HTTP 400;
+        // only forward it to reasoning models and to other OpenAI-compatible servers.
+        if (self.kind != ProviderKind::OpenAi || self.is_reasoning_family(&req.model))
+            && let Some(effort) = self.reasoning_effort_value(req, opts)
+        {
+            body.insert("reasoning_effort".into(), Value::String(effort));
         }
 
         if opts.include_tools && !req.tools.is_empty() {
@@ -393,8 +457,128 @@ fn refuses_tools(lower: &str) -> bool {
     .any(|refusal| lower.contains(refusal))
 }
 
-#[derive(Clone, Copy)]
+/// Whether OpenAI's own API is expected to refuse `temperature` and `top_p` for
+/// `model` at this reasoning effort.
+///
+/// Its reasoning models accept both only at effort `none`. Shale never sends
+/// that effort, so it applies only to the families that default to it: GPT-5.1,
+/// GPT-5.2 and GPT-5.4. OpenAI states the refusal for GPT-5, for these three, and
+/// for GPT-6 Astra, GPT-6.1 and GPT-6.2. For the others, such as `o4-mini` or
+/// `gpt-5.5`, it is inferred from the fact that they reason by default.
+///
+/// Sources (read 2026-12-24): the guides for `gpt-5.2`, `gpt-5.4`, `gpt-6-astra`
+/// and `gpt-6.2-astra` under
+/// <https://developers.openai.com/api/docs/guides/latest-model>.
+fn openai_refuses_sampling(model: &str, effort: Option<ReasoningEffort>) -> bool {
+    let bare = bare_model(model);
+    let reasons_only_on_request = ["gpt-5.1", "gpt-5.2", "gpt-5.4"]
+        .iter()
+        .any(|family| bare.starts_with(family));
+    is_openai_reasoning_model(model) && (effort.is_some() || !reasons_only_on_request)
+}
+
+/// Parameters, by their Inspector names, that are set in `params` but are not
+/// in the request `body`.
+fn params_missing_from(body: &Value, params: &ModelParams) -> Vec<&'static str> {
+    [
+        (params.temperature.is_some(), "temperature", TEMPERATURE),
+        (params.top_p.is_some(), "top_p", TOP_P),
+        (
+            params.reasoning_effort.is_some(),
+            "reasoning_effort",
+            REASONING_EFFORT,
+        ),
+    ]
+    .into_iter()
+    .filter(|(is_set, field, _)| *is_set && body.get(field).is_none())
+    .map(|(_, _, name)| name)
+    .collect()
+}
+
+const TEMPERATURE: &str = "Temperature";
+const TOP_P: &str = "Top-p";
+const REASONING_EFFORT: &str = "Reasoning effort";
+
+/// Name of the request field that limits the generated tokens.
+///
+/// OpenAI's reasoning models accept only `max_completion_tokens`. Many other
+/// servers document only `max_tokens`, and some ignore unknown fields, so the
+/// newer name would silently lift the limit there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenCap {
+    MaxTokens,
+    MaxCompletionTokens,
+}
+
+impl TokenCap {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::MaxTokens => "max_tokens",
+            Self::MaxCompletionTokens => "max_completion_tokens",
+        }
+    }
+
+    const fn other(self) -> Self {
+        match self {
+            Self::MaxTokens => Self::MaxCompletionTokens,
+            Self::MaxCompletionTokens => Self::MaxTokens,
+        }
+    }
+
+    /// Whether `error_message` (lowercase) rejects this name. A message that
+    /// also names the other field must name this one first, as in "Unsupported
+    /// parameter: 'max_tokens' [...] Use 'max_completion_tokens' instead."
+    fn is_rejected_by(self, error_message: &str) -> bool {
+        let named_first = match (
+            error_message.find(self.name()),
+            error_message.find(self.other().name()),
+        ) {
+            (Some(this), Some(other)) => this < other,
+            (this, _) => this.is_some(),
+        };
+        named_first && says_unsupported(error_message)
+    }
+}
+
+/// Whether `error_message` (lowercase) says that a parameter is not supported
+/// at all, and not that its value is out of range. OpenAI also answers 400
+/// after generating (and billing) tokens when the limit was too low: "Could not
+/// finish the message because max_tokens or model output limit was reached."
+fn says_unsupported(error_message: &str) -> bool {
+    const UNSUPPORTED: &[&str] = &[
+        "unsupported",
+        "not support",
+        "n't support",
+        "unrecognized",
+        "unknown",
+        "unexpected",
+        "not permitted",
+        "not allowed",
+        "extra_forbidden",
+        "deprecated",
+    ];
+    const OUT_OF_RANGE: &[&str] = &[
+        "too large",
+        "too small",
+        "at most",
+        "at least",
+        "exceed",
+        "limit",
+        "maximum",
+        "range",
+        // Not a bare "must be", which also fits "'max_completion_tokens' must be
+        // used instead".
+        "must be less",
+        "must be between",
+        "must be <",
+    ];
+    let contains_any = |phrases: &[&str]| phrases.iter().any(|p| error_message.contains(p));
+    contains_any(UNSUPPORTED) && !contains_any(OUT_OF_RANGE)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OpenAiRequestOptions {
+    token_cap: TokenCap,
     include_stream_options: bool,
     include_tools: bool,
     /// Whether "none" may still be tried to turn thinking off for a minimized request.
@@ -409,6 +593,7 @@ struct OpenAiRequestOptions {
 impl Default for OpenAiRequestOptions {
     fn default() -> Self {
         Self {
+            token_cap: TokenCap::MaxTokens,
             include_stream_options: true,
             include_tools: true,
             allow_effort_none: true,
@@ -761,7 +946,16 @@ impl LlmProvider for OpenAiProvider {
             secret: self.api_key.as_ref(),
         };
 
-        let mut opts = OpenAiRequestOptions::default();
+        let initial = self.initial_options(&req);
+        let mut opts = initial;
+        // The part of `opts` that holds for later requests too. A dropped
+        // `reasoning_effort` does not: it can depend on the tools or the level.
+        // Nor does a sampling parameter that was named next to another rejected
+        // one, because it may only be listed as supported.
+        let mut lasting = initial;
+        // The error that caused the limit to be renamed.
+        let mut rename_cause = None;
+        let mut ignored_params;
         let mut attempts = 0;
         let (resp, body) = loop {
             let body = self.build_request_body(&req, opts)?;
@@ -770,6 +964,8 @@ impl LlmProvider for OpenAiProvider {
             let sent_reasoning_effort = body.get("reasoning_effort").is_some();
             let sent_temperature = body.get("temperature").is_some();
             let sent_top_p = body.get("top_p").is_some();
+            let sent_token_cap = body.get(opts.token_cap.name()).is_some();
+            ignored_params = params_missing_from(&body, &req.params);
 
             match send_request(
                 || {
@@ -792,6 +988,45 @@ impl LlmProvider for OpenAiProvider {
                 }) => {
                     let lower = message.to_ascii_lowercase();
                     let mut changed = false;
+                    // A message that rejects the limit before it names anything
+                    // else that was sent may list the rest as supported, so only
+                    // the limit changes. At most one rename per request: if the
+                    // new name is rejected too, the first answer is the useful one.
+                    let sent_params = [
+                        (sent_stream_options, "stream_options"),
+                        (sent_reasoning_effort, "reasoning_effort"),
+                        (sent_reasoning_effort, "reasoning effort"),
+                        (sent_temperature, "temperature"),
+                        (sent_top_p, "top_p"),
+                        (opts.include_reasoning_replay, "reasoning_content"),
+                        (opts.include_reasoning_replay, "reasoning_details"),
+                    ];
+                    let rejects_token_cap = sent_token_cap
+                        && opts.token_cap.is_rejected_by(&lower)
+                        && !sent_params.iter().any(|(sent, name)| {
+                            *sent
+                                && lower
+                                    .find(name)
+                                    .is_some_and(|at| Some(at) < lower.find(opts.token_cap.name()))
+                        });
+                    if rejects_token_cap {
+                        if let Some(first_error) = rename_cause {
+                            return Err(first_error);
+                        }
+                        rename_cause = Some(ProviderError::Http {
+                            status,
+                            message: message.clone(),
+                        });
+                        opts.token_cap = opts.token_cap.other();
+                        lasting.token_cap = opts.token_cap;
+                        tracing::debug!(
+                            provider = self.label(),
+                            status,
+                            token_cap = opts.token_cap.name(),
+                            "retrying OpenAI-compatible request with the other token limit name"
+                        );
+                        continue;
+                    }
                     if sent_stream_options
                         && opts.include_stream_options
                         && lower.contains("stream_options")
@@ -824,10 +1059,12 @@ impl LlmProvider for OpenAiProvider {
                     } else {
                         if mentions_temp && sent_temperature && opts.include_temperature {
                             opts.include_temperature = false;
+                            lasting.include_temperature &= changed || !says_unsupported(&lower);
                             changed = true;
                         }
                         if mentions_top_p && sent_top_p && opts.include_top_p {
                             opts.include_top_p = false;
+                            lasting.include_top_p &= changed || !says_unsupported(&lower);
                             changed = true;
                         }
                     }
@@ -863,6 +1100,7 @@ impl LlmProvider for OpenAiProvider {
                             include_temperature = opts.include_temperature,
                             include_top_p = opts.include_top_p,
                             include_reasoning_replay = opts.include_reasoning_replay,
+                            token_cap = opts.token_cap.name(),
                             "retrying OpenAI-compatible request without unsupported parameters"
                         );
                         continue;
@@ -888,6 +1126,19 @@ impl LlmProvider for OpenAiProvider {
             }
         };
 
+        let accepted_key = request_key(&req);
+        if lasting != initial {
+            self.accepted_options
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(accepted_key.clone(), lasting);
+        }
+        self.ignored_params
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest
+            .insert(accepted_key, ignored_params);
+
         let request = StreamRequest {
             client: self.stream_client.clone(),
             url,
@@ -908,6 +1159,28 @@ impl LlmProvider for OpenAiProvider {
             cancel,
             self.idle_timeout,
         ))
+    }
+
+    fn take_ignored_params(&self, model: &str, params: &ModelParams) -> Vec<&'static str> {
+        let mut state = self
+            .ignored_params
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let IgnoredParams { latest, reported } = &mut *state;
+        let Some(ignored) = latest.get(&(model.to_owned(), params.reasoning_effort, false)) else {
+            return Vec::new();
+        };
+        // A background request, such as a title, may have set other values.
+        let is_set = |name: &str| match name {
+            TEMPERATURE => params.temperature.is_some(),
+            TOP_P => params.top_p.is_some(),
+            _ => params.reasoning_effort.is_some(),
+        };
+        ignored
+            .iter()
+            .copied()
+            .filter(|name| is_set(name) && reported.insert((model.to_owned(), *name)))
+            .collect()
     }
 
     async fn health_check(&self) -> Result<bool, ProviderError> {
@@ -2142,6 +2415,66 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(usage.output_tokens(), expected, "{usage:?}");
+        }
+    }
+
+    #[test]
+    fn sampling_is_left_out_by_name_only_at_openai_and_only_for_models_that_reason() {
+        use ProviderKind::{OpenAi, OpenAiCompatible};
+        const OPENAI: &str = "https://api.openai.com/v1";
+        let low = Some(ReasoningEffort::Low);
+        for (kind, base_url, model, reasoning_effort, sent) in [
+            (OpenAi, OPENAI, "gpt-5.4", None, true),
+            (OpenAi, OPENAI, "gpt-5.4", low, false),
+            (OpenAi, OPENAI, "gpt-5.2-2025-12-11", low, false),
+            (OpenAi, OPENAI, "gpt-5.1", None, true),
+            (OpenAi, OPENAI, "gpt-5.1", low, false),
+            (OpenAi, OPENAI, "gpt-5", None, false),
+            (OpenAi, OPENAI, "gpt-5-mini-2025-08-07", None, false),
+            (OpenAi, OPENAI, "gpt-5.5", None, false),
+            (OpenAi, OPENAI, "gpt-6-astra", None, false),
+            (OpenAi, OPENAI, "gpt-6.2-sol", None, false),
+            (OpenAi, OPENAI, "o4-mini", None, false),
+            // The address counts, not the provider kind.
+            (OpenAiCompatible, OPENAI, "gpt-5", None, false),
+            (OpenAi, "https://eu.api.openai.com/v1", "gpt-5", None, false),
+            (OpenAi, "https://gateway.example/v1", "gpt-5", low, true),
+            (
+                OpenAi,
+                "https://gateway.example/v1",
+                "gpt-6.2-sol",
+                None,
+                true,
+            ),
+            (
+                OpenAiCompatible,
+                "https://api.openai.com.example/v1",
+                "gpt-5",
+                low,
+                true,
+            ),
+        ] {
+            let mut config = ProviderConfig::for_kind(kind);
+            config.base_url = base_url.to_owned();
+            let provider = OpenAiProvider::new(&config, None).expect("build");
+            let params = ModelParams {
+                temperature: Some(0.0),
+                top_p: Some(0.5),
+                max_tokens: Some(64),
+                reasoning_effort,
+                system_prompt: None,
+                tools_enabled: true,
+            };
+            let request = ChatRequest::new(model, Vec::new(), params.clone());
+            let body = provider
+                .build_request_body(&request, provider.initial_options(&request))
+                .expect("body");
+            let case = format!("{base_url} {model} {reasoning_effort:?}");
+            assert_eq!(body.get("temperature").is_some(), sent, "{case}");
+            assert_eq!(body.get("top_p").is_some(), sent, "{case}");
+            assert_eq!(body["max_completion_tokens"], 64, "{case}");
+            let missing = params_missing_from(&body, &params);
+            assert_eq!(missing.is_empty(), sent, "{case}");
         }
     }
 

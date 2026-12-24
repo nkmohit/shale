@@ -997,3 +997,57 @@ async fn overlapping_global_searches_across_two_windows_complete_independently()
 
     handle.shutdown();
 }
+
+/// The user is told once per model when a server refuses one of their settings.
+#[tokio::test]
+async fn setting_that_the_server_refuses_is_reported_once() {
+    let (base_url, _server) = spawn_temperature_refusing_server().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    let mut notices = Vec::new();
+    for _ in 0..2 {
+        let conversation = shale_core::ConversationId::new();
+        handle
+            .send(AppCommand::SendMessage {
+                conversation_id: conversation,
+                parent_id: None,
+                content: "hi".into(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: "o4-mini".into(),
+                params: ModelParams {
+                    temperature: Some(0.2),
+                    ..ModelParams::default()
+                },
+                use_knowledge: false,
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(10), |event| match event {
+            CoreEvent::Notification { title, message, .. } if title == "Setting Not Used" => {
+                notices.push(message);
+                None
+            }
+            CoreEvent::StreamError { error, .. } => panic!("stream error: {error}"),
+            CoreEvent::StreamFinished {
+                conversation_id, ..
+            } if conversation_id == conversation => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+    assert_eq!(
+        notices,
+        ["o4-mini does not accept: Temperature. Its own default applies."]
+    );
+}

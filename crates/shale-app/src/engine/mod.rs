@@ -55,7 +55,7 @@ use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
-    NotificationLevel, ProviderId, ProviderKind, SecretStore, ToolRefusal, WindowId,
+    ModelParams, NotificationLevel, ProviderId, ProviderKind, SecretStore, ToolRefusal, WindowId,
 };
 use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -695,6 +695,26 @@ impl EngineState {
             title: title.into(),
             message: message.into(),
         });
+    }
+
+    /// Tells the user once which of their settings a model does not take.
+    fn notify_ignored_params(
+        &self,
+        client: &dyn shale_providers::LlmProvider,
+        model_id: &str,
+        params: &ModelParams,
+    ) {
+        let ignored = client.take_ignored_params(model_id, params);
+        if !ignored.is_empty() {
+            self.notify(
+                NotificationLevel::Info,
+                "Setting Not Used",
+                format!(
+                    "{model_id} does not accept: {}. Its own default applies.",
+                    ignored.join(", ")
+                ),
+            );
+        }
     }
 
     /// Warns about images that were left out of a message. Does nothing if there are none.

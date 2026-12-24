@@ -256,14 +256,18 @@ pub(super) async fn run_arena_column(
 
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
-    let req = ChatRequest::new(target.model_id.clone(), vec![user_msg], target.params)
-        .with_prompt_reuse(PromptReuse::OneOff)
-        .with_response_header_timeout(state.response_header_timeout())
-        .with_discovered_max_output_tokens(state.cached_max_output_tokens(
-            Some(resolved_cfg.id),
-            target.provider_kind,
-            &target.model_id,
-        ));
+    let req = ChatRequest::new(
+        target.model_id.clone(),
+        vec![user_msg],
+        target.params.clone(),
+    )
+    .with_prompt_reuse(PromptReuse::OneOff)
+    .with_response_header_timeout(state.response_header_timeout())
+    .with_discovered_max_output_tokens(state.cached_max_output_tokens(
+        Some(resolved_cfg.id),
+        target.provider_kind,
+        &target.model_id,
+    ));
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(req, cancel.clone()).await {
@@ -310,6 +314,7 @@ pub(super) async fn run_arena_column(
             return;
         }
     };
+    state.notify_ignored_params(&*client, &target.model_id, &target.params);
 
     let pricing = state.cached_pricing(
         Some(resolved_cfg.id),

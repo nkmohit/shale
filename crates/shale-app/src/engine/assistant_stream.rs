@@ -584,6 +584,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 }
             };
 
+            state.notify_ignored_params(&*client, &model_id, &params);
+
             let coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
                 .with_window(state.config.coalesce_window)
                 .with_pricing(state.cached_pricing(effective_provider_id, provider_kind, &model_id))
