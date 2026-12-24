@@ -722,10 +722,9 @@ pub(super) async fn finalize_cancelled(
     } else {
         assistant_msg.latency
     };
-    let resolved_usage = progress.message_usage(run_usage);
     let counted = RunUsage::of(progress, assistant_msg, run_usage, requests);
     assistant_msg.status = MessageStatus::Cancelled;
-    assistant_msg.usage = resolved_usage;
+    progress.settle_usage(assistant_msg, run_usage);
     assistant_msg.latency = latency;
 
     if !save_finished_reply(
@@ -749,7 +748,7 @@ pub(super) async fn finalize_cancelled(
         CoreEvent::StreamFinished {
             conversation_id,
             message_id,
-            usage: resolved_usage,
+            usage: assistant_msg.usage,
             latency,
             pricing: assistant_msg.pricing,
             status: MessageStatus::Cancelled,
@@ -790,7 +789,7 @@ pub(super) async fn persist_and_emit_stream_error(
     }
 
     let counted = RunUsage::of(progress, assistant_msg, run_usage, requests);
-    assistant_msg.usage = progress.message_usage(run_usage);
+    progress.settle_usage(assistant_msg, run_usage);
     let resumed_status = progress.resumed_status();
     assistant_msg.status = resumed_status
         .clone()

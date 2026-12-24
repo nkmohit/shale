@@ -2133,6 +2133,80 @@ async fn continuing_an_old_reply_counts_toward_the_current_30_days() {
     }
 }
 
+/// A message has one price for all of its usage, the ledger has one for each run.
+#[test]
+fn a_reply_continued_at_another_price_has_no_known_cost() {
+    use shale_core::{ModelPricing, ReplyPricing};
+
+    let compatible = ProviderKind::OpenAiCompatible;
+    let usage = |output_tokens| TokenUsage {
+        input_tokens: 1_000,
+        output_tokens,
+        ..TokenUsage::default()
+    };
+    let paid = Some(ReplyPricing::Rates(ModelPricing::new(2.0, 8.0)));
+    let free = Some(ReplyPricing::Rates(ModelPricing::free()));
+    let unknown = Some(ReplyPricing::Unknown);
+    let mixed = Some(ReplyPricing::Unknown);
+    // (price of the first part, of the run, of the whole message)
+    for (first, run, whole) in [
+        (paid, free, mixed),
+        (free, paid, mixed),
+        (unknown, free, mixed),
+        (paid, paid, paid),
+        (free, free, free),
+        (None, None, None),
+    ] {
+        let mut reply = Message::assistant(
+            ConversationId::new(),
+            None,
+            compatible,
+            "some-model",
+            "Half",
+            MessageStatus::EndedEarly(StopReason::OutputLimit),
+        );
+        reply.usage = Some(usage(500));
+        reply.pricing = first;
+        let resume = |reply: &mut Message| {
+            let mut progress = TurnProgress::new(Some(ResumedReply::capture(reply)));
+            progress.set_run_pricing(reply, run, compatible, "some-model");
+            progress
+        };
+
+        let mut continued = reply.clone();
+        let progress = resume(&mut continued);
+        progress.settle_usage(&mut continued, Some(usage(300)));
+        assert_eq!(continued.pricing, whole, "{first:?} then {run:?}");
+        assert_eq!(continued.usage, Some(usage(500) + usage(300)));
+        let record = progress
+            .usage_record(&continued, Some(usage(300)), 1)
+            .expect("ledger entry");
+        assert_eq!(record.pricing, run);
+
+        // A run that used nothing does not change what the reply cost.
+        let mut failed = reply.clone();
+        resume(&mut failed).settle_usage(&mut failed, None);
+        assert_eq!((failed.pricing, failed.usage), (first, reply.usage));
+    }
+
+    // A reply without a saved price has the one of its model name.
+    let mut old = Message::assistant(
+        ConversationId::new(),
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Half",
+        MessageStatus::Cancelled,
+    );
+    old.usage = Some(usage(500));
+    let same = shale_core::pricing_for_model_at(ProviderKind::OpenAi, "gpt-4o", old.created_at)
+        .map(ReplyPricing::Rates);
+    assert!(same.is_some());
+    let mut progress = TurnProgress::new(Some(ResumedReply::capture(&old)));
+    progress.set_run_pricing(&mut old, same, ProviderKind::OpenAi, "gpt-4o");
+    assert_eq!(old.pricing, same);
+}
+
 #[test]
 fn saved_grant_fingerprint_ignores_key_order_but_not_content() {
     let approved = serde_json::json!({

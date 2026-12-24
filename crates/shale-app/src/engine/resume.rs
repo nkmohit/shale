@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use shale_core::{
     ConversationId, ConversationTree, CoreEvent, EndpointClass, GenerationSample, Message,
-    MessageId, MessageStatus, ModelBinding, ModelParams, NotificationLevel, ProviderId,
-    ResponseLatency, Role, TokenUsage, UsageRecord, UsageSource, estimate_cost_with_images_at,
-    reply_cost_usd, turn_request_count,
+    MessageId, MessageStatus, ModelBinding, ModelParams, ModelPricing, NotificationLevel,
+    ProviderId, ProviderKind, ReplyPricing, ResponseLatency, Role, TokenUsage, UsageRecord,
+    UsageSource, estimate_cost_with_images_at, pricing_for_model_at, reply_cost_usd,
+    turn_request_count,
 };
 
 use super::EngineState;
@@ -33,6 +35,9 @@ pub(super) const RESUME_INSTRUCTION: &str = "Your previous reply was cut off bef
 pub(super) struct ResumedReply {
     status: MessageStatus,
     usage: Option<TokenUsage>,
+    pricing: Option<ReplyPricing>,
+    /// Rates that `pricing` stands for, `None` if they are unknown.
+    rates: Option<ModelPricing>,
     latency: Option<ResponseLatency>,
     content_len: usize,
     reasoning_len: usize,
@@ -44,6 +49,13 @@ impl ResumedReply {
         Self {
             status: message.status.clone(),
             usage: message.usage,
+            pricing: message.pricing,
+            rates: message
+                .provider_id
+                .zip(message.model_id.as_deref())
+                .and_then(|(provider, model_id)| {
+                    rates_of(message.pricing, provider, model_id, message.created_at)
+                }),
             latency: message.latency,
             content_len: message.content.len(),
             reasoning_len: message.reasoning.as_deref().map_or(0, str::len),
@@ -52,10 +64,26 @@ impl ResumedReply {
     }
 }
 
+/// Returns the rates that a saved price stands for: its own, or those of the model name.
+fn rates_of(
+    pricing: Option<ReplyPricing>,
+    provider: ProviderKind,
+    model_id: &str,
+    at: DateTime<Utc>,
+) -> Option<ModelPricing> {
+    match pricing {
+        Some(ReplyPricing::Rates(rates)) => Some(rates),
+        Some(ReplyPricing::Unknown) => None,
+        None => pricing_for_model_at(provider, model_id, at),
+    }
+}
+
 /// Timing of one streaming run plus the earlier part of the reply it extends.
 pub(super) struct TurnProgress {
     pub(super) meter: TurnMeter,
     resumed: Option<ResumedReply>,
+    /// Price of this run alone, once its card is known.
+    run_pricing: Option<Option<ReplyPricing>>,
 }
 
 impl TurnProgress {
@@ -63,6 +91,43 @@ impl TurnProgress {
         Self {
             meter: TurnMeter::start(),
             resumed,
+            run_pricing: None,
+        }
+    }
+
+    /// Records the price of this run, for its entry in the ledger, and sets the one of `message`.
+    ///
+    /// A message holds one price for its whole usage. If the earlier part of a resumed reply had
+    /// another one, the cost of the message is unknown rather than wrong.
+    pub(super) fn set_run_pricing(
+        &mut self,
+        message: &mut Message,
+        run_pricing: Option<ReplyPricing>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) {
+        self.run_pricing = Some(run_pricing);
+        let is_other_price = self.resumed.as_ref().is_some_and(|earlier| {
+            earlier.usage.is_some()
+                && earlier.pricing != run_pricing
+                && earlier.rates != rates_of(run_pricing, provider, model_id, Utc::now())
+        });
+        message.pricing = if is_other_price {
+            Some(ReplyPricing::Unknown)
+        } else {
+            run_pricing
+        };
+    }
+
+    /// Sets the usage of the whole message. A resumed run that used nothing also leaves the
+    /// price of the earlier part as it was.
+    pub(super) fn settle_usage(&self, message: &mut Message, run_usage: Option<TokenUsage>) {
+        message.usage = self.message_usage(run_usage);
+        if let Some(earlier) = &self.resumed
+            && run_usage.is_none()
+            && earlier.usage.is_some()
+        {
+            message.pricing = earlier.pricing;
         }
     }
 
@@ -154,7 +219,8 @@ impl TurnProgress {
         usage: Option<TokenUsage>,
         requests: u64,
     ) -> Option<UsageRecord> {
-        let now = chrono::Utc::now();
+        let pricing = self.run_pricing.unwrap_or(message.pricing);
+        let now = Utc::now();
         let occurred_at = if self.is_resumed() {
             now
         } else {
@@ -163,7 +229,7 @@ impl TurnProgress {
         let (usage, provider_kind, model_id) =
             (usage?, message.provider_id?, message.model_id.clone()?);
         let generated_images = message.generated_image_count();
-        let cost_usd = if message.pricing.is_none() && generated_images > 0 {
+        let cost_usd = if pricing.is_none() && generated_images > 0 {
             estimate_cost_with_images_at(
                 provider_kind,
                 &model_id,
@@ -173,7 +239,7 @@ impl TurnProgress {
             )
         } else {
             reply_cost_usd(
-                message.pricing,
+                pricing,
                 provider_kind,
                 &model_id,
                 &usage,
@@ -189,7 +255,7 @@ impl TurnProgress {
             usage,
             generated_images,
             cost_usd,
-            pricing: message.pricing,
+            pricing,
         })
     }
 }
