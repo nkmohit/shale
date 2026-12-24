@@ -392,21 +392,6 @@ pub(super) async fn handle_retry_arena_column(
     column_index: usize,
     mut target: ArenaTarget,
 ) {
-    // Checked first, so that a column whose provider is unclear keeps its answer.
-    target.provider_id = match state
-        .choose_provider(
-            target.provider_id,
-            target.provider_kind,
-            target.params.local_only,
-        )
-        .await
-    {
-        Ok(id) => id,
-        Err(reason) => {
-            state.ask_for_provider(format!("{}: {reason}", target.model_id));
-            return;
-        }
-    };
     // Waiting for a column that is just finishing guarantees that a run missing from
     // `active_arenas` has its final snapshot in the store.
     let persist_lock = state.arena_persist_lock(session_id);
@@ -441,6 +426,27 @@ pub(super) async fn handle_retry_arena_column(
                     return;
                 }
             }
+        }
+    };
+    // The column gets the messages of the chat, so the promise that the chat makes now holds.
+    if let Some(context) = stored.context
+        && is_local_only_chat(state, context.conversation_id).await
+    {
+        target.params.local_only = true;
+    }
+    // Checked before anything changes, so that a column whose provider is unclear keeps its answer.
+    target.provider_id = match state
+        .choose_provider(
+            target.provider_id,
+            target.provider_kind,
+            target.params.local_only,
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(reason) => {
+            state.ask_for_provider(format!("{}: {reason}", target.model_id));
+            return;
         }
     };
     let history = match load_arena_history(state, &stored).await {
