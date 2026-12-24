@@ -6,7 +6,7 @@ use shale_core::{ArenaSession, ArenaSessionId, CoreError};
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
-use super::{from_micros, parse_id, parse_json, to_micros};
+use super::{from_micros, parse_id, parse_json, readable_start, to_micros};
 
 /// Arena sessions.
 impl Store {
@@ -102,10 +102,11 @@ impl Store {
 }
 
 /// Calls `visit` for every arena session, oldest first, with one in memory at a time. A
-/// damaged row is passed on as an error, so that `visit` can skip it.
+/// damaged row is passed on as an error with the start of its prompt, so that `visit` can
+/// name and skip it.
 pub(crate) fn visit_arena_sessions(
     conn: &Connection,
-    mut visit: impl FnMut(StoreResult<ArenaSession>) -> StoreResult<()>,
+    mut visit: impl FnMut(&str, StoreResult<ArenaSession>) -> StoreResult<()>,
 ) -> StoreResult<()> {
     let mut statement = conn.prepare(
         "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions
@@ -113,7 +114,11 @@ pub(crate) fn visit_arena_sessions(
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        visit(arena_from_row(arena_row(row)?))?;
+        let prompt = readable_start(row, 1);
+        let run = arena_row(row)
+            .map_err(StoreError::from)
+            .and_then(arena_from_row);
+        visit(&prompt, run)?;
     }
     Ok(())
 }

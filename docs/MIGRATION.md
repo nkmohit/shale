@@ -246,21 +246,26 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 
 **Settings → Data → Whole Library** writes everything into one file and brings it into another profile or computer (`AppCommand::ExportLibrary`, `AppCommand::ImportLibrary`).
 
-**In the file:** all chats with every branch, their folders and embedded attachments, Arena runs, presets, prompts, the names and addresses of providers, MCP servers, the names and locations of knowledge folders, and the display, budget and knowledge settings. Anyone who has the file can read them. On macOS and Linux only your user can open the file (mode `0600`). On Windows it gets the permissions of the folder you save it in.
+**In the file:** all chats with every branch, their folders and embedded attachments, Arena runs, presets, prompts, the names and addresses of providers, MCP servers, the names and locations of knowledge folders, and the display, sending, title, budget and knowledge settings. Anyone who has the file can read them. On macOS and Linux only your user can open the file (mode `0600`). On Windows it gets the permissions of the folder you save it in.
 
 **Not in the file:**
 
 - API keys and tokens, and the values of variables, headers and URL queries. A key that somebody typed into a chat, a preset or a prompt is part of that text and stays in it.
-- Most arguments of MCP servers. Shale keeps the names of options and of the package that a launcher such as `npx`, `uvx` or `docker` runs. Everything else becomes `[REDACTED]`, because a token looks like any other word. A program path is reduced to its file name, and unknown parts of an address are replaced.
-- "Always allow" permissions, the global shortcut, the web search service, imported themes, the search index, and the files in knowledge folders. Only the location of a knowledge folder is included, so that you can set it up again.
+- Almost all arguments of MCP servers. Shale keeps only the package that a launcher such as `npx`, `uvx` or `docker run` runs, and a few options without a value such as `-y`. Everything else becomes `[REDACTED]`, because a token looks like any other word. A program path is reduced to its file name, and unknown parts of an address are replaced.
+- "Always allow" permissions.
+- The system prompt and the other parameters from the model settings, the selected provider, model and preset, and the response timeout.
+- The web search service, the global shortcut, imported themes, and the settings for the tray, the performance display and the side panels.
+- The search index and the files in knowledge folders. Only the location of a knowledge folder is included, so that you can set it up again.
+
+An item whose data is damaged is left out as well. The export names it and goes on.
 
 **Importing** first shows what will be added, what is here already and what differs. Nothing changes until you click **Import**.
 
 - Chats return to their folders. A folder of the same name is used if there is one. Chats that are here already gain only the messages they lack, and importing the same file again adds nothing.
-- A preset, a prompt or a setting that differs here is replaced only if you turn that on. Providers and MCP servers that exist here are never replaced, because their stored keys would then go to an address or program that the file chose.
-- New MCP servers and providers are added turned off. Enter their keys and arguments before you turn them on.
+- A preset, a prompt or a setting that differs here is replaced only if you turn that on. Providers and MCP servers that exist here are never replaced, because their stored keys would then go to an address or program that the file chose. The preview shows both addresses, so that you can enter the other one yourself.
+- New MCP servers and providers are added turned off. The preview lists the arguments, addresses, variables and headers that you have to enter for each server. Shale does not start a server while one of them is still `[REDACTED]` or has no value yet.
 - Shale asks you to choose each knowledge folder again. It never uses the path in the file by itself.
-- An import is saved all or nothing. If it fails or you click **Stop**, nothing has changed. While it is being saved, other changes wait.
+- You can go on working during an import. It is saved in short steps, and replies and new chats wait only for a moment between them. A single very large message takes longer. If the import fails or you click **Stop**, what it has added so far stays, and Shale says so. Import the same file again to add the rest. Your settings are replaced last.
 - A file from a newer version of Shale is refused with a message that asks you to update.
 
 A chat can have up to 200,000 messages and 1 GiB, and a message 256 MiB. A chat above that is left out, and the export names it.

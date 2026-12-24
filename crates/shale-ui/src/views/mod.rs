@@ -34,7 +34,7 @@ use gpui_kit::{
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
     Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
 };
-use shale_core::mcp::strip_redacted_query;
+use shale_core::mcp::{REDACTED_PLACEHOLDER, strip_redacted_query};
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
@@ -1976,7 +1976,11 @@ impl ShaleRootView {
             // The store keeps a secret by the name that is in the form when saving.
             let key = row.key_input.read(cx).value().trim().to_owned();
             let renamed = row.saved_key.as_ref().is_some_and(|saved| *saved != key);
-            let blank = if !renamed && saved_secrets.is_some_and(|saved| saved.contains_key(&key)) {
+            // A server from a library file names secrets that nobody has entered yet.
+            let is_saved = saved_secrets
+                .and_then(|saved| saved.get(&key))
+                .is_some_and(|value| value != REDACTED_PLACEHOLDER);
+            let blank = if !renamed && is_saved {
                 McpBlankValue::KeepsSaved
             } else if row.saved_key.is_some() {
                 McpBlankValue::NotCarriedOver
@@ -3088,6 +3092,7 @@ impl ShaleRootView {
                 };
             }
         }
+        self.sync_mcp_secret_value_placeholders(window, cx);
         cx.notify();
     }
 
@@ -3234,8 +3239,9 @@ impl ShaleRootView {
             if let Some(prev) = existing {
                 let new_secrets = mcp_transport_secrets(&transport);
                 let keeps_secret = mcp_transport_secrets(&prev.transport)
-                    .keys()
-                    .any(|key| new_secrets.get(key).is_some_and(String::is_empty));
+                    .iter()
+                    .filter(|(_, value)| *value != REDACTED_PLACEHOLDER)
+                    .any(|(key, _)| new_secrets.get(key).is_some_and(String::is_empty));
                 match (&prev.transport, &transport) {
                     (
                         McpTransport::Stdio { command: old_c, .. },

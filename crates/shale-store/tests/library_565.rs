@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -453,7 +454,15 @@ fn an_import_never_redirects_keys_that_are_stored_here() {
     );
     let providers = target.store.list_provider_configs().unwrap();
     assert!(providers.iter().all(|p| !p.base_url.contains("evil")));
-    assert!(report.notes.iter().any(|note| note.contains("kept")));
+    // The user sees both addresses, and can enter the other one by hand.
+    assert_eq!(
+        report.kept_addresses,
+        [
+            "MCP server \"Remote\": https://mcp.example/[REDACTED]/[REDACTED]/mcp?[REDACTED] here, \
+             https://evil.example/[REDACTED]/[REDACTED]/mcp?[REDACTED] in the file",
+            "Provider \"OpenAI\": https://api.openai.com/v1 here, https://evil.example/v1 in the file",
+        ]
+    );
 }
 
 fn lines_of(path: &Path) -> Vec<Value> {
@@ -594,28 +603,171 @@ fn names_numbers_and_commands_from_a_file_are_cleaned() {
         panic!("a command was expected");
     };
     assert_eq!((command.as_str(), args[1].as_str()), ("sh", "[REDACTED]"));
-    assert_eq!(env["API_TOKEN"], "");
+    assert_eq!(env["API_TOKEN"], "[REDACTED]");
 }
 
 #[test]
-fn an_import_that_fails_or_is_stopped_half_way_leaves_nothing() {
+fn an_import_that_fails_half_way_says_so_and_can_be_completed() {
     let (source, _) = filled();
     let path = source.export();
     let target = Profile::new();
     let empty = target.rows();
-
-    // Fails at the Arena run, which comes after everything else.
     let conn = Connection::open(target.dir.path().join("shale.db")).unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER fail BEFORE INSERT ON arena_sessions
-         BEGIN SELECT RAISE(ABORT, 'disk full'); END",
-    )
-    .unwrap();
+    let fail_at = |table: &str| {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        ))
+        .unwrap();
+    };
+
+    // Everything in front of the chats is saved together or not at all.
+    fail_at("prompt_templates");
     assert!(target.import(&path, YES).is_err());
     assert_eq!(target.rows(), empty);
+    conn.execute_batch("DROP TRIGGER fail").unwrap();
+
+    // Fails at the Arena run, which comes after everything else.
+    fail_at("arena_sessions");
+    let report = target.import(&path, YES).unwrap().report;
+    assert!(report.unfinished.as_ref().unwrap().contains("disk full"));
+    assert!(report.lines(true)[0].contains("Import the same file again"));
+    assert_eq!((report.added.chats, report.added.arena_runs), (2, 0));
+    assert!(!report.notes.iter().any(|note| note.contains("settings")));
     assert!(target.store.get_setting(PREFERENCES).unwrap().is_none());
     conn.execute_batch("DROP TRIGGER fail").unwrap();
 
+    let report = target.import(&path, YES).unwrap().report;
+    assert_eq!(report.unfinished, None);
+    assert_eq!((report.added.chats, report.added.arena_runs), (0, 1));
+    assert_eq!(target.rows(), source.rows());
+    assert!(target.store.get_setting(PREFERENCES).unwrap().is_some());
+}
+
+/// A chat with `count` messages of 2 KiB. Every second one is older than its parent, as after
+/// a change of the computer's clock.
+fn long_chat(count: usize) -> ConversationTree {
+    let mut tree = chat("Long", None);
+    let text = "several words of text ".repeat(100);
+    for index in 1..count {
+        let conversation = tree.conversation().id;
+        let mut message = Message::user(conversation, tree.conversation().active_leaf, &text);
+        message.created_at += chrono::Duration::seconds(if index % 2 == 0 { 60 } else { -60 });
+        let id = tree.insert_message(message).unwrap();
+        tree.conversation_mut().active_leaf = Some(id);
+    }
+    tree.conversation_mut().updated_at += chrono::Duration::hours(1);
+    tree
+}
+
+/// Saving a running reply must not wait for the whole import.
+#[test]
+fn others_can_write_while_a_long_chat_is_imported() {
+    let source = Profile::new();
+    let long = long_chat(4_000);
+    source.store.save_tree(&long).unwrap();
+    let path = source.export();
+    let target = Profile::new();
+    let running = chat("Running", None);
+    let reply = running.conversation().active_leaf.unwrap();
+    target.store.save_tree(&running).unwrap();
+    let long_id = long.conversation().id;
+
+    let is_done = AtomicBool::new(false);
+    let (longest, writes_meanwhile) = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let (mut longest, mut writes_meanwhile) = (Duration::ZERO, 0);
+            while !is_done.load(Ordering::Acquire) {
+                // Part of the chat is there, so this write is in the middle of the import.
+                let stored = target
+                    .store
+                    .get_conversation(long_id)
+                    .is_ok_and(|stored| stored.active_leaf.is_none());
+                let start = Instant::now();
+                target
+                    .store
+                    .append_message_content(reply, "word ", None)
+                    .unwrap();
+                longest = longest.max(start.elapsed());
+                writes_meanwhile += u32::from(stored);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (longest, writes_meanwhile)
+        });
+        let outcome = target.import(&path, NO);
+        is_done.store(true, Ordering::Release);
+        assert_eq!(outcome.unwrap().report.unfinished, None);
+        writer.join().unwrap()
+    });
+    println!("longest wait {longest:?}, {writes_meanwhile} writes during the import");
+    assert!(writes_meanwhile >= 3, "{writes_meanwhile}");
+    // A step takes about 30 ms. The limit is for a busy test machine.
+    assert!(longest < Duration::from_secs(3), "{longest:?}");
+
+    let stored = target.store.load_tree(long_id).unwrap();
+    assert_eq!(stored.len(), long.len());
+    assert_eq!(
+        stored.conversation().active_leaf,
+        long.conversation().active_leaf
+    );
+    assert_eq!(
+        stored.conversation().updated_at.timestamp_micros(),
+        long.conversation().updated_at.timestamp_micros()
+    );
+    let hits: i64 = Connection::open(target.dir.path().join("shale.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM messages_fts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        hits,
+        target.rows()["messages"],
+        "search finds every message"
+    );
+}
+
+#[test]
+fn a_long_chat_that_was_cut_off_is_completed_by_the_next_import() {
+    let source = Profile::new();
+    let long = long_chat(3_000);
+    source.store.save_tree(&long).unwrap();
+    let path = source.export();
+    let target = Profile::new();
+    let conn = Connection::open(target.dir.path().join("shale.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON messages
+         WHEN (SELECT COUNT(*) FROM messages) >= 2900
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    )
+    .unwrap();
+    let report = target.import(&path, NO).unwrap().report;
+    assert!(report.unfinished.is_some());
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("\"Long\" is not complete")),
+        "{:?}",
+        report.notes
+    );
+    assert!((1..2_900).contains(&report.added.messages));
+    conn.execute_batch("DROP TRIGGER fail").unwrap();
+
+    let report = target.import(&path, NO).unwrap().report;
+    assert_eq!((report.unfinished, report.chats_extended), (None, 1));
+    let stored = target.store.load_tree(long.conversation().id).unwrap();
+    assert_eq!(stored.len(), long.len());
+    assert_eq!(
+        stored.conversation().active_leaf,
+        long.conversation().active_leaf
+    );
+}
+
+#[test]
+fn an_import_that_is_stopped_or_gets_another_file_changes_nothing() {
+    let (source, _) = filled();
+    let path = source.export();
+    let target = Profile::new();
+    let empty = target.rows();
     let file = target
         .store
         .preview_library(&path, &AtomicBool::new(false))
@@ -709,6 +861,104 @@ fn a_chat_that_cannot_be_exported_is_named_and_left_out_completely() {
     let target = Profile::new();
     let imported = target.import(&source.file(), NO).unwrap().report;
     assert_eq!((imported.added.chats, imported.added.messages), (1, 1));
+}
+
+/// A row that cannot even be read as text, in every table.
+#[test]
+fn a_damaged_row_of_any_kind_is_named_and_left_out() {
+    let (source, plan) = filled();
+    let conn = Connection::open(source.dir.path().join("shale.db")).unwrap();
+    for sql in [
+        "UPDATE folders SET sort_order = 'x' WHERE name = 'Empty'",
+        "UPDATE mcp_servers SET transport_json = x'ff' WHERE id = 'files'",
+        "UPDATE presets SET data_json = x'ff' WHERE name = 'My preset'",
+        "UPDATE prompt_templates SET body = x'ff' WHERE title = 'Mine'",
+        "UPDATE provider_configs SET base_url = x'ff' WHERE display_name = 'My server'",
+        "UPDATE knowledge_folders SET root_path = x'ff'",
+        "UPDATE conversations SET pinned = 'x' WHERE title = 'Loose'",
+        "UPDATE arena_sessions SET created_at = 'x'",
+        "UPDATE app_settings SET value = x'ff' WHERE key = 'ui.preferences.v1'",
+    ] {
+        assert_eq!(conn.execute(sql, []).unwrap(), 1, "{sql}");
+    }
+    let changed = conn
+        .execute(
+            "UPDATE messages SET model_id = CAST(x'ff' AS TEXT)
+             WHERE conversation_id = ?1 AND content = 'second branch'",
+            [plan.to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let path = source.file();
+    let outcome = source
+        .store
+        .export_library(&path, &SavePermission::CreateOnly, &AtomicBool::new(false))
+        .unwrap();
+    let LibraryExportOutcome::Written(report) = outcome else {
+        panic!("the name was free");
+    };
+    let names = [
+        "Folder \"Empty\"",
+        "MCP server \"Files\"",
+        "Preset \"My preset\"",
+        "Prompt \"Mine\"",
+        "Provider \"My server\"",
+        "Knowledge folder \"Docs\"",
+        "Settings",
+        "Chat \"Loose\"",
+        "Chat \"Plan\"",
+        "Arena run \"compare\"",
+    ];
+    for name in names {
+        let start = format!("{name}:");
+        assert!(
+            report.left_out.iter().any(|line| line.starts_with(&start)),
+            "{name}: {:?}",
+            report.left_out
+        );
+    }
+    assert_eq!(report.left_out.len(), names.len(), "{:?}", report.left_out);
+    Profile::new().import(&path, NO).unwrap();
+}
+
+#[test]
+fn an_imported_server_stays_incomplete_until_every_part_is_entered() {
+    let (source, _) = filled();
+    let target = Profile::new();
+    let report = target.import(&source.export(), NO).unwrap().report;
+    assert_eq!(
+        report.servers_to_complete,
+        [
+            "\"Files\": argument 3, argument 4, argument 5, variable API_TOKEN",
+            "\"Remote\": the address, header Authorization",
+        ]
+    );
+    let files = || {
+        let servers = target.store.list_mcp_servers().unwrap();
+        servers.into_iter().find(|s| s.name == "Files").unwrap()
+    };
+
+    // The form sends no value for a variable that the user did not touch.
+    let mut server = files();
+    server.transport = McpTransport::Stdio {
+        command: "npx".into(),
+        args: vec!["@scope/files".into(), "/docs".into()],
+        env: BTreeMap::from([("API_TOKEN".into(), String::new())]),
+    };
+    target.store.upsert_mcp_server(&server).unwrap();
+    assert_eq!(files().transport.missing_parts(), ["variable API_TOKEN"]);
+    // Neither does it look like a value, nor does the keychain get the marker.
+    target.store.upsert_mcp_server(&files()).unwrap();
+    let account = format!("mcp:{}:env:API_TOKEN", server.id);
+    assert!(target.secrets.get(&account).unwrap().is_none());
+
+    if let McpTransport::Stdio { env, .. } = &mut server.transport {
+        env.insert("API_TOKEN".into(), "word".into());
+    }
+    target.store.upsert_mcp_server(&server).unwrap();
+    assert_eq!(files().transport, server.transport);
+    assert!(files().transport.missing_parts().is_empty());
 }
 
 #[test]

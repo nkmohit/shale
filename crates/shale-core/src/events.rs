@@ -834,7 +834,8 @@ pub enum AppCommand {
         window_id: WindowId,
         source: PathBuf,
     },
-    /// Imports the library file that a preview has read, all or nothing.
+    /// Imports the library file that a preview has read. Works in short steps, so that other
+    /// changes wait only for a moment.
     ImportLibrary {
         window_id: WindowId,
         source: PathBuf,
@@ -842,7 +843,8 @@ pub enum AppCommand {
         file: FileIdentity,
         choices: LibraryImportChoices,
     },
-    /// Stops the running library export, preview or import. Nothing of it is kept.
+    /// Stops the running library export, preview or import. Nothing is kept of an export. An
+    /// import keeps what it has added, and importing the file again adds the rest.
     StopLibraryTransfer,
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
     ///

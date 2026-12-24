@@ -22,6 +22,9 @@ pub(crate) struct PersistNotes {
     pub(crate) already_stored: u64,
     cancelled: u64,
     differing: u64,
+    /// Where to put the messages of a chat for a caller that writes them itself, in
+    /// several short transactions. Each one comes after its parent.
+    pub(crate) unwritten: Option<Vec<Message>>,
 }
 
 impl PersistNotes {
@@ -122,10 +125,7 @@ pub(crate) fn persist_tree_tx(
     messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
 
     insert_conversation_tx(tx, &conv)?;
-    for msg in &messages {
-        // Exports written by older versions contain local paths and secret URLs.
-        insert_message_tx(tx, &redact_private_details(msg))?;
-    }
+    write_messages(tx, &messages, notes)?;
 
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;
@@ -150,6 +150,43 @@ fn cancel_in_progress_messages(tree: &mut ConversationTree) -> HashSet<MessageId
         }
     }
     in_progress
+}
+
+/// Saves `messages`, which are sorted by time, or leaves that to the caller.
+///
+/// Exports written by older versions contain local paths and secret URLs.
+fn write_messages(
+    tx: &rusqlite::Transaction<'_>,
+    messages: &[&Message],
+    notes: &mut PersistNotes,
+) -> StoreResult<()> {
+    let Some(unwritten) = &mut notes.unwritten else {
+        for msg in messages {
+            insert_message_tx(tx, &redact_private_details(msg))?;
+        }
+        return Ok(());
+    };
+    // With a wrong clock, a reply can be older than the message it answers. The database
+    // accepts that only within one transaction.
+    let ids: HashSet<MessageId> = messages.iter().map(|m| m.id).collect();
+    let mut waiting: HashMap<MessageId, Vec<&Message>> = HashMap::new();
+    let mut written: HashSet<MessageId> = HashSet::with_capacity(messages.len());
+    for msg in messages {
+        if let Some(parent) = msg.parent_id
+            && ids.contains(&parent)
+            && !written.contains(&parent)
+        {
+            waiting.entry(parent).or_default().push(msg);
+            continue;
+        }
+        let mut ready = vec![*msg];
+        while let Some(msg) = ready.pop() {
+            unwritten.push(redact_private_details(msg).into_owned());
+            written.insert(msg.id);
+            ready.extend(waiting.remove(&msg.id).into_iter().flatten().rev());
+        }
+    }
+    Ok(())
 }
 
 fn message_exists_tx(tx: &rusqlite::Transaction<'_>, id: MessageId) -> StoreResult<bool> {
@@ -228,10 +265,7 @@ fn merge_new_messages_tx(
     }
 
     new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-    for msg in &new_messages {
-        // As for a new conversation: older exports hold local paths and secret URLs.
-        insert_message_tx(tx, &redact_private_details(msg))?;
-    }
+    write_messages(tx, &new_messages, notes)?;
     advance_conversation_tx(tx, conv)?;
     extend_active_branch_tx(tx, conv.id, &new_messages)?;
 

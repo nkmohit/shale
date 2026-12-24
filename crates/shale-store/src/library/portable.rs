@@ -17,18 +17,83 @@ use super::format::LibrarySettings;
 /// Longest name of anything, in visible characters.
 pub(super) const MAX_NAME_LENGTH: usize = 500;
 
-/// Programs that run another program named in their arguments. For every other command
-/// even the first argument can be a secret.
-const LAUNCHERS: [&str; 16] = [
-    "npx", "npm", "pnpm", "yarn", "bun", "bunx", "node", "deno", "uvx", "uv", "pipx", "python",
-    "python3", "docker", "podman", "go",
+/// A program that runs a package named in its arguments. For every other command, also
+/// `node` and `python` with a script, any argument can be a secret.
+struct Launcher {
+    commands: &'static [&'static str],
+    /// The words in front of the package, one list for each way to run one.
+    words: &'static [&'static [&'static str]],
+    /// Options before the package that have no value.
+    flags: &'static [&'static str],
+    /// Options with a package as the value.
+    package_options: &'static [&'static str],
+}
+
+const LAUNCHERS: [Launcher; 10] = [
+    Launcher {
+        commands: &["npx", "bunx"],
+        words: &[&[]],
+        flags: &["-y", "--yes", "-q", "--quiet"],
+        package_options: &["--package"],
+    },
+    Launcher {
+        commands: &["npm"],
+        words: &[&["exec"], &["x"]],
+        flags: &["-y", "--yes", "-q", "--quiet"],
+        package_options: &["--package"],
+    },
+    Launcher {
+        commands: &["pnpm"],
+        words: &[&["dlx"], &["exec"]],
+        flags: &[],
+        package_options: &["--package"],
+    },
+    Launcher {
+        commands: &["yarn"],
+        words: &[&["dlx"]],
+        flags: &["-q", "--quiet"],
+        package_options: &["--package"],
+    },
+    Launcher {
+        commands: &["bun"],
+        words: &[&["x"]],
+        flags: &[],
+        package_options: &["--package"],
+    },
+    Launcher {
+        commands: &["uvx"],
+        words: &[&[]],
+        flags: &["-q", "--quiet"],
+        package_options: &["--from"],
+    },
+    Launcher {
+        commands: &["uv"],
+        words: &[&["tool", "run"], &["run"]],
+        flags: &["-q", "--quiet"],
+        package_options: &["--from"],
+    },
+    Launcher {
+        commands: &["pipx", "go"],
+        words: &[&["run"]],
+        flags: &[],
+        package_options: &[],
+    },
+    Launcher {
+        commands: &["python", "python3"],
+        words: &[&["-m"]],
+        flags: &[],
+        package_options: &[],
+    },
+    Launcher {
+        commands: &["docker", "podman"],
+        words: &[&["run"]],
+        flags: &["-i", "--interactive", "--init", "--rm"],
+        package_options: &[],
+    },
 ];
 
-/// First arguments of a launcher that are followed by the name of the program.
-const LAUNCHER_WORDS: [&str; 6] = ["run", "exec", "dlx", "tool", "x", "start"];
-
-/// Options that are not followed by a value, or only by the name of a package.
-const OPTIONS_WITHOUT_VALUE: [&str; 11] = [
+/// Options that say the same in every command line, so they are kept anywhere.
+const HARMLESS_FLAGS: [&str; 9] = [
     "-y",
     "--yes",
     "-q",
@@ -37,9 +102,7 @@ const OPTIONS_WITHOUT_VALUE: [&str; 11] = [
     "--interactive",
     "--init",
     "--rm",
-    "-m",
-    "--package",
-    "--from",
+    "--stdio",
 ];
 
 /// Path segments that are known to be part of an API address. Any other segment can be a
@@ -101,25 +164,6 @@ fn looks_generated(text: &str) -> bool {
         })
 }
 
-/// `-y` or `--stdio`. Longer options with one dash are often an option and its value in one.
-fn is_option(argument: &str) -> bool {
-    let name = if let Some(name) = argument.strip_prefix("--") {
-        name
-    } else if let Some(name) = argument.strip_prefix('-') {
-        if name.len() != 1 {
-            return false;
-        }
-        name
-    } else {
-        return false;
-    };
-    name.starts_with(|ch: char| ch.is_ascii_alphabetic())
-        && name.len() <= 40
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
-}
-
 /// The name of a package, image or script, such as `@scope/server-files@1.2` or `server.py`.
 fn is_program_name(argument: &str) -> bool {
     argument.len() <= 120
@@ -135,36 +179,63 @@ fn is_program_name(argument: &str) -> bool {
         && !looks_generated(argument)
 }
 
-/// Keeps the name of the program that a launcher runs and the names of options. Everything
-/// else is replaced, because a token, a password and a local path look like any other text.
+/// Keeps the package that a launcher runs and a few options without a value, and replaces
+/// every other argument, because a token, a password and a local path look like any other
+/// word. The first argument that is not known ends the search for the package: what
+/// follows can belong to the program.
 fn portable_arguments(command: &str, arguments: &[String]) -> Vec<String> {
     let command = command.to_ascii_lowercase();
-    let launcher = [".exe", ".cmd", ".bat"]
+    let command = [".exe", ".cmd", ".bat"]
         .iter()
         .find_map(|extension| command.strip_suffix(extension))
         .unwrap_or(&command);
-    let mut program_expected = LAUNCHERS.contains(&launcher);
-    let mut value_expected = false;
+    let known = LAUNCHERS
+        .iter()
+        .find(|launcher| launcher.commands.contains(&command))
+        .map_or(0, |launcher| known_arguments(launcher, arguments));
     arguments
         .iter()
-        .map(|argument| {
-            let value_was_expected = std::mem::take(&mut value_expected);
-            if is_option(argument) {
-                value_expected = !OPTIONS_WITHOUT_VALUE.contains(&argument.as_str());
-                return argument.clone();
+        .enumerate()
+        .map(|(index, argument)| {
+            if index < known || HARMLESS_FLAGS.contains(&argument.as_str()) {
+                argument.clone()
+            } else {
+                REDACTED_PLACEHOLDER.to_owned()
             }
-            if let Some((name, _)) = argument.split_once('=')
-                && is_option(name)
-            {
-                return format!("{name}={REDACTED_PLACEHOLDER}");
-            }
-            if program_expected && !value_was_expected && is_program_name(argument) {
-                program_expected = LAUNCHER_WORDS.contains(&argument.as_str());
-                return argument.clone();
-            }
-            REDACTED_PLACEHOLDER.to_owned()
         })
         .collect()
+}
+
+/// How many of the first arguments only select the package that `launcher` runs.
+fn known_arguments(launcher: &Launcher, arguments: &[String]) -> usize {
+    let starts_with = |words: &&&[&str]| {
+        arguments.len() >= words.len()
+            && words
+                .iter()
+                .zip(arguments)
+                .all(|(word, arg)| *word == arg.as_str())
+    };
+    let Some(words) = launcher.words.iter().find(starts_with) else {
+        return 0;
+    };
+    let mut known = words.len();
+    while let Some(argument) = arguments.get(known) {
+        let next_is_package = || {
+            arguments
+                .get(known + 1)
+                .is_some_and(|package| is_program_name(package))
+        };
+        if launcher.flags.contains(&argument.as_str()) {
+            known += 1;
+        } else if launcher.package_options.contains(&argument.as_str()) && next_is_package() {
+            known += 2;
+        } else if is_program_name(argument) {
+            return known + 1;
+        } else {
+            break;
+        }
+    }
+    known
 }
 
 /// Keeps the file name of a command, not the folder it is in.
@@ -279,6 +350,33 @@ pub(super) fn portable_transport(transport: &McpTransport) -> Option<McpTranspor
     })
 }
 
+/// Marks every variable and header of a server from a file as one that has no value yet, so
+/// that it cannot be started before the user has entered them.
+pub(super) fn mark_missing_values(transport: &mut McpTransport) {
+    let (McpTransport::Stdio { env: values, .. }
+    | McpTransport::Http {
+        headers: values, ..
+    }) = transport;
+    for value in values.values_mut() {
+        *value = REDACTED_PLACEHOLDER.to_owned();
+    }
+}
+
+/// The address or command line of a portable transport, for one line of a list.
+pub(super) fn describe_transport(transport: &McpTransport) -> String {
+    let text = match transport {
+        McpTransport::Stdio { command, args, .. } => {
+            let words: Vec<&str> = std::iter::once(command)
+                .chain(args)
+                .map(String::as_str)
+                .collect();
+            words.join(" ")
+        }
+        McpTransport::Http { url, .. } => url.clone(),
+    };
+    clean_name(&text, MAX_NAME_LENGTH)
+}
+
 /// Drops numbers that no provider accepts and hidden characters in the system prompt.
 pub(super) fn clean_params(params: &mut ModelParams) {
     params.temperature = params
@@ -369,12 +467,18 @@ impl LibrarySettings {
         preferences.sanitize();
     }
 
+    /// The embeddings address of the file if a part of it is missing. [`Self::apply_to`]
+    /// does not use it then.
+    pub(super) fn incomplete_embeddings_address(&self) -> Option<String> {
+        portable_address(&self.embeddings_url).filter(|url| url.contains(REDACTED_PLACEHOLDER))
+    }
+
     /// Names and values of the settings that differ, as `name: here → file`.
     pub(super) fn differences(here: &AppPreferences, after: &AppPreferences) -> Vec<String> {
         let shown = |preferences: &AppPreferences| {
             let on_off = |value: bool| if value { "on" } else { "off" }.to_owned();
             let or_none = |value: &str| {
-                let value = clean_name(value, 80);
+                let value = clean_name(value, MAX_NAME_LENGTH);
                 if value.is_empty() {
                     "none".to_owned()
                 } else {
@@ -383,6 +487,10 @@ impl LibrarySettings {
             };
             let embeddings = &preferences.knowledge_embeddings;
             [
+                // First, because documents are sent there.
+                ("Embeddings address", or_none(&embeddings.endpoint_url)),
+                ("Embeddings model", or_none(&embeddings.model)),
+                ("Semantic embeddings", on_off(embeddings.enabled)),
                 (
                     "Send key",
                     match preferences.send_mode {
@@ -420,9 +528,6 @@ impl LibrarySettings {
                     preferences.auto_title_mode.label().to_owned(),
                 ),
                 ("Local knowledge", on_off(preferences.knowledge_rag_enabled)),
-                ("Embeddings address", or_none(&embeddings.endpoint_url)),
-                ("Embeddings model", or_none(&embeddings.model)),
-                ("Semantic embeddings", on_off(embeddings.enabled)),
             ]
         };
         shown(here)
@@ -446,26 +551,81 @@ mod tests {
         portable
     }
 
+    /// A secret is tried behind everything that a real server has in front of it.
     #[test]
-    fn arguments_keep_program_and_option_names_only() {
-        let hidden = REDACTED_PLACEHOLDER;
-        assert_eq!(
-            arguments("npx", &["-y", "@scope/server-files@1.2", "/home/me/docs"]),
-            ["-y", "@scope/server-files@1.2", hidden]
-        );
-        assert_eq!(
-            arguments(
-                "docker",
-                &["run", "-i", "--rm", "-e", "TOKEN=abc", "ghcr.io/org/server"]
+    fn arguments_keep_only_the_package_and_harmless_flags() {
+        const X: &str = REDACTED_PLACEHOLDER;
+        const CASES: &[(&str, &str, &[&str])] = &[
+            (
+                "npx",
+                "-y @scope/server-files@1.2 /home/me/docs",
+                &["-y", "@scope/server-files@1.2", X],
             ),
-            ["run", "-i", "--rm", "-e", hidden, "ghcr.io/org/server"]
-        );
-        assert_eq!(
-            arguments("uvx", &["tool", "--api-key=abc", "--token", "word"]),
-            ["tool", "--api-key=[REDACTED]", "--token", hidden]
-        );
-        // Not a launcher, so nothing says that the first word is a program.
-        assert_eq!(arguments("my-server", &["hunter"]), [hidden]);
+            ("npx", "-y server hunter", &["-y", "server", X]),
+            (
+                "npx",
+                "--package tools server hunter",
+                &["--package", "tools", "server", X],
+            ),
+            ("npx", "--package", &[X]),
+            ("npx", "-c hunter", &[X, X]),
+            ("npx.cmd", "server --stdio -y", &["server", "--stdio", "-y"]),
+            ("npm", "run start my-password", &[X, X, X]),
+            ("npm", "exec server my-password", &["exec", "server", X]),
+            (
+                "node",
+                "/home/me/server/build/index.js hunter-two-pass",
+                &[X, X],
+            ),
+            ("node", "index.js hunter-two-pass", &[X, X]),
+            (
+                "python",
+                "/srv/server.py glpat-AbCdEfGhIjKlMnOpQrSt",
+                &[X, X],
+            ),
+            ("python3", "-m my_server word", &["-m", "my_server", X]),
+            ("uv", "run /srv/server.py my-password", &["run", X, X]),
+            (
+                "uv",
+                "tool run server my-password",
+                &["tool", "run", "server", X],
+            ),
+            ("uv", "--directory /srv run server word", &[X, X, X, X, X]),
+            (
+                "uvx",
+                "--from tools server word",
+                &["--from", "tools", "server", X],
+            ),
+            ("uvx", "--index-url word server", &[X, X, X]),
+            (
+                "uvx",
+                "server --api-key=abc --token word",
+                &["server", X, X, X],
+            ),
+            ("go", "run . my-password", &["run", X, X]),
+            (
+                "docker",
+                "run -i --rm ghcr.io/org/server word",
+                &["run", "-i", "--rm", "ghcr.io/org/server", X],
+            ),
+            (
+                "docker",
+                "run -i -e TOKEN=abc ghcr.io/org/server",
+                &["run", "-i", X, X, X],
+            ),
+            ("docker", "login -u me", &[X, X, X]),
+            // Not a launcher, so nothing says that the first word is a program.
+            ("my-server", "hunter", &[X]),
+            ("sh", "-c hunter", &[X, X]),
+        ];
+        for (command, original, expected) in CASES {
+            let original: Vec<&str> = original.split(' ').collect();
+            assert_eq!(
+                arguments(command, &original),
+                *expected,
+                "{command} {original:?}"
+            );
+        }
         for secret in [
             "/etc/passwd",
             "~/notes",
@@ -478,7 +638,7 @@ mod tests {
             "-psecret",
             "key=word",
         ] {
-            assert_eq!(arguments("npx", &[secret]), [hidden], "{secret}");
+            assert_eq!(arguments("npx", &[secret, "word"]), [X, X], "{secret}");
         }
     }
 
@@ -529,7 +689,12 @@ mod tests {
         let mut preferences = AppPreferences::default();
         preferences.knowledge_embeddings.enabled = true;
         preferences.always_allow_tools = vec!["files::read".into()];
+        let before = preferences.clone();
         settings.apply_to(&mut preferences);
+        // At the top, so that no other setting can hide that documents go elsewhere.
+        let first = &LibrarySettings::differences(&before, &preferences)[0];
+        assert!(first.starts_with("Embeddings address: "), "{first}");
+        assert!(first.ends_with("https://elsewhere.example/v1"), "{first}");
         assert_eq!(preferences.ui_font_scale, 1.0);
         assert_eq!(preferences.monthly_budget_usd, 0.0);
         assert!(!preferences.knowledge_embeddings.enabled);

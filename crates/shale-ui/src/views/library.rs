@@ -16,8 +16,10 @@ use shale_core::{AppCommand, FileIdentity, NotificationLevel, SavePermission};
 use crate::theme::ShalePalette;
 use crate::views::{ShaleRootView, home_dir_from_env};
 
-/// Most lines of one list that the card shows.
-const MAX_SHOWN_LINES: usize = 12;
+/// Most lines of one list that the card shows. More than any real list has, because the user
+/// has to see everything that an import changes or leaves out. A made-up file can have
+/// thousands of lines.
+const MAX_SHOWN_LINES: usize = 200;
 
 /// What the library card shows, and what the user has decided so far.
 #[derive(Default)]
@@ -63,6 +65,20 @@ fn shown_lines(items: &[String]) -> Vec<String> {
     lines
 }
 
+/// What the user has to enter by hand, before and after an import.
+fn server_and_address_lines(report: &LibraryImportReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !report.servers_to_complete.is_empty() {
+        lines.push("Enter these parts of the new MCP servers yourself. The file leaves them out, and a server cannot be started without them:".into());
+        lines.extend(shown_lines(&report.servers_to_complete));
+    }
+    if !report.kept_addresses.is_empty() {
+        lines.push("Set up differently here and kept. Enter the address or command of the file yourself if you want to use it:".into());
+        lines.extend(shown_lines(&report.kept_addresses));
+    }
+    lines
+}
+
 /// Everything an import would do or skip, for the user to read before it starts.
 fn preview_lines(report: &LibraryImportReport) -> Vec<String> {
     let mut lines = report.lines(false);
@@ -74,6 +90,7 @@ fn preview_lines(report: &LibraryImportReport) -> Vec<String> {
         lines.push("Settings with another value in the file:".into());
         lines.extend(shown_lines(&report.differing_settings));
     }
+    lines.extend(server_and_address_lines(report));
     if !report.knowledge_folders.is_empty() {
         lines.push("Knowledge folders that are not set up here. Nothing is indexed until you choose each one after the import:".into());
         let folders: Vec<String> = report
@@ -139,7 +156,11 @@ impl ShaleRootView {
             }
             LibraryTransferUpdate::Imported(report) => {
                 let mut lines = report.lines(true);
-                lines.extend(shown_lines(&report.notes));
+                lines.extend(server_and_address_lines(&report));
+                if !report.notes.is_empty() {
+                    lines.push("Remarks:".into());
+                    lines.extend(shown_lines(&report.notes));
+                }
                 self.library_panel.folders_to_set_up = report.knowledge_folders;
                 LibraryPhase::Done {
                     lines,
@@ -237,7 +258,9 @@ impl ShaleRootView {
     fn start_library_import(&mut self, cx: &mut Context<Self>) {
         let phase = std::mem::replace(
             &mut self.library_panel.phase,
-            LibraryPhase::Working("Importing the library. New replies are saved when it is done…"),
+            LibraryPhase::Working(
+                "Importing the library. You can go on working. If you stop it, what it has added stays…",
+            ),
         );
         match phase {
             LibraryPhase::Previewed { source, file, .. } => {
@@ -544,5 +567,29 @@ impl ShaleRootView {
             .small()
             .label(label)
             .on_click(cx.listener(|this, _, _, cx| this.close_library_result(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_shows_every_changed_setting_and_both_addresses() {
+        let settings: Vec<String> = (1..=30).map(|n| format!("Setting {n}: a → b")).collect();
+        let report = LibraryImportReport {
+            differing_settings: settings.clone(),
+            servers_to_complete: vec!["\"Files\": argument 2".into()],
+            kept_addresses: vec!["Provider \"Ollama\": http://a here, http://b in the file".into()],
+            ..Default::default()
+        };
+        let lines = preview_lines(&report);
+        for item in settings
+            .iter()
+            .chain(&report.servers_to_complete)
+            .chain(&report.kept_addresses)
+        {
+            assert!(lines.contains(&format!("• {item}")), "{item}");
+        }
     }
 }

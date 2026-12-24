@@ -97,6 +97,47 @@ fn validate_and_strip_mcp_http_url(raw: &str) -> StoreResult<(String, Option<Str
     }
 }
 
+/// Splits the value of a variable or header into what is stored in its place and what
+/// goes to the secret store. The marker of a missing value is no secret and stays.
+fn split_secret_value(value: &str) -> (String, String) {
+    if value == REDACTED_PLACEHOLDER {
+        (REDACTED_PLACEHOLDER.to_owned(), String::new())
+    } else {
+        (String::new(), value.to_owned())
+    }
+}
+
+/// Marks the values that are still missing in `previous` and that `next` does not enter,
+/// so that saving a server for another reason does not make it look complete.
+///
+/// `entered` tells whether the secret store gets a value for an account.
+fn keep_missing_markers(
+    server_id: &str,
+    previous: &McpTransport,
+    next: &mut McpTransport,
+    entered: impl Fn(&str) -> bool,
+) {
+    let (previous, next, account): (_, _, fn(&str, &str) -> String) = match (previous, next) {
+        (McpTransport::Stdio { env: previous, .. }, McpTransport::Stdio { env: next, .. }) => {
+            (previous, next, mcp_env_account)
+        }
+        (
+            McpTransport::Http {
+                headers: previous, ..
+            },
+            McpTransport::Http { headers: next, .. },
+        ) => (previous, next, mcp_header_account),
+        _ => return,
+    };
+    for (name, value) in next {
+        if previous.get(name).map(String::as_str) == Some(REDACTED_PLACEHOLDER)
+            && !entered(&account(server_id, name))
+        {
+            *value = REDACTED_PLACEHOLDER.to_owned();
+        }
+    }
+}
+
 /// Splits a transport into a secret-free copy (values blanked, HTTP query tokens
 /// redacted) and the `(account, value)` pairs to place in the secret store.
 fn strip_transport(
@@ -108,8 +149,9 @@ fn strip_transport(
             let mut secrets = Vec::with_capacity(env.len());
             let mut blanked = BTreeMap::new();
             for (k, v) in env {
-                secrets.push((mcp_env_account(server_id, k), v.clone()));
-                blanked.insert(k.clone(), String::new());
+                let (stored, secret) = split_secret_value(v);
+                secrets.push((mcp_env_account(server_id, k), secret));
+                blanked.insert(k.clone(), stored);
             }
             Ok((
                 McpTransport::Stdio {
@@ -126,8 +168,9 @@ fn strip_transport(
                 Vec::with_capacity(headers.len() + usize::from(query_secret.is_some()));
             let mut blanked = BTreeMap::new();
             for (k, v) in headers {
-                secrets.push((mcp_header_account(server_id, k), v.clone()));
-                blanked.insert(k.clone(), String::new());
+                let (stored, secret) = split_secret_value(v);
+                secrets.push((mcp_header_account(server_id, k), secret));
+                blanked.insert(k.clone(), stored);
             }
             if let Some(query_val) = query_secret {
                 secrets.push((mcp_url_query_account(server_id), query_val));
@@ -323,6 +366,9 @@ impl Store {
     /// runs without the OS keychain) stays recognizable: env and header keys keep
     /// an empty value, and a URL keeps its `?[REDACTED]` marker. Passing the
     /// config back to [`Self::upsert_mcp_server`] leaves that secret alone.
+    ///
+    /// The value of an env or header key is `[REDACTED]` if a library file named the key
+    /// and nobody has entered a value yet.
     pub fn list_mcp_servers(&self) -> StoreResult<Vec<McpServerConfig>> {
         let rows = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -387,15 +433,22 @@ impl Store {
                 .map(|s| s.expose().to_owned())
                 .unwrap_or_default())
         };
+        // Leaves the marker of a value that was never entered.
+        let fill = |value: &mut String, account: String| -> StoreResult<()> {
+            if value != REDACTED_PLACEHOLDER {
+                *value = fetch(account)?;
+            }
+            Ok(())
+        };
         match &mut transport {
             McpTransport::Stdio { env, .. } => {
                 for (k, v) in env.iter_mut() {
-                    *v = fetch(mcp_env_account(&id, k))?;
+                    fill(v, mcp_env_account(&id, k))?;
                 }
             }
             McpTransport::Http { url, headers } => {
                 for (k, v) in headers.iter_mut() {
-                    *v = fetch(mcp_header_account(&id, k))?;
+                    fill(v, mcp_header_account(&id, k))?;
                 }
                 if let Some(base) = strip_redacted_query(url) {
                     let query = fetch(mcp_url_query_account(&id))?;
@@ -502,7 +555,6 @@ impl Store {
         replace_existing: bool,
     ) -> StoreResult<bool> {
         let (stripped, secrets) = strip_transport(&server.id, &server.transport)?;
-        let transport_json = serde_json::to_string(&stripped)?;
         let persisted_timeout = server.tool_timeout_secs.and_then(|secs| {
             i64::try_from(secs.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS)).ok()
         });
@@ -532,6 +584,16 @@ impl Store {
             Some(ops)
         };
         self.change_mcp_server(&server.id, secret_ops, |tx| {
+            let mut stripped = stripped.clone();
+            if let Some(previous) = stored_transport_json(tx, &server.id)? {
+                let previous = parse_json("mcp transport", &previous)?;
+                keep_missing_markers(&server.id, &previous, &mut stripped, |account| {
+                    secrets
+                        .iter()
+                        .any(|(entered, value)| entered == account && !value.is_empty())
+                });
+            }
+            let transport_json = serde_json::to_string(&stripped)?;
             let order = next_sort(tx, "mcp_servers")?;
             tx.execute(
                 "INSERT INTO mcp_servers (id, name, transport_json, enabled, sort_order, tool_timeout_secs)

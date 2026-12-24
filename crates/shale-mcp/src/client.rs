@@ -230,7 +230,12 @@ impl fmt::Debug for McpClient {
 
 impl McpClient {
     /// Connects to the server described by `config` and completes the handshake.
+    ///
+    /// Fails before anything is started or sent if a part of the configuration is missing.
     pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
+        if let Some(reason) = config.transport.missing_parts_reason() {
+            return Err(McpError::InvalidConfig(reason));
+        }
         let (events_tx, events_rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport: Arc<dyn Transport> = match &config.transport {
             McpTransport::Stdio { command, args, env } => {

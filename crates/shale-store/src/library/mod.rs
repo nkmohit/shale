@@ -9,21 +9,21 @@ mod format;
 mod portable;
 mod read;
 mod rows;
+mod steps;
 mod write;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use rusqlite::TransactionBehavior;
 use shale_core::library::{LibraryExportReport, LibraryImportChoices, LibraryImportReport};
 use shale_core::{ConversationId, FileIdentity, McpServerConfig, ProviderKind, SavePermission};
 
 use crate::db::{PermittedWrite, Store, identify_file, write_permitted_file_with};
 use crate::error::{StoreError, StoreResult};
-use crate::importers::optimize_search_index;
 
 use apply::{Importer, Target};
 use read::LibraryReader;
+use steps::{Steps, merge_search_index};
 
 pub use format::{LIBRARY_FORMAT, LIBRARY_VERSION};
 pub(crate) use read::refuse_library_file;
@@ -110,15 +110,12 @@ impl Store {
     ) -> StoreResult<LibraryImportPreview> {
         let file = library_file(path)?;
         let mut reader = LibraryReader::open(path, cancel)?;
-        let rows = self.with_read_conn(rows::LibraryRows::load)?;
         let no_account = |_: ProviderKind| String::new();
-        let mut importer = Importer::new(
-            Target::Preview(self),
-            rows,
-            LibraryImportChoices::default(),
-            &no_account,
-        )?;
-        importer.run(&mut reader)?;
+        let mut importer = self.with_read_conn(|conn| {
+            Importer::new(conn, LibraryImportChoices::default(), &no_account)
+        })?;
+        importer.run_setup(&mut reader, None)?;
+        importer.run_items(&mut reader, Target::Preview(self))?;
         ensure_unchanged(path, &file)?;
         let (outcome, _) = importer.finish();
         Ok(LibraryImportPreview {
@@ -129,8 +126,10 @@ impl Store {
 
     /// Imports the library file that [`Store::preview_library`] has read.
     ///
-    /// Everything is saved in one transaction, so an import that fails or is stopped with
-    /// `cancel` changes nothing. Other changes to the database wait until it is done.
+    /// Writes in short steps, so that other changes to the database wait only for a
+    /// moment. An import that fails or is stopped with `cancel` therefore keeps what it has
+    /// added so far, and says so in [`LibraryImportReport::unfinished`]. Importing the same
+    /// file again adds the rest. An error means that nothing was changed.
     ///
     /// `new_keychain_account` returns a keychain account that has never been used. The file
     /// cannot choose one, because an existing key would then go to an address of its choice.
@@ -144,23 +143,31 @@ impl Store {
     ) -> StoreResult<LibraryImportOutcome> {
         ensure_unchanged(path, file)?;
         let mut reader = LibraryReader::open(path, cancel)?;
-        let (outcome, has_new_messages) = self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let rows = rows::LibraryRows::load(&tx)?;
-            let mut importer =
-                Importer::new(Target::Import(&tx), rows, choices, new_keychain_account)?;
-            importer.run(&mut reader)?;
-            let result = importer.finish();
-            // The last moment at which nothing has been changed.
-            ensure_unchanged(path, file)?;
-            if cancel.load(Ordering::Acquire) {
-                return Err(StoreError::Stopped);
-            }
-            tx.commit()?;
-            Ok(result)
+        // Before each step, so that nothing is saved from a file that the user has not seen.
+        let check_file = || ensure_unchanged(path, file);
+        let mut importer = self.with_tx(|tx| {
+            let mut importer = Importer::new(tx, choices, new_keychain_account)?;
+            importer.run_setup(&mut reader, Some(tx))?;
+            check_file()?;
+            Ok(importer)
         })?;
-        if has_new_messages {
-            optimize_search_index(self);
+        let steps = Steps::new(self, &check_file);
+        let result = importer
+            .run_items(&mut reader, Target::Import(&steps))
+            .and_then(|()| importer.replace_settings(&steps));
+        let is_finished = result.is_ok();
+        if let Err(error) = result {
+            if !importer.has_changed_anything() {
+                return Err(error);
+            }
+            importer.set_unfinished(match error {
+                StoreError::Stopped => "you stopped it".to_owned(),
+                error => reason_of(&error),
+            });
+        }
+        let (outcome, has_new_messages) = importer.finish();
+        if is_finished && has_new_messages {
+            merge_search_index(self, cancel);
         }
         Ok(outcome)
     }

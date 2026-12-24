@@ -3,14 +3,18 @@
 
 use rusqlite::{Connection, Row};
 use serde::de::DeserializeOwned;
-use shale_core::library::LibraryKnowledgeFolder;
+use shale_core::library::{LibraryKnowledgeFolder, clean_name};
 use shale_core::{AppPreferences, AssistantPreset, Folder, McpTransport, PromptTemplate};
 
 use crate::db::PREFERENCES_SETTING_KEY;
-use crate::error::{StoreError, StoreResult};
-use crate::repo::{decode_prompt_template_row, enum_from_string, get_setting_tx};
+use crate::error::StoreResult;
+use crate::importers::quoted_title;
+use crate::repo::{
+    decode_prompt_template_row, enum_from_string, get_setting_tx, is_damaged_row, readable_start,
+};
 
 use super::format::{LibraryProvider, LibraryServer};
+use super::portable::MAX_NAME_LENGTH;
 
 pub(super) struct LibraryRows {
     pub(super) folders: Vec<Folder>,
@@ -22,8 +26,8 @@ pub(super) struct LibraryRows {
     pub(super) knowledge_folders: Vec<LibraryKnowledgeFolder>,
     /// The defaults if none are saved, or `None` if the saved ones cannot be read.
     pub(super) preferences: Option<AppPreferences>,
-    /// Kinds of rows that could not be read, one entry for each row.
-    pub(super) unreadable: Vec<&'static str>,
+    /// Names of the rows that could not be read.
+    pub(super) unreadable: Vec<String>,
 }
 
 impl LibraryRows {
@@ -32,7 +36,7 @@ impl LibraryRows {
         let folders = load_readable(
             conn,
             "SELECT id, name, sort_order FROM folders ORDER BY sort_order, name, id",
-            "folder",
+            ("Folder", 1),
             &mut unreadable,
             |row| {
                 Ok(Folder {
@@ -46,7 +50,7 @@ impl LibraryRows {
             conn,
             "SELECT id, name, transport_json, tool_timeout_secs FROM mcp_servers
              ORDER BY sort_order, name, id",
-            "MCP server",
+            ("MCP server", 1),
             &mut unreadable,
             |row| {
                 Ok(LibraryServer {
@@ -61,8 +65,8 @@ impl LibraryRows {
         )?;
         let presets = load_readable(
             conn,
-            "SELECT data_json FROM presets ORDER BY sort_order, name, id",
-            "preset",
+            "SELECT data_json, name FROM presets ORDER BY sort_order, name, id",
+            ("Preset", 1),
             &mut unreadable,
             |row| Ok(serde_json::from_str(&row.get::<_, String>(0)?)?),
         )?;
@@ -71,7 +75,7 @@ impl LibraryRows {
             "SELECT id, slug, title, description, category, body, tags_json,
                     is_global, is_builtin, use_count, updated_at
              FROM prompt_templates ORDER BY slug",
-            "prompt",
+            ("Prompt", 2),
             &mut unreadable,
             decode_prompt_template_row,
         )?;
@@ -79,7 +83,7 @@ impl LibraryRows {
             conn,
             "SELECT id, kind, display_name, base_url FROM provider_configs
              ORDER BY sort_order, display_name, id",
-            "provider",
+            ("Provider", 2),
             &mut unreadable,
             |row| {
                 Ok(LibraryProvider {
@@ -93,7 +97,7 @@ impl LibraryRows {
         let knowledge_folders = load_readable(
             conn,
             "SELECT name, root_path FROM knowledge_folders ORDER BY name, id",
-            "knowledge folder",
+            ("Knowledge folder", 0),
             &mut unreadable,
             |row| {
                 Ok(LibraryKnowledgeFolder {
@@ -103,13 +107,15 @@ impl LibraryRows {
             },
         )?;
         let mut preferences: Option<AppPreferences> =
-            match get_setting_tx(conn, PREFERENCES_SETTING_KEY)? {
-                None => Some(AppPreferences::default()),
-                Some(json) => serde_json::from_str(&json).ok(),
+            match get_setting_tx(conn, PREFERENCES_SETTING_KEY) {
+                Ok(None) => Some(AppPreferences::default()),
+                Ok(Some(json)) => serde_json::from_str(&json).ok(),
+                Err(error) if is_damaged_row(&error) => None,
+                Err(error) => return Err(error),
             };
         match &mut preferences {
             Some(preferences) => preferences.sanitize(),
-            None => unreadable.push("settings entry"),
+            None => unreadable.push("Settings".to_owned()),
         }
         Ok(Self {
             folders,
@@ -129,12 +135,13 @@ fn parse_text<T: DeserializeOwned>(text: &str) -> StoreResult<T> {
     Ok(serde_json::from_value(serde_json::Value::from(text))?)
 }
 
-/// Decodes every row, and only notes the rows that are damaged.
+/// Decodes every row, and only notes the names of the rows that are damaged. `kind` comes
+/// with the column that holds the name.
 fn load_readable<T>(
     conn: &Connection,
     sql: &str,
-    kind: &'static str,
-    unreadable: &mut Vec<&'static str>,
+    (kind, name_column): (&'static str, usize),
+    unreadable: &mut Vec<String>,
     decode: impl Fn(&Row<'_>) -> StoreResult<T>,
 ) -> StoreResult<Vec<T>> {
     let mut statement = conn.prepare(sql)?;
@@ -143,17 +150,21 @@ fn load_readable<T>(
     while let Some(row) = rows.next()? {
         match decode(row) {
             Ok(item) => decoded.push(item),
-            Err(
-                StoreError::Json(_)
-                | StoreError::Corrupt { .. }
-                | StoreError::Sqlite(
-                    rusqlite::Error::InvalidColumnType(..)
-                    | rusqlite::Error::FromSqlConversionFailure(..)
-                    | rusqlite::Error::IntegralValueOutOfRange(..),
-                ),
-            ) => unreadable.push(kind),
-            Err(err) => return Err(err),
+            Err(error) if is_damaged_row(&error) => {
+                unreadable.push(named(kind, &readable_start(row, name_column)));
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(decoded)
+}
+
+/// `chat "Plan"`, for a list of items that are left out.
+pub(super) fn named(kind: &str, name: &str) -> String {
+    let name = clean_name(name, MAX_NAME_LENGTH);
+    if name.is_empty() {
+        format!("{kind} without a readable name")
+    } else {
+        format!("{kind} {}", quoted_title(&name))
+    }
 }

@@ -14,7 +14,8 @@ mod settings;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shale_core::{ConversationId, CoreError, MessageId};
@@ -97,6 +98,34 @@ pub(super) fn opt_to_json<T: Serialize>(v: &Option<T>) -> StoreResult<Option<Str
     v.as_ref()
         .map(|v| serde_json::to_string(v).map_err(StoreError::from))
         .transpose()
+}
+
+/// Whether `error` is about the content of one row, while the database itself works. An
+/// export can then leave out this row and go on.
+pub(crate) fn is_damaged_row(error: &StoreError) -> bool {
+    use rusqlite::Error;
+    matches!(
+        error,
+        StoreError::Json(_)
+            | StoreError::Corrupt { .. }
+            | StoreError::Core(_)
+            | StoreError::Sqlite(
+                Error::InvalidColumnType(..)
+                    | Error::FromSqlConversionFailure(..)
+                    | Error::IntegralValueOutOfRange(..)
+                    | Error::Utf8Error(..),
+            )
+    )
+}
+
+/// The start of a text column to name a row by, also if the row is damaged.
+pub(crate) fn readable_start(row: &Row<'_>, column: usize) -> String {
+    const MAX_BYTES: usize = 1000;
+    let bytes = match row.get_ref(column) {
+        Ok(ValueRef::Text(bytes) | ValueRef::Blob(bytes)) => bytes,
+        _ => return String::new(),
+    };
+    String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BYTES)]).into_owned()
 }
 
 // ---------------------------------------------------------------------------

@@ -138,20 +138,83 @@ impl McpTransport {
     ///
     /// Map keys are preserved with empty string values so UI views can still
     /// indicate which environment variables or headers are configured without
-    /// ever holding plaintext secrets.
+    /// ever holding plaintext secrets. A value that is only
+    /// [`REDACTED_PLACEHOLDER`] stays, because it says that there is no value yet.
     #[must_use]
     pub fn redacted_for_ui(&self) -> Self {
+        let names = |values: &BTreeMap<String, String>| {
+            values
+                .iter()
+                .map(|(name, value)| {
+                    let shown = if value == REDACTED_PLACEHOLDER {
+                        REDACTED_PLACEHOLDER
+                    } else {
+                        ""
+                    };
+                    (name.clone(), shown.to_owned())
+                })
+                .collect()
+        };
         match self {
             Self::Stdio { command, args, env } => Self::Stdio {
                 command: command.clone(),
                 args: args.clone(),
-                env: env.keys().map(|k| (k.clone(), String::new())).collect(),
+                env: names(env),
             },
             Self::Http { url, headers } => Self::Http {
                 url: redact_url(url),
-                headers: headers.keys().map(|k| (k.clone(), String::new())).collect(),
+                headers: names(headers),
             },
         }
+    }
+
+    /// Names every part that still is, or contains, [`REDACTED_PLACEHOLDER`], such as
+    /// `argument 2`. The user has to enter them before the server can be used.
+    #[must_use]
+    pub fn missing_parts(&self) -> Vec<String> {
+        let is_missing = |text: &str| text.contains(REDACTED_PLACEHOLDER);
+        let names_without_value = |kind: &str, values: &BTreeMap<String, String>| {
+            values
+                .iter()
+                .filter(|(_, value)| is_missing(value))
+                .map(|(name, _)| format!("{kind} {name}"))
+                .collect::<Vec<_>>()
+        };
+        let mut parts = Vec::new();
+        match self {
+            Self::Stdio { command, args, env } => {
+                if is_missing(command) {
+                    parts.push("the command".to_owned());
+                }
+                parts.extend(
+                    args.iter()
+                        .enumerate()
+                        .filter(|(_, argument)| is_missing(argument))
+                        .map(|(index, _)| format!("argument {}", index + 1)),
+                );
+                parts.extend(names_without_value("variable", env));
+            }
+            Self::Http { url, headers } => {
+                if is_missing(url) {
+                    parts.push("the address".to_owned());
+                }
+                parts.extend(names_without_value("header", headers));
+            }
+        }
+        parts
+    }
+
+    /// Why a server with this transport must not be started or contacted yet, if parts of
+    /// it are missing. It would otherwise get the marker as if it were the real value.
+    #[must_use]
+    pub fn missing_parts_reason(&self) -> Option<String> {
+        let parts = self.missing_parts();
+        (!parts.is_empty()).then(|| {
+            format!(
+                "{REDACTED_PLACEHOLDER} stands for parts that Shale does not have. Edit the server and enter them first: {}",
+                parts.join(", ")
+            )
+        })
     }
 }
 
@@ -463,6 +526,33 @@ mod tests {
             "https://[REDACTED]@mcp.example.com/café?[REDACTED]#[REDACTED]"
         );
         assert_eq!(redact_url(&once), once);
+    }
+
+    #[test]
+    fn missing_parts_are_named() {
+        let stdio = McpTransport::Stdio {
+            command: "npx".into(),
+            args: vec!["-y".into(), "server".into(), "--key=[REDACTED]".into()],
+            env: BTreeMap::from([
+                ("API_TOKEN".into(), REDACTED_PLACEHOLDER.into()),
+                ("EMPTY".into(), String::new()),
+            ]),
+        };
+        assert_eq!(stdio.missing_parts(), ["argument 3", "variable API_TOKEN"]);
+        // The marker is no secret, and the edit form needs it.
+        assert_eq!(stdio.redacted_for_ui(), stdio);
+        let http = |url: &str, value: &str| McpTransport::Http {
+            url: url.into(),
+            headers: BTreeMap::from([("Authorization".into(), value.into())]),
+        };
+        assert_eq!(
+            http("https://a.example/[REDACTED]/mcp", REDACTED_PLACEHOLDER).missing_parts(),
+            ["the address", "header Authorization"]
+        );
+        assert_eq!(
+            http("https://a.example/mcp", "").missing_parts_reason(),
+            None
+        );
     }
 
     #[test]

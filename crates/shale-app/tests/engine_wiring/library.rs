@@ -207,11 +207,34 @@ async fn library_moves_to_another_profile_and_every_view_is_updated_565() {
     assert_eq!(chats, Some((Some(folder.id), folder.id)));
     assert_eq!(budget, Some(70.0));
     let servers = servers.unwrap();
-    assert!(
-        servers
-            .iter()
-            .any(|(server, _)| server.name == "Files" && !server.enabled)
-    );
+    let (files, _) = servers
+        .iter()
+        .find(|(server, _)| server.name == "Files")
+        .unwrap();
+    assert!(!files.enabled);
+
+    // It has a variable without a value, so it cannot be turned on.
+    target
+        .handle
+        .send(AppCommand::SetMcpServerEnabled {
+            server_id: files.id.clone(),
+            enabled: true,
+        })
+        .unwrap();
+    let refusal = recv_until(
+        &mut target.events,
+        Duration::from_secs(20),
+        |event| match event {
+            CoreEvent::Notification { title, message, .. } if title.starts_with("MCP") => {
+                Some((title, message))
+            }
+            _ => None,
+        },
+    )
+    .await;
+    assert_eq!(refusal.0, "MCP Server Not Complete");
+    assert!(refusal.1.contains("variable API_TOKEN"), "{}", refusal.1);
+    assert!(!target.store.get_mcp_server(&files.id).unwrap().enabled);
     target.handle.shutdown();
 }
 

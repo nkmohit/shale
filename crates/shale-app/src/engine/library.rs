@@ -134,11 +134,14 @@ async fn run_library_transfer(
             "Library Exported",
             format!("Saved to {}", report.path.display()),
         ),
-        LibraryTransferUpdate::Imported(report) => state.notify(
-            NotificationLevel::Success,
-            "Library Imported",
-            report.lines(true).join("\n"),
-        ),
+        LibraryTransferUpdate::Imported(report) => {
+            let (level, title) = if report.unfinished.is_some() {
+                (NotificationLevel::Warning, "Library Import Not Finished")
+            } else {
+                (NotificationLevel::Success, "Library Imported")
+            };
+            state.notify(level, title, report.lines(true).join("\n"));
+        }
         LibraryTransferUpdate::Failed { reason } => state.notify(
             NotificationLevel::Error,
             "Library Transfer Failed",
@@ -164,6 +167,8 @@ impl EngineState {
         self: &Arc<Self>,
         outcome: LibraryImportOutcome,
     ) -> LibraryTransferUpdate {
+        // First, because a setting that the user changes now is saved with all others.
+        self.reload_preferences_after_import();
         self.clear_tree_cache();
         self.clear_deletion_marks_of_stored_conversations().await;
         for server in outcome.added_servers {
@@ -176,7 +181,6 @@ impl EngineState {
         self.emit_presets_updated().await;
         self.emit_prompt_templates_updated().await;
         self.emit_cost_summary().await;
-        self.reload_preferences_after_import();
         let report = outcome.report;
         // Windows that show a chat that gained messages load it again.
         self.emit(CoreEvent::ImportCompleted {

@@ -12,7 +12,9 @@ use shale_core::library::LibraryCounts;
 use crate::error::{StoreError, StoreResult};
 use crate::export::redact_private_details;
 use crate::importers::quoted_title;
-use crate::repo::{load_conversation, visit_arena_sessions, visit_messages};
+use crate::repo::{
+    is_damaged_row, load_conversation, readable_start, visit_arena_sessions, visit_messages,
+};
 
 use super::format::{
     ChatSize, Header, LIBRARY_FORMAT, LIBRARY_VERSION, LibraryProvider, LibraryServer,
@@ -20,7 +22,7 @@ use super::format::{
 };
 use super::portable::{portable_provider_address, portable_transport};
 use super::reason_of;
-use super::rows::LibraryRows;
+use super::rows::{LibraryRows, named};
 
 /// What a finished export contains.
 pub(super) struct Written {
@@ -77,13 +79,7 @@ impl LibraryWriter<'_> {
 
 /// Whether `error` is about one item, so that the others can still be exported.
 fn concerns_one_item(error: &StoreError) -> bool {
-    matches!(
-        error,
-        StoreError::Import(_)
-            | StoreError::Corrupt { .. }
-            | StoreError::Core(_)
-            | StoreError::Json(_)
-    )
+    matches!(error, StoreError::Import(_)) || is_damaged_row(error)
 }
 
 pub(super) fn write_library(
@@ -115,16 +111,15 @@ pub(super) fn write_library(
         conn.prepare("SELECT id, title FROM conversations ORDER BY created_at, id")?;
     let mut chats = statement.query([])?;
     while let Some(chat) = chats.next()? {
-        let id: String = chat.get(0)?;
+        let id = chat.get::<_, String>(0).map_err(StoreError::from);
         let (bytes, contents) = (writer.bytes, writer.contents);
-        match write_chat(conn, &mut writer, &id) {
+        match id.and_then(|id| write_chat(conn, &mut writer, &id)) {
             Ok(()) => {}
             Err(error) if concerns_one_item(&error) => {
                 writer.rewind(bytes, contents)?;
-                let title: String = chat.get(1).unwrap_or_default();
                 left_out.push(format!(
-                    "Chat {}: {}",
-                    quoted_title(&title),
+                    "{}: {}",
+                    named("Chat", &readable_start(chat, 1)),
                     reason_of(&error)
                 ));
             }
@@ -132,11 +127,15 @@ pub(super) fn write_library(
         }
     }
 
-    visit_arena_sessions(conn, |run| {
+    visit_arena_sessions(conn, |prompt, run| {
         let written = run.and_then(|run| writer.write(&Record::ArenaRun(run)).map(|_| ()));
         match written {
             Err(error) if concerns_one_item(&error) => {
-                left_out.push(format!("An Arena run: {}", reason_of(&error)));
+                left_out.push(format!(
+                    "{}: {}",
+                    named("Arena run", prompt),
+                    reason_of(&error)
+                ));
                 Ok(())
             }
             other => other,
@@ -177,7 +176,7 @@ fn write_configuration(
     left_out.extend(
         rows.unreadable
             .iter()
-            .map(|kind| format!("A {kind}: its data is damaged")),
+            .map(|name| format!("{name}: its data is damaged")),
     );
     let mut write = |name: &str, record: Record| match writer.write(&record) {
         Err(error) if concerns_one_item(&error) => {

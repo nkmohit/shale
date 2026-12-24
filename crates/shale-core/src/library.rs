@@ -11,10 +11,10 @@ use crate::save::FileIdentity;
 pub const LIBRARY_FILE_EXTENSION: &str = "shalelibrary";
 
 /// Shown before an export, so that the user knows what the file will hold.
-pub const LIBRARY_FILE_CONTENTS: &str = "The file holds all chats with their folders and attachments, Arena runs, presets, prompts, the addresses of providers, MCP servers, the names and locations of knowledge folders, and display, budget and knowledge settings. Anyone who has the file can read them.";
+pub const LIBRARY_FILE_CONTENTS: &str = "The file holds all chats with their folders and attachments, Arena runs, presets, prompts, the addresses of providers, MCP servers, the names and locations of knowledge folders, and display, sending, title, budget and knowledge settings. Anyone who has the file can read them.";
 
 /// Shown before an export, so that the user knows what has to be entered again.
-pub const LIBRARY_FILE_OMISSIONS: &str = "API keys, tokens, the values of variables and headers, most arguments and all program paths of MCP servers, tool permissions, the search index and the files in knowledge folders are left out. A key that somebody typed into a chat, a preset or a prompt is part of that text and is in the file.";
+pub const LIBRARY_FILE_OMISSIONS: &str = "Left out are API keys, tokens and the values of variables and headers, unknown parts of addresses, almost all arguments and all program paths of MCP servers, and tool permissions. Also left out are the system prompt and other parameters from the model settings, the selected provider, model and preset, the response timeout, the web search service, the global shortcut, the tray, performance display and side panel settings, imported themes, the search index and the files in knowledge folders. A key that somebody typed into a chat, a preset or a prompt is part of that text and is in the file.";
 
 /// How many items of each kind a library file or an import holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +104,14 @@ pub struct LibraryImportReport {
     pub differing: Vec<String>,
     /// Settings that the file has with another value, as `name: here → file`.
     pub differing_settings: Vec<String>,
+    /// New MCP servers with the parts that the file leaves out, as `"name": argument 2`.
+    /// The user has to enter them before the server can be started.
+    pub servers_to_complete: Vec<String>,
+    /// Providers and MCP servers that stay as they are here although the file has another
+    /// address or command, with both.
+    pub kept_addresses: Vec<String>,
+    /// Why an import ended early. What it had added until then stays.
+    pub unfinished: Option<String>,
     /// Knowledge folders that are not set up here.
     pub knowledge_folders: Vec<LibraryKnowledgeFolder>,
     /// Other remarks, such as why a chat is skipped.
@@ -129,6 +137,9 @@ impl LibraryImportReport {
         } else {
             ("Will be added", "Already here and will be skipped")
         };
+        if let Some(reason) = &self.unfinished {
+            lines.push(format!("The import did not finish: {reason}. What it had added stays. Import the same file again to add the rest."));
+        }
         lines.push(format!(
             "{added}: {}.",
             self.added.describe().unwrap_or_else(|| "nothing".into())
@@ -150,7 +161,7 @@ impl LibraryImportReport {
             lines.push(format!("{skipped}: {already_here}."));
         }
         if self.added.mcp_servers > 0 {
-            lines.push("MCP servers are added turned off. Check the command or address, and enter the arguments and values that the file leaves out, before you turn one on.".into());
+            lines.push("MCP servers are added turned off. Check the command or address before you turn one on.".into());
         }
         if self.added.providers > 0 {
             lines.push("Providers are added turned off and without a key.".into());
@@ -176,7 +187,7 @@ pub enum LibraryTransferUpdate {
         report: LibraryImportReport,
     },
     Imported(LibraryImportReport),
-    /// The user stopped it. Nothing was written or changed.
+    /// The user stopped it before anything was written or changed.
     Stopped,
     /// It failed. Nothing was written or changed.
     Failed {

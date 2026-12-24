@@ -53,7 +53,7 @@ pub enum StoreError {
     #[error("import error: {0}")]
     Import(String),
 
-    /// The user stopped a library export or import. Nothing was written or changed.
+    /// The user stopped a library export or import before anything was written or changed.
     #[error("stopped")]
     Stopped,
 

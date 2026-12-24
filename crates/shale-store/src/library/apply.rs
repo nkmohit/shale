@@ -1,9 +1,13 @@
 //! Combines a library file with what is stored. The preview and the import run the same
 //! code, so what the user agreed to is what happens.
+//!
+//! Everything except chats and Arena runs is small and is saved in one transaction. Chats
+//! and runs follow in short steps, see [`super::steps`].
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
-use rusqlite::{Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use shale_core::library::{
     LibraryCounts, LibraryImportChoices, LibraryImportReport, LibraryKnowledgeFolder, clean_name,
 };
@@ -20,22 +24,23 @@ use crate::importers::{
     ImportReport, ImportSourceFormat, PersistNotes, persist_tree_tx, quoted_title,
 };
 use crate::repo::{
-    conversation_exists_tx, get_setting_tx, insert_arena_session_tx, next_sort, set_setting_tx,
-    upsert_preset_tx, upsert_prompt_template_tx, upsert_provider_config_tx,
+    get_setting_tx, insert_arena_session_tx, next_sort, set_setting_tx, upsert_preset_tx,
+    upsert_prompt_template_tx, upsert_provider_config_tx,
 };
 
 use super::LibraryImportOutcome;
 use super::format::{ChatSize, LibraryProvider, LibraryServer, LibrarySettings, Record};
 use super::portable::{
-    clean_arena_run, clean_params, clean_text, name_or, portable_provider_address,
-    portable_transport,
+    MAX_NAME_LENGTH, clean_arena_run, clean_params, clean_text, describe_transport,
+    mark_missing_values, name_or, portable_provider_address, portable_transport,
 };
 use super::read::{LibraryReader, ReadRecord};
 use super::rows::LibraryRows;
+use super::steps::{ChatPosition, Steps, insert_some_messages};
 
 /// Setting that remembers under which id each imported MCP server is stored here, so that
 /// importing the same library again finds the server, also after the user has edited it.
-const IMPORTED_SERVERS_SETTING_KEY: &str = "library.imported_mcp_servers.v1";
+pub(super) const IMPORTED_SERVERS_SETTING_KEY: &str = "library.imported_mcp_servers.v1";
 
 /// Most remarks in a report. Every chat of a hostile file could cause one.
 const MAX_NOTES: usize = 200;
@@ -43,10 +48,18 @@ const MAX_NOTES: usize = 200;
 /// Longest id of an MCP server or a prompt in a file.
 const MAX_ID_BYTES: usize = 200;
 
+/// What happens with chats and Arena runs.
+#[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
     /// Change nothing.
     Preview(&'a Store),
-    Import(&'a Transaction<'a>),
+    Import(&'a Steps<'a>),
+}
+
+/// What [`Importer::write_chat`] did.
+struct WrittenChat {
+    is_new: bool,
+    messages: u64,
 }
 
 /// A chat whose messages are still being read.
@@ -57,7 +70,6 @@ struct OpenChat {
 }
 
 pub(super) struct Importer<'a> {
-    target: Target<'a>,
     rows: LibraryRows,
     choices: LibraryImportChoices,
     new_keychain_account: &'a dyn Fn(ProviderKind) -> String,
@@ -78,24 +90,25 @@ pub(super) struct Importer<'a> {
     chats_without_folder: u64,
     kept: Vec<String>,
     replaced: Vec<String>,
+    /// Settings that replace the ones here at the end.
+    new_settings: Option<LibrarySettings>,
+    counts: LibraryCounts,
+    /// The first chat or Arena run, read by [`Self::run_setup`].
+    next_record: Option<ReadRecord>,
 }
 
 impl<'a> Importer<'a> {
     pub(super) fn new(
-        target: Target<'a>,
-        rows: LibraryRows,
+        conn: &Connection,
         choices: LibraryImportChoices,
         new_keychain_account: &'a dyn Fn(ProviderKind) -> String,
     ) -> StoreResult<Self> {
-        let imported_servers = match &target {
-            Target::Preview(store) => store.get_setting(IMPORTED_SERVERS_SETTING_KEY)?,
-            Target::Import(tx) => get_setting_tx(tx, IMPORTED_SERVERS_SETTING_KEY)?,
-        }
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
+        let rows = LibraryRows::load(conn)?;
+        let imported_servers = get_setting_tx(conn, IMPORTED_SERVERS_SETTING_KEY)?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
         Ok(Self {
             used_hotkeys: rows.presets.iter().filter_map(|p| p.hotkey_slot).collect(),
-            target,
             rows,
             choices,
             new_keychain_account,
@@ -110,25 +123,75 @@ impl<'a> Importer<'a> {
             chats_without_folder: 0,
             kept: Vec::new(),
             replaced: Vec::new(),
+            new_settings: None,
+            counts: LibraryCounts::default(),
+            next_record: None,
         })
     }
 
-    /// Reads the file to its end. If this fails, the caller must drop the transaction.
-    pub(super) fn run(&mut self, reader: &mut LibraryReader<'_>) -> StoreResult<()> {
-        let mut counts = LibraryCounts::default();
+    fn count(&mut self, reader: &LibraryReader<'_>, record: &Record) -> StoreResult<()> {
+        record.count_into(&mut self.counts)?;
+        if let Some(id) = record_id(record)
+            && !self.seen.insert((record.position(), id))
+        {
+            return Err(reader.damaged("its id is in the file twice"));
+        }
+        Ok(())
+    }
+
+    /// Reads everything in front of the first chat and saves it with `tx`. Without `tx`,
+    /// it only finds out what would happen.
+    pub(super) fn run_setup(
+        &mut self,
+        reader: &mut LibraryReader<'_>,
+        tx: Option<&Transaction<'_>>,
+    ) -> StoreResult<()> {
+        loop {
+            let read = reader.next()?;
+            if matches!(
+                read.record,
+                Record::Chat(_) | Record::Message(_) | Record::ArenaRun(_) | Record::End(_)
+            ) {
+                self.next_record = Some(read);
+                return Ok(());
+            }
+            self.count(reader, &read.record)?;
+            match read.record {
+                Record::Folder(folder) => self.add_folder(tx, folder)?,
+                Record::McpServer(server) => self.add_server(tx, server)?,
+                Record::Preset(preset) => self.add_preset(tx, *preset)?,
+                Record::Prompt(prompt) => self.add_prompt(tx, prompt)?,
+                Record::Provider(provider) => self.add_provider(tx, provider)?,
+                Record::KnowledgeFolder(folder) => self.add_knowledge_folder(folder),
+                Record::Settings(settings) => {
+                    if !self.seen.insert((7, String::new())) {
+                        return Err(reader.damaged("there are settings already"));
+                    }
+                    self.add_settings(*settings);
+                }
+                Record::Chat(_) | Record::Message(_) | Record::ArenaRun(_) | Record::End(_) => {}
+            }
+        }
+    }
+
+    /// Reads the rest of the file, after [`Self::run_setup`]. If this fails, everything
+    /// that was added before stays, and importing the file again adds the rest.
+    pub(super) fn run_items(
+        &mut self,
+        reader: &mut LibraryReader<'_>,
+        target: Target<'_>,
+    ) -> StoreResult<()> {
         let mut open_chat: Option<OpenChat> = None;
         loop {
             let ReadRecord {
                 record,
                 bytes,
                 structure,
-            } = reader.next()?;
-            record.count_into(&mut counts)?;
-            if let Some(id) = record_id(&record)
-                && !self.seen.insert((record.position(), id))
-            {
-                return Err(reader.damaged("its id is in the file twice"));
-            }
+            } = match self.next_record.take() {
+                Some(read) => read,
+                None => reader.next()?,
+            };
+            self.count(reader, &record)?;
             if let Record::Message(message) = record {
                 let chat = open_chat
                     .as_mut()
@@ -140,21 +203,9 @@ impl<'a> Importer<'a> {
                 continue;
             }
             if let Some(chat) = open_chat.take() {
-                self.add_chat(chat)?;
+                self.add_chat(target, chat)?;
             }
             match record {
-                Record::Folder(folder) => self.add_folder(folder)?,
-                Record::McpServer(server) => self.add_server(server)?,
-                Record::Preset(preset) => self.add_preset(*preset)?,
-                Record::Prompt(prompt) => self.add_prompt(prompt)?,
-                Record::Provider(provider) => self.add_provider(provider)?,
-                Record::KnowledgeFolder(folder) => self.add_knowledge_folder(folder),
-                Record::Settings(settings) => {
-                    if !self.seen.insert((7, String::new())) {
-                        return Err(reader.damaged("there are settings already"));
-                    }
-                    self.add_settings(&settings)?;
-                }
                 Record::Chat(conversation) => {
                     open_chat = Some(OpenChat {
                         conversation,
@@ -162,16 +213,57 @@ impl<'a> Importer<'a> {
                         size: ChatSize::default(),
                     });
                 }
-                Record::ArenaRun(run) => self.add_arena_run(run)?,
+                Record::ArenaRun(run) => self.add_arena_run(target, run)?,
                 Record::End(expected) => {
-                    if expected != counts {
+                    if expected != self.counts {
                         return Err(reader.damaged("the number of items is not what it says"));
                     }
                     return reader.expect_end();
                 }
-                Record::Message(_) => {}
+                // The reader accepts these only in front of the first chat.
+                Record::Folder(_)
+                | Record::McpServer(_)
+                | Record::Preset(_)
+                | Record::Prompt(_)
+                | Record::Provider(_)
+                | Record::KnowledgeFolder(_)
+                | Record::Settings(_)
+                | Record::Message(_) => {}
             }
         }
+    }
+
+    /// Replaces the settings if the user agreed. This is the last step, because Shale then
+    /// has to load them again before the user changes one: a change saves all of them.
+    pub(super) fn replace_settings(&mut self, steps: &Steps<'_>) -> StoreResult<()> {
+        let Some(settings) = self.new_settings.take() else {
+            return Ok(());
+        };
+        steps.run(|tx| {
+            // The user can have changed others since the import began.
+            let mut preferences: AppPreferences = match get_setting_tx(tx, PREFERENCES_SETTING_KEY)?
+            {
+                Some(json) => serde_json::from_str(&json)?,
+                None => AppPreferences::default(),
+            };
+            settings.apply_to(&mut preferences);
+            let json = serde_json::to_string(&preferences)?;
+            set_setting_tx(tx, PREFERENCES_SETTING_KEY, &json)
+        })?;
+        self.replaced.push("settings".to_owned());
+        Ok(())
+    }
+
+    /// Whether anything has been saved so far.
+    pub(super) fn has_changed_anything(&self) -> bool {
+        self.report.added != LibraryCounts::default()
+            || self.report.chats_extended > 0
+            || !self.replaced.is_empty()
+    }
+
+    /// Notes that the import ended early, and why.
+    pub(super) fn set_unfinished(&mut self, reason: String) {
+        self.report.unfinished = Some(reason);
     }
 
     /// Returns the outcome, and whether messages were added.
@@ -215,7 +307,7 @@ impl<'a> Importer<'a> {
         }
     }
 
-    fn add_folder(&mut self, folder: Folder) -> StoreResult<()> {
+    fn add_folder(&mut self, tx: Option<&Transaction<'_>>, folder: Folder) -> StoreResult<()> {
         let name = name_or(&folder.name, "Untitled folder");
         // A folder of the same name is the same place for the user. Only folders that were
         // here before count, so that two folders of one name in the file stay two.
@@ -237,7 +329,7 @@ impl<'a> Importer<'a> {
         }
         self.folder_ids.insert(folder.id, folder.id);
         self.report.added.folders += 1;
-        if let Target::Import(tx) = self.target {
+        if let Some(tx) = tx {
             tx.execute(
                 "INSERT INTO folders (id, name, sort_order) VALUES (?1, ?2, ?3)",
                 params![folder.id.to_string(), name, folder.sort_order],
@@ -246,9 +338,13 @@ impl<'a> Importer<'a> {
         Ok(())
     }
 
-    fn add_server(&mut self, server: LibraryServer) -> StoreResult<()> {
+    fn add_server(
+        &mut self,
+        tx: Option<&Transaction<'_>>,
+        server: LibraryServer,
+    ) -> StoreResult<()> {
         let name = name_or(&server.name, "MCP server");
-        let Some(transport) =
+        let Some(mut transport) =
             portable_transport(&server.transport).filter(|_| server.id.len() <= MAX_ID_BYTES)
         else {
             self.note(format!(
@@ -272,9 +368,17 @@ impl<'a> Importer<'a> {
         if let Some(existing) = existing {
             // Never replaced, not even with a yes: the stored values of its variables would
             // then go to the command or address in the file.
-            if portable_transport(&existing.transport).as_ref() != Some(&transport) {
-                self.kept
-                    .push(format!("MCP server {}", quoted_title(&name)));
+            let here = portable_transport(&existing.transport);
+            if here.as_ref() != Some(&transport) {
+                self.report.kept_addresses.push(format!(
+                    "MCP server {}: {} here, {} in the file",
+                    quoted_title(&name),
+                    here.map_or_else(
+                        || "no valid address".to_owned(),
+                        |here| describe_transport(&here)
+                    ),
+                    describe_transport(&transport)
+                ));
             }
             self.server_ids.insert(server.id, existing.id.clone());
             self.report.already_here.mcp_servers += 1;
@@ -284,6 +388,15 @@ impl<'a> Importer<'a> {
         // The keychain can still hold values under the id in the file, from a deleted server
         // or from another profile. A new id makes sure that none of them reach this server.
         let id = new_server_id(&server.id);
+        mark_missing_values(&mut transport);
+        let missing = transport.missing_parts();
+        if !missing.is_empty() {
+            self.report.servers_to_complete.push(format!(
+                "{}: {}",
+                quoted_title(&name),
+                missing.join(", ")
+            ));
+        }
         let config = McpServerConfig {
             id: id.clone(),
             name,
@@ -294,7 +407,7 @@ impl<'a> Importer<'a> {
                 .map(|secs| secs.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS)),
         };
         self.report.added.mcp_servers += 1;
-        if let Target::Import(tx) = self.target {
+        if let Some(tx) = tx {
             tx.execute(
                 "INSERT INTO mcp_servers
                      (id, name, transport_json, enabled, sort_order, tool_timeout_secs)
@@ -321,7 +434,11 @@ impl<'a> Importer<'a> {
         Ok(())
     }
 
-    fn add_preset(&mut self, mut preset: AssistantPreset) -> StoreResult<()> {
+    fn add_preset(
+        &mut self,
+        tx: Option<&Transaction<'_>>,
+        mut preset: AssistantPreset,
+    ) -> StoreResult<()> {
         let original = preset.clone();
         preset.name = name_or(&preset.name, "Untitled preset");
         preset.description = clean_name(&preset.description, 1000);
@@ -371,13 +488,17 @@ impl<'a> Importer<'a> {
                 .hotkey_slot
                 .filter(|slot| self.used_hotkeys.insert(*slot));
         }
-        if let Target::Import(tx) = self.target {
+        if let Some(tx) = tx {
             upsert_preset_tx(tx, &preset, next_sort(tx, "presets")?)?;
         }
         Ok(())
     }
 
-    fn add_prompt(&mut self, mut prompt: PromptTemplate) -> StoreResult<()> {
+    fn add_prompt(
+        &mut self,
+        tx: Option<&Transaction<'_>>,
+        mut prompt: PromptTemplate,
+    ) -> StoreResult<()> {
         prompt.command = format!(
             "/{}",
             prompt
@@ -456,13 +577,17 @@ impl<'a> Importer<'a> {
             // Later prompts of the file must not use the same command or id.
             self.rows.prompts.push(prompt.clone());
         }
-        if let Target::Import(tx) = self.target {
+        if let Some(tx) = tx {
             upsert_prompt_template_tx(tx, &prompt)?;
         }
         Ok(())
     }
 
-    fn add_provider(&mut self, provider: LibraryProvider) -> StoreResult<()> {
+    fn add_provider(
+        &mut self,
+        tx: Option<&Transaction<'_>>,
+        provider: LibraryProvider,
+    ) -> StoreResult<()> {
         let name = name_or(&provider.display_name, provider.kind.display_name());
         let Some(base_url) = portable_provider_address(&provider.base_url) else {
             self.note(format!(
@@ -489,13 +614,25 @@ impl<'a> Importer<'a> {
             // Never replaced, not even with a yes: its key would then go to the address in
             // the file.
             if existing.kind != provider.kind || address_here(existing) != base_url {
-                self.kept.push(format!("provider {}", quoted_title(&name)));
+                let shown = |address: &str| {
+                    if address.is_empty() {
+                        "the default address".to_owned()
+                    } else {
+                        clean_name(address, MAX_NAME_LENGTH)
+                    }
+                };
+                self.report.kept_addresses.push(format!(
+                    "Provider {}: {} here, {} in the file",
+                    quoted_title(&name),
+                    shown(&address_here(existing)),
+                    shown(&base_url)
+                ));
             }
             self.report.already_here.providers += 1;
             return Ok(());
         }
         self.report.added.providers += 1;
-        if let Target::Import(tx) = self.target {
+        if let Some(tx) = tx {
             let config = ProviderConfig {
                 id: provider.id,
                 kind: provider.kind,
@@ -523,40 +660,41 @@ impl<'a> Importer<'a> {
         }
     }
 
-    fn add_settings(&mut self, settings: &LibrarySettings) -> StoreResult<()> {
+    /// Only compares the settings. [`Self::replace_settings`] saves them at the end.
+    fn add_settings(&mut self, settings: LibrarySettings) {
         let Some(here) = &self.rows.preferences else {
             self.note(
                 "The settings here cannot be read, so the ones in the file were not compared"
                     .to_owned(),
             );
-            return Ok(());
+            return;
         };
         let mut after: AppPreferences = here.clone();
         settings.apply_to(&mut after);
         self.report.differing_settings = LibrarySettings::differences(here, &after);
+        if let Some(address) = settings.incomplete_embeddings_address() {
+            self.note(format!(
+                "The embeddings address in the file is not used, because a part of it was left out: {}",
+                clean_name(&address, MAX_NAME_LENGTH)
+            ));
+        }
         if self.report.differing_settings.is_empty() {
-            return Ok(());
+            return;
         }
-        if !self.choices.apply_settings {
+        if self.choices.apply_settings {
+            self.new_settings = Some(settings);
+        } else {
             self.kept.push("settings".to_owned());
-            return Ok(());
         }
-        self.replaced.push("settings".to_owned());
-        if let Target::Import(tx) = self.target {
-            set_setting_tx(tx, PREFERENCES_SETTING_KEY, &serde_json::to_string(&after)?)?;
-        }
-        Ok(())
     }
 
-    fn add_chat(&mut self, chat: OpenChat) -> StoreResult<()> {
+    fn add_chat(&mut self, target: Target<'_>, chat: OpenChat) -> StoreResult<()> {
         let mut conversation = chat.conversation;
         conversation.title = name_or(&conversation.title, "Untitled chat");
         let folder_in_file = conversation.folder_id;
         conversation.folder_id = folder_in_file.and_then(|id| self.folder_ids.get(&id).copied());
         let lost_folder = folder_in_file.is_some() && conversation.folder_id.is_none();
-        let id = conversation.id;
         let title = quoted_title(&conversation.title);
-        let message_count = chat.messages.len() as u64;
         let tree = match ConversationTree::from_messages(conversation, chat.messages) {
             Ok(tree) => tree,
             Err(error) => {
@@ -564,63 +702,166 @@ impl<'a> Importer<'a> {
                 return Ok(());
             }
         };
-
-        let is_new = match self.target {
-            Target::Preview(store) => !store.conversation_exists(id)?,
-            Target::Import(tx) => !conversation_exists_tx(tx, id)?,
+        let written = match target {
+            Target::Preview(store) => self.preview_chat(store, tree)?,
+            Target::Import(steps) => self.write_chat(steps, tree, &title)?,
         };
-        let merged_before = self.chat_report.messages_merged;
-        match self.target {
+        self.count_chat(&written);
+        self.chats_without_folder += u64::from(written.is_new && lost_folder);
+        Ok(())
+    }
+
+    fn count_chat(&mut self, written: &WrittenChat) {
+        if written.is_new {
+            self.report.added.chats += 1;
+            self.report.added.messages += written.messages;
+        } else if written.messages > 0 {
+            self.report.chats_extended += 1;
+            self.report.messages_added_to_chats += written.messages;
+        } else {
+            self.report.already_here.chats += 1;
+        }
+    }
+
+    fn preview_chat(&mut self, store: &Store, tree: ConversationTree) -> StoreResult<WrittenChat> {
+        let messages = tree.len() as u64;
+        if !store.conversation_exists(tree.conversation().id)? {
             // Nothing to compare, so the counts are known.
-            Target::Preview(_) if is_new => {}
-            // Runs the real merge and takes it back, so that the preview cannot differ.
-            Target::Preview(store) => store.with_conn(|conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                persist_tree_tx(
-                    &tx,
-                    ImportSourceFormat::ShaleJson,
-                    tree,
-                    true,
-                    &mut self.chat_report,
-                    &mut self.chat_notes,
-                )?;
-                Ok(tx.rollback()?)
-            })?,
-            Target::Import(tx) => persist_tree_tx(
+            return Ok(WrittenChat {
+                is_new: true,
+                messages,
+            });
+        }
+        // Runs the real merge without the messages and takes it back, so that the preview
+        // cannot differ.
+        self.chat_notes.unwritten = Some(Vec::new());
+        store.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            persist_tree_tx(
+                &tx,
+                ImportSourceFormat::ShaleJson,
+                tree,
+                true,
+                &mut self.chat_report,
+                &mut self.chat_notes,
+            )?;
+            Ok(tx.rollback()?)
+        })?;
+        Ok(WrittenChat {
+            is_new: false,
+            messages: self
+                .chat_notes
+                .unwritten
+                .take()
+                .map_or(0, |m| m.len() as u64),
+        })
+    }
+
+    /// Saves a chat, or the messages that a stored one lacks. All but very long chats fit
+    /// into one step.
+    fn write_chat(
+        &mut self,
+        steps: &Steps<'_>,
+        tree: ConversationTree,
+        title: &str,
+    ) -> StoreResult<WrittenChat> {
+        let id = tree.conversation().id;
+        let created_at = tree.conversation().created_at;
+        let some_message = tree.all_messages().next().map(|message| message.id);
+        self.chat_notes.unwritten = Some(Vec::new());
+        let (mut written, mut unwritten, unfinished) = steps.run(|tx| {
+            let started = Instant::now();
+            let before = ChatPosition::load(tx, id)?;
+            persist_tree_tx(
                 tx,
                 ImportSourceFormat::ShaleJson,
                 tree,
                 true,
                 &mut self.chat_report,
                 &mut self.chat_notes,
-            )?,
+            )?;
+            let mut unwritten = self
+                .chat_notes
+                .unwritten
+                .take()
+                .unwrap_or_default()
+                .into_iter();
+            // A chat whose message ids belong to another chat gets new ones. Another import
+            // does not find those and could not add the rest, so such a chat is never split.
+            let has_new_ids = before.is_none()
+                && !unwritten
+                    .as_slice()
+                    .iter()
+                    .any(|message| Some(message.id) == some_message);
+            let mut written = WrittenChat {
+                is_new: before.is_none(),
+                messages: insert_some_messages(tx, started, &mut unwritten)?,
+            };
+            while has_new_ids && !unwritten.as_slice().is_empty() {
+                written.messages += insert_some_messages(tx, started, &mut unwritten)?;
+            }
+            // Until the last message is there, the chat stays where it was.
+            let mut unfinished = None;
+            if !unwritten.as_slice().is_empty()
+                && let Some(after) = ChatPosition::load(tx, id)?
+            {
+                let meanwhile = before.unwrap_or_else(|| ChatPosition::unfinished(created_at));
+                meanwhile.replace(tx, id, &after)?;
+                unfinished = Some((meanwhile, after));
+            }
+            Ok((written, unwritten, unfinished))
+        })?;
+
+        let Some((meanwhile, after)) = unfinished else {
+            return Ok(written);
+        };
+        while !unwritten.as_slice().is_empty() {
+            let step = steps.run(|tx| {
+                if ChatPosition::load(tx, id)?.is_none() {
+                    return Ok(None);
+                }
+                let inserted = insert_some_messages(tx, Instant::now(), &mut unwritten)?;
+                if unwritten.as_slice().is_empty() {
+                    after.replace(tx, id, &meanwhile)?;
+                }
+                Ok(Some(inserted))
+            });
+            match step {
+                Ok(Some(inserted)) => written.messages += inserted,
+                Ok(None) => {
+                    self.note(format!(
+                        "Chat {title} was deleted here during the import and is not complete"
+                    ));
+                    break;
+                }
+                Err(error) => {
+                    self.note(format!(
+                        "Chat {title} is not complete. Importing the file again adds the rest"
+                    ));
+                    self.count_chat(&written);
+                    return Err(error);
+                }
+            }
         }
-        let merged = self.chat_report.messages_merged - merged_before;
-        if is_new {
-            self.report.added.chats += 1;
-            self.report.added.messages += message_count;
-            self.chats_without_folder += u64::from(lost_folder);
-        } else if merged > 0 {
-            self.report.chats_extended += 1;
-            self.report.messages_added_to_chats += merged;
-        } else {
-            self.report.already_here.chats += 1;
+        // A window can have opened it before it was complete.
+        if written.is_new {
+            self.chat_report.merged_conversations.push(id);
         }
-        Ok(())
+        Ok(written)
     }
 
-    fn add_arena_run(&mut self, mut run: ArenaSession) -> StoreResult<()> {
+    fn add_arena_run(&mut self, target: Target<'_>, mut run: ArenaSession) -> StoreResult<()> {
         if let Err(reason) = clean_arena_run(&mut run) {
             self.note(format!("Skipped an Arena run: {reason}"));
             return Ok(());
         }
-        let is_new = match self.target {
+        let is_new = match target {
             Target::Preview(store) => match store.load_arena_session(run.id) {
                 Err(StoreError::NotFound { .. }) => true,
                 Ok(_) | Err(StoreError::Corrupt { .. }) => false,
                 Err(error) => return Err(error),
             },
-            Target::Import(tx) => insert_arena_session_tx(tx, &run)?,
+            Target::Import(steps) => steps.run(|tx| insert_arena_session_tx(tx, &run))?,
         };
         if is_new {
             self.report.added.arena_runs += 1;
