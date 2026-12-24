@@ -6,12 +6,14 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AppContext as _, Bounds, Pixels, WindowBounds, WindowOptions, px, size};
 use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
+use shale_app::engine::InitialConversation;
 use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
+use shale_core::session::WindowPlacement;
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
 use shale_store::secrets::{
@@ -24,6 +26,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
 use crate::hotkey_router::{HotkeyWindowRouter, run_hotkey_event_loop};
+use crate::session::{
+    SessionRecorder, expect_initial_conversation, restored_window_bounds, track_window,
+};
+
+/// Smallest size of a workspace window, in logical pixels.
+const MIN_WINDOW_SIZE: (f32, f32) = (900.0, 600.0);
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
@@ -45,6 +53,7 @@ pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
     pub(crate) hotkey_router: HotkeyWindowRouter,
+    pub(crate) session: Arc<SessionRecorder>,
     pub(crate) ui_stop: CancellationToken,
 }
 
@@ -57,6 +66,8 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
     pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
     pub(crate) hotkey_router: HotkeyWindowRouter,
+    pub(crate) session: Arc<SessionRecorder>,
+    pub(crate) initial_conversation: InitialConversation,
     /// Optional main-thread hotkey starter scheduled after the first frame
     /// (populated on macOS where Carbon HIToolbox APIs are main-thread-only).
     pub(crate) deferred_hotkey_inline: Option<Arc<DeferredHotkeyDaemon>>,
@@ -87,7 +98,18 @@ fn with_app_id(options: WindowOptions) -> WindowOptions {
     }
 }
 
-fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
+/// Bounds of a window that is about to open while it is neither maximized nor full-screen.
+fn normal_bounds(options: &WindowOptions) -> Bounds<Pixels> {
+    options.window_bounds.unwrap_or_default().get_bounds()
+}
+
+/// Options of the first window. `last_placement` is where the last used workspace
+/// window was. Quick Ask always opens centered.
+fn primary_window_options(
+    quick_ask: bool,
+    last_placement: Option<&WindowPlacement>,
+    cx: &gpui::App,
+) -> WindowOptions {
     let options = if quick_ask {
         WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(420.)), cx)),
@@ -96,9 +118,20 @@ fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
             ..Default::default()
         }
     } else {
+        let (display_id, window_bounds) = last_placement
+            .and_then(|placement| restored_window_bounds(placement, MIN_WINDOW_SIZE, cx))
+            .map_or_else(
+                || {
+                    let default_size = size(px(1440.), px(900.));
+                    (None, WindowBounds::centered(None, default_size, cx))
+                },
+                |(display_id, bounds)| (Some(display_id), bounds),
+            );
         WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
-            window_min_size: Some(size(px(900.), px(600.))),
+            window_bounds: Some(window_bounds),
+            // The bounds are only valid on this screen.
+            display_id,
+            window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
             ..TitleBar::window_options()
         }
     };
@@ -108,7 +141,7 @@ fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
 fn secondary_window_options(cx: &gpui::App) -> WindowOptions {
     with_app_id(WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
-        window_min_size: Some(size(px(900.), px(600.))),
+        window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
         ..TitleBar::window_options()
     })
 }
@@ -123,6 +156,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
         rss_atomic,
         deferred_secrets,
         hotkey_router,
+        session,
         ui_stop,
     } = cfg;
 
@@ -143,7 +177,9 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_rss = Arc::clone(&rss_atomic);
             let win_secrets = Arc::clone(&deferred_secrets);
             let win_hotkeys = hotkey_router.clone();
+            let win_session = Arc::clone(&session);
             let win_stop = ui_stop.clone();
+            let session_stop = ui_stop.clone();
 
             let mut win_state = ShaleUiState::default();
             let win_id = win_state.window_id;
@@ -153,12 +189,14 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
             let open_secondary = cx.update(|cx| {
                 let opts = secondary_window_options(cx);
+                let opened_with = normal_bounds(&opts);
                 gpui_kit::open_window(opts, cx, move |window, cx| {
                     let view = cx.new(|cx| {
                         ShaleRootView::with_state(win_state, win_cmd, window, cx)
                             .with_new_window_callback(win_new_win)
                     });
                     win_hotkeys.register(&view, window, cx);
+                    track_window(&win_session, &view, opened_with, session_stop, window, cx);
                     view
                 })
             });
@@ -365,6 +403,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         mut event_rx,
         hotkey_rx,
         hotkey_router,
+        session,
+        initial_conversation,
         deferred_hotkey_inline,
         deferred_secrets,
         rss_atomic,
@@ -376,7 +416,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let mut initial_state = ShaleUiState::default();
     let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
-    initial_state.accept_initial_conversation = !quick_ask;
+    if !quick_ask {
+        expect_initial_conversation(&mut initial_state, initial_conversation);
+    }
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
 
     if let Some(notice) = recovery_notice {
@@ -387,7 +429,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         );
     }
 
-    let options = primary_window_options(quick_ask, cx);
+    let options = primary_window_options(quick_ask, session.window_placement().as_ref(), cx);
+    let opened_with = normal_bounds(&options);
+    let session_stop = shutdown.ui_stop_token();
     let primary_hotkeys = hotkey_router.clone();
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
@@ -399,6 +443,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             }
         });
         primary_hotkeys.register(&view, window, cx);
+        if !quick_ask {
+            track_window(&session, &view, opened_with, session_stop, window, cx);
+        }
         if let Some(ready_path) = bench_ready_file {
             window.on_next_frame(move |_window, _cx| {
                 if let Err(err) = write_bench_ready_file(&ready_path) {
@@ -685,8 +732,8 @@ mod tests {
         // to the packaged desktop file.
         cx.update(|cx| {
             for (window, options) in [
-                ("primary", primary_window_options(false, cx)),
-                ("Quick Ask", primary_window_options(true, cx)),
+                ("primary", primary_window_options(false, None, cx)),
+                ("Quick Ask", primary_window_options(true, None, cx)),
                 ("secondary", secondary_window_options(cx)),
             ] {
                 assert_eq!(

@@ -89,7 +89,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.auto_collapse_inspector_for_artifact_pane(window);
+        self.show_artifact_pane(window);
         let branch = self.state.branch_artifacts();
         let target = branch.iter().find(|h| h.id == artifact_id);
         let resolved_idx = version_idx.unwrap_or_else(|| {
@@ -104,7 +104,6 @@ impl ShaleRootView {
                 .unwrap_or(ArtifactViewMode::Code)
         });
 
-        self.state.artifact_pane.open = true;
         self.state.artifact_pane.selected_artifact_id = Some(artifact_id);
         self.state.artifact_pane.ad_hoc_artifact = None;
         self.state.artifact_pane.selected_version_idx = resolved_idx;
@@ -126,7 +125,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.auto_collapse_inspector_for_artifact_pane(window);
+        self.show_artifact_pane(window);
         let branch = self.state.branch_artifacts();
 
         // Try to match an existing revision in the branch history by message_id + content.
@@ -134,7 +133,6 @@ impl ShaleRootView {
             for (rev_idx, rev) in history.revisions.iter().enumerate() {
                 if rev.message_id == message_id && rev.content.trim() == code.trim() {
                     let mode = default_view_mode_for_revision(rev);
-                    self.state.artifact_pane.open = true;
                     self.state.artifact_pane.selected_artifact_id = Some(history.id.clone());
                     self.state.artifact_pane.ad_hoc_artifact = None;
                     self.state.artifact_pane.selected_version_idx = rev_idx;
@@ -155,7 +153,6 @@ impl ShaleRootView {
             .latest()
             .map(default_view_mode_for_revision)
             .unwrap_or(ArtifactViewMode::Code);
-        self.state.artifact_pane.open = true;
         self.state.artifact_pane.selected_artifact_id = Some(ad_hoc.id.clone());
         self.state.artifact_pane.ad_hoc_artifact = Some(ad_hoc);
         self.state.artifact_pane.selected_version_idx = 0;
@@ -171,8 +168,7 @@ impl ShaleRootView {
         if self.state.artifact_pane.open {
             self.close_artifact_pane(cx);
         } else {
-            self.auto_collapse_inspector_for_artifact_pane(window);
-            self.state.artifact_pane.open = true;
+            self.show_artifact_pane(window);
             self.state.artifact_pane.dropdown_open = false;
             if self.state.artifact_pane.selected_artifact_id.is_none()
                 && let Some(latest) = self.state.branch_artifacts().into_iter().last()
@@ -192,12 +188,15 @@ impl ShaleRootView {
 
     /// Closes the Artifact Pane and restores the Inspector if it was auto-collapsed.
     pub fn close_artifact_pane(&mut self, cx: &mut Context<Self>) {
-        self.state.artifact_pane.open = false;
+        let was_open = std::mem::replace(&mut self.state.artifact_pane.open, false);
         self.state.artifact_pane.dropdown_open = false;
         self.state.artifact_pane.resizing_anchor = None;
         if self.state.artifact_pane.restore_inspector_on_close {
             self.state.artifact_pane.restore_inspector_on_close = false;
             self.state.inspector_collapsed = false;
+        }
+        if was_open {
+            self.persist_preferences();
         }
         cx.notify();
     }
@@ -270,7 +269,23 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    fn auto_collapse_inspector_for_artifact_pane(&mut self, window: &Window) {
+    fn show_artifact_pane(&mut self, window: &Window) {
+        self.auto_collapse_inspector_for_artifact_pane(window);
+        if !self.state.artifact_pane.open {
+            self.state.artifact_pane.open = true;
+            self.persist_preferences();
+        }
+    }
+
+    /// Ends a drag of the pane's left edge and saves the width, once per drag.
+    pub(crate) fn finish_artifact_pane_resize(&mut self, cx: &mut Context<Self>) {
+        if self.state.artifact_pane.resizing_anchor.take().is_some() {
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn auto_collapse_inspector_for_artifact_pane(&mut self, window: &Window) {
         let viewport_w: f32 = window.viewport_size().width.into();
         if viewport_w < crate::state::ARTIFACT_PANE_AUTO_COLLAPSE_WIDTH
             && !self.state.inspector_collapsed

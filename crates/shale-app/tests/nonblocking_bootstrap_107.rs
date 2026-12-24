@@ -8,10 +8,11 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use shale_app::engine::InitialConversation;
 use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
-    AppCommand, Conversation, CoreEvent, McpServerConfig, McpTransport, Message, MessageStatus,
-    ModelParams, ProviderConfig, ProviderKind, Role, SecretKey, SecretStore,
+    AppCommand, Conversation, ConversationId, CoreEvent, McpServerConfig, McpTransport, Message,
+    MessageStatus, ModelParams, ProviderConfig, ProviderKind, Role, SecretKey, SecretStore,
 };
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -669,4 +670,84 @@ async fn auto_detect_local_emits_after_conversations_loaded_and_initial_models()
 
         handle.shutdown();
     }
+}
+
+/// Starts the engine with `initial` and returns the ids of the chats it loads, plus
+/// the titles of any notifications, until it has been quiet for a while.
+async fn startup_chats(
+    store: &Arc<Store>,
+    initial: InitialConversation,
+    early_command: Option<AppCommand>,
+) -> (Vec<ConversationId>, Vec<String>) {
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(store),
+        Arc::new(MemorySecretStore::new()),
+        EngineConfig {
+            initial_conversation: initial,
+            ..test_engine_config(false)
+        },
+    );
+    if let Some(command) = early_command {
+        handle.send(command).expect("send early command");
+    }
+    let mut loaded = Vec::new();
+    let mut notifications = Vec::new();
+    let mut listed = false;
+    loop {
+        // The list always comes first; the chat, if any, follows right after it.
+        let limit = Duration::from_millis(if listed { 300 } else { 5_000 });
+        match tokio::time::timeout(limit, rx.recv()).await {
+            Ok(Some(CoreEvent::ConversationsLoaded { .. })) => listed = true,
+            Ok(Some(CoreEvent::ConversationLoaded { tree })) => {
+                loaded.push(tree.conversation().id);
+            }
+            Ok(Some(CoreEvent::Notification { title, .. })) => notifications.push(title),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert!(listed, "bootstrap must list the conversations");
+    handle.shutdown();
+    (loaded, notifications)
+}
+
+#[tokio::test]
+async fn startup_loads_the_saved_chat_and_tolerates_a_deleted_one() {
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets).expect("open store"));
+    let conversations: Vec<Conversation> = ["One", "Two", "Three"]
+        .into_iter()
+        .map(Conversation::new)
+        .collect();
+    for conversation in &conversations {
+        store.create_conversation(conversation).expect("create");
+    }
+
+    // At most one of these is first in the sidebar, so this cannot pass by accident.
+    for conversation in &conversations {
+        let (loaded, _) =
+            startup_chats(&store, InitialConversation::Saved(conversation.id), None).await;
+        assert_eq!(loaded, vec![conversation.id]);
+    }
+
+    let deleted = InitialConversation::Saved(ConversationId::new());
+    let (loaded, notifications) = startup_chats(&store, deleted, None).await;
+    assert_eq!(loaded, Vec::new(), "a deleted chat must leave a new chat");
+    assert_eq!(notifications, Vec::<String>::new());
+
+    let (loaded, _) = startup_chats(&store, InitialConversation::NewChat, None).await;
+    assert_eq!(loaded, Vec::new());
+
+    // A chat asked for at the start wins over the saved one.
+    let requested = conversations[2].id;
+    let (loaded, _) = startup_chats(
+        &store,
+        InitialConversation::Saved(conversations[0].id),
+        Some(AppCommand::SelectConversation {
+            conversation_id: requested,
+        }),
+    )
+    .await;
+    assert_eq!(loaded.last(), Some(&requested));
 }

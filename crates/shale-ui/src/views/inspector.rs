@@ -948,6 +948,7 @@ impl ShaleRootView {
                             .accessibility_label("Close inspector")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.inspector_collapsed = true;
+                                this.state.artifact_pane.restore_inspector_on_close = false;
                                 this.state.inspector_user_pinned_open = false;
                                 this.persist_preferences();
                                 cx.notify();

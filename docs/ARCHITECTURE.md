@@ -145,6 +145,15 @@ All user data—conversations, full branch histories, folders, presets, provider
     - The migration itself only swaps the triggers. Messages stored earlier are re-indexed in the background after startup, newest first, in short transactions (`Store::reindex_unspaced_text_batch`). The `app_settings` key `search.unspaced_reindex_before` records the remaining range, so an interrupted run resumes at the next launch. Until it finishes, searches may miss older messages. The engine sends `CoreEvent::SearchIndexStatusChanged` to every window, so Global Search says that results may be incomplete, shows the progress, and repeats the open search at the end. Rows not converted yet are also searched for the text as written, so words that version 8 found stay findable.
 - User search input is sanitized and quoted before reaching FTS5 so punctuation or operators (`"`, `*`, `-`, `:`, `OR`, `NEAR(`) never trigger `fts5: syntax error`.
 
+### Window Session
+
+Shale reopens one window at launch. The `app_settings` key `ui.session.v1` holds a `shale_core::session::SessionState`: the place of that window (screen, normal bounds, and whether it was maximized or full-screen) and the chat it showed. With several windows open, the one that was active last is remembered. The `--quick-ask` window neither saves nor restores a session.
+
+- `crates/shale-app/src/session.rs` records changes in memory at once and writes them after 500 ms without a change. Shutdown writes what is still unsaved before it drains the engine.
+- `WindowPlacement::fit` moves and shrinks the saved bounds so that the whole window is on a connected screen. If the screen is gone, the window is centered on the primary one.
+- The chat becomes `EngineConfig::initial_conversation`. If it was deleted, the window shows an empty new chat. A chat selected during startup takes precedence. **Settings → General → Reopen last chat at launch** turns this off.
+- The session is separate from `AppPreferences` because each window saves a full copy of the preferences and would overwrite the session of another window.
+
 ### OS Keychain Secret Isolation
 
 Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:

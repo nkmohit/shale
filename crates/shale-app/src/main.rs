@@ -10,6 +10,7 @@ extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
 mod hotkey_router;
+mod session;
 #[cfg(unix)]
 mod termination_signals;
 mod window_bridge;
@@ -37,6 +38,7 @@ use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path, install_quit_hooks,
 };
 use crate::hotkey_router::HotkeyWindowRouter;
+use crate::session::SessionRecorder;
 use crate::window_bridge::{
     PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_hotkey_request_loop,
     spawn_primary_window_bridge, spawn_secondary_window_loop,
@@ -128,9 +130,13 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let quick_ask_shortcut = persisted_quick_ask_shortcut(&store);
     let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
 
+    let session = SessionRecorder::load(&store);
+    let initial_conversation = session.initial_conversation();
+
     let engine_cfg = EngineConfig {
         rss_poll_interval: Duration::from_secs(1),
         quick_ask_mode: config.quick_ask,
+        initial_conversation,
         hotkey_requests: Some(hotkey_requests),
         ..EngineConfig::default()
     };
@@ -182,6 +188,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     let request_hotkey = Arc::clone(&deferred_hotkey);
     let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
+    shutdown.save_on_shutdown(Arc::clone(&session));
     let app_shutdown = Arc::clone(&shutdown);
 
     gpui_kit::application()
@@ -219,6 +226,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     rss_atomic: Arc::clone(&rss_atomic),
                     deferred_secrets: Arc::clone(&deferred_secrets),
                     hotkey_router: hotkey_router.clone(),
+                    session: Arc::clone(&session),
                     ui_stop: app_shutdown.ui_stop_token(),
                 },
             );
@@ -234,6 +242,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     event_rx: primary_event_rx,
                     hotkey_rx,
                     hotkey_router,
+                    session,
+                    initial_conversation,
                     deferred_hotkey_inline,
                     deferred_secrets,
                     rss_atomic,

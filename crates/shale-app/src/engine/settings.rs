@@ -421,6 +421,18 @@ pub fn persisted_quick_ask_shortcut(store: &Store) -> String {
     preferences.global_quick_ask_shortcut
 }
 
+/// Whether the user wants a launch to open the last chat. Unreadable preferences count
+/// as the default; bootstrap reports them.
+#[must_use]
+pub fn persisted_restore_last_conversation(store: &Store) -> bool {
+    store
+        .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .restore_last_conversation
+}
+
 /// Saves `shortcut` as the Quick Ask preference and tells every window.
 async fn save_accepted_quick_ask_shortcut(state: &Arc<EngineState>, shortcut: String) {
     let store = Arc::clone(&state.store);

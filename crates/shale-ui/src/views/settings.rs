@@ -4660,6 +4660,41 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
+                                            .child("Reopen last chat at launch"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child("When off, Shale starts with a new chat."),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("general-restore-last-chat")
+                                    .small()
+                                    .checked(self.state.restore_last_conversation)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.set_restore_last_conversation(*checked, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
                                             .child("Auto-title new conversations"),
                                     )
                                     .child(
