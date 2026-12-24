@@ -83,6 +83,7 @@ pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id
             state.begin_always_allow_revocation(&server_id);
             state.mcp.remove_server(&server_id).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
+            emit_paused_mcp_servers(state).await;
             state.emit_mcp_snapshot();
         }
         Ok(Err(err)) => {
@@ -1174,6 +1175,7 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
             state.begin_always_allow_revocation(&server_id);
             state.mcp.upsert_server(rehydrated).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
+            emit_paused_mcp_servers(state).await;
             state.emit_mcp_snapshot();
             if let Some(notice) = session_only {
                 state.notify(
@@ -1239,22 +1241,11 @@ pub(super) async fn handle_set_mcp_server_enabled(
             if state.mcp.set_enabled(&server_id, enabled).await.is_err() {
                 state.mcp.upsert_server(rehydrated).await;
             }
+            emit_paused_mcp_servers(state).await;
             state.emit_mcp_snapshot();
 
             if enabled {
-                let s = Arc::clone(state);
-                tokio::spawn(async move {
-                    if let Err(err) = s.mcp.connect(&server_id).await {
-                        s.notify(
-                            NotificationLevel::Warning,
-                            "MCP Connection Failed",
-                            format!("Server `{server_id}` failed to connect: {err}"),
-                        );
-                    } else {
-                        reconcile_saved_always_allow(&s).await;
-                    }
-                    s.emit_mcp_snapshot();
-                });
+                spawn_mcp_connect(state, server_id);
             }
         }
         Ok(Err(err)) => {
@@ -1268,70 +1259,89 @@ pub(super) async fn handle_set_mcp_server_enabled(
     }
 }
 
-/// Starts a browser sign-in. It can wait minutes for the user, so it runs
-/// outside the MCP lane, which must stay free for other server commands.
-pub(super) fn dispatch_sign_in_mcp_server(state: &Arc<EngineState>, server_id: String) {
+/// Connects a server that was just enabled, without holding up the MCP lane.
+fn spawn_mcp_connect(state: &Arc<EngineState>, server_id: String) {
     let s = Arc::clone(state);
     tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            () = s.shutdown.cancelled() => {}
-            () = sign_in_and_connect(&s, &server_id) => {}
+        if let Err(err) = s.mcp.connect(&server_id).await {
+            s.notify(
+                NotificationLevel::Warning,
+                "MCP Connection Failed",
+                format!("Server `{server_id}` failed to connect: {err}"),
+            );
+        } else {
+            reconcile_saved_always_allow(&s).await;
         }
+        s.emit_mcp_snapshot();
     });
 }
 
-async fn sign_in_and_connect(state: &Arc<EngineState>, server_id: &str) {
-    let launcher = Arc::clone(&state.config.browser_opener.0);
-    let signed_in = state.mcp.sign_in(server_id, launcher).await;
-    state.emit_mcp_snapshot();
-    match signed_in {
-        Ok(true) => {}
-        Ok(false) => return,
+/// Pauses all enabled servers or brings the paused ones back.
+///
+/// The store decides which servers are affected, because the list in the window that
+/// sent the command can be out of date.
+pub(super) async fn handle_set_mcp_servers_paused(state: &Arc<EngineState>, paused: bool) {
+    let store = Arc::clone(&state.store);
+    let changed = tokio::task::spawn_blocking(move || {
+        if paused {
+            store.pause_mcp_servers()
+        } else {
+            store.resume_mcp_servers()
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())
+    .and_then(|result| result.map_err(|err| err.to_string()));
+
+    let changed = match changed {
+        Ok(changed) => changed,
         Err(err) => {
-            state.notify(
-                NotificationLevel::Warning,
-                "MCP Sign-In Failed",
-                format!("Server `{server_id}`: {err}"),
-            );
-            return;
+            state.notify(NotificationLevel::Error, "MCP Toggle Failed", err);
+            Vec::new()
+        }
+    };
+    // All at once: closing a server can take seconds, and until its turn came the next one
+    // would still accept calls.
+    let switched = futures::future::join_all(
+        changed
+            .iter()
+            .map(|server_id| state.mcp.set_enabled(server_id, !paused)),
+    )
+    .await;
+    for (server_id, result) in changed.iter().zip(switched) {
+        if result.is_ok() {
+            continue;
+        }
+        // Not loaded yet, for example because loading it failed at startup.
+        let store = Arc::clone(&state.store);
+        let id = server_id.clone();
+        match tokio::task::spawn_blocking(move || store.get_mcp_server(&id)).await {
+            Ok(Ok(config)) => state.mcp.upsert_server(config).await,
+            Ok(Err(err)) => tracing::warn!(error = %err, "could not load an MCP server"),
+            Err(err) => tracing::error!(error = %err, "loading an MCP server panicked"),
         }
     }
-    match state.mcp.connect(server_id).await {
-        Ok(()) => reconcile_saved_always_allow(state).await,
-        Err(err) => state.notify(
-            NotificationLevel::Warning,
-            "MCP Connection Failed",
-            format!("Signed in to `{server_id}`, but it failed to connect: {err}"),
-        ),
-    }
+    // Sent even if nothing changed: the window has already shown the expected result.
+    emit_paused_mcp_servers(state).await;
     state.emit_mcp_snapshot();
+
+    if !paused {
+        for server_id in changed {
+            spawn_mcp_connect(state, server_id);
+        }
+    }
 }
 
-pub(super) async fn handle_sign_out_mcp_server(state: &Arc<EngineState>, server_id: String) {
-    if let Err(err) = state.mcp.sign_out(&server_id).await {
-        state.notify(
-            NotificationLevel::Error,
-            "MCP Sign-Out Failed",
-            format!("Server `{server_id}`: {err}"),
-        );
+/// Tells the windows which servers the MCP button would bring back.
+///
+/// Must run on the MCP lane, so that an older list cannot arrive after a newer one.
+pub(super) async fn emit_paused_mcp_servers(state: &Arc<EngineState>) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.paused_mcp_servers()).await {
+        Ok(Ok(server_ids)) => state.emit(CoreEvent::McpPausedServersUpdated { server_ids }),
+        Ok(Err(err)) => tracing::warn!(error = %err, "could not read the paused MCP servers"),
+        Err(err) => tracing::error!(error = %err, "reading the paused MCP servers panicked"),
     }
-    state.emit_mcp_snapshot();
-}
-
-pub(super) async fn handle_set_mcp_oauth_client_id(
-    state: &Arc<EngineState>,
-    server_id: String,
-    client_id: Option<String>,
-) {
-    if let Err(err) = state.mcp.set_oauth_client_id(&server_id, client_id).await {
-        state.notify(
-            NotificationLevel::Error,
-            "MCP Save Failed",
-            format!("Could not save the OAuth client ID for `{server_id}`: {err}"),
-        );
-    }
-    state.emit_mcp_snapshot();
 }
 
 impl EngineState {

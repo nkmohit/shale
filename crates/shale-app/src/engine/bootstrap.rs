@@ -15,9 +15,7 @@ use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
 use super::drafts::{SendOutcome, end_send, flush_drafts_for_shutdown};
 use super::knowledge::resume_interrupted_indexing;
-use super::mcp::reconcile_saved_always_allow;
-use super::preferences::{load_preferences, send_preferences_to_new_window};
-use super::quick_ask::report_failed_promotion;
+use super::mcp::{emit_paused_mcp_servers, reconcile_saved_always_allow};
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -509,6 +507,42 @@ pub(super) fn spawn_bootstrap(
                         Err(RecvError::Lagged(_)) => {}
                         Err(RecvError::Closed) => break,
                     }
+                    emit_paused_mcp_servers(&mcp_state).await;
+                    mcp_state.emit_mcp_snapshot();
+
+                    let connect_state = Arc::clone(&mcp_state);
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = connect_state.shutdown.cancelled() => {}
+                            errors = connect_state.mcp.connect_all_enabled() => {
+                                if connect_state.shutdown.is_cancelled() {
+                                    return;
+                                }
+                                for (server_id, err) in errors {
+                                    tracing::warn!(
+                                        server_id = %server_id,
+                                        error = %err,
+                                        "MCP server failed to connect"
+                                    );
+                                }
+                                reconcile_saved_always_allow(&connect_state).await;
+                                connect_state.emit_mcp_snapshot();
+                            }
+                        }
+                    });
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to load MCP server configs during bootstrap"
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "blocking task panicked while loading MCP servers"
+                    );
                 }
             }
         }));
@@ -881,6 +915,10 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         if s.shutdown.is_cancelled() {
             return;
         }
+        let lane_state = Arc::clone(&s);
+        s.enqueue_lane(LaneKey::Mcp, async move {
+            emit_paused_mcp_servers(&lane_state).await;
+        });
         s.emit_mcp_snapshot();
         s.emit_elicitations();
         s.emit_cost_summary().await;

@@ -2335,10 +2335,10 @@ fn composer_toolbar_controls_do_not_clip_at_900x600_across_scales_and_large_thre
             );
         }
 
-        assert!(demo_view.read(cx).state().mcp_enabled_in_composer);
+        assert!(demo_view.read(cx).state().connected_mcp_tool_count() > 0);
         window.click("composer-mcp-toggle", cx);
         window.render_frame(cx);
-        assert!(!demo_view.read(cx).state().mcp_enabled_in_composer);
+        assert_eq!(demo_view.read(cx).state().connected_mcp_tool_count(), 0);
 
         assert!(demo_view.read(cx).state().knowledge_rag_enabled);
         window.click("composer-knowledge-toggle", cx);
@@ -2356,7 +2356,6 @@ fn composer_toolbar_controls_do_not_clip_at_900x600_across_scales_and_large_thre
     bench.knowledge_rag_enabled = true;
     bench.mcp_servers = template.mcp_servers;
     bench.mcp_tools = template.mcp_tools;
-    bench.mcp_enabled_in_composer = true;
     bench.models = template.models;
     bench.rebuild_active_path_cache();
 
@@ -2407,7 +2406,7 @@ fn composer_toolbar_controls_do_not_clip_at_900x600_across_scales_and_large_thre
         window.click("composer-knowledge-toggle", cx);
         window.click("composer-compact-branch-chip", cx);
         window.render_frame(cx);
-        assert!(!bench_view.read(cx).state().mcp_enabled_in_composer);
+        assert_eq!(bench_view.read(cx).state().connected_mcp_tool_count(), 0);
         assert!(!bench_view.read(cx).state().knowledge_rag_enabled);
     })
     .unwrap();

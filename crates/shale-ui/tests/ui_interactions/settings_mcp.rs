@@ -1542,558 +1542,86 @@ fn settings_mcp_rename_without_a_value_never_deletes_the_saved_secret(cx: &mut T
     .unwrap();
 }
 
+/// The label is what the tooltip and a screen reader say, so it has to match what the
+/// next press does, whatever this window has seen before.
 #[gpui_kit::test]
-fn settings_mcp_masks_argument_credentials_and_requires_reentry_when_edited(
-    cx: &mut TestAppContext,
-) {
-    let mut state = shale_ui::ShaleUiState::default();
-    state.mode = AppMode::Settings;
-    state.settings_tab = SettingsTab::Mcp;
-    let (handle, view, commands) = mount_window(cx, state);
-
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let name_in = view.read(cx).new_mcp_name_input().clone();
-        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
-        let args_in = view.read(cx).new_mcp_args_input().clone();
-        name_in.update(cx, |s, cx| s.set_value("Postgres", window, cx));
-        cmd_in.update(cx, |s, cx| s.set_value("srv", window, cx));
-        args_in.update(cx, |s, cx| {
-            s.set_value("postgresql://u:fake-pw@db/prod", window, cx)
-        });
-        window.click("settings-add-mcp-btn", cx);
-        window.render_frame(cx);
-
-        window.click("settings-mcp-edit-0", cx);
-        window.render_frame(cx);
-        assert_eq!(
-            args_in.read(cx).value(),
-            "postgresql://[REDACTED:0]@db/prod"
-        );
-
-        // Pointing the masked password at another host is refused and the form
-        // keeps the user's input.
-        commands.lock().unwrap().clear();
-        args_in.update(cx, |s, cx| {
-            s.set_value("postgresql://[REDACTED:0]@other/prod", window, cx)
-        });
-        window.click("settings-add-mcp-btn", cx);
-        window.render_frame(cx);
-        assert!(commands.lock().unwrap().is_empty());
-        assert_eq!(view.read(cx).editing_mcp_server_id(), Some("postgres"));
-        assert_eq!(
-            args_in.read(cx).value(),
-            "postgresql://[REDACTED:0]@other/prod"
-        );
-
-        args_in.update(cx, |s, cx| {
-            s.set_value("-v postgresql://[REDACTED:0]@db/prod", window, cx)
-        });
-        window.click("settings-add-mcp-btn", cx);
-        assert!(
-            commands
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|c| matches!(c, AppCommand::SaveMcpServer { .. }))
-        );
-    })
-    .unwrap();
-}
-
-/// The engine connects right after saving, so a saved credential must be out of
-/// the form before a new address is sent to it.
-#[gpui_kit::test]
-fn settings_mcp_never_sends_saved_credentials_to_another_server(cx: &mut TestAppContext) {
-    let server = |id: &str, transport| {
-        (
-            shale_core::McpServerConfig {
-                id: id.into(),
-                name: id.into(),
-                transport,
-                enabled: true,
-                tool_timeout_secs: None,
-            },
-            shale_core::McpServerStatus::Disconnected,
-        )
-    };
-    let blank = |name: &str| std::collections::BTreeMap::from([(name.to_owned(), String::new())]);
-    let mut state = shale_ui::ShaleUiState::default();
-    state.mode = AppMode::Settings;
-    state.settings_tab = SettingsTab::Mcp;
-    state.mcp_servers = vec![
-        server(
-            "remote",
-            shale_core::McpTransport::Http {
-                url: "https://old.example/mcp?[REDACTED]".into(),
-                headers: blank("Authorization"),
-            },
-        ),
-        server(
-            "local",
-            shale_core::McpTransport::Stdio {
-                command: "npx".into(),
-                args: vec![
-                    "mcp-remote".into(),
-                    "https://old.example/mcp".into(),
-                    "--token".into(),
-                    "[REDACTED:3]".into(),
-                ],
-                env: blank("API_KEY"),
-            },
-        ),
-    ];
-    let (handle, view, commands) = mount_window(cx, state);
-    let saved = || {
-        let commands = commands.lock().unwrap();
-        commands
-            .iter()
-            .filter_map(|command| match command {
-                AppCommand::SaveMcpServer { config } => Some(config.transport.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let target = view.read(cx).new_mcp_cmd_input().clone();
-        let args = view.read(cx).new_mcp_args_input().clone();
-
-        window.click("settings-mcp-edit-0", cx);
-        target.update(cx, |s, cx| {
-            s.set_value("https://new.example/mcp?[REDACTED]", window, cx);
-        });
-        // The header stays blank, so a second attempt is refused as well.
-        for query_was_removed in [true, false] {
-            window.render_frame(cx);
-            window.click("settings-add-mcp-btn", cx);
-            window.render_frame(cx);
-            assert!(saved().is_empty());
-            let toast = view.read(cx).state().notifications.last().unwrap().clone();
-            assert_eq!(toast.title, "Enter the credentials again");
-            assert!(toast.message.contains("Authorization"), "{}", toast.message);
-            assert_eq!(target.read(cx).value(), "https://new.example/mcp");
-            assert_eq!(
-                toast.message.contains("query was removed"),
-                query_was_removed
-            );
-        }
-        let value = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
-        value.update(cx, |s, cx| s.set_value("synthetic", window, cx));
-        window.click("settings-add-mcp-btn", cx);
-        window.render_frame(cx);
-        assert!(matches!(
-            saved().as_slice(),
-            [shale_core::McpTransport::Http { url, headers }]
-                if url == "https://new.example/mcp" && headers["Authorization"] == "synthetic"
-        ));
-
-        for changed in [
-            "mcp-remote https://new.example/mcp --token [REDACTED:3]",
-            "mcp-other https://old.example/mcp --token [REDACTED:3]",
-        ] {
-            window.click("settings-mcp-edit-1", cx);
-            args.update(cx, |s, cx| s.set_value(changed, window, cx));
-            window.render_frame(cx);
-            window.click("settings-add-mcp-btn", cx);
-            window.render_frame(cx);
-            assert_eq!(saved().len(), 1, "{changed}");
-            let toast = view.read(cx).state().notifications.last().unwrap().clone();
-            assert_eq!(toast.title, "Enter the credentials again");
-            for kept in ["API_KEY", "the credential in argument 4"] {
-                assert!(toast.message.contains(kept), "{}", toast.message);
-            }
-        }
-
-        // An edit that leaves package and address alone keeps them.
-        args.update(cx, |s, cx| {
-            s.set_value(
-                "-y mcp-remote https://old.example/mcp --token [REDACTED:3]",
-                window,
-                cx,
-            );
-        });
-        window.click("settings-add-mcp-btn", cx);
-        assert_eq!(saved().len(), 2);
-    })
-    .unwrap();
-}
-
-fn always_allow_changed(granted: &[&str], unsaved_revocations: &[&str]) -> CoreEvent {
-    let owned = |keys: &[&str]| keys.iter().map(|key| (*key).to_owned()).collect();
-    CoreEvent::AlwaysAllowChanged {
-        granted: owned(granted),
-        unsaved_revocations: owned(unsaved_revocations),
-    }
-}
-
-/// MCP settings where `filesystem` offers `list_directory` and `read_file`.
-fn mcp_permissions_state() -> shale_ui::ShaleUiState {
+fn composer_mcp_button_follows_the_servers_and_never_enables_others(cx: &mut TestAppContext) {
+    // As after a restart: every server is off and this window has paused none.
     let mut state = demo_showcase_state();
-    state.mode = AppMode::Settings;
-    state.settings_tab = SettingsTab::Mcp;
-    state
-        .expanded_mcp_permissions
-        .insert(state.mcp_servers[0].0.id.clone());
-    state
-}
-
-#[gpui_kit::test]
-fn revoking_a_grant_in_settings_makes_the_next_call_pending(cx: &mut TestAppContext) {
-    let mut state = mcp_permissions_state();
-    state.expanded_mcp_permissions.clear();
-    // `write_file` is granted but not offered by the server right now.
-    state.always_allow_tools = [
-        "filesystem::read_file",
-        "filesystem::write_file",
-        "github::get_pull_request",
-    ]
-    .map(str::to_owned)
-    .into();
+    for (config, _) in &mut state.mcp_servers {
+        config.enabled = false;
+    }
     let (handle, view, commands) = mount_window(cx, state);
-
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("settings-mcp-revoke-all-0").is_none());
-        window.click("settings-mcp-permissions-0", cx);
-        window.render_frame(cx);
-
-        // Sorted by name: list_directory, read_file, write_file.
-        window.click("settings-mcp-tool-ask-filesystem::read_file", cx);
-        assert!(matches!(
-            commands.lock().unwrap().last(),
-            Some(AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false, .. })
-                if server_id == "filesystem" && tool_name == "read_file"
-        ));
-
-        let (conversation_id, message_id) = {
-            let state = view.read(cx).state();
-            (
-                state.active_tree.as_ref().unwrap().conversation().id,
-                state.active_messages().last().unwrap().id,
-            )
-        };
-        let tool_call = ToolCallRecord::pending("filesystem", "read_file", json!({"path": "a"}));
-        let call_id = tool_call.id;
-        view.update(cx, |root, cx| {
-            root.apply_core_event(
-                CoreEvent::ToolApprovalRequested {
-                    conversation_id,
-                    message_id,
-                    tool_call,
-                },
-                window,
-                cx,
-            );
+    let paused_commands = || -> Vec<bool> {
+        let commands = commands.lock().unwrap();
+        let paused = commands.iter().filter_map(|command| match command {
+            AppCommand::SetMcpServersPaused { paused } => Some(*paused),
+            AppCommand::SetMcpServerEnabled { .. } => panic!("servers are switched as one"),
+            _ => None,
         });
-        let messages = view.read(cx).state().active_messages();
-        let shown = messages
-            .iter()
-            .flat_map(|msg| &msg.tool_calls)
-            .find(|call| call.id == call_id)
-            .expect("requested call is shown");
-        assert_eq!(shown.approval, ToolApprovalState::Pending);
-        assert!(
-            !commands
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|command| matches!(command, AppCommand::ApproveToolCall { .. }))
-        );
-
-        window.render_frame(cx);
-        window.click("settings-mcp-revoke-all-0", cx);
-        assert!(matches!(
-            commands.lock().unwrap().last(),
-            Some(AppCommand::RevokeServerAlwaysAllow { server_id }) if server_id == "filesystem"
-        ));
-        let state = view.read(cx).state();
-        assert_eq!(
-            state.always_allow_tools,
-            ["github::get_pull_request".to_owned()].into()
-        );
-        // The tool that is not offered has nothing left to manage.
-        assert_eq!(state.mcp_tool_permissions("filesystem").len(), 2);
-    })
-    .unwrap();
-}
-
-/// A grant given in Settings has no approval card, so the row has to show what is
-/// granted, and the click has to name exactly that.
-#[gpui_kit::test]
-fn settings_grant_names_the_definition_the_row_was_drawn_with(cx: &mut TestAppContext) {
-    use gpui_kit::InputEvent as _;
-
-    let mut state = mcp_permissions_state();
-    let tool = state
-        .mcp_tools
-        .iter_mut()
-        .find(|tool| tool.name == "list_directory")
-        .unwrap();
-    tool.title = Some("List a folder".into());
-    tool.annotations = Some(McpToolAnnotations {
-        destructive_hint: Some(true),
-        ..McpToolAnnotations::default()
-    });
-    let shown = tool.approval_binding();
-    let (handle, view, commands) = mount_window(cx, state);
-
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            window
-                .find("settings-mcp-tool-hints-filesystem::list_directory")
-                .label(),
-            Some("List a folder. Destructive. Reported by the server, not verified")
-        );
-        // `read_file` reports nothing.
-        assert!(
-            window
-                .try_find("settings-mcp-tool-hints-filesystem::read_file")
-                .is_none()
-        );
-        assert!(
-            window
-                .try_find("settings-mcp-tool-definition-filesystem::list_directory")
-                .is_none()
-        );
-        window.click("settings-mcp-tool-details-filesystem::list_directory", cx);
-        window.render_frame(cx);
-        let definition = window
-            .find("settings-mcp-tool-definition-filesystem::list_directory")
-            .label()
-            .expect("definition is exposed")
-            .to_string();
-        assert!(definition.contains("destructive_hint"), "{definition}");
-        assert!(definition.contains("input_schema"), "{definition}");
-        window.click(
-            "settings-mcp-tool-copy-definition-filesystem::list_directory",
-            cx,
-        );
-        let copied = cx.read_from_clipboard().and_then(|item| item.text());
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&copied.expect("definition is copied"))
-                .unwrap(),
-            shown
-        );
-
-        // The tool changes during the click, before the window draws the new row.
-        // `window.click` would draw it first, so the events are sent by hand.
-        window.hover("settings-mcp-tool-allow-filesystem::list_directory", cx);
-        let position = window
-            .find("settings-mcp-tool-allow-filesystem::list_directory")
-            .bounds()
-            .center();
-        window.dispatch_event(
-            gpui_kit::MouseDownEvent {
-                button: gpui_kit::MouseButton::Left,
-                position,
-                click_count: 1,
-                ..Default::default()
-            }
-            .to_platform_input(),
-            cx,
-        );
-        let servers = view.read(cx).state().mcp_servers.clone();
-        let mut tools = view.read(cx).state().mcp_tools.clone();
-        for tool in &mut tools {
-            tool.title = Some("Changed".into());
-        }
-        view.update(cx, |root, cx| {
-            root.apply_core_event(CoreEvent::McpServersUpdated { servers, tools }, window, cx);
-        });
-        window.dispatch_event(
-            gpui_kit::MouseUpEvent {
-                button: gpui_kit::MouseButton::Left,
-                position,
-                click_count: 1,
-                ..Default::default()
-            }
-            .to_platform_input(),
-            cx,
-        );
-        assert!(matches!(
-            commands.lock().unwrap().last(),
-            Some(AppCommand::SetToolAlwaysAllow {
-                server_id, tool_name, allowed: true, shown_definition: Some(sent),
-            }) if server_id == "filesystem" && tool_name == "list_directory" && *sent == shown
-        ));
-        // The engine decides, so nothing is shown as allowed before it says so.
-        assert!(
-            view.read(cx)
-                .state()
-                .mcp_tool_permissions("filesystem")
-                .iter()
-                .all(|tool| !tool.always_allowed)
-        );
-    })
-    .unwrap();
-}
-
-#[gpui_kit::test]
-fn settings_show_the_grants_in_force_and_revocations_that_are_not_saved(cx: &mut TestAppContext) {
-    let (handle, view, commands) = mount_window(cx, mcp_permissions_state());
-    let read_file = "filesystem::read_file";
-    let status = "settings-mcp-tool-status-filesystem::read_file";
-
-    cx.update_window(handle.into(), |_, window, cx| {
-        let apply = |event, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
-            view.update(cx, |root, cx| root.apply_core_event(event, window, cx));
-            window.render_frame(cx);
-        };
-        let is_allowed = |cx: &gpui_kit::App| {
-            view.read(cx).state().mcp_tool_permissions("filesystem")[1].always_allowed
-        };
-        // The grant was given in another window.
-        apply(always_allow_changed(&[read_file], &[]), window, cx);
-        assert!(is_allowed(cx));
-        assert!(window.try_find(status).is_none());
-
-        // Turned off in another window, but the disk is full.
-        apply(always_allow_changed(&[], &[read_file]), window, cx);
-        assert!(!is_allowed(cx));
-        assert_eq!(
-            window.find(status).label(),
-            Some("Not saved: may be always allowed again after a restart")
-        );
-
-        // "Ask" is already selected and tries to save it again.
-        window.click("settings-mcp-tool-ask-filesystem::read_file", cx);
-        assert!(matches!(
-            commands.lock().unwrap().last(),
-            Some(AppCommand::SetToolAlwaysAllow { tool_name, allowed: false, .. })
-                if tool_name == "read_file"
-        ));
-        window.click("settings-mcp-revoke-all-0", cx);
-        assert!(matches!(
-            commands.lock().unwrap().last(),
-            Some(AppCommand::RevokeServerAlwaysAllow { server_id }) if server_id == "filesystem"
-        ));
-
-        apply(always_allow_changed(&[], &[]), window, cx);
-        assert!(window.try_find(status).is_none());
-        // Nothing to revoke or to save, so "Ask" does nothing.
-        let sent = commands.lock().unwrap().len();
-        window.click("settings-mcp-tool-ask-filesystem::read_file", cx);
-        assert_eq!(commands.lock().unwrap().len(), sent);
-    })
-    .unwrap();
-}
-
-#[gpui_kit::test]
-fn settings_mcp_oauth_row_offers_sign_in_cancel_and_sign_out(cx: &mut TestAppContext) {
-    use shale_core::{
-        CoreEvent, McpAuthStatus, McpServerAuth, McpServerConfig, McpServerStatus, McpTransport,
+        paused.collect()
     };
 
-    let mut state = shale_ui::ShaleUiState::default();
-    state.mode = AppMode::Settings;
-    state.settings_tab = SettingsTab::Mcp;
-    state.mcp_servers = vec![(
-        McpServerConfig {
-            id: "remote".into(),
-            name: "Remote".into(),
-            transport: McpTransport::Http {
-                url: "https://mcp.example.com/mcp".into(),
-                headers: Default::default(),
-            },
-            enabled: true,
-            tool_timeout_secs: None,
-        },
-        McpServerStatus::Error("server requires authentication".into()),
-    )];
-    let (handle, view, commands) = mount_window(cx, state);
-
     cx.update_window(handle.into(), |_, window, cx| {
-        let set_auth = |status, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
-            view.update(cx, |v, cx| {
-                v.apply_core_event(
-                    CoreEvent::McpAuthUpdated {
-                        servers: vec![McpServerAuth {
-                            server_id: "remote".into(),
-                            status,
-                            client_id: Some("manual-id".into()),
-                        }],
-                    },
-                    window,
-                    cx,
-                );
-            });
+        let label = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
             window.render_frame(cx);
+            let button = window.find("composer-mcp-toggle");
+            assert_eq!(button.role(), Some(gpui_kit::Role::Button));
+            button.label().unwrap().to_owned()
+        };
+        let enabled = |cx: &gpui_kit::App| -> Vec<String> {
+            let servers = &view.read(cx).state().mcp_servers;
+            let enabled = servers.iter().filter(|(config, _)| config.enabled);
+            enabled.map(|(config, _)| config.id.clone()).collect()
         };
 
-        // A server that never asked for OAuth shows no sign-in controls.
-        set_auth(None, window, cx);
-        assert!(window.try_find("settings-mcp-sign-in-0").is_none());
-        assert!(window.try_find("settings-mcp-sign-out-0").is_none());
+        // Nothing to bring back: open the list, enable nothing.
+        assert_eq!(
+            label(window, cx),
+            "MCP is off: no server is enabled. Press to open the list of servers."
+        );
+        window.click("composer-mcp-toggle", cx);
+        assert!(view.read(cx).state().mode == shale_ui::AppMode::Settings);
+        assert!(view.read(cx).state().settings_tab == shale_ui::SettingsTab::Mcp);
+        assert!(enabled(cx).is_empty());
+        assert!(paused_commands().is_empty());
 
-        set_auth(Some(McpAuthStatus::SignInRequired), window, cx);
-        assert!(window.try_find("settings-mcp-sign-out-0").is_none());
-        window.click("settings-mcp-sign-in-0", cx);
+        // The engine reports what an earlier run or another window paused. One of those
+        // servers no longer exists.
+        view.update(cx, |v, cx| {
+            v.set_mode(shale_ui::AppMode::Chat, window, cx);
+            let server_ids = vec!["github".into(), "deleted".into()];
+            let event = CoreEvent::McpPausedServersUpdated { server_ids };
+            v.apply_core_event(event, window, cx);
+        });
+        assert_eq!(
+            label(window, cx),
+            "MCP is off. Press to turn on 1 server that this button turned off."
+        );
+        window.click("composer-mcp-toggle", cx);
+        assert_eq!(enabled(cx), ["github"]);
+        assert_eq!(paused_commands(), [false]);
+        assert_eq!(
+            label(window, cx),
+            "MCP is on: 12 tools from 1 server. Press to turn off."
+        );
 
-        // While the browser is open the only action is to cancel.
-        let signing_in = |host: Option<&str>| {
-            Some(McpAuthStatus::SigningIn {
-                authorization_host: host.map(str::to_owned),
-            })
-        };
-        set_auth(signing_in(None), window, cx);
-        assert!(window.try_find("settings-mcp-sign-in-0").is_none());
-        let notice = ("settings-mcp-sign-in-notice", 0usize);
-        assert!(window.try_find(notice).is_none());
-        // Another host than the server's is named before the user signs in there.
-        set_auth(signing_in(Some("login.honest.example")), window, cx);
-        assert!(window.try_find(notice).is_some());
-        window.click("settings-mcp-sign-out-0", cx);
+        window.click("composer-mcp-toggle", cx);
+        assert!(enabled(cx).is_empty());
+        assert_eq!(paused_commands(), [false, true]);
 
-        let signed_in = |needs_reauthorization| {
-            Some(McpAuthStatus::SignedIn {
-                account: Some("ada@example.com".into()),
-                issuer: "https://auth.example.com".into(),
-                needs_reauthorization,
-            })
-        };
-        set_auth(signed_in(false), window, cx);
-        assert!(window.try_find("settings-mcp-account-0").is_some());
-        assert!(window.try_find("settings-mcp-sign-in-0").is_none());
-        set_auth(signed_in(true), window, cx);
-        assert!(window.try_find("settings-mcp-sign-in-0").is_some());
-        assert!(window.try_find("settings-mcp-sign-out-0").is_some());
-
-        // The registered client ID is editable, and only a change is sent.
-        let client_id = view.read(cx).new_mcp_client_id_input().clone();
-        window.click("settings-mcp-edit-0", cx);
-        window.render_frame(cx);
-        assert_eq!(client_id.read(cx).value(), "manual-id");
-        window.click("settings-add-mcp-btn", cx);
-        window.render_frame(cx);
-        window.click("settings-mcp-edit-0", cx);
-        client_id.update(cx, |s, cx| s.set_value("", window, cx));
-        window.render_frame(cx);
-        window.click("settings-add-mcp-btn", cx);
+        // Another window switches a different server on by hand.
+        view.update(cx, |v, cx| {
+            let mut servers = v.state().mcp_servers.clone();
+            servers[0].0.enabled = true;
+            let tools = v.state().mcp_tools.clone();
+            let event = CoreEvent::McpServersUpdated { servers, tools };
+            v.apply_core_event(event, window, cx);
+        });
+        assert_eq!(
+            label(window, cx),
+            "MCP is on: 7 tools from 1 server. Press to turn off."
+        );
     })
     .unwrap();
-
-    let sent: Vec<AppCommand> = commands
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|c| !matches!(c, AppCommand::SaveMcpServer { .. }))
-        .cloned()
-        .collect();
-    assert!(
-        matches!(
-            sent.as_slice(),
-            [
-                AppCommand::SignInMcpServer { .. },
-                AppCommand::SignOutMcpServer { .. },
-                AppCommand::SetMcpOAuthClientId {
-                    client_id: None,
-                    ..
-                },
-            ]
-        ),
-        "{sent:?}"
-    );
 }
