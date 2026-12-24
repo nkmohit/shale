@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, Utc};
+use rusqlite::config::DbConfig;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use shale_core::{
     ArenaColumn, ArenaSession, Conversation, ConversationTree, Folder, Message, MessageStatus,
@@ -46,10 +47,12 @@ fn plans_of(store: &Store, action: impl FnOnce(&Store)) -> Vec<String> {
     store
         .with_conn(|conn| {
             conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
+            // Without this, a plan leaves out what the triggers of the statement do.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRIGGER_EQP, true)?;
             let mut plan = Vec::new();
             for sql in recorded.lock().unwrap().iter() {
                 // SQLite reports the start of a trigger as a comment. The plan of the
-                // statement that fired it already covers the trigger.
+                // statement that fired it covers the trigger.
                 if sql.starts_with("--") {
                     continue;
                 }
@@ -57,7 +60,8 @@ fn plans_of(store: &Store, action: impl FnOnce(&Store)) -> Vec<String> {
                 // Parameters stay unbound, as they are when the store prepares it.
                 let mut rows = stmt.raw_query();
                 while let Some(row) = rows.next()? {
-                    plan.push(row.get::<_, String>(3)?);
+                    // A step inside a trigger can come without a text.
+                    plan.extend(row.get::<_, Option<String>>(3)?);
                 }
             }
             Ok(plan)
@@ -65,16 +69,21 @@ fn plans_of(store: &Store, action: impl FnOnce(&Store)) -> Vec<String> {
         .unwrap()
 }
 
-/// Checks that `action` reads no whole `messages` or `conversations` table, and that
-/// each of `expected` is part of its plan.
+/// Tables that a query may read as a whole: `arena_sessions` and `usage_ledger` where the
+/// query adds up all of it, and `t`, the hits that a search has found and limited itself.
+const MAY_BE_READ_WHOLE: [&str; 3] = ["t", "arena_sessions", "usage_ledger"];
+
+/// Checks that `action` reads no other table as a whole, and that each of `expected` is part
+/// of its plan.
 fn check(store: &Store, name: &str, expected: &[&str], action: impl FnOnce(&Store)) -> Vec<String> {
     let plan = plans_of(store, action);
     for line in &plan {
-        let mut words = line.split_whitespace();
-        let whole_table = words.next() == Some("SCAN")
-            // `m` and `c` are the aliases that the store uses for the two tables.
-            && matches!(words.next(), Some("messages" | "m" | "conversations" | "c"))
-            && !line.contains(" USING ");
+        let whole_table = line.strip_prefix("SCAN ").is_some_and(|rest| {
+            let table = rest.split_whitespace().next().unwrap_or_default();
+            !MAY_BE_READ_WHOLE.contains(&table)
+                && !rest.contains(" USING ")
+                && !rest.contains(" VIRTUAL TABLE ")
+        });
         assert!(!whole_table, "{name} reads a whole table: {plan:#?}");
     }
     for step in expected {

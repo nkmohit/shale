@@ -12,6 +12,7 @@ use shale_providers::{
 use shale_store::Store;
 use tokio::sync::watch;
 
+use super::scheduler::BackgroundTaskKey;
 use super::secret_upgrade::SessionOnly;
 use super::*;
 
@@ -259,11 +260,12 @@ pub(super) async fn handle_save_provider_config(
         {
             config.id = matched.id;
         }
-        let server_changed = existing
+        let old_kind = existing
             .iter()
-            .any(|c| c.id == config.id && (c.base_url != config.base_url || c.kind != config.kind));
+            .find(|c| c.id == config.id && (c.base_url != config.base_url || c.kind != config.kind))
+            .map(|c| c.kind);
         store.upsert_provider_config(&config)?;
-        let changed_server = server_changed.then_some((config.id, config.kind));
+        let changed_server = old_kind.map(|old_kind| (config.id, config.kind, old_kind));
         if new_key_is_being_saved {
             return Ok((config, Ok(None), changed_server));
         }
@@ -284,8 +286,14 @@ pub(super) async fn handle_save_provider_config(
         Ok(Ok((saved, kept_key, changed_server))) => {
             state.invalidate_provider_cache();
             state.forget_sizes_of_other_server(&saved);
-            if let Some((provider_id, kind)) = changed_server {
+            if let Some((provider_id, kind, old_kind)) = changed_server {
                 state.reset_tool_support(provider_id, kind);
+                // A refresh that is still running would store the list of the old address, and
+                // a new one would be dropped as its duplicate.
+                state.cancel_background_task(BackgroundTaskKey::RefreshModels {
+                    provider_id: Some(provider_id),
+                    provider: old_kind,
+                });
                 // The list belongs to the old address, and replies would store its prices.
                 if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
                     by_id.remove(&provider_id);

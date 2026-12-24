@@ -319,10 +319,9 @@ impl EngineState {
     }
 
     /// Stores the list of one local card, also as the shared one, and shows it.
-    fn publish_card_models(&self, card: &ProviderConfig, models: Vec<ModelInfo>) {
-        if let Ok(mut by_card) = self.model_catalog_by_provider.lock() {
-            by_card.insert(card.id, models.clone());
-        }
+    pub(super) fn publish_card_models(&self, card: &ProviderConfig, models: Vec<ModelInfo>) {
+        // The card may have been deleted while its server was being asked.
+        self.store_refreshed_models(card.id, &models);
         if let Ok(mut catalog) = self.model_catalog.lock() {
             catalog.insert(card.kind, models.clone());
         }
