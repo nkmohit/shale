@@ -622,7 +622,11 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
             "GPUI Virtualized Scroll & MCP Tools",
             shale_core::ExportFormat::Markdown
         ),
-        "gpui-virtualized-scroll-mcp-tools.md"
+        "gpui-virtualized-scroll-&-mcp-tools.md"
+    );
+    assert_eq!(
+        shale_ui::sanitized_export_filename("日本語メモ", shale_core::ExportFormat::Markdown),
+        "日本語メモ.md"
     );
     assert_eq!(
         shale_ui::sanitized_export_filename("   ", shale_core::ExportFormat::Json),
@@ -696,8 +700,9 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         );
 
         // 4. Safe title-derived sanitized exports (never bare "conversation.md" / "conversation.json")
-        window.click("export-md-btn", cx);
-        window.click("export-json-btn", cx);
+        // A double click must export once, because a second export would leave a numbered copy.
+        window.double_click("export-md-btn", cx);
+        window.double_click("export-json-btn", cx);
     })
     .unwrap();
 
@@ -719,14 +724,19 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
     assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/claude_desktop_config.json")));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.md"
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, overwrite_existing: false, .. }
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.md"
     )));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.json"
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, overwrite_existing: false, .. }
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.json"
     )));
+    let exports = cmds
+        .iter()
+        .filter(|c| matches!(c, AppCommand::ExportConversation { .. }))
+        .count();
+    assert_eq!(exports, 2, "one export per double-clicked button");
 }
 
 #[gpui_kit::test]
@@ -984,6 +994,38 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
 }
 
 #[gpui_kit::test]
+fn test_embeddings_button_sends_the_typed_endpoint_without_saving(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig {
+        enabled: true,
+        endpoint_url: " http://127.0.0.1:11434 ".into(),
+        model: "nomic-embed-text".into(),
+    };
+    let (handle, _view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Data", cx);
+        window.click("settings-knowledge-embed-test-btn", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::TestKnowledgeEmbeddings { config }
+            if config.endpoint_url == "http://127.0.0.1:11434"
+                && config.model == "nomic-embed-text"
+    )));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, AppCommand::SavePreferences { .. }))
+    );
+}
+
+#[gpui_kit::test]
 fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.sidebar_collapsed = false;
@@ -1053,6 +1095,7 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
             "settings-preset-temp-label",
             "settings-preset-top-p-label",
             "settings-preset-max-tokens-label",
+            "settings-preset-reasoning-hint",
             "settings-preset-prompt-label",
         ] {
             assert_in_horizontal_bounds(window, label_id, pane_left, pane_right, ctx_label);

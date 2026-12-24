@@ -21,7 +21,7 @@ use axum::http::{HeaderMap, StatusCode};
 
 use axum::response::Response;
 
-use axum::routing::get;
+use axum::routing::{get, post};
 
 use serde_json::json;
 

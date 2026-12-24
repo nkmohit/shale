@@ -1314,6 +1314,7 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
             conversation_id: conv_id,
             format: ExportFormat::Markdown,
             destination_path: "conversation.md".into(),
+            overwrite_existing: false,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -1355,6 +1356,7 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
             conversation_id: conv_id,
             format: ExportFormat::Json,
             destination_path: String::new(),
+            overwrite_existing: false,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -1379,6 +1381,7 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
             conversation_id: conv_id,
             format: ExportFormat::Markdown,
             destination_path: "../escape.md".into(),
+            overwrite_existing: false,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -1404,6 +1407,7 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
                 conversation_id: conv_id,
                 format: ExportFormat::Markdown,
                 destination_path: link.to_string_lossy().into_owned(),
+                overwrite_existing: false,
             })
             .unwrap();
         recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -1416,6 +1420,152 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
         })
         .await;
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+    }
+
+    handle.shutdown();
+}
+
+/// Waits for the next success notification titled `expected` and returns its message.
+async fn recv_success_message(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    expected: &str,
+) -> String {
+    recv_until(rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Success,
+            title,
+            message,
+        } if title == expected => Some(message),
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            message,
+            ..
+        } => panic!("export failed: {message}"),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn exports_and_artifact_saves_never_replace_unconfirmed_files_491() {
+    let export_dir = tempdir().unwrap();
+    let path_of = |name: &str| export_dir.path().join(name);
+    let read = |name: &str| std::fs::read_to_string(path_of(name)).unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let cfg = base_test_config().with_export_dir(export_dir.path());
+    let (handle, mut rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+    wait_bootstrap(&mut rx).await;
+
+    // 1. Default names keep non-ASCII titles apart.
+    let mut conversation_ids = Vec::new();
+    for title in ["日本語メモ", "Привет"] {
+        handle
+            .send(AppCommand::CreateConversation {
+                title: Some(title.into()),
+                folder_id: None,
+                preset_id: None,
+            })
+            .unwrap();
+        let id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ConversationLoaded { tree } if tree.conversation().title == title => {
+                Some(tree.conversation().id)
+            }
+            _ => None,
+        })
+        .await;
+        conversation_ids.push(id);
+    }
+    let export = |index: usize, destination_path: String, overwrite_existing: bool| {
+        handle
+            .send(AppCommand::ExportConversation {
+                conversation_id: conversation_ids[index],
+                format: ExportFormat::Markdown,
+                destination_path,
+                overwrite_existing,
+            })
+            .unwrap();
+    };
+    for index in [0, 1] {
+        export(index, String::new(), false);
+        recv_success_message(&mut rx, "Export Complete").await;
+    }
+    assert!(read("日本語メモ.md").contains("日本語メモ"));
+    assert!(read("привет.md").contains("Привет"));
+
+    // 2. A second default export gets its own file, and the message says so. A default
+    // path is never replaced, even if the flag is set.
+    std::fs::write(path_of("привет.md"), "edited by the user").unwrap();
+    for (destination, overwrite, expected) in [
+        ("", false, "привет (2).md"),
+        ("привет.md", true, "привет (3).md"),
+    ] {
+        export(1, destination.into(), overwrite);
+        let message = recv_success_message(&mut rx, "Export Complete").await;
+        assert!(message.contains(expected), "{message}");
+        assert!(message.contains("kept the existing file привет.md"));
+        assert!(read(expected).contains("Привет"));
+    }
+    assert_eq!(read("привет.md"), "edited by the user");
+
+    // 3. An absolute path is replaced only once the user confirmed it.
+    let absolute = path_of("привет.md").to_string_lossy().into_owned();
+    export(1, absolute.clone(), false);
+    recv_success_message(&mut rx, "Export Complete").await;
+    assert_eq!(read("привет.md"), "edited by the user");
+    export(1, absolute, true);
+    recv_success_message(&mut rx, "Export Complete").await;
+    assert!(read("привет.md").contains("Привет"));
+
+    // 4. Artifacts keep an existing file, and two saves of one name both survive.
+    std::fs::write(path_of("main.py"), "my own script").unwrap();
+    for content in ["print(1)", "print(2)"] {
+        handle
+            .send(AppCommand::ExportArtifact {
+                filename: "main.py".into(),
+                content: content.into(),
+            })
+            .unwrap();
+    }
+    for _ in 0..2 {
+        let message = recv_success_message(&mut rx, "Artifact Saved").await;
+        assert!(message.contains("kept the existing file main.py"));
+    }
+    assert_eq!(read("main.py"), "my own script");
+    let mut saved = [read("main (2).py"), read("main (3).py")];
+    saved.sort();
+    assert_eq!(saved, ["print(1)", "print(2)"]);
+
+    // 5. A title with characters that the file system rejects still exports. macOS refuses
+    // both of these; other systems accept the unassigned U+0378.
+    let title = "Trip\u{FFFF} plan \u{378}";
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some(title.into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .unwrap();
+    let conversation_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().title == title => {
+            Some(tree.conversation().id)
+        }
+        _ => None,
+    })
+    .await;
+    // The settings page sends the suggested name instead of an empty destination.
+    for destination_path in ["", "trip-plan-\u{378}.md"] {
+        handle
+            .send(AppCommand::ExportConversation {
+                conversation_id,
+                format: ExportFormat::Markdown,
+                destination_path: destination_path.into(),
+                overwrite_existing: false,
+            })
+            .unwrap();
+        let message = recv_success_message(&mut rx, "Export Complete").await;
+        assert!(message.contains("trip-plan"), "{message}");
     }
 
     handle.shutdown();
