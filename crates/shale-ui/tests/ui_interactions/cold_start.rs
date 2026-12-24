@@ -265,10 +265,10 @@ fn cold_start_defers_secondary_inputs_until_each_surface_opens(cx: &mut TestAppC
         let before_providers = view.read(cx).initialized_deferred_input_count();
         window.click("settings-nav-Providers", cx);
         window.render_frame(cx);
-        // One API key input and one base URL input for each provider.
+        // One API key input, one base URL input and two price inputs for each provider.
         assert_eq!(
             view.read(cx).initialized_deferred_input_count(),
-            before_providers + 2 * view.read(cx).state().providers.len()
+            before_providers + 4 * view.read(cx).state().providers.len()
         );
         assert!(
             view.read(cx)

@@ -12365,10 +12365,9 @@ mod tests {
         // No model list is loaded, as after a restart.
         let mut state = ShaleUiState {
             providers: vec![local.clone(), gateway.clone(), cloud.clone()],
-            providers_loaded: true,
             active_provider: ProviderKind::OpenAiCompatible,
             active_model_id: model_id.into(),
-            ..ShaleUiState::default()
+            ..ShaleUiState::loaded()
         };
         let mut estimate = |card: &ProviderConfig, prices: Vec<ProviderPrice>| {
             state.active_provider_id = Some(card.id);
