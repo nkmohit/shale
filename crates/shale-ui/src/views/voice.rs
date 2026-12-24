@@ -367,7 +367,6 @@ impl ShaleRootView {
             .child(icon.xsmall().text_color(color))
     }
 
-    /// Copies the Voice fields into state and persists them.
     /// The fields of the Voice card, which are created with the General page.
     fn voice_inputs(&self) -> &VoiceInputs {
         self.voice_inputs
@@ -375,6 +374,7 @@ impl ShaleRootView {
             .expect("voice inputs are initialized when Settings → General is opened")
     }
 
+    /// Copies the Voice fields into state and persists them.
     fn save_voice_settings(&mut self, cx: &mut Context<Self>) {
         let read = |input: &Entity<InputState>| input.read(cx).value().to_string();
         let mut voice = VoiceConfig {
