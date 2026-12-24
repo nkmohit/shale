@@ -1267,6 +1267,9 @@ fn parse_mcp_entry(
 /// Longest list of skipped entries quoted in one error message.
 const MAX_SKIPPED_IN_ERROR: usize = 5;
 
+/// Longest quote of one skipped entry, which can hold any value from the file.
+const MAX_SKIPPED_ENTRY_CHARS: usize = 1_000;
+
 /// Message of `err` without the "invalid configuration" prefix, for use inside a warning.
 fn entry_error_message(err: ProviderError) -> String {
     match err {
@@ -1279,7 +1282,15 @@ fn entry_error_message(err: ProviderError) -> String {
 /// success for a file that contributed nothing.
 fn nothing_importable_error(label: &str, skipped: &[String]) -> ProviderError {
     let mut message = format!("{label}: nothing could be imported. ");
-    message.push_str(&skipped[..skipped.len().min(MAX_SKIPPED_IN_ERROR)].join("; "));
+    for (index, reason) in skipped.iter().take(MAX_SKIPPED_IN_ERROR).enumerate() {
+        if index > 0 {
+            message.push_str("; ");
+        }
+        message.extend(reason.chars().take(MAX_SKIPPED_ENTRY_CHARS));
+        if reason.chars().nth(MAX_SKIPPED_ENTRY_CHARS).is_some() {
+            message.push('\u{2026}');
+        }
+    }
     if skipped.len() > MAX_SKIPPED_IN_ERROR {
         message.push_str(&format!(
             "; and {} more",

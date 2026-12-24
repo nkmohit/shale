@@ -652,18 +652,47 @@ pub(super) async fn handle_import_default_external_config(
     handle_import_external_config(state, path.to_string_lossy().into_owned()).await;
 }
 
+/// Longest quote of one warning or name in the notification of an import.
+const MAX_IMPORT_LINE_CHARS: usize = 1_000;
+
+/// Longest text of a failed import, which can quote several entries of the file.
+const MAX_IMPORT_ERROR_CHARS: usize = 6_000;
+
+fn cut_import_text(text: &str, max_chars: usize) -> String {
+    let mut cut: String = text.chars().take(max_chars).collect();
+    if text.chars().nth(max_chars).is_some() {
+        cut.push('\u{2026}');
+    }
+    cut
+}
+
+/// Names the servers that got another id. Bounded like [`append_import_warnings`].
+fn renamed_servers_text(renamed: &[(String, String)]) -> String {
+    const MAX_NAMED: usize = 8;
+
+    let mut text = renamed
+        .iter()
+        .take(MAX_NAMED)
+        .map(|(requested, assigned)| {
+            let name = |id: &str| cut_import_text(id, MAX_IMPORT_LINE_CHARS / 2);
+            format!("`{}` as `{}`", name(requested), name(assigned))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if renamed.len() > MAX_NAMED {
+        text.push_str(&format!(" and {} more", renamed.len() - MAX_NAMED));
+    }
+    text
+}
+
 /// Adds one line per warning. Bounded, so that a large config cannot make the notification
 /// taller than the window. The log has all of them.
 fn append_import_warnings(message: &mut String, warnings: &[String]) {
     const MAX_LINES: usize = 8;
-    const MAX_LINE_CHARS: usize = 1_000;
 
     for warning in warnings.iter().take(MAX_LINES) {
         message.push('\n');
-        message.extend(warning.chars().take(MAX_LINE_CHARS));
-        if warning.chars().nth(MAX_LINE_CHARS).is_some() {
-            message.push('\u{2026}');
-        }
+        message.push_str(&cut_import_text(warning, MAX_IMPORT_LINE_CHARS));
     }
     if warnings.len() > MAX_LINES {
         let hidden = warnings.len() - MAX_LINES;
@@ -1009,11 +1038,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                 ));
             }
             if !renamed_servers.is_empty() {
-                let renames = renamed_servers
-                    .iter()
-                    .map(|(requested, assigned)| format!("`{requested}` as `{assigned}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let renames = renamed_servers_text(&renamed_servers);
                 message.push_str(&format!(
                     " Existing servers were not replaced; added {renames}. Imported servers do not reuse stored secrets or tool approvals."
                 ));
@@ -1036,7 +1061,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             state.notify(
                 NotificationLevel::Error,
                 "External Config Import Failed",
-                format!("{err}"),
+                cut_import_text(&err.to_string(), MAX_IMPORT_ERROR_CHARS),
             );
         }
         Err(err) => {
@@ -1165,5 +1190,24 @@ pub(super) fn dispatch_export_usage_csv(state: &Arc<EngineState>, period: CostPe
         }
     }) {
         tracing::debug!(?period, "deduplicated in-flight ExportUsageCsv request");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_of_renamed_servers_is_cut() {
+        let renamed = |count: usize, id: &str| {
+            let ids: Vec<_> = (0..count)
+                .map(|n| (format!("{id}{n}"), format!("{id}{n}-2")))
+                .collect();
+            renamed_servers_text(&ids)
+        };
+        assert_eq!(renamed(2, "s"), "`s0` as `s0-2`, `s1` as `s1-2`");
+        let text = renamed(11, "s");
+        assert!(text.ends_with("`s7` as `s7-2` and 3 more"), "{text}");
+        assert!(renamed(100, &"x".repeat(50_000)).chars().count() < 9_000);
     }
 }
