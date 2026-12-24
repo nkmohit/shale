@@ -299,7 +299,7 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.state.command_palette_query = state.read(cx).value().to_string();
-                    this.state.command_palette_selected = 0;
+                    this.reset_palette_selection();
                     this.state.command_palette_no_match_feedback = false;
                     cx.notify();
                 }
