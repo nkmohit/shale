@@ -75,7 +75,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 # The version that gpui uses. The HEIC and AVIF codecs of Windows need it, and the voice.
 windows = { version = "0.62.2", default-features = false, features = ["std", "Win32_Graphics_Imaging", "Win32_Media_Speech", "Win32_System_Com", "Win32_System_RemoteDesktop"] }
 # Read-only access to the proxy configured in the OS network settings.
-windows-registry = "0.6.1"
+windows-registry = "0.101.0"
 
 [target.'cfg(windows)'.dependencies]
 uuid.workspace = true
