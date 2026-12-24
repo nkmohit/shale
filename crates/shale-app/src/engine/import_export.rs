@@ -9,8 +9,9 @@ use chrono::Utc;
 use shale_core::usage_by_day::{usage_csv, usage_csv_file_name};
 use shale_core::{
     Attachment, ConversationId, ConversationTree, CoreEvent, CostPeriod, ExportFormat,
-    ExternalAppKind, HtmlExportOptions, HtmlExportReport, ImportSummary, McpServerConfig,
-    McpTransport, NotificationLevel, ProviderConfig, RedactionCounts, SecretKey,
+    ExternalAppKind, HtmlExportOptions, HtmlExportReport, ImportSummary, InstructionLayers,
+    McpServerConfig, McpTransport, NotificationLevel, ProviderConfig, RedactionCounts, SecretKey,
+    resolve_instructions,
 };
 use shale_providers::{
     ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, current_target_platform,
@@ -349,24 +350,42 @@ pub(super) async fn handle_count_html_export_redactions(
     }
 }
 
-/// Renders the HTML export with the system prompt of the conversation's preset.
+/// Renders the HTML export with the instructions that the chat uses now.
 fn render_html_export(
     store: &Store,
     tree: &ConversationTree,
     options: &HtmlExportOptions,
 ) -> shale_store::StoreResult<HtmlExport> {
-    let preset = match tree.conversation().preset_id.map(|id| store.get_preset(id)) {
-        Some(Ok(preset)) => Some(preset),
+    let conversation = tree.conversation();
+    let load_preset = |id| match store.get_preset(id) {
+        Ok(preset) => Ok(Some(preset)),
         // The preset was deleted after the conversation was loaded.
-        None | Some(Err(StoreError::NotFound { .. })) => None,
-        Some(Err(err)) => return Err(err),
+        Err(StoreError::NotFound { .. }) => Ok(None),
+        Err(err) => Err(err),
     };
-    let system_prompt = preset.as_ref().map(|preset| preset.system_prompt.as_str());
+    let folder_preset_id = conversation.folder_preset_id();
+    let folder_preset = folder_preset_id.map(load_preset).transpose()?.flatten();
+    // Saved parameters hold the prompt of the chat, also if it is empty. The preset may have
+    // been edited since.
+    let preset_id = conversation
+        .preset_id
+        .filter(|_| conversation.model_params.is_none() && folder_preset_id.is_none());
+    let preset = preset_id.map(load_preset).transpose()?.flatten();
+    let system_prompt = resolve_instructions(InstructionLayers {
+        chat_prompt: conversation
+            .model_params
+            .as_ref()
+            .and_then(|params| params.system_prompt.as_deref()),
+        folder: conversation.active_folder_context(),
+        folder_preset: folder_preset.as_ref(),
+        preset: preset.as_ref(),
+    })
+    .system_prompt();
     // Older and imported conversations can hold pictures with their original metadata.
     let clean_picture = |data: &str| Ok(clean_base64_image(data)?.map(|image| image.data_base64));
     Ok(export_conversation_html(
         tree,
-        system_prompt,
+        system_prompt.as_deref(),
         options,
         &clean_picture,
     ))

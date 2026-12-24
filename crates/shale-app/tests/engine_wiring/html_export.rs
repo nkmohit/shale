@@ -103,6 +103,86 @@ async fn html_export_counts_first_then_saves_without_replacing_a_file_655() {
     handle.shutdown();
 }
 
+/// Since #812 a chat keeps its own prompt, and since #889 the text of its folder comes first.
+#[tokio::test]
+async fn html_export_shows_the_instructions_that_the_chat_uses() {
+    let export_dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let mut preset = shale_core::builtin_presets().remove(0);
+    preset.id = PresetId::new();
+    preset.system_prompt = "Edited later".into();
+    store.upsert_preset(&preset).unwrap();
+    let mut folder = shale_core::Folder::new("Client X", 0);
+    folder.instructions = Some("Folder rules".into());
+    store.create_folder(&folder).unwrap();
+
+    let mut with_prompt = shale_core::Conversation::new("Own prompt");
+    with_prompt.preset_id = Some(preset.id);
+    with_prompt.model_params = Some(ModelParams {
+        system_prompt: Some("Prompt of the chat".into()),
+        ..ModelParams::default()
+    });
+    let mut without_prompt = shale_core::Conversation::new("Empty prompt");
+    without_prompt.preset_id = Some(preset.id);
+    without_prompt.model_params = Some(ModelParams::default());
+    let mut in_folder = shale_core::Conversation::new("Folder chat");
+    in_folder.join_folder(Some(&folder));
+    // Nobody accepted what came with this file.
+    let mut imported = in_folder.clone();
+    imported.id = shale_core::ConversationId::new();
+    imported.folder_context.as_mut().unwrap().imported = true;
+
+    let cases = [
+        (&with_prompt, Some("Prompt of the chat")),
+        (&without_prompt, None),
+        (&in_folder, Some("Folder rules")),
+        (&imported, None),
+    ];
+    for (conversation, _) in &cases {
+        store.create_conversation(conversation).unwrap();
+    }
+    let cfg = base_test_config().with_export_dir(export_dir.path());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        cfg,
+    );
+    wait_bootstrap(&mut rx).await;
+
+    for (conversation, expected) in cases {
+        for system_prompt in [true, false] {
+            handle
+                .send(AppCommand::ExportConversation {
+                    conversation_id: conversation.id,
+                    format: ExportFormat::Html(HtmlExportOptions {
+                        system_prompt,
+                        ..HtmlExportOptions::default()
+                    }),
+                    destination_path: String::new(),
+                    overwrite_existing: false,
+                })
+                .unwrap();
+            let report = recv_report(&mut rx).await;
+            let html = std::fs::read_to_string(report.saved_path.unwrap()).unwrap();
+            let title = &conversation.title;
+            assert!(!html.contains("Edited later"), "{title}");
+            if let Some(text) = expected {
+                assert_eq!(html.contains(text), system_prompt, "{title}");
+            }
+            let names_it = html
+                .split("Not included")
+                .nth(1)
+                .is_some_and(|rest| rest.contains("system prompt"));
+            assert_eq!(names_it, expected.is_some() && !system_prompt, "{title}");
+            // The finished task leaves the registry just after its last event.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    handle.shutdown();
+}
+
 /// Pictures from before #855, or from an import, still have the metadata of the camera.
 #[tokio::test]
 async fn html_export_removes_metadata_from_older_pictures_655() {

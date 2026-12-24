@@ -84,8 +84,8 @@ pub struct HtmlExport {
 
 /// Exports the active branch, or every branch, as one self-contained HTML file.
 ///
-/// `system_prompt` is the prompt of the conversation's preset. It is used only if `options`
-/// include the system prompt. Every picture goes through `clean_picture` before it is embedded.
+/// `system_prompt` holds the instructions that the conversation uses: those of its folder, then
+/// its prompt. It is used only if `options` include the system prompt. Every picture goes through `clean_picture` before it is embedded.
 #[must_use]
 pub fn export_conversation_html(
     tree: &ConversationTree,
