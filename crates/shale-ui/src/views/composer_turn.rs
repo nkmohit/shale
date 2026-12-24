@@ -79,7 +79,7 @@ mod tests {
         assert!(rope_equals(&rope, &text));
 
         // Same length, different last character.
-        let mut changed = text.clone();
+        let mut changed = text;
         changed.pop();
         changed.push(' ');
         assert!(!rope_equals(&rope, &changed));
