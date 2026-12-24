@@ -1,7 +1,7 @@
 //! Conversation folder CRUD.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use shale_core::{Folder, FolderId, PresetId};
+use shale_core::{Folder, FolderId, FolderSettings};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
@@ -69,25 +69,35 @@ impl Store {
         })
     }
 
-    /// Saves the instructions and default preset of a folder. Blank instructions are
-    /// stored as none. The copies held by existing conversations do not change.
+    /// Saves the instructions and default preset of a folder, unless they no longer are
+    /// what the caller `loaded`. In that case nothing changes, and the current ones are
+    /// returned. The copies held by existing conversations do not change.
     pub fn set_folder_setup(
         &self,
         id: FolderId,
-        instructions: Option<&str>,
-        default_preset_id: Option<PresetId>,
-    ) -> StoreResult<()> {
-        let instructions = instructions.map(str::trim).filter(|text| !text.is_empty());
-        self.with_conn(|conn| {
-            let n = conn.execute(
+        loaded: &FolderSettings,
+        settings: &FolderSettings,
+    ) -> StoreResult<Option<FolderSettings>> {
+        let settings =
+            FolderSettings::new(settings.instructions.as_deref(), settings.default_preset_id);
+        self.with_tx(|tx| {
+            let current = FolderSettings::of(&load_folder(tx, id)?);
+            if current == settings {
+                return Ok(None);
+            }
+            if current != *loaded {
+                return Ok(Some(current));
+            }
+            let n = tx.execute(
                 "UPDATE folders SET instructions = ?2, default_preset_id = ?3 WHERE id = ?1",
                 params![
                     id.to_string(),
-                    instructions,
-                    default_preset_id.map(|p| p.to_string()),
+                    settings.instructions,
+                    settings.default_preset_id.map(|p| p.to_string()),
                 ],
             )?;
-            expect_one(n, "folder", id)
+            expect_one(n, "folder", id)?;
+            Ok(None)
         })
     }
 

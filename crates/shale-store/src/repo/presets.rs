@@ -29,6 +29,17 @@ pub(crate) fn upsert_preset_tx(
     Ok(())
 }
 
+pub(super) fn find_preset(conn: &Connection, id: PresetId) -> StoreResult<Option<AssistantPreset>> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT data_json FROM presets WHERE id = ?1",
+            params![id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    json.map(|json| parse_json("preset", &json)).transpose()
+}
+
 /// Presets.
 impl Store {
     /// Lists presets in display order.
@@ -45,17 +56,8 @@ impl Store {
 
     /// Loads one preset.
     pub fn get_preset(&self, id: PresetId) -> StoreResult<AssistantPreset> {
-        self.with_read_conn(|conn| {
-            let json: String = conn
-                .query_row(
-                    "SELECT data_json FROM presets WHERE id = ?1",
-                    params![id.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| StoreError::not_found("preset", id))?;
-            parse_json("preset", &json)
-        })
+        self.with_read_conn(|conn| find_preset(conn, id))?
+            .ok_or_else(|| StoreError::not_found("preset", id))
     }
 
     /// Inserts or updates a preset (new presets are appended to the end).

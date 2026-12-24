@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use shale_core::{AppCommand, Conversation, ConversationId, NotificationLevel};
+use shale_core::{AppCommand, Conversation, ConversationId, CoreEvent, NotificationLevel};
 
 use crate::hotkey::HotkeyCommand;
 
@@ -307,19 +307,29 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             });
         }
         AppCommand::SaveFolderSetup {
+            window_id,
+            request_id,
             folder_id,
-            instructions,
-            default_preset_id,
+            loaded,
+            settings,
         } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Folders, async move {
-                handle_save_folder_setup(&s, folder_id, instructions, default_preset_id).await;
+                let outcome = handle_save_folder_setup(&s, folder_id, loaded, settings).await;
+                s.emit(CoreEvent::FolderSaveFinished {
+                    window_id,
+                    request_id,
+                    outcome,
+                });
             });
         }
-        AppCommand::AcceptImportedFolderSetup { conversation_id } => {
+        AppCommand::AcceptImportedFolderSetup {
+            conversation_id,
+            shown,
+        } => {
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
-                handle_accept_imported_folder_setup(&s, conversation_id).await;
+                handle_accept_imported_folder_setup(&s, conversation_id, shown).await;
             });
         }
         AppCommand::SetConversationPreset {

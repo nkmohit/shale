@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use shale_core::{
     AppPreferences, Conversation, ConversationId, CoreEvent, FolderContext, FolderId,
-    InstructionLayers, ModelParams, NotificationLevel, PresetId, resolve_instructions,
+    FolderSaveOutcome, FolderSettings, ImportedSetupOffer, InstructionLayers, ModelParams,
+    NotificationLevel, PresetId, resolve_instructions,
 };
 use shale_store::{Store, StoreError, StoreResult};
 
@@ -13,26 +14,35 @@ use super::EngineState;
 pub(super) async fn handle_save_folder_setup(
     state: &Arc<EngineState>,
     folder_id: FolderId,
-    instructions: Option<String>,
-    default_preset_id: Option<PresetId>,
-) {
+    loaded: FolderSettings,
+    settings: FolderSettings,
+) -> FolderSaveOutcome {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || {
-        store.set_folder_setup(folder_id, instructions.as_deref(), default_preset_id)
-    })
-    .await
+    match tokio::task::spawn_blocking(move || store.set_folder_setup(folder_id, &loaded, &settings))
+        .await
     {
-        Ok(Ok(())) => {
+        Ok(Ok(None)) => {
             state.emit_conversations_loaded().await;
+            FolderSaveOutcome::Saved
         }
+        Ok(Ok(Some(current))) => FolderSaveOutcome::ChangedMeanwhile { current },
         Ok(Err(err)) => {
             state.notify(
                 NotificationLevel::Error,
                 "Folder Save Failed",
                 format!("{err}"),
             );
+            FolderSaveOutcome::Failed
         }
-        Err(err) => tracing::error!(error = %err, "save_folder_setup panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "save_folder_setup panicked");
+            state.notify(
+                NotificationLevel::Error,
+                "Folder Save Failed",
+                "An internal error occurred. The log has the details.",
+            );
+            FolderSaveOutcome::Failed
+        }
     }
 }
 
@@ -50,38 +60,57 @@ pub(super) async fn handle_set_conversation_preset(
 pub(super) async fn handle_accept_imported_folder_setup(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
+    shown: ImportedSetupOffer,
 ) {
-    change_conversation(
+    let accepted = change_conversation(
         state,
         conversation_id,
         "Instructions Not Saved",
-        move |store| store.accept_imported_folder_setup(conversation_id),
+        move |store| store.accept_imported_folder_setup(conversation_id, shown),
     )
     .await;
+    if accepted == Some(false) {
+        // The chat was sent again. The line also names the preset, so windows need the
+        // current presets to show what is on offer now.
+        state.emit_presets_updated().await;
+        state.notify(
+            NotificationLevel::Warning,
+            "Imported Settings Not Used Yet",
+            "The preset or the instructions of this chat changed after they were shown. The \
+             line above the message box shows the current ones. Choose \"Use them\" again to \
+             use those.",
+        );
+    }
 }
 
-/// Runs `change` on the store and sends the changed chat to every window.
-async fn change_conversation(
+/// Runs `change` on the store and sends the chat to every window. Returns what `change`
+/// returned, or `None` if it failed.
+async fn change_conversation<T: Send + 'static>(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     error_title: &'static str,
-    change: impl FnOnce(&Store) -> StoreResult<()> + Send + 'static,
-) {
+    change: impl FnOnce(&Store) -> StoreResult<T> + Send + 'static,
+) -> Option<T> {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
-        change(&store)?;
-        store.get_conversation(conversation_id)
+        let changed = change(&store)?;
+        Ok::<_, StoreError>((changed, store.get_conversation(conversation_id)?))
     })
     .await
     {
-        Ok(Ok(conversation)) => {
+        Ok(Ok((changed, conversation))) => {
             state.update_cached_conversation(&conversation);
             state.emit(CoreEvent::ConversationUpdated { conversation });
+            Some(changed)
         }
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, error_title, format!("{err}"));
+            None
         }
-        Err(err) => tracing::error!(error = %err, "changing a conversation panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "changing a conversation panicked");
+            None
+        }
     }
 }
 

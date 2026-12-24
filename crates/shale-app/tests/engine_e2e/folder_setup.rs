@@ -3,7 +3,10 @@
 use std::sync::Mutex;
 
 use serde_json::Value;
-use shale_core::{ConversationId, FolderId, MessageId, PresetId, builtin_presets};
+use shale_core::{
+    ConversationId, FolderId, FolderSaveOutcome, FolderSettings, ImportedSetupOffer, MessageId,
+    PresetId, builtin_presets,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::helpers::*;
@@ -109,22 +112,39 @@ impl Fixture {
         text: Option<&str>,
         preset: Option<PresetId>,
     ) {
+        let folders = self.store.list_folders().unwrap();
+        let folder = folders.iter().find(|f| f.id == folder_id).unwrap();
+        let loaded = FolderSettings::of(folder);
+        let settings = FolderSettings::new(text, preset);
+        let outcome = self.try_save_folder(folder_id, loaded, settings).await;
+        assert_eq!(outcome, FolderSaveOutcome::Saved);
+    }
+
+    async fn try_save_folder(
+        &mut self,
+        folder_id: FolderId,
+        loaded: FolderSettings,
+        settings: FolderSettings,
+    ) -> FolderSaveOutcome {
+        let window = shale_core::WindowId::new();
         self.engine
             .send(AppCommand::SaveFolderSetup {
+                window_id: window,
+                request_id: 1,
                 folder_id,
-                instructions: text.map(str::to_owned),
-                default_preset_id: preset,
+                loaded,
+                settings,
             })
             .unwrap();
-        let text = text.map(str::to_owned);
         self.wait(move |ev| match ev {
-            CoreEvent::ConversationsLoaded { folders, .. } => folders
-                .iter()
-                .any(|f| f.id == folder_id && f.instructions == text)
-                .then_some(()),
+            CoreEvent::FolderSaveFinished {
+                window_id,
+                request_id: 1,
+                outcome,
+            } if window_id == window => Some(outcome),
             _ => None,
         })
-        .await;
+        .await
     }
 
     async fn wait<T>(&mut self, pred: impl FnMut(CoreEvent) -> Option<T>) -> T {
@@ -220,7 +240,8 @@ async fn folder_chat_keeps_its_instructions_through_every_kind_of_turn() {
     let folder = fx
         .folder("Client X", Some("Folder rules."), Some(preset_id))
         .await;
-    let expected = Some(format!("Folder rules.\n\n{prompt}"));
+    let text = format!("Folder rules.\n\n{prompt}");
+    let expected = Some(text.clone());
 
     let unfiled = fx.new_chat(None).await;
     assert_eq!(fx.ask(unfiled, "outside").await, None);
@@ -312,10 +333,7 @@ async fn folder_chat_keeps_its_instructions_through_every_kind_of_turn() {
     let summary_request = format!("{:?}", fx.requests.lock().unwrap());
     assert!(!summary_request.contains("Folder rules."));
     let compacted = fx.ask(chat, "after compaction").await.unwrap();
-    assert!(
-        compacted.starts_with(&expected.unwrap()),
-        "sent: {compacted}"
-    );
+    assert!(compacted.starts_with(&text), "sent: {compacted}");
     fx.engine.shutdown();
 }
 
@@ -357,5 +375,75 @@ async fn moving_a_chat_changes_only_later_replies_and_says_so() {
     assert!(notice.contains(&model), "{notice}");
     assert_eq!(fx.ask(chat, "plain").await, None);
     assert_eq!(fx.store.get_conversation(chat).unwrap().preset_id, None);
+    fx.engine.shutdown();
+}
+
+#[tokio::test]
+async fn a_folder_save_never_overwrites_a_newer_version_or_fails_silently() {
+    let mut fx = Fixture::new().await;
+    let folder = fx.folder("Shared", Some("First."), None).await;
+    let loaded = FolderSettings::new(Some("First."), None);
+    fx.save_folder(folder, Some("From window A."), None).await;
+
+    let from_b = FolderSettings::new(Some("From window B."), None);
+    let outcome = fx.try_save_folder(folder, loaded, from_b.clone()).await;
+    let current = FolderSettings::new(Some("From window A."), None);
+    let refused = FolderSaveOutcome::ChangedMeanwhile {
+        current: current.clone(),
+    };
+    assert_eq!(outcome, refused);
+    let stored = fx.store.list_folders().unwrap().remove(0);
+    assert_eq!(FolderSettings::of(&stored), current);
+
+    // Saving again, now that the user knows the other version, replaces it.
+    let outcome = fx.try_save_folder(folder, current, from_b.clone()).await;
+    assert_eq!(outcome, FolderSaveOutcome::Saved);
+
+    fx.store.delete_folder(folder).unwrap();
+    let outcome = fx.try_save_folder(folder, from_b.clone(), from_b).await;
+    assert_eq!(outcome, FolderSaveOutcome::Failed);
+    fx.engine.shutdown();
+}
+
+#[tokio::test]
+async fn a_changed_preset_is_shown_again_before_an_import_can_use_it() {
+    let mut fx = Fixture::new().await;
+    let mut folder = shale_core::Folder::new("Client X", 0);
+    folder.default_preset_id = Some(fx.preset_id);
+    let mut chat = shale_core::Conversation::new("Imported");
+    chat.join_folder(Some(&folder));
+    chat.folder_id = None;
+    chat.folder_context.as_mut().unwrap().imported = true;
+    fx.store.create_conversation(&chat).unwrap();
+
+    let context = chat.folder_context.clone().unwrap();
+    let mut preset = fx.store.get_preset(fx.preset_id).unwrap();
+    let shown = ImportedSetupOffer::new(&context, Some(&preset));
+    preset.default_model = Some("another-model".into());
+    fx.store.upsert_preset(&preset).unwrap();
+
+    let accept = |shown| AppCommand::AcceptImportedFolderSetup {
+        conversation_id: chat.id,
+        shown,
+    };
+    fx.engine.send(accept(shown)).unwrap();
+    // The window gets the current preset, from which it builds the line again.
+    let expected = preset.clone();
+    fx.wait(move |ev| match ev {
+        CoreEvent::PresetsUpdated { presets, .. } => presets.contains(&expected).then_some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(fx.store.get_conversation(chat.id).unwrap(), chat);
+
+    let shown = ImportedSetupOffer::new(&context, Some(&preset));
+    fx.engine.send(accept(shown)).unwrap();
+    let accepted = fx
+        .wait(|ev| match ev {
+            CoreEvent::ConversationUpdated { conversation } => Some(conversation),
+            _ => None,
+        })
+        .await;
+    assert_eq!(accepted.preset_over_workspace(), Some(preset.id));
     fx.engine.shutdown();
 }

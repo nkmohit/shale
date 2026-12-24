@@ -32,7 +32,7 @@ pub(super) fn materialize_conversation(
                 report.push_warning("skipped empty Shale JSON conversation");
                 return None;
             }
-            Some(tree)
+            Some(*tree)
         }
         ParsedBody::Linear(raw_msgs) | ParsedBody::DelimitedLinear(raw_msgs) => {
             let visible: Vec<ParsedMessage> = raw_msgs

@@ -1021,6 +1021,44 @@ fn folder_settings_and_new_chat_in_folder(cx: &mut TestAppContext) {
         assert_eq!(input.read(cx).value().as_ref(), "Be formal.");
         window.click("folder-editor-save", cx);
         window.render_frame(cx);
+        // The dialog keeps the text until the engine has saved it.
+        let window_id = view.read(cx).state().window_id;
+        let finish =
+            |request_id, outcome, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                view.update(cx, |v, cx| {
+                    let event = CoreEvent::FolderSaveFinished {
+                        window_id,
+                        request_id,
+                        outcome,
+                    };
+                    v.apply_core_event(event, window, cx);
+                });
+                window.render_frame(cx);
+            };
+        finish(1, FolderSaveOutcome::Failed, window, cx);
+        assert!(window.try_find("shale-folder-editor").is_some());
+        assert_eq!(input.read(cx).value().as_ref(), "Be formal.");
+        assert_eq!(view.read(cx).state().folders[0].instructions, None);
+
+        window.click("folder-editor-save", cx);
+        let current = FolderSettings::new(Some("Be brief."), None);
+        let changed = FolderSaveOutcome::ChangedMeanwhile { current };
+        finish(2, changed, window, cx);
+        assert!(window.try_find("folder-editor-changed-elsewhere").is_some());
+        assert_eq!(input.read(cx).value().as_ref(), "Be formal.");
+        window.click("folder-editor-save", cx);
+        let mut folders = view.read(cx).state().folders.clone();
+        folders[0].instructions = Some("Be formal.".into());
+        folders[0].default_preset_id = Some(preset_id);
+        let conversations = view.read(cx).state().conversations.clone();
+        view.update(cx, |v, cx| {
+            let event = CoreEvent::ConversationsLoaded {
+                conversations,
+                folders,
+            };
+            v.apply_core_event(event, window, cx);
+        });
+        finish(3, FolderSaveOutcome::Saved, window, cx);
         assert!(window.try_find("shale-folder-editor").is_none());
 
         // The open chat was in the folder before, so it offers the new instructions.
@@ -1033,8 +1071,15 @@ fn folder_settings_and_new_chat_in_folder(cx: &mut TestAppContext) {
 
     let commands = commands.lock().unwrap();
     assert!(commands.iter().any(|c| matches!(c,
-        AppCommand::SaveFolderSetup { folder_id: id, instructions: Some(text), default_preset_id }
-            if *id == folder_id && text == "Be formal." && *default_preset_id == Some(preset_id)
+        AppCommand::SaveFolderSetup { request_id: 1, folder_id: id, loaded, settings, .. }
+            if *id == folder_id
+                && *loaded == FolderSettings::default()
+                && *settings == FolderSettings::new(Some("Be formal."), Some(preset_id))
+    )));
+    // The second save replaces the version that the dialog has named.
+    assert!(commands.iter().any(|c| matches!(c,
+        AppCommand::SaveFolderSetup { request_id: 3, loaded, .. }
+            if *loaded == FolderSettings::new(Some("Be brief."), None)
     )));
     assert!(commands.iter().any(|c| matches!(c,
         AppCommand::MoveConversationToFolder { conversation_id, folder_id: Some(id) }

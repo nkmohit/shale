@@ -65,8 +65,8 @@ pub use events::{
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use folder_setup::{
-    FolderContext, FolderSetup, InstructionLayers, PromptSource, ResolvedInstructions,
-    folder_setup, resolve_instructions,
+    FolderContext, FolderSaveOutcome, FolderSettings, FolderSetup, ImportedSetupOffer,
+    InstructionLayers, PromptSource, ResolvedInstructions, folder_setup, resolve_instructions,
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,

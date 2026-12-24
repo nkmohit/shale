@@ -3103,6 +3103,8 @@ impl ShaleUiState {
                 sort_conversation_summaries(&mut self.conversations);
                 self.bump_sidebar_generation();
             }
+            // Handled by the root view, which owns the text of the dialog.
+            CoreEvent::FolderSaveFinished { .. } => {}
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.prune_conversation_citations(conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);

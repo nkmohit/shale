@@ -84,7 +84,8 @@ pub(super) enum ParsedBody {
         nodes: Vec<ParsedGraphNode>,
         active_leaf_source_id: Option<String>,
     },
-    NativeTree(ConversationTree),
+    /// Boxed, because it is much larger than the other variants.
+    NativeTree(Box<ConversationTree>),
 }
 
 pub(super) struct ParsedMessage {

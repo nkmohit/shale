@@ -1091,6 +1091,17 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        if let CoreEvent::FolderSaveFinished {
+            window_id,
+            request_id,
+            outcome,
+        } = event
+        {
+            if window_id == self.state.window_id {
+                self.finish_folder_save(request_id, outcome, window, cx);
+            }
+            return;
+        }
         let mut effect = self.state.apply_engine_event(event);
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
@@ -6324,7 +6335,7 @@ impl Render for ShaleRootView {
             root = root.child(self.render_keyboard_cheatsheet(window, cx));
         }
 
-        if let Some(editor) = self.state.folder_ui.editor {
+        if let Some(editor) = self.state.folder_ui.editor.clone() {
             root = root.child(self.render_folder_editor(editor, cx));
         }
 

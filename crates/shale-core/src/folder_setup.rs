@@ -4,11 +4,78 @@
 //! them ([`FolderContext`]), taken when it starts in the folder or is moved into it.
 //! Editing or deleting the folder therefore never changes what an existing chat is told.
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::PresetId;
 use crate::preset::AssistantPreset;
 use crate::tree::{Conversation, Folder};
+
+/// What a folder gives to its chats, as shown and edited in the folder dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSettings {
+    pub instructions: Option<String>,
+    pub default_preset_id: Option<PresetId>,
+}
+
+impl FolderSettings {
+    /// Trims the instructions. Blank ones count as none.
+    #[must_use]
+    pub fn new(instructions: Option<&str>, default_preset_id: Option<PresetId>) -> Self {
+        Self {
+            instructions: non_blank(instructions).map(|text| text.trim().to_owned()),
+            default_preset_id,
+        }
+    }
+
+    #[must_use]
+    pub fn of(folder: &Folder) -> Self {
+        Self::new(folder.instructions.as_deref(), folder.default_preset_id)
+    }
+}
+
+/// How saving [`FolderSettings`] ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FolderSaveOutcome {
+    Saved,
+    /// Nothing was saved, because the folder no longer has the settings the dialog loaded.
+    ChangedMeanwhile {
+        current: FolderSettings,
+    },
+    /// Nothing was saved. A notification says why.
+    Failed,
+}
+
+/// What an imported chat offered when the user chose "Use them".
+///
+/// An export names its preset only by ID, so the ID stands for whatever preset has it
+/// here. That preset can be edited, deleted or created between the moment it was shown and
+/// the click. The fingerprint covers the text and the whole preset, so that nothing is
+/// accepted that the user was not shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportedSetupOffer {
+    pub preset_id: Option<PresetId>,
+    /// Only compared within one run of the app, never stored.
+    fingerprint: u64,
+}
+
+impl ImportedSetupOffer {
+    /// `preset` is the preset that has the ID named by `context` here, if there is one.
+    #[must_use]
+    pub fn new(context: &FolderContext, preset: Option<&AssistantPreset>) -> Self {
+        let mut hasher = DefaultHasher::new();
+        context.folder_name.hash(&mut hasher);
+        context.instructions.hash(&mut hasher);
+        // Parameters contain floats, which have no `Hash`.
+        let preset = preset.map(|preset| serde_json::json!(preset).to_string());
+        preset.hash(&mut hasher);
+        Self {
+            preset_id: context.preset_id,
+            fingerprint: hasher.finish(),
+        }
+    }
+}
 
 /// Copy of a folder's instructions and default preset, stored on a chat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +127,31 @@ impl Conversation {
         if let Some(preset_id) = self.folder_context.as_ref().and_then(|c| c.preset_id) {
             self.preset_id = Some(preset_id);
         }
+    }
+
+    /// Starts using the imported copy, if it still is what the user was shown. `preset` is
+    /// the preset that has the ID named by the copy. Returns `false` if anything differs.
+    ///
+    /// The file can name another preset for the chat itself, which the user was not shown,
+    /// so the one from the copy replaces it.
+    #[must_use]
+    pub fn accept_imported_setup(
+        &mut self,
+        shown: ImportedSetupOffer,
+        preset: Option<&AssistantPreset>,
+    ) -> bool {
+        let Some(context) = self.folder_context.as_mut().filter(|copy| copy.imported) else {
+            // Accepted or removed in another window, which this must not undo.
+            return true;
+        };
+        if ImportedSetupOffer::new(context, preset) != shown {
+            return false;
+        }
+        context.imported = false;
+        if context.preset_id.is_some() {
+            self.preset_id = context.preset_id;
+        }
+        true
     }
 
     /// The chat's copy of its folder's setup, unless it was imported and not accepted yet.
@@ -314,6 +406,39 @@ mod tests {
         // Dropping the copy also drops the preset that came with it.
         chat.join_folder(None);
         assert_eq!((chat.preset_id, chat.folder_context), (None, None));
+    }
+
+    #[test]
+    fn accepting_an_import_applies_only_what_was_shown() {
+        let local = preset("local");
+        let mut chat = Conversation::new("chat");
+        chat.join_folder(Some(&folder(Some("rules"), Some(local.id))));
+        chat.folder_context.as_mut().unwrap().imported = true;
+        // The file names another preset for the chat than the copy, which is what is shown.
+        chat.preset_id = Some(PresetId::new());
+        let shown = ImportedSetupOffer::new(chat.folder_context.as_ref().unwrap(), Some(&local));
+
+        let mut hosted = local.clone();
+        hosted.default_provider = Some(crate::provider::ProviderKind::OpenAi);
+        let mut other_text = chat.clone();
+        other_text.folder_context.as_mut().unwrap().instructions = Some("other".into());
+        for (chat, preset) in [
+            (&chat, Some(&hosted)),
+            (&chat, None),
+            (&other_text, Some(&local)),
+        ] {
+            let mut refused = chat.clone();
+            assert!(!refused.accept_imported_setup(shown, preset));
+            assert_eq!(&refused, chat);
+        }
+
+        assert!(chat.accept_imported_setup(shown, Some(&local)));
+        assert_eq!(chat.preset_over_workspace(), Some(local.id));
+        // A second click, for example in another window, keeps a preset picked since.
+        chat.preset_id = Some(hosted.id);
+        let accepted = chat.clone();
+        assert!(chat.accept_imported_setup(shown, None));
+        assert_eq!(chat, accepted);
     }
 
     #[test]

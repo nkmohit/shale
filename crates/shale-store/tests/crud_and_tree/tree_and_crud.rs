@@ -510,8 +510,16 @@ fn folder_setup_is_copied_on_move_and_survives_folder_changes() {
     let mut folder = Folder::new("Client X", 0);
     folder.instructions = Some("Be brief.".into());
     store.create_folder(&folder).unwrap();
+    let initial = FolderSettings::of(&folder);
     store
-        .set_folder_setup(folder.id, Some("  Be formal.\n"), Some(preset_id))
+        .set_folder_setup(
+            folder.id,
+            &initial,
+            &FolderSettings {
+                instructions: Some("  Be formal.\n".into()),
+                default_preset_id: Some(preset_id),
+            },
+        )
         .unwrap();
     let saved = store.list_folders().unwrap().remove(0);
     assert_eq!(saved.instructions.as_deref(), Some("Be formal."));
@@ -524,11 +532,20 @@ fn folder_setup_is_copied_on_move_and_survives_folder_changes() {
         .unwrap();
     let moved = store.get_conversation(chat.id).unwrap();
     assert_eq!(moved.preset_id, Some(preset_id));
-    let copy = moved.folder_context.clone().unwrap();
+    let copy = moved.folder_context.unwrap();
     assert_eq!(copy.folder_name, "Client X");
     assert_eq!(copy.instructions.as_deref(), Some("Be formal."));
 
-    store.set_folder_setup(folder.id, Some(" "), None).unwrap();
+    // A window that still shows the first text must not overwrite the second one.
+    let other = FolderSettings::new(Some("Be kind."), None);
+    let refused = store.set_folder_setup(folder.id, &initial, &other).unwrap();
+    let loaded = FolderSettings::of(&saved);
+    assert_eq!(refused.as_ref(), Some(&loaded));
+    assert_eq!(store.list_folders().unwrap()[0], saved);
+
+    let blank = FolderSettings::new(Some(" "), None);
+    let refused = store.set_folder_setup(folder.id, &loaded, &blank).unwrap();
+    assert_eq!(refused, None);
     assert_eq!(store.list_folders().unwrap()[0].instructions, None);
     store.delete_folder(folder.id).unwrap();
     let kept = store.load_tree(chat.id).unwrap().conversation().clone();

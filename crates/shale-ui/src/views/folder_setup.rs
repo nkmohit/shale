@@ -3,17 +3,21 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
-use shale_core::{AppCommand, FolderId, NotificationLevel, PresetId};
+use shale_core::{
+    AppCommand, FolderId, FolderSaveOutcome, FolderSettings, NotificationLevel, PresetId,
+};
 
 use crate::folder_setup::{FolderEditor, FolderSetupAction};
 use crate::state::PendingSend;
 use crate::theme::{ShalePalette, popover_shadow, text_tooltip};
 use crate::views::{ShaleRootView, keyed_focus_handle};
+
+type ButtonClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 impl ShaleRootView {
     /// Returns the instructions [`TextareaState`] of the folder settings dialog.
@@ -83,6 +87,9 @@ impl ShaleRootView {
         self.state.folder_ui.editor = Some(FolderEditor {
             folder_id,
             default_preset_id: folder.default_preset_id,
+            loaded: FolderSettings::of(folder),
+            saving: None,
+            changed_elsewhere: false,
             confirms_discard: false,
         });
         let instructions = folder.instructions.clone().unwrap_or_default();
@@ -99,22 +106,25 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// The settings as they are in the open dialog.
+    fn edited_folder_settings(&self, cx: &App) -> Option<FolderSettings> {
+        let editor = self.state.folder_ui.editor.as_ref()?;
+        let text = self.folder_instructions_input.read(cx).value();
+        Some(FolderSettings::new(Some(&text), editor.default_preset_id))
+    }
+
     /// Handles Escape: closes the dialog if nothing would be lost, and asks otherwise. A
     /// second Escape returns to the dialog.
     pub(crate) fn dismiss_folder_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.state.folder_ui.editor else {
+        let edited = self.edited_folder_settings(cx);
+        let Some(editor) = &self.state.folder_ui.editor else {
             return;
         };
-        let text = self.folder_instructions_input.read(cx).value();
-        let folder = self.state.folders.iter().find(|f| f.id == editor.folder_id);
-        let is_changed = folder.is_some_and(|folder| {
-            folder.default_preset_id != editor.default_preset_id
-                || folder.instructions.as_deref().unwrap_or_default().trim() != text.trim()
-        });
-        if is_changed {
-            self.set_discard_question(!editor.confirms_discard, window, cx);
-        } else {
+        let ask = !editor.confirms_discard;
+        if edited.as_ref() == Some(&editor.loaded) {
             self.close_folder_editor(window, cx);
+        } else {
+            self.set_discard_question(ask, window, cx);
         }
     }
 
@@ -129,23 +139,81 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    fn save_folder_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.state.folder_ui.editor else {
+    /// Asks the engine to save the dialog, which stays open until the engine has done so.
+    fn save_folder_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(settings) = self.edited_folder_settings(cx) else {
             return;
         };
-        let text = self.folder_instructions_input.read(cx).value();
-        let instructions = Some(text.trim().to_owned()).filter(|text| !text.is_empty());
-        let folders = &mut self.state.folders;
-        if let Some(folder) = folders.iter_mut().find(|f| f.id == editor.folder_id) {
-            folder.instructions.clone_from(&instructions);
-            folder.default_preset_id = editor.default_preset_id;
-        }
-        self.emit_command(AppCommand::SaveFolderSetup {
+        let window_id = self.state.window_id;
+        let folder_ui = &mut self.state.folder_ui;
+        let Some(editor) = folder_ui.editor.as_mut().filter(|e| e.saving.is_none()) else {
+            return;
+        };
+        folder_ui.last_save_request += 1;
+        let request_id = folder_ui.last_save_request;
+        editor.saving = Some((request_id, settings.clone()));
+        editor.confirms_discard = false;
+        let command = AppCommand::SaveFolderSetup {
+            window_id,
+            request_id,
             folder_id: editor.folder_id,
-            instructions,
-            default_preset_id: editor.default_preset_id,
+            loaded: editor.loaded.clone(),
+            settings,
+        };
+        self.emit_command(command);
+        cx.notify();
+    }
+
+    /// Closes the dialog if its save succeeded. Otherwise the text stays in the dialog.
+    pub(crate) fn finish_folder_save(
+        &mut self,
+        request_id: u64,
+        outcome: FolderSaveOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edited = self.edited_folder_settings(cx);
+        let Some(editor) = &mut self.state.folder_ui.editor else {
+            return;
+        };
+        // The dialog may have been closed and opened again since.
+        let Some((_, saved)) = editor.saving.take_if(|(id, _)| *id == request_id) else {
+            return;
+        };
+        match outcome {
+            FolderSaveOutcome::Saved => {
+                let is_current = edited.as_ref() == Some(&saved);
+                editor.loaded = saved;
+                editor.changed_elsewhere = false;
+                // What was typed during the save is not saved yet.
+                if is_current {
+                    self.close_folder_editor(window, cx);
+                }
+            }
+            FolderSaveOutcome::ChangedMeanwhile { current } => {
+                editor.loaded = current;
+                editor.changed_elsewhere = true;
+            }
+            // The engine has sent a notification with the reason.
+            FolderSaveOutcome::Failed => {}
+        }
+        cx.notify();
+    }
+
+    /// Replaces the edits by the settings that another window has saved.
+    fn load_other_folder_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.state.folder_ui.editor else {
+            return;
+        };
+        editor.default_preset_id = editor.loaded.default_preset_id;
+        editor.changed_elsewhere = false;
+        editor.confirms_discard = false;
+        let instructions = editor.loaded.instructions.clone().unwrap_or_default();
+        self.folder_instructions_input.update(cx, |input, cx| {
+            input.set_value(instructions, window, cx);
+            input.focus(window, cx);
         });
-        self.close_folder_editor(window, cx);
+        cx.notify();
     }
 
     /// Takes over the current setup of the folder the open chat is in. If that folder is
@@ -175,9 +243,12 @@ impl ShaleRootView {
             FolderSetupAction::UseCurrent
             | FolderSetupAction::UseFolder
             | FolderSetupAction::Drop => self.refresh_folder_setup(cx),
-            FolderSetupAction::AcceptImported => {
+            FolderSetupAction::AcceptImported(shown) => {
                 if let Some(conversation_id) = chat_id {
-                    self.emit_command(AppCommand::AcceptImportedFolderSetup { conversation_id });
+                    self.emit_command(AppCommand::AcceptImportedFolderSetup {
+                        conversation_id,
+                        shown,
+                    });
                 }
             }
             FolderSetupAction::ChoosePreset => {
@@ -245,11 +316,10 @@ impl ShaleRootView {
             .tooltip(text_tooltip(text.clone()))
             .child(Icon::new(IconName::Folder).xsmall().flex_shrink_0())
             .child(
-                // The reason why nothing is sent must be readable in full.
                 div()
                     .min_w_0()
                     .flex_1()
-                    .when(!setup.blocks_sending, |text| text.truncate())
+                    .when(!setup.shows_full_text, |text| text.truncate())
                     .child(text),
             );
         for (idx, (action, label)) in setup.actions.into_iter().enumerate() {
@@ -275,6 +345,11 @@ impl ShaleRootView {
                 button = button.tooltip(
                     "Uses the folder's current instructions and preset from the next reply on. \
                      This also replaces a preset you picked in this chat.",
+                );
+            } else if matches!(action, FolderSetupAction::AcceptImported(_)) {
+                button = button.tooltip(
+                    "Uses what this line names from the next reply on. The Inspector shows the \
+                     text of the instructions.",
                 );
             }
             line = line.child(button);
@@ -467,6 +542,31 @@ impl ShaleRootView {
                                 ),
                         )
                     })
+                    .when(editor.changed_elsewhere, |card| {
+                        let text = "Not saved: another window changed this folder while you were \
+                                    editing. \"Replace\" overwrites its version with yours. \
+                                    \"Load other version\" discards your changes.";
+                        card.child(
+                            h_flex()
+                                .id("folder-editor-changed-elsewhere")
+                                .test_support()
+                                .aria_label(text)
+                                .gap(px(6.))
+                                .items_center()
+                                .text_size(px(12.))
+                                .text_color(p.foreground)
+                                .child(div().flex_1().min_w_0().child(text))
+                                .child(
+                                    Button::new("folder-editor-load-other")
+                                        .outline()
+                                        .small()
+                                        .label("Load other version")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.load_other_folder_settings(window, cx);
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
                         h_flex()
                             .justify_end()
@@ -484,9 +584,14 @@ impl ShaleRootView {
                                 Button::new("folder-editor-save")
                                     .primary()
                                     .small()
-                                    .label("Save")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_folder_editor(window, cx);
+                                    .label(if editor.changed_elsewhere {
+                                        "Replace"
+                                    } else {
+                                        "Save"
+                                    })
+                                    .disabled(editor.saving.is_some())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_folder_editor(cx);
                                     })),
                             ),
                     ),
@@ -504,38 +609,34 @@ pub(crate) fn render_folder_row_buttons(
     cx: &mut App,
 ) -> [AnyElement; 2] {
     let p = ShalePalette::from_app(cx);
-    let mut button =
-        |action: &str,
-         label: String,
-         icon: IconName,
-         on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
-            let id = SharedString::from(format!("sidebar-folder-{action}-{f_idx}"));
-            // Keyed by folder, so focus does not jump to another folder when the order changes.
-            let focus_id = SharedString::from(format!("focus-sidebar-folder-{action}-{folder_id}"));
-            let focus = keyed_focus_handle(focus_id, window, cx);
-            div()
-                .id(id)
-                .test_support()
-                .aria_label(label.clone())
-                .tooltip(text_tooltip(label))
-                .track_focus(&focus)
-                .tab_index(0)
-                .tab_stop(true)
-                .cursor_pointer()
-                .w(px(16.))
-                .h(px(16.))
-                .rounded(px(4.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .opacity(0.0)
-                .group_hover(group.clone(), |s| s.opacity(1.0))
-                .hover(|s| s.bg(p.elevated))
-                .focus_visible(|s| s.opacity(1.0).border_1().border_color(p.primary))
-                .on_click(on_click)
-                .child(Icon::new(icon).xsmall().text_color(p.muted_foreground))
-                .into_any_element()
-        };
+    let mut button = |action: &str, label: String, icon: IconName, on_click: ButtonClickHandler| {
+        let id = SharedString::from(format!("sidebar-folder-{action}-{f_idx}"));
+        // Keyed by folder, so focus does not jump to another folder when the order changes.
+        let focus_id = SharedString::from(format!("focus-sidebar-folder-{action}-{folder_id}"));
+        let focus = keyed_focus_handle(focus_id, window, cx);
+        div()
+            .id(id)
+            .test_support()
+            .aria_label(label.clone())
+            .tooltip(text_tooltip(label))
+            .track_focus(&focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .cursor_pointer()
+            .w(px(16.))
+            .h(px(16.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.0)
+            .group_hover(group.clone(), |s| s.opacity(1.0))
+            .hover(|s| s.bg(p.elevated))
+            .focus_visible(|s| s.opacity(1.0).border_1().border_color(p.primary))
+            .on_click(on_click)
+            .child(Icon::new(icon).xsmall().text_color(p.muted_foreground))
+            .into_any_element()
+    };
     let (view_new, view_edit) = (view.clone(), view.clone());
     [
         button(

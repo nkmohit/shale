@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
+use crate::folder_setup::{FolderSaveOutcome, FolderSettings, ImportedSetupOffer};
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
@@ -673,11 +674,16 @@ pub enum AppCommand {
     RenameFolder { folder_id: FolderId, name: String },
     /// Saves the instructions and default preset that a folder gives to its chats.
     ///
-    /// Chats already in the folder keep the copy they have.
+    /// Chats already in the folder keep the copy they have. Nothing is saved if the folder
+    /// no longer has the settings in `loaded`, so that windows do not overwrite each other.
+    /// Always answered by [`CoreEvent::FolderSaveFinished`].
     SaveFolderSetup {
+        window_id: WindowId,
+        request_id: u64,
         folder_id: FolderId,
-        instructions: Option<String>,
-        default_preset_id: Option<PresetId>,
+        /// The settings from which the user started editing.
+        loaded: FolderSettings,
+        settings: FolderSettings,
     },
     /// Deletes a sidebar folder, leaving its conversations unfiled. They keep the
     /// instructions and preset they had from it.
@@ -692,7 +698,12 @@ pub enum AppCommand {
         folder_id: Option<FolderId>,
     },
     /// Starts using the folder instructions and preset that came with an imported chat.
-    AcceptImportedFolderSetup { conversation_id: ConversationId },
+    ///
+    /// Refused if they no longer are what the user was `shown`.
+    AcceptImportedFolderSetup {
+        conversation_id: ConversationId,
+        shown: ImportedSetupOffer,
+    },
     /// Records the preset the user picked for a chat in place of its folder's preset, or
     /// `None` if the chat should go on without one.
     SetConversationPreset {
@@ -902,6 +913,13 @@ pub enum CoreEvent {
     /// [`CoreEvent::ConversationsLoaded`] after single-conversation mutations
     /// or completed turns.
     ConversationSummaryUpdated { summary: ConversationSummary },
+    /// Answers [`AppCommand::SaveFolderSetup`]. If the settings were saved, the new folder
+    /// list was sent before.
+    FolderSaveFinished {
+        window_id: WindowId,
+        request_id: u64,
+        outcome: FolderSaveOutcome,
+    },
     /// A conversation was removed from storage.
     ConversationDeleted { conversation_id: ConversationId },
     /// A new message node was inserted into the active or background conversation.

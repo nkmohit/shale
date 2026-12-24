@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
-    Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId, Message,
-    MessageId, PresetId, ProviderKind, TokenUsage,
+    Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId,
+    ImportedSetupOffer, Message, MessageId, PresetId, ProviderKind, TokenUsage,
 };
 
 use crate::db::Store;
@@ -12,6 +12,7 @@ use crate::error::{StoreError, StoreResult};
 
 use super::folders::load_folder;
 use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_tx};
+use super::presets::find_preset;
 use super::{
     enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, parse_opt_json, to_micros,
     validate_message_in_conversation, validate_parent_in_conversation,
@@ -321,18 +322,31 @@ impl Store {
         })
     }
 
-    /// Lets a conversation use the folder setup it was imported with.
-    pub fn accept_imported_folder_setup(&self, id: ConversationId) -> StoreResult<()> {
+    /// Lets a conversation use the folder setup it was imported with. Returns `false`, and
+    /// changes nothing, if that setup or its preset is no longer what the user was `shown`.
+    pub fn accept_imported_folder_setup(
+        &self,
+        id: ConversationId,
+        shown: ImportedSetupOffer,
+    ) -> StoreResult<bool> {
         self.with_tx(|tx| {
             let mut conversation = load_conversation(tx, id)?;
-            if let Some(context) = &mut conversation.folder_context {
-                context.imported = false;
+            let context = conversation.folder_context.as_ref();
+            let preset_id = context.and_then(|context| context.preset_id);
+            let preset = preset_id.map(|id| find_preset(tx, id)).transpose()?;
+            if !conversation.accept_imported_setup(shown, preset.flatten().as_ref()) {
+                return Ok(false);
             }
             let n = tx.execute(
-                "UPDATE conversations SET folder_context_json = ?2 WHERE id = ?1",
-                params![id.to_string(), folder_context_json(&conversation)?],
+                "UPDATE conversations SET preset_id = ?2, folder_context_json = ?3 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    conversation.preset_id.map(|p| p.to_string()),
+                    folder_context_json(&conversation)?,
+                ],
             )?;
-            expect_one(n, "conversation", id)
+            expect_one(n, "conversation", id)?;
+            Ok(true)
         })
     }
 

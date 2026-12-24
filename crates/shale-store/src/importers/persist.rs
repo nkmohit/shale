@@ -12,6 +12,16 @@ use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message
 use super::common::{derive_uuid, format_namespace};
 use super::types::{ImportReport, ImportSourceFormat};
 
+/// Quotes a title or name from an imported file, cut so that a warning stays readable.
+fn quoted_title(full_title: &str) -> String {
+    const MAX_TITLE_CHARS: usize = 60;
+    let mut title: String = full_title.chars().take(MAX_TITLE_CHARS).collect();
+    if full_title.chars().nth(MAX_TITLE_CHARS).is_some() {
+        title.push('…');
+    }
+    format!("\"{title}\"")
+}
+
 pub(super) fn persist_tree_tx(
     tx: &rusqlite::Transaction<'_>,
     format: ImportSourceFormat,
@@ -79,9 +89,10 @@ pub(super) fn persist_tree_tx(
             _ => "a preset",
         };
         report.push_warning(format!(
-            "The chat \"{}\" came with {parts} from folder \"{}\". Shale does not use them \
-             until you open the chat and choose \"Use them\".",
-            conv.title, context.folder_name
+            "The chat {} came with {parts} from folder {}. Shale does not use them until you \
+             open the chat and choose \"Use them\".",
+            quoted_title(&conv.title),
+            quoted_title(&context.folder_name)
         ));
     }
 
