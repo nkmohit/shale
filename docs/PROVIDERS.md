@@ -181,7 +181,7 @@ ollama serve
 - **Keep model loaded**: On the same card, choose how long a model stays in memory after a reply: the server's default (normally 5 minutes), 10 minutes, 1 hour, forever, or **Unload after reply**. The last one waits for tool calls and the automatic title. It unloads only models that were not in memory before Shale used them. A model that was already loaded stays loaded, also if Shale loaded it before you chose this setting, and Shale says so once. If another program starts to use a model that Shale loaded, it is unloaded all the same. The embeddings model of the knowledge base is not affected.
 - **Unload now**: **Unload all models now** on the card frees everything that the server has loaded, including models that other programs use. **Unload Model** in the command palette frees only the active model. Running replies finish first.
 - **Cloud models** (`:cloud`, `-cloud`) and a card for the hosted service (`https://ollama.com`) always run at their full context and use none of your memory, so none of these settings apply to them.
-- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to offline Ollama mode.
+- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to a local Ollama model. Web search, `@url`, and MCP servers can still go online.
 
 ### LM Studio (`:1234`)
 
@@ -245,7 +245,7 @@ Shale separates provider metadata from secrets at the type-system level:
    - **Windows**: Windows Credential Manager. One credential holds at most 1,280 UTF-16 units, so a longer secret is split: the account entry holds a manifest, and the parts are in `<account>#shale-split-<slot>-<index>` entries. Deleting the secret in Shale removes all of them, also if some parts were already removed by hand.
    - **Linux**: D-Bus Secret Service (GNOME Keyring or KWallet). A Secret Service daemon must be running on the session bus.
    - **Headless / no Secret Service / tests**: `MemorySecretStore` (volatile in-memory). Keys are never written to disk and are discarded when the process exits.
-   - **Slow or locked keychain**: Shale waits 3 seconds for the keychain at startup, then uses session-only memory so the app stays usable. If the keychain answers later (for example after you unlock it), Shale switches to it, saves the keys entered in the meantime, applies the removals, and reloads provider and MCP credentials. It lists any change the keychain rejects. Press **Save** on that provider or MCP server again to retry; a secret field can stay blank.
+   - **Slow or locked keychain**: Shale waits 3 seconds for the keychain at startup, then uses session-only memory so the app stays usable. If the keychain answers later (for example after you unlock it), Shale switches to it, saves the keys entered in the meantime (they replace what is stored there), applies the removals, and reloads provider and MCP credentials. It lists any change the keychain rejects. To retry a rejected key, press **Save** on that provider or MCP server again; a secret field can stay blank. A secret whose removal was rejected stays in the keychain under service `shale` and the listed account name, where you can delete it with your system's keychain app.
 3. **Hardened in-memory representation (`SecretKey`)**:
    - `Debug` and `Display` always output `"[REDACTED]"`.
    - `Serialize` and `Deserialize` are intentionally not implemented.

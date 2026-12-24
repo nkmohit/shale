@@ -26,7 +26,7 @@ on:
         required: false
         default: "60"
       target:
-        description: "Specific fuzz target name, or 'all' to run all 9 targets"
+        description: "Specific fuzz target name, or 'all' to run all 10 targets"
         type: string
         required: false
         default: "all"

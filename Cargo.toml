@@ -48,6 +48,9 @@ async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
 bytes = "1"
 url = "2"
+encoding_rs = "0.8"
+# HTML named-entity table only; same version that gpui-kit already pulls in via html5ever
+markup5ever = "0.12"
 axum = "0.8"
 
 # Persistence & OS secret storage
@@ -57,7 +60,8 @@ dirs = "7"
 
 # Core data, serialization, errors & observability
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Without `float_roundtrip`, a stored number can come back with a different last digit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
@@ -86,4 +90,5 @@ lto = "fat"
 strip = "symbols"
 codegen-units = 1
 opt-level = 3
-panic = "abort"
+# Engine tasks recover from panics, so release builds must unwind like debug ones.
+panic = "unwind"

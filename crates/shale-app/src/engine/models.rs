@@ -17,8 +17,7 @@ pub(super) fn initial_model_catalog_map() -> HashMap<ProviderKind, Vec<ModelInfo
     let mut map: HashMap<ProviderKind, Vec<ModelInfo>> = HashMap::new();
     for mut model in builtin_model_catalog() {
         if has_served_context(model.provider_kind) {
-            // The built-in entry names the largest context. Until the server answers,
-            // requests run with the default size.
+            // The built-in entry names the largest context, which no server uses unasked.
             model.context_window = shale_core::DEFAULT_LOCAL_CONTEXT_TOKENS;
         }
         map.entry(model.provider_kind).or_default().push(model);
@@ -294,6 +293,37 @@ impl EngineState {
             .lock()
             .ok()
             .and_then(|map| find_window(map.get(&provider)?))
+    }
+
+    /// Whether the catalog says `model_id` accepts tools, or `None` when the
+    /// model is not listed.
+    pub(super) fn cached_supports_tools(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<bool> {
+        let find_flag = |models: &[ModelInfo]| -> Option<bool> {
+            let bare = model_id.rsplit_once('/').map_or(model_id, |(_, tail)| tail);
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .or_else(|| models.iter().find(|m| m.id == bare))
+                .map(|m| m.supports_tools)
+        };
+        if let Some(pid) = provider_id
+            && let Some(flag) = self
+                .model_catalog_by_provider
+                .lock()
+                .ok()
+                .and_then(|map| find_flag(map.get(&pid)?))
+        {
+            return Some(flag);
+        }
+        self.model_catalog
+            .lock()
+            .ok()
+            .and_then(|map| find_flag(map.get(&provider)?))
     }
 
     pub(super) async fn emit_providers_updated(self: &Arc<Self>) {
