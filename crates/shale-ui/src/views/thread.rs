@@ -107,6 +107,7 @@ impl ShaleRootView {
         .with_row_style(row_style)
         .with_list_style(list_style);
 
+        let (composer, floating) = self.render_composer(window, cx);
         v_flex()
             .id("shale-thread-pane")
             .test_support()
@@ -137,9 +138,10 @@ impl ShaleRootView {
                     .child(scroller)
                     .when(self.state.in_chat_find_open, |this| {
                         this.child(self.render_in_chat_find_bar(window, cx))
-                    }),
+                    })
+                    .children(floating),
             )
-            .child(self.render_composer(window, cx))
+            .child(composer)
             .into_any_element()
     }
 

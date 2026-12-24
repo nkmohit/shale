@@ -444,3 +444,516 @@ fn zoom_change_measures_messages_again_and_keeps_the_same_message_in_view(cx: &m
     let (_, progress) = reading_place(cx, "zoom from preferences");
     assert!((progress - 0.75).abs() < 0.03, "preferences: {progress}");
 }
+
+/// Every zoom step that the shortcuts and the Settings buttons can reach.
+const ZOOM_STEPS: [f32; 12] = [
+    0.85, 0.90, 0.95, 1.0, 1.05, 1.10, 1.15, 1.20, 1.25, 1.30, 1.35, 1.40,
+];
+
+/// Lists every observed element below `scope` that reaches past the window or past an observed
+/// element around it, on any side. Content of a vertically scrolling area may be above or below
+/// that area, so for it only the sides count from there on.
+fn elements_cut_off_below(
+    window: &gpui_kit::Window,
+    scope: &'static str,
+    scrolling: &[&'static str],
+) -> Vec<String> {
+    let scope = gpui_kit::ElementId::from(scope);
+    let scrolling: Vec<_> = scrolling
+        .iter()
+        .map(|id| gpui_kit::ElementId::from(*id))
+        .collect();
+    let elements = window.elements();
+    let bounds_by_path: std::collections::HashMap<_, _> = elements
+        .iter()
+        .map(|element| (element.path(), element.bounds()))
+        .collect();
+    let window_area = gpui_kit::Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+    let slack = px(0.5);
+
+    let mut cut_off = Vec::new();
+    for element in &elements {
+        let path = element.path();
+        let bounds = element.bounds();
+        if !path.contains(&scope) || bounds.size.width == px(0.) || bounds.size.height == px(0.) {
+            continue;
+        }
+        let mut check_height = true;
+        // From the nearest container outwards. The last one is the window.
+        for end in (0..path.len()).rev() {
+            if let Some(id) = path.get(end) {
+                // The kit names the inner part of its own scrolling containers "area".
+                let kit_scroll_area = matches!(
+                    id,
+                    gpui_kit::ElementId::NamedChild(_, name) if name.as_ref() == "area"
+                );
+                if end + 1 < path.len() && (kit_scroll_area || scrolling.contains(id)) {
+                    check_height = false;
+                }
+            }
+            let (name, area) = if end == 0 {
+                ("window".to_owned(), window_area)
+            } else if let Some(area) = bounds_by_path.get(&path[..end]) {
+                (format!("{:?}", path[end - 1]), *area)
+            } else {
+                continue;
+            };
+            let scrolls = end > 0 && scrolling.contains(&path[end - 1]);
+            let sides =
+                bounds.left() < area.left() - slack || bounds.right() > area.right() + slack;
+            let ends = check_height
+                && !scrolls
+                && (bounds.top() < area.top() - slack || bounds.bottom() > area.bottom() + slack);
+            if sides || ends {
+                cut_off.push(format!(
+                    "{:?} x {:?}..{:?} y {:?}..{:?} leaves {name} x {:?}..{:?} y {:?}..{:?}",
+                    path.last(),
+                    bounds.left(),
+                    bounds.right(),
+                    bounds.top(),
+                    bounds.bottom(),
+                    area.left(),
+                    area.right(),
+                    area.top(),
+                    area.bottom(),
+                ));
+                break;
+            }
+        }
+    }
+    cut_off
+}
+
+/// Checks that `row` is completely inside the visible part of the scrolling list around it.
+fn outside_list_problem(
+    window: &gpui_kit::Window,
+    list: &'static str,
+    row: &str,
+) -> Option<String> {
+    let area = window.find(list).bounds();
+    let Some(row_element) = window.try_find(gpui_kit::SharedString::from(row.to_owned())) else {
+        return Some(format!("{row} is not shown"));
+    };
+    let bounds = row_element.bounds();
+    (bounds.top() < area.top() - px(0.5) || bounds.bottom() > area.bottom() + px(0.5)).then(|| {
+        format!(
+            "{row} y {:?}..{:?} is outside {list} y {:?}..{:?}",
+            bounds.top(),
+            bounds.bottom(),
+            area.top(),
+            area.bottom()
+        )
+    })
+}
+
+/// A chat with everything around the composer that can be opened or removed: attachments, a
+/// knowledge folder, a page that is being fetched, and nine rows for the `@file` menu.
+fn crowded_chat_state() -> shale_ui::ShaleUiState {
+    let mut state = chat_with_metadata_state();
+    // Panes open at once, so the column has its final width when it is measured.
+    state.reduced_motion = true;
+    let tree = state.active_tree.as_mut().expect("chat");
+    let msg_id = tree.conversation().active_leaf.expect("message");
+    let msg = tree.get_mut(msg_id).expect("message");
+    msg.content = "Waiting for approval.\n\n```rust\nfn main() {}\n```".into();
+
+    let snippet = "let measured = layout(&column);\n".repeat(12);
+    state.composer_attachments = vec![shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: "shale_architecture_overview_for_reviewers.md".into(),
+        mime_type: "text/markdown".into(),
+        kind: shale_core::AttachmentKind::TextSnippet,
+        size_bytes: 14_540,
+        path: None,
+        data_base64: Some(shale_core::encode_base64(snippet.as_bytes())),
+    }];
+    state.knowledge_folders = vec![shale_ui::KnowledgeFolder {
+        id: "docs".into(),
+        name: "engineering-handbook-and-decisions".into(),
+        path: "docs".into(),
+        indexed_files: 1_240,
+        chunk_count: 9_000,
+        enabled: true,
+    }];
+    let files = (0..9)
+        .map(|ix| shale_core::IndexedFileEntry {
+            folder_id: "docs".into(),
+            folder_name: "engineering-handbook-and-decisions".into(),
+            relative_path: format!("decisions/layout/font-zoom-and-side-panes-{ix}.md"),
+            absolute_path: format!("docs/{ix}.md"),
+            size_bytes: 14_540,
+        })
+        .collect();
+    let _ = state.apply_core_event(CoreEvent::IndexedFilesLoaded { files });
+    state
+}
+
+/// What is open over the chat, or inside the composer, while the layout is checked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ChatSurface {
+    FindBarAndChips,
+    SlashMenu,
+    MentionMenu,
+    ContextBudget,
+    AttachmentPreview,
+    EditAndBudgetBanners,
+    PromptVariables,
+    LongDraftWithPreview,
+}
+
+impl ChatSurface {
+    const ALL: [Self; 8] = [
+        Self::FindBarAndChips,
+        Self::SlashMenu,
+        Self::MentionMenu,
+        Self::ContextBudget,
+        Self::AttachmentPreview,
+        Self::EditAndBudgetBanners,
+        Self::PromptVariables,
+        Self::LongDraftWithPreview,
+    ];
+
+    /// Controls that must be on screen, so that a surface that did not open cannot pass.
+    fn required(self) -> &'static [&'static str] {
+        match self {
+            Self::FindBarAndChips => &["shale-in-chat-find", "in-chat-find-close", "remove-att-0"],
+            Self::SlashMenu => &["shale-slash-menu", "slash-cmd-0"],
+            Self::MentionMenu => &["shale-mention-menu", "mention-item-0", "mention-item-8"],
+            Self::ContextBudget => &["context-budget-popover", "popover-compact-branch-btn"],
+            Self::AttachmentPreview => &["composer-att-preview-close", "expand-att-0"],
+            Self::EditAndBudgetBanners => &[
+                "cancel-edit-branch",
+                "composer-over-budget-confirm",
+                "composer-over-budget-cancel",
+            ],
+            Self::PromptVariables => &[
+                "shale-prompt-var-bar",
+                "prompt-var-insert-btn",
+                "prompt-var-cancel-btn",
+            ],
+            Self::LongDraftWithPreview => &["composer-att-preview", "remove-att-0"],
+        }
+    }
+
+    fn show(
+        self,
+        view: &Entity<ShaleRootView>,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        let draft = match self {
+            Self::SlashMenu => "/".to_owned(),
+            Self::PromptVariables => "/rev".to_owned(),
+            Self::LongDraftWithPreview => "One more line of the question\n".repeat(12),
+            _ => "Summarize the file before you change it".to_owned(),
+        };
+        view.update(cx, |v, cx| {
+            v.composer_input().clone().update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.set_value(draft, window, cx);
+            });
+            let attachment_id = v.state.composer_attachments[0].id;
+            let message_id = v
+                .state
+                .active_tree
+                .as_ref()
+                .and_then(|tree| tree.conversation().active_leaf);
+            let state = v.state_mut();
+            state.in_chat_find_open = self == Self::FindBarAndChips;
+            state.slash_menu_open = matches!(self, Self::SlashMenu | Self::PromptVariables);
+            state.mention_menu_open = self == Self::MentionMenu;
+            state.mention_trigger = (self == Self::MentionMenu)
+                .then(|| shale_core::parse_mention_trigger("@file", 5))
+                .flatten();
+            state.context_budget_popover_open = self == Self::ContextBudget;
+            state.preview_attachment_id =
+                matches!(self, Self::AttachmentPreview | Self::LongDraftWithPreview)
+                    .then_some(attachment_id);
+            state.editing_message_id = message_id.filter(|_| self == Self::EditAndBudgetBanners);
+            state.pending_over_budget_confirm = self == Self::EditAndBudgetBanners;
+            state.pending_url_fetches = if self == Self::FindBarAndChips {
+                vec!["https://docs.example.com/guides/layout/zoom".into()]
+            } else {
+                Vec::new()
+            };
+            cx.notify();
+        });
+        window.render_frame(cx);
+        if self == Self::PromptVariables {
+            // Accepts `/review`, whose template has a variable to fill in.
+            window.press("tab", cx);
+        }
+    }
+
+    /// Selects the first or last row of an open menu. Returns its list and the row.
+    fn select_row(
+        self,
+        last: bool,
+        view: &Entity<ShaleRootView>,
+        cx: &mut gpui_kit::App,
+    ) -> Option<(&'static str, String)> {
+        view.update(cx, |v, _| match self {
+            Self::SlashMenu => {
+                let count = v.state.filtered_slash_menu_items("/").len();
+                let ix = if last { count - 1 } else { 0 };
+                v.state.slash_menu_selected = ix;
+                Some(("slash-menu-list", format!("slash-cmd-{ix}")))
+            }
+            Self::MentionMenu => {
+                let count = v.state.mention_entries().len();
+                let ix = if last { count - 1 } else { 0 };
+                v.state.mention_selected = ix;
+                Some(("mention-menu-list", format!("mention-item-{ix}")))
+            }
+            _ => None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SidePane {
+    None,
+    Inspector,
+    Artifact,
+}
+
+/// Checks all chat surfaces at one window size, at every zoom step and beside every side pane.
+fn check_chat_surfaces(cx: &mut TestAppContext, width: f32, height: f32) {
+    let (handle, view, _captured) =
+        mount_window_with_size(cx, crowded_chat_state(), size(px(width), px(height)));
+    // Collected over all states, so that one run shows every problem.
+    let mut problems: Vec<String> = Vec::new();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let mut check = |surface: ChatSurface,
+                         column_id: &'static str,
+                         label: &str,
+                         window: &mut gpui_kit::Window,
+                         cx: &mut gpui_kit::App| {
+            for last in [false, true] {
+                let row = surface.select_row(last, &view, cx);
+                if last && row.is_none() {
+                    break;
+                }
+                window.render_frame(cx);
+                // A new size of the menu list, or of the growing text field, shows one frame later.
+                let settles_later = matches!(
+                    surface,
+                    ChatSurface::SlashMenu
+                        | ChatSurface::MentionMenu
+                        | ChatSurface::LongDraftWithPreview
+                );
+                if settles_later && !last {
+                    window.render_frame(cx);
+                }
+                let mut found: Vec<String> = surface
+                    .required()
+                    .iter()
+                    .filter(|id| window.try_find(**id).is_none())
+                    .map(|id| format!("{id} is not shown"))
+                    .collect();
+                if let Some((list, row)) = row {
+                    found.extend(outside_list_problem(window, list, &row));
+                }
+                let mut scrolling = vec![
+                    "slash-menu-list",
+                    "mention-menu-list",
+                    "context-budget-rows",
+                    "shale-message-scroller",
+                ];
+                if matches!(
+                    surface,
+                    ChatSurface::AttachmentPreview | ChatSurface::LongDraftWithPreview
+                ) {
+                    // The preview text may scroll. The field and the toolbar may not.
+                    scrolling.push("composer-extras");
+                }
+                if surface == ChatSurface::AttachmentPreview {
+                    for id in ["remove-att-0", "expand-att-0", "composer-att-preview-close"] {
+                        found.extend(outside_list_problem(window, "composer-extras", id));
+                    }
+                }
+                found.extend(elements_cut_off_below(window, column_id, &scrolling));
+                let column = window.find(column_id).bounds();
+                let composer = window.find("shale-composer").bounds();
+                for id in [
+                    "shale-slash-menu",
+                    "shale-mention-menu",
+                    "context-budget-popover",
+                ] {
+                    if let Some(menu) = window.try_find(id)
+                        && (menu.bounds().top() < column.top()
+                            || menu.bounds().bottom() > composer.top())
+                    {
+                        found.push(format!(
+                            "{id} {:?} is not between {:?} and {:?}",
+                            menu.bounds(),
+                            column.top(),
+                            composer.top()
+                        ));
+                    }
+                }
+                problems.extend(
+                    found
+                        .into_iter()
+                        .map(|p| format!("{surface:?} {label}: {p}")),
+                );
+            }
+        };
+
+        for surface in ChatSurface::ALL {
+            surface.show(&view, window, cx);
+            for pane in [SidePane::None, SidePane::Inspector, SidePane::Artifact] {
+                let toggle = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                    view.update(cx, |v, cx| match pane {
+                        SidePane::None => {}
+                        SidePane::Inspector => v.toggle_inspector(window, cx),
+                        SidePane::Artifact => v.toggle_artifact_pane(window, cx),
+                    });
+                };
+                toggle(window, cx);
+                for zoom in ZOOM_STEPS {
+                    view.update(cx, |v, cx| v.set_ui_font_scale(zoom, cx));
+                    let label = format!("{:.0}% beside {pane:?}", zoom * 100.0);
+                    check(surface, "shale-thread-pane", &label, window, cx);
+                }
+                assert_eq!(
+                    window
+                        .try_find("shale-inspector")
+                        .is_some_and(|p| p.visible()),
+                    pane == SidePane::Inspector
+                );
+                assert_eq!(
+                    window.try_find("shale-artifact-pane").is_some(),
+                    pane == SidePane::Artifact
+                );
+                toggle(window, cx);
+            }
+            if surface == ChatSurface::PromptVariables {
+                window.click("prompt-var-cancel-btn", cx);
+            }
+        }
+
+        // An empty chat has its own layout around the same composer.
+        view.update(cx, |v, _| v.state.active_tree = None);
+        for surface in [ChatSurface::SlashMenu, ChatSurface::MentionMenu] {
+            surface.show(&view, window, cx);
+            for zoom in ZOOM_STEPS {
+                view.update(cx, |v, cx| v.set_ui_font_scale(zoom, cx));
+                let label = format!("{:.0}% in an empty chat", zoom * 100.0);
+                check(surface, "shale-empty-state", &label, window, cx);
+            }
+        }
+    })
+    .unwrap();
+    assert!(
+        problems.is_empty(),
+        "{} problems at {width}x{height}: {problems:#?}",
+        problems.len()
+    );
+}
+
+#[gpui_kit::test]
+fn zoom_keeps_every_composer_and_chat_control_in_view_at_900x600(cx: &mut TestAppContext) {
+    check_chat_surfaces(cx, 900., 600.);
+}
+
+#[gpui_kit::test]
+fn zoom_keeps_every_composer_and_chat_control_in_view_at_1024x700(cx: &mut TestAppContext) {
+    check_chat_surfaces(cx, 1024., 700.);
+}
+
+/// The overlays cover the whole window, so the side panes do not change their space.
+#[gpui_kit::test]
+fn zoom_keeps_every_overlay_control_in_view(cx: &mut TestAppContext) {
+    let mut problems: Vec<String> = Vec::new();
+    for (width, height) in [(900., 600.), (1024., 700.)] {
+        let mut state = crowded_chat_state();
+        let conversation = Conversation::new("A conversation about layout");
+        state.search_hits = (0..20)
+            .map(|_| shale_core::SearchHit {
+                conversation_id: conversation.id,
+                conversation_title: conversation.title.clone(),
+                message_id: shale_core::MessageId::new(),
+                snippet: "The bounds of each control lie inside its visible area.".into(),
+                role: Role::User,
+                created_at: conversation.created_at,
+            })
+            .collect();
+        let (handle, view, _captured) =
+            mount_window_with_size(cx, state, size(px(width), px(height)));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            for (scope, required) in [
+                (
+                    "shale-command-palette",
+                    &["palette-search-input"] as &[&str],
+                ),
+                ("model-picker-backdrop", &["model-picker-search-input"]),
+                (
+                    "shale-global-search",
+                    &["global-search-input", "search-filter-all"],
+                ),
+                (
+                    "shale-quick-ask-overlay",
+                    &[
+                        "quick-ask-model-chip",
+                        "quick-ask-promote",
+                        "quick-ask-arena",
+                    ],
+                ),
+                ("shale-toast-stack", &["toast-dismiss-0", "toast-dismiss-2"]),
+            ] {
+                view.update(cx, |v, cx| match scope {
+                    "shale-command-palette" => v.open_command_palette(window, cx),
+                    "model-picker-backdrop" => {
+                        v.open_model_picker(shale_ui::ModelPickerTarget::ActiveChat, window, cx)
+                    }
+                    "shale-global-search" => v.open_global_search(window, cx),
+                    "shale-quick-ask-overlay" => {
+                        v.open_quick_ask(window, cx);
+                        // A long answer and the open model list together need more than the window.
+                        let quick_ask = &mut v.state.quick_ask;
+                        quick_ask.answered_prompt = Some("Why?".into());
+                        quick_ask.response = "A paragraph of the answer.\n\n".repeat(60);
+                        quick_ask.response_status = Some(MessageStatus::Complete);
+                        quick_ask.model_picker_open = true;
+                    }
+                    _ => {
+                        v.state.quick_ask_open = false;
+                        for ix in 0..3 {
+                            v.state.push_notification(
+                                NotificationLevel::Error,
+                                format!("The request to provider number {ix} did not finish"),
+                                "The server closed the connection before the reply was complete. \
+                                 Check the connection, then send the message again.",
+                            );
+                        }
+                    }
+                });
+                for zoom in ZOOM_STEPS {
+                    view.update(cx, |v, cx| v.set_ui_font_scale(zoom, cx));
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                    let label = format!("{scope} {:.0}% at {width}x{height}", zoom * 100.0);
+                    for id in required {
+                        if window.try_find(*id).is_none() {
+                            problems.push(format!("{label}: {id} is not shown"));
+                        }
+                    }
+                    problems.extend(
+                        elements_cut_off_below(window, scope, &[])
+                            .into_iter()
+                            .map(|problem| format!("{label}: {problem}")),
+                    );
+                }
+            }
+        })
+        .unwrap();
+    }
+    assert!(
+        problems.is_empty(),
+        "{} problems: {problems:#?}",
+        problems.len()
+    );
+}

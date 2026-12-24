@@ -267,6 +267,7 @@ impl ShaleRootView {
                 .into_any_element()
         };
 
+        let (composer, floating) = self.render_composer(window, cx);
         v_flex()
             .id("shale-empty-state")
             .test_support()
@@ -355,8 +356,9 @@ impl ShaleRootView {
                                     )
                                     .child(div().flex_1().min_h(px(16.))),
                             ),
-                    ),
+                    )
+                    .children(floating),
             )
-            .child(self.render_composer(window, cx))
+            .child(composer)
     }
 }

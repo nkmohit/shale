@@ -14,8 +14,9 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    AnyElement, App, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, ScrollHandle, SharedString, Styled as _, Window, div, prelude::*,
+    px, relative,
 };
 
 use shale_core::{
@@ -45,6 +46,73 @@ const COMPOSER_MODEL_PILL_ULTRA_COMPACT_WIDTH: f32 = 136.0;
 const COMPOSER_PRESET_PILL_MAX_WIDTH: f32 = 112.0;
 /// Maximum width (px) of the composer preset pill at ultra-compact widths.
 const COMPOSER_PRESET_PILL_ULTRA_COMPACT_MAX_WIDTH: f32 = 88.0;
+
+/// Tallest list (px) of the `/` and `@` menus. Both shrink further when less space is left.
+const COMPOSER_MENU_LIST_MAX_HEIGHT: f32 = 320.0;
+/// Largest share of the chat column that the composer may take. The rest stays free for the
+/// messages and for the menus that open above the composer.
+const COMPOSER_MAX_HEIGHT_SHARE: f32 = 0.75;
+/// The same limit while template fields are filled in. They need their own lines in a narrow
+/// column, and the `/` and `@` menus are closed then.
+const COMPOSER_MAX_HEIGHT_SHARE_WITH_FIELDS: f32 = 0.85;
+
+/// What decides whether the selected row of a composer menu has to be scrolled into view again.
+#[derive(Clone, Copy, PartialEq)]
+struct ShownMenuRow {
+    row_ix: usize,
+    row_count: usize,
+    zoom: UiFontScale,
+    list_height: Pixels,
+}
+
+#[derive(Default)]
+struct ComposerMenuScroll {
+    handle: ScrollHandle,
+    shown: Option<ShownMenuRow>,
+}
+
+/// Returns the scroll handle of an open composer menu and keeps its selected row in view.
+///
+/// The list scrolls only when the selection, the rows, the zoom, or the space changed, so that
+/// scrolling with the wheel is not undone by the next frame. A menu that opens again starts at
+/// the top, because the state lives only as long as the menu is drawn.
+fn composer_menu_scroll_handle(
+    key: &'static str,
+    row_ix: usize,
+    row_count: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> ScrollHandle {
+    let zoom = UiFontScale::from_app(cx);
+    let state = window.use_keyed_state(key, cx, |_, _| ComposerMenuScroll::default());
+    state.update(cx, |state, _| {
+        let row = ShownMenuRow {
+            row_ix,
+            row_count,
+            zoom,
+            list_height: state.handle.bounds().size.height,
+        };
+        if state.shown != Some(row) {
+            state.shown = Some(row);
+            state.handle.scroll_to_item(row_ix);
+        }
+        state.handle.clone()
+    })
+}
+
+/// Places a menu or popover at the bottom of the message area, directly above the composer. The
+/// surface can shrink to the height of that area, so its top never goes under the title bar.
+fn above_composer(surface: impl IntoElement) -> AnyElement {
+    v_flex()
+        .absolute()
+        .inset_0()
+        .justify_end()
+        .px_4()
+        .pt(px(8.))
+        .pb(px(6.))
+        .child(surface)
+        .into_any_element()
+}
 
 /// Returns the fixed pixel width of the composer model pill for the current center pane width.
 ///
@@ -244,11 +312,13 @@ pub(crate) fn cached_attachment_preview_body(
 }
 
 impl ShaleRootView {
+    /// Renders the composer, and separately the menus and popovers that float above it. The caller
+    /// puts those into the message area, whose height is the space they have.
     pub(crate) fn render_composer(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> (AnyElement, Vec<AnyElement>) {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
         let text_value = self.composer_input.read(cx).value();
@@ -340,11 +410,34 @@ impl ShaleRootView {
         };
 
         let slash_menu = (!slash_items.is_empty()).then(|| {
+            // The rows are direct children of the list, together with up to two group headers.
+            let prompt_count = slash_items
+                .iter()
+                .filter(|item| matches!(item, SlashMenuItem::Prompt(_)))
+                .count();
+            let has_commands = prompt_count < slash_items.len();
+            let selected_child_ix = match slash_selected {
+                // Shows the group header above the first row as well.
+                0 => 0,
+                ix => ix + usize::from(prompt_count > 0) + usize::from(ix >= prompt_count),
+            };
+            let child_count =
+                slash_items.len() + usize::from(prompt_count > 0) + usize::from(has_commands);
+            let scroll_handle = composer_menu_scroll_handle(
+                "slash-menu-scroll",
+                selected_child_ix,
+                child_count,
+                window,
+                cx,
+            );
             let mut list = v_flex()
+                .id("slash-menu-list")
+                .test_support()
                 .w_full()
                 .py(px(6.))
-                .max_h(px(320.))
-                .overflow_y_scrollbar();
+                .max_h(px(COMPOSER_MENU_LIST_MAX_HEIGHT))
+                .track_scroll(&scroll_handle)
+                .overflow_y_scroll();
             let mut rendered_prompts_hdr = false;
             let mut rendered_commands_hdr = false;
 
@@ -355,6 +448,7 @@ impl ShaleRootView {
                     rendered_prompts_hdr = true;
                     list = list.child(
                         div()
+                            .flex_shrink_0()
                             .px(px(12.))
                             .pt(px(2.))
                             .pb(px(4.))
@@ -367,6 +461,7 @@ impl ShaleRootView {
                     rendered_commands_hdr = true;
                     list = list.child(
                         div()
+                            .flex_shrink_0()
                             .px(px(12.))
                             .pt(if rendered_prompts_hdr { px(6.) } else { px(2.) })
                             .pb(px(4.))
@@ -410,6 +505,7 @@ impl ShaleRootView {
                         .test_support()
                         .aria_label(cmd_name.clone())
                         .relative()
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .h(ui.px(34.))
                         .mx(px(6.))
@@ -517,6 +613,8 @@ impl ShaleRootView {
                 .child(
                     h_flex()
                         .h(ui.px(30.))
+                        .flex_shrink_0()
+                        .gap(px(8.))
                         .px(px(12.))
                         .bg(p.surface)
                         .border_b_1()
@@ -528,11 +626,13 @@ impl ShaleRootView {
                                 .text_size(ui.px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.tertiary)
-                                .whitespace_nowrap()
+                                .min_w_0()
+                                .truncate()
                                 .child("SLASH COMMANDS"),
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap(px(6.))
                                 .items_center()
                                 .child(kbd_chip("↑↓", cx))
@@ -540,7 +640,14 @@ impl ShaleRootView {
                                 .child(kbd_chip("Esc", cx)),
                         ),
                 )
-                .child(list)
+                .child(
+                    v_flex()
+                        .relative()
+                        .w_full()
+                        .min_h_0()
+                        .child(list)
+                        .vertical_scrollbar(&scroll_handle),
+                )
         });
 
         // Floating `@` Context Mention Popover (`@file`, `@folder`, `@knowledge`, `@url`)
@@ -563,7 +670,21 @@ impl ShaleRootView {
         };
         let show_mention_menu = self.state.mention_menu_open && slash_menu.is_none();
         let mention_menu = show_mention_menu.then(|| {
-            let mut list = v_flex().w_full().py(px(6.));
+            let scroll_handle = composer_menu_scroll_handle(
+                "mention-menu-scroll",
+                mention_selected,
+                mention_entries.len(),
+                window,
+                cx,
+            );
+            let mut list = v_flex()
+                .id("mention-menu-list")
+                .test_support()
+                .w_full()
+                .py(px(6.))
+                .max_h(px(COMPOSER_MENU_LIST_MAX_HEIGHT))
+                .track_scroll(&scroll_handle)
+                .overflow_y_scroll();
             if mention_entries.is_empty() {
                 list = list.child(
                     div()
@@ -670,6 +791,7 @@ impl ShaleRootView {
                             .test_support()
                             .aria_label(primary_label.clone())
                             .relative()
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .h(ui.px(34.))
                             .mx(px(6.))
@@ -704,11 +826,15 @@ impl ShaleRootView {
                                     .items_center()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(Icon::new(icon_name).xsmall().text_color(if is_sel {
-                                        p.primary
-                                    } else {
-                                        p.muted_foreground
-                                    }))
+                                    .child(
+                                        Icon::new(icon_name).xsmall().flex_shrink_0().text_color(
+                                            if is_sel {
+                                                p.primary
+                                            } else {
+                                                p.muted_foreground
+                                            },
+                                        ),
+                                    )
                                     .child(
                                         div()
                                             .text_size(ui.px(12.5))
@@ -719,8 +845,10 @@ impl ShaleRootView {
                                             } else {
                                                 p.foreground
                                             })
-                                            .whitespace_nowrap()
+                                            // The description gives way first, then a long path.
                                             .flex_shrink_0()
+                                            .max_w(relative(0.85))
+                                            .truncate()
                                             .child(primary_label),
                                     )
                                     .child(
@@ -767,6 +895,8 @@ impl ShaleRootView {
                 .child(
                     h_flex()
                         .h(ui.px(30.))
+                        .flex_shrink_0()
+                        .gap(px(8.))
                         .px(px(12.))
                         .bg(p.surface)
                         .border_b_1()
@@ -778,11 +908,13 @@ impl ShaleRootView {
                                 .text_size(ui.px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.tertiary)
-                                .whitespace_nowrap()
+                                .min_w_0()
+                                .truncate()
                                 .child(mention_header),
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap(px(6.))
                                 .items_center()
                                 .child(kbd_chip("↑↓", cx))
@@ -791,13 +923,29 @@ impl ShaleRootView {
                                 .child(kbd_chip("Esc", cx)),
                         ),
                 )
-                .child(list)
+                .child(
+                    v_flex()
+                        .relative()
+                        .w_full()
+                        .min_h_0()
+                        .child(list)
+                        .vertical_scrollbar(&scroll_handle),
+                )
         });
 
-        let mut card = v_flex()
+        // Banners, chips, and the attachment preview. They scroll when the composer reaches its
+        // height limit, so that the field and the toolbar with Send always stay in the window.
+        let mut extras = v_flex()
+            .id("composer-extras")
+            .test_support()
+            .w_full()
+            .min_h_0()
+            .overflow_y_scroll();
+        let card = v_flex()
             .id("shale-composer-card")
             .test_support()
             .w_full()
+            .min_h_0()
             .max_w(px(760.))
             .mx_auto()
             .rounded_md()
@@ -811,7 +959,7 @@ impl ShaleRootView {
             .when(is_focused, |this| this.shadow(focus_ring_shadow(p)));
 
         if editing_id.is_some() {
-            card = card.child(
+            extras = extras.child(
                 h_flex()
                     .px(px(12.))
                     .py(px(6.))
@@ -854,7 +1002,7 @@ impl ShaleRootView {
         if self.state.pending_over_budget_confirm {
             let spend = self.state.monthly_cost_summary().total_cost_usd;
             let limit = self.state.monthly_budget_usd;
-            card = card.child(
+            extras = extras.child(
                 h_flex()
                     .id("composer-over-budget-banner")
                     .test_support()
@@ -914,68 +1062,72 @@ impl ShaleRootView {
                 let folder_id = folder.id.clone();
                 let pill_text = format!("{}/ · {} files", folder.name, folder.indexed_files);
                 let chip_focus = keyed_focus_handle(("focus-composer-knowledge", idx), window, cx);
-                chip_row =
-                    chip_row.child(
-                        h_flex()
-                            .id(SharedString::from(format!("composer-knowledge-{idx}")))
-                            .test_support()
-                            .aria_label(pill_text.clone())
-                            .track_focus(&chip_focus)
-                            .tab_index(0)
-                            .tab_stop(true)
-                            .cursor_pointer()
-                            .h(ui.px(24.))
-                            .px(px(8.))
-                            .gap(px(6.))
-                            .rounded(px(6.))
-                            .bg(if enabled {
-                                p.primary.opacity(0.12)
-                            } else {
-                                p.elevated
-                            })
-                            .border_1()
-                            .border_color(if enabled {
-                                p.primary.opacity(0.38)
-                            } else {
-                                p.border_subtle
-                            })
-                            .focus_visible(|s| s.border_color(p.primary))
-                            .items_center()
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(f) = this.state.knowledge_folders.get_mut(idx) {
-                                    f.enabled = !f.enabled;
-                                    let next = f.enabled;
-                                    this.emit_command(AppCommand::ToggleKnowledgeFolder {
-                                        folder_id: folder_id.clone(),
-                                        enabled: next,
-                                    });
-                                }
-                                cx.notify();
-                            }))
-                            .child(Icon::new(IconName::FolderOpen).xsmall().text_color(
-                                if enabled {
+                chip_row = chip_row.child(
+                    h_flex()
+                        .id(SharedString::from(format!("composer-knowledge-{idx}")))
+                        .test_support()
+                        .aria_label(pill_text.clone())
+                        .tooltip(text_tooltip(pill_text.clone()))
+                        .track_focus(&chip_focus)
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .h(ui.px(24.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .bg(if enabled {
+                            p.primary.opacity(0.12)
+                        } else {
+                            p.elevated
+                        })
+                        .border_1()
+                        .border_color(if enabled {
+                            p.primary.opacity(0.38)
+                        } else {
+                            p.border_subtle
+                        })
+                        .focus_visible(|s| s.border_color(p.primary))
+                        .items_center()
+                        .min_w_0()
+                        .max_w_full()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(f) = this.state.knowledge_folders.get_mut(idx) {
+                                f.enabled = !f.enabled;
+                                let next = f.enabled;
+                                this.emit_command(AppCommand::ToggleKnowledgeFolder {
+                                    folder_id: folder_id.clone(),
+                                    enabled: next,
+                                });
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::FolderOpen)
+                                .xsmall()
+                                .flex_shrink_0()
+                                .text_color(if enabled {
                                     p.primary
                                 } else {
                                     p.muted_foreground
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(ui.px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .font_family(mono.clone())
-                                    .font_features(tabular_mono_features())
-                                    .text_color(if enabled {
-                                        p.primary
-                                    } else {
-                                        p.muted_foreground
-                                    })
-                                    .whitespace_nowrap()
-                                    .child(pill_text),
-                            ),
-                    );
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui.px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
+                                .text_color(if enabled {
+                                    p.primary
+                                } else {
+                                    p.muted_foreground
+                                })
+                                .min_w_0()
+                                .truncate()
+                                .child(pill_text),
+                        ),
+                );
             }
             for (idx, pending_url) in pending_urls.into_iter().enumerate() {
                 let short_url: String = pending_url.chars().take(36).collect();
@@ -992,15 +1144,21 @@ impl ShaleRootView {
                         .border_1()
                         .border_color(p.primary.opacity(0.30))
                         .items_center()
-                        .whitespace_nowrap()
-                        .flex_shrink_0()
-                        .child(Icon::new(IconName::Globe).xsmall().text_color(p.primary))
+                        .min_w_0()
+                        .max_w_full()
+                        .child(
+                            Icon::new(IconName::Globe)
+                                .xsmall()
+                                .flex_shrink_0()
+                                .text_color(p.primary),
+                        )
                         .child(
                             div()
                                 .text_size(ui.px(11.5))
                                 .font_family(mono.clone())
                                 .text_color(p.primary)
-                                .whitespace_nowrap()
+                                .min_w_0()
+                                .truncate()
                                 .child(format!("Fetching {short_url}…")),
                         ),
                 );
@@ -1052,8 +1210,9 @@ impl ShaleRootView {
                             p.border_subtle
                         })
                         .items_center()
-                        .whitespace_nowrap()
-                        .flex_shrink_0()
+                        // The texts shrink, so that the buttons at the end stay in the column.
+                        .min_w_0()
+                        .max_w_full()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.state.preview_attachment_id == Some(att_id) {
                                 this.state.preview_attachment_id = None;
@@ -1062,16 +1221,22 @@ impl ShaleRootView {
                             }
                             cx.notify();
                         }))
-                        .child(Icon::new(kind_icon).xsmall().text_color(if is_previewed {
-                            p.primary
-                        } else {
-                            p.muted_foreground
-                        }))
+                        .child(Icon::new(kind_icon).xsmall().flex_shrink_0().text_color(
+                            if is_previewed {
+                                p.primary
+                            } else {
+                                p.muted_foreground
+                            },
+                        ))
                         .child(
                             div()
+                                .id(SharedString::from(format!("composer-att-name-{idx}")))
+                                .test_support()
+                                .tooltip(text_tooltip(name.clone()))
+                                .min_w_0()
                                 .text_size(ui.px(12.))
                                 .text_color(p.foreground)
-                                .whitespace_nowrap()
+                                .truncate()
                                 .child(name),
                         )
                         .child(
@@ -1081,7 +1246,8 @@ impl ShaleRootView {
                                 .font_family(mono.clone())
                                 .font_features(tabular_mono_features())
                                 .text_color(p.tertiary)
-                                .whitespace_nowrap()
+                                .min_w_0()
+                                .truncate()
                                 .child(format!("{size_str} · {tok_str}")),
                         )
                         .when(is_snippet, |this| {
@@ -1092,6 +1258,7 @@ impl ShaleRootView {
                                     .aria_label("Expand inline")
                                     .tooltip(text_tooltip("Expand snippet inline into composer"))
                                     .cursor_pointer()
+                                    .flex_shrink_0()
                                     .px(px(4.))
                                     .py(px(1.))
                                     .rounded(px(3.))
@@ -1111,6 +1278,7 @@ impl ShaleRootView {
                                 .id(SharedString::from(format!("remove-att-{idx}")))
                                 .test_support()
                                 .aria_label(remove_label)
+                                .flex_shrink_0()
                                 .track_focus(&remove_focus)
                                 .tab_index(0)
                                 .tab_stop(true)
@@ -1138,7 +1306,7 @@ impl ShaleRootView {
                         ),
                 );
             }
-            card = card.child(chip_row);
+            extras = extras.child(chip_row);
         }
 
         // Compact click-to-preview strip for the selected attachment chip
@@ -1147,7 +1315,7 @@ impl ShaleRootView {
         {
             let preview_body =
                 cached_attachment_preview_body(&self.composer_attachment_preview_cache, att);
-            card = card.child(
+            extras = extras.child(
                 v_flex()
                     .id("composer-att-preview")
                     .test_support()
@@ -1163,17 +1331,23 @@ impl ShaleRootView {
                         h_flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(ui.px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(mono.clone())
                                     .text_color(p.muted_foreground)
+                                    .truncate()
                                     .child(att.name.clone()),
                             )
                             .child(
                                 div()
                                     .id("composer-att-preview-close")
+                                    .test_support()
+                                    .aria_label("Close attachment preview")
+                                    .flex_shrink_0()
                                     .cursor_pointer()
                                     .text_color(p.muted_foreground)
                                     .hover(|s| s.text_color(p.foreground))
@@ -1202,10 +1376,14 @@ impl ShaleRootView {
         let send_stop_focus = keyed_focus_handle("focus-composer-send-stop", window, cx);
         let paste_view = cx.entity().downgrade();
 
+        // Stays outside the scrolling part, because typing goes into its fields.
+        let mut prompt_var_bar = None;
         if let Some(ref active_vars) = self.active_prompt_vars {
             let mut fields_row = h_flex()
                 .flex_1()
-                .min_w_0()
+                // In a narrow column the fields get a line of their own.
+                .min_w(ui.px(200.))
+                .max_w_full()
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.));
@@ -1218,17 +1396,20 @@ impl ShaleRootView {
                 fields_row = fields_row.child(
                     h_flex()
                         .items_center()
+                        .min_w_0()
+                        .max_w_full()
                         .gap(px(4.))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(ui.px(11.))
                                 .font_family(mono.clone())
                                 .text_color(p.tertiary)
-                                .whitespace_nowrap()
+                                .truncate()
                                 .child(format!("{}:", var.name)),
                         )
                         .child(
-                            div().w(ui.px(140.)).child(
+                            div().w(ui.px(140.)).min_w(px(80.)).child(
                                 Input::new(input_entity)
                                     .id(SharedString::from(format!("prompt-var-input-{idx}")))
                                     .small()
@@ -1238,10 +1419,11 @@ impl ShaleRootView {
                 );
             }
 
-            card = card.child(
+            prompt_var_bar = Some(
                 h_flex()
                     .id("shale-prompt-var-bar")
                     .test_support()
+                    .flex_shrink_0()
                     .aria_label(format!(
                         "Fill template variables for {}",
                         active_vars.template.command
@@ -1250,6 +1432,7 @@ impl ShaleRootView {
                     .px(px(10.))
                     .py(px(6.))
                     .gap(px(8.))
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .bg(p.surface)
@@ -1265,8 +1448,9 @@ impl ShaleRootView {
                             .font_family(mono.clone())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.primary)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
+                            .min_w_0()
+                            .max_w_full()
+                            .truncate()
                             .child(active_vars.template.command.clone()),
                     )
                     .child(fields_row)
@@ -1297,11 +1481,14 @@ impl ShaleRootView {
             );
         }
 
-        card = card
+        let card = card
+            .child(extras)
+            .children(prompt_var_bar)
             .child(
                 div()
                     .id("composer-input-wrap")
                     .test_support()
+                    .flex_shrink_0()
                     .aria_label(send_hint.clone())
                     .tooltip(text_tooltip(send_hint.clone()))
                     .px_3()
@@ -1323,6 +1510,7 @@ impl ShaleRootView {
                 h_flex()
                     .id("composer-toolbar")
                     .test_support()
+                    .flex_shrink_0()
                     .w_full()
                     .min_h(ui.px(32.))
                     .px_2()
@@ -1937,6 +2125,7 @@ impl ShaleRootView {
             let b = next_budget.breakdown;
             let row = |label: &'static str, value: String| {
                 h_flex()
+                    .flex_shrink_0()
                     .justify_between()
                     .items_center()
                     .gap(px(12.))
@@ -1973,6 +2162,7 @@ impl ShaleRootView {
                 .w(ui.px(280.))
                 // Beside an open side pane the composer can be narrower than the enlarged popover.
                 .max_w_full()
+                .min_h_0()
                 .ml_auto()
                 .p(px(10.))
                 .gap(px(5.))
@@ -1981,8 +2171,10 @@ impl ShaleRootView {
                 .border_1()
                 .border_color(p.border)
                 .shadow_lg()
+                .overflow_hidden()
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .justify_between()
                         .items_center()
                         .gap(px(12.))
@@ -2007,32 +2199,42 @@ impl ShaleRootView {
                                 .child(format!("{:.1}%", next_budget.utilization_pct)),
                         ),
                 )
-                .child(row(
-                    "System prompt",
-                    format!("{} tok", format_number(b.system_tokens as u64)),
-                ))
-                .child(row(
-                    "Conversation history",
-                    format!("{} tok", format_number(b.history_tokens as u64)),
-                ))
-                .child(row(
-                    "Attachments",
-                    format!("{} tok", format_number(b.attachment_tokens as u64)),
-                ))
-                .child(row(
-                    "Current draft",
-                    format!("{} tok", format_number(b.draft_tokens as u64)),
-                ))
-                .child(div().h(px(1.)).bg(p.border_subtle))
-                .child(row(
-                    "Remaining headroom",
-                    format!("{} tok", format_number(next_budget.remaining_tokens as u64)),
-                ))
-                .child(row("Est. next turn cost", cost_str))
+                // The rows scroll when the space above the composer is too low for all of them. The
+                // percentage and the button stay in view.
+                .child(
+                    v_flex()
+                        .id("context-budget-rows")
+                        .test_support()
+                        .min_h_0()
+                        .gap(px(5.))
+                        .overflow_y_scroll()
+                        .child(row(
+                            "System prompt",
+                            format!("{} tok", format_number(b.system_tokens as u64)),
+                        ))
+                        .child(row(
+                            "Conversation history",
+                            format!("{} tok", format_number(b.history_tokens as u64)),
+                        ))
+                        .child(row(
+                            "Attachments",
+                            format!("{} tok", format_number(b.attachment_tokens as u64)),
+                        ))
+                        .child(row(
+                            "Current draft",
+                            format!("{} tok", format_number(b.draft_tokens as u64)),
+                        ))
+                        .child(div().h(px(1.)).flex_shrink_0().bg(p.border_subtle))
+                        .child(row(
+                            "Remaining headroom",
+                            format!("{} tok", format_number(next_budget.remaining_tokens as u64)),
+                        ))
+                        .child(row("Est. next turn cost", cost_str)),
+                )
                 .when(has_branch_messages, |this| {
                     let compacting = self.state.compaction_in_progress;
                     this.child(
-                        h_flex().pt(px(4.)).justify_end().child(
+                        h_flex().flex_shrink_0().pt(px(4.)).justify_end().child(
                             Button::new("popover-compact-branch-btn")
                                 .outline()
                                 .xsmall()
@@ -2050,11 +2252,30 @@ impl ShaleRootView {
                 })
         });
 
-        v_flex()
+        let max_height_share = if self.active_prompt_vars.is_some() {
+            COMPOSER_MAX_HEIGHT_SHARE_WITH_FIELDS
+        } else {
+            COMPOSER_MAX_HEIGHT_SHARE
+        };
+        let mut floating: Vec<AnyElement> = Vec::new();
+        floating.extend(slash_menu.map(above_composer));
+        floating.extend(mention_menu.map(above_composer));
+        floating.extend(context_popover.map(|popover| {
+            above_composer(
+                v_flex()
+                    .w_full()
+                    .max_w(px(760.))
+                    .min_h_0()
+                    .mx_auto()
+                    .child(popover),
+            )
+        }));
+
+        let composer = v_flex()
             .id("shale-composer")
             .test_support()
-            .relative()
             .w_full()
+            .max_h(relative(max_height_share))
             .px_4()
             .pt_1()
             .pb_2()
@@ -2065,43 +2286,9 @@ impl ShaleRootView {
             .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
                 style.border_color(p.primary).bg(p.primary.opacity(0.08))
             })
-            .when_some(slash_menu, |this, menu| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(relative(1.0))
-                        .px_4()
-                        .pb(px(6.))
-                        .child(menu),
-                )
-            })
-            .when_some(mention_menu, |this, menu| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(relative(1.0))
-                        .px_4()
-                        .pb(px(6.))
-                        .child(menu),
-                )
-            })
-            .when_some(context_popover, |this, popover| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(relative(1.0))
-                        .px_4()
-                        .pb(px(6.))
-                        .child(div().w_full().max_w(px(760.)).mx_auto().child(popover)),
-                )
-            })
             .child(card)
+            .into_any_element();
+        (composer, floating)
     }
 }
 

@@ -66,6 +66,8 @@ impl ShaleRootView {
             .aria_label("Quick Ask")
             .w_full()
             .max_w(px(680.))
+            // In a low window the answer and the model list shrink, not the footer buttons.
+            .max_h_full()
             .mx(px(16.))
             .rounded(px(12.))
             .bg(p.popover)
@@ -79,6 +81,7 @@ impl ShaleRootView {
                 // Large Spotlight input row (56px)
                 h_flex()
                     .h(px(56.))
+                    .flex_shrink_0()
                     .px(px(18.))
                     .gap(px(12.))
                     .items_center()
@@ -153,6 +156,7 @@ impl ShaleRootView {
                     h_flex()
                         .id("quick-ask-missing-key-warning")
                         .test_support()
+                        .flex_shrink_0()
                         .aria_label(format!("{provider_label} has no API key configured"))
                         .w_full()
                         .px(px(18.))
@@ -432,6 +436,7 @@ impl ShaleRootView {
                 // Footer strip (36px)
                 h_flex()
                     .h(px(36.))
+                    .flex_shrink_0()
                     .px(px(14.))
                     .bg(p.surface)
                     .border_t_1()
@@ -557,6 +562,7 @@ impl ShaleRootView {
             .justify_center()
             .items_start()
             .pt(px(110.))
+            .pb(px(16.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
