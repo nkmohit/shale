@@ -32,7 +32,8 @@ pub(super) fn speak(text: &str, stop: &CancellationToken) -> Result<(), AudioErr
     // balanced with CoUninitialize.
     let _com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
         .is_ok()
-        .then_some(ComGuard);
+        // Not `then_some`: that would build the guard, and so drop it, after a failure too.
+        .then(|| ComGuard);
     // SAFETY: standard activation of the in-process SpVoice class. The voice is
     // declared after the COM guard, so it is released first.
     let voice: ISpVoice =
