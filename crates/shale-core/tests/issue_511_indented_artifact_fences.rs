@@ -495,6 +495,79 @@ fn list_item_that_only_mentions_a_fence_does_not_take_the_next_file() {
 }
 
 #[test]
+fn list_item_that_starts_with_a_fence_never_takes_later_files() {
+    let file = "\n```sh:a.sh\nx\n```\n\n```sh:b.sh\ny\n```\n";
+    for bullets in [
+        "- ~~~ is one of them,\n  but it is rare.\n- Backticks are the other.\n",
+        "1. ~~~ (tildes)\n   are rare.\n2. Backticks\n",
+        "- ```` is for files with fences,\n  four backticks.\n- Three are usual.\n",
+        "- ~~~, the tildes\n  are rare\n- Backticks\n",
+        "- ~~~\n  are rare\n- Backticks\n",
+        "- ~~~text opens a block,\n  too.\n- Backticks\n",
+        "- ~~~\n- ~~~~\n- Backticks\n",
+        "- ~~~ is one of them\n",
+    ] {
+        let markdown = format!("Fences:\n\n{bullets}{file}");
+        assert_eq!(
+            listed_files(&markdown, MessageStatus::Complete),
+            [
+                ("a.sh".to_owned(), "x".to_owned()),
+                ("b.sh".to_owned(), "y".to_owned())
+            ],
+            "{markdown:?}"
+        );
+        assert_no_file_is_lost(&markdown);
+    }
+    // The example belongs to the bullet that mentions the fence.
+    assert_no_file_is_lost(
+        "- ~~~ is one of them:\n\n  ```sh:a.sh\n  x\n  ```\n- Next\n\n```sh:b.sh\ny\n```\n",
+    );
+}
+
+#[test]
+fn unclosed_files_with_different_fences_do_not_take_later_files() {
+    for other_fence in ["````", "~~~"] {
+        let markdown = format!(
+            "- a\n  ```sh:a.sh\n  x\n{other_fence}md:b.md\n\n```sh:c.sh\ny\n```\n\n```sh:d.sh\nz\n```\n"
+        );
+        let files = listed_files(&markdown, MessageStatus::Complete);
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["a.sh", "b.md", "c.sh", "d.sh"], "{markdown:?}");
+    }
+}
+
+#[test]
+fn stray_bare_fence_after_a_nested_block_does_not_take_the_next_file() {
+    assert_eq!(
+        listed_files(
+            "- ```sh\n  x\n  ```\n\n```\n\n```sh:a.sh\ny\n```\n",
+            MessageStatus::Complete
+        ),
+        [("a.sh".to_owned(), "y".to_owned())]
+    );
+    // Four backticks hold a Markdown file together, also after such a block.
+    let readme = "```sh\na\n```\n\n```sh\nb\n```";
+    assert_eq!(
+        listed_files(
+            &format!("- ```sh\n  x\n  ```\n\n````markdown:README.md\n{readme}\n````\n"),
+            MessageStatus::Complete
+        ),
+        [("README.md".to_owned(), readme.to_owned())]
+    );
+}
+
+#[test]
+fn nested_fence_is_given_up_at_a_blank_line_outside_its_item() {
+    // The blank line in the heredoc body ends the block. Main does not list this file at all.
+    assert_eq!(
+        contents(
+            "1. a\n   - b\n     ```sh:a.sh\n     cat <<EOF\nport\n\nhost\nEOF\n     ```\n\n```sh:b.sh\ny\n```\n"
+        ),
+        ["cat <<EOF", "y"]
+    );
+}
+
+#[test]
 fn unclosed_fence_ends_before_the_next_file() {
     assert_eq!(
         contents("1. a\n   ```sh:a.sh\n   x\n\n2. b\n   ```sh:b.sh\n   y\n   ```\n"),
@@ -550,6 +623,88 @@ fn step_with_file() -> impl Strategy<Value = String> {
         })
 }
 
+/// Lines of hostile replies. Every fence that opens here is at most three columns deep.
+const LINES: &[&str] = &[
+    "```sh:a.sh\n",
+    "  ```sh:b.sh\n",
+    "   ```sh:c.sh\n",
+    "   ~~~sh:d.sh\n",
+    "````md:e.md\n",
+    "```\n",
+    "  ```\n",
+    "   ```\n",
+    "~~~\n",
+    "````\n",
+    "\n",
+    "\n",
+    "x\n",
+    "  y\n",
+    "   z\n",
+    "- item\n",
+    "1. one\n",
+    "10. ten\n",
+    "  - inner\n",
+    "> quote\n",
+    "- ~~~ is one of them\n",
+    "1. ``` (backticks)\n",
+];
+
+/// Fences that only open a block, or only close one, when lists are taken into account.
+const NESTED_FENCE_LINES: &[&str] = &[
+    "- ```\n",
+    "- ```sh:f.sh\n",
+    "1. ~~~\n",
+    "    ```\n",
+    "     ```sh:g.sh\n",
+    "     ```\n",
+    "     ~~~\n",
+];
+
+/// Checks at every line end, for growing and finished replies, that each named file which the
+/// extraction before #511 found is found at the same place, and that its code can only end
+/// earlier. With `may_be_nested`, a file may instead be part of the code of another block.
+fn assert_files_are_found_or_nested(markdown: &str, may_be_nested: bool) {
+    let without_spaces = |text: &str| -> String { text.split_whitespace().collect() };
+    let line_ends = markdown.match_indices('\n').map(|(index, _)| index + 1);
+    for prefix in line_ends.map(|end| &markdown[..end]) {
+        for status in [MessageStatus::Streaming, MessageStatus::Complete] {
+            let message = Message::assistant(
+                ConversationId::new(),
+                None,
+                ProviderKind::OpenAi,
+                "model",
+                prefix.to_owned(),
+                status.clone(),
+            );
+            let found = extract_message_artifacts(&message);
+            for block in split_markdown_blocks(prefix) {
+                let source = block.as_str(prefix);
+                let (first_line, code) = source.split_once('\n').unwrap_or((source, ""));
+                let is_fence = matches!(block.kind, MarkdownBlockKind::CodeFence { .. });
+                let Some((_, name)) = first_line.split_once(':').filter(|_| is_fence) else {
+                    continue;
+                };
+                let same = found.iter().find(|file| file.start == block.start);
+                if let Some(file) = same {
+                    assert_eq!(file.filename.as_deref(), Some(name), "{prefix:?}");
+                    assert!(
+                        without_spaces(code).starts_with(&without_spaces(&file.content)),
+                        "{status:?} {prefix:?}"
+                    );
+                } else {
+                    let in_other_block = extract_fenced_artifacts(prefix)
+                        .iter()
+                        .any(|other| other.byte_range().contains(&block.start));
+                    assert!(
+                        may_be_nested && in_other_block,
+                        "{name} is lost: {status:?} {prefix:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -561,5 +716,26 @@ proptest! {
             .map(|(index, step)| format!("{}. Step:\n{step}", index + first))
             .collect();
         assert_no_file_is_lost(&markdown);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    #[test]
+    fn every_file_found_without_lists_is_still_found(
+        lines in prop::collection::vec(prop::sample::select(LINES.to_vec()), 0..24),
+    ) {
+        assert_files_are_found_or_nested(&lines.concat(), false);
+    }
+
+    #[test]
+    fn only_a_nested_fence_can_hold_a_file_found_without_lists(
+        lines in prop::collection::vec(
+            prop::sample::select([LINES, NESTED_FENCE_LINES].concat()),
+            0..24,
+        ),
+    ) {
+        assert_files_are_found_or_nested(&lines.concat(), true);
     }
 }
