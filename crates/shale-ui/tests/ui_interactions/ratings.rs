@@ -152,6 +152,143 @@ fn keyboard_rates_the_last_reply_from_the_palette(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn palette_rates_nothing_while_quick_ask_covers_the_chat(cx: &mut TestAppContext) {
+    let (mut state, _) = chat_state();
+    state.quick_ask_open = true;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().command_palette_open);
+        window.input("rate last reply: bad", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(drain_ratings(&commands).is_empty());
+        assert_eq!(view.read(cx).state().rating_note_editor, None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn shortcuts_work_after_the_focused_note_field_goes_away(cx: &mut TestAppContext) {
+    for taken_back_here in [true, false] {
+        let (state, [_, reply]) = chat_state();
+        let (handle, view, commands) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("msg-rate-3-down", cx);
+            confirm(&view, &commands, window, cx);
+            assert!(window.try_find("rating-note-input").is_some());
+
+            if taken_back_here {
+                window.input("Not needed", cx);
+                window.click("msg-rate-3-down", cx);
+                // The typed text goes with the rating and must not bring it back.
+                assert_eq!(confirm(&view, &commands, window, cx), [(reply, None)]);
+            } else {
+                view.update(cx, |v, cx| {
+                    let rating = None;
+                    v.apply_core_event(CoreEvent::ReplyRated { reply, rating }, window, cx);
+                });
+                window.render_frame(cx);
+            }
+            assert!(window.try_find("rating-note-input").is_none());
+
+            window.press(&mod_shortcut("k"), cx);
+            window.render_frame(cx);
+            assert!(
+                view.read(cx).state().command_palette_open,
+                "taken back here: {taken_back_here}"
+            );
+            assert!(drain_ratings(&commands).is_empty());
+        })
+        .unwrap();
+    }
+}
+
+/// Everything that can end the writing of a note without Enter, Save or Escape.
+#[derive(Debug, Clone, Copy)]
+enum LeaveNote {
+    MoveFocus,
+    RateAnotherReply,
+    OpenAnotherChat,
+    CloseWindow,
+    Quit,
+}
+
+#[gpui_kit::test]
+fn a_note_is_saved_when_its_field_is_left(cx: &mut TestAppContext) {
+    for leave in [
+        LeaveNote::MoveFocus,
+        LeaveNote::RateAnotherReply,
+        LeaveNote::OpenAnotherChat,
+        LeaveNote::CloseWindow,
+        LeaveNote::Quit,
+    ] {
+        let (state, [other_reply, reply]) = chat_state();
+        let (handle, view, commands) = mount_window(cx, state);
+        // An inactive window reports no focus changes.
+        cx.update_window(handle.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("msg-rate-3-down", cx);
+            confirm(&view, &commands, window, cx);
+            window.input("Too long", cx);
+            window.render_frame(cx);
+            assert!(drain_ratings(&commands).is_empty());
+
+            match leave {
+                LeaveNote::MoveFocus => window.press(&mod_shortcut("k"), cx),
+                LeaveNote::RateAnotherReply => {
+                    let rating = ReplyRating::new(Thumb::Up, None);
+                    let reply = other_reply;
+                    view.update(cx, |v, cx| {
+                        let rating = Some(rating);
+                        v.apply_core_event(CoreEvent::ReplyRated { reply, rating }, window, cx);
+                    });
+                    window.render_frame(cx);
+                    window.click("msg-rate-1-note", cx);
+                }
+                LeaveNote::OpenAnotherChat => {
+                    let (other, _) = chat_state();
+                    let tree = Box::new(other.active_tree.unwrap());
+                    view.update(cx, |v, cx| {
+                        v.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+                    });
+                }
+                LeaveNote::CloseWindow => window.remove_window(),
+                LeaveNote::Quit => {}
+            }
+            if !matches!(leave, LeaveNote::CloseWindow) {
+                window.render_frame(cx);
+            }
+        })
+        .unwrap();
+        if matches!(leave, LeaveNote::Quit) {
+            cx.update(shale_ui::save_open_rating_notes);
+        }
+        assert_eq!(
+            drain_ratings(&commands),
+            [(reply, Some(ReplyRating::new(Thumb::Down, Some("Too long"))))],
+            "{leave:?}"
+        );
+        if matches!(leave, LeaveNote::OpenAnotherChat) {
+            cx.update_window(handle.into(), |_, window, cx| {
+                assert_eq!(view.read(cx).state().rating_note_editor, None);
+                window.press(&mod_shortcut("k"), cx);
+                assert!(view.read(cx).state().command_palette_open);
+            })
+            .unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_rating_made_in_one_window_reaches_every_window_that_shows_the_reply() {
     let (mut first, [reply, _]) = chat_state();
@@ -285,6 +422,14 @@ fn usage_shows_approval_and_the_number_of_ratings_per_model(cx: &mut TestAppCont
         assert_eq!(
             label(window, "cost-approval-total"),
             "All models: no rated replies"
+        );
+
+        // Nothing has arrived for this period, so nothing is claimed about it.
+        window.click("cost-period-All", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            label(window, "cost-approval-total"),
+            "All models: ratings not loaded yet"
         );
     })
     .unwrap();

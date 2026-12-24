@@ -67,6 +67,8 @@ use crate::theme::{
     apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
 };
 
+pub use rating::save_open_rating_notes;
+
 /// Callback invoked when the user requests opening a new independent workspace window
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
@@ -153,6 +155,10 @@ pub struct ShaleRootView {
     pub(crate) new_folder_input: Entity<InputState>,
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) rating_note_input: Entity<InputState>,
+    /// Contains the note field and its buttons, to notice when the focus leaves them.
+    pub(crate) rating_note_focus: FocusHandle,
+    /// The open note as it was loaded or last sent to be stored.
+    pub(crate) saved_rating_note: Option<String>,
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
@@ -827,6 +833,23 @@ impl ShaleRootView {
             },
         ));
 
+        // Text in the note field is saved when the focus leaves it, also because its row
+        // or the whole window goes away. Quitting is covered by `save_open_rating_notes`.
+        let rating_note_focus = cx.focus_handle();
+        subscriptions.push(
+            cx.on_focus_out(&rating_note_focus, window, |this, _, window, cx| {
+                this.save_rating_draft(cx);
+                this.close_hidden_rating_note(window, cx);
+            }),
+        );
+        let own_window = window.window_handle().window_id();
+        let weak_view = cx.weak_entity();
+        subscriptions.push(cx.on_window_closed(move |cx, closed_window| {
+            if closed_window == own_window {
+                let _ = weak_view.update(cx, |this, cx| this.save_rating_draft(cx));
+            }
+        }));
+
         // Knowledge folder Enter-to-add
         subscriptions.push(cx.subscribe_in(
             &knowledge_folder_input,
@@ -996,6 +1019,8 @@ impl ShaleRootView {
             new_folder_input,
             rename_input,
             rating_note_input,
+            rating_note_focus,
+            saved_rating_note: None,
             composer_input,
             active_prompt_vars: None,
             arena_composer_input,
@@ -1098,7 +1123,14 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        let had_rating_note = self.state.rating_note_editor.is_some();
         let mut effect = self.state.apply_core_event(event);
+        if had_rating_note {
+            if self.state.rating_note_editor.is_none() {
+                self.release_rating_note_focus(window, cx);
+            }
+            self.close_hidden_rating_note(window, cx);
+        }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
         }

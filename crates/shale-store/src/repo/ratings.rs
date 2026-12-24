@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use shale_core::{
-    ConversationId, CostPeriod, MessageId, ModelRatings, ProviderKind, RatedReply, ReplyRating,
-    Thumb,
+    ArenaSessionId, ConversationId, CostPeriod, MessageId, ModelRatings, ProviderKind, RatedReply,
+    ReplyRating, Thumb,
 };
 
 use crate::db::Store;
@@ -189,12 +189,12 @@ pub(super) fn conversation_ratings(
 /// Loads the ratings of an Arena session by column index.
 pub(super) fn arena_ratings(
     conn: &Connection,
-    session_id: &str,
+    session_id: ArenaSessionId,
 ) -> StoreResult<BTreeMap<usize, ReplyRating>> {
     let mut stmt = conn.prepare_cached(
         "SELECT arena_column, rating, note FROM reply_ratings WHERE arena_session_id = ?1",
     )?;
-    let mut rows = stmt.query(params![session_id])?;
+    let mut rows = stmt.query(params![session_id.to_string()])?;
     let mut ratings = BTreeMap::new();
     while let Some(row) = rows.next()? {
         if let Ok(column_index) = usize::try_from(row.get::<_, i64>(0)?) {

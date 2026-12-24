@@ -1534,14 +1534,14 @@ fn render_message_row(
         ));
     }
 
-    let rating_note = render_rating_note(
-        view,
-        view.read(cx),
-        RatedReply::Message {
-            conversation_id: conv_id,
-            message_id: msg_id,
-        },
-    );
+    let rated_reply = RatedReply::Message {
+        conversation_id: conv_id,
+        message_id: msg_id,
+    };
+    if view.read(cx).state.rating(rated_reply).is_none() {
+        rating_focus.leave_note_button(window, cx);
+    }
+    let rating_note = render_rating_note(view, view.read(cx), rated_reply);
 
     let row_gap = if compact { px(4.) } else { px(6.) };
     let inner = if is_user {

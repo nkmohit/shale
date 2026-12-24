@@ -447,6 +447,7 @@ struct EngineState {
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
+    rating_queue: self::ratings::RatingQueue,
     cost_cache: Mutex<Option<CostSummaryCache>>,
     rss_bytes: Arc<AtomicU64>,
 }
@@ -534,6 +535,7 @@ impl ShaleEngine {
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
+            rating_queue: self::ratings::RatingQueue::default(),
             cost_cache: Mutex::new(None),
             rss_bytes: Arc::clone(&rss_bytes),
         });

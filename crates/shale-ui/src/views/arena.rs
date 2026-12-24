@@ -561,6 +561,9 @@ impl ShaleRootView {
                     let prefix = format!("arena-rate-{idx}");
                     let focus = RatingFocus::new(&prefix, window, cx);
                     let rating = sess.ratings.get(&idx);
+                    if rating.is_none() {
+                        focus.leave_note_button(window, cx);
+                    }
                     render_rating_buttons(&cx.entity(), &prefix, rated_reply, rating, &focus)
                 });
                 let rating_note = render_rating_note(&cx.entity(), self, rated_reply);

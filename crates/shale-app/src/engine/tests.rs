@@ -253,6 +253,7 @@ fn test_engine_state_with_store(
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
+        rating_queue: Default::default(),
         cost_cache: Mutex::new(None),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });

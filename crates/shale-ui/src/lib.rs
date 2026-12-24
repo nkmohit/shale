@@ -40,4 +40,4 @@ pub use theme::{
 };
 pub use views::overlays::parse_highlighted_snippet;
 pub use views::startup_error::{StartupErrorAction, StartupErrorView};
-pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView};
+pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView, save_open_rating_notes};

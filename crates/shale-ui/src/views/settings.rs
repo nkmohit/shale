@@ -2284,8 +2284,12 @@ impl ShaleRootView {
 
         // Shows how many ratings stand behind the share, because "100%" of one reply
         // says little.
+        let ratings_loaded = ratings.is_some();
+        let ratings = ratings.unwrap_or_default();
         let approval_cell = |id: SharedString, name: &str, up: u64, rated: u64| {
-            let (text, label) = if rated == 0 {
+            let (text, label) = if !ratings_loaded {
+                (String::new(), format!("{name}: ratings not loaded yet"))
+            } else if rated == 0 {
                 ("–".to_owned(), format!("{name}: no rated replies"))
             } else {
                 let pct = up as f64 * 100.0 / rated as f64;

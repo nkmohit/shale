@@ -3113,6 +3113,13 @@ impl ShaleUiState {
                 self.bump_sidebar_generation();
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
+                // The note has nothing left to belong to, so it is not saved.
+                if self.rating_note_editor.is_some_and(|editor| {
+                    matches!(editor.reply, RatedReply::Message { conversation_id: rated, .. }
+                        if rated == conversation_id)
+                }) {
+                    self.rating_note_editor = None;
+                }
                 self.prune_conversation_citations(conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 self.bump_sidebar_generation();
@@ -4733,13 +4740,13 @@ impl ShaleUiState {
             .unwrap_or_else(|| self.cost_summary.clone())
     }
 
-    /// Returns the ratings per model for the currently selected period, or an empty
-    /// slice until the backend responds.
+    /// Returns the ratings per model for the currently selected period, or `None`
+    /// until the backend responds.
     #[must_use]
-    pub fn displayed_ratings(&self) -> &[ModelRatings] {
+    pub fn displayed_ratings(&self) -> Option<&[ModelRatings]> {
         self.rating_summaries
             .get(&self.cost_period)
-            .map_or(&[], Vec::as_slice)
+            .map(Vec::as_slice)
     }
 
     /// Returns the rating of `reply` if that reply is loaded in this window.
@@ -4763,6 +4770,33 @@ impl ShaleUiState {
                 .filter(|session| session.id == session_id)?
                 .ratings
                 .get(&column_index),
+        }
+    }
+
+    /// Whether `reply` is part of the chat branch or Arena run that this window shows.
+    #[must_use]
+    pub(crate) fn shows_reply(&self, reply: RatedReply) -> bool {
+        match reply {
+            RatedReply::Message {
+                conversation_id,
+                message_id,
+            } => {
+                self.mode == AppMode::Chat
+                    && self
+                        .active_tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.conversation().id == conversation_id)
+                    && self.active_row_index(message_id).is_some()
+            }
+            RatedReply::ArenaColumn {
+                session_id,
+                column_index,
+            } => {
+                self.mode == AppMode::Arena
+                    && self.arena_session.as_ref().is_some_and(|session| {
+                        session.id == session_id && column_index < session.columns.len()
+                    })
+            }
         }
     }
 

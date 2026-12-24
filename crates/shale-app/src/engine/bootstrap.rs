@@ -43,6 +43,14 @@ pub(super) async fn run_engine_loop(
     for task in bootstrap_tasks {
         task.abort();
     }
+    // The last window saves its open rating note while it closes, so the command can
+    // still be in the channel.
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let AppCommand::RateReply { reply, rating } = cmd {
+            state.rating_queue.push(reply, rating);
+        }
+    }
+    state.store_waiting_ratings().await;
     shutdown_engine(&state).await;
 }
 

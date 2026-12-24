@@ -228,3 +228,67 @@ async fn arena_ratings_are_stored_changed_and_taken_back() {
     }
     handle.shutdown();
 }
+
+/// Two windows can show different periods, and a new window asks for none.
+#[tokio::test]
+async fn ratings_are_published_for_every_period() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (_, reply, _) = save_chat(&store);
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    handle
+        .send(AppCommand::RequestCostSummary {
+            period: CostPeriod::AllTime,
+        })
+        .unwrap();
+    let rating = Some(ReplyRating::new(Thumb::Up, None));
+    handle
+        .send(AppCommand::RateReply { reply, rating })
+        .unwrap();
+    assert!(next_rating(&mut rx, reply).await.is_some());
+
+    let mut waiting = CostPeriod::ALL.to_vec();
+    while !waiting.is_empty() {
+        let period = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::RatingSummaryUpdated { period, by_model } if !by_model.is_empty() => {
+                Some(period)
+            }
+            _ => None,
+        })
+        .await;
+        waiting.retain(|other| *other != period);
+    }
+    handle.shutdown();
+}
+
+/// Closing the last window saves its open note and stops the engine right after.
+#[tokio::test]
+async fn ratings_sent_right_before_shutdown_are_stored() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (conversation_id, reply, message_id) = save_chat(&store);
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let last = ReplyRating::new(Thumb::Down, Some(NOTE));
+    for rating in [ReplyRating::new(Thumb::Up, None), last.clone()] {
+        let rating = Some(rating);
+        handle
+            .send(AppCommand::RateReply { reply, rating })
+            .unwrap();
+    }
+    // Nothing yields between the commands and the stop, so the engine sees the stop first.
+    handle.shutdown_and_wait().await;
+    let tree = store.load_tree(conversation_id).unwrap();
+    assert_eq!(tree.rating(message_id), Some(&last));
+}

@@ -2,10 +2,10 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{IconName, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{IconName, Root, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{
-    App, Context, Div, ElementId, Entity, FocusHandle, Focusable as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, Window, div, px,
+    App, Context, Div, ElementId, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 use shale_core::{AppCommand, RatedReply, ReplyRating, Thumb};
 
@@ -40,6 +40,16 @@ impl RatingFocus {
         [&self.up, &self.down, &self.note]
             .iter()
             .any(|handle| handle.is_focused(window))
+    }
+
+    /// Moves the focus from the note button to the thumbs up. For a reply without a
+    /// rating, which has no note button: a focus on a control that is gone would stop
+    /// every keyboard shortcut.
+    pub(crate) fn leave_note_button(&self, window: &Window, cx: &mut App) {
+        if self.note.is_focused(window) {
+            let up = self.up.clone();
+            window.defer(cx, move |window, cx| window.focus(&up, cx));
+        }
     }
 }
 
@@ -113,6 +123,7 @@ pub(crate) fn render_rating_note(
     let view_cancel = view.clone();
     Some(
         h_flex()
+            .track_focus(&root.rating_note_focus)
             .w_full()
             .min_w_0()
             .p(px(6.))
@@ -147,6 +158,26 @@ pub(crate) fn render_rating_note(
     )
 }
 
+/// Saves the rating note that is being written in any window. Call before the
+/// application quits, because its windows then go away without being closed.
+pub fn save_open_rating_notes(cx: &mut App) {
+    for window in cx.windows() {
+        // A window that is just being updated or closed cannot be reached and is skipped.
+        let _ = window.update(cx, |root, _, cx| {
+            let view = root.downcast::<Root>().ok().and_then(|root| {
+                root.read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<ShaleRootView>()
+                    .ok()
+            });
+            if let Some(view) = view {
+                view.update(cx, |view, cx| view.save_rating_draft(cx));
+            }
+        });
+    }
+}
+
 impl ShaleRootView {
     /// Gives `reply` this thumb, or takes the rating back if it already has it. A new
     /// thumbs down also opens the note field.
@@ -160,16 +191,32 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         let current = self.state.rating(reply).cloned();
+        let note_is_open = self
+            .state
+            .rating_note_editor
+            .is_some_and(|editor| editor.reply == reply);
         if current.as_ref().is_some_and(|rating| rating.thumb == thumb) {
+            if note_is_open {
+                // Closed right away, so that leaving the field cannot rate the reply again.
+                self.close_rating_note(window, cx);
+            }
             self.emit_command(AppCommand::RateReply {
                 reply,
                 rating: None,
             });
             return;
         }
-        let rating = ReplyRating {
-            thumb,
-            note: current.and_then(|rating| rating.note),
+        let rating = if note_is_open {
+            // Keep what has been typed so far together with the new verdict.
+            let rating = ReplyRating::new(thumb, Some(&self.rating_note_input.read(cx).value()));
+            self.state.rating_note_editor = Some(RatingNoteEditor { reply, thumb });
+            self.saved_rating_note.clone_from(&rating.note);
+            rating
+        } else {
+            ReplyRating {
+                thumb,
+                note: current.and_then(|rating| rating.note),
+            }
         };
         self.emit_command(AppCommand::RateReply {
             reply,
@@ -180,6 +227,7 @@ impl ShaleRootView {
         }
     }
 
+    /// Opens the note field of `reply`. Text typed for another reply is saved first.
     pub(crate) fn open_rating_note(
         &mut self,
         reply: RatedReply,
@@ -187,6 +235,17 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .state
+            .rating_note_editor
+            .is_some_and(|editor| editor.reply == reply)
+        {
+            self.rating_note_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        self.save_rating_draft(cx);
+        self.saved_rating_note.clone_from(&rating.note);
         let previous = self.state.rating_note_editor.replace(RatingNoteEditor {
             reply,
             thumb: rating.thumb,
@@ -219,12 +278,59 @@ impl ShaleRootView {
         self.close_rating_note(window, cx);
     }
 
+    /// Saves the text of the open note field if it has changed since it was loaded or
+    /// last saved. The field stays open.
+    pub(crate) fn save_rating_draft(&mut self, cx: &App) {
+        let Some(editor) = self.state.rating_note_editor else {
+            return;
+        };
+        let text = self.rating_note_input.read(cx).value();
+        let rating = ReplyRating::new(editor.thumb, Some(text.as_ref()));
+        if rating.note == self.saved_rating_note {
+            return;
+        }
+        self.saved_rating_note.clone_from(&rating.note);
+        self.emit_command(AppCommand::RateReply {
+            reply: editor.reply,
+            rating: Some(rating),
+        });
+    }
+
     /// Closes the note field without saving.
     pub(crate) fn close_rating_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = self.state.rating_note_editor.take() {
             self.remeasure_rated_row(editor.reply, cx);
-            self.focus_handle.focus(window, cx);
+            self.release_rating_note_focus(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Saves and closes the note field if this window no longer shows its reply.
+    pub(crate) fn close_hidden_rating_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .state
+            .rating_note_editor
+            .is_some_and(|editor| !self.state.shows_reply(editor.reply))
+        {
+            self.save_rating_draft(cx);
+            self.close_rating_note(window, cx);
+        }
+    }
+
+    /// Moves the focus from the note field, which is about to go away, to the window.
+    /// No shortcut works while the focus is on a control that no longer exists.
+    pub(crate) fn release_rating_note_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.rating_note_input.read(cx).focus_handle(cx);
+        if input.is_focused(window) || self.rating_note_focus.contains_focused(window, cx) {
+            self.focus_handle.focus(window, cx);
+        }
+        // Closing Quick Ask must not give the focus back to the removed field either.
+        if self.quick_ask_previous_focus.as_ref() == Some(&input) {
+            self.quick_ask_previous_focus = None;
         }
     }
 
@@ -245,8 +351,11 @@ impl ShaleRootView {
     }
 
     /// The newest reply on the open branch that can be rated, for the command palette.
+    ///
+    /// `None` while Quick Ask covers the chat: the last reply the user sees is then the
+    /// Quick Ask answer, which cannot be rated.
     pub(crate) fn last_rateable_reply(&self) -> Option<RatedReply> {
-        if self.state.mode != AppMode::Chat {
+        if self.state.mode != AppMode::Chat || self.state.quick_ask_open {
             return None;
         }
         let conversation_id = self.state.active_tree.as_ref()?.conversation().id;

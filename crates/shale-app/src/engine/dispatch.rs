@@ -180,9 +180,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 } => LaneKey::Conversation(conversation_id),
                 RatedReply::ArenaColumn { .. } => LaneKey::Arena,
             };
+            state.rating_queue.push(reply, rating);
             let s = Arc::clone(state);
             state.enqueue_lane(lane, async move {
-                handle_rate_reply(&s, reply, rating).await;
+                handle_rate_reply(&s, reply).await;
             });
         }
         AppCommand::RunQuickAsk {
