@@ -2054,7 +2054,7 @@ fn answer_whose_chat_cannot_be_saved_comes_back_to_quick_ask(cx: &mut TestAppCon
         };
         state.quick_ask.answered_by = Some(Box::new(answered_by.clone()));
         let price = shale_core::ReplyPricing::Unknown;
-        state.quick_ask.pricing = Some(price.clone());
+        state.quick_ask.pricing = Some(price);
         let (handle, view, commands) = mount_window(cx, state);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -2099,7 +2099,7 @@ fn answer_whose_chat_cannot_be_saved_comes_back_to_quick_ask(cx: &mut TestAppCon
                 AppCommand::PromoteQuickAsk { model_id, params, pricing, preset_id, .. }
                     if *model_id == answered_by.model.model_id
                         && *params == answered_by.params
-                        && *pricing == Some(price.clone())
+                        && *pricing == Some(price)
                         && *preset_id == shale_core::ActivePreset::None
             )));
         })
