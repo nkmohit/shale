@@ -5,7 +5,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use shale_core::{
     AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId,
-    KnowledgeCitation, Message, MessageId, MessageStatus, ModelBinding, TextOrigin, ToolCallRecord,
+    KnowledgeCitation, LOCAL_PRIVATE_PRESET_ID, Message, MessageId, MessageStatus, ModelBinding,
+    PresetId, ReplyRating, TextOrigin, ToolCallRecord,
 };
 
 use super::*;
@@ -421,6 +422,18 @@ impl TreeCache {
                 .saturating_add(new_bytes);
         }
         self.evict_to_budget(Some(conversation_id));
+    }
+
+    fn update_rating(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        rating: Option<ReplyRating>,
+    ) {
+        self.bump_version(conversation_id);
+        if let Some(entry) = self.entries.get_mut(&conversation_id) {
+            entry.tree.set_rating(message_id, rating);
+        }
     }
 
     pub(super) fn append_message_content(
@@ -844,6 +857,17 @@ impl EngineState {
     ) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.update_cleaned_images(conversation_id, history);
+        }
+    }
+
+    pub(super) fn update_cached_rating(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        rating: Option<ReplyRating>,
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_rating(conversation_id, message_id, rating);
         }
     }
 

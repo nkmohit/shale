@@ -29,6 +29,7 @@ pub(super) async fn run_engine_loop(
     if state.shutdown.is_cancelled() {
         take_in_last_commands(&state, &mut cmd_rx, &refused_tx);
         flush_drafts_for_shutdown(&state).await;
+        state.store_waiting_ratings().await;
         shutdown_engine(&state).await;
         return;
     }
@@ -60,6 +61,7 @@ pub(super) async fn run_engine_loop(
     }
     // First, because the rest can use up the time the application grants for quitting.
     flush_drafts_for_shutdown(&state).await;
+    state.store_waiting_ratings().await;
     shutdown_engine(&state).await;
 }
 
@@ -78,6 +80,8 @@ fn take_in_last_commands(
             | AppCommand::PromoteQuickAsk { .. } => dispatch_command(state, cmd),
             command @ (AppCommand::SaveComposerDraft { .. }
             | AppCommand::AddDraftAttachment { .. }) => state.queue_draft_command(command),
+            // The last window saves its open rating note while it closes.
+            AppCommand::RateReply { reply, rating } => state.rating_queue.push(reply, rating),
             _ => {}
         }
     }
@@ -503,6 +507,7 @@ pub(super) fn spawn_bootstrap(
             if !wait_for_bootstrap_signal(&mut ready_rx, &cost_state.shutdown).await {
                 return;
             }
+            cost_state.dispatch_rating_summary();
             cost_state.emit_cost_summary().await;
         }));
     }
@@ -869,6 +874,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         });
         s.emit_mcp_snapshot();
         s.emit_elicitations();
+        s.dispatch_rating_summary();
         s.emit_cost_summary().await;
     });
 }

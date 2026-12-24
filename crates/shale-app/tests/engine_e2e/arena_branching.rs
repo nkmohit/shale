@@ -367,6 +367,12 @@ async fn column_finishing_after_the_pick_joins_as_a_branch_without_taking_over()
         stopped.unwrap().input_tokens > 2 * prompt_only,
         "a stopped column is billed for the conversation it sent: {stopped:?}"
     );
+    let rated = shale_core::RatedReply::ArenaColumn {
+        session_id,
+        column_index: 1,
+    };
+    let rating = shale_core::ReplyRating::new(shale_core::Thumb::Down, Some("Stopped too early"));
+    h.store.set_reply_rating(rated, Some(&rating)).unwrap();
     h.handle
         .send(AppCommand::RetryArenaColumn {
             window_id: shale_core::WindowId::new(),
@@ -377,6 +383,11 @@ async fn column_finishing_after_the_pick_joins_as_a_branch_without_taking_over()
         })
         .unwrap();
     assert_eq!(h.branches_added().await, (1, None));
+    let session = h.store.load_arena_session(session_id).unwrap();
+    assert!(
+        session.ratings.is_empty(),
+        "the rating of the first answer must not stay on the new one"
+    );
 
     let tree = h.store.load_tree(conversation_id).unwrap();
     assert_eq!(tree.conversation().active_leaf, winner);

@@ -41,6 +41,7 @@ mod openrouter_live_prices;
 mod output_limit;
 mod preset_tool_scope;
 mod provider_choice;
+mod ratings;
 mod reasoning_without_open_tag;
 mod refused_background_requests;
 mod running_work;

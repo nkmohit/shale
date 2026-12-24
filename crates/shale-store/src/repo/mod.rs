@@ -10,6 +10,7 @@ mod messages;
 mod presets;
 mod prompts;
 mod providers;
+mod ratings;
 mod row_check;
 mod settings;
 mod usage_ledger;

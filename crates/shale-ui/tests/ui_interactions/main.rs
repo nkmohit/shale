@@ -66,6 +66,7 @@ mod provider_choice;
 mod provider_setup;
 mod quick_ask;
 mod quick_ask_models;
+mod ratings;
 mod settings;
 mod settings_mcp;
 mod settings_prompts;

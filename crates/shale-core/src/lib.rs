@@ -36,6 +36,7 @@ pub mod preset;
 pub mod prompts;
 pub mod provider;
 pub mod provider_choice;
+pub mod rating;
 pub mod reply_pricing;
 pub mod request_limits;
 pub mod save;
@@ -191,6 +192,7 @@ pub use provider::{
 pub use provider_choice::{
     EndpointClass, ProviderChoiceError, endpoint_class, only_card_of_kind, resolve_provider_card,
 };
+pub use rating::{MAX_RATING_NOTE_CHARS, ModelRatings, RatedReply, ReplyRating, Thumb};
 pub use reply_pricing::{
     LOCAL_RUNTIME_ACCOUNTS, ProviderPrice, ReplyPricing, reply_cost_usd, unknown_cost_note,
 };

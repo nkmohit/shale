@@ -352,6 +352,7 @@ fn test_engine_state_with_store_and_notices(
         reported_semantic_fallback: Mutex::new(None),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
+        rating_queue: Default::default(),
         cost_cache: Mutex::new(None),
         cost_failure_notified: AtomicBool::new(false),
         knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
@@ -1371,13 +1372,17 @@ async fn deleting_the_prompt_behind_an_automatic_title_replaces_the_title() {
         assert_eq!(stored_title(&state, conv_id), title);
 
         while event_rx.try_recv().is_ok() {}
+        // The totals of the ratings are counted on another task and can come at any time.
+        let mut next_event = || loop {
+            match event_rx.try_recv() {
+                Ok(CoreEvent::RatingSummaryUpdated { .. }) => {}
+                other => return other,
+            }
+        };
         handle_delete_message(&state, conv_id, secret).await;
         assert_eq!(stored_title(&state, conv_id), "Plan a garden");
-        assert!(matches!(
-            event_rx.try_recv(),
-            Ok(CoreEvent::MessageDeleted { .. })
-        ));
-        match event_rx.try_recv().expect("title event") {
+        assert!(matches!(next_event(), Ok(CoreEvent::MessageDeleted { .. })));
+        match next_event().expect("title event") {
             CoreEvent::ConversationUpdated { conversation } => {
                 assert_eq!(conversation.title, "Plan a garden");
                 assert_eq!(conversation.active_leaf, Some(other));
@@ -4376,7 +4381,9 @@ async fn deleted_chat_imported_again_opens_and_ignores_late_writes_of_the_old_on
         assert!(
             matches!(
                 event,
-                CoreEvent::CostSummaryUpdated { .. } | CoreEvent::UsageByDayUpdated { .. }
+                CoreEvent::CostSummaryUpdated { .. }
+                    | CoreEvent::UsageByDayUpdated { .. }
+                    | CoreEvent::RatingSummaryUpdated { .. }
             ),
             "{event:?}"
         );

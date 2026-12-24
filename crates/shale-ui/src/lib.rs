@@ -76,5 +76,5 @@ pub use views::quick_ask::STANDALONE_QUICK_ASK_MIN_SIZE;
 pub use views::startup_error::{StartupErrorAction, StartupErrorView};
 pub use views::{
     KeyRepeatProbe, McpFormTransport, NewWindowCallback, RssVisibilityCallback, ShaleRootView,
-    set_key_repeat_probe,
+    save_open_rating_notes, set_key_repeat_probe,
 };

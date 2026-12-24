@@ -5,8 +5,8 @@
 
 use rusqlite::Row;
 use shale_core::{
-    AssistantPreset, ConversationId, FolderId, McpTransport, MessageId, PresetId, ProviderId,
-    ProviderKind, UsageSource,
+    ArenaSessionId, AssistantPreset, ConversationId, FolderId, McpTransport, MessageId, PresetId,
+    ProviderId, ProviderKind, UsageSource,
 };
 
 use crate::error::{StoreError, StoreResult};
@@ -87,6 +87,24 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
         table: "arena_sessions",
         columns: "id, prompt, columns_json, winner, created_at, context_json",
         decode: |r| arena_from_row(arena_row(r)?).map(drop),
+    },
+    RowCheck {
+        table: "reply_ratings",
+        columns: "id, message_id, conversation_id, arena_session_id, arena_column, provider_id, \
+                  model_id, replied_at, rating, note",
+        decode: |r| {
+            r.get::<_, i64>(0)?;
+            parse_opt_id::<MessageId>("rated message", r.get(1)?)?;
+            parse_opt_id::<ConversationId>("rated conversation", r.get(2)?)?;
+            parse_opt_id::<ArenaSessionId>("rated arena session", r.get(3)?)?;
+            r.get::<_, Option<i64>>(4)?;
+            r.get::<_, String>(5)?;
+            r.get::<_, String>(6)?;
+            r.get::<_, i64>(7)?;
+            r.get::<_, i64>(8)?;
+            r.get::<_, Option<String>>(9)?;
+            Ok(())
+        },
     },
     RowCheck {
         table: "usage_ledger",

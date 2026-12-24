@@ -22,10 +22,11 @@ use shale_core::usage_by_day::{CostKnowledge, UsageTotals};
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
     GlobalHotkeyState, KeepLoaded, McpAuthStatus, McpServerConfig, McpServerStatus, McpTransport,
-    ModelHost, NotificationDuration, NotificationLevel, OllamaSettings, PresetInstance,
-    PromptCategory, PromptImportMode, ProviderConfig, ProviderId, ProviderKind, ProviderPrice,
-    ReasoningEffort, ReplyPricing, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
-    builtin_presets, discover_template_variables, import_zed_theme_json,
+    ModelCostBreakdown, ModelHost, NotificationDuration, NotificationLevel, OllamaSettings,
+    PresetInstance, PromptCategory, PromptImportMode, ProviderConfig, ProviderId, ProviderKind,
+    ProviderPrice, ReasoningEffort, ReplyPricing, SecretKey, ShaleThemeTokens, ThemeAppearance,
+    TokenUsage, UpdateCheckStatus, builtin_presets, discover_template_variables,
+    import_zed_theme_json,
 };
 
 use crate::actions::ShortcutSection;
@@ -2964,6 +2965,7 @@ impl ShaleRootView {
         };
         let period = self.state.cost_period;
         let period_heading = period.heading();
+        let ratings = self.state.displayed_ratings();
 
         let period_btn =
             |target_period: CostPeriod, window: &mut Window, cx: &mut Context<Self>| {
@@ -3056,9 +3058,38 @@ impl ShaleRootView {
         let col_in_w = if compact_table { px(78.) } else { px(102.) };
         let col_out_w = if compact_table { px(78.) } else { px(102.) };
         let col_cost_w = if compact_table { px(64.) } else { px(78.) };
+        let col_approval_w = px(112.);
+
+        // Shows how many ratings stand behind the share, because "100%" of one reply
+        // says little.
+        let ratings_loaded = ratings.is_some();
+        let ratings = ratings.unwrap_or_default();
+        let approval_cell = |id: SharedString, name: &str, up: u64, rated: u64| {
+            let (text, label) = if !ratings_loaded {
+                (String::new(), format!("{name}: ratings not loaded yet"))
+            } else if rated == 0 {
+                ("–".to_owned(), format!("{name}: no rated replies"))
+            } else {
+                let pct = up as f64 * 100.0 / rated as f64;
+                (
+                    format!("{pct:.0}% ({}/{})", format_number(up), format_number(rated)),
+                    format!("{name}: {pct:.0}% approval, {up} thumbs up of {rated} rated replies"),
+                )
+            };
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(label)
+                .w(col_approval_w)
+                .text_right()
+                .font_family(mono.clone())
+                .font_features(tabular_mono_features())
+                .whitespace_nowrap()
+                .child(text)
+        };
 
         // Per-model breakdown table inside horizontal-scroll wrapper so COST & SHARE never clip at 1024px/900px
-        let mut table_inner = v_flex().w_full().min_w(px(520.)).child(
+        let mut table_inner = v_flex().w_full().min_w(px(632.)).child(
             h_flex()
                 .h(px(34.))
                 .px(px(12.))
@@ -3100,6 +3131,13 @@ impl ShaleRootView {
                 )
                 .child(
                     div()
+                        .w(col_approval_w)
+                        .text_right()
+                        .whitespace_nowrap()
+                        .child("APPROVAL"),
+                )
+                .child(
+                    div()
                         .flex_1()
                         .min_w(px(88.))
                         .pl(px(12.))
@@ -3108,7 +3146,50 @@ impl ShaleRootView {
                 ),
         );
 
-        let providers = summary.by_provider();
+        // A model can have ratings without usage: replies in an imported chat can be
+        // rated, but were not paid for here.
+        let mut listed = summary.clone();
+        for rated in ratings {
+            if !summary.by_model.iter().any(|used| {
+                used.provider_kind == rated.provider_kind && used.model_id == rated.model_id
+            }) {
+                listed.by_model.push(ModelCostBreakdown {
+                    provider_kind: rated.provider_kind,
+                    model_id: rated.model_id.clone(),
+                    request_count: 0,
+                    unpriced_requests: 0,
+                    usage: TokenUsage::default(),
+                    cost_usd: 0.0,
+                });
+            }
+        }
+        let providers = listed.by_provider();
+        // Approval of one model, or of all models of a provider.
+        let approval_of = |kind: ProviderKind, model_id: Option<&str>| {
+            let counted = || {
+                ratings.iter().filter(move |r| {
+                    r.provider_kind == kind && model_id.is_none_or(|id| r.model_id == id)
+                })
+            };
+            let (id, name) = match model_id {
+                Some(model_id) => (
+                    format!("cost-approval-{}-{model_id}", kind.display_name()),
+                    format!("{} {model_id}", kind.display_name()),
+                ),
+                None => (
+                    format!("cost-approval-{}", kind.display_name()),
+                    format!("All {} models", kind.display_name()),
+                ),
+            };
+            approval_cell(
+                SharedString::from(id),
+                &name,
+                counted().map(|r| r.up).sum(),
+                counted().map(|r| r.rated()).sum(),
+            )
+            .text_color(p.muted_foreground)
+            .into_any_element()
+        };
         let max_share = providers
             .iter()
             .map(|r| r.totals.cost_usd)
@@ -3116,123 +3197,125 @@ impl ShaleRootView {
             .max(0.0001);
 
         // Shared by the provider subtotals and the model rows below them.
-        let usage_row = |name: AnyElement, kind: ProviderKind, totals: &UsageTotals| {
-            let is_unknown = totals.cost_knowledge() == CostKnowledge::Unknown;
-            let share_text = if is_unknown {
-                "?".to_owned()
-            } else if total_cost > 0.0 {
-                format!("{:.0}%", (totals.cost_usd / total_cost) * 100.0)
-            } else {
-                "0%".to_owned()
+        let usage_row =
+            |name: AnyElement, kind: ProviderKind, totals: &UsageTotals, approval: AnyElement| {
+                let is_unknown = totals.cost_knowledge() == CostKnowledge::Unknown;
+                let share_text = if is_unknown {
+                    "?".to_owned()
+                } else if total_cost > 0.0 {
+                    format!("{:.0}%", (totals.cost_usd / total_cost) * 100.0)
+                } else {
+                    "0%".to_owned()
+                };
+                let bar_ratio = if totals.cost_usd > 0.0 {
+                    (totals.cost_usd / max_share).clamp(0.05, 1.0) as f32
+                } else {
+                    0.02
+                };
+                let dot_color = provider_dot_color(kind, p.is_dark);
+                h_flex()
+                    .h(px(38.))
+                    .px(px(12.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .text_size(px(12.))
+                    .child(
+                        h_flex()
+                            .w(col_model_w)
+                            .gap(px(6.))
+                            .items_center()
+                            .min_w_0()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .w(col_reqs_w)
+                            .text_right()
+                            .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
+                            .text_color(p.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(format_number(totals.request_count)),
+                    )
+                    .child(
+                        div()
+                            .w(col_in_w)
+                            .text_right()
+                            .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
+                            .text_color(p.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(format_number(totals.usage.input_tokens)),
+                    )
+                    .child(
+                        div()
+                            .w(col_out_w)
+                            .text_right()
+                            .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
+                            .text_color(p.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(format_number(totals.usage.output_tokens)),
+                    )
+                    .child(
+                        div()
+                            .w(col_cost_w)
+                            .text_right()
+                            .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .text_color(if is_unknown {
+                                p.muted_foreground
+                            } else if totals.cost_usd == 0.0 {
+                                p.success
+                            } else {
+                                p.foreground
+                            })
+                            .child(format_cost(
+                                totals.cost_usd,
+                                totals.request_count,
+                                totals.unpriced_requests,
+                            )),
+                    )
+                    .child(approval)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(88.))
+                            .pl(px(12.))
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(p.border_subtle)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(bar_ratio))
+                                            .rounded_full()
+                                            .bg(dot_color.opacity(0.85)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(34.))
+                                    .text_right()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(p.tertiary)
+                                    .whitespace_nowrap()
+                                    .child(share_text),
+                            ),
+                    )
             };
-            let bar_ratio = if totals.cost_usd > 0.0 {
-                (totals.cost_usd / max_share).clamp(0.05, 1.0) as f32
-            } else {
-                0.02
-            };
-            let dot_color = provider_dot_color(kind, p.is_dark);
-            h_flex()
-                .h(px(38.))
-                .px(px(12.))
-                .border_t_1()
-                .border_color(p.border_subtle)
-                .items_center()
-                .text_size(px(12.))
-                .child(
-                    h_flex()
-                        .w(col_model_w)
-                        .gap(px(6.))
-                        .items_center()
-                        .min_w_0()
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .w(col_reqs_w)
-                        .text_right()
-                        .font_family(mono.clone())
-                        .font_features(tabular_mono_features())
-                        .text_color(p.muted_foreground)
-                        .whitespace_nowrap()
-                        .child(format_number(totals.request_count)),
-                )
-                .child(
-                    div()
-                        .w(col_in_w)
-                        .text_right()
-                        .font_family(mono.clone())
-                        .font_features(tabular_mono_features())
-                        .text_color(p.muted_foreground)
-                        .whitespace_nowrap()
-                        .child(format_number(totals.usage.input_tokens)),
-                )
-                .child(
-                    div()
-                        .w(col_out_w)
-                        .text_right()
-                        .font_family(mono.clone())
-                        .font_features(tabular_mono_features())
-                        .text_color(p.muted_foreground)
-                        .whitespace_nowrap()
-                        .child(format_number(totals.usage.output_tokens)),
-                )
-                .child(
-                    div()
-                        .w(col_cost_w)
-                        .text_right()
-                        .font_family(mono.clone())
-                        .font_features(tabular_mono_features())
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .text_color(if is_unknown {
-                            p.muted_foreground
-                        } else if totals.cost_usd == 0.0 {
-                            p.success
-                        } else {
-                            p.foreground
-                        })
-                        .child(format_cost(
-                            totals.cost_usd,
-                            totals.request_count,
-                            totals.unpriced_requests,
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w(px(88.))
-                        .pl(px(12.))
-                        .gap(px(6.))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(6.))
-                                .rounded_full()
-                                .bg(p.border_subtle)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(bar_ratio))
-                                        .rounded_full()
-                                        .bg(dot_color.opacity(0.85)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(34.))
-                                .text_right()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .font_family(mono.clone())
-                                .font_features(tabular_mono_features())
-                                .text_color(p.tertiary)
-                                .whitespace_nowrap()
-                                .child(share_text),
-                        ),
-                )
-        };
 
         for provider in &providers {
             let kind = provider.provider_kind;
@@ -3264,34 +3347,39 @@ impl ShaleRootView {
                         .child(kind.display_name()),
                 );
             table_inner = table_inner.child(
-                usage_row(name.into_any_element(), kind, totals)
-                    .id(id)
-                    .test_support()
-                    .role(gpui_kit::Role::Button)
-                    .aria_expanded(!collapsed)
-                    .aria_label(format!(
-                        "{} subtotal: {}, {}, {}",
-                        kind.display_name(),
-                        format_cost(
-                            totals.cost_usd,
-                            totals.request_count,
-                            totals.unpriced_requests
-                        ),
-                        format_count(totals.request_count, "request"),
-                        format_model_count(provider.models.len()),
-                    ))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .shale_focus_ring(p)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let collapsed = &mut this.state.collapsed_usage_providers;
-                        if !collapsed.remove(&kind) {
-                            collapsed.insert(kind);
-                        }
-                        cx.notify();
-                    })),
+                usage_row(
+                    name.into_any_element(),
+                    kind,
+                    totals,
+                    approval_of(kind, None),
+                )
+                .id(id)
+                .test_support()
+                .role(gpui_kit::Role::Button)
+                .aria_expanded(!collapsed)
+                .aria_label(format!(
+                    "{} subtotal: {}, {}, {}",
+                    kind.display_name(),
+                    format_cost(
+                        totals.cost_usd,
+                        totals.request_count,
+                        totals.unpriced_requests
+                    ),
+                    format_count(totals.request_count, "request"),
+                    format_model_count(provider.models.len()),
+                ))
+                .track_focus(&focus)
+                .tab_index(0)
+                .tab_stop(true)
+                .cursor_pointer()
+                .shale_focus_ring(p)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let collapsed = &mut this.state.collapsed_usage_providers;
+                    if !collapsed.remove(&kind) {
+                        collapsed.insert(kind);
+                    }
+                    cx.notify();
+                })),
             );
             if collapsed {
                 continue;
@@ -3305,13 +3393,18 @@ impl ShaleRootView {
                     .text_color(p.muted_foreground)
                     .child(model.model_id.clone());
                 table_inner = table_inner.child(
-                    usage_row(name.into_any_element(), kind, &model.totals())
-                        .id(SharedString::from(format!(
-                            "usage-model-{}-{}",
-                            kind.display_name(),
-                            model.model_id
-                        )))
-                        .test_support(),
+                    usage_row(
+                        name.into_any_element(),
+                        kind,
+                        &model.totals(),
+                        approval_of(kind, Some(&model.model_id)),
+                    )
+                    .id(SharedString::from(format!(
+                        "usage-model-{}-{}",
+                        kind.display_name(),
+                        model.model_id
+                    )))
+                    .test_support(),
                 );
             }
         }
@@ -3365,6 +3458,12 @@ impl ShaleRootView {
                         .whitespace_nowrap()
                         .child(total_cost_text.clone()),
                 )
+                .child(approval_cell(
+                    "cost-approval-total".into(),
+                    "All models",
+                    ratings.iter().map(|r| r.up).sum(),
+                    ratings.iter().map(|r| r.rated()).sum(),
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -3613,6 +3712,16 @@ impl ShaleRootView {
                     )
             })
             .child(table)
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.muted_foreground)
+                    .child(
+                        "Approval is the share of thumbs up among the replies you rated, by the \
+                         date of the reply. Ratings stay on this computer and are never sent to a \
+                         provider.",
+                    ),
+            )
     }
 
     /// The button that makes the edited preset use exactly this provider card.

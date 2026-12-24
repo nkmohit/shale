@@ -55,6 +55,7 @@ enum EventKey {
     /// The flag tells whether the event also carries the monthly summary, which a
     /// later event without one must not discard.
     CostSummary(CostPeriod, bool),
+    RatingSummary(CostPeriod),
     LocalRuntimes,
     HotkeyStatus,
     SecretStoreStatus,
@@ -120,6 +121,9 @@ fn delivery(event: &CoreEvent) -> Delivery {
             monthly_summary,
             ..
         } => Delivery::Snapshot(EventKey::CostSummary(*period, monthly_summary.is_some())),
+        CoreEvent::RatingSummaryUpdated { period, .. } => {
+            Delivery::Snapshot(EventKey::RatingSummary(*period))
+        }
         CoreEvent::LocalRuntimesDiscovered { .. } => Delivery::Snapshot(EventKey::LocalRuntimes),
         CoreEvent::GlobalHotkeyStatusUpdated { .. } => Delivery::Snapshot(EventKey::HotkeyStatus),
         CoreEvent::SecretStoreStatusChanged { .. } => {
@@ -202,6 +206,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::AudioModelsListed { .. }
         | CoreEvent::SaveDestinationChecked { .. }
         | CoreEvent::ExportNeedsReplaceConfirmation { .. }
+        | CoreEvent::ReplyRated { .. }
         | CoreEvent::ConversationDeleted { .. }
         | CoreEvent::StreamFinished { .. }
         | CoreEvent::StreamError { .. }
