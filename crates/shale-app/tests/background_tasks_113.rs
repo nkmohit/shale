@@ -481,7 +481,6 @@ async fn export_conversation_deduplicates_and_drains_on_shutdown() {
             conversation_id: conv_id,
             format: ExportFormat::Markdown,
             destination_path: dest.clone(),
-            overwrite_existing: false,
         })
         .expect("send export 1");
     handle
@@ -489,10 +488,16 @@ async fn export_conversation_deduplicates_and_drains_on_shutdown() {
             conversation_id: conv_id,
             format: ExportFormat::Markdown,
             destination_path: dest,
-            overwrite_existing: false,
         })
         .expect("send export 2");
 
+    // The second request is dropped, and the user is told.
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::Notification { title, .. } if title == "Export Already Running" => Some(()),
+        CoreEvent::Notification { title, .. } => panic!("unexpected notification: {title}"),
+        _ => None,
+    })
+    .await;
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
         CoreEvent::Notification {
             level: NotificationLevel::Success,

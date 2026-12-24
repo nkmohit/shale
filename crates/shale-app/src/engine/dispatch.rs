@@ -17,8 +17,9 @@ use super::conversations::{
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
-    dispatch_export_artifact, handle_export_conversation, handle_import_auto,
-    handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
+    ExportDestination, dispatch_check_save_destination, dispatch_export_artifact,
+    dispatch_export_conversation, handle_import_auto, handle_import_chatgpt,
+    handle_import_default_external_config, handle_import_external_config,
 };
 use super::knowledge::{
     handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
@@ -434,29 +435,33 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             format,
             destination_path,
-            overwrite_existing,
-        } => {
-            let s = Arc::clone(state);
-            if !state.try_spawn_background_task(
-                BackgroundTaskKey::ExportConversation(conversation_id),
-                move |cancel| async move {
-                    handle_export_conversation(
-                        &s,
-                        conversation_id,
-                        format,
-                        destination_path,
-                        overwrite_existing,
-                        cancel,
-                    )
-                    .await;
-                },
-            ) {
-                tracing::debug!(
-                    %conversation_id,
-                    "deduplicated in-flight ExportConversation request"
-                );
-            }
-        }
+        } => dispatch_export_conversation(
+            state,
+            conversation_id,
+            format,
+            ExportDestination::Requested(destination_path),
+        ),
+        AppCommand::CheckSaveDestination {
+            window_id,
+            request_id,
+            destination,
+        } => dispatch_check_save_destination(state, window_id, request_id, destination),
+        AppCommand::ExportConversationToConfirmedPath {
+            window_id,
+            conversation_id,
+            format,
+            destination,
+            permission,
+        } => dispatch_export_conversation(
+            state,
+            conversation_id,
+            format,
+            ExportDestination::Picked {
+                path: destination,
+                permission,
+                window_id,
+            },
+        ),
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);
         }

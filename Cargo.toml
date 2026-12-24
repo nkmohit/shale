@@ -73,6 +73,8 @@ unicode-segmentation = "1"
 # NFC only. `idna` already links this crate, so the Unicode tables are not duplicated.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 flate2 = "1"
+# Reads the file ID on Windows, which the standard library does not offer yet
+winapi-util = "0.1"
 # Verifies the minisign signature on release checksum manifests (no dependencies)
 minisign-verify = "0.3.2"
 

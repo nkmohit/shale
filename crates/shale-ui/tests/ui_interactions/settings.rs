@@ -726,12 +726,12 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
     assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/claude_desktop_config.json")));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, overwrite_existing: false, .. }
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, .. }
         if destination_path == "gpui-virtualized-scroll-&-mcp-tools.md"
     )));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, overwrite_existing: false, .. }
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, .. }
         if destination_path == "gpui-virtualized-scroll-&-mcp-tools.json"
     )));
     let exports = cmds
@@ -739,6 +739,591 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         .filter(|c| matches!(c, AppCommand::ExportConversation { .. }))
         .count();
     assert_eq!(exports, 2, "one export per double-clicked button");
+}
+
+#[gpui_kit::test]
+fn data_settings_browse_buttons_fill_paths_from_native_pickers_426(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, commands) = mount_window(cx, state);
+    let (chat_input, config_input, export_input) = cx.update(|cx| {
+        let view = view.read(cx);
+        (
+            view.import_path_input().clone(),
+            view.external_config_path_input().clone(),
+            view.export_path_input().clone(),
+        )
+    });
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+
+    // Both imports open a single-file picker, and the chosen path lands in the matching field.
+    for (button, input, path) in [
+        (
+            "settings-import-auto-browse-btn",
+            &chat_input,
+            "/tmp/picked/conversations.json",
+        ),
+        (
+            "settings-import-config-browse-btn",
+            &config_input,
+            "/tmp/picked/mcp.json",
+        ),
+    ] {
+        assert!(!cx.did_prompt_for_paths());
+        click(cx, button);
+        assert!(cx.did_prompt_for_paths(), "{button} must open a picker");
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            Some(vec![path.into()])
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| input.read(cx).value().to_string()), path);
+
+        // Cancelling a second prompt keeps the path that is already there.
+        click(cx, button);
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| input.read(cx).value().to_string()), path);
+    }
+
+    // Export opens a save panel instead.
+    let export_path = "/tmp/picked/thread.md";
+    click(cx, "settings-export-browse-btn");
+    assert!(cx.did_prompt_for_new_path());
+    assert!(!cx.did_prompt_for_paths());
+    cx.simulate_new_path_selection(|_| Some(export_path.into()));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| export_input.read(cx).value().to_string()),
+        export_path
+    );
+
+    // Browsing only fills the fields. The existing buttons then submit the chosen paths.
+    let is_submit = |c: &AppCommand| {
+        matches!(
+            c,
+            AppCommand::ImportAuto { .. }
+                | AppCommand::ImportExternalConfig { .. }
+                | AppCommand::ExportConversation { .. }
+                | AppCommand::ExportConversationToConfirmedPath { .. }
+        )
+    };
+    assert!(!commands.lock().unwrap().iter().any(is_submit));
+    click(cx, "settings-import-auto-btn");
+    click(cx, "settings-import-config-btn");
+    click(cx, "export-md-btn");
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportAuto { source_path } if source_path == "/tmp/picked/conversations.json")));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/picked/mcp.json")));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ExportConversationToConfirmedPath { destination, .. } if destination.as_os_str() == export_path)));
+}
+
+/// A destination confirmed in the save panel is valid for one export of one thread. Reusing it
+/// would silently replace the file that the first export wrote.
+#[gpui_kit::test]
+fn picked_export_destination_is_used_for_one_export_only_426(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, commands) = mount_window(cx, state);
+    let export_input = cx.update(|cx| view.read(cx).export_path_input().clone());
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    let answer_save_panel = |cx: &mut TestAppContext, path: &'static str| {
+        cx.simulate_new_path_selection(|_| Some(path.into()));
+        cx.run_until_parked();
+    };
+    let set_export_path = |cx: &mut TestAppContext, path: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            export_input.update(cx, |s, cx| s.set_value(path, window, cx));
+        })
+        .unwrap();
+    };
+    let open_thread = |cx: &mut TestAppContext, title: &str| {
+        let tree = ConversationTree::new(Conversation::new(title));
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ConversationLoaded {
+                        tree: Box::new(tree),
+                    },
+                    window,
+                    cx,
+                );
+                v.set_mode(AppMode::Settings, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    let field = |cx: &mut TestAppContext| cx.update(|cx| export_input.read(cx).value().to_string());
+    let exported_paths = || -> Vec<String> {
+        commands
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|c| match c {
+                AppCommand::ExportConversation {
+                    destination_path, ..
+                } => Some(destination_path),
+                AppCommand::ExportConversationToConfirmedPath { destination, .. } => {
+                    Some(format!("confirmed {}", destination.display()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // The second format must not replace the file that the first one wrote.
+    open_thread(cx, "Thread A");
+    click(cx, "settings-export-browse-btn");
+    answer_save_panel(cx, "/tmp/picked/a.md");
+    click(cx, "export-md-btn");
+    assert_eq!(field(cx), "");
+    click(cx, "export-json-btn");
+    assert_eq!(
+        exported_paths(),
+        ["confirmed /tmp/picked/a.md", "thread-a.json"]
+    );
+
+    // Editing a picked path does not make it reusable.
+    click(cx, "settings-export-browse-btn");
+    answer_save_panel(cx, "/tmp/picked/a.md");
+    set_export_path(cx, "/tmp/picked/a2.md");
+    click(cx, "export-md-btn");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    click(cx, "export-md-btn");
+    assert_eq!(exported_paths(), ["/tmp/picked/a2.md", "thread-a.md"]);
+
+    // An unused destination does not carry over to another thread.
+    click(cx, "settings-export-browse-btn");
+    answer_save_panel(cx, "/tmp/picked/a.md");
+    open_thread(cx, "Thread B");
+    assert_eq!(field(cx), "");
+    click(cx, "export-md-btn");
+    assert_eq!(exported_paths(), ["thread-b.md"]);
+
+    // Neither does one that is confirmed only after the thread changed.
+    click(cx, "settings-export-browse-btn");
+    open_thread(cx, "Thread C");
+    answer_save_panel(cx, "/tmp/picked/b.md");
+    assert_eq!(field(cx), "");
+    assert!(cx.update(|cx| {
+        view.read(cx)
+            .state()
+            .notifications
+            .iter()
+            .any(|n| n.title == "Export destination not used")
+    }));
+    click(cx, "export-md-btn");
+    assert_eq!(exported_paths(), ["thread-c.md"]);
+
+    // A path the user typed never went through the panel and stays as before.
+    set_export_path(cx, "/tmp/typed/c.md");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    click(cx, "export-md-btn");
+    assert_eq!(field(cx), "/tmp/typed/c.md");
+    assert_eq!(exported_paths(), ["/tmp/typed/c.md"]);
+}
+
+/// The first click uses up a picked destination, so a repeated click would write the default
+/// name instead and could replace a file that the user never chose.
+#[gpui_kit::test]
+fn repeated_export_clicks_write_the_picked_destination_only_426(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, commands) = mount_window(cx, state);
+    let exports = || {
+        let is_export = |c: &AppCommand| {
+            matches!(
+                c,
+                AppCommand::ExportConversation { .. }
+                    | AppCommand::ExportConversationToConfirmedPath { .. }
+            )
+        };
+        let mut commands = commands.lock().unwrap();
+        commands.drain(..).filter(is_export).collect::<Vec<_>>()
+    };
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    // A mouse click with a chosen click count: 2 is the second click of a double click, however
+    // long the interval in the system settings is.
+    let click_with_count = |cx: &mut TestAppContext, id: &'static str, click_count: usize| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let position = window.find(id).bounds().center();
+            let down = gpui_kit::MouseDownEvent {
+                position,
+                click_count,
+                ..Default::default()
+            };
+            let up = gpui_kit::MouseUpEvent {
+                position,
+                click_count,
+                ..Default::default()
+            };
+            window.dispatch_event(gpui_kit::PlatformInput::MouseDown(down), cx);
+            window.render_frame(cx);
+            window.dispatch_event(gpui_kit::PlatformInput::MouseUp(up), cx);
+        })
+        .unwrap();
+    };
+
+    for button in ["export-md-btn", "export-json-btn"] {
+        // The trailing space is part of the name: without it, this is another file.
+        let picked = std::path::PathBuf::from("/tmp/picked/report ");
+        click(cx, "settings-export-browse-btn");
+        cx.simulate_new_path_selection(|_| Some(picked.clone()));
+        cx.run_until_parked();
+
+        click(cx, button);
+        // Separate clicks, as from a key press, each within the interval of the one before.
+        for _ in 0..3 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(700));
+            click(cx, button);
+        }
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        click_with_count(cx, button, 2);
+
+        let written = exports();
+        assert!(
+            matches!(
+                written.as_slice(),
+                [AppCommand::ExportConversationToConfirmedPath { destination, .. }]
+                    if *destination == picked
+            ),
+            "{button}: {written:?}"
+        );
+
+        // A later single click is a new request.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        click_with_count(cx, button, 1);
+        assert!(matches!(
+            exports().as_slice(),
+            [AppCommand::ExportConversation { .. }]
+        ));
+
+        // So is another path in the field, however soon the click comes.
+        cx.update_window(handle.into(), |_, window, cx| {
+            let input = view.read(cx).export_path_input().clone();
+            input.update(cx, |s, cx| s.set_value("/tmp/pasted/b.md", window, cx));
+        })
+        .unwrap();
+        click_with_count(cx, button, 1);
+        click_with_count(cx, button, 1);
+        let written = exports();
+        assert!(
+            matches!(
+                written.as_slice(),
+                [AppCommand::ExportConversation { destination_path, .. }]
+                    if destination_path == "/tmp/pasted/b.md"
+            ),
+            "{button}: {written:?}"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            let input = view.read(cx).export_path_input().clone();
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        })
+        .unwrap();
+    }
+}
+
+/// A window with the data settings open, and helpers to export to a picked file.
+struct ExportWindow {
+    handle: WindowHandle<Root>,
+    view: Entity<ShaleRootView>,
+    commands: Arc<Mutex<Vec<AppCommand>>>,
+}
+
+impl ExportWindow {
+    fn open(cx: &mut TestAppContext) -> Self {
+        let mut state = demo_showcase_state();
+        state.mode = AppMode::Settings;
+        state.settings_tab = SettingsTab::Data;
+        let (handle, view, commands) = mount_window(cx, state);
+        Self {
+            handle,
+            view,
+            commands,
+        }
+    }
+
+    fn id(&self, cx: &mut TestAppContext) -> shale_core::WindowId {
+        cx.update(|cx| self.view.read(cx).state().window_id)
+    }
+
+    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    }
+
+    fn pick(&self, cx: &mut TestAppContext, path: &'static str) {
+        self.click(cx, "settings-export-browse-btn");
+        cx.simulate_new_path_selection(|_| Some(path.into()));
+        cx.run_until_parked();
+    }
+
+    fn receive(&self, cx: &mut TestAppContext, event: CoreEvent) {
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            self.view
+                .update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        })
+        .unwrap();
+    }
+
+    /// The request IDs of the checks sent since the last call, and the exports with their
+    /// permissions. Every command must name this window.
+    fn sent(&self, cx: &mut TestAppContext) -> (Vec<u64>, Vec<(String, SavePermission)>) {
+        let own_id = self.id(cx);
+        let (mut checks, mut exports) = (Vec::new(), Vec::new());
+        for command in self.commands.lock().unwrap().drain(..) {
+            match command {
+                AppCommand::CheckSaveDestination {
+                    window_id,
+                    request_id,
+                    ..
+                } => {
+                    assert_eq!(window_id, own_id);
+                    checks.push(request_id);
+                }
+                AppCommand::ExportConversationToConfirmedPath {
+                    window_id,
+                    destination,
+                    permission,
+                    ..
+                } => {
+                    assert_eq!(window_id, own_id);
+                    exports.push((destination.display().to_string(), permission));
+                }
+                _ => {}
+            }
+        }
+        (checks, exports)
+    }
+}
+
+/// A file as the engine reports it. Different numbers stand for different files.
+fn file_identity(number: u64) -> shale_core::FileIdentity {
+    shale_core::FileIdentity {
+        file_id: Some((1, number)),
+        size: 10,
+        modified: None,
+    }
+}
+
+fn existing_file_question(
+    window_id: shale_core::WindowId,
+    path: &str,
+    existing: shale_core::FileIdentity,
+) -> CoreEvent {
+    CoreEvent::ExportNeedsReplaceConfirmation {
+        window_id,
+        conversation_id: shale_core::ConversationId::new(),
+        format: shale_core::ExportFormat::Markdown,
+        destination: path.into(),
+        existing,
+    }
+}
+
+/// An export may replace only the file that the engine saw when the save panel closed. Without
+/// that answer, or with one for another panel or window, it may replace nothing.
+#[gpui_kit::test]
+fn picked_export_carries_what_the_engine_saw_when_the_panel_closed_426(cx: &mut TestAppContext) {
+    let window = ExportWindow::open(cx);
+    let own_id = window.id(cx);
+    let path = "/tmp/picked/notes.v2.md";
+    let replace = |number| SavePermission::Replace(file_identity(number));
+    let checked = |window_id, request_id, permission| CoreEvent::SaveDestinationChecked {
+        window_id,
+        request_id,
+        permission,
+    };
+
+    // The export comes before the answer.
+    window.pick(cx, path);
+    window.click(cx, "export-md-btn");
+    let (checks, exports) = window.sent(cx);
+    let [first] = checks[..] else {
+        panic!("one check per panel: {checks:?}");
+    };
+    assert_eq!(exports, [(path.to_owned(), SavePermission::CreateOnly)]);
+
+    // Late answers about the first panel, and answers for another window, change nothing.
+    window.pick(cx, path);
+    let (checks, _) = window.sent(cx);
+    let [second] = checks[..] else {
+        panic!("one check per panel: {checks:?}");
+    };
+    assert_ne!(first, second);
+    window.receive(cx, checked(own_id, second, replace(2)));
+    window.receive(cx, checked(own_id, first, replace(1)));
+    window.receive(cx, checked(shale_core::WindowId::new(), second, replace(3)));
+    window.click(cx, "export-md-btn");
+    assert_eq!(window.sent(cx).1, [(path.to_owned(), replace(2))]);
+}
+
+/// Every export that finds another file gets its own question, in the window that sent it.
+#[gpui_kit::test]
+fn several_exports_at_once_each_get_their_question_426(cx: &mut TestAppContext) {
+    let windows = [ExportWindow::open(cx), ExportWindow::open(cx)];
+    let own_id = windows[0].id(cx);
+    assert_ne!(own_id, windows[1].id(cx));
+
+    // GPUI's own prompt would drop the first question if the second one opened over it, so the
+    // second one waits.
+    for (path, number) in [("/tmp/a.md", 1), ("/tmp/b.md", 2), ("/tmp/c.md", 3)] {
+        for window in &windows {
+            window.receive(
+                cx,
+                existing_file_question(own_id, path, file_identity(number)),
+            );
+        }
+    }
+    let answers = [
+        ("a.md", "Cancel", None),
+        (
+            "b.md",
+            "Replace",
+            Some(SavePermission::Replace(file_identity(2))),
+        ),
+        ("c.md", "Keep Both", Some(SavePermission::KeepBoth)),
+    ];
+    for (name, answer, permission) in answers {
+        let (question, detail) = cx.pending_prompt().expect("a question is open");
+        assert!(question.contains(name), "{question}");
+        assert!(detail.contains("/tmp"), "{detail}");
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        let expected = permission.map(|permission| (format!("/tmp/{name}"), permission));
+        assert_eq!(windows[0].sent(cx).1, Vec::from_iter(expected));
+    }
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(windows[1].sent(cx).1, []);
+}
+
+/// On macOS, GPUI puts the keyboard focus on the last button that is not Cancel, so Space presses
+/// it. The first button would get the Return key. Neither may be Replace.
+#[gpui_kit::test]
+fn no_key_that_is_pressed_by_habit_replaces_a_file_426(cx: &mut TestAppContext) {
+    let window = ExportWindow::open(cx);
+    let own_id = window.id(cx);
+    let buttons = Arc::new(Mutex::new(Vec::new()));
+    let sink = buttons.clone();
+    cx.update(|cx| {
+        cx.set_prompt_builder(move |level, message, detail, actions, handle, window, cx| {
+            *sink.lock().unwrap() = actions.to_vec();
+            gpui_kit::fallback_prompt_renderer(level, message, detail, actions, handle, window, cx)
+        });
+    });
+    window.receive(
+        cx,
+        existing_file_question(own_id, "/tmp/a.md", file_identity(1)),
+    );
+    let buttons = buttons.lock().unwrap();
+    assert!(buttons[0].is_cancel());
+    let focused = buttons.iter().rev().find(|button| !button.is_cancel());
+    assert_eq!(focused.unwrap().label().as_ref(), "Keep Both");
+}
+
+/// GPUI can shorten `a.md.md` to `a.md` after the macOS save panel closed, so the panel may never
+/// have asked about `a.md`. A file with that name is then never replaced without a question.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn picked_name_that_may_be_shortened_gives_no_permission_to_replace_426(cx: &mut TestAppContext) {
+    let window = ExportWindow::open(cx);
+    // GPUI never changes a name into one with two dots, so the panel's own question counts.
+    for (path, is_checked) in [
+        ("/tmp/picked/notes.v2.md", true),
+        ("/tmp/picked/notes.md", false),
+    ] {
+        window.pick(cx, path);
+        window.click(cx, "export-md-btn");
+        let (checks, exports) = window.sent(cx);
+        assert_eq!(!checks.is_empty(), is_checked, "{path}");
+        assert_eq!(exports, [(path.to_owned(), SavePermission::CreateOnly)]);
+    }
+}
+
+/// The import fields hold text, so a path that is not text would name a missing file.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn picked_import_file_with_a_non_utf8_name_is_reported_426(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-import-auto-browse-btn", cx);
+    })
+    .unwrap();
+    let picked = std::ffi::OsString::from_vec(b"/tmp/chats\xff.json".to_vec());
+    cx.simulate_path_prompt_response(|_| Some(vec![picked.into()]));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.import_path_input().read(cx).value(), "");
+        let mut notifications = view.state().notifications.iter();
+        assert!(notifications.any(|n| n.title == "Cannot import this file"));
+    });
+}
+
+/// A file name that is not UTF-8 cannot be shown exactly, but it must still be used exactly.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn picked_export_destination_keeps_non_utf8_bytes_426(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, _view, commands) = mount_window(cx, state);
+    let picked = std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        b"/tmp/a\tb\nc\xff.md".to_vec(),
+    ));
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    click(cx, "settings-export-browse-btn");
+    cx.simulate_new_path_selection(|_| Some(picked.clone()));
+    cx.run_until_parked();
+    click(cx, "export-md-btn");
+    assert!(commands.lock().unwrap().iter().any(|c| matches!(
+        c,
+        AppCommand::ExportConversationToConfirmedPath { destination, .. } if *destination == picked
+    )));
 }
 
 #[gpui_kit::test]
