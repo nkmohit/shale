@@ -18,7 +18,6 @@ use rustls::{ClientConfig, RootCertStore};
 ///
 /// The first call in a process reads the store, which can take hundreds of
 /// milliseconds. Call this from a blocking thread, not from an async worker.
-#[must_use]
 pub fn apply_trust_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     static SHARED: OnceLock<Option<ClientConfig>> = OnceLock::new();
     let Some(shared) = SHARED.get_or_init(build_config) else {

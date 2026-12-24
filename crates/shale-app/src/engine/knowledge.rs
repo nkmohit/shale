@@ -197,35 +197,38 @@ async fn build_embedding_client(
 ) -> Result<Arc<OpenAiEmbeddingClient>, ProviderError> {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
-    let endpoint_url = config.endpoint_url.clone();
-    let api_key = tokio::task::spawn_blocking(move || {
-        store.list_provider_configs().ok().and_then(|configs| {
+    let http_pool = Arc::clone(&state.http_client_pool);
+    tokio::task::spawn_blocking(move || {
+        let api_key = store.list_provider_configs().ok().and_then(|configs| {
             configs.into_iter().find_map(|cfg| {
                 let provider_base = if cfg.base_url.trim().is_empty() {
                     cfg.kind.default_base_url()
                 } else {
                     cfg.base_url.as_str()
                 };
-                if !embedding_endpoint_matches_provider(&endpoint_url, provider_base) {
+                if !embedding_endpoint_matches_provider(&config.endpoint_url, provider_base) {
                     return None;
                 }
                 secrets.get(&cfg.keychain_account).ok().flatten()
             })
-        })
+        });
+        // Built here as well: reading the OS proxy settings and certificate
+        // store blocks.
+        OpenAiEmbeddingClient::new_with_pool(
+            &config.endpoint_url,
+            &config.model,
+            api_key,
+            &http_pool,
+        )
+        .map(Arc::new)
     })
     .await
     .unwrap_or_else(|err| {
-        tracing::error!(error = %err, "embedding key lookup task panicked");
-        None
-    });
-
-    OpenAiEmbeddingClient::new_with_pool(
-        &config.endpoint_url,
-        &config.model,
-        api_key,
-        &state.http_client_pool,
-    )
-    .map(Arc::new)
+        tracing::error!(error = %err, "embedding client task panicked");
+        Err(ProviderError::InvalidConfig(
+            "the embedding client could not be built".to_owned(),
+        ))
+    })
 }
 
 /// Builds the embedding client for persisted user preferences

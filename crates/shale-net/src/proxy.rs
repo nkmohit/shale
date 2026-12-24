@@ -71,7 +71,6 @@ impl ProxyCheck {
 /// Reqwest asks the same snapshot as [`DnsProxyGuard`] for every request, so a
 /// target cannot be proxied without having been preflighted. Without OS
 /// settings the builder is unchanged and reqwest applies the environment.
-#[must_use]
 pub fn apply_os_proxy(
     builder: reqwest::ClientBuilder,
     snapshot: &SystemProxySnapshot,

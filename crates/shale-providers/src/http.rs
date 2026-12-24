@@ -9,7 +9,6 @@
 use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::io;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -20,11 +19,11 @@ use futures::{Stream, StreamExt};
 use reqwest::dns::Resolve;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
 use serde_json::Value;
-use shale_core::provider::{ProviderKind, SecretKey};
+use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
 use shale_net::{
     DnsPolicy, DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
-    ValidatingDnsResolver, authority_has_at, has_control_chars, is_blocked_host,
-    is_loopback_host_name, is_loopback_ip, is_private_ip, proxy_host,
+    ValidatingDnsResolver, apply_os_proxy, apply_trust_roots, authority_has_at, has_control_chars,
+    is_blocked_host, is_loopback_host, is_private_network_host, proxy_host,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -101,28 +100,9 @@ impl BaseUrl {
 }
 
 pub(crate) fn classify_host(url: &Url) -> HostClass {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => classify_ip(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => classify_ip(IpAddr::V6(ip)),
-        Some(url::Host::Domain(d)) => {
-            if is_loopback_host_name(d) {
-                return HostClass::Loopback;
-            }
-            let d = d.trim_end_matches('.').to_ascii_lowercase();
-            if d.ends_with(".local") || d.ends_with(".lan") || !d.contains('.') {
-                HostClass::Private
-            } else {
-                HostClass::Public
-            }
-        }
-        None => HostClass::Public,
-    }
-}
-
-fn classify_ip(ip: IpAddr) -> HostClass {
-    if is_loopback_ip(ip) {
+    if is_loopback_host(url) {
         HostClass::Loopback
-    } else if is_private_ip(ip) {
+    } else if is_private_network_host(url) {
         HostClass::Private
     } else {
         HostClass::Public
@@ -212,9 +192,10 @@ pub(crate) fn validate_base_url(
 /// Whether outbound requests may traverse a proxy.
 ///
 /// `Direct` installs `.no_proxy()` so connect-time DNS validation sees the
-/// target. `System` keeps reqwest's env proxy and preflights targets the
-/// snapshot says would be proxied. `Explicit` is the hermetic test path: an
-/// injected proxy, with every domain target validated before connect.
+/// target. `System` keeps reqwest's env proxy, or installs the OS-configured
+/// one, and preflights targets the snapshot says would be proxied. `Explicit`
+/// is the hermetic test path: an injected proxy, with every domain target
+/// validated before connect.
 #[derive(Clone)]
 pub(crate) enum ProxyMode {
     Direct,
@@ -407,7 +388,7 @@ static LOCAL_NETWORK_DISCOVERY_CLIENT: OnceLock<HardenedClient> = OnceLock::new(
 /// for strict-loopback local-runtime discovery (`DnsPolicy::LoopbackOnly`).
 ///
 /// The shared client has no fixed total timeout; callers must bound each probe
-/// with [`HardenedRequest::timeout`].
+/// with [`HardenedRequest::timeout`]. It does not read the OS certificate store.
 pub(crate) fn shared_loopback_discovery_client() -> Result<&'static HardenedClient, ProviderError> {
     shared_discovery_client(&LOOPBACK_DISCOVERY_CLIENT, DnsPolicy::LoopbackOnly)
 }
@@ -416,7 +397,7 @@ pub(crate) fn shared_loopback_discovery_client() -> Result<&'static HardenedClie
 /// for local-network server auto-detection (`DnsPolicy::LocalNetwork`).
 ///
 /// The shared client has no fixed total timeout; callers must bound each probe
-/// with [`HardenedRequest::timeout`].
+/// with [`HardenedRequest::timeout`]. It does not read the OS certificate store.
 pub(crate) fn shared_local_network_discovery_client()
 -> Result<&'static HardenedClient, ProviderError> {
     shared_discovery_client(&LOCAL_NETWORK_DISCOVERY_CLIENT, DnsPolicy::LocalNetwork)
@@ -429,7 +410,16 @@ fn shared_discovery_client(
     if let Some(client) = slot.get() {
         return Ok(client);
     }
-    let built = build_client(true, None, CONNECT_TIMEOUT, policy)?;
+    // Runs at every start, on an async worker, and probes plain `http://`
+    // addresses, so it must not pay for reading the OS certificate store.
+    let built = build_client_with_roots(
+        TrustRoots::Bundled,
+        ProxyMode::direct(),
+        None,
+        CONNECT_TIMEOUT,
+        policy,
+        None,
+    )?;
     let _ = slot.set(built);
     slot.get().ok_or_else(|| {
         ProviderError::InvalidConfig("failed to initialize shared discovery HTTP client".to_owned())
@@ -439,6 +429,7 @@ fn shared_discovery_client(
 /// Builds a hardened `reqwest` client: connect timeout, connect-time DNS
 /// validation ([`ValidatingDnsResolver`]), no redirects, no compression (keeps
 /// SSE unbuffered), optional proxy bypass.
+#[cfg(test)]
 pub(crate) fn build_client(
     bypass_proxy: bool,
     total_timeout: Option<Duration>,
@@ -472,6 +463,14 @@ pub(crate) fn build_provider_clients(
     } else {
         ProxyMode::system()
     };
+    build_client_pair(mode, policy, resolver)
+}
+
+fn build_client_pair(
+    mode: ProxyMode,
+    policy: DnsPolicy,
+    resolver: Option<Arc<dyn Resolve>>,
+) -> Result<(HardenedClient, HardenedClient), ProviderError> {
     let stream = build_hardened_client(
         mode.clone(),
         None,
@@ -493,13 +492,66 @@ pub(crate) fn build_provider_clients(
 struct ClientPoolKey {
     bypass_proxy: bool,
     policy: DnsPolicy,
-    proxy_env_fingerprint: [u8; 32],
+    /// `None` for direct clients, which no proxy setting affects.
+    proxy_fingerprint: Option<[u8; 32]>,
+}
+
+/// Proxy settings of this process, read once so that a client and the cache key
+/// it is stored under can never come from two different states.
+///
+/// The settings of the OS can change while Shale runs. Compare
+/// [`Self::fingerprint`] to find out whether a client is still current.
+#[derive(Clone)]
+pub struct ProxySettings {
+    snapshot: SystemProxySnapshot,
+    fingerprint: [u8; 32],
+}
+
+impl std::fmt::Debug for ProxySettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxySettings").finish_non_exhaustive()
+    }
+}
+
+impl ProxySettings {
+    /// Reads the proxy environment variables and, when none is set, the OS
+    /// network settings. The OS query can block, so call this from a blocking
+    /// thread.
+    #[must_use]
+    pub fn read() -> Self {
+        Self::from_snapshot(SystemProxySnapshot::from_env())
+    }
+
+    fn from_snapshot(snapshot: SystemProxySnapshot) -> Self {
+        let fingerprint = proxy_fingerprint(&snapshot);
+        Self {
+            snapshot,
+            fingerprint,
+        }
+    }
+
+    /// SHA-256 of the settings. It changes whenever they do.
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+}
+
+/// Returns `true` when requests to this provider may go through a proxy, so its
+/// client has to be rebuilt when the [`ProxySettings`] change. Local providers
+/// and hosts on the user's own network are always dialed directly.
+#[must_use]
+pub fn honors_proxy_settings(config: &ProviderConfig) -> bool {
+    !config.kind.is_local()
+        && validate_base_url(config.kind, &config.base_url, false)
+            .is_ok_and(|base| !base.bypass_proxy())
 }
 
 /// Computes a SHA-256 fingerprint of the process proxy environment variables
-/// inspected by `reqwest` so proxy URLs/credentials are never retained in pool
-/// keys while any proxy env change still produces a fresh client.
-fn proxy_env_fingerprint() -> [u8; 32] {
+/// inspected by `reqwest`, plus the OS proxy settings when they apply, so proxy
+/// URLs/credentials are never retained in pool keys while any proxy change still
+/// produces a fresh client.
+fn proxy_fingerprint(snapshot: &SystemProxySnapshot) -> [u8; 32] {
     const VARS: &[&str] = &[
         "HTTP_PROXY",
         "http_proxy",
@@ -526,11 +578,13 @@ fn proxy_env_fingerprint() -> [u8; 32] {
         }
         buf.push(0);
     }
+    // `OsProxySettings` never holds credentials, so its debug form is safe here.
+    buf.extend_from_slice(format!("{:?}", snapshot.os_proxy()).as_bytes());
     crate::updater::sha256(&buf)
 }
 
 /// Scoped pool of hardened `(stream, meta)` HTTP client pairs keyed by
-/// `(bypass_proxy, DnsPolicy, proxy_env_fingerprint)`.
+/// `(bypass_proxy, DnsPolicy, proxy fingerprint)`.
 ///
 /// Reusing an `HttpClientPool` across provider constructions avoids rebuilding
 /// TLS root stores and TCP/HTTP2 connection pools while strictly segregating
@@ -538,12 +592,16 @@ fn proxy_env_fingerprint() -> [u8; 32] {
 /// ([`ValidatingDnsResolver`]) and SSRF invariants are preserved.
 #[derive(Debug, Default)]
 pub struct HttpClientPool {
-    entries: std::sync::Mutex<
-        std::collections::HashMap<ClientPoolKey, (HardenedClient, HardenedClient)>,
+    entries: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<ClientPoolKey, (HardenedClient, HardenedClient)>,
+        >,
     >,
     /// Which URL form answered, for each [`FallbackUrl`] whose client is rebuilt
     /// for every use and so cannot remember it itself.
-    url_forms: std::sync::Mutex<std::collections::HashMap<(String, String), Arc<AtomicU8>>>,
+    url_forms: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), Arc<AtomicU8>>>>,
+    /// Settings every new client uses. `None` reads them on each lookup.
+    proxy: Option<ProxySettings>,
 }
 
 impl HttpClientPool {
@@ -551,6 +609,17 @@ impl HttpClientPool {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a handle to the same clients that uses `proxy` instead of reading
+    /// the settings again, so the caller knows which settings a client has.
+    #[must_use]
+    pub fn with_proxy_settings(&self, proxy: ProxySettings) -> Self {
+        Self {
+            entries: Arc::clone(&self.entries),
+            url_forms: Arc::clone(&self.url_forms),
+            proxy: Some(proxy),
+        }
     }
 
     /// Returns the number of cached `(stream, meta)` client pairs in this pool.
@@ -575,14 +644,11 @@ impl HttpClientPool {
         bypass_proxy: bool,
         policy: DnsPolicy,
     ) -> Result<(HardenedClient, HardenedClient), ProviderError> {
+        let proxy = (!bypass_proxy).then(|| self.proxy.clone().unwrap_or_else(ProxySettings::read));
         let key = ClientPoolKey {
             bypass_proxy,
             policy,
-            proxy_env_fingerprint: if bypass_proxy {
-                [0u8; 32]
-            } else {
-                proxy_env_fingerprint()
-            },
+            proxy_fingerprint: proxy.as_ref().map(ProxySettings::fingerprint),
         };
         {
             let guard = self
@@ -593,11 +659,21 @@ impl HttpClientPool {
                 return Ok((stream.clone(), meta.clone()));
             }
         }
-        let built = build_provider_clients(bypass_proxy, None, policy, None)?;
+        // Built from the settings in the key. Reading them again here could store
+        // a client for the new settings under the key of the old ones.
+        let mode = proxy.map_or(ProxyMode::Direct, |proxy| ProxyMode::System(proxy.snapshot));
+        let built = build_client_pair(mode, policy, None)?;
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Clients for earlier proxy settings are not looked up again unless the
+        // user switches back. Dropping them closes their idle connections.
+        guard.retain(|other, _| {
+            other.proxy_fingerprint.is_none()
+                || key.proxy_fingerprint.is_none()
+                || other.proxy_fingerprint == key.proxy_fingerprint
+        });
         let entry = guard.entry(key).or_insert(built);
         Ok((entry.0.clone(), entry.1.clone()))
     }
@@ -619,8 +695,37 @@ impl HttpClientPool {
     }
 }
 
-/// Builds a hardened client with an explicit [`ProxyMode`].
+/// Certificate authorities a client accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrustRoots {
+    /// The OS certificate store and the bundled Mozilla roots. The first use in
+    /// a process reads the store, which can block for hundreds of milliseconds.
+    OsStore,
+    /// Only the bundled Mozilla roots.
+    Bundled,
+}
+
+/// Builds a hardened client with an explicit [`ProxyMode`] that trusts the OS
+/// certificate store. Call it from a blocking thread, see [`apply_trust_roots`].
 pub(crate) fn build_hardened_client(
+    mode: ProxyMode,
+    total_timeout: Option<Duration>,
+    connect_timeout: Duration,
+    policy: DnsPolicy,
+    resolver: Option<Arc<dyn Resolve>>,
+) -> Result<HardenedClient, ProviderError> {
+    build_client_with_roots(
+        TrustRoots::OsStore,
+        mode,
+        total_timeout,
+        connect_timeout,
+        policy,
+        resolver,
+    )
+}
+
+fn build_client_with_roots(
+    roots: TrustRoots,
     mode: ProxyMode,
     total_timeout: Option<Duration>,
     connect_timeout: Duration,
@@ -648,9 +753,12 @@ pub(crate) fn build_hardened_client(
         if let Some(timeout) = total_timeout {
             builder = builder.timeout(timeout);
         }
+        if roots == TrustRoots::OsStore {
+            builder = apply_trust_roots(builder);
+        }
         match &mode {
             ProxyMode::Direct => builder = builder.no_proxy(),
-            ProxyMode::System(_) => {}
+            ProxyMode::System(snapshot) => builder = apply_os_proxy(builder, snapshot),
             ProxyMode::Explicit { proxy, .. } => builder = builder.proxy(proxy.clone()),
         }
         builder.build().map_err(|err| {
@@ -1921,7 +2029,7 @@ pub(crate) fn with_api_version(base: &str, version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use std::net::{IpAddr, SocketAddr};
 
     use reqwest::dns::{Addrs, Name, Resolving};
 
@@ -2493,6 +2601,220 @@ mod tests {
                 .is_err(),
             "blocked target was dialled"
         );
+    }
+
+    /// Resolves each listed name to its address and anything else to nothing.
+    struct NamedResolver(Vec<(&'static str, &'static str)>);
+
+    impl Resolve for NamedResolver {
+        fn resolve(&self, name: Name) -> Resolving {
+            let addrs: Vec<SocketAddr> = self
+                .0
+                .iter()
+                .filter(|(host, _)| *host == name.as_str())
+                .map(|(_, ip)| SocketAddr::new(ip.parse().expect("ip"), 0))
+                .collect();
+            Box::pin(async move { Ok(Box::new(addrs.into_iter()) as Addrs) })
+        }
+    }
+
+    /// Answers every connection with `502` and records each request head.
+    async fn recording_proxy() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let port = listener.local_addr().expect("proxy addr").port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut socket = BufReader::new(socket);
+                let mut head = String::new();
+                while socket.read_line(&mut head).await.is_ok_and(|read| read > 2) {}
+                recorded.lock().expect("request log").push(head);
+                let _ = socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        (port, seen)
+    }
+
+    fn os_proxied_client(
+        proxy: &str,
+        bypass: &[&str],
+        names: Vec<(&'static str, &'static str)>,
+    ) -> HardenedClient {
+        let settings = shale_net::OsProxySettings::new(None, Some(proxy), bypass, false)
+            .expect("OS proxy settings");
+        build_hardened_client(
+            ProxyMode::System(SystemProxySnapshot::from_os_settings(settings, "")),
+            Some(Duration::from_secs(2)),
+            Duration::from_secs(2),
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(NamedResolver(names))),
+        )
+        .expect("client")
+    }
+
+    #[tokio::test]
+    async fn os_proxy_is_dialed_only_after_the_target_passes_dns_policy() {
+        let (port, seen) = recording_proxy().await;
+        // The proxy name resolves to loopback, which `PublicOnly` forbids for
+        // targets but must not stop the proxy itself from being reached.
+        let client = os_proxied_client(
+            &format!("localhost:{port}"),
+            &["direct.example.com"],
+            vec![
+                ("localhost", "127.0.0.1"),
+                ("api.example.com", "93.184.216.34"),
+                ("metadata.example.com", "169.254.169.254"),
+                ("lan.example.com", "10.0.0.5"),
+                ("direct.example.com", "10.0.0.5"),
+            ],
+        );
+
+        for blocked in ["metadata.example.com", "lan.example.com"] {
+            let sent = client.get(format!("https://{blocked}/")).send().await;
+            assert!(
+                matches!(&sent, Err(HttpSendError::Preflight(err))
+                    if err.to_string().contains("blocked by SSRF policy")),
+                "{blocked}: {sent:?}"
+            );
+        }
+        // A bypassed host is dialed directly, so connect-time pinning rejects it.
+        let sent = client.get("https://direct.example.com/").send().await;
+        let Err(HttpSendError::Transport(err)) = sent else {
+            panic!("bypassed private target must fail at connect time: {sent:?}");
+        };
+        assert!(
+            format!("{err:?}").contains("blocked by SSRF policy"),
+            "{err:?}"
+        );
+        assert!(
+            seen.lock().expect("request log").is_empty(),
+            "a blocked or bypassed target was sent to the proxy"
+        );
+
+        client
+            .get("https://api.example.com/")
+            .header("authorization", "Bearer sk-secret")
+            .send()
+            .await
+            .expect_err("the fake proxy refuses the tunnel");
+        let seen = seen.lock().expect("request log");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].starts_with("CONNECT api.example.com:443 HTTP/1.1\r\n"));
+        // The proxy only opens a tunnel. The key travels inside its TLS session.
+        assert!(!seen[0].to_ascii_lowercase().contains("authorization"));
+        assert!(!seen[0].contains("sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn os_proxy_host_dns_exemption_covers_only_the_proxy_name() {
+        let guard = |ip: &'static str| {
+            let client = os_proxied_client(
+                "proxy.corp.example:8080",
+                &["proxy.corp.example"],
+                vec![("proxy.corp.example", ip), ("other.corp.example", ip)],
+            );
+            assert!(client.proxied_client.is_some());
+            client.guard.clone()
+        };
+        let name = |host: &str| host.parse::<Name>().expect("name");
+        let proxied = Url::parse("https://api.example.com/").expect("url");
+        let resolver = guard("10.0.0.8").resolver_for(&proxied);
+        assert!(resolver.resolve(name("proxy.corp.example")).await.is_ok());
+        assert!(resolver.resolve(name("other.corp.example")).await.is_err());
+        let metadata = guard("169.254.169.254").resolver_for(&proxied);
+        assert!(metadata.resolve(name("proxy.corp.example")).await.is_err());
+
+        // The bypass list makes a request to the proxy's own name direct, so it
+        // must not inherit the exemption.
+        let client = os_proxied_client(
+            "proxy.corp.example:8080",
+            &["proxy.corp.example"],
+            vec![("proxy.corp.example", "10.0.0.8")],
+        );
+        let sent = client.get("https://proxy.corp.example/").send().await;
+        let Err(HttpSendError::Transport(err)) = sent else {
+            panic!("direct private target must fail at connect time: {sent:?}");
+        };
+        assert!(
+            format!("{err:?}").contains("blocked by SSRF policy"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn pool_builds_new_clients_when_the_os_proxy_changes() {
+        let settings = |proxy: &str| {
+            let os = shale_net::OsProxySettings::new(None, Some(proxy), [""; 0], false);
+            ProxySettings::from_snapshot(SystemProxySnapshot::from_os_settings(
+                os.expect("OS proxy settings"),
+                "",
+            ))
+        };
+        let target = Url::parse("https://api.example.com/").expect("url");
+        let proxy_of = |pool: &HttpClientPool| {
+            let (stream, _) = pool
+                .get_or_build(false, DnsPolicy::PublicOnly)
+                .expect("client");
+            assert!(stream.guard.is_proxied(&target));
+            format!("{:?}", stream.guard)
+        };
+        let pool = HttpClientPool::new();
+        pool.get_or_build(true, DnsPolicy::LoopbackOnly)
+            .expect("direct client");
+
+        let first = settings("first.corp:1");
+        assert!(proxy_of(&pool.with_proxy_settings(first.clone())).contains("first.corp"));
+        assert!(proxy_of(&pool.with_proxy_settings(first.clone())).contains("first.corp"));
+        assert_eq!(pool.len(), 2, "unchanged settings must reuse the client");
+
+        let second = settings("second.corp:1");
+        assert_ne!(first.fingerprint(), second.fingerprint());
+        let client = proxy_of(&pool.with_proxy_settings(second));
+        assert!(client.contains("second.corp") && !client.contains("first.corp"));
+        assert_eq!(pool.len(), 2, "the outdated client must be dropped");
+    }
+
+    #[test]
+    fn only_public_endpoints_of_cloud_providers_honor_the_proxy() {
+        for (kind, base_url, honors) in [
+            (ProviderKind::OpenAi, "", true),
+            (
+                ProviderKind::OpenAiCompatible,
+                "https://llm.example.com/v1",
+                true,
+            ),
+            (
+                ProviderKind::OpenAiCompatible,
+                "https://192.168.1.20/v1",
+                false,
+            ),
+            (
+                ProviderKind::OpenAiCompatible,
+                "https://gateway.lan/v1",
+                false,
+            ),
+            (
+                ProviderKind::OpenAiCompatible,
+                "http://127.0.0.1:4000/v1",
+                false,
+            ),
+            (ProviderKind::Ollama, "https://ollama.example.com", false),
+        ] {
+            let mut config = ProviderConfig::for_kind(kind);
+            config.base_url = base_url.to_owned();
+            assert_eq!(
+                honors_proxy_settings(&config),
+                honors,
+                "{kind:?} {base_url}"
+            );
+        }
     }
 
     struct HangResolver;

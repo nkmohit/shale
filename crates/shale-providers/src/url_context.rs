@@ -135,13 +135,18 @@ pub fn validate_context_url(raw: &str) -> Result<Url, String> {
 /// and 512 KiB streaming cap) and returns clean plain text.
 pub async fn fetch_url_context(raw_url: &str) -> Result<FetchedUrlContext, String> {
     let initial_url = validate_context_url(raw_url)?;
-    let client = build_hardened_client(
-        ProxyMode::system(),
-        Some(URL_CONTEXT_TIMEOUT),
-        CONNECT_TIMEOUT,
-        DnsPolicy::PublicOnly,
-        None,
-    )
+    // Reads the OS proxy settings and certificate store, which block.
+    let client = tokio::task::spawn_blocking(|| {
+        build_hardened_client(
+            ProxyMode::system(),
+            Some(URL_CONTEXT_TIMEOUT),
+            CONNECT_TIMEOUT,
+            DnsPolicy::PublicOnly,
+            None,
+        )
+    })
+    .await
+    .map_err(|err| format!("Failed to build HTTP client: {err}"))?
     .map_err(|err| format!("Failed to build HTTP client: {err}"))?;
 
     fetch_with_client(&client, initial_url).await

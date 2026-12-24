@@ -5,8 +5,8 @@ use shale_core::{
     CoreEvent, NotificationLevel, ProviderConfig, ProviderId, ProviderKind, SecretKey,
 };
 use shale_providers::{
-    build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
-    read_api_key_from_env, sha256,
+    ProxySettings, build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
+    honors_proxy_settings, read_api_key_from_env, sha256,
 };
 use shale_store::Store;
 use tokio::sync::watch;
@@ -23,6 +23,9 @@ pub(super) enum ProviderCacheKey {
 pub(super) struct CachedProviderEntry {
     config: ProviderConfig,
     key_fingerprint: Option<[u8; 32]>,
+    /// Proxy settings `client` was built with, or `None` when it never uses a
+    /// proxy. The settings of the OS can change while the app runs.
+    proxy_fingerprint: Option<[u8; 32]>,
     client: Arc<dyn shale_providers::LlmProvider>,
 }
 
@@ -374,6 +377,14 @@ pub(super) async fn handle_install_provider_preset(state: &Arc<EngineState>, pre
     }
 }
 
+/// The part of the cache key that depends on the proxy: `None` for a provider
+/// that is always dialed directly.
+fn proxy_fingerprint(cfg: &ProviderConfig, proxy: Option<&ProxySettings>) -> Option<[u8; 32]> {
+    proxy
+        .filter(|_| honors_proxy_settings(cfg))
+        .map(ProxySettings::fingerprint)
+}
+
 impl EngineState {
     /// Invalidates cached provider configurations and built LLM clients.
     ///
@@ -406,6 +417,7 @@ impl EngineState {
         enum LookupStep {
             Hit(ProviderConfig, Arc<dyn shale_providers::LlmProvider>),
             LoadConfigs(u64),
+            ReadProxySettings,
             WaitInFlight(watch::Receiver<bool>),
             Build {
                 generation: u64,
@@ -415,6 +427,9 @@ impl EngineState {
             },
         }
 
+        // Settings read for this call. They stay unset for providers that are
+        // always dialed directly.
+        let mut proxy: Option<ProxySettings> = None;
         let (generation, cache_key, cfg, _guard) = loop {
             let step = {
                 let mut cache = self
@@ -426,8 +441,11 @@ impl EngineState {
                     let (cache_key, cfg) =
                         select_provider_config(configs, provider_id, provider_kind)
                             .map_err(|e| format!("failed to load provider config: {e}"))?;
-                    if let Some(entry) = cache.entries.get(&cache_key)
+                    if proxy.is_none() && honors_proxy_settings(&cfg) {
+                        LookupStep::ReadProxySettings
+                    } else if let Some(entry) = cache.entries.get(&cache_key)
                         && entry.config == cfg
+                        && entry.proxy_fingerprint == proxy_fingerprint(&cfg, proxy.as_ref())
                     {
                         tracing::trace!(
                             provider_id = %cfg.id,
@@ -461,6 +479,14 @@ impl EngineState {
                 LookupStep::Hit(cfg, client) => return Ok((cfg, client)),
                 LookupStep::WaitInFlight(mut rx) => {
                     let _ = rx.wait_for(|done| *done).await;
+                    // Compare the client built meanwhile with fresh settings.
+                    proxy = None;
+                }
+                LookupStep::ReadProxySettings => {
+                    // Asks the OS, so neither under the cache lock nor on this
+                    // async worker.
+                    let read = tokio::task::spawn_blocking(ProxySettings::read).await;
+                    proxy = Some(read.map_err(|e| format!("failed to read proxy settings: {e}"))?);
                 }
                 LookupStep::LoadConfigs(generation) => {
                     let store = Arc::clone(&self.store);
@@ -487,6 +513,7 @@ impl EngineState {
         };
 
         let secrets = Arc::clone(&self.secrets);
+        let proxy_fingerprint = proxy_fingerprint(&cfg, proxy.as_ref());
         let http_pool = Arc::clone(&self.http_client_pool);
         let cfg_for_build = cfg.clone();
         let (key_fingerprint, client) = tokio::task::spawn_blocking(move || {
@@ -500,8 +527,11 @@ impl EngineState {
                 key = resolve_env_api_key(&cfg_for_build);
             }
             let key_fingerprint = key.as_ref().map(|k| sha256(k.expose().as_bytes()));
-            let client = build_provider_with_pool(&cfg_for_build, key, &http_pool)
-                .map_err(|e| e.to_string())?;
+            // The client must have the settings it is cached under.
+            let pinned_pool = proxy.map(|proxy| http_pool.with_proxy_settings(proxy));
+            let pool = pinned_pool.as_ref().unwrap_or(&http_pool);
+            let client =
+                build_provider_with_pool(&cfg_for_build, key, pool).map_err(|e| e.to_string())?;
             Ok::<_, String>((key_fingerprint, client))
         })
         .await
@@ -518,6 +548,7 @@ impl EngineState {
                     CachedProviderEntry {
                         config: cfg.clone(),
                         key_fingerprint,
+                        proxy_fingerprint,
                         client: Arc::clone(&client),
                     },
                 );

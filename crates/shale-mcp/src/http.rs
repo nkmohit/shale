@@ -790,4 +790,28 @@ mod tests {
         let transport = HttpTransport::new("https://example.com/mcp", &ok, tx).unwrap();
         assert!(transport.base_headers["authorization"].is_sensitive());
     }
+
+    #[test]
+    fn servers_on_the_users_own_network_are_dialed_without_a_proxy() {
+        // Stands in for the OS settings. If a proxy variable is set where this
+        // runs, it applies instead, and the same rule holds.
+        shale_net::install_os_proxy_reader(|| {
+            shale_net::OsProxySettings::new(None, Some("127.0.0.1:9"), [""; 0], false)
+        });
+        let none = std::collections::BTreeMap::new();
+        for (url, proxied) in [
+            ("https://192.168.1.20/mcp", false),
+            ("https://[fd12::1]/mcp", false),
+            ("https://nas.local/mcp", false),
+            ("https://box.lan/mcp", false),
+            ("https://intranet/mcp", false),
+            ("https://localhost/mcp", false),
+            ("http://127.0.0.1:3000/mcp", false),
+            ("https://mcp.example.com/mcp", true),
+        ] {
+            let (events, _events_rx) = crate::transport::transport_event_channel(1);
+            let transport = HttpTransport::new(url, &none, events).expect(url);
+            assert_eq!(transport.guard.is_proxied(&transport.url), proxied, "{url}");
+        }
+    }
 }

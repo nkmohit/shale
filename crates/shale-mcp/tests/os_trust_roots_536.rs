@@ -4,10 +4,16 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use serde_json::json;
+#[cfg(unix)]
+use shale_core::mcp::{McpServerConfig, McpTransport};
 use shale_mcp::http::HttpTransport;
+#[cfg(unix)]
+use shale_mcp::{ClientOptions, McpClient, McpError};
 use shale_mcp::{TRANSPORT_EVENT_QUEUE_CAP, Transport, transport_event_channel};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,6 +28,12 @@ const REJECTED: &str = "request failed: ";
 
 /// Set in the re-executed test process that performs the HTTPS request.
 const PROBE_URL_ENV: &str = "SHALE_TEST_TRUST_ROOT_PROBE_URL";
+
+/// Like [`PROBE_URL_ENV`], for the probe that starts with an unreadable store.
+#[cfg(unix)]
+const BLOCKED_PROBE_URL_ENV: &str = "SHALE_TEST_BLOCKED_STORE_PROBE_URL";
+#[cfg(unix)]
+const PROBE_CA_ENV: &str = "SHALE_TEST_BLOCKED_STORE_CA";
 
 struct PrivateCaServer {
     base_url: String,
@@ -146,6 +158,80 @@ async fn probe() {
     let transport = HttpTransport::new(&format!("{base_url}/mcp"), &BTreeMap::new(), events)
         .expect("transport");
     if let Err(err) = transport.request(1, "initialize", Some(json!({}))).await {
+        panic!("{REJECTED}{err:?}");
+    }
+}
+
+/// Runs `probe_name` with a named pipe as the certificate store. Reading it
+/// blocks until the probe writes the CA, so a read on the probe's only async
+/// thread hangs, and the time limit reports it.
+#[cfg(unix)]
+async fn run_probe_with_blocked_store(probe_name: &str, envs: &[(&str, &str)]) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = directory.path().join("store.pem");
+    let made = std::process::Command::new("mkfifo").arg(&store).status();
+    assert!(made.expect("run mkfifo").success());
+    let mut child = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+    child
+        .args(["--exact", probe_name, "--nocapture"])
+        .envs(envs.iter().copied())
+        .env("SSL_CERT_FILE", &store)
+        .env_remove("SSL_CERT_DIR")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), child.output())
+        .await
+        .expect("the certificate store was read on the async worker")
+        .expect("run probe");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn connecting_does_not_read_the_certificate_store_on_the_async_worker() {
+    let server = serve_with_private_ca(REPLY).await;
+    run_probe_with_blocked_store(
+        "blocked_store_probe",
+        &[
+            (BLOCKED_PROBE_URL_ENV, &server.base_url),
+            (PROBE_CA_ENV, &server.ca_pem),
+        ],
+    )
+    .await;
+    let alerts = server.handshake_errors.lock().expect("handshake log");
+    assert!(alerts.is_empty(), "the CA must be trusted: {alerts:?}");
+}
+
+/// Child-process body; does nothing in a normal test run.
+#[cfg(unix)]
+#[tokio::test]
+async fn blocked_store_probe() {
+    let Ok(base_url) = std::env::var(BLOCKED_PROBE_URL_ENV) else {
+        return;
+    };
+    let config = McpServerConfig {
+        id: "probe".to_owned(),
+        name: "Probe".to_owned(),
+        transport: McpTransport::Http {
+            url: format!("{base_url}/mcp"),
+            headers: BTreeMap::new(),
+        },
+        enabled: true,
+        tool_timeout_secs: None,
+    };
+    let connecting =
+        tokio::spawn(async move { McpClient::connect(&config, ClientOptions::default()).await });
+    // Reached only if `connect` gives this thread back while the read waits.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!connecting.is_finished());
+    let store = std::env::var_os("SSL_CERT_FILE").expect("store path");
+    std::fs::write(store, std::env::var(PROBE_CA_ENV).expect("CA")).expect("write CA");
+    // The canned reply is no valid handshake. Only a transport failure matters.
+    if let Err(err @ McpError::Http(_)) = connecting.await.expect("connect task") {
         panic!("{REJECTED}{err:?}");
     }
 }

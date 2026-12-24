@@ -290,9 +290,11 @@ impl SystemProxySnapshot {
     #[must_use]
     pub fn from_env() -> Self {
         let cgi = std::env::var_os("REQUEST_METHOD").is_some();
-        Self::from_vars(|name| std::env::var(name).ok(), cgi, || {
-            OS_PROXY_READER.get().and_then(|read| read())
-        })
+        Self::from_vars(
+            |name| std::env::var(name).ok(),
+            cgi,
+            || OS_PROXY_READER.get().and_then(|read| read()),
+        )
     }
 
     fn from_vars(
@@ -417,11 +419,11 @@ impl SystemProxySnapshot {
             .os_proxy
             .iter()
             .flat_map(|settings| [&settings.http, &settings.https]);
-        self.http
-            .host()
-            .into_iter()
-            .chain(self.https.host())
-            .chain(os_endpoints.flatten().map(|endpoint| endpoint.host.as_str()))
+        self.http.host().into_iter().chain(self.https.host()).chain(
+            os_endpoints
+                .flatten()
+                .map(|endpoint| endpoint.host.as_str()),
+        )
     }
 }
 

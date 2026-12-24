@@ -3,6 +3,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use shale_core::provider::{ProviderConfig, ProviderKind};
@@ -20,6 +22,10 @@ const REJECTED: &str = "request failed: ";
 
 /// Set in the re-executed test process that performs the HTTPS request.
 const PROBE_URL_ENV: &str = "SHALE_TEST_TRUST_ROOT_PROBE_URL";
+
+/// Set in the re-executed test process that starts with an unreadable store.
+#[cfg(unix)]
+const BLOCKED_PROBE_ENV: &str = "SHALE_TEST_BLOCKED_STORE_PROBE";
 
 struct PrivateCaServer {
     base_url: String,
@@ -136,4 +142,70 @@ async fn probe() {
         Ok(models) => assert_eq!(models.len(), 1),
         Err(err) => panic!("{REJECTED}{err:?}"),
     }
+}
+
+/// Runs `probe_name` with a named pipe as the certificate store. Reading it
+/// blocks until the probe writes the CA, so a read on the probe's only async
+/// thread hangs, and the time limit reports it.
+#[cfg(unix)]
+async fn run_probe_with_blocked_store(probe_name: &str, envs: &[(&str, &str)]) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = directory.path().join("store.pem");
+    let made = std::process::Command::new("mkfifo").arg(&store).status();
+    assert!(made.expect("run mkfifo").success());
+    let mut child = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+    child
+        .args(["--exact", probe_name, "--nocapture"])
+        .envs(envs.iter().copied())
+        .env("SSL_CERT_FILE", &store)
+        .env_remove("SSL_CERT_DIR")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), child.output())
+        .await
+        .expect("the certificate store was read on the async worker")
+        .expect("run probe");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_certificate_store_is_never_read_on_the_async_worker() {
+    run_probe_with_blocked_store(
+        "blocked_store_probe",
+        // Nothing listens on this proxy, so the probe never leaves the machine.
+        &[
+            (BLOCKED_PROBE_ENV, "1"),
+            ("HTTPS_PROXY", "http://127.0.0.1:1"),
+            ("NO_PROXY", ""),
+        ],
+    )
+    .await;
+}
+
+/// Child-process body; does nothing in a normal test run.
+#[cfg(unix)]
+#[tokio::test]
+async fn blocked_store_probe() {
+    if std::env::var_os(BLOCKED_PROBE_ENV).is_none() {
+        return;
+    }
+    // Runs at every start. It must not touch the store at all: nothing has been
+    // written to the pipe yet, so a read would hang here.
+    let probe = "http://127.0.0.1:1";
+    let report =
+        shale_providers::detect_local_servers_at(probe, probe, Duration::from_millis(200)).await;
+    assert_eq!(report.online_servers().count(), 0);
+
+    let fetching = tokio::spawn(shale_providers::fetch_url_context("https://93.184.216.34/"));
+    // Reached only if the fetch gives this thread back while the read waits.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fetching.is_finished());
+    std::fs::write(std::env::var_os("SSL_CERT_FILE").expect("store path"), "").expect("write");
+    let fetched = fetching.await.expect("fetch task");
+    assert!(fetched.is_err(), "the proxy is unreachable: {fetched:?}");
 }
