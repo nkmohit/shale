@@ -26,7 +26,6 @@ mod unix_pg;
 #[cfg(windows)]
 mod windows_job;
 #[cfg(any(windows, test))]
-#[allow(dead_code)]
 mod windows_job_abi;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

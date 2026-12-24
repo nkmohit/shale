@@ -61,8 +61,8 @@ impl WindowsJobObject {
         let job = Self { handle };
 
         let info = JobObjectExtendedLimitInformation {
-            basic_limit_information: JobObjectBasicLimitInformation {
-                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            _basic_limit_information: JobObjectBasicLimitInformation {
+                _limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 ..JobObjectBasicLimitInformation::default()
             },
             ..JobObjectExtendedLimitInformation::default()
