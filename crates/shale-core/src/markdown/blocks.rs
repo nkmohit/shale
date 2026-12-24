@@ -1,0 +1,614 @@
+//! Splits a document into top-level blocks and finds the part that no longer changes.
+
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+
+/// Structural classification of a top-level Markdown block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MarkdownBlockKind {
+    /// Fenced code block delimited by `` ``` `` or `~~~`.
+    CodeFence {
+        /// Optional language tag from the opening fence info string (e.g. `"rust"`).
+        language: Option<String>,
+        /// Opening fence delimiter character (``'`'`` or `'~'`).
+        fence_char: char,
+        /// Number of delimiter characters in the opening fence (`>= 3`).
+        fence_len: usize,
+        /// `true` once a matching closing fence line has been encountered.
+        closed: bool,
+    },
+    /// ATX heading (`#` through `######`).
+    Heading {
+        /// Heading level in `1..=6`.
+        level: u8,
+    },
+    /// GitHub-Flavored Markdown pipe table (header + delimiter + optional body rows).
+    Table {
+        /// Number of columns detected in the header and delimiter rows.
+        column_count: usize,
+        /// Number of body data rows (excluding header and delimiter rows).
+        row_count: usize,
+    },
+    /// Blockquote (`> ...`).
+    Blockquote,
+    /// Horizontal rule / thematic break (`---`, `***`, `___`).
+    ThematicBreak,
+    /// Ordered (`1.`) or unordered (`-`, `*`, `+`) list block.
+    List {
+        /// `true` for ordered lists, `false` for unordered lists.
+        ordered: bool,
+    },
+    /// Prose paragraph.
+    Paragraph,
+}
+
+/// A top-level Markdown block referencing a UTF-8 byte range in the source text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownBlock {
+    /// Structural classification of the block.
+    pub kind: MarkdownBlockKind,
+    /// Inclusive UTF-8 start byte offset in the input string.
+    pub start: usize,
+    /// Exclusive UTF-8 end byte offset in the input string.
+    pub end: usize,
+}
+
+impl MarkdownBlock {
+    /// Returns the source slice covered by this block, or `""` if out of bounds.
+    #[must_use]
+    pub fn as_str<'a>(&self, source: &'a str) -> &'a str {
+        source.get(self.start..self.end).unwrap_or("")
+    }
+
+    /// Returns the half-open byte range `start..end`.
+    #[must_use]
+    pub const fn byte_range(&self) -> Range<usize> {
+        self.start..self.end
+    }
+}
+
+/// Splits `input` into ordered top-level [`MarkdownBlock`] spans in `O(N)` time.
+///
+/// Unclosed code fences remain classified as [`MarkdownBlockKind::CodeFence`] with
+/// `closed: false` through the end of `input` so streaming renderers keep code blocks
+/// framed without layout jumps.
+#[must_use]
+pub fn split_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
+    let lines = scan_lines(input);
+    parse_blocks(input, &lines)
+        .into_iter()
+        .map(|pb| pb.block)
+        .collect()
+}
+
+/// Splits `input` into `(frozen_byte_offset, active_tail)`.
+///
+/// Every block within `&input[..frozen_byte_offset]` is structurally complete and
+/// immutable under any future suffix appended to `input`. During streaming, callers can
+/// cache rendered output for `&input[..frozen_byte_offset]` and re-render only
+/// `active_tail`.
+///
+/// Guarantees:
+/// - `frozen_byte_offset` is always a valid UTF-8 character boundary in `input`.
+/// - `active_tail == &input[frozen_byte_offset..]`.
+/// - Monotonicity: appending any characters to `input` never decreases `frozen_byte_offset`.
+#[must_use]
+pub fn split_frozen_and_tail(input: &str) -> (usize, &str) {
+    if input.is_empty() {
+        return (0, input);
+    }
+    let lines = scan_lines(input);
+    let parsed = parse_blocks(input, &lines);
+
+    if parsed.is_empty() {
+        // Freeze only newline-terminated leading blank lines; leave a partial trailing
+        // whitespace line in the active tail because non-whitespace chars may follow it.
+        let mut frozen = 0usize;
+        for line in &lines {
+            if line.has_newline && is_blank(line.content(input)) {
+                frozen = line.end;
+            } else {
+                break;
+            }
+        }
+        let tail = input.get(frozen..).unwrap_or("");
+        return (frozen, tail);
+    }
+
+    // Any lines preceding the first block are complete newline-terminated blank lines
+    // and therefore remain immutable once the first block starts on a later line.
+    let mut frozen_end = parsed[0].block.start;
+    for (idx, pb) in parsed.iter().enumerate() {
+        let finalized = match pb.block.kind {
+            MarkdownBlockKind::CodeFence { closed, .. } => closed && pb.last_line_has_newline,
+            MarkdownBlockKind::Heading { .. } | MarkdownBlockKind::ThematicBreak => {
+                pb.last_line_has_newline
+            }
+            MarkdownBlockKind::Paragraph
+            | MarkdownBlockKind::Table { .. }
+            | MarkdownBlockKind::Blockquote
+            | MarkdownBlockKind::List { .. } => {
+                pb.followed_by_newline_blank
+                    || parsed
+                        .get(idx + 1)
+                        .is_some_and(ParsedBlock::is_irrevocably_started)
+            }
+        };
+
+        if finalized {
+            frozen_end = pb.trailing_blank_end;
+        } else {
+            break;
+        }
+    }
+
+    let tail = input.get(frozen_end..).unwrap_or("");
+    (frozen_end, tail)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LineSpan {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) content_end: usize,
+    pub(super) has_newline: bool,
+}
+
+impl LineSpan {
+    pub(super) fn content<'a>(&self, source: &'a str) -> &'a str {
+        source.get(self.start..self.content_end).unwrap_or("")
+    }
+}
+
+struct ParsedBlock {
+    pub(super) block: MarkdownBlock,
+    pub(super) first_line_has_newline: bool,
+    pub(super) second_line_has_newline: bool,
+    pub(super) last_line_has_newline: bool,
+    pub(super) followed_by_newline_blank: bool,
+    pub(super) trailing_blank_end: usize,
+}
+
+impl ParsedBlock {
+    /// Returns `true` when this block's opening structure is newline-terminated and
+    /// therefore cannot dissolve back into a preceding block when more bytes arrive.
+    pub(super) const fn is_irrevocably_started(&self) -> bool {
+        match self.block.kind {
+            MarkdownBlockKind::Table { .. } => self.second_line_has_newline,
+            _ => self.first_line_has_newline,
+        }
+    }
+}
+
+pub(super) fn scan_lines(input: &str) -> Vec<LineSpan> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let bytes = input.as_bytes();
+    let mut lines = Vec::with_capacity((bytes.len() / 48).clamp(4, 1024));
+    let mut start = 0usize;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let end = idx + 1;
+            let content_end = if idx > start && bytes[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            lines.push(LineSpan {
+                start,
+                end,
+                content_end,
+                has_newline: true,
+            });
+            start = end;
+        }
+    }
+
+    if start < bytes.len() {
+        let content_end = if bytes[bytes.len() - 1] == b'\r' {
+            bytes.len() - 1
+        } else {
+            bytes.len()
+        };
+        lines.push(LineSpan {
+            start,
+            end: bytes.len(),
+            content_end,
+            has_newline: false,
+        });
+    }
+
+    lines
+}
+
+fn parse_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedBlock> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let n = lines.len();
+
+    while i < n {
+        let line_text = lines[i].content(input);
+        if is_blank(line_text) {
+            i += 1;
+            continue;
+        }
+
+        let start_idx = i;
+        let block_start = lines[start_idx].start;
+        let first_line_has_newline = lines[start_idx].has_newline;
+
+        let (kind, end_idx, second_line_has_newline) =
+            if let Some((fence_char, fence_len, language)) = parse_fence_open(line_text) {
+                let mut closed = false;
+                let mut j = i + 1;
+                while j < n {
+                    if is_fence_close(lines[j].content(input), fence_char, fence_len) {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                let last_idx = j - 1;
+                (
+                    MarkdownBlockKind::CodeFence {
+                        language,
+                        fence_char,
+                        fence_len,
+                        closed,
+                    },
+                    last_idx,
+                    lines.get(start_idx + 1).is_some_and(|l| l.has_newline),
+                )
+            } else if let Some(level) = parse_atx_heading(line_text) {
+                (MarkdownBlockKind::Heading { level }, i, false)
+            } else if is_thematic_break(line_text) {
+                (MarkdownBlockKind::ThematicBreak, i, false)
+            } else if is_blockquote(line_text) {
+                let mut j = i + 1;
+                while j < n && is_blockquote(lines[j].content(input)) {
+                    j += 1;
+                }
+                (
+                    MarkdownBlockKind::Blockquote,
+                    j - 1,
+                    lines.get(start_idx + 1).is_some_and(|l| l.has_newline),
+                )
+            } else if let Some(column_count) = starts_table(input, lines, i) {
+                let delim_has_newline = lines.get(i + 1).is_some_and(|l| l.has_newline);
+                let mut j = i + 2;
+                while j < n {
+                    let next_text = lines[j].content(input);
+                    if is_blank(next_text)
+                        || !next_text.as_bytes().contains(&b'|')
+                        || parse_fence_open(next_text).is_some()
+                        || parse_atx_heading(next_text).is_some()
+                        || is_thematic_break(next_text)
+                        || is_blockquote(next_text)
+                        || parse_list_marker(next_text).is_some()
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                let row_count = j - (i + 2);
+                (
+                    MarkdownBlockKind::Table {
+                        column_count,
+                        row_count,
+                    },
+                    j - 1,
+                    delim_has_newline,
+                )
+            } else if let Some(ordered) = parse_list_marker(line_text) {
+                let mut j = i + 1;
+                while j < n {
+                    let next_text = lines[j].content(input);
+                    if is_blank(next_text)
+                        || parse_fence_open(next_text).is_some()
+                        || parse_atx_heading(next_text).is_some()
+                        || is_thematic_break(next_text)
+                        || is_blockquote(next_text)
+                        || starts_table(input, lines, j).is_some()
+                    {
+                        break;
+                    }
+                    if let Some(next_ordered) = parse_list_marker(next_text) {
+                        if next_ordered != ordered {
+                            break;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    // Indented continuation line (at least 2 leading spaces or a tab).
+                    if starts_with_list_indent(next_text) {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                (
+                    MarkdownBlockKind::List { ordered },
+                    j - 1,
+                    lines.get(start_idx + 1).is_some_and(|l| l.has_newline),
+                )
+            } else {
+                // Prose paragraph: consume lines until blank line or interrupting block.
+                let mut j = i + 1;
+                while j < n {
+                    let next_text = lines[j].content(input);
+                    if is_blank(next_text)
+                        || parse_fence_open(next_text).is_some()
+                        || parse_atx_heading(next_text).is_some()
+                        || is_thematic_break(next_text)
+                        || is_blockquote(next_text)
+                        || parse_list_marker(next_text).is_some()
+                        || starts_table(input, lines, j).is_some()
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                (
+                    MarkdownBlockKind::Paragraph,
+                    j - 1,
+                    lines.get(start_idx + 1).is_some_and(|l| l.has_newline),
+                )
+            };
+
+        let block_end = lines[end_idx].end;
+        let last_line_has_newline = lines[end_idx].has_newline;
+
+        // Inspect blank lines immediately following this block to compute freeze metadata.
+        let mut blank_cursor = end_idx + 1;
+        let mut followed_by_newline_blank = false;
+        let mut trailing_blank_end = block_end;
+        while blank_cursor < n && is_blank(lines[blank_cursor].content(input)) {
+            if lines[blank_cursor].has_newline {
+                followed_by_newline_blank = true;
+                trailing_blank_end = lines[blank_cursor].end;
+                blank_cursor += 1;
+            } else {
+                // Whitespace-only line without a newline yet: leave it in the active tail.
+                break;
+            }
+        }
+
+        out.push(ParsedBlock {
+            block: MarkdownBlock {
+                kind,
+                start: block_start,
+                end: block_end,
+            },
+            first_line_has_newline,
+            second_line_has_newline,
+            last_line_has_newline,
+            followed_by_newline_blank,
+            trailing_blank_end,
+        });
+
+        i = end_idx + 1;
+    }
+
+    out
+}
+
+pub(super) fn leading_spaces(line: &str) -> (usize, &str) {
+    let bytes = line.as_bytes();
+    let mut count = 0usize;
+    while count < bytes.len() && bytes[count] == b' ' {
+        count += 1;
+    }
+    (count, line.get(count..).unwrap_or(""))
+}
+
+pub(super) fn is_blank(line: &str) -> bool {
+    line.bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+pub(super) fn starts_with_list_indent(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    bytes.starts_with(b"  ") || bytes.first() == Some(&b'\t')
+}
+
+pub(super) fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let first = *bytes.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < bytes.len() && bytes[len] == first {
+        len += 1;
+    }
+    if len < 3 {
+        return None;
+    }
+    let info = rest.get(len..).unwrap_or("");
+    // CommonMark: backtick fence info strings cannot contain backticks.
+    if first == b'`' && info.as_bytes().contains(&b'`') {
+        return None;
+    }
+    let language = info
+        .trim()
+        .split_ascii_whitespace()
+        .next()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    Some((char::from(first), len, language))
+}
+
+pub(super) fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 {
+        return false;
+    }
+    let target = fence_char as u8;
+    let bytes = rest.as_bytes();
+    let mut count = 0usize;
+    while count < bytes.len() && bytes[count] == target {
+        count += 1;
+    }
+    if count < min_len {
+        return false;
+    }
+    bytes[count..].iter().all(|&b| b == b' ' || b == b'\t')
+}
+
+pub(super) fn parse_atx_heading(line: &str) -> Option<u8> {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut hashes = 0usize;
+    while hashes < bytes.len() && bytes[hashes] == b'#' {
+        hashes += 1;
+        if hashes > 6 {
+            return None;
+        }
+    }
+    if hashes == 0 {
+        return None;
+    }
+    match bytes.get(hashes) {
+        None | Some(b' ' | b'\t') => Some(hashes as u8),
+        Some(_) => None,
+    }
+}
+
+pub(super) fn is_thematic_break(line: &str) -> bool {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    let Some(&marker) = bytes.first() else {
+        return false;
+    };
+    if marker != b'-' && marker != b'*' && marker != b'_' {
+        return false;
+    }
+    let mut count = 0usize;
+    for &b in bytes {
+        if b == marker {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+pub(super) fn is_blockquote(line: &str) -> bool {
+    let (spaces, rest) = leading_spaces(line);
+    spaces <= 3 && rest.as_bytes().first() == Some(&b'>')
+}
+
+pub(super) fn parse_list_marker(line: &str) -> Option<bool> {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let first = *bytes.first()?;
+    if matches!(first, b'-' | b'*' | b'+') {
+        if matches!(bytes.get(1), Some(b' ' | b'\t')) {
+            return Some(false);
+        }
+        return None;
+    }
+    if first.is_ascii_digit() {
+        let mut digits = 0usize;
+        while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+            digits += 1;
+            if digits > 9 {
+                return None;
+            }
+        }
+        if matches!(bytes.get(digits), Some(b'.' | b')'))
+            && matches!(bytes.get(digits + 1), Some(b' ' | b'\t'))
+        {
+            return Some(true);
+        }
+    }
+    None
+}
+
+pub(super) fn starts_table(input: &str, lines: &[LineSpan], idx: usize) -> Option<usize> {
+    let header_line = lines.get(idx)?;
+    let delim_line = lines.get(idx + 1)?;
+    let header_cols = parse_table_header_columns(header_line.content(input))?;
+    let delim_cols = parse_table_delimiter_columns(delim_line.content(input))?;
+    if header_cols == delim_cols && header_cols >= 1 {
+        Some(header_cols)
+    } else {
+        None
+    }
+}
+
+fn strip_outer_pipes(trimmed: &str) -> &str {
+    let without_leading = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    if let Some(prefix) = without_leading.strip_suffix('|') {
+        // Only strip trailing pipe if it is not escaped by an odd run of backslashes.
+        let trailing_backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_backslashes % 2 == 0 {
+            return prefix;
+        }
+    }
+    without_leading
+}
+
+fn parse_table_header_columns(line: &str) -> Option<usize> {
+    let (spaces, _) = leading_spaces(line);
+    if spaces > 3 || !line.as_bytes().contains(&b'|') {
+        return None;
+    }
+    let trimmed = line.trim_matches(|c| c == ' ' || c == '\t');
+    let inner = strip_outer_pipes(trimmed);
+    let mut cols = 1usize;
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            cols += 1;
+        }
+        i += 1;
+    }
+    Some(cols)
+}
+
+fn parse_table_delimiter_columns(line: &str) -> Option<usize> {
+    let (spaces, _) = leading_spaces(line);
+    if spaces > 3 || !line.as_bytes().contains(&b'|') {
+        return None;
+    }
+    let trimmed = line.trim_matches(|c| c == ' ' || c == '\t');
+    let inner = strip_outer_pipes(trimmed);
+    let mut cols = 0usize;
+    for cell in inner.split('|') {
+        let cell = cell.trim_matches(|c| c == ' ' || c == '\t');
+        if cell.is_empty() {
+            return None;
+        }
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let cell = cell.strip_suffix(':').unwrap_or(cell);
+        if cell.is_empty() || !cell.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        cols += 1;
+    }
+    if cols > 0 { Some(cols) } else { None }
+}
