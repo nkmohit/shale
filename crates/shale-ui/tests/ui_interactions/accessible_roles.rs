@@ -542,7 +542,7 @@ fn notices_have_a_short_name_and_expose_their_text(cx: &mut TestAppContext) {
     }];
     state.failed_sends = vec![shale_ui::PendingSend {
         request_id: 1,
-        content: long_text.clone(),
+        content: long_text,
         attachments: Vec::new(),
         provider_id: None,
         provider: ProviderKind::OpenAi,
