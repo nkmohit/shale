@@ -16,6 +16,7 @@ use shale_core::provider::{
     ModelPricing, ProviderKind, ResponseLatency, TokenUsage, default_model_pricing,
     estimate_cost_for_model,
 };
+use shale_core::web_search::WebSearchResult;
 
 use crate::error::ProviderError;
 use crate::traits::{FinishReason, PartStream, StreamPart};
@@ -106,6 +107,13 @@ pub enum CoalescedEvent {
         name: String,
         arguments: Value,
         provider_state: Option<Value>,
+    },
+    /// A web page cited by the provider's own server-side search.
+    WebCitation(WebSearchResult),
+    /// Turn-scoped replay metadata, see [`StreamPart::ReplayState`].
+    ReplayState {
+        provider_call_id: String,
+        state: Value,
     },
     /// Token usage update (flushed immediately after any preceding text).
     Usage(TokenUsage),
@@ -216,6 +224,21 @@ impl CoalesceState {
                     name,
                     arguments,
                     provider_state,
+                }));
+            }
+            Some(Ok(StreamPart::WebCitation(citation))) => {
+                self.flush_pending();
+                self.ready
+                    .push_back(Ok(CoalescedEvent::WebCitation(citation)));
+            }
+            Some(Ok(StreamPart::ReplayState {
+                provider_call_id,
+                state,
+            })) => {
+                self.flush_pending();
+                self.ready.push_back(Ok(CoalescedEvent::ReplayState {
+                    provider_call_id,
+                    state,
                 }));
             }
             Some(Ok(StreamPart::Usage(usage))) => {
