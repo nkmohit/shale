@@ -166,7 +166,11 @@ async fn run_library_transfer(
 }
 
 impl EngineState {
-    fn answer_library_transfer(&self, window_id: WindowId, update: LibraryTransferUpdate) {
+    pub(super) fn answer_library_transfer(
+        &self,
+        window_id: WindowId,
+        update: LibraryTransferUpdate,
+    ) {
         self.emit(CoreEvent::LibraryTransferUpdated {
             window_id,
             update: Box::new(update),

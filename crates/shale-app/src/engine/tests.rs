@@ -5678,6 +5678,72 @@ async fn text_that_a_full_queue_refuses_is_given_back() {
     engine.await.expect("engine loop");
 }
 
+/// The library card shows "Working" until it gets an answer, and nothing else ends that.
+#[tokio::test]
+async fn a_library_transfer_that_a_full_queue_refuses_is_answered() {
+    let (mut state, mut events) = test_engine_state();
+    Arc::get_mut(&mut state)
+        .expect("nobody else holds the state")
+        .config
+        .auto_detect_local = false;
+    let (commands, cmd_rx) = CommandSender::channel();
+    fill_queue(&commands, &ordinary_command());
+    let windows = [(); 3].map(|()| WindowId::new());
+    let path = std::path::PathBuf::from("unused.shalelibrary");
+    for command in [
+        AppCommand::ExportLibrary {
+            window_id: windows[0],
+            destination: path.clone(),
+            permission: shale_core::SavePermission::CreateOnly,
+        },
+        AppCommand::PreviewLibraryImport {
+            window_id: windows[1],
+            source: path.clone(),
+        },
+        AppCommand::ImportLibrary {
+            window_id: windows[2],
+            source: path,
+            file: shale_core::FileIdentity {
+                file_id: None,
+                size: 0,
+                modified: None,
+            },
+            choices: shale_core::library::LibraryImportChoices::default(),
+        },
+    ] {
+        commands.send(command).expect_err("the queue is full");
+    }
+    let engine = tokio::spawn(run_engine_loop(
+        Arc::clone(&state),
+        cmd_rx,
+        commands.refused_tx.clone(),
+        None,
+    ));
+    let mut answered = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while answered.len() < windows.len() {
+            if let CoreEvent::LibraryTransferUpdated { window_id, update } =
+                events.recv().await.expect("engine runs")
+            {
+                assert!(
+                    matches!(
+                        &*update,
+                        shale_core::library::LibraryTransferUpdate::Failed { reason }
+                            if reason.contains("too busy")
+                    ),
+                    "{update:?}"
+                );
+                answered.push(window_id);
+            }
+        }
+    })
+    .await
+    .expect("every card gets an answer");
+    assert_eq!(answered, windows);
+    state.shutdown.cancel();
+    engine.await.expect("engine loop");
+}
+
 /// Issue #292: windows that stop reading, or are gone, must not slow down the engine, the
 /// other windows or the exit, and refused commands are reported once there is room again.
 #[tokio::test]
