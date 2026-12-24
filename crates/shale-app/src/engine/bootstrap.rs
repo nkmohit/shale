@@ -204,6 +204,7 @@ pub(super) fn spawn_bootstrap(
                     if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
                         saved.clone_from(&prefs.always_allow_tools);
                     }
+                    pref_state.choose_voice_settings(prefs.voice.clone());
                     pref_state.set_cached_preferences(&prefs);
                     pref_state.sync_saved_always_allow_to_mcp();
                     pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
@@ -593,7 +594,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
                 conversations,
                 folders,
             });
-            s.emit(CoreEvent::PreferencesLoaded { preferences });
+            s.emit_preferences(preferences);
             s.emit(CoreEvent::PresetsUpdated {
                 presets,
                 active_preset_id,

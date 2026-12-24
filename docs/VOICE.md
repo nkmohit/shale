@@ -14,7 +14,16 @@ The transcript is inserted at the cursor of the draft. Shale never sends it for 
 
 While the microphone is on, the window's title bar shows a red microphone sign in every view. A recording belongs to the window and chat you started it in: closing the window, opening another chat or quitting Shale closes the microphone and discards the audio.
 
-One recording can last up to 10 minutes. If that limit is reached or the microphone is disconnected, Shale keeps what was recorded and tells you. Press the microphone button to transcribe it, or `Esc` to discard it. Nothing is uploaded until you do. The same happens when the transcription fails. If the endpoint was changed or removed after you started, or a change of the voice settings could not be saved, Shale sends nothing and asks first.
+One recording can last up to 10 minutes. If that limit is reached or the microphone is disconnected, Shale keeps what was recorded and tells you. Press the microphone button to transcribe it, or `Esc` to discard it. Nothing is uploaded until you do. The same happens when the transcription fails. If the endpoint was changed or removed after you started, Shale asks before it sends anything to the new one.
+
+Shale uses a voice endpoint only while the voice settings you chose last are also the ones that are stored. If a change could not be saved, for example because the disk is full, neither the old nor the new endpoint is used until a save works.
+
+An upload that has started cannot be called back. If you stop it, or it fails, some or all of the recording may already have reached the service. When Shale keeps the recording after that, it names the service.
+
+The recording also ends when the screen is locked, when another user takes over the screen, and when the computer was asleep. What was recorded is kept, and nothing is uploaded until you decide.
+
+- **Sleep** is recognized on every system by a gap of 5 seconds or more in the clock, right after the computer wakes up.
+- **Locking** is recognized within about a second on macOS and Windows. On Linux, Shale asks `loginctl` (systemd-logind). Some desktops and screen lockers do not report the lock there. The recording then goes on behind the lock screen until you finish it, the computer sleeps or the limit is reached.
 
 Only one dictation can be open at a time. Finish or discard it before you start one in another window. The microphone sign is only in the window that is recording, and recording continues while that window is minimized or covered.
 
@@ -31,7 +40,7 @@ Only one dictation can be open at a time. Finish or discard it before you start 
 
 ### Local presets
 
-While **Local Private**, or any other preset whose provider is Ollama or LM Studio, is active, dictation and read-aloud use only endpoints on this computer or your local network. With a hosted endpoint, Shale sends nothing and tells you what to set up. This follows the active preset, also when you picked another chat model after choosing it. If you choose such a preset while a recording is being uploaded to an endpoint, Shale stops the upload, keeps the recording and asks. System voices keep working.
+While **Local Private**, or any other preset whose provider is Ollama or LM Studio, is active, dictation and read-aloud use only endpoints on this computer or your local network. With a hosted endpoint, Shale refuses and tells you what to set up. This follows the active preset, also when you picked another chat model after choosing it. If you choose such a preset while a recording is being uploaded to a hosted endpoint, Shale stops the upload, keeps the recording and asks. A message that is being read through a hosted endpoint stops too, including a request that is already running. What was sent before that cannot be called back. Requests to an endpoint on this computer go on, and system voices keep working.
 
 ### Microphone access
 

@@ -6,7 +6,7 @@
 
 use std::io::{self, Read as _, Write as _};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
@@ -14,6 +14,10 @@ use super::{
     AudioBackend, AudioClip, AudioError, DICTATION_SAMPLE_RATE, MAX_RECORDING, Recording,
     STOP_POLL_INTERVAL,
 };
+
+/// Longest wait for an answer about the screen lock. Shorter than the gap in the
+/// clock that counts as sleep.
+const LOCK_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A program and its arguments.
 type CommandLine = Vec<String>;
@@ -30,6 +34,8 @@ pub(super) struct CommandAudioBackend {
     /// Silences speech already queued in the speech-dispatcher daemon, which
     /// keeps talking after its client exits.
     speech_cancel: CommandLine,
+    /// Prints `yes` while the session is locked.
+    lock_query: CommandLine,
 }
 
 fn command_line(parts: &[&str]) -> CommandLine {
@@ -70,6 +76,14 @@ impl Default for CommandAudioBackend {
             ],
             speaker: command_line(&["spd-say", "--wait", "--"]),
             speech_cancel: command_line(&["spd-say", "--cancel"]),
+            // Without an id from the environment, logind finds the session itself.
+            lock_query: command_line(&[
+                "loginctl",
+                "show-session",
+                &std::env::var("XDG_SESSION_ID").unwrap_or_else(|_| "auto".into()),
+                "--property=LockedHint",
+                "--value",
+            ]),
         }
     }
 }
@@ -253,12 +267,34 @@ impl AudioBackend for CommandAudioBackend {
         }
         Ok(())
     }
+
+    fn is_screen_locked(&self) -> bool {
+        let Ok(Some(mut query)) = spawn_first(std::slice::from_ref(&self.lock_query), |command| {
+            command.stdout(Stdio::piped());
+        }) else {
+            return false;
+        };
+        let asked = Instant::now();
+        while !matches!(query.0.try_wait(), Ok(Some(_))) {
+            if asked.elapsed() > LOCK_QUERY_TIMEOUT {
+                return false;
+            }
+            std::thread::sleep(STOP_POLL_INTERVAL);
+        }
+        let mut answer = String::new();
+        // The program has ended, and its few bytes are in the pipe.
+        query
+            .0
+            .stdout
+            .take()
+            .is_some_and(|mut stdout| stdout.read_to_string(&mut answer).is_ok())
+            && answer.trim() == "yes"
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     /// Backend whose programs are `/bin/sh` scripts, so nothing touches audio.
     fn scripted(recorder: &str, player: &str, speaker: &str) -> CommandAudioBackend {
@@ -268,6 +304,7 @@ mod tests {
             players: vec![missing, command_line(&["/bin/sh", "-c", player])],
             speaker: command_line(&["/bin/sh", "-c", speaker, "sh"]),
             speech_cancel: command_line(&["/bin/sh", "-c", "exit 0"]),
+            lock_query: Vec::new(),
         }
     }
 
@@ -309,6 +346,21 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_counts_as_locked_only_when_the_system_says_so() {
+        for (script, locked) in [
+            ("echo yes", true),
+            ("echo no", false),
+            ("exit 1", false),
+            ("exec sleep 30", false),
+        ] {
+            let mut backend = scripted("", "", "");
+            backend.lock_query = command_line(&["/bin/sh", "-c", script]);
+            assert_eq!(backend.is_screen_locked(), locked, "{script}");
+        }
+        assert!(!scripted("", "", "").is_screen_locked(), "no such program");
+    }
+
+    #[test]
     fn parecord_asks_for_small_blocks_so_stopping_keeps_the_last_words() {
         let backend = CommandAudioBackend::default();
         let parecord = &backend.recorders[0];
@@ -329,6 +381,7 @@ mod tests {
             players: Vec::new(),
             speaker: command_line(&["shale-test-program-that-does-not-exist"]),
             speech_cancel: Vec::new(),
+            lock_query: Vec::new(),
         };
         let stop = CancellationToken::new();
         let err = missing.record(&stop, &mut || {}).expect_err("no recorder");

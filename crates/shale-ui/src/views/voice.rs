@@ -380,8 +380,8 @@ impl ShaleRootView {
             speech_voice: read(&self.voice_inputs.speech_voice),
         };
         voice.sanitize();
-        self.state.voice = voice;
-        self.persist_preferences();
+        self.state.voice = voice.clone();
+        self.emit_command(AppCommand::SaveVoiceSettings { voice });
         cx.notify();
     }
 

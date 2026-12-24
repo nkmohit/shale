@@ -109,34 +109,62 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
     }
 }
 
+/// Stores `preferences` with the voice settings the user chose, whatever voice
+/// settings they hold. Returns whether that worked.
 pub(super) async fn handle_save_preferences(
     state: &Arc<EngineState>,
     mut preferences: AppPreferences,
-) {
+) -> bool {
+    preferences.voice = state.chosen_voice_settings();
     preferences.sanitize();
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
-    let saved = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)
     })
-    .await;
-    if !matches!(saved, Ok(Ok(()))) {
-        // The window already shows the new settings, while the engine still has
-        // the old ones.
-        state.set_voice_settings_unsaved(preferences.voice != state.current_preferences().voice);
-    }
-    match saved {
+    .await
+    {
         Ok(Ok(())) => {
             state.set_cached_preferences(&preferences);
-            state.set_voice_settings_unsaved(false);
             reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
-            state.emit(CoreEvent::PreferencesLoaded { preferences });
+            state.emit_preferences(preferences);
             state.reevaluate_monthly_spend_guardrail_from_cache();
+            return true;
         }
         Ok(Err(err)) => {
             state.report_persistence_error("Failed to persist preferences", err);
         }
         Err(err) => tracing::error!(error = %err, "save_preferences panicked"),
+    }
+    false
+}
+
+/// Makes `voice` the user's choice and stores it with the other saved preferences.
+/// The choice stands when that fails, so the old settings are not used any more.
+pub(super) async fn handle_save_voice_settings(
+    state: &Arc<EngineState>,
+    mut voice: shale_core::VoiceConfig,
+) {
+    voice.sanitize();
+    state.choose_voice_settings(voice);
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+    })
+    .await
+    {
+        // Adds the choice made above.
+        Ok(Ok(saved)) => {
+            let mut preferences = saved.unwrap_or_else(|| state.current_preferences());
+            preferences.sanitize();
+            if !handle_save_preferences(state, preferences.clone()).await {
+                // Other windows would otherwise still show the old settings.
+                state.emit_preferences(preferences);
+            }
+        }
+        // Saving now would replace every other preference with a default.
+        Ok(Err(err)) => state.report_persistence_error("Failed to save the voice settings", err),
+        Err(err) => tracing::error!(error = %err, "load preferences panicked"),
     }
 }
 
@@ -399,6 +427,13 @@ impl EngineState {
         Duration::from_secs(u64::from(
             self.current_preferences().response_header_timeout_secs,
         ))
+    }
+
+    /// Tells every window about the saved `preferences`. The voice settings are the
+    /// ones the user chose, also while they could not be saved.
+    pub(super) fn emit_preferences(&self, mut preferences: AppPreferences) {
+        preferences.voice = self.chosen_voice_settings();
+        self.emit(CoreEvent::PreferencesLoaded { preferences });
     }
 
     pub(super) fn set_cached_preferences(&self, prefs: &AppPreferences) {

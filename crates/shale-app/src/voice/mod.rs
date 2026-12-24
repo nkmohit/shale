@@ -13,6 +13,8 @@ mod clip;
 #[cfg(any(all(feature = "native-audio", target_os = "linux"), all(test, unix)))]
 mod linux;
 #[cfg(all(feature = "native-audio", target_os = "macos"))]
+mod macos_session;
+#[cfg(all(feature = "native-audio", target_os = "macos"))]
 mod macos_speech;
 #[cfg(all(
     feature = "native-audio",
@@ -20,11 +22,13 @@ mod macos_speech;
 ))]
 mod streams;
 #[cfg(all(feature = "native-audio", target_os = "windows"))]
+mod windows_session;
+#[cfg(all(feature = "native-audio", target_os = "windows"))]
 mod windows_speech;
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio_util::sync::CancellationToken;
 
@@ -122,6 +126,17 @@ pub trait AudioBackend: fmt::Debug + Send + Sync {
     /// # Errors
     /// Returns [`AudioError`] when the platform has no working speech engine.
     fn speak(&self, text: &str, stop: &CancellationToken) -> Result<(), AudioError>;
+
+    /// Whether the user's session is locked or another user is at the screen.
+    /// `false` when the system does not say.
+    fn is_screen_locked(&self) -> bool {
+        false
+    }
+
+    /// The time of day, which goes on while the computer sleeps.
+    fn wall_clock(&self) -> SystemTime {
+        SystemTime::now()
+    }
 }
 
 /// Returns the audio backend for this platform. Creating it touches no device.
@@ -177,6 +192,13 @@ impl AudioBackend for NativeAudioBackend {
         return macos_speech::speak(text, stop);
         #[cfg(target_os = "windows")]
         return windows_speech::speak(text, stop);
+    }
+
+    fn is_screen_locked(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return macos_session::is_locked();
+        #[cfg(target_os = "windows")]
+        return windows_session::is_locked();
     }
 }
 

@@ -738,7 +738,13 @@ pub enum AppCommand {
     /// Runs an explicit, manual opt-in check for newer Shale releases.
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
+    ///
+    /// `preferences.voice` is ignored: a window can hold an outdated copy, and
+    /// that must not decide where audio goes. Use [`Self::SaveVoiceSettings`].
     SavePreferences { preferences: AppPreferences },
+    /// Chooses and persists the dictation and read-aloud settings. Until they are
+    /// stored, nothing is sent to any voice endpoint.
+    SaveVoiceSettings { voice: VoiceConfig },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.

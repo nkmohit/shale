@@ -208,3 +208,23 @@ fn local_only_clients_refuse_hosted_endpoints() {
         assert!(build(hosted).is_err(), "{hosted}");
     }
 }
+
+#[test]
+fn only_certain_addresses_count_as_staying_on_the_local_network() {
+    let pool = HttpClientPool::new();
+    for (endpoint, stays_local) in [
+        ("http://127.0.0.1:8080/v1", true),
+        ("http://localhost:8080/v1", true),
+        ("http://192.168.1.20:8080/v1", true),
+        // The name may resolve to a public address.
+        ("http://whisper.local:8080/v1", false),
+        ("https://voice.example.com/v1", false),
+    ] {
+        let client = OpenAiAudioClient::new_with_pool(endpoint, None, &pool).expect("client");
+        assert_eq!(client.stays_on_local_network(), stays_local, "{endpoint}");
+    }
+    let checked =
+        OpenAiAudioClient::new_local_only_with_pool("http://whisper.local:8080/v1", None, &pool)
+            .expect("client");
+    assert!(checked.stays_on_local_network());
+}

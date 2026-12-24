@@ -537,7 +537,7 @@ pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>
     })
     .await
     {
-        state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+        state.emit_preferences(prefs);
     }
 }
 
@@ -589,7 +589,7 @@ pub(super) async fn handle_set_tool_always_allow(
             if let Ok(mut saved) = state.saved_always_allow.lock() {
                 saved.clone_from(&prefs.always_allow_tools);
             }
-            state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+            state.emit_preferences(prefs);
         }
         Ok(Err(err)) => {
             state.report_persistence_error("Failed to persist always-allow preference", err);

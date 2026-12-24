@@ -3,9 +3,9 @@
 //! or plays sound.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -42,6 +42,10 @@ struct FakeAudio {
     /// Set when two sessions used the speech output at once. On Linux, stopping
     /// the first one would then silence the second.
     speech_overlapped: AtomicBool,
+    screen_locked: AtomicBool,
+    /// Seconds the clock is ahead, as after the computer slept that long.
+    slept_secs: AtomicU64,
+    clock_reads: AtomicUsize,
 }
 
 impl FakeAudio {
@@ -59,6 +63,9 @@ impl FakeAudio {
             hold_playback: None,
             speaking: AtomicBool::new(false),
             speech_overlapped: AtomicBool::new(false),
+            screen_locked: AtomicBool::new(false),
+            slept_secs: AtomicU64::new(0),
+            clock_reads: AtomicUsize::new(0),
         }
     }
 }
@@ -106,6 +113,16 @@ impl AudioBackend for FakeAudio {
         }
         self.speaking.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn is_screen_locked(&self) -> bool {
+        self.screen_locked.load(Ordering::SeqCst)
+    }
+
+    fn wall_clock(&self) -> SystemTime {
+        let time = SystemTime::now() + Duration::from_secs(self.slept_secs.load(Ordering::SeqCst));
+        self.clock_reads.fetch_add(1, Ordering::SeqCst);
+        time
     }
 }
 
@@ -216,12 +233,7 @@ impl Harness {
             .next(|event| matches!(event, CoreEvent::PreferencesLoaded { .. }).then_some(()))
             .await;
         let expected = voice.clone();
-        harness.send(AppCommand::SavePreferences {
-            preferences: AppPreferences {
-                voice,
-                ..AppPreferences::default()
-            },
-        });
+        harness.save_voice(voice);
         harness
             .next(|event| match event {
                 CoreEvent::PreferencesLoaded { preferences } if preferences.voice == expected => {
@@ -274,12 +286,7 @@ impl Harness {
 
     /// Saves other voice settings, without waiting for the engine to apply them.
     fn save_voice(&self, voice: VoiceConfig) {
-        self.send(AppCommand::SavePreferences {
-            preferences: AppPreferences {
-                voice,
-                ..AppPreferences::default()
-            },
-        });
+        self.send(AppCommand::SaveVoiceSettings { voice });
     }
 
     fn stop_dictation(&self, session_id: VoiceSessionId, local_network_only: bool) {
@@ -293,6 +300,14 @@ impl Harness {
     async fn stop_and_expect_kept(&mut self, session: VoiceSessionId, local: bool, hint: &str) {
         self.stop_dictation(session, local);
         self.expect_kept(session, hint).await;
+    }
+
+    async fn stop_and_get_reason(&mut self, session: VoiceSessionId, local: bool) -> String {
+        self.stop_dictation(session, local);
+        match self.dictation_status(session).await {
+            DictationStatus::Interrupted { reason } => reason,
+            other => panic!("expected the recording to be kept, got {other:?}"),
+        }
     }
 
     async fn expect_kept(&mut self, session: VoiceSessionId, hint: &str) {
@@ -675,12 +690,21 @@ async fn a_failed_transcription_keeps_the_recording() {
         harness.dictation_status(session_id).await,
         DictationStatus::Transcribing
     );
-    harness.expect_kept(session_id, "failed").await;
+    // From now on, no message may sound as if the recording never left.
+    let reached = format!("may already have reached {wrong}.");
+    harness.expect_kept(session_id, &reached).await;
+    harness.save_voice(voice_at("http://127.0.0.1:9/v1"));
+    let reason = harness.stop_and_get_reason(session_id, false).await;
+    assert!(reason.contains("is now http://127.0.0.1:9/v1"), "{reason}");
+    assert!(reason.contains(&reached), "{reason}");
+    harness.save_voice(voice_at(HOSTED_ENDPOINT));
+    match harness.stop_and_get_reason(session_id, true).await {
+        reason if reason.contains("local only") => assert!(reason.contains(&reached), "{reason}"),
+        reason => panic!("expected a refusal, got {reason}"),
+    }
 
     harness.save_voice(voice_at(&endpoint));
-    harness
-        .stop_and_expect_kept(session_id, false, &endpoint)
-        .await;
+    // Asked before, so the user already knows that the endpoint is a new one.
     harness.stop_and_expect_transcript(session_id, false).await;
     assert_eq!(requests.lock().expect("lock").len(), 1);
 }
@@ -810,17 +834,37 @@ async fn a_local_only_preset_chosen_during_a_keychain_question_stops_the_upload(
     }
 }
 
+/// Counts requests that arrived, and holds their answers until told.
+type HeldRequests = (Arc<AtomicUsize>, CancellationToken);
+
+async fn hold_request((arrived, answer): HeldRequests) {
+    arrived.fetch_add(1, Ordering::SeqCst);
+    answer.cancelled().await;
+}
+
 #[tokio::test]
-async fn choosing_a_local_only_preset_stops_an_upload_in_progress() {
-    let arrived = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&arrived);
-    let app = Router::new().route(
-        "/v1/audio/transcriptions",
-        post(move || async move {
-            seen.store(true, Ordering::SeqCst);
-            std::future::pending::<()>().await;
-        }),
-    );
+async fn choosing_a_local_only_preset_leaves_requests_to_this_computer_alone() {
+    let held: HeldRequests = Default::default();
+    let app = Router::new()
+        .route(
+            "/v1/audio/transcriptions",
+            post(|State(held): State<HeldRequests>| async move {
+                hold_request(held).await;
+                Json(json!({ "text": "Still here." }))
+            }),
+        )
+        .route(
+            "/v1/audio/speech",
+            post(|State(held): State<HeldRequests>| async move {
+                hold_request(held).await;
+                AudioClip {
+                    sample_rate: 24_000,
+                    samples: vec![5, 6],
+                }
+                .to_wav()
+            }),
+        )
+        .with_state(held.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback");
@@ -828,7 +872,11 @@ async fn choosing_a_local_only_preset_stops_an_upload_in_progress() {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let mut harness = Harness::start(FakeAudio::new(vec![321; 16_000]), voice_at(&endpoint)).await;
+    let voice = VoiceConfig {
+        transcription_endpoint_url: endpoint.clone(),
+        ..speech_at(&endpoint)
+    };
+    let mut harness = Harness::start(FakeAudio::new(vec![321; 16_000]), voice).await;
 
     let session_id = harness.start_dictation();
     harness.dictation_status(session_id).await;
@@ -837,11 +885,144 @@ async fn choosing_a_local_only_preset_stops_an_upload_in_progress() {
         harness.dictation_status(session_id).await,
         DictationStatus::Transcribing
     );
-    wait_until(|| arrived.load(Ordering::SeqCst)).await;
-    harness.send(AppCommand::SelectPreset {
-        preset_id: local_preset().id,
-    });
-    harness.expect_kept(session_id, "upload was stopped").await;
+    let reading = harness.read_aloud("Read by this computer");
+    let (arrived, answer) = held;
+    wait_until(|| arrived.load(Ordering::SeqCst) == 2).await;
+    let preset_id = local_preset().id;
+    harness.send(AppCommand::SelectPreset { preset_id });
+    harness
+        .next(|event| {
+            matches!(event, CoreEvent::PresetsUpdated { active_preset_id, .. }
+                if active_preset_id == Some(preset_id))
+            .then_some(())
+        })
+        .await;
+    answer.cancel();
+    // Both end in any order.
+    let (mut text, mut read) = (None, None);
+    while text.is_none() || read.is_none() {
+        harness
+            .next(|event| match event {
+                CoreEvent::DictationUpdated {
+                    session_id: id,
+                    status,
+                } if id == session_id => {
+                    text = Some(status);
+                    Some(())
+                }
+                CoreEvent::ReadAloudUpdated {
+                    session_id: id,
+                    status,
+                    ..
+                } if id == reading && status != ReadAloudStatus::Speaking => {
+                    read = Some(status);
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+    }
+    assert_eq!(
+        text,
+        Some(DictationStatus::Completed {
+            text: "Still here.".into()
+        })
+    );
+    assert_eq!(read, Some(ReadAloudStatus::Finished));
+    assert_eq!(harness.audio.played.lock().expect("lock").len(), 1);
+}
+
+#[tokio::test]
+async fn locking_the_screen_or_sleep_closes_the_microphone_and_keeps_the_recording() {
+    for (locks, hint) in [(true, "locked"), (false, "asleep")] {
+        let (endpoint, requests) = spawn_audio_server().await;
+        let mut harness =
+            Harness::start(FakeAudio::new(vec![321; 16_000]), voice_at(&endpoint)).await;
+        let session_id = harness.start_dictation();
+        assert_eq!(
+            harness.dictation_status(session_id).await,
+            DictationStatus::Recording
+        );
+        // The watch first notes whether the screen is locked, then the time.
+        let audio = Arc::clone(&harness.audio);
+        wait_until(|| audio.clock_reads.load(Ordering::SeqCst) > 0).await;
+        if locks {
+            harness.audio.screen_locked.store(true, Ordering::SeqCst);
+        } else {
+            harness.audio.slept_secs.store(60, Ordering::SeqCst);
+        }
+        // The fake recorder returns only when it is told to close the device.
+        harness.expect_kept(session_id, hint).await;
+        assert!(requests.lock().expect("lock").is_empty());
+        harness.stop_and_expect_transcript(session_id, false).await;
+        assert_eq!(requests.lock().expect("lock").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn no_later_save_lets_the_old_service_back_in() {
+    let (old, old_requests) = spawn_audio_server().await;
+    let (new, new_requests) = spawn_audio_server().await;
+    let folder = tempfile::tempdir().expect("temp dir");
+    let database = folder.path().join("shale.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Store::open(&database, Arc::clone(&secrets)).expect("store");
+    let both = |endpoint: &str| VoiceConfig {
+        transcription_endpoint_url: endpoint.into(),
+        ..speech_at(endpoint)
+    };
+    let audio = FakeAudio::new(vec![321; 16_000]);
+    let mut harness = Harness::start_with(audio, both(&old), store, secrets).await;
+    let change_budget = AppCommand::UpdateMonthlyBudget {
+        monthly_budget_usd: 12.0,
+        warning_pct: None,
+        confirm_over_budget: None,
+    };
+    // A second window that still shows the old service saves something else.
+    let outdated_window = AppCommand::SavePreferences {
+        preferences: AppPreferences {
+            voice: both(&old),
+            ..AppPreferences::default()
+        },
+    };
+
+    let session_id = harness.start_dictation();
+    harness.dictation_status(session_id).await;
+    fail_settings_writes(&database, true);
+    harness.save_voice(both(&new));
+    for later_save in [change_budget.clone(), outdated_window.clone()] {
+        harness.send(later_save);
+        harness
+            .stop_and_expect_kept(session_id, false, "is not saved")
+            .await;
+        let reading = harness.read_aloud("Not for the old service");
+        harness.read_aloud_status(reading).await;
+        match harness.read_aloud_status(reading).await {
+            ReadAloudStatus::Failed { error } => {
+                assert!(error.contains("is not saved"), "{error}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    // When a later save works, it stores the user's choice, not the old settings.
+    fail_settings_writes(&database, false);
+    for later_save in [change_budget, outdated_window] {
+        harness.send(later_save);
+        harness
+            .next(|event| match event {
+                CoreEvent::PreferencesLoaded { preferences } => {
+                    assert_eq!(preferences.voice, both(&new));
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+    }
+    harness.stop_and_expect_kept(session_id, false, &new).await;
+    harness.stop_and_expect_transcript(session_id, false).await;
+    assert_eq!(new_requests.lock().expect("lock").len(), 1);
+    assert!(old_requests.lock().expect("lock").is_empty());
 }
 
 #[tokio::test]
@@ -864,13 +1045,13 @@ async fn a_failed_save_of_the_voice_settings_stops_the_use_of_the_old_ones() {
     fail_settings_writes(&database, true);
     harness.save_voice(both(&new));
     harness
-        .stop_and_expect_kept(session_id, false, "could not be saved")
+        .stop_and_expect_kept(session_id, false, "is not saved")
         .await;
     let reading = harness.read_aloud("Not for the old service");
     harness.read_aloud_status(reading).await;
     match harness.read_aloud_status(reading).await {
         ReadAloudStatus::Failed { error } => {
-            assert!(error.contains("could not be saved"), "{error}");
+            assert!(error.contains("is not saved"), "{error}");
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
@@ -936,7 +1117,10 @@ async fn reading_aloud_stops_when_the_speech_endpoint_is_turned_off() {
         .await;
     release.cancel();
     match harness.read_aloud_status(session_id).await {
-        ReadAloudStatus::Failed { error } => assert!(error.contains("changed"), "{error}"),
+        ReadAloudStatus::Failed { error } => {
+            assert!(error.contains("changed"), "{error}");
+            assert!(error.contains("may already have reached"), "{error}");
+        }
         other => panic!("expected reading to stop, got {other:?}"),
     }
     assert_eq!(requests.lock().expect("lock").len(), 2);

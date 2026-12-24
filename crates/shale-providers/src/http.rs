@@ -354,6 +354,16 @@ pub fn is_local_network_url(raw: &str) -> bool {
     })
 }
 
+/// Like [`is_local_network_url`], but accepts names only when they always mean
+/// this computer. Other local names can resolve to a public address.
+pub(crate) fn is_local_address(raw: &str) -> bool {
+    Url::parse(raw.trim()).is_ok_and(|url| match classify_host(&url) {
+        HostClass::Loopback => true,
+        HostClass::Private => !matches!(url.host(), Some(url::Host::Domain(_))),
+        _ => false,
+    })
+}
+
 fn classify_ip(ip: IpAddr) -> HostClass {
     if is_loopback_ip(ip) {
         HostClass::Loopback

@@ -57,7 +57,7 @@ objc2 = { version = "0.6.4", optional = true }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62.2", default-features = false, features = ["std", "Win32_Media_Speech", "Win32_System_Com"], optional = true }
+windows = { version = "0.62.2", default-features = false, features = ["std", "Win32_Media_Speech", "Win32_System_Com", "Win32_System_RemoteDesktop"], optional = true }
 
 [build-dependencies]
 embed-resource = "3.0"

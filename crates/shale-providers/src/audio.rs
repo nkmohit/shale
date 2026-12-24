@@ -18,8 +18,8 @@ use crate::catalog::audio_model_capability;
 use crate::error::ProviderError;
 use crate::http::{
     HardenedClient, HttpClientPool, MAX_JSON_BODY_BYTES, METADATA_TIMEOUT, ReqCtx,
-    is_local_network_url, join_url, read_body_strict, send_request, sensitive_header,
-    validate_base_url,
+    is_local_address, is_local_network_url, join_url, read_body_strict, send_request,
+    sensitive_header, validate_base_url,
 };
 use crate::updater::sha256_hex;
 
@@ -40,6 +40,7 @@ pub struct OpenAiAudioClient {
     client: HardenedClient,
     base_url: String,
     api_key: Option<SecretKey>,
+    stays_on_local_network: bool,
 }
 
 #[derive(Deserialize)]
@@ -125,11 +126,21 @@ impl OpenAiAudioClient {
             kind
         };
         let (_, client) = pool.get_or_build(base.bypass_proxy(), base.dns_policy(dns_kind))?;
+        // Only the local-only client checks what a name resolves to, so with the
+        // other one a name counts only when it always means this computer.
+        let stays_on_local_network = local_network_only || is_local_address(&base.url);
         Ok(Self {
+            stays_on_local_network,
             client,
             base_url: base.url,
             api_key,
         })
+    }
+
+    /// Whether requests can only go to this computer or the local network.
+    #[must_use]
+    pub fn stays_on_local_network(&self) -> bool {
+        self.stays_on_local_network
     }
 
     /// Transcribes a WAV recording. `language` is an optional ISO 639-1 hint.

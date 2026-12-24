@@ -443,7 +443,7 @@ fn voice_settings_fill_from_preferences_and_accept_a_listed_model(cx: &mut TestA
             .iter()
             .rev()
             .find_map(|cmd| match cmd {
-                AppCommand::SavePreferences { preferences } => Some(&preferences.voice),
+                AppCommand::SaveVoiceSettings { voice } => Some(voice),
                 _ => None,
             })
             .expect("voice settings saved");
