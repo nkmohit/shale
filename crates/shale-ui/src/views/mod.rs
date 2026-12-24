@@ -6565,23 +6565,13 @@ impl ShaleRootView {
     /// sends it to the engine. [`Self::emit_command`] records it as pending so the
     /// multi-window `ConversationLoaded` filter switches this window directly to
     /// the promoted thread while leaving other windows on their own selections.
-    pub(crate) fn emit_promote_to_chat(
+    fn emit_promote_to_chat(
         &mut self,
         prompt: String,
-        response: String,
+        answer: PromotedAnswer,
         source: AnswerSource,
-        usage: Option<shale_core::TokenUsage>,
-        latency: Option<shale_core::ResponseLatency>,
-        pricing: Option<shale_core::ReplyPricing>,
         is_from_outside: bool,
     ) -> ConversationId {
-        let answer = PromotedAnswer {
-            text: response,
-            status: shale_core::MessageStatus::Complete,
-            usage,
-            latency,
-            pricing,
-        };
         self.emit_promotion(prompt, source, Some(answer), None, is_from_outside)
     }
 
@@ -9110,7 +9100,14 @@ impl ShaleRootView {
             let col = col.clone();
             let source = self.state.arena_answer_source(&col);
             let is_imported = session_id.is_foreign();
-            self.emit_promote_to_chat(prompt, response, source, None, None, None, is_imported);
+            let answer = PromotedAnswer {
+                text: response,
+                status: shale_core::MessageStatus::Complete,
+                usage: None,
+                latency: None,
+                pricing: None,
+            };
+            self.emit_promote_to_chat(prompt, answer, source, is_imported);
             self.set_mode(AppMode::Chat, window, cx);
             return;
         };

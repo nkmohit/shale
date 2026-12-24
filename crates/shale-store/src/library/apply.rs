@@ -81,7 +81,7 @@ enum LastStep {
     /// A new chat gets the position from the file.
     Complete(ChatPosition),
     /// A chat that was here before moves on to the new messages.
-    Extend(MergedPosition),
+    Extend(Box<MergedPosition>),
 }
 
 /// A chat whose messages are still being read.
@@ -897,7 +897,7 @@ impl<'a> Importer<'a> {
                 }
                 None
             } else if let Some(position) = merged_position {
-                Some(LastStep::Extend(position))
+                Some(LastStep::Extend(Box::new(position)))
             } else if let Some(after) = ChatPosition::load(tx, id)? {
                 ChatPosition::UNFINISHED.replace(tx, id, &after)?;
                 Some(LastStep::Complete(after))
