@@ -15,8 +15,8 @@ use shale_app::cli::{
     integrity_check_notification, secret_store_status_event, write_bench_latency_capture,
 };
 use shale_app::{
-    APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, RssDemandTracker, RssSnapshot,
-    RssTelemetryControl, StartupTracer, rss_bytes_to_mib,
+    APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, LazyEventBroadcaster,
+    RssDemandTracker, RssSnapshot, RssTelemetryControl, StartupTracer, rss_bytes_to_mib,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
@@ -208,7 +208,7 @@ pub(crate) fn spawn_rss_fanout_task(
 }
 
 pub(crate) struct SecondaryWindowBridgeConfig {
-    pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
+    pub(crate) event_broadcaster: LazyEventBroadcaster,
     pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
@@ -931,7 +931,7 @@ mod tests {
         windows: Vec<RssTestWindow>,
         ui_stop: CancellationToken,
         _new_window_tx: mpsc::UnboundedSender<Option<ConversationId>>,
-        _events: broadcast::Sender<CoreEvent>,
+        _events: LazyEventBroadcaster,
     }
 
     struct RssTestWindow {
@@ -947,7 +947,7 @@ mod tests {
             let (control, _control_rx, readings) = rss_telemetry_channel(0);
             let coordinator = RssWindowCoordinator::new(control.clone());
             let ui_stop = CancellationToken::new();
-            let (events, _) = broadcast::channel(16);
+            let events = LazyEventBroadcaster::default();
             let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
             let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
                 Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)

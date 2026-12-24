@@ -31,9 +31,9 @@ use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, repor
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent,
-    HotkeyRequest, HotkeyRequestSender, RssSnapshot, ShaleEngine, StartupTracer, backup_summary,
-    execute_backup_db, execute_restore_db, help_text, parse_args, persisted_quick_ask_shortcut,
-    restore_summary, version_text,
+    HotkeyRequest, HotkeyRequestSender, LazyEventBroadcaster, RssSnapshot, ShaleEngine,
+    StartupTracer, backup_summary, execute_backup_db, execute_restore_db, help_text, parse_args,
+    persisted_quick_ask_shortcut, restore_summary, version_text,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore};
 use shale_store::Store;
@@ -42,7 +42,7 @@ use shale_ui::{
     CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, apply_shale_dark,
     register_keybindings,
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 #[cfg(unix)]
 use crate::app_lifecycle::quit_on_termination_signal;
@@ -215,7 +215,7 @@ struct PreparedApp {
     bench_ready_file: Option<PathBuf>,
     bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
     startup_trace: StartupTracer,
-    event_broadcaster: broadcast::Sender<CoreEvent>,
+    event_broadcaster: LazyEventBroadcaster,
     primary_event_rx: mpsc::UnboundedReceiver<CoreEvent>,
     new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
     on_command: CommandCallback,

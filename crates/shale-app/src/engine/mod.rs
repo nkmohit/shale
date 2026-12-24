@@ -52,7 +52,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use shale_core::{
@@ -91,6 +91,41 @@ use self::tree_cache::TreeCache;
 
 /// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
 const EVENT_BROADCAST_CAPACITY: usize = 2048;
+
+/// Sends every [`CoreEvent`] to all windows after the first one.
+///
+/// The channel reserves room for [`EVENT_BROADCAST_CAPACITY`] events when it is
+/// created. Most sessions never open a second window, so it is created by the first
+/// [`Self::subscribe`] call. Clones share the channel.
+#[derive(Clone, Default)]
+pub struct LazyEventBroadcaster {
+    sender: Arc<OnceLock<broadcast::Sender<CoreEvent>>>,
+}
+
+impl LazyEventBroadcaster {
+    /// Returns a receiver for all events sent from now on.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.sender
+            .get_or_init(|| broadcast::Sender::new(EVENT_BROADCAST_CAPACITY))
+            .subscribe()
+    }
+
+    /// Whether the channel exists, that is, whether anything ever subscribed.
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        self.sender.get().is_some()
+    }
+
+    fn send(&self, event: &CoreEvent) {
+        if let Some(sender) = self.sender.get()
+            && sender.receiver_count() > 0
+        {
+            // The last window can close between the check and this line.
+            let _ = sender.send(event.clone());
+        }
+    }
+}
 
 /// Default interval between intermediate SQLite checkpoints while streaming.
 pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
@@ -288,7 +323,7 @@ pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
 /// Handle held by the UI (or tests) to dispatch [`AppCommand`]s to [`ShaleEngine`].
 pub struct EngineHandle {
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
-    event_broadcast_tx: broadcast::Sender<CoreEvent>,
+    event_broadcaster: LazyEventBroadcaster,
     rss_bytes: Arc<AtomicU64>,
     rss_control: RssTelemetryControl,
     rss_update_tx: watch::Sender<RssSnapshot>,
@@ -318,14 +353,14 @@ impl EngineHandle {
     /// shared [`CoreEvent`] broadcast stream without duplicating engine tasks.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
-        self.event_broadcast_tx.subscribe()
+        self.event_broadcaster.subscribe()
     }
 
-    /// Clones the [`CoreEvent`] broadcast sender so multi-window coordinators can
+    /// Clones the [`CoreEvent`] broadcaster so multi-window coordinators can
     /// subscribe newly spawned windows dynamically.
     #[must_use]
-    pub fn event_broadcaster(&self) -> broadcast::Sender<CoreEvent> {
-        self.event_broadcast_tx.clone()
+    pub fn event_broadcaster(&self) -> LazyEventBroadcaster {
+        self.event_broadcaster.clone()
     }
 
     /// Returns a shared atomic holding the latest sampled process RSS in bytes.
@@ -469,7 +504,7 @@ struct EngineState {
     secrets: Arc<dyn SecretStore>,
     mcp: Arc<McpManager>,
     event_tx: mpsc::UnboundedSender<CoreEvent>,
-    event_broadcast_tx: broadcast::Sender<CoreEvent>,
+    event_broadcaster: LazyEventBroadcaster,
     config: EngineConfig,
     shutdown: CancellationToken,
     /// Lock order invariant: whenever both `streams` and `tree_cache` are acquired,
@@ -569,8 +604,7 @@ impl ShaleEngine {
     ) -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let (event_broadcast_tx, _initial_broadcast_rx) =
-            broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        let event_broadcaster = LazyEventBroadcaster::default();
         let shutdown = CancellationToken::new();
         // Starts at 0: the RSS sampler takes the first sample off this cold-start thread, as
         // soon as a visible window shows it.
@@ -598,7 +632,7 @@ impl ShaleEngine {
                 self::web_tools::builtin_web_tool_specs(),
             )),
             event_tx,
-            event_broadcast_tx: event_broadcast_tx.clone(),
+            event_broadcaster: event_broadcaster.clone(),
             config,
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
@@ -671,7 +705,7 @@ impl ShaleEngine {
 
         let handle = EngineHandle {
             cmd_tx,
-            event_broadcast_tx,
+            event_broadcaster,
             rss_bytes,
             rss_control,
             rss_update_tx,
@@ -721,9 +755,7 @@ async fn report_panics_to_user(
 impl EngineState {
     fn emit(&self, event: CoreEvent) {
         self.emit_image_sizes_for(&event);
-        if self.event_broadcast_tx.receiver_count() > 0 {
-            let _ = self.event_broadcast_tx.send(event.clone());
-        }
+        self.event_broadcaster.send(&event);
         if !self.event_tx.is_closed() {
             let _ = self.event_tx.send(event);
         }
