@@ -13,11 +13,13 @@
 //! ```
 //!
 //! A call can never run without an explicit `Pending → Approved` transition
-//! for that exact id, and an id can never be decided twice. Dropping an
+//! for that exact id, and an id can never be decided twice. The one way back is
+//! a call approved only by an `Always allow` grant that is withdrawn before the
+//! call is sent: it returns to `Pending` for the user to decide. Dropping an
 //! in-flight call does not rewrite it as `Denied`. Server-provided annotations
 //! play no part in this module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
@@ -100,6 +102,10 @@ pub enum ApprovalError {
     AlreadyDecided(ToolCallId),
     #[error("tool call `{0}` is already being awaited")]
     AlreadyAwaited(ToolCallId),
+    /// The call was approved only by an `Always allow` grant that no longer
+    /// exists. It was not sent and is pending again.
+    #[error("the always-allow approval of tool call `{0}` was withdrawn before it was sent")]
+    GrantWithdrawn(ToolCallId),
     #[error("tool call records must be registered as pending with no output")]
     NotPending,
     #[error("unknown MCP server `{0}`")]
@@ -147,6 +153,8 @@ struct Entry {
     decision_tx: Option<oneshot::Sender<Decision>>,
     decision_rx: Option<oneshot::Receiver<Decision>>,
     executing: bool,
+    /// Schema of the grant that approved this call. `None` when the user decides
+    /// on the call itself.
     auto_approved_schema: Option<Value>,
 }
 
@@ -154,9 +162,26 @@ struct Entry {
 struct GateState {
     entries: HashMap<ToolCallId, Entry>,
     always_allow: HashMap<ToolAllowKey, AlwaysAllowEntry>,
+    /// Tools whose grant was revoked because the tool changed or disappeared.
+    /// A saved grant cannot be restored for these, even if the server switches
+    /// back to the approved schema. Only a new explicit grant clears the mark.
+    drift_revoked: HashSet<ToolAllowKey>,
     /// In-flight calls dropped after `tools/call` was sent. Held until the
     /// engine takes them so Stop does not persist them as `Denied`.
     cancelled_after_start: HashMap<ToolCallId, ToolCallRecord>,
+}
+
+impl GateState {
+    /// Records an explicit user grant, which supersedes any earlier drift.
+    fn grant(&mut self, key: ToolAllowKey, schema: Value) {
+        self.drift_revoked.remove(&key);
+        self.always_allow.insert(
+            key,
+            AlwaysAllowEntry {
+                expected_schema: Some(schema),
+            },
+        );
+    }
 }
 
 /// Registry of tool calls awaiting or holding an approval decision, plus
@@ -215,12 +240,7 @@ impl ApprovalGate {
         let Some(schema) = expected_schema else {
             return false;
         };
-        self.state().always_allow.insert(
-            key,
-            AlwaysAllowEntry {
-                expected_schema: Some(schema),
-            },
-        );
+        self.state().grant(key, schema);
         true
     }
 
@@ -239,12 +259,7 @@ impl ApprovalGate {
         let Some(schema) = expected_schema else {
             return false;
         };
-        self.state().always_allow.insert(
-            key,
-            AlwaysAllowEntry {
-                expected_schema: Some(schema),
-            },
-        );
+        self.state().grant(key, schema);
         true
     }
 
@@ -262,6 +277,48 @@ impl ApprovalGate {
             return false;
         };
         self.state().always_allow.remove(&key).is_some()
+    }
+
+    /// Re-applies a saved grant whose schema the caller has already verified
+    /// against `verified_schema`.
+    ///
+    /// Unlike [`Self::allow_tool_always`] this is not a new user decision, so it
+    /// is refused (`None`) after a drift revocation. Otherwise returns whether
+    /// the stored grant changed.
+    pub(crate) fn restore_tool_always(
+        &self,
+        key: ToolAllowKey,
+        verified_schema: Value,
+    ) -> Option<bool> {
+        let mut state = self.state();
+        if state.drift_revoked.contains(&key) {
+            return None;
+        }
+        let unchanged = state
+            .always_allow
+            .get(&key)
+            .is_some_and(|entry| entry.expected_schema.as_ref() == Some(&verified_schema));
+        if !unchanged {
+            state.grant(key, verified_schema);
+        }
+        Some(!unchanged)
+    }
+
+    /// Revokes a grant because the live tool no longer matches what the user
+    /// approved, and blocks restoring it. Returns whether a grant was removed.
+    pub(crate) fn revoke_tool_for_drift(&self, key: ToolAllowKey) -> bool {
+        let mut state = self.state();
+        let removed = state.always_allow.remove(&key).is_some();
+        state.drift_revoked.insert(key);
+        removed
+    }
+
+    /// Returns whether the grant for a canonical `"{server_id}::{tool_name}"`
+    /// key was revoked by tool drift and has not been granted again since.
+    #[must_use]
+    pub fn is_drift_revoked_canonical(&self, canonical_key: &str) -> bool {
+        ToolAllowKey::parse_canonical(canonical_key)
+            .is_some_and(|key| self.state().drift_revoked.contains(&key))
     }
 
     /// Revokes every `Always allow` grant belonging to `server_id`, leaving
@@ -347,26 +404,34 @@ impl ApprovalGate {
     /// `input_schema` changed, while leaving grants for all other servers
     /// untouched. Returns the number of revoked grants.
     pub fn reconcile_server_tools(&self, server_id: &str, tools: &[McpToolSpec]) -> usize {
-        let by_name: HashMap<&str, &Value> = tools
+        let by_name: HashMap<&str, Value> = tools
             .iter()
             .filter(|t| t.server_id == server_id)
-            .map(|t| (t.name.as_str(), &t.input_schema))
+            .map(|t| (t.name.as_str(), t.approval_binding()))
             .collect();
         let mut state = self.state();
-        let before = state.always_allow.len();
-        state.always_allow.retain(|key, entry| {
+        let GateState {
+            always_allow,
+            drift_revoked,
+            ..
+        } = &mut *state;
+        let before = always_allow.len();
+        always_allow.retain(|key, entry| {
             if key.server_id != server_id {
                 return true;
             }
-            let Some(&live_schema) = by_name.get(key.tool_name.as_str()) else {
-                return false;
-            };
-            match &entry.expected_schema {
-                Some(expected) => expected == live_schema,
-                None => true,
+            let still_matches = by_name
+                .get(key.tool_name.as_str())
+                .is_some_and(|live_schema| match &entry.expected_schema {
+                    Some(expected) => expected == live_schema,
+                    None => true,
+                });
+            if !still_matches {
+                drift_revoked.insert(key.clone());
             }
+            still_matches
         });
-        before.saturating_sub(state.always_allow.len())
+        before.saturating_sub(always_allow.len())
     }
 
     // ---- call registration & decision state machine -----------------------
@@ -438,6 +503,7 @@ impl ApprovalGate {
                 (Some(_), Some(_)) => {
                     // Tool input_schema mutated: revoke the stale grant and fail closed.
                     state.always_allow.remove(&key);
+                    state.drift_revoked.insert(key);
                     revoked_stale_allow = true;
                 }
                 (Some(_), None) => {
@@ -624,17 +690,40 @@ impl ApprovalGate {
 
     /// Final authorization check returning the record together with the tool
     /// schema bound at auto-approval time (if any).
+    ///
+    /// A call that only a grant approved also needs that grant to be active
+    /// still. Otherwise it goes back to `Pending` with a new decision channel and
+    /// [`ApprovalError::GrantWithdrawn`] is returned. A call the user approved
+    /// does not depend on any grant.
     pub(crate) fn authorize_execution_with_schema(
         &self,
         id: ToolCallId,
     ) -> Result<(ToolCallRecord, Option<Value>), ApprovalError> {
         let mut state = self.state();
-        let entry = state
-            .entries
+        let GateState {
+            entries,
+            always_allow,
+            ..
+        } = &mut *state;
+        let entry = entries
             .get_mut(&id)
             .ok_or(ApprovalError::UnknownToolCall(id))?;
         if entry.record.approval != ToolApprovalState::Approved || entry.executing {
             return Err(ApprovalError::AlreadyDecided(id));
+        }
+        if let Some(approved_schema) = &entry.auto_approved_schema {
+            let grant_is_active =
+                ToolAllowKey::new(&*entry.record.server_id, &*entry.record.tool_name)
+                    .and_then(|key| always_allow.get(&key))
+                    .is_some_and(|grant| grant.expected_schema.as_ref() == Some(approved_schema));
+            if !grant_is_active {
+                let (decision_tx, decision_rx) = oneshot::channel();
+                entry.record.approval = ToolApprovalState::Pending;
+                entry.decision_tx = Some(decision_tx);
+                entry.decision_rx = Some(decision_rx);
+                entry.auto_approved_schema = None;
+                return Err(ApprovalError::GrantWithdrawn(id));
+            }
         }
         entry.executing = true;
         Ok((entry.record.clone(), entry.auto_approved_schema.clone()))
@@ -831,6 +920,53 @@ mod tests {
         let denied = gate.register(record()).unwrap();
         gate.deny(denied, "no").unwrap();
         assert!(gate.authorize_execution(denied).is_err());
+    }
+
+    #[test]
+    fn withdrawn_grant_returns_an_unsent_call_to_pending() {
+        let gate = ApprovalGate::new();
+        let schema = json!({"type": "object"});
+        let register = || {
+            gate.register_with_policy(
+                None,
+                ToolCallRecord::pending("notes", "write", json!({})),
+                Some(&schema),
+            )
+            .unwrap()
+        };
+
+        assert!(gate.allow_tool_always("notes", "write", Some(schema.clone())));
+        let withdrawn = register();
+        let unaffected = register();
+        assert!(withdrawn.auto_approved && unaffected.auto_approved);
+        assert!(gate.authorize_execution(unaffected.id).is_ok());
+
+        gate.revoke_tool_always("notes", "write");
+        assert_eq!(
+            gate.authorize_execution(withdrawn.id),
+            Err(ApprovalError::GrantWithdrawn(withdrawn.id))
+        );
+        assert_eq!(gate.pending()[0].id, withdrawn.id);
+        assert!(gate.authorize_execution(withdrawn.id).is_err());
+
+        // The user's own approval does not need the grant.
+        let mut decision = gate.take_receiver(withdrawn.id).unwrap();
+        gate.approve(withdrawn.id).unwrap();
+        assert!(matches!(decision.try_recv(), Ok(Decision::Approved)));
+        assert!(gate.authorize_execution(withdrawn.id).is_ok());
+    }
+
+    #[test]
+    fn withdrawing_a_grant_does_not_affect_a_call_the_user_approved() {
+        let gate = ApprovalGate::new();
+        let schema = json!({"type": "object"});
+        let id = gate
+            .register(ToolCallRecord::pending("notes", "write", json!({})))
+            .unwrap();
+        gate.approve(id).unwrap();
+        assert!(gate.allow_tool_always("notes", "write", Some(schema)));
+        gate.revoke_tool_always("notes", "write");
+        assert!(gate.authorize_execution(id).is_ok());
     }
 
     #[test]

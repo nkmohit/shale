@@ -152,6 +152,7 @@ async fn requests_offer_only_the_tools_of_servers_bound_to_the_active_preset() {
     let promoted_id = ConversationId::new();
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: shale_core::WindowId::new(),
             conversation_id: Some(promoted_id),
             prompt: "Use every tool.".into(),
             response: String::new(),
