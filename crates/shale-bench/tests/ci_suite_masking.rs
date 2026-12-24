@@ -245,21 +245,27 @@ fn ci_workflow_enforces_pr_and_headline_budget_gates() {
         "pr-budget-gates must enforce shale-bench ci --fail-on-budget"
     );
     assert!(
-        pr_job.contains("cargo build --profile bench-gates -p shale-bench --locked")
-            && !pr_job.contains("cargo run"),
-        "pr-budget-gates must measure optimized code, not a debug build"
+        pr_job.contains("--skip-ui-gates") && !perf_job.contains("--skip-ui-gates"),
+        "the UI ceilings need optimized code, so only perf-and-size-gates may enforce them"
     );
     assert!(
-        pr_job.contains("shale-bench regression --baseline main-benchmark/shale-bench"),
-        "pr-budget-gates must compare pull requests with main on the same runner"
+        !pr_job.contains("--release") && pr_job.contains("shared-key: test-ubuntu-latest"),
+        "pr-budget-gates must stay fast: no optimized build and no build cache of its own"
     );
-    let store_step = pr_job
-        .split("      - name: ")
-        .find(|step| step.contains("actions/cache/save@"))
-        .expect("main must store its benchmark");
+    let perf_step = |text: &str| {
+        perf_job
+            .split("      - name: ")
+            .find(|step| step.contains(text))
+            .unwrap_or_else(|| panic!("perf-and-size-gates has no step with {text}"))
+    };
     assert!(
-        store_step.contains("if: ${{ github.ref == 'refs/heads/main' }}"),
-        "only main may store the benchmark that pull requests are compared with"
+        perf_step("shale-bench regression --baseline")
+            .contains("The baseline is main at ${BASELINE_SHA}, not the base commit"),
+        "a comparison with an older main must say so"
+    );
+    assert!(
+        perf_step("name: main-benchmark\n").contains("if: ${{ github.ref == 'refs/heads/main' }}"),
+        "only main may upload the benchmark that pull requests are compared with"
     );
 
     assert!(

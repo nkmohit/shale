@@ -221,7 +221,7 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](../crates/shale-be
 | Idle memory footprint (full process tree) | Desktop hardware / CI (`--app-gates`) | `< 50 MiB` RSS `p50` hardware (`< 250 MiB` Xvfb/Lavapipe CI ceiling) |
 | Idle CPU (background) | Desktop hardware / CI (`--app-gates`) | `< 1.0%` (~0% hardware; `p50 < 2.0%` & `p95 < 5.0%` CI) |
 | 10,000-message timeline scroll | Desktop hardware & Headless GPUI CI | `120 FPS` (`p50 < 8.3 ms`, `p95 < 12.0 ms` hardware; `p50 < 12.0 ms`, `p95 < 25.0 ms` release headless CI proxy) |
-| Token arrival to pixels (CI: stream delta apply + CPU paint proxy) | Desktop hardware & Headless GPUI CI | `< 1 frame` (`p95 < 8.3 ms` hardware; `p50 < 8.3 ms`, `p95 < 16.6 ms` release headless CI proxy) |
+| Token arrival to pixels (CI: stream delta apply + CPU paint proxy) | Desktop hardware & Headless GPUI CI | `< 1 frame` (`p95 < 8.3 ms` hardware; `p50 < 8.3 ms`, `p95 < 16.6 ms` release headless CI proxy, enforced for a new reply; 20 KB and 50 KB replies are reported only) |
 | Keystroke to glyph (CI: key input + CPU paint proxy) | Desktop hardware & Headless GPUI CI | `p95 < 10.0 ms` hardware (`p50 < 10.0 ms`, `p95 < 16.6 ms` release headless CI proxy) |
 | Streaming Arena flush CPU overhead | CI Gate (`shale-bench ci`) | `p95 < 2.0 ms`/flush & 0 dropped (8 ms coalescing) |
 | `ConversationTree::from_messages` (10,000 nodes) | CI Gate (`shale-bench ci`) | `p50 < 25.0 ms` CI gate (`< 10 ms` `O(N)` target) |

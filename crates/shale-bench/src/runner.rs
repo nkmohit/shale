@@ -81,6 +81,9 @@ pub struct CiRunConfig {
     /// How often Gates 2 and 8a-8c repeat their work to keep the fastest time per sample. Default: `3`.
     #[serde(default = "default_latency_passes")]
     pub latency_passes: usize,
+    /// Report Gates 8a-8c as skipped, for builds without optimization. Default: `false`.
+    #[serde(default)]
+    pub skip_ui_gates: bool,
     /// Enable Gate 9a/9b/9c real-binary cold start, idle RSS, and idle CPU checks.
     #[serde(default)]
     pub enable_app_gates: bool,
@@ -161,6 +164,7 @@ impl Default for CiRunConfig {
             ui_token_samples: default_ui_samples(),
             ui_keystroke_samples: default_ui_samples(),
             latency_passes: default_latency_passes(),
+            skip_ui_gates: false,
             enable_app_gates: false,
             require_app_gates: false,
             app_runs: default_app_runs(),
@@ -1527,13 +1531,13 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         "- **4-Way Arena Flush CPU, Tokens Dropped (Headless)**: Measures only headless 8 ms coalescer flush CPU (string append + incremental Markdown block splitting) and verifies dropped *tokens* against a local mock SSE server. It does **not** measure end-to-end token-to-pixel latency or UI dropped frames; both are **not yet measured**.\n",
     );
     md.push_str(
-        "- **Buckets and passes**: Gates 2 and 8a-8c split their work into the buckets listed above. Every bucket must meet its ceilings. The same work is repeated and the shortest time of each sample is kept, because other programs on a busy machine can only make a sample slower.\n",
+        "- **Buckets and passes**: Gates 2 and 8a-8c split their work into the buckets listed above. Every enforced bucket must meet its ceilings; the 20 KB and 50 KB replies of Gate 8b are only reported. The same work is repeated and the shortest time of each sample is kept, because other programs on a busy machine can only make a sample slower.\n",
     );
     md.push_str(
         "- **Core & Storage Microbenchmarks**: `ConversationTree` load/switch, SQLite FTS5 search, and Local Knowledge Base hybrid search time headless `shale-core` and `shale-store` crate paths directly without GUI rendering.\n",
     );
     md.push_str(
-        "- **Headless GPUI Proxies (`gate8a`–`gate8c`)**: Measure CPU-side GPUI input, layout and paint in a headless `TestAppContext` without GPU presentation or display scanout. Gate 8a scrolls a mixed thread with wheel events, 8b streams into replies of up to 50 KB up to the frame that shows the text (without the wait of up to 8 ms in the stream coalescer), and 8c sends real key events; hardware GPU scroll pacing, end-to-end token-to-pixel latency, and hardware keystroke-to-glyph latency remain **not yet measured**.\n",
+        "- **Headless GPUI Proxies (`gate8a`–`gate8c`)**: Measure CPU-side GPUI input, layout and paint in a headless `TestAppContext` without GPU presentation or display scanout. Gate 8a scrolls a mixed thread with wheel events, 8b streams into replies of up to 50 KB up to the frame that shows the text (without the wait of up to 8 ms in the stream coalescer), and 8c sends real key events; hardware GPU scroll pacing, end-to-end token-to-pixel latency, and hardware keystroke-to-glyph latency remain **not yet measured**. The app fades new text in over 280 ms of real time. 8b sends its deltas back to back instead of every 8 ms or more, so more pieces fade at once than in the app, and the first frame that holds the text paints it almost transparent.\n",
     );
     if any_app_measured {
         let env_label = if software_rasterizer {

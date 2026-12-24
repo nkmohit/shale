@@ -152,8 +152,15 @@ pub struct UiGateReport {
 /// - Gate 8b: stream delta to the frame that shows its text, by length of the reply
 /// - Gate 8c: key event to the frame that shows its glyph, by length of the draft
 ///
-/// Every bucket must meet the `p50` and `p95` ceilings of its gate.
+/// Every enforced bucket must meet the ceilings of its gate. The 20 KB and 50 KB replies of
+/// Gate 8b are only reported, and the jumps of Gate 8a have a ceiling for their median alone.
 pub fn bench_headless_ui_gates(config: &CiRunConfig) -> Result<UiGateReport> {
+    if config.skip_ui_gates {
+        return Ok(UiGateReport {
+            gates: skipped_ui_gates(&config.budgets),
+            buckets: Vec::new(),
+        });
+    }
     let mut report = UiGateReport {
         gates: Vec::with_capacity(3),
         buckets: Vec::new(),
@@ -168,6 +175,49 @@ pub fn bench_headless_ui_gates(config: &CiRunConfig) -> Result<UiGateReport> {
         report.buckets.extend(buckets);
     }
     Ok(report)
+}
+
+fn skipped_ui_gates(budgets: &CiBudgets) -> Vec<GateMeasurement> {
+    [
+        (
+            SCROLL_GATE_ID,
+            SCROLL_GATE_TITLE,
+            "wheel scrolling through a mixed thread",
+            budgets.scroll_10k_headless_p50_ms,
+            budgets.scroll_10k_headless_p95_ms,
+        ),
+        (
+            STREAM_GATE_ID,
+            STREAM_GATE_TITLE,
+            "`StreamDelta` events into replies of several lengths",
+            budgets.token_to_pixels_p50_ms,
+            budgets.token_to_pixels_p95_ms,
+        ),
+        (
+            KEY_GATE_ID,
+            KEY_GATE_TITLE,
+            "key events in the composer",
+            budgets.keystroke_to_glyph_p50_ms,
+            budgets.keystroke_to_glyph_p95_ms,
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(gate_id, title, workload, p50_limit, p95_limit)| GateMeasurement {
+            gate_id: gate_id.to_owned(),
+            title: title.to_owned(),
+            workload: workload.to_owned(),
+            unit: "ms".to_owned(),
+            budget_label: format!("p50 < {p50_limit:.1} ms & p95 < {p95_limit:.1} ms"),
+            budget_limit: p95_limit,
+            stats: None,
+            status: GateStatus::Skipped,
+            notes:
+                "not measured because of `--skip-ui-gates`; the ceilings need an optimized build"
+                    .to_owned(),
+        },
+    )
+    .collect()
 }
 
 /// Runs `pass` `passes` times and keeps the shortest time of each sample.
@@ -196,6 +246,13 @@ fn fastest_of_passes(
     }
     fastest_per_sample(&all_passes).context("UI gate passes recorded different sample counts")
 }
+
+const SCROLL_GATE_ID: &str = "gate8a_scroll_10k_frame_pacing";
+const SCROLL_GATE_TITLE: &str = "10k Scroll Frame Pacing (Headless GPUI)";
+const STREAM_GATE_ID: &str = "gate8b_token_to_pixels";
+const STREAM_GATE_TITLE: &str = "Stream Delta Apply + CPU Paint Proxy (Headless GPUI)";
+const KEY_GATE_ID: &str = "gate8c_keystroke_to_glyph";
+const KEY_GATE_TITLE: &str = "Key Input + CPU Paint Proxy (Headless GPUI)";
 
 /// Pixels per wheel event. It stays below the 400 px that the list lays out outside the viewport,
 /// so every frame continues where the last one ended, as in a fast fling.
@@ -299,7 +356,6 @@ const SCROLL_THREAD_MESSAGES: usize = 10_000;
 fn bench_scroll_10k_frame_pacing(
     config: &CiRunConfig,
 ) -> Result<(GateMeasurement, Vec<LatencyBucket>)> {
-    const GATE_ID: &str = "gate8a_scroll_10k_frame_pacing";
     // Both kinds of samples come from the same window, so split them after the passes are merged.
     // The number of jumps is the same in every pass.
     let jump_count = std::sync::atomic::AtomicUsize::new(0);
@@ -314,7 +370,7 @@ fn bench_scroll_10k_frame_pacing(
     let p50_limit = config.budgets.scroll_10k_headless_p50_ms;
     let p95_limit = config.budgets.scroll_10k_headless_p95_ms;
     let pacing = LatencyBucket::new(
-        GATE_ID,
+        SCROLL_GATE_ID,
         "continuous wheel scroll",
         frames_ms,
         p50_limit,
@@ -323,7 +379,7 @@ fn bench_scroll_10k_frame_pacing(
     // Each jump lays out a cold viewport. Two jumps used to be mixed into the pacing p95, so its
     // ceiling still applies to them, but to their median: 22 samples give no steady p95.
     let jumps = LatencyBucket::new(
-        GATE_ID,
+        SCROLL_GATE_ID,
         "jump to top, cold rows and tail",
         jumps_ms,
         p95_limit,
@@ -332,7 +388,7 @@ fn bench_scroll_10k_frame_pacing(
     let gate = latency_gate(
         &pacing,
         &[&pacing, &jumps],
-        "10k Scroll Frame Pacing (Headless GPUI)",
+        SCROLL_GATE_TITLE,
         format!(
             "{SCROLL_THREAD_MESSAGES} mixed virtualized messages, {} wheel frames of {SCROLL_STEP_PX:.0} px over at least {} rows from a cold start @ 1440×900",
             pacing.stats.count, config.ui_scroll_rows
@@ -480,13 +536,8 @@ fn bench_stream_delta_to_paint(
             };
             let samples =
                 fastest_of_passes(passes, || stream_pass(config, reply_bytes, sample_count))?;
-            let bucket = LatencyBucket::new(
-                "gate8b_token_to_pixels",
-                name,
-                &samples,
-                p50_limit,
-                Some(p95_limit),
-            );
+            let bucket =
+                LatencyBucket::new(STREAM_GATE_ID, name, &samples, p50_limit, Some(p95_limit));
             // The app is far above the ceilings here: each delta costs time in proportion to the
             // open code block. A new ceiling is a decision for the maintainer, so until then
             // these buckets are reported and only compared with `main`.
@@ -499,7 +550,7 @@ fn bench_stream_delta_to_paint(
         .collect::<Result<Vec<_>>>()?;
     let gate = worst_bucket_gate(
         &buckets,
-        "Stream Delta Apply + CPU Paint Proxy (Headless GPUI)",
+        STREAM_GATE_TITLE,
         format!(
             "{new_reply_samples} `StreamDelta` events into a new reply, and {long_reply_samples} each into 20 KB and 50 KB replies inside an open code fence @ 1440×900"
         ),
@@ -582,7 +633,7 @@ fn bench_key_input_to_paint(config: &CiRunConfig) -> Result<(GateMeasurement, Ve
                 keystroke_pass(config, draft_bytes)
             })?;
             Ok(LatencyBucket::new(
-                "gate8c_keystroke_to_glyph",
+                KEY_GATE_ID,
                 name,
                 &samples,
                 p50_limit,
@@ -592,7 +643,7 @@ fn bench_key_input_to_paint(config: &CiRunConfig) -> Result<(GateMeasurement, Ve
         .collect::<Result<Vec<_>>>()?;
     let gate = worst_bucket_gate(
         &buckets,
-        "Key Input + CPU Paint Proxy (Headless GPUI)",
+        KEY_GATE_TITLE,
         format!(
             "{} key events per bucket @ 1440×900: an empty composer and a 4 KB draft",
             config.ui_keystroke_samples.max(5)

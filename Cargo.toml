@@ -92,9 +92,3 @@ codegen-units = 1
 opt-level = 3
 # Engine tasks recover from panics, so release builds must unwind like debug ones.
 panic = "unwind"
-
-# Optimized like a release, but without fat LTO, so that CI can build the benchmark on every push.
-[profile.bench-gates]
-inherits = "release"
-lto = false
-codegen-units = 16

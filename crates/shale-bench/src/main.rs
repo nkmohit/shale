@@ -141,6 +141,9 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
                 cfg.ui_keystroke_samples =
                     parse_next_usize(args, &mut i, "--ui-keystroke-samples")?.max(5);
             }
+            "--skip-ui-gates" => {
+                cfg.skip_ui_gates = true;
+            }
             "--app-gates" => {
                 cfg.enable_app_gates = true;
             }
@@ -201,9 +204,9 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
         cfg.seed
     );
 
-    if cfg!(debug_assertions) && fail_on_budget {
+    if cfg!(debug_assertions) && fail_on_budget && !cfg.skip_ui_gates {
         println!(
-            "The ceilings are for optimized builds, so the UI gates will probably fail in this one. Use `--release` or `--profile bench-gates`."
+            "The ceilings are for optimized builds, so the UI gates will probably fail in this one. Use `--release` or `--skip-ui-gates`."
         );
     }
 
@@ -971,6 +974,7 @@ OPTIONS:
     --ui-token-samples <N>     Gate 8b stream deltas into a new reply, half into long ones [default: 200]
     --ui-keystroke-samples <N> Gate 8c key events per draft length [default: 200]
     --latency-passes <N>       Repeats of Gates 2 and 8, fastest time per sample [default: 3]
+    --skip-ui-gates            Report Gates 8a-8c as skipped, for unoptimized builds
     --app-gates                Enable Gate 9a/9b/9c real-binary cold-start, idle RSS & idle CPU
     --require-app-gates        Fail Gate 9 if display server or release binary is unavailable
     --app-runs <N>             Gate 9 isolated cold launches [default: 5]

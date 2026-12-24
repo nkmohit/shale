@@ -222,6 +222,10 @@ jobs:
     name: Performance & Size Gates
     if: ${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Lets a pull request download the benchmark that main uploaded.
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -291,6 +295,21 @@ jobs:
             echo "::warning::Compressed download size (${COMPRESSED_MB} MB) is within 10% of the 30 MB budget (headroom ${COMP_HEADROOM_MB} MB / ${COMP_HEADROOM_PCT}%)"
           fi
 
+      - name: Build optimized benchmark
+        run: cargo build --release -p shale-bench --locked
+
+      # Pull requests are compared with this build. It is an artifact because artifacts do not
+      # use the cache quota. It is uploaded before the gates run, because the next push to main
+      # cancels this run.
+      - name: Upload the benchmark of main
+        if: ${{ github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: main-benchmark
+          path: target/release/shale-bench
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Run deterministic CI & headline app benchmark gates
         run: |
           set -euo pipefail
@@ -319,6 +338,41 @@ jobs:
             --out-md "${RUNNER_TEMP}/bench-report/BENCHMARKS.md" \
             --out-csv "${RUNNER_TEMP}/bench-report/ci_results.csv" \
             --fail-on-budget
+
+      # The ceilings leave room for slow runners, so a pull request can lose half the speed and
+      # still pass them. Timings stored from another run would not help, because runners differ
+      # by up to a factor of two. So the benchmark of main and the one of the pull request take
+      # turns on this machine.
+      - name: Compare median latencies with main
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Pull requests are built as a merge commit, whose first parent is the commit of main.
+          BASE_SHA="$(git cat-file -p HEAD | awk '$1 == "parent" && !seen++ { print $2 }')"
+          # A fork can also have a branch named main, so the repository must match as well.
+          BASELINE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=main-benchmark&per_page=100" |
+            jq -r --arg base "${BASE_SHA}" '
+              [.artifacts[] | select((.expired | not)
+                and .workflow_run.head_branch == "main"
+                and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+              | sort_by(.created_at) | reverse
+              | (map(select(.workflow_run.head_sha == $base)) + .)[0] // empty
+              | "\(.id) \(.workflow_run.head_sha)"')"
+          if [ -z "${BASELINE}" ]; then
+            echo "::warning::No benchmark of main is stored yet, so only the absolute ceilings were checked"
+            exit 0
+          fi
+          read -r ARTIFACT_ID BASELINE_SHA <<< "${BASELINE}"
+          echo "Baseline: main at ${BASELINE_SHA}; this pull request is based on ${BASE_SHA}"
+          if [ "${BASELINE_SHA}" != "${BASE_SHA}" ]; then
+            echo "::warning::The baseline is main at ${BASELINE_SHA}, not the base commit ${BASE_SHA}. A slowdown below can come from the commits of main between them"
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}/zip" > "${RUNNER_TEMP}/main-benchmark.zip"
+          unzip -q "${RUNNER_TEMP}/main-benchmark.zip" -d "${RUNNER_TEMP}/main-benchmark"
+          chmod +x "${RUNNER_TEMP}/main-benchmark/shale-bench"
+          target/release/shale-bench regression --baseline "${RUNNER_TEMP}/main-benchmark/shale-bench"
 
       # Also on failure: the app logs show why a launch missed its ready file.
       - name: Upload benchmark report & app gate logs
@@ -381,51 +435,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: pr-budget-gates
+          shared-key: test-ubuntu-latest
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # The ceilings are for optimized code. `bench-gates` is the release profile without fat LTO.
-      - name: Build optimized benchmark
-        run: cargo build --profile bench-gates -p shale-bench --locked
-
-      - name: Run scaled deterministic & headless GPUI budget gates
-        run: target/bench-gates/shale-bench ci --messages 10000 --fail-on-budget
-
-      # The ceilings leave room for slow runners, so a pull request can lose half the speed and
-      # still pass them. Timings stored from another run would not help, because runners differ
-      # by up to a factor of two. So main stores its benchmark binary, and both binaries take
-      # turns on this machine. Only runs on main can write a cache that all pull requests read.
-      - name: Restore the benchmark of main
-        if: ${{ github.event_name == 'pull_request' }}
-        id: main-benchmark
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: main-benchmark
-          key: main-benchmark-${{ github.event.pull_request.base.sha }}
-          restore-keys: main-benchmark-
-
-      - name: Compare median latencies with main
-        if: ${{ github.event_name == 'pull_request' }}
-        run: |
-          set -euo pipefail
-          if [ ! -x main-benchmark/shale-bench ]; then
-            echo "::warning::No benchmark of main is stored yet, so only the absolute ceilings were checked"
-            exit 0
-          fi
-          target/bench-gates/shale-bench regression --baseline main-benchmark/shale-bench
-
-      - name: Collect the benchmark of main
-        if: ${{ github.ref == 'refs/heads/main' }}
-        run: |
-          mkdir -p main-benchmark
-          cp target/bench-gates/shale-bench main-benchmark/
-
-      - name: Store the benchmark of main
-        if: ${{ github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: main-benchmark
-          key: main-benchmark-${{ github.sha }}
+      # An optimized build takes minutes, so this job stays unoptimized and leaves out the UI
+      # gates. "Performance & Size Gates" enforces them on every pull request.
+      - name: Run scaled deterministic budget gates
+        run: cargo run -p shale-bench --locked -- ci --messages 10000 --skip-ui-gates --fail-on-budget
 
   render-screenshots:
     name: Headless render_screenshots (xvfb/lavapipe)

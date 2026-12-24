@@ -160,6 +160,7 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     assert!(md.contains("10k Scroll Frame Pacing"));
     assert!(md.contains("Stream Delta Apply + CPU Paint Proxy"));
     assert!(md.contains("Key Input + CPU Paint Proxy"));
+    assert!(md.contains("Every enforced bucket must meet its ceilings"));
     let bucket_table = md
         .split("### Latency by Workload Bucket")
         .nth(1)
@@ -506,6 +507,21 @@ async fn fts5_gate_enforces_p95_budget_failure() {
         "Gate 2 must fail when p95 exceeds budget even if p50 passes"
     );
     assert!(report.has_failures());
+}
+
+#[test]
+fn skipped_ui_gates_are_reported_but_not_measured() {
+    let cfg = CiRunConfig {
+        skip_ui_gates: true,
+        ..Default::default()
+    };
+    let report = bench_headless_ui_gates(&cfg).expect("skip headless UI gates");
+    assert_eq!(report.gates.len(), 3);
+    assert!(report.buckets.is_empty());
+    for gate in &report.gates {
+        assert_eq!(gate.status, GateStatus::Skipped, "{}", gate.gate_id);
+        assert!(gate.stats.is_none());
+    }
 }
 
 #[test]
