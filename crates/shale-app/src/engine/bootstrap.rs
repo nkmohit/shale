@@ -127,8 +127,9 @@ pub(super) fn spawn_bootstrap(
 
     // 1. Recover interrupted rows from any prior crash (bounded to `startup_max_seq` so
     // early live turns inserted after startup are never clobbered), emit ConversationsLoaded
-    // first, publish the built-in model catalog, and (outside quick-ask mode) load the first
-    // persisted conversation tree if the user has not already selected another thread.
+    // first, publish the built-in model catalog, and (outside quick-ask mode) load the tree
+    // chosen by `EngineConfig::initial_conversation` if the user has not already selected
+    // another thread.
     {
         let conv_state = Arc::clone(state);
         tasks.push(tokio::spawn(async move {
@@ -166,7 +167,7 @@ pub(super) fn spawn_bootstrap(
                 return;
             }
 
-            let first_conv_id = conv_state.emit_conversations_loaded().await;
+            let conversation_ids = conv_state.emit_conversations_loaded().await;
             let _ = convs_ready_tx.send(true);
             if conv_state.shutdown.is_cancelled() {
                 let _ = initial_models_ready_tx.send(true);
@@ -191,17 +192,37 @@ pub(super) fn spawn_bootstrap(
                 return;
             }
 
-            if let Some(first_conv_id) = first_conv_id
+            let initial_conv_id = match conv_state.config.initial_conversation {
+                InitialConversation::First => conversation_ids.first().copied(),
+                // A chat deleted since then leaves the window on an empty new chat.
+                InitialConversation::Saved(id) => conversation_ids.contains(&id).then_some(id),
+                InitialConversation::NewChat => None,
+            };
+            if let Some(initial_conv_id) = initial_conv_id
                 && conv_state.is_current_selection(initial_selection)
             {
                 let tree_state = Arc::clone(&conv_state);
-                conv_state.enqueue_conversation_task(first_conv_id, async move {
+                conv_state.enqueue_conversation_task(initial_conv_id, async move {
                     if tree_state.shutdown.is_cancelled()
                         || !tree_state.is_current_selection(initial_selection)
                     {
                         return;
                     }
-                    handle_select_conversation(&tree_state, first_conv_id, initial_selection).await;
+                    if let Some(mark) = tree_state.config.chat_restore_mark.clone() {
+                        // The mark must be stored before a window can draw the chat.
+                        let superseded_state = Arc::clone(&tree_state);
+                        let marking = tokio::task::spawn_blocking(move || {
+                            mark.set();
+                            if !superseded_state.is_current_selection(initial_selection) {
+                                mark.clear();
+                            }
+                        });
+                        if let Err(err) = marking.await {
+                            tracing::error!(error = %err, "marking the startup chat panicked");
+                        }
+                    }
+                    handle_select_conversation(&tree_state, initial_conv_id, initial_selection)
+                        .await;
                 });
             }
         }));

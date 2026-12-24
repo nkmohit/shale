@@ -14,6 +14,7 @@ mod hotkey_router;
 #[cfg(target_os = "macos")]
 mod key_repeat;
 mod notice_router;
+mod session;
 mod startup_error_window;
 #[cfg(unix)]
 mod termination_signals;
@@ -30,6 +31,7 @@ use shale_app::cli::{
     shared_folder_warning,
 };
 use shale_app::diagnostics::{self, Diagnostics};
+use shale_app::engine::InitialConversation;
 use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, report_startup_error};
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
@@ -53,6 +55,7 @@ use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path, install_quit_hooks,
 };
 use crate::hotkey_router::HotkeyWindowRouter;
+use crate::session::SessionRecorder;
 use crate::startup_error_window::WindowStartupErrorPresenter;
 use crate::window_bridge::{
     PrimaryWindowBridgeConfig, RssWindowCoordinator, SecondaryWindowBridgeConfig,
@@ -164,8 +167,13 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics, startup_trace: StartupT
         }
     };
     let shutdown = Arc::clone(&app.shutdown);
+    let crashed_session = Arc::clone(&app.session);
     startup_trace.mark("engine_spawn");
     let ui_result = run_event_loop(startup_trace, move |cx| app.open_windows(cx));
+    if ui_result.is_err() {
+        // The open chat may be what crashed, so shutdown must not save it as a good one.
+        crashed_session.keep_as_saved();
+    }
 
     // `run` returns only on Linux and after a normal Windows quit; macOS and a
     // Windows session end call `exit()` first, so the quit hook above does the
@@ -218,6 +226,8 @@ fn init_ui(cx: &mut gpui::App) {
 
 /// The running engine and everything the first window needs.
 struct PreparedApp {
+    session: Arc<SessionRecorder>,
+    initial_conversation: InitialConversation,
     quick_ask: bool,
     startup_notices: Vec<StartupNotice>,
     restore_notice: Option<RestoreNotice>,
@@ -284,8 +294,31 @@ impl PreparedApp {
         let quick_ask_shortcut = persisted_quick_ask_shortcut(&store);
         let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
 
+        let bench_latency = if let Some(out_path) = shale_app::resolve_bench_latency_out(
+            config.bench_latency_out.as_deref(),
+            std::env::var_os(shale_app::BENCH_LATENCY_OUT_ENV),
+        ) {
+            let raw_cfg = std::env::var(shale_app::BENCH_LATENCY_CONFIG_ENV).ok();
+            let latency_cfg = shale_app::parse_bench_latency_config(raw_cfg.as_deref())
+                .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+            Some((out_path, latency_cfg))
+        } else {
+            None
+        };
+
+        let session = SessionRecorder::load(&store);
+        // Quick Ask opens no chat, so it leaves the mark of an interrupted start alone. A
+        // latency run always starts with the same empty window.
+        let initial_conversation = if config.quick_ask || bench_latency.is_some() {
+            InitialConversation::NewChat
+        } else {
+            session.initial_conversation()
+        };
+
         let engine_cfg = EngineConfig {
             quick_ask_mode: config.quick_ask,
+            initial_conversation,
+            chat_restore_mark: Some(session.chat_restore_mark()),
             hotkey_requests: Some(hotkey_requests),
             ..EngineConfig::default()
         };
@@ -321,17 +354,6 @@ impl PreparedApp {
         let rss_update_rx = engine_handle.subscribe_rss();
         let quick_ask = config.quick_ask;
         let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
-        let bench_latency = if let Some(out_path) = shale_app::resolve_bench_latency_out(
-            config.bench_latency_out.as_deref(),
-            std::env::var_os(shale_app::BENCH_LATENCY_OUT_ENV),
-        ) {
-            let raw_cfg = std::env::var(shale_app::BENCH_LATENCY_CONFIG_ENV).ok();
-            let latency_cfg = shale_app::parse_bench_latency_config(raw_cfg.as_deref())
-                .map_err(|msg| anyhow::anyhow!("{msg}"))?;
-            Some((out_path, latency_cfg))
-        } else {
-            None
-        };
         let integrity_store = Arc::downgrade(&store);
         let integrity_db_path = database.path;
 
@@ -357,8 +379,11 @@ impl PreparedApp {
 
         let request_hotkey = Arc::clone(&deferred_hotkey);
         let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
+        shutdown.save_on_shutdown(Arc::clone(&session));
 
         Ok(Self {
+            session,
+            initial_conversation,
             quick_ask,
             startup_notices,
             restore_notice,
@@ -421,6 +446,8 @@ impl PreparedApp {
                 notice_rx: self.notice_rx,
                 hotkey_rx: self.hotkey_rx,
                 hotkey_router: hotkey_router.clone(),
+                session: Arc::clone(&self.session),
+                initial_conversation: self.initial_conversation,
                 deferred_hotkey_inline: self.deferred_hotkey_inline,
                 deferred_secrets: Arc::clone(&self.deferred_secrets),
                 rss_atomic: Arc::clone(&self.rss_atomic),
@@ -456,6 +483,7 @@ impl PreparedApp {
                 rss_coordinator: self.rss_coordinator,
                 deferred_secrets: self.deferred_secrets,
                 hotkey_router,
+                session: self.session,
                 ui_stop: self.shutdown.ui_stop_token(),
             },
         );

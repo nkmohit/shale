@@ -1252,6 +1252,7 @@ impl ShaleRootView {
             }
             _ => None,
         };
+        let was_hydrated = self.state.preferences_hydrated;
         let mut effect = self.state.apply_core_event(event);
         if was_confirming_delete && self.state.pending_delete.is_none() {
             // The thread is gone, and with it the focused dialog and the button that opened it.
@@ -1324,6 +1325,10 @@ impl ShaleRootView {
                 self.state.code_size_px,
                 cx,
             );
+        }
+        if effect.apply_preferences_theme && !was_hydrated && self.state.artifact_pane.open {
+            // A pane left open by the last session needs the same room as one opened now.
+            self.auto_collapse_inspector_for_artifact_pane(window);
         }
         if effect.apply_preferences_theme {
             let theme = match self.state.active_theme() {
@@ -1904,6 +1909,13 @@ impl ShaleRootView {
                 self.state.global_shortcut_conflict = Some(conflict);
             }
         }
+        cx.notify();
+    }
+
+    /// Chooses whether the next launch opens the last chat, and persists preferences.
+    pub(crate) fn set_restore_last_conversation(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.restore_last_conversation = enabled;
+        self.persist_preferences();
         cx.notify();
     }
 
@@ -3168,6 +3180,7 @@ impl ShaleRootView {
             !self.state.inspector_system_prompt_open || self.effective_inspector_collapsed(window);
         if will_open {
             self.state.inspector_collapsed = false;
+            self.state.artifact_pane.restore_inspector_on_close = false;
             self.state.inspector_user_pinned_open = true;
             self.state.inspector_system_prompt_open = true;
             self.ensure_max_tokens_input(window, cx);
@@ -8931,8 +8944,7 @@ impl Render for ShaleRootView {
                 cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
                     if let Some((start_x, start_w)) = this.state.artifact_pane.resizing_anchor {
                         if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
-                            this.state.artifact_pane.resizing_anchor = None;
-                            cx.notify();
+                            this.finish_artifact_pane_resize(cx);
                             return;
                         }
                         let cur_x: f32 = event.position.x.into();
@@ -8945,19 +8957,13 @@ impl Render for ShaleRootView {
             .on_mouse_up(
                 gpui_kit::MouseButton::Left,
                 cx.listener(|this, _: &gpui_kit::MouseUpEvent, _, cx| {
-                    if this.state.artifact_pane.resizing_anchor.is_some() {
-                        this.state.artifact_pane.resizing_anchor = None;
-                        cx.notify();
-                    }
+                    this.finish_artifact_pane_resize(cx);
                 }),
             )
             .on_mouse_up_out(
                 gpui_kit::MouseButton::Left,
                 cx.listener(|this, _: &gpui_kit::MouseUpEvent, _, cx| {
-                    if this.state.artifact_pane.resizing_anchor.is_some() {
-                        this.state.artifact_pane.resizing_anchor = None;
-                        cx.notify();
-                    }
+                    this.finish_artifact_pane_resize(cx);
                 }),
             )
             .child(self.render_titlebar(window, cx))

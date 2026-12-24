@@ -30,6 +30,15 @@ pub const MIN_STRUCTURED_BLOCK_LINES: usize = 6;
 /// Default number of unchanged context lines around each collapsed diff hunk.
 pub const DEFAULT_DIFF_CONTEXT_LINES: usize = 3;
 
+/// Minimum resizable width of the right-hand Artifact / Diff Side Pane in logical pixels.
+pub const ARTIFACT_PANE_MIN_WIDTH: f32 = 360.0;
+
+/// Maximum resizable width of the right-hand Artifact / Diff Side Pane in logical pixels.
+pub const ARTIFACT_PANE_MAX_WIDTH: f32 = 680.0;
+
+/// Default width of the right-hand Artifact / Diff Side Pane in logical pixels.
+pub const ARTIFACT_PANE_DEFAULT_WIDTH: f32 = 460.0;
+
 /// One revision (`v1`, `v2`, …) of an extracted artifact along the active branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRevision {

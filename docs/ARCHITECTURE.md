@@ -233,6 +233,18 @@ When `Store::open` finds on-disk corruption at startup (`crates/shale-app/src/re
 - Folding needs sole access. SQLite refuses it while another connection is open, which is how a restore notices a running Shale.
 - A running app must not replace its own database. Settings only prepares the restore, and the next start finishes it. If another process still uses the database then, the restore keeps waiting.
 
+
+### Window Session
+
+Shale reopens one window at launch. The `app_settings` key `ui.session.v1` holds a `shale_core::session::SessionState`: the place of that window (screen, normal bounds, and whether it was maximized or full-screen) and the chat it showed. With several windows open, the one that was active last is remembered. The `--quick-ask` window neither saves nor restores a session.
+
+- `crates/shale-app/src/session.rs` records changes in memory at once and writes them after 500 ms without a change. Shutdown writes what is still unsaved before it drains the engine.
+- `WindowPlacement::fit` moves and shrinks the saved bounds so that the whole window is on a connected screen. If the screen is gone, the window is centered on the primary one. Wayland screens are reported in another unit than window sizes, so there the size is limited only to sane values and the compositor chooses the place.
+- `ReopenedWindow` keeps the saved place and size until the user changes them, so a size that Shale had to reduce is never stored.
+- The chat becomes `EngineConfig::initial_conversation`. If it was deleted, the window shows an empty new chat. A chat selected during startup takes precedence. **Settings → General → Reopen last chat at launch** turns this off.
+- The engine sets the key `ui.session.opening_chat.v1` before it loads that chat. It is removed once the chat was drawn, or when Shale quits normally. If it is still there at launch, Shale starts with an empty chat and shows a notice, so a chat that crashes Shale is not opened again.
+- The session is separate from `AppPreferences` because each window saves a full copy of the preferences and would overwrite the session of another window.
+
 ### OS Keychain Secret Isolation
 
 Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:

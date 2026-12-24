@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 use crate::hotkey_router::HotkeyWindowRouter;
+use crate::session::SessionRecorder;
 
 /// Maximum grace period to wait for `run_engine_loop`, active streams, and MCP
 /// transports to drain before shutting down the Tokio runtime.
@@ -107,6 +108,7 @@ pub(crate) struct ShutdownCoordinator {
     hotkey_daemon: Arc<DeferredHotkeyDaemon>,
     hotkey_shutdown_timeout: Duration,
     resources: Mutex<Option<ShutdownResources>>,
+    session: OnceLock<Arc<SessionRecorder>>,
     finished: (Mutex<bool>, Condvar),
 }
 
@@ -145,8 +147,20 @@ impl ShutdownCoordinator {
                 runtime,
                 store,
             })),
+            session: OnceLock::new(),
             finished: (Mutex::new(false), Condvar::new()),
         })
+    }
+
+    /// Saves the window session of `recorder` as the first step of shutdown.
+    pub(crate) fn save_on_shutdown(&self, recorder: Arc<SessionRecorder>) {
+        let _ = self.session.set(recorder);
+    }
+
+    fn save_session(&self) {
+        if let Some(session) = self.session.get() {
+            session.save_at_quit();
+        }
     }
 
     pub(crate) fn ui_stop_token(&self) -> CancellationToken {
@@ -202,6 +216,7 @@ impl ShutdownCoordinator {
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                 {
+                    coordinator.save_session();
                     execute_clean_shutdown(res, &worker_changes);
                 }
                 coordinator.mark_finished();
@@ -213,6 +228,7 @@ impl ShutdownCoordinator {
                 "failed to spawn shutdown worker thread; running teardown inline"
             );
             if let Some(res) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                self.save_session();
                 execute_clean_shutdown(res, &unsaved_changes);
             }
             self.mark_finished();

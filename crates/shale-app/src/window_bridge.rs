@@ -8,16 +8,19 @@ use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, WeakEntity, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, WeakEntity, WindowBounds,
+    WindowOptions, px, size,
 };
 use shale_app::cli::{
     DatabaseLocationNotice, RestoreNotice, StartupNotice, adjust_event_for_secret_status,
     integrity_check_notification, secret_store_status_event, write_bench_latency_capture,
 };
+use shale_app::engine::InitialConversation;
 use shale_app::{
     APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, LazyEventBroadcaster,
     RssDemandTracker, RssSnapshot, RssTelemetryControl, StartupTracer, rss_bytes_to_mib,
 };
+use shale_core::session::WindowPlacement;
 use shale_core::{
     AppCommand, ConversationId, CoreEvent, Notice, NoticeScope, NotificationLevel, WindowId,
 };
@@ -36,6 +39,12 @@ use tokio_util::sync::CancellationToken;
 use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
 use crate::hotkey_router::{HotkeyWindowRouter, run_hotkey_event_loop};
 use crate::notice_router::{NoticeRouter, run_notice_loop};
+use crate::session::{
+    SessionRecorder, expect_initial_conversation, restored_window_bounds, track_window,
+};
+
+/// Smallest size of a workspace window, in logical pixels.
+const MIN_WINDOW_SIZE: (f32, f32) = (900.0, 600.0);
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
@@ -253,6 +262,7 @@ pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) rss_coordinator: Arc<RssWindowCoordinator>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
     pub(crate) hotkey_router: HotkeyWindowRouter,
+    pub(crate) session: Arc<SessionRecorder>,
     pub(crate) ui_stop: CancellationToken,
 }
 
@@ -273,6 +283,8 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) notice_rx: Option<mpsc::UnboundedReceiver<Notice>>,
     pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
     pub(crate) hotkey_router: HotkeyWindowRouter,
+    pub(crate) session: Arc<SessionRecorder>,
+    pub(crate) initial_conversation: InitialConversation,
     /// Optional main-thread hotkey starter scheduled after the first frame
     /// (populated on macOS where Carbon HIToolbox APIs are main-thread-only).
     pub(crate) deferred_hotkey_inline: Option<Arc<DeferredHotkeyDaemon>>,
@@ -323,7 +335,18 @@ fn release_view_to_window(
     (view.downgrade(), closed)
 }
 
-fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
+/// Bounds of a window that is about to open while it is neither maximized nor full-screen.
+fn normal_bounds(options: &WindowOptions) -> Bounds<Pixels> {
+    options.window_bounds.unwrap_or_default().get_bounds()
+}
+
+/// Options of the first window. `last_placement` is where the last used workspace
+/// window was. Quick Ask always opens centered.
+fn primary_window_options(
+    quick_ask: bool,
+    last_placement: Option<&WindowPlacement>,
+    cx: &gpui::App,
+) -> WindowOptions {
     let options = if quick_ask {
         let (min_width, min_height) = STANDALONE_QUICK_ASK_MIN_SIZE;
         WindowOptions {
@@ -333,9 +356,20 @@ fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
             ..Default::default()
         }
     } else {
+        let (display_id, window_bounds) = last_placement
+            .and_then(|placement| restored_window_bounds(placement, MIN_WINDOW_SIZE, cx))
+            .map_or_else(
+                || {
+                    let default_size = size(px(1440.), px(900.));
+                    (None, WindowBounds::centered(None, default_size, cx))
+                },
+                |(display_id, bounds)| (Some(display_id), bounds),
+            );
         WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
-            window_min_size: Some(size(px(900.), px(600.))),
+            window_bounds: Some(window_bounds),
+            // The bounds are only valid on this screen.
+            display_id,
+            window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
             ..TitleBar::window_options()
         }
     };
@@ -345,7 +379,7 @@ fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
 fn secondary_window_options(cx: &gpui::App) -> WindowOptions {
     with_app_id(WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
-        window_min_size: Some(size(px(900.), px(600.))),
+        window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
         ..TitleBar::window_options()
     })
 }
@@ -361,6 +395,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
         rss_coordinator,
         deferred_secrets,
         hotkey_router,
+        session,
         ui_stop,
     } = cfg;
 
@@ -387,6 +422,8 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_new_win = Arc::clone(&on_new_window);
             let win_secrets = Arc::clone(&deferred_secrets);
             let win_hotkeys = hotkey_router.clone();
+            let win_session = Arc::clone(&session);
+            let session_stop = ui_stop.clone();
 
             win_state.multi_window_scoped = true;
             win_state.inherit_global_theme = true;
@@ -398,6 +435,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let sec_rss_cb = rss_coordinator.visibility_callback(sec_rss_slot);
             let open_secondary = cx.update(|cx| {
                 let opts = secondary_window_options(cx);
+                let opened_with = normal_bounds(&opts);
                 gpui_kit::open_window(opts, cx, move |window, cx| {
                     let view = cx.new(|cx| {
                         ShaleRootView::with_state(win_state, win_cmd, window, cx)
@@ -405,6 +443,15 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             .with_rss_visibility_callback(sec_rss_cb)
                     });
                     win_hotkeys.register(&view, window, cx);
+                    track_window(
+                        &win_session,
+                        &view,
+                        opened_with,
+                        None,
+                        session_stop,
+                        window,
+                        cx,
+                    );
                     view
                 })
             });
@@ -608,6 +655,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         notice_rx,
         hotkey_rx,
         hotkey_router,
+        session,
+        initial_conversation,
         deferred_hotkey_inline,
         deferred_secrets,
         rss_atomic,
@@ -618,11 +667,21 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     } = cfg;
 
     let mut initial_state = ShaleUiState::default();
+    if session.skipped_last_chat() {
+        initial_state.push_notification(
+            NotificationLevel::Warning,
+            "Last Chat Not Reopened",
+            "Shale closed unexpectedly while it was opening your last chat, so it started \
+             with an empty one. Your chats are still in the sidebar.",
+        );
+    }
     let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
     initial_state.notices_shown_by_app = true;
-    initial_state.accept_initial_conversation = !quick_ask;
     initial_state.perf.rss_mb = rss_bytes_to_mib(rss_atomic.load(Ordering::Relaxed));
+    if !quick_ask {
+        expect_initial_conversation(&mut initial_state, initial_conversation);
+    }
 
     for notice in startup_notices {
         initial_state.push_startup_notice(
@@ -668,7 +727,12 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     };
 
     let notices = NoticeRouter::new(hotkey_router.clone(), Arc::clone(&deferred_secrets), cx);
-    let options = primary_window_options(quick_ask, cx);
+    // A latency run always measures the default window, which must not become the saved one.
+    let track_session = !quick_ask && bench_latency.is_none();
+    let last_placement = session.window_placement().filter(|_| track_session);
+    let options = primary_window_options(quick_ask, last_placement.as_ref(), cx);
+    let opened_with = normal_bounds(&options);
+    let session_stop = shutdown.ui_stop_token();
     let primary_rss_slot = (!quick_ask).then(|| rss_coordinator.allocate_slot());
     let primary_rss_cb = primary_rss_slot.map(|slot| rss_coordinator.visibility_callback(slot));
     let primary_hotkeys = hotkey_router.clone();
@@ -688,6 +752,17 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             }
         });
         primary_hotkeys.register(&view, window, cx);
+        if track_session {
+            track_window(
+                &session,
+                &view,
+                opened_with,
+                last_placement,
+                session_stop,
+                window,
+                cx,
+            );
+        }
         startup_trace.mark("primary_window_open");
         if bench_ready_file.is_some() || startup_trace.is_enabled() {
             window.on_next_frame(move |_window, _cx| {
@@ -1016,6 +1091,12 @@ mod tests {
         })
     }
 
+    fn empty_session() -> Arc<SessionRecorder> {
+        let store = shale_store::Store::open_in_memory(Arc::new(MemorySecretStore::new()))
+            .expect("open store");
+        SessionRecorder::load(&Arc::new(store))
+    }
+
     /// Closes the newest window and asserts that nothing keeps its view alive afterwards.
     ///
     /// The test clock stands still, so a task that only notices the closed window on its
@@ -1044,6 +1125,7 @@ mod tests {
             spawn_secondary_window_loop(
                 cx,
                 SecondaryWindowBridgeConfig {
+                    session: empty_session(),
                     event_broadcaster: events.clone().into(),
                     new_window_rx,
                     on_window_command: Arc::new(|_, _| {}),
@@ -1108,6 +1190,8 @@ mod tests {
             spawn_primary_window_bridge(
                 cx,
                 PrimaryWindowBridgeConfig {
+                    session: empty_session(),
+                    initial_conversation: InitialConversation::First,
                     quick_ask: false,
                     startup_notices: Vec::new(),
                     restore_notice: None,
@@ -1277,6 +1361,7 @@ mod tests {
             spawn_secondary_window_loop(
                 cx,
                 SecondaryWindowBridgeConfig {
+                    session: empty_session(),
                     event_broadcaster: events.clone().into(),
                     new_window_rx,
                     on_window_command: Arc::new(move |_, command| {
@@ -1361,8 +1446,8 @@ mod tests {
         // to the packaged desktop file.
         cx.update(|cx| {
             for (window, options) in [
-                ("primary", primary_window_options(false, cx)),
-                ("Quick Ask", primary_window_options(true, cx)),
+                ("primary", primary_window_options(false, None, cx)),
+                ("Quick Ask", primary_window_options(true, None, cx)),
                 ("secondary", secondary_window_options(cx)),
                 (
                     "damaged database",
@@ -1419,6 +1504,7 @@ mod tests {
                 spawn_secondary_window_loop(
                     cx,
                     SecondaryWindowBridgeConfig {
+                        session: empty_session(),
                         event_broadcaster: events.clone(),
                         new_window_rx,
                         on_window_command: Arc::new(|_, _| {}),

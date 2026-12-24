@@ -263,6 +263,10 @@ mod tests {
                         rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
                         deferred_secrets: secrets,
                         hotkey_router: router.clone(),
+                        session: crate::session::SessionRecorder::load(&Arc::new(
+                            shale_store::Store::open_in_memory(Arc::new(MemorySecretStore::new()))
+                                .expect("open store"),
+                        )),
                         ui_stop: ui_stop.clone(),
                     },
                 );
