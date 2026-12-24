@@ -14,7 +14,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use serde_json::Value;
-use shale_core::ToolCallId;
+use shale_core::{ToolCallId, hidden_char_chip};
 
 use crate::theme::{format_bytes, format_number};
 
@@ -174,14 +174,7 @@ impl ApprovalArgsPreview {
     /// Note shown when any scalar was rewritten to a chip.
     #[must_use]
     pub(crate) fn hidden_scalar_label(&self) -> Option<String> {
-        match self.revealed_scalars {
-            0 => None,
-            1 => Some("1 hidden or bidi character shown as a ⟨U+….⟩ chip".into()),
-            n => Some(format!(
-                "{} hidden or bidi characters shown as ⟨U+….⟩ chips",
-                format_number(n as u64),
-            )),
-        }
+        revealed_chars_label(self.revealed_scalars)
     }
 
     /// Label for the control that reveals or collapses the omitted middle.
@@ -192,6 +185,19 @@ impl ApprovalArgsPreview {
         } else {
             format!("+{} more chars", format_number(self.hidden_chars() as u64))
         }
+    }
+}
+
+/// Note for `count` hidden characters that are shown as chips.
+#[must_use]
+pub(crate) fn revealed_chars_label(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 hidden or bidi character shown as a ⟨U+….⟩ chip".into()),
+        n => Some(format!(
+            "{} hidden or bidi characters shown as ⟨U+….⟩ chips",
+            format_number(n as u64),
+        )),
     }
 }
 
@@ -596,8 +602,7 @@ fn append_scalar(out: &mut String, ch: char, revealed: &mut usize) {
 }
 
 fn chip_text(ch: char) -> String {
-    let cp = u32::from(ch);
-    format!("⟨U+{cp:04X}⟩")
+    hidden_char_chip(ch)
 }
 
 /// Non-printing and bidi scalars, plus spaces and fillers that do not soft-wrap.

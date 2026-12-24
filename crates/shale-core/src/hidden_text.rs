@@ -1,4 +1,4 @@
-//! Detection and removal of characters that a reader cannot see.
+//! Detection, removal, and display of characters that a reader cannot see.
 //!
 //! Text from an untrusted source can carry instructions in characters without a
 //! visible form, such as Unicode tag characters. A model reads them, the user
@@ -94,14 +94,86 @@ fn is_visible(c: char) -> bool {
 /// hide a whole byte; the text then shows the usual form of the character.
 #[must_use]
 pub fn strip_invisible_chars(text: &str) -> (String, usize) {
+    replace_hidden(text, is_invisible_char, |_, _| {})
+}
+
+/// Replaces characters without a visible form, and control characters other than
+/// newlines and tabs, with chips such as `⟨U+202E⟩`. Returns how many there were.
+///
+/// Characters that shape visible text stay, as in [`strip_invisible_chars`].
+#[must_use]
+pub fn reveal_hidden_chars(text: &str) -> (String, usize) {
+    replace_hidden(
+        text,
+        |c| is_invisible_char(c) || is_hidden_control(c),
+        |out, c| out.push_str(&hidden_char_chip(c)),
+    )
+}
+
+/// Visible stand-in for a character that a reader cannot see.
+#[must_use]
+pub fn hidden_char_chip(c: char) -> String {
+    format!("⟨U+{:04X}⟩", u32::from(c))
+}
+
+fn is_hidden_control(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Longest parameter part of a terminal code that is still taken for one.
+const MAX_TERMINAL_CODE_BYTES: usize = 64;
+
+/// Makes terminal output readable as plain text: removes codes for color, style,
+/// and cursor movement (`ESC [ ... letter`), and turns lone carriage returns into
+/// newlines, so that text meant to be overwritten stays visible.
+///
+/// Codes that can carry text of their own, such as window titles and links, are
+/// left alone, because removing them would hide that text.
+#[must_use]
+pub fn strip_terminal_codes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut removed = 0;
+    let mut rest = text;
+    while let Some(at) = rest.find(['\u{1B}', '\r']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix('\r') {
+            if !after.starts_with('\n') {
+                out.push('\n');
+            }
+            rest = after;
+            continue;
+        }
+        let code_len = rest.strip_prefix("\u{1B}[").and_then(|code| {
+            let end = code
+                .bytes()
+                .take(MAX_TERMINAL_CODE_BYTES)
+                .position(|b| !(0x20..=0x3F).contains(&b))?;
+            matches!(code.as_bytes()[end], 0x40..=0x7E).then_some(2 + end + 1)
+        });
+        let kept = code_len.map_or("\u{1B}", |_| "");
+        out.push_str(kept);
+        rest = &rest[code_len.unwrap_or(1)..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Copies `text`, handing each character that `is_hidden` selects to `replace`,
+/// unless it shapes the visible text around it. Returns how many were replaced.
+fn replace_hidden(
+    text: &str,
+    is_hidden: impl Fn(char) -> bool,
+    replace: impl Fn(&mut String, char),
+) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut replaced = 0;
     let mut previous = None;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         rest = &rest[c.len_utf8()..];
-        if is_invisible_char(c) && !shapes_neighbours(c, previous, rest.chars().next()) {
-            removed += 1;
+        if is_hidden(c) && !shapes_neighbours(c, previous, rest.chars().next()) {
+            replaced += 1;
+            replace(&mut out, c);
             continue;
         }
         out.push(c);
@@ -113,7 +185,7 @@ pub fn strip_invisible_chars(text: &str) -> (String, usize) {
             rest = &rest[tags.len()..];
         }
     }
-    (out, removed)
+    (out, replaced)
 }
 
 #[cfg(test)]
@@ -158,6 +230,32 @@ mod tests {
     }
 
     #[test]
+    fn hidden_characters_are_shown_as_chips() {
+        assert_eq!(
+            reveal_hidden_chars("done\u{202E}txt.exe\u{0}\u{200B}\n\tok"),
+            ("done⟨U+202E⟩txt.exe⟨U+0000⟩⟨U+200B⟩\n\tok".to_owned(), 3)
+        );
+    }
+
+    #[test]
+    fn terminal_codes_are_removed_but_never_the_text_in_them() {
+        for (text, plain) in [
+            ("\u{1B}[1;31mERROR\u{1B}[0m: é", "ERROR: é"),
+            ("\u{1B}[38;2;1;2;3mx\u{1B}[2K\u{1B}[?25l", "x"),
+            ("a\r\nb\r10%\r20%", "a\nb\n10%\n20%"),
+            // A window title and a link keep their text, and so do broken codes.
+            ("\u{1B}]0;title\u{7}", "\u{1B}]0;title\u{7}"),
+            ("\u{1B}[31é", "\u{1B}[31é"),
+            ("\u{1B}[", "\u{1B}["),
+            ("\u{1B}", "\u{1B}"),
+        ] {
+            assert_eq!(strip_terminal_codes(text), plain, "{}", text.escape_debug());
+        }
+        let endless = format!("\u{1B}[{}m", "1;".repeat(200));
+        assert_eq!(strip_terminal_codes(&endless), endless);
+    }
+
+    #[test]
     fn emoji_and_scripts_that_need_joiners_are_unchanged() {
         for text in [
             "👨\u{200D}👩\u{200D}👧 🧑🏽\u{200D}💻 ❤\u{FE0F}\u{200D}🔥 🏳\u{FE0F}\u{200D}🌈 1\u{FE0F}\u{20E3}",
@@ -170,6 +268,7 @@ mod tests {
             "plain\ttext\nline — “quoted” 日本語",
         ] {
             assert_eq!(strip_invisible_chars(text), (text.to_owned(), 0));
+            assert_eq!(reveal_hidden_chars(text), (text.to_owned(), 0));
         }
     }
 }

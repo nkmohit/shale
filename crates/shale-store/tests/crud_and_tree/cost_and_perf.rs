@@ -81,6 +81,7 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         latency: None,
         created_at: Utc::now(),
         status: MessageStatus::Complete,
+        outside_origins: None,
     });
 
     store.insert_messages(&msgs).unwrap();
@@ -656,6 +657,7 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         latency: None,
         created_at: chrono::Utc::now(),
         status: MessageStatus::Complete,
+        outside_origins: None,
     };
     let sys_id = tree.insert_message(sys).unwrap();
 
@@ -735,6 +737,7 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         latency: None,
         created_at: chrono::Utc::now(),
         status: MessageStatus::Complete,
+        outside_origins: None,
     };
     let tool_id = tree.insert_message(tool_msg).unwrap();
 

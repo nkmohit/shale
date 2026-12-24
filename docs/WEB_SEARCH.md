@@ -11,7 +11,7 @@ Shale can offer web tools to any model that supports tool calls, without an MCP 
 
 Both tools go through the same [approval gate](MCP.md#explicit-approve--deny-gate) as MCP tools: every call waits for your approval unless you grant `Always allow` for that tool. To withdraw that grant, use **Ask every time** in the Web Search settings card. Outputs count against the same model-facing tool-output budget. Pages the model read or found appear as `[1]` citation pills and in the `Sources` drawer. Numbers continue after the web sources of earlier messages in the chat. These sources are [saved with the reply](KNOWLEDGE.md#sources-saved-with-a-reply).
 
-> **Warning:** Think twice before you grant `Always allow` to `web_fetch`. Text on a hostile page can lead the model to request an address that contains parts of your chat. Without the approval step, that request is sent and you see it only afterwards.
+> **Warning:** Think twice before you grant `Always allow` to `web_fetch`. Text on a hostile page can lead the model to request an address that contains parts of your chat. Without the approval step, that request is sent and you see it only afterwards. Shale therefore asks again once the chat holds text from the web or another outside source, even with that grant (see [MCP.md](MCP.md#gate-guarantees)).
 
 The server id `shale_web` is reserved for these tools. An MCP server configured with that id cannot connect.
 
@@ -65,6 +65,7 @@ If the connection to a search service is lost before it answers, Shale sends the
 - **Each search is billed by Anthropic**, on top of tokens. Shale's cost figures and budget alerts cover tokens only.
 - **Searches run without asking you.** They happen on Anthropic's servers, so the approval gate does not apply.
 - Claude may run at most 5 searches for one message, however many tool calls it makes in between. Results stay available to Claude until the message is finished. Later messages see only the answer text.
+- **The answer counts as text from the web**, also without a citation. Tools with `Always allow` therefore ask again in the rest of the chat (see [MCP.md](MCP.md#gate-guarantees)).
 
 If your organization has disabled web search in the Claude Console, Anthropic rejects the request and Shale's error names the **Provider search** switch.
 

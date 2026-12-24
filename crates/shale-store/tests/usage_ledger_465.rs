@@ -174,7 +174,9 @@ fn reimporting_a_deleted_chat_does_not_count_it_again() {
     let exported = export_conversation_json(&tree).unwrap();
 
     for _ in 0..2 {
-        store.delete_conversation(tree.conversation().id).unwrap();
+        for id in tree.conversation().id.known_forms() {
+            store.delete_conversation(id).unwrap();
+        }
         let report = store
             .import_auto(exported.as_bytes(), ImportOptions::default())
             .unwrap();
@@ -192,7 +194,7 @@ fn imported_usage_is_shown_but_never_counted() {
         .import_auto(exported.as_bytes(), ImportOptions::default())
         .unwrap();
 
-    let conv_id = tree.conversation().id;
+    let conv_id = tree.conversation().id.to_foreign();
     let imported = store.load_tree(conv_id).unwrap();
     let reply = imported.all_messages().find(|m| m.usage.is_some()).unwrap();
     assert_eq!(reply.usage, Some(USAGE));

@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use shale_core::{
     AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId,
-    KnowledgeCitation, Message, MessageId, MessageStatus, PresetId, ToolCallRecord,
+    KnowledgeCitation, Message, MessageId, MessageStatus, PresetId, TextOrigin, ToolCallRecord,
 };
 
 use super::*;
@@ -528,6 +528,20 @@ impl TreeCache {
         self.evict_to_budget(Some(conversation_id));
     }
 
+    fn update_message_outside_origins(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        origins: &[TextOrigin],
+    ) {
+        self.bump_version(conversation_id);
+        if let Some(entry) = self.entries.get_mut(&conversation_id)
+            && let Some(slot) = entry.tree.get_mut(message_id)
+        {
+            slot.outside_origins = Some(origins.to_vec());
+        }
+    }
+
     fn clear_folder(&mut self, folder_id: FolderId) {
         self.global_epoch = self.global_epoch.saturating_add(1);
         for entry in self.entries.values_mut() {
@@ -883,6 +897,17 @@ impl EngineState {
     ) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.remove_subtree(conversation_id, message_id);
+        }
+    }
+
+    pub(super) fn update_cached_message_outside_origins(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        origins: &[TextOrigin],
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_message_outside_origins(conversation_id, message_id, origins);
         }
     }
 

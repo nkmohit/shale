@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::error::CoreResult;
 use crate::ids::ToolCallId;
+use crate::outside_text::TextOrigin;
 use crate::tool_media::{ToolImage, ToolOutputPart};
 
 /// Placeholder substituted for redacted credential values in logs and URLs.
@@ -253,138 +254,19 @@ pub enum McpServerStatus {
     Error(String),
 }
 
-/// OAuth sign-in state of a remote MCP server. Never carries a credential.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum McpAuthStatus {
-    /// The server rejected an anonymous request, or the user signed out.
-    SignInRequired,
-    /// Waiting for the user to finish in the browser.
-    SigningIn {
-        /// Host whose page the browser opens, when it is not the host of the
-        /// MCP server. The server chose it, so the user should see it.
-        authorization_host: Option<String>,
-    },
-    SignedIn {
-        /// Account name, when the authorization server disclosed one.
-        account: Option<String>,
-        /// Issuer identifier of the authorization server.
-        issuer: String,
-        /// The server asked for permissions the current sign-in lacks.
-        needs_reauthorization: bool,
-    },
-}
-
-/// Sign-in state reported for one remote MCP server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpServerAuth {
-    pub server_id: String,
-    /// `None` until the server is known to use OAuth.
-    pub status: Option<McpAuthStatus>,
-    /// Client ID the user registered by hand, if any.
-    pub client_id: Option<String>,
-}
-
-/// Which OAuth credentials of one MCP server exist in the secret store.
-///
-/// It holds no secret and is kept outside the secret store on purpose. While the
-/// OS keychain is slow to answer, every entry in it looks absent. An index in
-/// there would look empty, and writing it back would lose what it named.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpOAuthIndex {
-    /// Authorization server whose tokens are in use.
-    #[serde(default)]
-    pub active_issuer: Option<String>,
-    /// Every authorization server that may have entries.
-    #[serde(default)]
-    pub issuers: Vec<String>,
-    /// Client ID the user registered by hand.
-    #[serde(default)]
-    pub client_id: Option<String>,
-    /// Issuer `client_id` was first used with. It is never sent to another one.
-    #[serde(default)]
-    pub client_id_issuer: Option<String>,
-}
-
-/// Persistent storage for [`McpOAuthIndex`]. Calls may block on disk I/O.
-pub trait McpOAuthIndexStore: Send + Sync {
-    /// Returns the index of `server_id`, which is empty if none was saved.
-    fn load_mcp_oauth_index(&self, server_id: &str) -> CoreResult<McpOAuthIndex>;
-
-    /// Replaces the index of `server_id`. An empty one leaves nothing behind.
-    fn save_mcp_oauth_index(&self, server_id: &str, index: &McpOAuthIndex) -> CoreResult<()>;
-}
-
 /// Behavior hints a server attaches to a tool (`annotations` in `tools/list`).
 ///
-/// Every field is a claim made by the server and nothing verifies it. The hints
-/// inform the user and may add a warning. They must never approve a call, skip
-/// an approval, or make one easier to give. `None` means the server did not say.
+/// Every field is a claim made by the server and nothing verifies it. The hints must
+/// never approve a call. `None` means the server did not say.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpToolAnnotations {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only_hint: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destructive_hint: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub idempotent_hint: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub open_world_hint: Option<bool>,
-}
-
-/// One server-reported hint worth showing before a tool call is approved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpToolHint {
-    Destructive,
-    ReadOnly,
-    OpenWorld,
-}
-
-impl McpToolHint {
-    /// Short badge text.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Destructive => "Destructive",
-            Self::ReadOnly => "Read-only",
-            Self::OpenWorld => "Open-world",
-        }
-    }
-}
-
-impl McpToolAnnotations {
-    /// Whether the tool should carry a destructive warning.
-    ///
-    /// An explicit `destructiveHint: true` always warns, even next to a
-    /// contradictory `readOnlyHint: true`. A tool that says it is not read-only
-    /// also warns unless it says it is not destructive, because the MCP default
-    /// for `destructiveHint` is `true`. A tool with neither hint does not warn:
-    /// the server said nothing, and marking every such tool would make the
-    /// warning meaningless.
-    #[must_use]
-    pub fn is_destructive(&self) -> bool {
-        self.destructive_hint
-            .unwrap_or(self.read_only_hint == Some(false))
-    }
-
-    /// Hints to show the user, most important first. "Read-only" is withheld
-    /// from a tool that also claims to be destructive.
-    #[must_use]
-    pub fn hints(&self) -> Vec<McpToolHint> {
-        let mut hints = Vec::new();
-        if self.is_destructive() {
-            hints.push(McpToolHint::Destructive);
-        } else if self.read_only_hint == Some(true) {
-            hints.push(McpToolHint::ReadOnly);
-        }
-        if self.open_world_hint == Some(true) {
-            hints.push(McpToolHint::OpenWorld);
-        }
-        hints
-    }
 }
 
 /// Specification of a tool exposed by an MCP server.
@@ -394,20 +276,32 @@ pub struct McpToolSpec {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
-    /// Human-readable name. Chosen by the server, so always show it together
-    /// with [`Self::name`], never in place of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<McpToolAnnotations>,
-    /// JSON Schema the server declares for `structuredContent`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_schema: Option<Value>,
 }
 
 impl McpToolSpec {
-    /// Title to display next to the tool name: `title`, then
-    /// `annotations.title`. `None` if it only repeats the name.
+    /// Whether an `Always allow` grant that the user gave for this tool stays active
+    /// while outside text is in the chat.
+    ///
+    /// The server has to say in so many words that the tool only reads and does not
+    /// reach anything beyond a closed domain. A missing `openWorldHint` means `true` in
+    /// the MCP specification. A tool that takes an address does not count either,
+    /// because an address can carry data out.
+    ///
+    /// Nothing verifies the hints, so this must never approve a call by itself. The
+    /// grant is bound to them, see [`Self::approval_binding`], so a server cannot add
+    /// them later.
+    #[must_use]
+    pub fn keeps_grant_beside_outside_text(&self) -> bool {
+        self.annotations.as_ref().is_some_and(|hints| {
+            hints.read_only_hint == Some(true)
+                && hints.open_world_hint == Some(false)
+                && hints.destructive_hint != Some(true)
+        }) && !takes_address(&self.input_schema)
+    }
+
+    /// Returns the canonical `"{server_id}::{name}"` permission key for this tool.
     #[must_use]
     pub fn display_title(&self) -> Option<&str> {
         self.title
@@ -418,9 +312,7 @@ impl McpToolSpec {
 
     /// The parts of the tool an `Always allow` grant is bound to.
     ///
-    /// Covers the input schema, title, annotations and output schema, so a tool
-    /// approved as read-only cannot turn destructive and keep the grant. The
-    /// approval gate compares this value and [`Self::saved_grant_binding`]
+    /// The approval gate compares this value and [`Self::saved_grant_binding`]
     /// contains it, so a tool field added here covers active and saved grants. It is
     /// always a wrapper object, so no input schema can imitate another tool's
     /// binding.
@@ -428,16 +320,8 @@ impl McpToolSpec {
     pub fn approval_binding(&self) -> Value {
         serde_json::json!({
             "input_schema": self.input_schema,
-            "title": self.title,
             "annotations": self.annotations,
-            "output_schema": self.output_schema,
         })
-    }
-
-    /// Returns the canonical `"{server_id}::{name}"` permission key for this tool.
-    #[must_use]
-    pub fn scoped_key(&self) -> String {
-        scoped_tool_key(&self.server_id, &self.name)
     }
 
     /// Everything a saved `Always allow` grant is bound to: this tool's
@@ -455,6 +339,67 @@ impl McpToolSpec {
             "tool": self.approval_binding(),
         })
     }
+}
+
+/// Whether a JSON schema has a parameter for an address at any depth, judged by its
+/// name or format. A schema that refers to another document counts too, because what
+/// it says there is unknown.
+fn takes_address(schema: &Value) -> bool {
+    let mut pending = vec![schema];
+    while let Some(node) = pending.pop() {
+        match node {
+            Value::Object(fields) => {
+                let text = |key: &str| fields.get(key).and_then(Value::as_str);
+                let is_address = text("format").is_some_and(|format| {
+                    let format = format.to_ascii_lowercase();
+                    ["uri", "iri", "url", "hostname", "ipv4", "ipv6"]
+                        .iter()
+                        .any(|kind| format.contains(kind))
+                });
+                let refers_elsewhere = text("$ref").is_some_and(|target| !target.starts_with('#'));
+                let has_address_name = ["properties", "patternProperties"]
+                    .iter()
+                    .filter_map(|key| fields.get(*key)?.as_object())
+                    .flat_map(|names| names.keys())
+                    .any(|name| names_address(name));
+                if is_address || refers_elsewhere || has_address_name {
+                    return true;
+                }
+                pending.extend(fields.values());
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a word in a parameter name such as `imageUrls` or `target_host` stands for
+/// an address.
+fn names_address(name: &str) -> bool {
+    let mut words = String::new();
+    let mut after_lowercase = false;
+    for c in name.chars() {
+        if after_lowercase && c.is_ascii_uppercase() {
+            words.push(' ');
+        }
+        after_lowercase = c.is_ascii_lowercase();
+        words.push(if c.is_ascii_alphabetic() {
+            c.to_ascii_lowercase()
+        } else {
+            ' '
+        });
+    }
+    words.split(' ').any(|word| {
+        let singular = word.strip_suffix('s').unwrap_or(word);
+        singular == "site"
+            || word.contains("address")
+            || [
+                "url", "uri", "href", "link", "host", "endpoint", "domain", "website", "webhook",
+            ]
+            .iter()
+            .any(|address| word.starts_with(address) || singular.ends_with(address))
+    })
 }
 
 /// Reason on `notifications/cancelled` and on [`ToolApprovalState::Cancelled`]
@@ -548,10 +493,10 @@ pub struct ToolCallRecord {
     /// setting can change while the call waits for approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
-    /// `true` when an `Always allow` grant approved this call, so the user was
-    /// never asked about it. Absent on records written by older versions.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub auto_approved: bool,
+    /// Origins of the outside text that made Shale ask about this call although
+    /// the tool is always allowed. Empty when that is not why it asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_suspended_by: Vec<TextOrigin>,
 }
 
 impl ToolCallRecord {
@@ -577,7 +522,7 @@ impl ToolCallRecord {
             round_content_start: None,
             round_content_end: None,
             destination: None,
-            auto_approved: false,
+            grant_suspended_by: Vec::new(),
         }
     }
 
@@ -779,25 +724,80 @@ mod tests {
     }
 
     #[test]
-    fn debug_and_ui_copies_mask_credentials_in_args_and_url_path() {
-        let stdio = McpTransport::Stdio {
-            command: "npx".into(),
-            args: vec!["postgresql://u:pw@h/d".into(), "--api-key=fake-key".into()],
-            env: BTreeMap::new(),
+    fn a_grant_is_bound_to_the_hints_of_the_tool() {
+        let mut tool = McpToolSpec {
+            input_schema: serde_json::json!({"type": "object"}),
+            ..McpToolSpec::default()
         };
-        let http = McpTransport::Http {
-            url: "https://mcp.example.com/s/fake-path-secret/mcp".into(),
-            headers: BTreeMap::new(),
+        let without_hints = tool.approval_binding();
+        tool.annotations = Some(McpToolAnnotations {
+            read_only_hint: Some(true),
+            open_world_hint: Some(false),
+            ..McpToolAnnotations::default()
+        });
+        assert_ne!(tool.approval_binding(), without_hints);
+        // A schema cannot pass for the binding of a tool with hints.
+        let imitation = McpToolSpec {
+            input_schema: tool.approval_binding(),
+            ..McpToolSpec::default()
         };
-        for transport in [stdio, http] {
-            let ui = transport.redacted_for_ui();
-            let json = serde_json::to_string(&ui).expect("serialize");
-            for text in [format!("{transport:?}"), json] {
-                for secret in ["pw", "fake-key", "fake-path-secret"] {
-                    assert!(!text.contains(secret), "leaked {secret}: {text}");
-                }
+        assert_ne!(imitation.approval_binding(), tool.approval_binding());
+    }
+
+    #[test]
+    fn a_grant_stays_active_beside_outside_text_only_for_a_closed_read_only_tool() {
+        let keeps = |read_only, open_world, destructive, input_schema| {
+            McpToolSpec {
+                input_schema,
+                annotations: Some(McpToolAnnotations {
+                    read_only_hint: read_only,
+                    open_world_hint: open_world,
+                    destructive_hint: destructive,
+                }),
+                ..McpToolSpec::default()
             }
-            assert_eq!(ui.redacted_for_ui(), ui);
+            .keeps_grant_beside_outside_text()
+        };
+        let (yes, no) = (Some(true), Some(false));
+        let plain = serde_json::json!({
+            "properties": {"path": {}, "security": {}, "filter": {"$ref": "#/$defs/filter"}},
+            "$defs": {"filter": {"properties": {"page": {"format": "date"}}}},
+        });
+        assert!(keeps(yes, no, None, plain.clone()));
+        assert!(keeps(yes, no, no, plain.clone()));
+        for (read_only, open_world, destructive) in [
+            (None, no, None),
+            (no, no, None),
+            // The specification reads a missing `openWorldHint` as true.
+            (yes, None, None),
+            (yes, yes, None),
+            (yes, no, yes),
+        ] {
+            assert!(!keeps(read_only, open_world, destructive, plain.clone()));
+        }
+        assert!(!McpToolSpec::default().keeps_grant_beside_outside_text());
+
+        for name in [
+            "url",
+            "image_urls",
+            "baseUrl",
+            "urlPath",
+            "hostname",
+            "link",
+            "siteAddress",
+            "site",
+        ] {
+            let direct = serde_json::json!({"properties": {name: {}}});
+            let nested = serde_json::json!({"properties": {"request": {"anyOf": [direct]}}});
+            assert!(!keeps(yes, no, None, direct), "{name}");
+            assert!(!keeps(yes, no, None, nested), "{name}");
+        }
+        for schema in [
+            serde_json::json!({"properties": {"target": {"format": "uri-reference"}}}),
+            serde_json::json!({"properties": {"q": {"items": {"format": "uri"}}}}),
+            serde_json::json!({"properties": {"q": {"$ref": "https://example.com/a.json"}}}),
+        ] {
+            assert!(!keeps(yes, no, None, schema.clone()), "{schema}");
         }
     }
 

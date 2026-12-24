@@ -37,7 +37,7 @@ mod html_export;
 mod imported_themes;
 mod knowledge_scope;
 mod knowledge_sources;
-mod mcp_grant_revocation;
+mod mcp_grant_outside_text;
 mod mcp_grant_schema_binding;
 mod mcp_security;
 mod preferences_and_import_export;

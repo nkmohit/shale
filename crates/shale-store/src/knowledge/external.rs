@@ -4,7 +4,7 @@
 //! preamble as retrieved knowledge passages. Prompts are chosen by the user to
 //! be followed, so they carry a visible external label instead.
 
-use shale_core::strip_invisible_chars;
+use shale_core::{EXTERNAL_PROMPT_LABEL, strip_invisible_chars};
 
 use super::citations::{
     prefix_with_escaped_len, sanitize_citation_path, sanitize_excerpt_text, xml_escape_attr,
@@ -110,7 +110,7 @@ pub fn format_external_prompt(
     let body = neutralize_end_label(&body);
     ExternalText {
         text: format!(
-            "[External prompt \"{}\" from MCP server \"{}\"]\n{body}\n{PROMPT_END_LABEL}",
+            "{EXTERNAL_PROMPT_LABEL}{}\" from MCP server \"{}\"]\n{body}\n{PROMPT_END_LABEL}",
             prompt.replace('"', "'"),
             server.replace('"', "'"),
         ),

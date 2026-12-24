@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, CoreResult};
 use crate::events::KnowledgeCitation;
 use crate::ids::{ArenaSessionId, ConversationId, MessageId};
+use crate::outside_text::TextOrigin;
 use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
 use crate::tree::{Message, MessageStatus};
 
@@ -235,6 +236,10 @@ impl ArenaSession {
             answer.usage = col.usage;
             answer.latency = col.latency;
             answer.citations = col.citations.clone();
+            // Only Local Knowledge adds sources in the Arena.
+            if !answer.citations.is_empty() {
+                answer.add_outside_origin(TextOrigin::Knowledge);
+            }
             answer.created_at = base + Duration::microseconds(offset);
             messages.push(answer);
         }

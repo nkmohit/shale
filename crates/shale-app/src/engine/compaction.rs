@@ -4,9 +4,10 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use shale_core::{
-    ConversationId, CoreEvent, ImageTokenRule, Message, MessageId, ModelParams, NoticeScope,
-    NotificationLevel, ProviderId, ProviderKind, Role, UsageSource, build_compaction_prompt,
-    estimate_message_tokens_for, truncate_graphemes,
+    ConversationId, CoreEvent, ImageTokenRule, Message, MessageId, ModelParams, NotificationLevel,
+    OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId, ProviderKind, Role, TextOrigin, UsageSource,
+    build_compaction_prompt, clean_imported_messages, clean_outside_text,
+    estimate_message_tokens_for, origins_that_suspend_grants, truncate_graphemes,
 };
 use shale_mcp::apply_tool_output_budget;
 use tokio::sync::oneshot;
@@ -465,6 +466,8 @@ fn path_tokens<'a>(path: impl IntoIterator<Item = &'a Message>, rule: ImageToken
 /// Summary text ready to be written, with what is needed to announce it.
 struct PendingSummary {
     text: String,
+    /// Where the summarized text came from, see [`Message::outside_origins`].
+    outside_origins: Vec<TextOrigin>,
     /// Set if the model wrote no summary.
     fallback: Option<OutlineFallback>,
     compacted_count: usize,
@@ -575,7 +578,7 @@ async fn run_branch_compaction(
     let _running = state.running_work.begin();
     let conversation_id = req.conversation_id;
 
-    let snapshot = match snapshot.await {
+    let mut snapshot = match snapshot.await {
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(failure)) => {
             run.fail(failure);
@@ -595,6 +598,8 @@ async fn run_branch_compaction(
             &req.model_id,
         ))
     });
+    // The summary becomes a system message, so nothing hidden may reach it.
+    clean_imported_messages(&mut snapshot.path);
     let compaction_prompt = budgeted_compaction_prompt(&snapshot.path, budget);
 
     let summary_params = ModelParams {
@@ -633,9 +638,17 @@ async fn run_branch_compaction(
             Some(OutlineFallback { model_id, reason }),
         ),
     };
+    let text = clean_outside_text(&text);
+    let outside_origins = origins_that_suspend_grants(&snapshot.path);
+    let text = if outside_origins.is_empty() {
+        text
+    } else {
+        format!("{text}\n\n{OUTSIDE_TEXT_SUMMARY_NOTE}")
+    };
 
     let summary = PendingSummary {
         text,
+        outside_origins,
         fallback,
         compacted_count,
         tokens_before,
@@ -666,6 +679,7 @@ async fn persist_summary(
     }
     let PendingSummary {
         text,
+        outside_origins,
         fallback,
         compacted_count,
         tokens_before,
@@ -692,7 +706,9 @@ async fn persist_summary(
             return Ok(None);
         }
         let current_leaf = tree.conversation().active_leaf;
-        let summary_msg = tree.insert_new_message(Message::system(conversation_id, None, text))?;
+        let mut summary_msg = Message::system(conversation_id, None, text);
+        summary_msg.outside_origins = Some(outside_origins);
+        let summary_msg = tree.insert_new_message(summary_msg)?;
         let summary_id = summary_msg.id;
         tree.conversation_mut().updated_at = store.insert_message(&summary_msg)?;
         // The user may have opened another branch during the provider call. That choice is newer

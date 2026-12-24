@@ -1,3 +1,4 @@
+use super::assistant_stream::mark_tool_description;
 use super::bootstrap::dispatch_sync_window_state;
 use super::conversations::{
     handle_create_conversation, handle_delete_conversation, handle_delete_message,
@@ -44,7 +45,7 @@ use chrono::{TimeZone as _, Utc};
 use shale_core::{
     AssistantPreset, AutoTitleMode, Conversation, ConversationTree, ExportFormat, ExternalAppKind,
     Folder, Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate,
-    ProviderConfig, ReasoningEffort, SavePermission, SearchIndexStatus, StopReason, TokenUsage,
+    ProviderConfig, ReasoningEffort, SearchIndexStatus, StopReason, TextOrigin, TokenUsage,
     ToolCallOutput, ToolCallRecord, WindowId,
 };
 use shale_providers::LinuxPackageFormat;
@@ -3760,6 +3761,41 @@ async fn reconciliation_restores_finished_reply_instead_of_cancelling_it() {
     }
 }
 
+/// The reply can quote text from outside, so a copy of it must not lose that mark.
+#[tokio::test]
+async fn a_finished_reply_laid_over_an_older_tree_keeps_its_outside_origins() {
+    let (state, mut event_rx) = test_engine_state();
+    let mut reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let stale = state.store.load_tree(conversation_id).expect("load tree");
+    reply.streaming.add_outside_origin(TextOrigin::WebPage);
+    reply.finish();
+
+    let mut overlaid = stale.clone();
+    state.overlay_live_stream_onto_tree(conversation_id, &mut overlaid);
+    state.overlay_and_emit_selected_conversation(
+        stale,
+        conversation_id,
+        state.current_selection_seq(),
+        0,
+    );
+    let mut shown = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let CoreEvent::ConversationLoaded { tree } = event {
+            shown = Some(*tree);
+        }
+    }
+    for tree in [overlaid, shown.expect("tree shown")] {
+        let message = tree.get(reply_id);
+        assert_reply_complete(message, "overlay");
+        assert_eq!(
+            message.unwrap().outside_origins,
+            Some(vec![TextOrigin::WebPage])
+        );
+    }
+}
+
 /// A tree changed by its own task (as in compaction) that loses the race must also evict the
 /// older cached entry, which lacks the change already written to SQLite.
 #[test]
@@ -4747,4 +4783,42 @@ async fn incomplete_knowledge_preview_is_reported() {
         panic!("the user must be told");
     };
     assert!(message.contains("among 12000 of"), "{message}");
+}
+
+#[test]
+fn descriptions_of_parameters_named_like_schema_keywords_are_cleaned_too() {
+    let hidden = "Path\u{200B}\u{E0041}";
+    let mut tool = shale_core::McpToolSpec {
+        description: hidden.into(),
+        input_schema: serde_json::json!({
+            "title": hidden,
+            "properties": {
+                "default": {"description": hidden, "default": hidden},
+                "enum": {"properties": {"const": {"title": hidden, "enum": [hidden]}}},
+                "description": {"anyOf": [{"description": hidden}]},
+                "properties": {"items": {"description": hidden}},
+            },
+            "$defs": {"examples": {"description": hidden, "examples": [hidden]}},
+        }),
+        ..shale_core::McpToolSpec::default()
+    };
+    mark_tool_description(&mut tool, "notes");
+    assert_eq!(
+        tool.description,
+        "Description by the MCP server \"notes\", not by the user: Path"
+    );
+    // Only values that the server compares keep the hidden characters.
+    assert_eq!(
+        tool.input_schema,
+        serde_json::json!({
+            "title": "Path",
+            "properties": {
+                "default": {"description": "Path", "default": hidden},
+                "enum": {"properties": {"const": {"title": "Path", "enum": [hidden]}}},
+                "description": {"anyOf": [{"description": "Path"}]},
+                "properties": {"items": {"description": "Path"}},
+            },
+            "$defs": {"examples": {"description": "Path", "examples": [hidden]}},
+        })
+    );
 }

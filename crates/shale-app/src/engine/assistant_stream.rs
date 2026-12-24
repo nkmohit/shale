@@ -4,11 +4,11 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use serde_json::Value;
-use shale_core::mcp::McpToolSpec;
 use shale_core::{
-    BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, RequestLimits, Role, TokenUsage, ToolCallId,
-    ToolCallRecord, ToolRefusal, hidden_images_note, move_text_to_reasoning,
+    BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpToolSpec, Message, MessageStatus,
+    ModelParams, NotificationLevel, ProviderId, ProviderKind, RequestLimits, Role, TextOrigin,
+    TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, clean_imported_messages,
+    clean_outside_text, hidden_images_note, move_text_to_reasoning, origins_that_suspend_grants,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -22,7 +22,7 @@ use super::images::{
     OmittedImage, SmallerImage, fit_history_images, fit_request, left_out_images_notice,
     omit_oldest_images, prepare_history_tool_images, sent_images, sent_tool_images,
 };
-use super::knowledge::{inject_knowledge_context, save_message_citations};
+use super::knowledge::{KnowledgeContext, retrieve_knowledge_context, save_message_citations};
 use super::local_runtime::local_prompt_tokens;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
@@ -191,6 +191,90 @@ fn has_unsent_tool_images(turn: &Message, req: &ChatRequest, were_refused: bool)
             .any(|(id, count)| requested.get(id) != Some(count) || over_limit.contains(id))
 }
 
+/// Says in the description of an MCP tool who wrote it, and removes hidden characters
+/// from it and from the descriptions of its parameters.
+pub(super) fn mark_tool_description(tool: &mut McpToolSpec, server: &str) {
+    if !tool.description.trim().is_empty() {
+        tool.description = clean_outside_text(&format!(
+            "Description by the MCP server \"{server}\", not by the user: {}",
+            tool.description
+        ));
+    }
+    // Each entry says whether the keys of the value are names, not schema keywords.
+    let mut pending = vec![(&mut tool.input_schema, false)];
+    while let Some((node, keys_are_names)) = pending.pop() {
+        match node {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    if keys_are_names {
+                        pending.push((value, false));
+                        continue;
+                    }
+                    match (key.as_str(), value) {
+                        ("description" | "title", Value::String(text)) => {
+                            *text = clean_outside_text(text);
+                        }
+                        // Values that the server compares must stay as they are.
+                        ("const" | "enum" | "default" | "examples", _) => {}
+                        (
+                            "properties" | "patternProperties" | "dependentSchemas" | "$defs"
+                            | "definitions",
+                            value,
+                        ) => pending.push((value, true)),
+                        (_, value) => pending.push((value, false)),
+                    }
+                }
+            }
+            Value::Array(items) => pending.extend(items.iter_mut().map(|item| (item, false))),
+            _ => {}
+        }
+    }
+}
+
+/// Saves with the reply that it is written from text of `origin`.
+///
+/// Later messages of the chat hold the reply, which can quote that text, but not the
+/// text itself. It is saved at once, so that it is known even if Shale quits before the
+/// reply is finished.
+async fn save_outside_origin(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    origin: TextOrigin,
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
+) {
+    if !assistant_msg.add_outside_origin(origin) {
+        return;
+    }
+    let conversation_id = assistant_msg.conversation_id;
+    let message_id = assistant_msg.id;
+    let origins = assistant_msg.outside_origins.clone().unwrap_or_default();
+    let _persist_guard = persist_lock.lock().await;
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    let saved = origins.clone();
+    match tokio::task::spawn_blocking(move || {
+        store.update_message_outside_origins(message_id, &saved)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            state.update_cached_message_outside_origins(conversation_id, message_id, &origins);
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if suppress_events.load(Ordering::SeqCst)
+                || state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to save the sources of a reply", err);
+        }
+        Err(err) => {
+            state.report_persistence_error("Saving the sources of a reply failed", err);
+        }
+    }
+}
+
 async fn checkpoint_stream_progress(
     state: &Arc<EngineState>,
     assistant_msg: &Message,
@@ -327,7 +411,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         provider_id,
         provider_kind,
         model_id,
-        mut params,
+        params,
         use_knowledge,
         resumed,
         tool_scope,
@@ -414,23 +498,23 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         };
 
-        let own_system_prompt = params.system_prompt.clone();
-        let knowledge_citations = if use_knowledge {
-            inject_knowledge_context(
+        let knowledge = if use_knowledge {
+            retrieve_knowledge_context(
                 &state,
                 &resolved_cfg,
                 &mut assistant_msg,
                 &history,
-                &mut params,
                 &cancel,
                 &suppress_events,
             )
             .await
         } else {
             // A continued reply keeps the sources of its first part.
-            Some(assistant_msg.citations.clone())
+            Some(KnowledgeContext::without_passages(
+                assistant_msg.citations.clone(),
+            ))
         };
-        let Some(knowledge_citations) = knowledge_citations else {
+        let Some(mut knowledge) = knowledge else {
             finalize_cancelled(
                 &state,
                 &mut assistant_msg,
@@ -444,6 +528,17 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         };
         if use_knowledge && !assistant_msg.citations.is_empty() {
             save_message_citations(&state, &assistant_msg, &suppress_events, &persist_lock).await;
+        }
+
+        if knowledge.has_passages() {
+            save_outside_origin(
+                &state,
+                &mut assistant_msg,
+                TextOrigin::Knowledge,
+                &suppress_events,
+                &persist_lock,
+            )
+            .await;
         }
 
         let effective_provider_id = Some(resolved_cfg.id);
@@ -570,12 +665,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         if is_resumed {
             push_resume_context(&mut history, &assistant_msg, resume_point.mid_text);
         }
-        // Retrieved passages are appended to the system prompt for this turn only.
-        let has_turn_only_context = params.system_prompt != own_system_prompt;
-        let stable_system_bytes = own_system_prompt
-            .filter(|prompt| !prompt.trim().is_empty())
-            .map_or(0, |prompt| prompt.len());
-
         let mut are_tool_images_refused = false;
         let mut has_unsent_image_notice = false;
         let local_runtime = state.local_runtime(&resolved_cfg, &client, &model_id).await;
@@ -611,7 +700,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 supports_tools,
                 &assistant_msg,
                 &history,
-                knowledge_citations,
+                std::mem::take(&mut knowledge.citations),
             )
             .await
         } else {
@@ -657,6 +746,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 remove_tool_images(&mut req_history);
             }
             let budget_report = apply_tool_output_budget(&mut req_history, tool_output_budget);
+            clean_imported_messages(&mut req_history);
+            let mut outside_origins = origins_that_suspend_grants(&req_history);
+            knowledge.add_to_request(&mut req_history);
             if budget_report.outputs_truncated > 0 || budget_report.outputs_omitted > 0 {
                 tracing::debug!(
                     round,
@@ -674,18 +766,16 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let mut tools = Vec::new();
             if offer_tools {
                 tools = state.mcp.tools();
-                if !tools.is_empty() {
-                    tools = tool_scope.filter(&state, tools).await;
+                for tool in &mut tools {
+                    mark_tool_description(tool, &state.mcp.server_label(&tool.server_id));
                 }
-                // Added after the preset filter: the built-in web tools are not an MCP server
-                // that a preset can bind, and they have their own switch.
                 if let Some(web) = &web {
                     tools.extend(web.tool_specs());
                 }
             }
-            let prompt_reuse = if has_turn_only_context {
+            let prompt_reuse = if knowledge.has_passages() {
+                // The passages are in the newest message for this turn only.
                 PromptReuse::Turn {
-                    stable_system_bytes,
                     // Most turns make no tool call, so wait for the first one before
                     // paying for a cache write. The last round has no successor.
                     cache_messages: round > 0 && round + 1 < max_rounds,
@@ -827,6 +917,18 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
             state.notify_ignored_params(&*client, &model_id, &params);
 
+            // Without a report from the client, the search may have run unnoticed.
+            if chat_req.native_web_search && !client.reports_native_web_results() {
+                save_outside_origin(
+                    &state,
+                    &mut assistant_msg,
+                    TextOrigin::WebPage,
+                    &suppress_events,
+                    &persist_lock,
+                )
+                .await;
+            }
+
             // Unfinished text is extended in place. Anything else starts a new paragraph.
             let extends_open_text = round == 0 && resume_point.mid_text;
             let mut coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
@@ -947,7 +1049,25 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             provider_state,
                         });
                     }
+                    Ok(CoalescedEvent::WebResults) => {
+                        save_outside_origin(
+                            &state,
+                            &mut assistant_msg,
+                            TextOrigin::WebPage,
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
+                    }
                     Ok(CoalescedEvent::WebCitation(page)) => {
+                        save_outside_origin(
+                            &state,
+                            &mut assistant_msg,
+                            TextOrigin::WebPage,
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
                         if let Some(web) = &web {
                             web.add_native_citation(&state, &page, &suppress_events);
                             if web.add_pages_to(&mut assistant_msg) {
@@ -963,11 +1083,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     }
                     Ok(CoalescedEvent::ReplayState {
                         provider_call_id,
-                        state,
+                        state: replayed,
                     }) => {
                         // In memory only: search results are large, and later
                         // messages do not send them back.
-                        replay_state.insert(provider_call_id, state);
+                        replay_state.insert(provider_call_id, replayed);
                     }
                     Ok(CoalescedEvent::Usage(u)) => {
                         round_usage = Some(u);
@@ -1294,12 +1414,19 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 return;
             }
 
+            // What this reply itself was written from: passages, and results of the
+            // provider's own search, also those of the response that made the calls.
+            outside_origins.extend(origins_that_suspend_grants(std::slice::from_ref(
+                &assistant_msg,
+            )));
+            outside_origins.sort_unstable();
+            outside_origins.dedup();
             let tool_ctx = ToolRoundContext {
                 conversation_id,
                 message_id,
                 round_span,
                 chat_req: &chat_req,
-                tool_scope: &tool_scope,
+                outside_origins: &outside_origins,
                 web: web.as_ref(),
                 cancel: &cancel,
                 suppress_events: &suppress_events,

@@ -130,6 +130,10 @@ pub enum StreamPart {
         arguments: Value,
         provider_state: Option<Value>,
     },
+    /// The provider put text that it fetched from the web into the model's context.
+    /// Sent when the text arrives, before anything the model writes from it, and also
+    /// if the model never cites it.
+    WebResults,
     /// A web page cited by the provider's own server-side search.
     WebCitation(WebSearchResult),
     /// Replay metadata for the rest of this turn only. Follows the `ToolCall`
@@ -155,11 +159,9 @@ pub enum PromptReuse {
     /// The next turn repeats the whole prompt.
     #[default]
     Conversation,
-    /// The system prompt ends in text chosen for this turn, such as retrieved
-    /// passages, so the next turn repeats only what comes before that text.
+    /// The newest user message holds text chosen for this turn, such as retrieved
+    /// passages, so the next turn repeats only what comes before that message.
     Turn {
-        /// Length of the leading part of `params.system_prompt` that later turns repeat.
-        stable_system_bytes: usize,
         /// Whether the messages are worth caching for another request of this turn's
         /// tool loop.
         cache_messages: bool,
@@ -369,6 +371,14 @@ pub trait LlmProvider: Send + Sync {
     /// that the client has no origin, so its replies count as unknown.
     fn reasoning_origin(&self) -> Option<String> {
         None
+    }
+
+    /// Whether this client sends [`StreamPart::WebResults`] for its own web search.
+    ///
+    /// Return `true` only if every result is reported. Otherwise each reply to a
+    /// request with [`ChatRequest::native_web_search`] counts as written from the web.
+    fn reports_native_web_results(&self) -> bool {
+        false
     }
 
     /// Lists models available from this provider.

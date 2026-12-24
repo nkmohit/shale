@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use shale_core::{
-    ConversationId, ConversationKnowledgeOverride, ConversationTree, CoreEvent, KnowledgeCitation,
-    KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary,
-    KnowledgeIndexRun, KnowledgeIndexState, Message, MessageId, ModelParams, NotificationLevel,
-    ProviderConfig, Role, WindowId,
+    AppPreferences, ConversationId, ConversationKnowledgeOverride, ConversationTree, CoreEvent,
+    KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal,
+    KnowledgeFolderSummary, KnowledgeIndexRun, KnowledgeIndexState, Message, MessageId,
+    NotificationLevel, OutsideText, ProviderConfig, Role, TextOrigin, WindowId, clean_outside_text,
 };
 use shale_providers::{
     OpenAiEmbeddingClient, ProviderError, is_loopback_base_url, resolve_embeddings_url,
@@ -314,7 +314,7 @@ fn cited_passage_to_citation(
         relative_path: p.relative_path,
         start_line: p.start_line,
         end_line: p.end_line,
-        excerpt: p.excerpt,
+        excerpt: clean_outside_text(&p.excerpt),
         score: p.score,
         file_hash: Some(p.content_hash),
         file_status: KnowledgeFileStatus::Unknown,
@@ -1623,38 +1623,71 @@ impl EngineState {
     }
 }
 
+/// Passages retrieved for one turn.
+#[derive(Debug, Default)]
+pub(super) struct KnowledgeContext {
+    pub(super) citations: Vec<KnowledgeCitation>,
+    /// The passages as framed `<retrieved_document>` blocks, with the question that they
+    /// were searched for, or `None` without any.
+    framed: Option<(MessageId, String)>,
+}
+
+impl KnowledgeContext {
+    pub(super) fn without_passages(citations: Vec<KnowledgeCitation>) -> Self {
+        Self {
+            citations,
+            framed: None,
+        }
+    }
+
+    pub(super) fn has_passages(&self) -> bool {
+        self.framed.is_some()
+    }
+
+    /// Puts the passages in front of the user's question in `request`. It is found by its
+    /// ID, because a continued reply adds a message of Shale's own after it.
+    ///
+    /// They never go into the system prompt, which the model trusts most. Only the
+    /// request gets them, so the saved chat holds just what the user wrote.
+    pub(super) fn add_to_request(&self, request: &mut [Message]) {
+        if let Some((question, framed)) = &self.framed
+            && let Some(message) = request.iter_mut().rfind(|m| m.id == *question)
+        {
+            message.content = format!("{framed}\n\n{}", message.content);
+        }
+    }
+}
+
 /// Performs optional Local Knowledge RAG retrieval for a streaming turn.
 ///
 /// Searches only the folders selected for the conversation: its own overrides,
-/// then the folder defaults. Injects prompt-injection-hardened
-/// `<retrieved_document>` citations into `params.system_prompt`, adds them to
-/// `assistant_msg` in the form to save, emits `KnowledgeCitationsLoaded`, and returns
-/// the citations of the reply. Returns `None` if `cancel` fired while waiting for
+/// then the folder defaults. Adds the citations to `assistant_msg` in the form to save,
+/// emits `KnowledgeCitationsLoaded`, and returns the passages for this turn with the
+/// citations of the reply. Returns `None` if `cancel` fired while waiting for
 /// folder changes or semantic query embeddings.
 ///
 /// A continued reply already has sources, and its text uses their numbers. They stay,
 /// and only passages that are not among them get new numbers.
-pub(super) async fn inject_knowledge_context(
+pub(super) async fn retrieve_knowledge_context(
     state: &Arc<EngineState>,
     provider: &ProviderConfig,
     assistant_msg: &mut Message,
     history: &[Message],
-    params: &mut ModelParams,
     cancel: &CancellationToken,
     suppress_events: &AtomicBool,
-) -> Option<Vec<KnowledgeCitation>> {
+) -> Option<KnowledgeContext> {
     let (conversation_id, message_id) = (assistant_msg.conversation_id, assistant_msg.id);
     let mut citations = assistant_msg.citations.clone();
-    let Some(query_text) = history
+    let Some((question, query_text)) = history
         .iter()
         .rev()
         .find(|m| m.role == Role::User)
-        .map(|m| m.content.clone())
+        .map(|m| (m.id, m.content.clone()))
     else {
-        return Some(citations);
+        return Some(KnowledgeContext::without_passages(citations));
     };
     if query_text.trim().is_empty() {
-        return Some(citations);
+        return Some(KnowledgeContext::without_passages(citations));
     }
 
     // The reply goes on without passages, but the user must know that it is not grounded.
@@ -1688,14 +1721,14 @@ pub(super) async fn inject_knowledge_context(
     .await;
     let mut folder_ids = match selected {
         Ok(Ok(Some(ids))) => ids,
-        Ok(Ok(None)) => return Some(citations),
+        Ok(Ok(None)) => return Some(KnowledgeContext::without_passages(citations)),
         Ok(Err(err)) => {
-            warn_unavailable(&err);
-            return Some(citations);
+            tracing::warn!(error = %err, "could not resolve knowledge folders; continuing without citations");
+            return Some(KnowledgeContext::without_passages(citations));
         }
         Err(err) => {
-            warn_unavailable(&err);
-            return Some(citations);
+            tracing::error!(error = %err, "knowledge folder resolution task panicked");
+            return Some(KnowledgeContext::without_passages(citations));
         }
     };
 
@@ -1830,15 +1863,12 @@ pub(super) async fn inject_knowledge_context(
                 state.disclose_remote_knowledge_use(provider).await;
             }
             citations.extend(new_citations);
-            match &mut params.system_prompt {
-                Some(existing) if !existing.trim().is_empty() => {
-                    existing.push_str("\n\n");
-                    existing.push_str(&context);
-                }
-                _ => {
-                    params.system_prompt = Some(context);
-                }
+            let framed = OutsideText {
+                origin: TextOrigin::Knowledge,
+                name: "",
+                text: &context,
             }
+            .framed();
             assistant_msg.citations.extend(saved);
             if !suppress_events.load(Ordering::SeqCst)
                 && !state.is_conversation_deleted(conversation_id)
@@ -1849,7 +1879,10 @@ pub(super) async fn inject_knowledge_context(
                     citations: citations.clone(),
                 });
             }
-            return Some(citations);
+            return Some(KnowledgeContext {
+                citations,
+                framed: Some((question, framed)),
+            });
         }
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
@@ -1860,7 +1893,7 @@ pub(super) async fn inject_knowledge_context(
         }
     }
 
-    Some(citations)
+    Some(KnowledgeContext::without_passages(citations))
 }
 
 #[cfg(test)]
@@ -1994,16 +2027,14 @@ mod folder_change_tests {
         folder
     }
 
-    /// Runs the retrieval step for `reply` and returns the system prompt.
+    /// Runs the retrieval step for `reply` and returns the framed passages.
     async fn retrieve_for(state: &Arc<EngineState>, reply: &mut Message) -> Option<String> {
-        let mut params = ModelParams::default();
         let question = Message::user(reply.conversation_id, None, "zirconium reactor manual");
-        let citations = inject_knowledge_context(
+        let context = retrieve_knowledge_context(
             state,
             &ProviderConfig::for_kind(ProviderKind::Ollama),
             reply,
             &[question],
-            &mut params,
             &CancellationToken::new(),
             &AtomicBool::new(false),
         )
@@ -2014,8 +2045,8 @@ mod folder_change_tests {
                 .map(|citation| citation.citation_index)
                 .collect()
         };
-        assert_eq!(numbers(&citations), numbers(&reply.citations));
-        params.system_prompt
+        assert_eq!(numbers(&context.citations), numbers(&reply.citations));
+        context.framed.map(|(_, passages)| passages)
     }
 
     fn new_reply() -> Message {
@@ -2029,7 +2060,7 @@ mod folder_change_tests {
         )
     }
 
-    /// Runs the retrieval step of sending a message and returns the system prompt.
+    /// Runs the retrieval step of sending a message and returns the framed passages.
     async fn retrieve(state: &Arc<EngineState>) -> Option<String> {
         retrieve_for(state, &mut new_reply()).await
     }

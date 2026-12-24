@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
     ConversationId, KnowledgeCitation, Message, MessageId, MessageStatus, ProviderKind,
-    ResponseLatency, Role, TokenUsage, ToolCallRecord, UsageRecord,
+    ResponseLatency, Role, TextOrigin, TokenUsage, ToolCallRecord, UsageRecord,
 };
 
 use crate::db::Store;
@@ -22,7 +22,7 @@ use super::{
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
-     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, reasoning_origin, citations_json";
+     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, reasoning_origin, citations_json, outside_origins_json";
 
 /// Collects message `?1` and all of its descendants. `UNION` (not `UNION ALL`) terminates
 /// even if a corrupt database contains a parent cycle.
@@ -49,6 +49,7 @@ pub(super) struct MessageRow {
     created_at: i64,
     reasoning_origin: Option<String>,
     citations_json: String,
+    outside_origins_json: Option<String>,
 }
 
 impl MessageRow {
@@ -70,6 +71,7 @@ impl MessageRow {
             created_at: r.get(13)?,
             reasoning_origin: r.get(14)?,
             citations_json: r.get(15)?,
+            outside_origins_json: r.get(16)?,
         })
     }
 
@@ -132,6 +134,7 @@ impl MessageRow {
             latency: parse_opt_json("message latency", self.latency_json)?,
             created_at: from_micros("message created_at", self.created_at)?,
             status,
+            outside_origins: parse_opt_json("message outside origins", self.outside_origins_json)?,
         })
     }
 }
@@ -198,8 +201,8 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
              usage_cached_tokens, usage_cache_creation_tokens, reasoning_origin,
-             citations_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+             citations_json, outside_origins_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -224,6 +227,7 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         cache_create_tok,
         m.reasoning_origin,
         serde_json::to_string(&m.citations)?,
+        opt_to_json(&m.outside_origins)?,
     ])?;
     Ok(())
 }
@@ -240,7 +244,8 @@ fn write_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
                          usage_input_tokens = ?12, usage_output_tokens = ?13,
                          usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
                          usage_cache_creation_tokens = ?16, reasoning_origin = ?17,
-                         citations_json = ?18
+                         citations_json = ?18,
+                         outside_origins_json = COALESCE(?19, outside_origins_json)
                      WHERE id = ?1",
         )?
         .execute(params![
@@ -262,9 +267,18 @@ fn write_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
             cache_create_tok,
             m.reasoning_origin,
             serde_json::to_string(&m.citations)?,
+            opt_to_json(&m.outside_origins)?,
         ])?;
     expect_one(n, "message", m.id)?;
     Ok(())
+}
+
+/// Like [`super::imported_conversation_exists_tx`], for a message.
+pub(crate) fn imported_message_exists_tx(conn: &Connection, id: MessageId) -> StoreResult<bool> {
+    let [own, imported] = id.known_forms();
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM messages WHERE id IN (?1, ?2)")?
+        .exists(params![own.to_string(), imported.to_string()])?)
 }
 
 /// Messages.
@@ -350,6 +364,7 @@ impl Store {
 
     /// Overwrites every mutable field (content, reasoning and its origin, model, provider,
     /// attachments, tool calls, citations, usage, latency, status) of an existing message.
+    /// Outside origins that were saved before stay if `m` does not have any.
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
         self.with_tx(|conn| {
@@ -646,6 +661,21 @@ impl Store {
                 ])?;
             }
             Ok(deleted)
+        })
+    }
+
+    /// Replaces [`Message::outside_origins`] of a message.
+    pub fn update_message_outside_origins(
+        &self,
+        id: MessageId,
+        origins: &[TextOrigin],
+    ) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE messages SET outside_origins_json = ?2 WHERE id = ?1",
+                params![id.to_string(), serde_json::to_string(origins)?],
+            )?;
+            expect_one(n, "message", id)
         })
     }
 

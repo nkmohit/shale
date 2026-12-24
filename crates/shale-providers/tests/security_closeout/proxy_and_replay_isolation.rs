@@ -423,7 +423,12 @@ async fn gemini_3_fallback_replay_isolates_and_escapes_untrusted_tool_outputs() 
     assert_eq!(contents_b[2]["role"], "user");
     assert_eq!(
         contents_b[2]["parts"][0]["functionResponse"]["response"]["output"],
-        "[package]"
+        shale_core::OutsideText {
+            origin: shale_core::TextOrigin::ToolResult,
+            name: "read_file",
+            text: "[package]",
+        }
+        .framed()
     );
 }
 

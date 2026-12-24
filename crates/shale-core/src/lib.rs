@@ -28,6 +28,7 @@ pub mod mcp_context;
 pub mod mcp_credentials;
 pub mod mention;
 pub mod mermaid;
+pub mod outside_text;
 pub mod panic;
 pub mod preset;
 pub mod prompts;
@@ -101,7 +102,10 @@ pub use events::{
     SearchIndexStatus, SendMode, TokenMeasurement, ToolRefusal, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
-pub use hidden_text::{is_invisible_char, strip_invisible_chars};
+pub use hidden_text::{
+    hidden_char_chip, is_invisible_char, reveal_hidden_chars, strip_invisible_chars,
+    strip_terminal_codes,
+};
 pub use html_export::{
     HtmlExportOptions, HtmlExportReport, REDACTION_FINDS, REDACTION_MISSES, RedactionCounts,
 };
@@ -129,9 +133,8 @@ pub use math::{
 };
 pub use mcp::{
     CANCELLED_AFTER_START_MESSAGE, DEFAULT_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS,
-    MIN_MCP_TOOL_TIMEOUT_SECS, McpAuthStatus, McpOAuthIndex, McpOAuthIndexStore, McpServerAuth,
-    McpServerConfig, McpServerStatus, McpToolAnnotations, McpToolHint, McpToolSpec, McpTransport,
-    ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
+    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpServerStatus, McpToolAnnotations, McpToolSpec,
+    McpTransport, ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
 pub use mcp_context::{
     McpCatalog, McpCompletionRef, McpListFailure, McpPromptArgument, McpPromptSpec,
@@ -146,6 +149,10 @@ pub use mermaid::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutGroup, LayoutNode,
     LayoutPoint, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS,
     MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
+};
+pub use outside_text::{
+    EXTERNAL_PROMPT_LABEL, OUTSIDE_TEXT_SUMMARY_NOTE, OutsideText, TextOrigin,
+    clean_imported_messages, clean_outside_text, origins_in_messages, origins_that_suspend_grants,
 };
 pub use panic::{catch_expected_panic, is_panic_expected};
 pub use preset::{AssistantPreset, builtin_presets};
@@ -193,8 +200,8 @@ pub use tool_media::{
 };
 pub use tree::{
     Attachment, AttachmentKind, BranchMapRow, Conversation, ConversationTree, Folder, InChatMatch,
-    Message, MessageStatus, Role, StopReason, SubtreeNode, move_text_to_reasoning,
-    turn_request_count,
+    MCP_ATTACHMENT_PATH, Message, MessageStatus, Role, StopReason, SubtreeNode,
+    move_text_to_reasoning, turn_request_count,
 };
 pub use voice::{
     AudioCapability, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE, DEFAULT_TRANSCRIPTION_MODEL,

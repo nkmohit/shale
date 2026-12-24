@@ -34,7 +34,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Utc};
-use rusqlite::OptionalExtension;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -53,7 +52,8 @@ use crate::error::{StoreError, StoreResult};
 use crate::importers::common::{MAX_MODEL_NAME_BYTES, is_raw_value_key, truncate_title};
 use crate::importers::quoted_title;
 use crate::repo::{
-    conversation_exists_tx, insert_branch_choices_tx, insert_conversation_tx, insert_message_tx,
+    imported_conversation_exists_tx, imported_message_exists_tx, insert_branch_choices_tx,
+    insert_conversation_tx, insert_message_tx,
 };
 
 /// Outcome counters for an import run.
@@ -889,6 +889,8 @@ fn derive_uuid(kind: &str, a: &str, b: &str) -> Uuid {
     uuid::Builder::from_custom_bytes(h.to_be_bytes()).into_uuid()
 }
 
+/// Identifier for an imported conversation. It is always foreign, also if the file names
+/// one that Shale could have created.
 fn conversation_id_for(raw: &RawConversation) -> Option<ConversationId> {
     let key = raw
         .conversation_id
@@ -896,7 +898,7 @@ fn conversation_id_for(raw: &RawConversation) -> Option<ConversationId> {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| raw.id.as_deref().filter(|s| !s.trim().is_empty()))?;
     Some(match Uuid::parse_str(key.trim()) {
-        Ok(u) => ConversationId::from_uuid(u),
+        Ok(u) => ConversationId::from_uuid(u).to_foreign(),
         Err(_) => ConversationId::from_uuid(derive_uuid("chatgpt-conversation", key, "")),
     })
 }
@@ -916,7 +918,7 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
     let Some(conv_id) = conversation_id_for(raw) else {
         return Ok(Outcome::Invalid("conversation has no id".into()));
     };
-    if store.conversation_exists(conv_id)? {
+    if store.with_read_conn(|conn| imported_conversation_exists_tx(conn, conv_id))? {
         return Ok(Outcome::SkippedExisting);
     }
 
@@ -926,21 +928,14 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
     };
 
     let written = store.with_tx(|tx| {
-        if conversation_exists_tx(tx, conv_id)? {
+        if imported_conversation_exists_tx(tx, conv_id)? {
             return Ok(None);
         }
         // Node ids copied between conversations (shared/forked chats) would
         // collide on the unique message id: fall back to derived ids.
         let mut collides = false;
         for msg in tree.all_messages() {
-            let exists: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM messages WHERE id = ?1",
-                    [msg.id.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_some() {
+            if imported_message_exists_tx(tx, msg.id)? {
                 collides = true;
                 break;
             }
@@ -1020,13 +1015,13 @@ pub(crate) fn import_chatgpt_in_tx(
             return Ok(());
         };
 
-        let (conv_id, force_derived_ids) = if conversation_exists_tx(tx, orig_conv_id)? {
+        let (conv_id, force_derived_ids) = if imported_conversation_exists_tx(tx, orig_conv_id)? {
             if skip_existing {
                 report.skipped += 1;
                 already_stored += 1;
                 return Ok(());
             }
-            (ConversationId::new(), true)
+            (ConversationId::new_foreign(), true)
         } else {
             (orig_conv_id, false)
         };
@@ -1056,14 +1051,7 @@ pub(crate) fn import_chatgpt_in_tx(
         if !force_derived_ids {
             let mut collides = false;
             for msg in tree.all_messages() {
-                let exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM messages WHERE id = ?1",
-                        [msg.id.to_string()],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if exists.is_some() {
+                if imported_message_exists_tx(tx, msg.id)? {
                     collides = true;
                     break;
                 }
@@ -2017,7 +2005,7 @@ fn convert(
     // 6. Identifiers.
     let message_id = |key: &str| -> MessageId {
         if !derived_ids && let Ok(u) = Uuid::parse_str(key) {
-            return MessageId::from_uuid(u);
+            return MessageId::from_uuid(u).to_foreign();
         }
         MessageId::from_uuid(derive_uuid("chatgpt-message", &conv_id.to_string(), key))
     };
@@ -2072,6 +2060,7 @@ fn convert(
             latency: None,
             created_at: micros_to_dt(times[key]),
             status: MessageStatus::Complete,
+            outside_origins: None,
         });
     }
 

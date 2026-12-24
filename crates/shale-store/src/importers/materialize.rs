@@ -107,6 +107,7 @@ pub(super) fn materialize_conversation(
                     latency: None,
                     created_at: micros_to_dt(t),
                     status: MessageStatus::Complete,
+                    outside_origins: None,
                 });
                 prev_id = Some(msg_id);
             }
@@ -404,6 +405,7 @@ fn materialize_graph_conversation(
             latency: None,
             created_at: micros_to_dt(t),
             status: MessageStatus::Complete,
+            outside_origins: None,
         });
     }
 
