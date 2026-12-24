@@ -35,3 +35,5 @@ uuid.workspace = true
 [dev-dependencies]
 axum.workspace = true
 tempfile.workspace = true
+# Lets tests skip the minutes between background attempts.
+tokio = { workspace = true, features = ["test-util"] }

@@ -28,7 +28,8 @@ pub const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(MAX_MCP_TOOL_TIMEOUT_
 /// Default per-call timeout.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS);
 /// Consecutive transport/protocol failures allowed before automatically
-/// disconnecting an unhealthy MCP server.
+/// disconnecting an unhealthy MCP server. Failures to reach the server do not
+/// count, so that it can be used again after an outage.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 /// Scrubs configured secret env values, HTTP header values, and URL query /
@@ -127,7 +128,7 @@ impl ServerEntry {
             return McpServerStatus::Connecting;
         }
         if let Some(client) = &self.client {
-            return match client.closed_reason() {
+            return match client.closed_reason().or_else(|| client.stopped_reason()) {
                 Some(reason) => McpServerStatus::Error(scrub_server_secrets(&self.config, &reason)),
                 None => McpServerStatus::Connected {
                     tool_count: client.tools().len(),
@@ -484,6 +485,14 @@ impl McpManager {
             .collect()
     }
 
+    /// Returns `true` if this server is registered with exactly this definition,
+    /// credentials included. Lets callers skip a disruptive [`Self::upsert_server`]
+    /// without reading credentials back out of the manager.
+    #[must_use]
+    pub fn has_exact_config(&self, config: &McpServerConfig) -> bool {
+        self.inner.servers().iter().any(|s| s.config == *config)
+    }
+
     /// Status of one server.
     #[must_use]
     pub fn status(&self, server_id: &str) -> Option<McpServerStatus> {
@@ -538,6 +547,10 @@ impl McpManager {
                     entry.consecutive_failures = 0;
                     None
                 }
+                CallHealth::Unavailable(reason) => {
+                    tracing::debug!(server = %server_id, %reason, "mcp server unavailable");
+                    None
+                }
                 CallHealth::FatalFailure(reason) => {
                     entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
                     entry.last_error = Some(reason);
@@ -588,14 +601,8 @@ impl McpManager {
                 Ok(tools)
             }
             Err(err) => {
-                let health = match &err {
-                    McpError::Closed(_)
-                    | McpError::Unauthorized
-                    | McpError::UnsupportedVersion(_)
-                    | McpError::SessionExpired => CallHealth::FatalFailure(err.to_string()),
-                    _ => CallHealth::TransientFailure(err.to_string()),
-                };
-                self.record_health(server_id, health).await;
+                self.record_health(server_id, CallHealth::of_error(&err))
+                    .await;
                 Err(err)
             }
         }

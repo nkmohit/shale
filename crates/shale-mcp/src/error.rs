@@ -37,6 +37,11 @@ pub enum McpError {
     #[error("connection closed: {0}")]
     Closed(String),
 
+    /// A request was sent but its reply can no longer be received. The server
+    /// may still be processing it, so it must not be sent again.
+    #[error("response lost: {0}")]
+    ResponseLost(String),
+
     #[error("request timed out after {0:?}")]
     Timeout(std::time::Duration),
 
@@ -54,8 +59,16 @@ pub enum McpError {
     #[error("server rejected the protocol version; it supports: {}", supported.join(", "))]
     VersionRejected { supported: Vec<String> },
 
+    /// The server no longer knows the session, or its handshake was never
+    /// completed. The request was not carried out, so it may be sent again.
     #[error("MCP session expired")]
     SessionExpired,
+
+    /// The session expired and a new one could not be started, for example
+    /// during a server outage. The request was not carried out, and the next
+    /// one tries to start a session again.
+    #[error("the request was not carried out: could not start a new MCP session: {0}")]
+    SessionUnavailable(String),
 
     #[error("server requires authentication — add an Authorization header")]
     Unauthorized,
@@ -93,5 +106,159 @@ impl From<RpcErrorObject> for McpError {
     }
 }
 
+/// Whether repeating a failed attempt to reach a server can help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    /// It may go away by itself, so it is worth a limited number of attempts.
+    Temporary,
+    /// The answer stays the same until the user or the server's owner changes
+    /// something, so repeating the attempt only bothers the server.
+    Final,
+}
+
+impl FailureKind {
+    /// The one place that decides whether a background attempt is repeated. It
+    /// has no catch-all for errors, so a new variant has to be sorted here.
+    /// Which failed tool calls count toward disconnecting a server is a
+    /// different question, answered by `CallHealth::of_error`.
+    pub(crate) fn of_error(err: &McpError) -> Self {
+        match err {
+            // `Http` means that no connection could be made.
+            McpError::Http(_)
+            | McpError::Timeout(_)
+            | McpError::ResponseLost(_)
+            | McpError::SessionExpired
+            | McpError::SessionUnavailable(_) => Self::Temporary,
+            McpError::HttpStatus { status, .. } => Self::of_status(*status),
+            McpError::Unauthorized
+            | McpError::UnsupportedVersion(_)
+            | McpError::VersionRejected { .. }
+            | McpError::Rpc { .. }
+            | McpError::Protocol(_)
+            | McpError::Json(_)
+            | McpError::ResponseTooLarge(_)
+            | McpError::Closed(_)
+            | McpError::NotConnected(_)
+            | McpError::InvalidConfig(_)
+            | McpError::Spawn { .. }
+            | McpError::Io(_) => Self::Final,
+        }
+    }
+
+    /// Sorts an HTTP status that is not a success.
+    ///
+    /// `404` is temporary because proxies answer it while the server behind
+    /// them restarts. An address that moved for good looks the same, which is
+    /// why temporary failures are repeated only a limited number of times.
+    /// Redirects are final because they are never followed.
+    pub(crate) fn of_status(status: u16) -> Self {
+        match status {
+            501 | 505 => Self::Final,
+            404 | 408 | 409 | 425 | 429 | 500..=599 => Self::Temporary,
+            _ => Self::Final,
+        }
+    }
+}
+
+impl McpError {
+    /// Explains to the user why Shale stopped reconnecting and what to do.
+    pub(crate) fn stopped_message(&self) -> String {
+        let reason = match self {
+            // Without "the request was not carried out": there was no request
+            // that the user knows of.
+            Self::SessionUnavailable(reason) => {
+                format!("could not start a new MCP session: {reason}")
+            }
+            other => other.to_string(),
+        };
+        let advice = match self {
+            Self::Unauthorized | Self::HttpStatus { status: 403, .. } => {
+                "Check the server's credentials, then turn it off and on again"
+            }
+            Self::UnsupportedVersion(_) => {
+                "Update Shale or the server, then turn the server off and on again"
+            }
+            err if FailureKind::of_error(err) == FailureKind::Temporary => {
+                "The next tool call tries again, or turn the server off and on again. \
+                 If this persists, check its address"
+            }
+            _ => "Check the server's address and settings, then turn it off and on again",
+        };
+        format!("disconnected: {reason}. {advice}")
+    }
+}
+
 /// Result alias for `shale-mcp`.
 pub type McpResult<T> = Result<T, McpError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn every_status_code_is_final_or_temporary() {
+        let temporary = |status: u16| match status {
+            404 | 408 | 409 | 425 | 429 => true,
+            501 | 505 => false,
+            other => (500..600).contains(&other),
+        };
+        for status in 100..=999 {
+            let expected = if temporary(status) {
+                FailureKind::Temporary
+            } else {
+                FailureKind::Final
+            };
+            assert_eq!(FailureKind::of_status(status), expected, "{status}");
+            let err = McpError::HttpStatus {
+                status,
+                body: String::new(),
+            };
+            assert_eq!(FailureKind::of_error(&err), expected, "{status}");
+        }
+        for refusal in [301, 308, 400, 401, 403, 405, 410] {
+            assert_eq!(FailureKind::of_status(refusal), FailureKind::Final);
+        }
+    }
+
+    #[test]
+    fn every_error_is_final_or_temporary() {
+        use FailureKind::{Final, Temporary};
+        let text = || "x".to_owned();
+        let json = serde_json::from_str::<u8>("x").unwrap_err();
+        let table = [
+            (McpError::Http(text()), Temporary),
+            (McpError::Timeout(Duration::from_secs(1)), Temporary),
+            (McpError::ResponseLost(text()), Temporary),
+            (McpError::SessionExpired, Temporary),
+            (McpError::SessionUnavailable(text()), Temporary),
+            (McpError::Unauthorized, Final),
+            (McpError::UnsupportedVersion(text()), Final),
+            (McpError::VersionRejected { supported: vec![] }, Final),
+            (
+                McpError::Rpc {
+                    code: -32603,
+                    message: text(),
+                },
+                Final,
+            ),
+            (McpError::Protocol(text()), Final),
+            (McpError::Json(json), Final),
+            (McpError::ResponseTooLarge(1), Final),
+            (McpError::Closed(text()), Final),
+            (McpError::NotConnected(text()), Final),
+            (McpError::InvalidConfig(text()), Final),
+            (
+                McpError::Spawn {
+                    command: text(),
+                    message: text(),
+                },
+                Final,
+            ),
+            (McpError::Io(std::io::Error::other("x")), Final),
+        ];
+        for (err, expected) in table {
+            assert_eq!(FailureKind::of_error(&err), expected, "{err:?}");
+        }
+    }
+}
