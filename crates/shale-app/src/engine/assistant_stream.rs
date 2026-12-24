@@ -502,7 +502,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         };
 
         // Fixed here, so that later changes to the card or its price do not touch this reply.
-        assistant_msg.pricing = state.reply_pricing(&resolved_cfg, &model_id);
+        progress.set_run_pricing(
+            &mut assistant_msg,
+            state.reply_pricing(&resolved_cfg, &model_id),
+            provider_kind,
+            &model_id,
+        );
         let image_output =
             state.is_image_output_model(Some(resolved_cfg.id), provider_kind, &model_id);
         if image_output {
@@ -1291,7 +1296,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     RunUsage::of(&progress, &assistant_msg, total_usage, round as u64 + 1);
                 let status = chat_status_for_finish(round_finish.as_ref());
                 assistant_msg.status = status.clone();
-                assistant_msg.usage = progress.message_usage(total_usage);
+                progress.settle_usage(&mut assistant_msg, total_usage);
                 assistant_msg.latency = Some(latency);
 
                 if !save_finished_reply(
