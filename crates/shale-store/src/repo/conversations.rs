@@ -807,6 +807,35 @@ impl Store {
         })
     }
 
+    /// Records the model that a conversation continues with, and leaves its preset and parameters
+    /// as they are. Default parameters would hide that an imported chat has to stay local.
+    pub fn set_conversation_model(
+        &self,
+        id: ConversationId,
+        model: &ModelBinding,
+    ) -> StoreResult<()> {
+        let provider_kind = enum_to_string(&model.provider)?;
+        let endpoint_class = model.endpoint.as_ref().map(enum_to_string).transpose()?;
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations
+                 SET provider_id = ?2, provider_kind = ?3, model_id = ?4, endpoint_class = ?5,
+                     scanned_url = ?6, model_chosen = ?7
+                 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    model.provider_id.map(|p| p.to_string()),
+                    provider_kind,
+                    model.model_id,
+                    endpoint_class,
+                    model.scanned_url,
+                    model.chosen_by_user,
+                ],
+            )?;
+            expect_one(n, "conversation", id)
+        })
+    }
+
     /// Updates which leaf message is the active branch tip and remembers the
     /// path to it, so returning to this branch later restores the same leaf
     /// even after the tree is reloaded.

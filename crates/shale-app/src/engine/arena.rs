@@ -19,6 +19,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{omit_images_for_text_only_model, remove_tool_images};
+use super::conversations::emit_stored_conversation;
 use super::folder_setup::with_folder_setup;
 use super::image_metadata::clean_history_images;
 use super::images::{
@@ -1461,6 +1462,14 @@ async fn add_arena_branches(
     if messages.is_empty() && activate.is_none() {
         return;
     }
+    // A chat without a recorded model follows its last answer. The picked answer must not take
+    // that place: the user agreed to send this one run to a hosted model, not the chat.
+    let conversation = tree.conversation();
+    let followed_model = (activate.is_some()
+        && conversation.model_binding.is_none()
+        && conversation.preset_over_workspace().is_none())
+    .then(|| tree.bound_model())
+    .flatten();
     if let Err(err) = tree.insert_branches(messages.clone(), activate) {
         return report(err.to_string());
     }
@@ -1468,7 +1477,11 @@ async fn add_arena_branches(
     let active_leaf = activate.and(tree.conversation().active_leaf);
     let store = Arc::clone(&state.store);
     let to_store = messages.clone();
+    let records_model = followed_model.is_some();
     match tokio::task::spawn_blocking(move || {
+        if let Some(model) = &followed_model {
+            store.set_conversation_model(conversation_id, model)?;
+        }
         store.insert_arena_branches(conversation_id, &to_store, active_leaf)
     })
     .await
@@ -1487,6 +1500,9 @@ async fn add_arena_branches(
         messages,
         active_leaf,
     });
+    if records_model {
+        emit_stored_conversation(state, conversation_id).await;
+    }
     state
         .emit_conversation_summary_updated(conversation_id)
         .await;

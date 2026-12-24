@@ -1056,3 +1056,84 @@ async fn arena_asks_before_a_chat_that_ran_locally_reaches_a_hosted_column() {
     assert_eq!(server.requests().len(), 5);
     h.handle.shutdown();
 }
+
+/// A chat from an older version or an import follows its last answer. Taking a hosted answer over
+/// into such a chat must not count as choosing a hosted model for it.
+#[tokio::test]
+async fn picking_a_hosted_answer_keeps_a_chat_without_a_recorded_model_local() {
+    let server = RecordingServer::spawn().await;
+    let mut h = Harness::new(server.base_url.clone()).await;
+    let mut conversation = Conversation::new("From an import");
+    // Recording the model must leave the preset and the missing parameters as they are.
+    let imported_preset = shale_core::PresetId::new();
+    conversation.preset_id = Some(imported_preset);
+    let conversation_id = conversation.id;
+    let mut tree = ConversationTree::new(conversation);
+    let question = tree
+        .insert_message(Message::user(conversation_id, None, "question"))
+        .unwrap();
+    let leaf_id = tree
+        .insert_message(Message::assistant(
+            conversation_id,
+            Some(question),
+            ProviderKind::Ollama,
+            "llama",
+            "local answer",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    h.store.save_tree(&tree).unwrap();
+
+    let columns = [
+        (ProviderKind::Anthropic, "claude"),
+        (ProviderKind::OpenAi, "gpt"),
+    ]
+    .map(|(kind, model_id)| {
+        let mut column = shale_core::ArenaColumn::new(kind, model_id, ModelParams::default());
+        column.content = format!("answer from {model_id}");
+        column.status = MessageStatus::Complete;
+        column
+    });
+    let session = shale_core::ArenaSession::new("follow-up", columns.to_vec())
+        .unwrap()
+        .with_context(shale_core::ArenaContext {
+            conversation_id,
+            leaf_id,
+            user_message_id: MessageId::new(),
+            use_knowledge: false,
+        });
+    h.store.save_arena_session(&session).unwrap();
+    h.pick(session.id, 0);
+    let updated = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationUpdated { conversation } => Some(conversation),
+        _ => None,
+    })
+    .await;
+    assert_eq!(updated.active_leaf, session.columns[0].message_id);
+    let stored = h.store.get_conversation(conversation_id).unwrap();
+    assert_eq!(stored, updated);
+    let model = stored.model_binding.unwrap();
+    assert_eq!(
+        (model.provider, model.model_id.as_str()),
+        (ProviderKind::Ollama, "llama")
+    );
+    assert_eq!(stored.preset_id, Some(imported_preset));
+    assert_eq!(stored.model_params, None);
+
+    h.handle
+        .send(AppCommand::RetryArenaColumn {
+            window_id: WindowId::new(),
+            session_id: session.id,
+            column_index: 1,
+            target: ArenaTarget::new(ProviderKind::OpenAi, "gpt", ModelParams::default()),
+            may_leave_device: false,
+        })
+        .unwrap();
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ArenaLeavesDevice { columns, .. } => Some(assert_eq!(columns, [1])),
+        CoreEvent::ArenaColumnRestarted { .. } => panic!("the chat was sent without a question"),
+        _ => None,
+    })
+    .await;
+    h.handle.shutdown();
+}
