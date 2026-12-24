@@ -6015,7 +6015,7 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Emits a command that calls the active model on the open conversation, or holds it
+    /// Emits a command that calls a model on the open conversation, or holds it
     /// behind the over-budget banner until the user confirms.
     pub(crate) fn request_paid_command(
         &mut self,
@@ -6025,7 +6025,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_remote = !self.state.active_provider.is_local();
+        let is_remote = !self.state.billed_provider(&command).is_local();
         if !self.state.requires_over_budget_confirm(is_remote) {
             self.state.pending_paid_command = None;
             self.dispatch_paid_command(command, cx);

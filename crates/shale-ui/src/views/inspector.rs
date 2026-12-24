@@ -776,6 +776,7 @@ impl ShaleRootView {
                     .child(
                         Switch::new("inspector-send-tools-switch")
                             .small()
+                            .accessibility_label("Send tools to the model")
                             .checked(self.state.model_params.tools_enabled)
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.state.model_params.tools_enabled = *checked;

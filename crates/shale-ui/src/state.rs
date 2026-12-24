@@ -6265,9 +6265,31 @@ impl ShaleUiState {
             && self.monthly_spend_status() == SpendStatus::HardLimitReached
     }
 
+    /// The reply that a continue command extends. It is continued with its own model.
+    fn continued_reply(&self, command: &AppCommand) -> Option<&Message> {
+        let AppCommand::ContinueReply {
+            assistant_message_id,
+            ..
+        } = command
+        else {
+            return None;
+        };
+        self.active_tree.as_ref()?.get(*assistant_message_id)
+    }
+
+    /// Returns the provider that the engine will call for a conversation command.
+    pub(crate) fn billed_provider(&self, command: &AppCommand) -> ProviderKind {
+        self.continued_reply(command)
+            .and_then(|reply| reply.provider_id)
+            .unwrap_or(self.active_provider)
+    }
+
     /// Returns the model that the engine will call, and bill, for a conversation command.
-    fn billed_model_id<'a>(&self, command: &'a AppCommand) -> Option<&'a str> {
+    fn billed_model_id<'a>(&'a self, command: &'a AppCommand) -> Option<&'a str> {
         match command {
+            AppCommand::ContinueReply { .. } => self
+                .continued_reply(command)
+                .and_then(|reply| reply.model_id.as_deref()),
             AppCommand::RegenerateTitle {
                 provider, model_id, ..
             } => Some(self.auto_title_mode.title_model_id(*provider, model_id)),
@@ -6322,7 +6344,9 @@ impl ShaleUiState {
                 && pending.params == self.model_params
                 && pending.use_knowledge == self.uses_knowledge()
                 && pending.billed_model_id.as_deref() == self.billed_model_id(&pending.command)
-                && self.requires_over_budget_confirm(!pending.provider.is_local())
+                && self.requires_over_budget_confirm(
+                    !self.billed_provider(&pending.command).is_local(),
+                )
         })
     }
 

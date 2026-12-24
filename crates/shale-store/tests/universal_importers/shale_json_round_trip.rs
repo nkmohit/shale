@@ -406,7 +406,8 @@ fn huge_imported_token_counts_do_not_break_cost_summaries() {
         store.compute_cost_summary_since(since_start).unwrap(),
     ] {
         assert_eq!(summary.total_requests, 2);
-        assert_eq!(summary.total_usage.input_tokens, u64::MAX);
+        // The database holds at most `i64::MAX` for each request.
+        assert_eq!(summary.total_usage.input_tokens, 2 * i64::MAX as u64);
         assert_eq!(summary.total_usage.output_tokens, 14);
         assert!(summary.total_cost_usd.is_finite());
     }

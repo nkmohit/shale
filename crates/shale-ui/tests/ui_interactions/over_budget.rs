@@ -104,13 +104,11 @@ fn conversation_actions_hold_until_confirmed_and_then_replay(cx: &mut TestAppCon
                     PaidAction::RegenerateTitle,
                 ) => *conversation_id,
                 (
-                    AppCommand::SendMessage {
-                        conversation_id,
-                        content,
-                        ..
+                    AppCommand::ContinueReply {
+                        conversation_id, ..
                     },
                     PaidAction::Continue,
-                ) if content == "Continue" => *conversation_id,
+                ) => *conversation_id,
                 (other, _) => panic!("{action:?} replayed {other:?}"),
             };
             assert_eq!(replayed_id, conv_id);
@@ -350,6 +348,9 @@ fn local_provider_and_disabled_confirmation_are_never_held(cx: &mut TestAppConte
         });
         window.click(("msg-regen", 1_usize), cx);
         assert_eq!(drain(&commands).len(), 1);
+        // A reply is continued with its own model, which is not the local one.
+        window.click("msg-continue-1", cx);
+        assert!(drain(&commands).is_empty());
     })
     .unwrap();
 }
