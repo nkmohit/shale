@@ -1619,3 +1619,71 @@ fn global_search_says_when_results_are_incomplete_and_repeats_itself(cx: &mut Te
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn command_palette_shows_model_and_provider_changes_while_open(cx: &mut TestAppContext) {
+    let provider = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    let mut model = shale_core::builtin_model_catalog().remove(0);
+    model.provider_kind = ProviderKind::OpenAiCompatible;
+    model.id = "wyvern-1".into();
+    model.display_name = "Wyvern One".into();
+    let mut state = shale_ui::ShaleUiState::default();
+    state.providers = vec![provider.clone()];
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.open_command_palette(window, cx));
+        let input = view.read(cx).palette_input().clone();
+        input.update(cx, |s, cx| s.set_value("wyvern", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("palette-row-0").is_none());
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ModelsUpdated {
+                    provider_id: Some(provider.id),
+                    provider: ProviderKind::OpenAiCompatible,
+                    models: vec![model],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Model: Wyvern One"),
+            "a model that arrives while the palette is open must be listed"
+        );
+
+        // The provider name is part of the search text.
+        input.update(cx, |s, cx| s.set_value("basilisk", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("palette-row-0").is_none());
+        let mut renamed = provider;
+        renamed.display_name = "Basilisk Gateway".into();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ProvidersUpdated {
+                    providers: vec![renamed],
+                    configured_keys: Default::default(),
+                    configured_provider_ids: Default::default(),
+                    session_only_provider_ids: vec![],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette-row-0").is_some(),
+            "a renamed provider must be found while the palette is open"
+        );
+
+        // Direct changes through `state_mut` count too.
+        view.update(cx, |v, _| v.state_mut().providers.clear());
+        window.render_frame(cx);
+        assert!(window.try_find("palette-row-0").is_none());
+    })
+    .expect("update window");
+}

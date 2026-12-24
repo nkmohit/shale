@@ -16,10 +16,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, Axis, ClipboardItem, Context, Display, Div, ElementId, Entity, FontWeight, HighlightStyle,
-    Hsla, InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder,
-    ScrollHandle, SharedString, StyleRefinement, Styled as _, StyledText, Window, canvas, div,
-    point, prelude::*, px,
+    App, Axis, ClipboardItem, Context, Display, Div, ElementId, Entity, FocusHandle, FontWeight,
+    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, Overflow, ParentElement as _,
+    PathBuilder, ScrollHandle, SharedString, StyleRefinement, Styled as _, StyledText, Window,
+    canvas, div, point, prelude::*, px,
 };
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
@@ -317,6 +317,7 @@ struct ToolCardOutput {
 struct ReasoningRowData {
     tok_hint: String,
     open: bool,
+    /// Empty while the disclosure is closed.
     text: SharedString,
     find_matches: Vec<(usize, Range<usize>)>,
     active_find_ix: usize,
@@ -332,9 +333,59 @@ fn render_message_row(
     let mono = cx.theme().mono_font_family.clone();
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
 
-    // Build all elements that only need `&App` while borrowing `&Message` directly from the
-    // active tree via `ActivePathCache`, avoiding per-frame path rebuilds, sibling `Vec`
-    // allocations, `Message` clones, and `HashSet` clones.
+    // Create the focus handles first: they need `&mut App`, and the row borrows its message
+    // from the view until it is built. Nothing below this point may need `&mut App`.
+    let (has_reasoning, citations, calls_with_output) = {
+        let state = &view.read(cx).state;
+        let Some(msg) = state
+            .active_path_node(ix)
+            .and_then(|node| state.active_tree.as_ref()?.get(node.message_id))
+        else {
+            return div().into_any_element();
+        };
+        (
+            msg.reasoning.is_some(),
+            state
+                .citations_for_message(msg)
+                .iter()
+                .map(|cite| (cite.index, cite.url.is_some()))
+                .collect::<Vec<_>>(),
+            msg.tool_calls
+                .iter()
+                .map(|call| call.output.is_some())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let reasoning_focus =
+        has_reasoning.then(|| keyed_focus_handle(("focus-reasoning-toggle", ix), window, cx));
+    let sources_focus = (!citations.is_empty())
+        .then(|| keyed_focus_handle(("focus-sources-toggle", ix), window, cx));
+    // The pill of each citation, and the link of each one that has a page.
+    let citation_focuses: Vec<(FocusHandle, Option<FocusHandle>)> = citations
+        .into_iter()
+        .enumerate()
+        .map(|(c_ix, (cite_idx, has_url))| {
+            let first_id = ix * CITATION_IDS_PER_ROW;
+            let pill = keyed_focus_handle(("focus-citation-pill", first_id + cite_idx), window, cx);
+            let link = has_url
+                .then(|| keyed_focus_handle(("focus-citation-link", first_id + c_ix), window, cx));
+            (pill, link)
+        })
+        .collect();
+    // One entry per tool call, so that the index of a call is also the index of its handle.
+    let output_focuses: Vec<Option<FocusHandle>> = calls_with_output
+        .into_iter()
+        .enumerate()
+        .map(|(tc_idx, has_output)| {
+            has_output
+                .then(|| keyed_focus_handle(("focus-mcp-out-toggle", ix * 16 + tc_idx), window, cx))
+        })
+        .collect();
+    let cx: &App = cx;
+
+    // Build the row while borrowing `&Message` directly from the active tree via
+    // `ActivePathCache`, avoiding per-frame path rebuilds, sibling `Vec` allocations, and
+    // clones of the `Message`, its tool calls (with their whole output), and its citations.
     let (
         conv_id,
         msg_id,
@@ -1213,7 +1264,7 @@ fn render_message_row(
             .when_some(branch_switcher, |this, sw| this.child(sw))
             .child(secondary_strip);
 
-        // Extract only optional sub-blocks that require `&mut App` (focus handles / tool cards).
+        // Optional sub-blocks, borrowed because their text can be hundreds of KiB.
         let reasoning_info = msg.reasoning.as_ref().map(|reasoning| {
             let open = root.state.expanded_reasoning.contains(&msg_id);
             let tok_hint = msg
@@ -1307,9 +1358,9 @@ fn render_message_row(
     };
 
     // Optional collapsible reasoning disclosure
-    let reasoning_block = reasoning_info.map(|info| {
+    let reasoning_row = reasoning_info.zip(reasoning_focus);
+    let reasoning_block = reasoning_row.map(|(info, reasoning_focus)| {
         let view_toggle = view.clone();
-        let reasoning_focus = keyed_focus_handle(("focus-reasoning-toggle", ix), window, cx);
         v_flex()
             .w_full()
             .gap(px(6.))
@@ -1392,10 +1443,10 @@ fn render_message_row(
     });
 
     // Clickable `[1]` citation pills + collapsible `Sources (N)` drawer
-    let sources_block = citations_info.map(|(citations, sources_open)| {
+    let sources_row = citations_info.zip(sources_focus);
+    let sources_block = sources_row.map(|((citations, sources_open), sources_focus)| {
         let count = citations.len();
         let view_toggle = view.clone();
-        let sources_focus = keyed_focus_handle(("focus-sources-toggle", ix), window, cx);
         let mut pill_row = h_flex().gap(px(6.)).items_center().flex_wrap();
         pill_row = pill_row.child(
             div()
@@ -1471,7 +1522,7 @@ fn render_message_row(
                 ),
         );
 
-        for cite in &citations {
+        for (cite, (cite_focus, _)) in citations.iter().zip(&citation_focuses) {
             let cite_idx = cite.index;
             let mut cite_label = format!(
                 "Citation [{cite_idx}] {}, {}",
@@ -1482,11 +1533,6 @@ fn render_message_row(
                 cite_label = format!("{cite_label}. {notice}");
             }
             let view_pill = view.clone();
-            let cite_focus = keyed_focus_handle(
-                ("focus-citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx),
-                window,
-                cx,
-            );
             pill_row = pill_row.child(
                 div()
                     .id(if ix == 1 && cite_idx == 1 {
@@ -1496,7 +1542,7 @@ fn render_message_row(
                     })
                     .test_support()
                     .aria_label(cite_label)
-                    .track_focus(&cite_focus)
+                    .track_focus(cite_focus)
                     .tab_index(0)
                     .tab_stop(true)
                     .cursor_pointer()
@@ -1558,7 +1604,8 @@ fn render_message_row(
                 .border_1()
                 .border_color(p.border)
                 .overflow_hidden();
-            for (c_ix, cite) in citations.iter().enumerate() {
+            let rows = citations.iter().zip(&citation_focuses);
+            for (c_ix, (cite, (_, link_focus))) in rows.enumerate() {
                 list = list.child(
                     v_flex()
                         .px(px(12.))
@@ -1613,40 +1660,39 @@ fn render_message_row(
                                     .child(notice),
                             )
                         })
-                        .when_some(cite.url.clone(), |row, url| {
-                            let link_focus = keyed_focus_handle(
-                                ("focus-citation-link", ix * CITATION_IDS_PER_ROW + c_ix),
-                                window,
-                                cx,
-                            );
-                            row.child(
-                                div()
-                                    .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
-                                    .test_support()
-                                    .aria_label(format!("Open {url}"))
-                                    .track_focus(&link_focus)
-                                    .tab_index(0)
-                                    .tab_stop(true)
-                                    .cursor_pointer()
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(gpui_kit::transparent_black())
-                                    .text_size(px(11.5))
-                                    .font_family(mono.clone())
-                                    .text_color(p.primary)
-                                    .truncate()
-                                    .shale_focus_ring(p)
-                                    .child(url.clone())
-                                    .on_click(move |_, _, cx| {
-                                        // Citation URLs come from search services and
-                                        // providers, so never hand other schemes to the OS.
-                                        if url.starts_with("https://") || url.starts_with("http://")
-                                        {
-                                            cx.open_url(&url);
-                                        }
-                                    }),
-                            )
-                        })
+                        .when_some(
+                            cite.url.clone().zip(link_focus.as_ref()),
+                            |row, (url, link_focus)| {
+                                row.child(
+                                    div()
+                                        .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
+                                        .test_support()
+                                        .aria_label(format!("Open {url}"))
+                                        .track_focus(link_focus)
+                                        .tab_index(0)
+                                        .tab_stop(true)
+                                        .cursor_pointer()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(gpui_kit::transparent_black())
+                                        .text_size(px(11.5))
+                                        .font_family(mono.clone())
+                                        .text_color(p.primary)
+                                        .truncate()
+                                        .shale_focus_ring(p)
+                                        .child(url.clone())
+                                        .on_click(move |_, _, cx| {
+                                            // Citation URLs come from search services and
+                                            // providers, so never hand other schemes to the OS.
+                                            if url.starts_with("https://")
+                                                || url.starts_with("http://")
+                                            {
+                                                cx.open_url(&url);
+                                            }
+                                        }),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -1666,7 +1712,14 @@ fn render_message_row(
     let mut tool_cards = v_flex().w_full().gap(px(10.));
     for (tc_idx, card) in tool_cards_data.into_iter().enumerate() {
         tool_cards = tool_cards.child(render_tool_call_card(
-            view, conv_id, msg_id, ix, tc_idx, card, window, cx,
+            view,
+            conv_id,
+            msg_id,
+            ix,
+            tc_idx,
+            card,
+            output_focuses[tc_idx].as_ref(),
+            cx,
         ));
     }
 
@@ -1790,8 +1843,9 @@ fn render_tool_call_card(
     row_ix: usize,
     tc_idx: usize,
     card: ToolCardData,
-    window: &mut Window,
-    cx: &mut App,
+    // Set exactly when the call has an output.
+    out_toggle_focus: Option<&FocusHandle>,
+    cx: &App,
 ) -> impl IntoElement {
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
@@ -1807,6 +1861,7 @@ fn render_tool_call_card(
         is_primary_pending,
         always_allow,
     } = card;
+    let output_row = output.zip(out_toggle_focus);
     let is_pending = approval == ToolApprovalState::Pending;
 
     let state_tag = match &approval {
@@ -2184,14 +2239,12 @@ fn render_tool_call_card(
                     ),
             )
         })
-        .when_some(output, |this, output| {
+        .when_some(output_row, |this, (output, out_toggle_focus)| {
             let duration_label = output
                 .duration_ms
                 .map(|ms| format!("Output · {ms}ms"))
                 .unwrap_or_else(|| "Output".into());
             let is_err = output.is_error;
-            let out_toggle_focus =
-                keyed_focus_handle(("focus-mcp-out-toggle", row_ix * 16 + tc_idx), window, cx);
             let expanded_preview = output.expanded_preview;
             let output_open = expanded_preview.is_some();
             let view_copy_output = view.clone();
@@ -2205,7 +2258,7 @@ fn render_tool_call_card(
                             .id(("mcp-out-toggle", row_ix * 16 + tc_idx))
                             .test_support()
                             .aria_label(duration_label.clone())
-                            .track_focus(&out_toggle_focus)
+                            .track_focus(out_toggle_focus)
                             .tab_index(0)
                             .tab_stop(true)
                             .cursor_pointer()

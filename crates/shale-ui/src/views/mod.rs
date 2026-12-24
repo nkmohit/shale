@@ -200,6 +200,9 @@ pub struct ShaleRootView {
     pub(crate) arena_composer_input: Option<Entity<TextareaState>>,
     pub(crate) quick_ask_input: Option<Entity<InputState>>,
     pub(crate) palette_input: Option<Entity<InputState>>,
+    /// Model rows of the Command Palette, built on first use after it opens. Dropped when it
+    /// opens or closes, when the models or providers change, and by [`Self::state_mut`].
+    palette_model_rows: std::cell::OnceCell<Vec<overlays::PaletteModelRow>>,
     pub(crate) model_picker_input: Option<Entity<InputState>>,
     pub(crate) global_search_input: Option<Entity<InputState>>,
     pub(crate) in_chat_find_input: Option<Entity<InputState>>,
@@ -651,6 +654,7 @@ impl ShaleRootView {
             arena_composer_input: None,
             quick_ask_input: None,
             palette_input: None,
+            palette_model_rows: Default::default(),
             model_picker_input: None,
             global_search_input: None,
             in_chat_find_input: None,
@@ -768,6 +772,12 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            event,
+            CoreEvent::ModelsUpdated { .. } | CoreEvent::ProvidersUpdated { .. }
+        ) {
+            self.palette_model_rows.take();
+        }
         if let Some(saving) = self.standalone_save {
             match &event {
                 // Emitted after the write, so closing the only window (which quits the app)
@@ -4545,6 +4555,7 @@ impl ShaleRootView {
         self.state.command_palette_query.clear();
         self.state.command_palette_selected = 0;
         self.state.command_palette_no_match_feedback = false;
+        self.palette_model_rows.take();
         let palette_input = self.ensure_palette_input(window, cx);
         palette_input.update(cx, |input, cx| {
             if !input.value().is_empty() {
@@ -4558,6 +4569,7 @@ impl ShaleRootView {
     /// Closes the Command Palette overlay and clears its query, selection, and feedback state.
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.command_palette_open = false;
+        self.palette_model_rows.take();
         self.state.command_palette_query.clear();
         self.state.command_palette_selected = 0;
         self.state.command_palette_no_match_feedback = false;
@@ -5817,6 +5829,7 @@ impl ShaleRootView {
 
     /// Returns a mutable reference to the current [`ShaleUiState`].
     pub fn state_mut(&mut self) -> &mut ShaleUiState {
+        self.palette_model_rows.take();
         &mut self.state
     }
 

@@ -172,4 +172,7 @@ cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox
 
 # 5. Measure native-window keystroke-to-present & 10k-thread scroll presentation latency
 cargo run --release -p shale-bench -- native-latency --messages 10000 --per-chat 10000 --out-json native_latency.json --out-md native_latency.md
+
+# 6. Count the heap allocations of one frame (long tool outputs, open palette with 1,000 models)
+cargo test -p shale-bench --test render_allocations -- --nocapture
 ```
