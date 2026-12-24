@@ -234,9 +234,10 @@ pub(super) async fn handle_save_provider_config(
         let kept_key = secrets
             .persist_session_change(&config.keychain_account)
             .map(|()| {
-                secrets
-                    .is_session_only(&config.keychain_account)
-                    .then(|| SessionOnly::cause(secrets.as_ref()).notice())
+                SessionOnly::check(secrets.as_ref(), || {
+                    secrets.is_session_only(&config.keychain_account)
+                })
+                .map(SessionOnly::notice)
             });
         Ok::<_, shale_store::StoreError>((kept_key, changed_server))
     })
@@ -297,9 +298,9 @@ pub(super) async fn handle_save_api_key(
         drop(saving);
         stored?;
         // Decided once, here: the backend can change before a window shows the notice.
-        let session_only = secrets
-            .is_session_only(&resolved_account)
-            .then(|| SessionOnly::cause(secrets.as_ref()));
+        let session_only = SessionOnly::check(secrets.as_ref(), || {
+            secrets.is_session_only(&resolved_account)
+        });
         Ok::<_, shale_core::CoreError>((label, session_only))
     })
     .await

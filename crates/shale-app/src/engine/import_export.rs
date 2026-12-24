@@ -768,9 +768,10 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
 
         let source_app = imported.source.display_name().to_owned();
         let stored = store_external_config(&store, secrets.as_ref(), imported);
-        let session_only = stored
-            .has_session_only_secrets(&store, secrets.as_ref())
-            .then(|| SessionOnly::cause(secrets.as_ref()).notice());
+        let session_only = SessionOnly::check(secrets.as_ref(), || {
+            stored.has_session_only_secrets(&store, secrets.as_ref())
+        })
+        .map(SessionOnly::notice);
         Ok::<_, shale_store::StoreError>((source_app, stored, session_only))
     })
     .await;

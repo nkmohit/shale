@@ -8,6 +8,7 @@ on:
     paths:
       - "fuzz/**"
       - "crates/shale-core/**"
+      - "crates/shale-net/**"
       - "crates/shale-store/**"
       - "crates/shale-providers/**"
       - "crates/shale-mcp/**"

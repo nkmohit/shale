@@ -25,7 +25,19 @@ pub(super) enum SessionOnly {
 }
 
 impl SessionOnly {
-    pub(super) fn cause(secrets: &dyn SecretStore) -> Self {
+    /// Returns the cause if `is_session_only` finds a secret held in memory only.
+    ///
+    /// The cause is read first, because the store can move to the keychain between the
+    /// two calls. The secret is then saved, and there is nothing to report.
+    pub(super) fn check(
+        secrets: &dyn SecretStore,
+        is_session_only: impl FnOnce() -> bool,
+    ) -> Option<Self> {
+        let cause = Self::cause(secrets);
+        is_session_only().then_some(cause)
+    }
+
+    fn cause(secrets: &dyn SecretStore) -> Self {
         // A transaction is offered only while the keychain is not in use.
         if secrets.begin_transaction().is_some() {
             Self::KeychainUnavailable
