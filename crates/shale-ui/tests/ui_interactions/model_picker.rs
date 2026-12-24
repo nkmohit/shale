@@ -117,7 +117,7 @@ fn model_picker_builds_the_catalog_once_and_draws_only_visible_rows(cx: &mut Tes
         assert!(drawn_options(window).len() <= MOST_ROWS_DRAWN);
         assert_eq!(
             window.find(option_id(0)).label(),
-            Some("Model 4900 · OpenRouter · Configured")
+            Some("Model 4900 · OpenRouter · Configured · Vision")
         );
         assert_eq!(
             window.find("model-picker-group-0").label(),
@@ -294,7 +294,7 @@ fn model_picker_rows_reach_the_accessibility_tree(cx: &mut TestAppContext) {
         assert_eq!(
             options[0],
             (
-                "Model 0000 · OpenRouter · Configured".to_owned(),
+                "Model 0000 · OpenRouter · Configured · Vision".to_owned(),
                 1,
                 total,
                 true
@@ -335,7 +335,6 @@ fn model_picker_marks_the_nearest_model_when_the_marked_one_disappears(cx: &mut 
             window.render_frame(cx);
             assert!(window.try_find(option_id(removed)).is_none());
 
-            let model_before = view.read(cx).state().active_model_id.clone();
             view.update(cx, |view, cx| {
                 // The model above is one row away, the next one below is ten.
                 let left =
@@ -343,6 +342,8 @@ fn model_picker_marks_the_nearest_model_when_the_marked_one_disappears(cx: &mut 
                 let event = models_updated(view.state(), left);
                 view.apply_core_event(event, window, cx);
             });
+            // The event itself may let a ready model stand in for the untouched default.
+            let model_before = view.read(cx).state().active_model_id.clone();
             // The new mark was not on screen yet. GPUI draws it before it handles the key, but
             // the user has not seen that frame.
             window.press("enter", cx);
