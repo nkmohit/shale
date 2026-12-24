@@ -1656,3 +1656,69 @@ fn sibling_counter_marks_reply_generating_on_another_branch(cx: &mut TestAppCont
             if *conversation_id == conv_id && *message_id == Some(live_id)
     )));
 }
+
+#[gpui_kit::test]
+fn unsaved_reply_is_marked_until_saved_and_failed_turn_shows_its_usage_703_710(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    let conv = Conversation::new("Unsaved Reply");
+    let conversation_id = conv.id;
+    let user = Message::user(conversation_id, None, "Question");
+    let reply = Message::assistant(
+        conversation_id,
+        Some(user.id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4o",
+        "Kept **answer**",
+        MessageStatus::Streaming,
+    );
+    let message_id = reply.id;
+    state.active_tree =
+        Some(ConversationTree::from_messages(conv, vec![user, reply]).expect("valid tree"));
+    let (handle, view, _cmds) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let usage = TokenUsage {
+            input_tokens: 300,
+            output_tokens: 30,
+            ..TokenUsage::default()
+        };
+        let save_state = |saved| CoreEvent::ReplySaveStateChanged {
+            conversation_id,
+            message_id,
+            saved,
+        };
+        view.update(cx, |v, cx| {
+            let failed = CoreEvent::StreamError {
+                conversation_id,
+                message_id,
+                error: "overloaded".into(),
+                usage: Some(usage),
+            };
+            v.apply_core_event(failed, window, cx);
+            v.apply_core_event(save_state(false), window, cx);
+        });
+        window.render_frame(cx);
+        let (session_usage, _) = view.read(cx).state().active_path_usage_and_cost();
+        assert_eq!(session_usage, usage);
+
+        let label = window
+            .find(("msg-unsaved", 1_usize))
+            .label()
+            .expect("banner label")
+            .to_owned();
+        assert!(label.starts_with("Not saved."), "{label}");
+        window.click(("msg-unsaved-copy", 1_usize), cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Kept **answer**".to_owned())
+        );
+
+        view.update(cx, |v, cx| v.apply_core_event(save_state(true), window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find(("msg-unsaved", 1_usize)).is_none());
+    })
+    .unwrap();
+}

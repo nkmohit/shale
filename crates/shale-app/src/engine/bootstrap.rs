@@ -54,6 +54,9 @@ pub(super) async fn shutdown_engine(state: &Arc<EngineState>) {
         }
         reg.last_terminal.clear();
     }
+    // Last chance for finished replies that could not be saved before, so it comes before the
+    // slower teardown steps below.
+    state.save_unsaved_replies(true).await;
     if let Ok(mut arenas) = state.active_arenas.lock() {
         for (_, run) in arenas.drain() {
             run.cancel.cancel();

@@ -352,7 +352,10 @@ impl EngineState {
         &self,
         conversation_id: ConversationId,
     ) -> shale_store::StoreResult<ConversationTree> {
-        let tree = self.store.load_tree(conversation_id)?;
+        let mut tree = self.store.load_tree(conversation_id)?;
+        if let Ok(reg) = self.streams.lock() {
+            reg.overlay_unsaved(conversation_id, &mut tree);
+        }
         #[cfg(test)]
         self.run_after_tree_load_hook();
         Ok(tree)

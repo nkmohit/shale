@@ -211,6 +211,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         saved_always_allow: Mutex::new(Vec::new()),
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
+        reported_semantic_fallback: Mutex::new(None),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),

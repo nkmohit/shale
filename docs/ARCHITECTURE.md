@@ -69,7 +69,7 @@ flowchart LR
 
 ### Command & Event Lifecycle
 
-- **Chat streaming**: `AppCommand::SendMessage` persists the user turn in `shale-store`, emits `CoreEvent::MessageAdded`, opens a provider stream on Tokio, coalesces token deltas into `CoreEvent::StreamDelta`, periodically checkpoints assistant content, and finishes with `CoreEvent::StreamFinished` (carrying `TokenUsage`, `ResponseLatency`, and final `MessageStatus`) or `CoreEvent::StreamError`.
+- **Chat streaming**: `AppCommand::SendMessage` persists the user turn in `shale-store`, emits `CoreEvent::MessageAdded`, opens a provider stream on Tokio, coalesces token deltas into `CoreEvent::StreamDelta`, periodically checkpoints assistant content, and finishes with `CoreEvent::StreamFinished` (carrying `TokenUsage`, `ResponseLatency`, and final `MessageStatus`) or `CoreEvent::StreamError`. If SQLite refuses the final write (full disk, read-only volume), the engine keeps the reply in memory, reports `CoreEvent::ReplySaveStateChanged`, and tries again with growing pauses and once more at shutdown.
 - **Multi-model Arena**: `AppCommand::RunArena` fans out up to `MAX_ARENA_COLUMNS` (4) concurrent provider streams under one `ArenaSession`, streaming independent `CoreEvent::ArenaDelta` and `CoreEvent::ArenaColumnFinished` events per column until the user records a winner (`AppCommand::PickArenaWinner`).
 - **Tool execution**: When a model stream concludes with tool calls, the engine creates `ToolCallRecord` entries in `ToolApprovalState::Pending`, emits `CoreEvent::ToolApprovalRequested`, and suspends the tool turn on a oneshot channel until the UI sends `AppCommand::ApproveToolCall` or `AppCommand::DenyToolCall`.
 

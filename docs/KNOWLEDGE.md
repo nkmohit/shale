@@ -37,12 +37,13 @@ Shale wires the Local Folder Knowledge Base end-to-end across Settings, the righ
    - Open Settings (`⌘,` / `Ctrl+,`) and select **Data**.
    - In the **Local Knowledge Base (RAG)** card, paste a local directory path and click **Add folder** (or press `Enter`) to register and incrementally index it (`AppCommand::AddKnowledgeFolder`).
    - Use the card's **RAG** switch to toggle retrieval globally (persisted across restarts), or use per-folder **Reindex** (`AppCommand::ReindexKnowledgeFolder`), enable/disable switch (`AppCommand::ToggleKnowledgeFolder`), and **Remove** (`AppCommand::RemoveKnowledgeFolder`) controls.
-   - To enable **Semantic Embeddings (Optional)**, toggle **Semantic** inside the card, enter an Ollama or OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`) and model name (for example `nomic-embed-text`), optionally click **Test embeddings** to check them (it reports the vector dimensions or the error), click **Save**, and **Reindex** existing folders so semantic vectors are populated. If the endpoint is disabled or unreachable, Shale transparently falls back to built-in lexical BM25 + feature-hashed retrieval.
+   - To enable **Semantic Embeddings (Optional)**, toggle **Semantic** inside the card, enter an Ollama or OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`) and model name (for example `nomic-embed-text`), optionally click **Test embeddings** to check them (it reports the vector dimensions or the error), click **Save**, and **Reindex** existing folders so semantic vectors are populated. If the endpoint is disabled or unreachable, Shale warns once and falls back to built-in lexical BM25 + feature-hashed retrieval.
 2. **Per-Session Controls (Inspector & Composer)**:
    - **Right Inspector (`⌘I` / `Ctrl+I`)**: Once at least one folder is registered, the **LOCAL KNOWLEDGE** section displays indexed file counts along with per-folder **Reindex**, **Remove**, and enable/disable toggles.
    - **Chat Composer**: Clickable folder pills toggle individual folders on or off, and the **Knowledge RAG** toggle button switches RAG retrieval for outgoing messages.
 3. **Inline `[1]` Citations in Chat**:
    - When RAG is enabled and at least one folder is enabled, sending a prompt automatically queries SQLite via `Store::query_knowledge_with_semantic_vector` (falling back to lexical retrieval if semantic embeddings are disabled or fail), injects `format_cited_context`, and attaches expandable `[1]` Sources drawers to the assistant message (`CoreEvent::KnowledgeCitationsLoaded`).
+   - If the knowledge base itself cannot be searched, the reply is sent without passages and a "Local Knowledge Unavailable" warning says so.
 
 ---
 
@@ -146,7 +147,7 @@ For paraphrased queries that share no surface tokens with target passages (such 
 - **Compatible servers**: Ollama (`http://127.0.0.1:11434/v1` with e.g. `nomic-embed-text` or `mxbai-embed-large`), LM Studio (`http://127.0.0.1:1234/v1`), vLLM, OpenAI (`https://api.openai.com/v1` with `text-embedding-3-small`), or any OpenAI-compatible `/v1/embeddings` server.
 - **Endpoint URL**: A bare server root (`http://127.0.0.1:11434`) resolves to `/v1/embeddings`, and so does an Ollama or LM Studio URL on its default port without `/v1`. If that answers 404, Shale tries `{base}/embeddings` and remembers it if it works, so servers that serve `/embeddings` at their root (Infinity) also work. Other base URLs get `/embeddings` appended, and a full `/embeddings` URL is used as is. The native `/api` of Ollama and LM Studio is rejected on their default ports because its schema is not OpenAI-compatible; elsewhere `/api` is accepted (Open WebUI).
 - **Storage (`semantic_vector_blob` + `semantic_model`)**: Vectors are L2-normalized and stored as little-endian `f32` BLOBs alongside the model identifier (`encode_semantic_vector`). Queries only compare semantic vectors produced by the same `semantic_model` and dimensionality (`cosine_similarity_f32_le`).
-- **Automatic lexical fallback**: If the endpoint is disabled, misconfigured, returns an error, or no chunks have matching semantic vectors for the active model, Shale logs a warning and falls back cleanly to `KnowledgeRetrievalMode::LexicalHybrid` (FTS5 BM25 + 256-dim lexical feature-hashed vectors).
+- **Automatic lexical fallback**: If the endpoint is disabled, misconfigured, returns an error, or no chunks have matching semantic vectors for the active model, Shale falls back cleanly to `KnowledgeRetrievalMode::LexicalHybrid` (FTS5 BM25 + 256-dim lexical feature-hashed vectors). A misconfigured or failing endpoint is also reported once as a notification.
 
 ---
 

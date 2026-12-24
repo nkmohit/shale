@@ -26,7 +26,10 @@ mod streaming;
 mod titles;
 mod tree_cache;
 mod turns;
+mod unsaved_replies;
 
+#[cfg(test)]
+mod lost_results_tests;
 #[cfg(test)]
 mod tests;
 
@@ -420,6 +423,8 @@ struct EngineState {
     saved_always_allow: Mutex<Vec<String>>,
     preferences: Mutex<AppPreferences>,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
+    /// The last warning that semantic retrieval fell back to keyword search.
+    reported_semantic_fallback: Mutex<Option<String>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
@@ -504,6 +509,7 @@ impl ShaleEngine {
             saved_always_allow: Mutex::new(Vec::new()),
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
+            reported_semantic_fallback: Mutex::new(None),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),

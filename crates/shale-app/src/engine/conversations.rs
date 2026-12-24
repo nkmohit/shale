@@ -147,6 +147,7 @@ pub(super) async fn handle_delete_conversation(
     {
         Ok(Ok((_deleted, removed_usage))) => {
             state.invalidate_cached_tree(conversation_id);
+            state.forget_unsaved_replies(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
             state.remove_incremental_cost(&removed_usage).await;
         }

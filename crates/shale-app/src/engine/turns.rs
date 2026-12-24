@@ -12,6 +12,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
+use super::unsaved_replies::save_finished_reply;
 use super::*;
 
 pub(super) struct SendMessageParams {
@@ -472,29 +473,8 @@ pub(super) async fn finalize_cancelled(
     assistant_msg.usage = resolved_usage;
     assistant_msg.latency = latency;
 
-    {
-        let _persist_guard = persist_lock.lock().await;
-        if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
-        {
-            return;
-        }
-        let store = Arc::clone(&state.store);
-        let snap = assistant_msg.clone();
-        match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(shale_store::StoreError::NotFound { .. }))
-                if suppress_events.load(Ordering::SeqCst)
-                    || state.is_conversation_deleted(conversation_id) =>
-            {
-                return;
-            }
-            Ok(Err(err)) => {
-                state.report_persistence_error("Failed to persist cancelled message", err);
-            }
-            Err(err) => {
-                state.report_persistence_error("Cancelled message persistence task failed", err);
-            }
-        }
+    if !save_finished_reply(state, assistant_msg, suppress_events, persist_lock).await {
+        return;
     }
 
     let emitted = state.finalize_stream_and_emit(
@@ -516,8 +496,11 @@ pub(super) async fn finalize_cancelled(
             .emit_conversation_summary_updated(conversation_id)
             .await;
     }
+    state.retry_unsaved_reply(message_id);
 }
 
+/// Finishes a failed turn. The caller sets `assistant_msg.usage` to what the provider already
+/// reported, such as earlier tool rounds, and this function counts its cost.
 pub(super) async fn persist_and_emit_stream_error(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
@@ -532,32 +515,11 @@ pub(super) async fn persist_and_emit_stream_error(
     }
 
     assistant_msg.status = MessageStatus::Error(error.clone());
-    {
-        let _persist_guard = persist_lock.lock().await;
-        if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
-        {
-            return false;
-        }
-        let store = Arc::clone(&state.store);
-        let snap = assistant_msg.clone();
-        match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(shale_store::StoreError::NotFound { .. }))
-                if suppress_events.load(Ordering::SeqCst)
-                    || state.is_conversation_deleted(conversation_id) =>
-            {
-                return false;
-            }
-            Ok(Err(err)) => {
-                state.report_persistence_error("Failed to persist stream error state", err);
-            }
-            Err(err) => {
-                state.report_persistence_error("Stream error persistence task failed", err);
-            }
-        }
+    if !save_finished_reply(state, assistant_msg, suppress_events, persist_lock).await {
+        return false;
     }
 
-    state.finalize_stream_and_emit(
+    let emitted = state.finalize_stream_and_emit(
         conversation_id,
         message_id,
         suppress_events,
@@ -566,8 +528,14 @@ pub(super) async fn persist_and_emit_stream_error(
             conversation_id,
             message_id,
             error,
+            usage: assistant_msg.usage,
         },
-    )
+    );
+    if emitted {
+        state.record_message_cost(assistant_msg).await;
+    }
+    state.retry_unsaved_reply(message_id);
+    emitted
 }
 
 pub(super) fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {

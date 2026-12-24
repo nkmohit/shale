@@ -24,6 +24,7 @@ use super::mcp::{
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
 use super::turns::{combine_usage, finalize_cancelled, persist_and_emit_stream_error};
+use super::unsaved_replies::save_finished_reply;
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
 pub(super) struct AssistantStreamParams {
@@ -328,6 +329,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         )
                         .await;
                     } else {
+                        // Earlier tool rounds of this turn were already billed.
+                        assistant_msg.usage = total_usage;
                         persist_and_emit_stream_error(
                             &state,
                             &mut assistant_msg,
@@ -475,6 +478,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             )
                             .await;
                         } else {
+                            assistant_msg.usage = combine_usage(total_usage, round_usage);
                             persist_and_emit_stream_error(
                                 &state,
                                 &mut assistant_msg,
@@ -543,7 +547,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     .await;
                 }
                 assistant_msg.usage = total_usage;
-                let emitted = persist_and_emit_stream_error(
+                persist_and_emit_stream_error(
                     &state,
                     &mut assistant_msg,
                     reason.to_owned(),
@@ -551,9 +555,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     &persist_lock,
                 )
                 .await;
-                if emitted {
-                    state.record_message_cost(&assistant_msg).await;
-                }
                 return;
             }
 
@@ -574,36 +575,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 assistant_msg.usage = total_usage;
                 assistant_msg.latency = Some(latency);
 
+                if !save_finished_reply(&state, &assistant_msg, &suppress_events, &persist_lock)
+                    .await
                 {
-                    let _persist_guard = persist_lock.lock().await;
-                    if suppress_events.load(Ordering::SeqCst)
-                        || state.is_conversation_deleted(conversation_id)
-                    {
-                        return;
-                    }
-                    let store = Arc::clone(&state.store);
-                    let snap = assistant_msg.clone();
-                    match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(shale_store::StoreError::NotFound { .. }))
-                            if suppress_events.load(Ordering::SeqCst)
-                                || state.is_conversation_deleted(conversation_id) =>
-                        {
-                            return;
-                        }
-                        Ok(Err(err)) => {
-                            state.report_persistence_error(
-                                "Failed to persist completed message",
-                                err,
-                            );
-                        }
-                        Err(err) => {
-                            state.report_persistence_error(
-                                "Completed message persistence task failed",
-                                err,
-                            );
-                        }
-                    }
+                    return;
                 }
 
                 let emitted = state.finalize_stream_and_emit(
@@ -639,6 +614,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         );
                     }
                 }
+                state.retry_unsaved_reply(message_id);
                 return;
             }
 
@@ -707,7 +683,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         "Tool Round Limit Reached",
                         error_msg,
                     );
-                    state.record_message_cost(&assistant_msg).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)
                         .await;
