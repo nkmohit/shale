@@ -22,9 +22,9 @@ use crate::views::ShaleRootView;
 /// Returns the dialog title, consequence text, and confirm button label for `pending`.
 fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) {
     match &pending.target {
-        DeleteTarget::LocalModel { model, .. } => {
-            ("Delete model?", delete_question(model), "Delete")
-        }
+        DeleteTarget::LocalModel {
+            model, base_url, ..
+        } => ("Delete model?", delete_question(model, base_url), "Delete"),
     }
 }
 
@@ -67,9 +67,14 @@ impl ShaleRootView {
         self.focus_handle.focus(window, cx);
 
         match pending.target {
-            DeleteTarget::LocalModel { provider_id, model } => {
+            DeleteTarget::LocalModel {
+                provider_id,
+                base_url,
+                model,
+            } => {
                 self.emit_command(AppCommand::DeleteLocalModel {
                     provider_id,
+                    base_url,
                     model: model.name,
                 });
             }

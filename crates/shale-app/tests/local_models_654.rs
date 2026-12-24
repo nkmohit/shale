@@ -13,7 +13,7 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -25,6 +25,8 @@ struct MockOllama {
     requests: Mutex<Vec<String>>,
     /// The client closed the connection of an endless download.
     download_dropped: AtomicBool,
+    /// Lists wait while a test holds this for writing, like on a server that does not answer.
+    list_gate: RwLock<()>,
 }
 
 impl MockOllama {
@@ -84,6 +86,7 @@ impl MockOllama {
             return;
         }
         let reply = if line.starts_with("GET /api/tags") {
+            drop(self.list_gate.read().await);
             let installed = self.installed.lock().expect("installed").clone();
             let models: Vec<_> = installed
                 .iter()
@@ -178,7 +181,16 @@ async fn use_ollama_at(
     rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
     base_url: &str,
 ) -> ProviderId {
-    let mut config = ProviderConfig::for_kind(ProviderKind::Ollama);
+    let config = ProviderConfig::for_kind(ProviderKind::Ollama);
+    save_address(handle, rx, config, base_url).await
+}
+
+async fn save_address(
+    handle: &EngineHandle,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    mut config: ProviderConfig,
+    base_url: &str,
+) -> ProviderId {
     config.base_url = base_url.to_owned();
     handle
         .send(AppCommand::SaveProviderConfig { config })
@@ -217,6 +229,7 @@ async fn a_model_is_downloaded_offered_and_deleted() {
     handle
         .send(AppCommand::PullLocalModel {
             provider_id,
+            base_url: base.clone(),
             model: "tiny".into(),
         })
         .expect("send");
@@ -261,6 +274,7 @@ async fn a_model_is_downloaded_offered_and_deleted() {
     handle
         .send(AppCommand::DeleteLocalModel {
             provider_id,
+            base_url: base.clone(),
             model: "tiny".into(),
         })
         .expect("send");
@@ -277,6 +291,7 @@ async fn stopping_a_download_closes_its_connection() {
     handle
         .send(AppCommand::PullLocalModel {
             provider_id,
+            base_url: base.clone(),
             model: "endless".into(),
         })
         .expect("send");
@@ -315,6 +330,7 @@ async fn a_new_window_sees_a_download_that_stands_still() {
     handle
         .send(AppCommand::PullLocalModel {
             provider_id,
+            base_url: base.clone(),
             model: "stalled".into(),
         })
         .expect("send");
@@ -358,8 +374,9 @@ async fn a_new_window_sees_a_download_that_stands_still() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hosted_server_is_refused() {
+    let base = "https://ollama.com".to_owned();
     let (handle, mut rx) = start_engine();
-    let provider_id = use_ollama_at(&handle, &mut rx, "https://ollama.com").await;
+    let provider_id = use_ollama_at(&handle, &mut rx, &base).await;
     handle
         .send(AppCommand::ListLocalModels { provider_id })
         .expect("send");
@@ -373,6 +390,7 @@ async fn a_hosted_server_is_refused() {
     handle
         .send(AppCommand::PullLocalModel {
             provider_id,
+            base_url: base.clone(),
             model: "tiny".into(),
         })
         .expect("send");
@@ -385,5 +403,94 @@ async fn a_hosted_server_is_refused() {
         matches!(&outcome, LocalModelPullOutcome::Failed { error } if error.contains("your local network")),
         "{outcome:?}"
     );
+    handle.shutdown_and_wait().await;
+}
+
+/// Two Ollama servers have the same model. The user agrees to delete it from the first one, but
+/// the card gets the address of the second one before the engine has sent anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_sent_to_a_server_that_the_user_did_not_see() {
+    let (old_base, old) = MockOllama::start().await;
+    let (new_base, new) = MockOllama::start().await;
+    for mock in [&old, &new] {
+        mock.installed
+            .lock()
+            .expect("installed")
+            .push("tiny".into());
+    }
+    let (handle, mut rx) = start_engine();
+    let config = ProviderConfig::for_kind(ProviderKind::Ollama);
+    let provider_id = save_address(&handle, &mut rx, config.clone(), &old_base).await;
+    let delete_at = |base_url: &str| {
+        handle
+            .send(AppCommand::DeleteLocalModel {
+                provider_id,
+                base_url: base_url.to_owned(),
+                model: "tiny".into(),
+            })
+            .expect("send");
+    };
+    let refusal = |event| match event {
+        CoreEvent::Notification { title, message, .. } if title == "Model Not Deleted" => {
+            Some(message)
+        }
+        _ => None,
+    };
+
+    // The delete waits behind a list that the server does not answer yet.
+    let unanswered = old.list_gate.write().await;
+    handle
+        .send(AppCommand::ListLocalModels { provider_id })
+        .expect("send");
+    tokio::time::timeout(TIMEOUT, async {
+        while old.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the list is requested");
+    delete_at(&old_base);
+    save_address(&handle, &mut rx, config, &new_base).await;
+    drop(unanswered);
+    let message = next_event(&mut rx, refusal).await;
+    assert!(message.contains("address"), "{message}");
+
+    // Another window that has not noticed the new address yet sends the old one.
+    delete_at(&old_base);
+    let message = next_event(&mut rx, refusal).await;
+    assert!(message.contains("address"), "{message}");
+    handle
+        .send(AppCommand::PullLocalModel {
+            provider_id,
+            base_url: old_base.clone(),
+            model: "tiny".into(),
+        })
+        .expect("send");
+    let outcome = next_event(&mut rx, |event| match event {
+        CoreEvent::LocalModelPullEnded { outcome, .. } => Some(outcome),
+        _ => None,
+    })
+    .await;
+    assert!(
+        matches!(&outcome, LocalModelPullOutcome::Failed { error } if error.contains("address")),
+        "{outcome:?}"
+    );
+    for mock in [&old, &new] {
+        let requests = mock.requests();
+        assert!(
+            requests.iter().all(|request| request.starts_with("GET ")),
+            "{requests:?}"
+        );
+    }
+
+    // The same address in another spelling is no change.
+    delete_at(&format!("{new_base}/v1/"));
+    next_event(&mut rx, |event| {
+        matches!(event, CoreEvent::Notification { title, .. } if title == "Model Deleted")
+            .then_some(())
+    })
+    .await;
+    assert!(new.requests().contains(&"DELETE /api/delete".to_owned()));
+    assert!(!old.requests().contains(&"DELETE /api/delete".to_owned()));
     handle.shutdown_and_wait().await;
 }

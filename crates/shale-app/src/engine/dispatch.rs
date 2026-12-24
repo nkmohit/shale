@@ -398,14 +398,22 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::ListLocalModels { provider_id } => {
             dispatch_list_local_models(state, provider_id);
         }
-        AppCommand::PullLocalModel { provider_id, model } => {
-            dispatch_pull_local_model(state, provider_id, model);
+        AppCommand::PullLocalModel {
+            provider_id,
+            base_url,
+            model,
+        } => {
+            dispatch_pull_local_model(state, provider_id, base_url, model);
         }
         AppCommand::StopLocalModelPull { provider_id } => {
             stop_local_model_pull(state, provider_id);
         }
-        AppCommand::DeleteLocalModel { provider_id, model } => {
-            dispatch_delete_local_model(state, provider_id, model);
+        AppCommand::DeleteLocalModel {
+            provider_id,
+            base_url,
+            model,
+        } => {
+            dispatch_delete_local_model(state, provider_id, base_url, model);
         }
         AppCommand::SaveProviderConfig { config } => {
             let s = Arc::clone(state);

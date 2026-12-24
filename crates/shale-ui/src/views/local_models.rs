@@ -153,6 +153,7 @@ impl ShaleRootView {
             cx,
             |window, cx| InputState::new(window, cx).placeholder(placeholder),
         );
+        let base_url = config.effective_base_url().to_owned();
         let can_download =
             panel.download.is_none() && !name_input.read(cx).value().trim().is_empty();
         section
@@ -185,6 +186,7 @@ impl ShaleRootView {
                             if !model.is_empty() {
                                 this.emit_command(AppCommand::PullLocalModel {
                                     provider_id,
+                                    base_url: base_url.clone(),
                                     model,
                                 });
                             }
@@ -314,6 +316,7 @@ fn render_installed(
         let name = model.name.clone();
         let in_use = model.in_use == Some(true);
         let model = model.clone();
+        let base_url = config.effective_base_url().to_owned();
         list = list.child(
             h_flex()
                 .id(SharedString::from(format!(
@@ -356,6 +359,7 @@ fn render_installed(
                             move |this, _, window, cx| {
                                 let target = DeleteTarget::LocalModel {
                                     provider_id,
+                                    base_url: base_url.clone(),
                                     model: model.clone(),
                                 };
                                 this.request_delete(target, name.clone(), window, cx);

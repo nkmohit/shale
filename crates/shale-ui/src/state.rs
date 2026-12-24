@@ -40,6 +40,8 @@ pub use shale_core::SendMode;
 pub enum DeleteTarget {
     LocalModel {
         provider_id: ProviderId,
+        /// Server that the dialog names. The model is deleted there or not at all.
+        base_url: String,
         /// Replaced when the server lists the model again while the dialog is open.
         model: InstalledLocalModel,
     },
@@ -3028,6 +3030,7 @@ impl ShaleUiState {
                 DeleteTarget::LocalModel {
                     provider_id: id,
                     model,
+                    ..
                 },
             ..
         }) = &mut self.pending_delete
@@ -3037,6 +3040,26 @@ impl ShaleUiState {
                 Some(newest) => *model = newest.clone(),
                 None => self.pending_delete = None,
             }
+        }
+    }
+
+    /// Closes an open delete dialog if its provider was removed or got another address, for
+    /// example in another window. The question was about the old server.
+    fn close_outdated_model_delete(&mut self) {
+        if let Some(PendingDelete {
+            target:
+                DeleteTarget::LocalModel {
+                    provider_id,
+                    base_url,
+                    ..
+                },
+            ..
+        }) = &self.pending_delete
+            && !self.providers.iter().any(|config| {
+                config.id == *provider_id && config.effective_base_url() == base_url.as_str()
+            })
+        {
+            self.pending_delete = None;
         }
     }
 
@@ -3627,6 +3650,7 @@ impl ShaleUiState {
                 configured_provider_ids,
             } => {
                 self.providers = providers;
+                self.close_outdated_model_delete();
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
                 self.sync_quick_ask_model();

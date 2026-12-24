@@ -11,7 +11,7 @@ use shale_core::{
     CoreEvent, LocalModelPullOutcome, LocalModelPullProgress, NotificationLevel, ProviderConfig,
     ProviderId,
 };
-use shale_providers::LocalModelClient;
+use shale_providers::{LocalModelClient, is_same_server};
 use tokio::sync::watch;
 
 use super::EngineState;
@@ -78,10 +78,16 @@ impl EngineState {
 }
 
 /// Builds a client for the server the user set up as `provider_id`.
+///
+/// `shown_url` is the address that the user saw when they chose an action. The card may have
+/// got another one since then, in another window or while the command waited. The client keeps
+/// the address that is compared here, so a later change cannot redirect its requests.
 async fn local_model_client(
     state: &Arc<EngineState>,
     provider_id: ProviderId,
+    shown_url: Option<&str>,
 ) -> Result<(ProviderConfig, LocalModelClient), String> {
+    let shown_url = shown_url.map(str::to_owned);
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
     let pool = Arc::clone(&state.http_client_pool);
@@ -92,6 +98,12 @@ async fn local_model_client(
             .into_iter()
             .find(|config| config.id == provider_id)
             .ok_or_else(|| "This provider is no longer set up.".to_owned())?;
+        if shown_url.is_some_and(|shown| !is_same_server(&shown, config.effective_base_url())) {
+            return Err(
+                "The address of this provider has changed, so nothing was done. Check the address and try again."
+                    .to_owned(),
+            );
+        }
         let key = secrets
             .get(&config.keychain_account)
             .ok()
@@ -117,7 +129,7 @@ pub(super) fn dispatch_list_local_models(state: &Arc<EngineState>, provider_id: 
 }
 
 async fn list_local_models(state: &Arc<EngineState>, provider_id: ProviderId) {
-    let listed = match local_model_client(state, provider_id).await {
+    let listed = match local_model_client(state, provider_id, None).await {
         Ok((_, client)) => client.list().await.map_err(|err| err.to_string()),
         Err(err) => Err(err),
     };
@@ -144,6 +156,7 @@ fn refresh_after_change(state: &Arc<EngineState>, config: &ProviderConfig) {
 pub(super) fn dispatch_delete_local_model(
     state: &Arc<EngineState>,
     provider_id: ProviderId,
+    base_url: String,
     model: String,
 ) {
     let s = Arc::clone(state);
@@ -151,13 +164,18 @@ pub(super) fn dispatch_delete_local_model(
         tokio::select! {
             biased;
             () = s.shutdown.cancelled() => {}
-            () = delete_local_model(&s, provider_id, &model) => {}
+            () = delete_local_model(&s, provider_id, &base_url, &model) => {}
         }
     });
 }
 
-async fn delete_local_model(state: &Arc<EngineState>, provider_id: ProviderId, model: &str) {
-    let deleted = match local_model_client(state, provider_id).await {
+async fn delete_local_model(
+    state: &Arc<EngineState>,
+    provider_id: ProviderId,
+    base_url: &str,
+    model: &str,
+) {
+    let deleted = match local_model_client(state, provider_id, Some(base_url)).await {
         Ok((config, client)) => {
             let deleted = client.delete(model).await.map_err(|err| err.to_string());
             // Also after a failure: the model may already have been deleted elsewhere.
@@ -188,12 +206,13 @@ pub(super) fn stop_local_model_pull(state: &Arc<EngineState>, provider_id: Provi
 pub(super) fn dispatch_pull_local_model(
     state: &Arc<EngineState>,
     provider_id: ProviderId,
+    base_url: String,
     model: String,
 ) {
     let s = Arc::clone(state);
     let key = BackgroundTaskKey::PullLocalModel(provider_id);
     if !state.try_spawn_background_task(key, move |cancel| async move {
-        pull_local_model(&s, provider_id, model.trim(), cancel).await;
+        pull_local_model(&s, provider_id, &base_url, model.trim(), cancel).await;
     }) {
         state.notify(
             NotificationLevel::Info,
@@ -206,13 +225,14 @@ pub(super) fn dispatch_pull_local_model(
 async fn pull_local_model(
     state: &Arc<EngineState>,
     provider_id: ProviderId,
+    base_url: &str,
     model: &str,
     cancel: BackgroundTaskCancel,
 ) {
     let (progress_tx, progress_rx) = watch::channel(LocalModelPullProgress::default());
     let mut installed_on = None;
     let pulled = async {
-        let (config, client) = local_model_client(state, provider_id).await?;
+        let (config, client) = local_model_client(state, provider_id, Some(base_url)).await?;
         client
             .pull(model, &progress_tx)
             .await

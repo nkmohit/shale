@@ -22,6 +22,7 @@ use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
 use thiserror::Error;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::error::{ProviderError, extract_error_message, redact, truncate_message};
 use crate::http::{
@@ -183,7 +184,8 @@ impl LocalModelClient {
     /// Downloads a model and reports into `progress` until it is installed.
     ///
     /// Goes on by itself after a lost connection. Dropping the future stops an Ollama
-    /// download, which keeps the finished part for the next attempt. LM Studio downloads in
+    /// download. Ollama goes on from the finished part at the next attempt, unless it has
+    /// removed that part by then (it cleans up when it starts). LM Studio downloads in
     /// its own app and offers no way to stop it, so there it only stops the reports.
     ///
     /// # Errors
@@ -494,6 +496,15 @@ fn server_root(base_url: &str) -> &str {
         .or_else(|| base.strip_suffix("/v1"))
         .unwrap_or(base);
     base.trim_end_matches('/')
+}
+
+/// Whether two base URLs lead to the same server. They are compared as parsed URLs, so the case
+/// of the host, a default port, a slash at the end and the API path make no difference.
+/// `localhost` and `127.0.0.1` do: they can be two servers.
+#[must_use]
+pub fn is_same_server(a: &str, b: &str) -> bool {
+    let parse = |url: &str| Url::parse(server_root(url.trim())).ok();
+    parse(a).is_some_and(|a| parse(b) == Some(a))
 }
 
 /// Whether Ollama would run `name` on its own servers (`gpt-oss:cloud`, `x:120b-cloud`).
@@ -819,6 +830,26 @@ mod tests {
             client(ProviderKind::OpenAi, "https://api.openai.com/v1").err(),
             Some(LocalModelError::UnsupportedProvider("OpenAI"))
         );
+    }
+
+    #[test]
+    fn same_server_compares_parsed_addresses() {
+        for same in [
+            "http://studio.local:80",
+            " HTTP://Studio.LOCAL/ ",
+            "http://studio.local/v1/",
+        ] {
+            assert!(is_same_server("http://studio.local", same), "{same}");
+        }
+        for other in [
+            "http://studio.local:11434",
+            "https://studio.local",
+            "http://studio2.local",
+            "http://studio.local/ollama",
+            "",
+        ] {
+            assert!(!is_same_server("http://studio.local", other), "{other}");
+        }
     }
 
     #[test]

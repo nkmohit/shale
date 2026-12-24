@@ -187,11 +187,13 @@ Click **Manage models** on the Ollama or LM Studio card in **Settings → Provid
 | List | `GET /api/tags`, `GET /api/ps` | `GET /api/v1/models` |
 | Download | `POST /api/pull` | `POST /api/v1/models/download` and its `status` endpoint |
 | Model name | From [ollama.com/library](https://ollama.com/library), such as `qwen3:8b`, or `hf.co/...` | From [lmstudio.ai/models](https://lmstudio.ai/models), such as `ibm/granite-4-micro`, or a Hugging Face link |
-| Stop a download | Yes. Downloading the same model again goes on from there. | Only in LM Studio. **Stop showing** hides the progress, and the download continues. |
-| Delete | `DELETE /api/delete`, after a dialog that names the model, its size, and whether it is in use | Only in LM Studio |
+| Stop a download | Yes. Downloading the same model again goes on where it stopped, as long as Ollama still has the unfinished part. | Only in LM Studio. **Stop showing** hides the progress, and the download continues. |
+| Delete | `DELETE /api/delete`, after a dialog that names the model, its size, the server, and whether it is in use | Only in LM Studio |
 
 - Neither server reports the free disk space, and both report the size only once a download has started.
 - A download starts only when you click **Download**, one at a time per server. It goes on by itself after a lost connection, but not after Shale was closed.
+- Ollama keeps the unfinished part of a stopped download on the disk for a while. When it starts, it usually removes parts that have not changed for an hour, and the next download begins again.
+- If the address of the card changes before a download or a deletion has started, for example in another window, Shale refuses it and asks you to check the address.
 - When everything has arrived, the card says **Checking and storing the model...**. Ollama compares the files with their checksums then and reports nothing meanwhile, which can take minutes for a large model on a slow disk. Shale waits as long as the connection stands.
 - Requests go only to the server in the card's base URL, and only if it is on your computer or local network. A card with any other address has no **Manage models**.
 - Ollama's cloud models (`...:cloud`) run on Ollama's servers, so Shale does not add them.

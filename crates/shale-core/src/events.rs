@@ -725,6 +725,8 @@ pub enum AppCommand {
     /// Downloads a model to a local runtime. Only one download runs per provider.
     PullLocalModel {
         provider_id: ProviderId,
+        /// Address that the user saw. The engine refuses if the provider has another one by now.
+        base_url: String,
         model: String,
     },
     /// Stops the provider's download, or stops following it if only the runtime's own app
@@ -733,6 +735,8 @@ pub enum AppCommand {
     /// Deletes an installed model from a local runtime. The UI asks the user first.
     DeleteLocalModel {
         provider_id: ProviderId,
+        /// Address that the user was asked about, checked like that of a download.
+        base_url: String,
         model: String,
     },
     /// Persists updated provider configuration metadata (never contains API keys).

@@ -74,7 +74,11 @@ fn ollama_models_are_listed_on_request_and_deleted_only_after_a_question(cx: &mu
         });
         window.render_frame(cx);
         let question = label(window, "delete-confirm-message");
-        assert!(question.contains("qwen3:8b (5.2 GB)"), "{question}");
+        let server = ProviderConfig::for_kind(ProviderKind::Ollama).base_url;
+        assert!(
+            question.contains(&format!("qwen3:8b (5.2 GB) from Ollama ({server})?")),
+            "{question}"
+        );
         assert!(question.contains("It is in use"), "{question}");
         assert!(question.contains("Chats that use it"), "{question}");
 
@@ -120,8 +124,8 @@ fn ollama_models_are_listed_on_request_and_deleted_only_after_a_question(cx: &mu
             take(&commands).as_slice(),
             [
                 AppCommand::ListLocalModels { .. },
-                AppCommand::DeleteLocalModel { model, .. },
-            ] if model == "qwen3:8b"
+                AppCommand::DeleteLocalModel { model, base_url, .. },
+            ] if model == "qwen3:8b" && *base_url == server
         ));
     })
     .unwrap();
@@ -166,6 +170,76 @@ fn the_question_closes_when_the_model_is_gone(cx: &mut TestAppContext) {
         assert!(view.read(cx).state().command_palette_open);
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_question_closes_when_another_window_changes_the_address(cx: &mut TestAppContext) {
+    let (state, provider_id) = local_state(ProviderKind::Ollama);
+    let card = state.providers[0].clone();
+    let mut other_state = shale_ui::ShaleUiState::default();
+    other_state.mode = AppMode::Settings;
+    other_state.settings_tab = SettingsTab::Providers;
+    other_state.providers = vec![card.clone()];
+    let window_size = size(px(1440.), px(1400.));
+    let asking = mount_window_with_size(cx, state, window_size);
+    let editing = mount_window_with_size(cx, other_state, window_size);
+
+    // The engine sends every event to both windows.
+    let broadcast = |event: CoreEvent, cx: &mut TestAppContext| {
+        for (handle, view, _) in [&asking, &editing] {
+            cx.update_window((*handle).into(), |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.apply_core_event(event.clone(), window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+    };
+    let saved = |base_url: &str| {
+        let mut card = card.clone();
+        card.base_url = base_url.into();
+        CoreEvent::ProvidersUpdated {
+            providers: vec![card],
+            configured_keys: Vec::new(),
+            configured_provider_ids: Vec::new(),
+        }
+    };
+    let is_asking = |cx: &mut TestAppContext| {
+        cx.update_window(asking.0.into(), |_, window, _| {
+            window.try_find("shale-delete-confirm").is_some()
+        })
+        .unwrap()
+    };
+
+    cx.update_window(asking.0.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("local-models-toggle-Ollama", cx);
+    })
+    .unwrap();
+    broadcast(
+        CoreEvent::LocalModelsListed {
+            provider_id,
+            models: vec![installed("qwen3:8b", false)],
+        },
+        cx,
+    );
+    cx.update_window(asking.0.into(), |_, window, cx| {
+        window.click("local-models-delete-Ollama-0", cx);
+    })
+    .unwrap();
+
+    // Saving something else about the card changes nothing.
+    broadcast(saved(&card.base_url), cx);
+    assert!(is_asking(cx));
+    broadcast(saved("http://192.168.1.20:11434"), cx);
+    assert!(!is_asking(cx));
+    assert!(
+        !take(&asking.2)
+            .iter()
+            .any(|command| matches!(command, AppCommand::DeleteLocalModel { .. }))
+    );
 }
 
 #[gpui_kit::test]
@@ -230,7 +304,9 @@ fn ollama_download_starts_on_click_shows_progress_and_stops(cx: &mut TestAppCont
         window.click("local-models-download-Ollama", cx);
         assert!(matches!(
             take(&commands).as_slice(),
-            [AppCommand::PullLocalModel { model, .. }] if model == "qwen3:8b"
+            [AppCommand::PullLocalModel { model, base_url, .. }]
+                if model == "qwen3:8b"
+                    && *base_url == ProviderConfig::for_kind(ProviderKind::Ollama).base_url
         ));
 
         view.update(cx, |v, cx| {

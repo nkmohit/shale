@@ -97,13 +97,14 @@ pub fn installed_model_detail(model: &InstalledLocalModel) -> String {
     }
 }
 
-/// Text of the dialog shown before an installed Ollama model is deleted.
+/// Text of the dialog shown before an installed model is deleted from the Ollama server at
+/// `base_url`. The address tells two Ollama cards apart.
 #[must_use]
-pub fn delete_question(model: &InstalledLocalModel) -> String {
+pub fn delete_question(model: &InstalledLocalModel, base_url: &str) -> String {
     let name = &model.name;
     if model.hosted {
         return format!(
-            "Delete {name} from Ollama? Chats that use it will stop working until you choose another model. It runs on Ollama's servers, so to use it again, you have to add it in Ollama itself."
+            "Delete {name} from Ollama ({base_url})? Chats that use it will stop working until you choose another model. It runs on Ollama's servers, so to use it again, you have to add it in Ollama itself."
         );
     }
     let size = model
@@ -115,7 +116,7 @@ pub fn delete_question(model: &InstalledLocalModel) -> String {
         None => " Ollama did not say whether it is in use now.",
     };
     format!(
-        "Delete {name} ({size}) from Ollama?{in_use} Chats that use it will stop working until you download it again or choose another model."
+        "Delete {name} ({size}) from Ollama ({base_url})?{in_use} Chats that use it will stop working until you download it again or choose another model."
     )
 }
 
@@ -152,7 +153,7 @@ pub fn download_note(kind: ProviderKind) -> &'static str {
     if kind == ProviderKind::LmStudio {
         "LM Studio reports the size once the download has started, and never the free disk space. Pausing or cancelling a download and deleting a model only work in LM Studio itself."
     } else {
-        "Ollama reports the size once the download has started, and never the free disk space. Sizes are listed on ollama.com/library. You can stop at any time, and downloading the same model again goes on from there."
+        "Ollama reports the size once the download has started, and never the free disk space. Sizes are listed on ollama.com/library. You can stop at any time. Downloading the same model again goes on where it stopped, as long as Ollama still has the unfinished part. Ollama can remove it when it starts."
     }
 }
 
@@ -172,6 +173,8 @@ pub(crate) fn is_same_local_server(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
 
+    const SERVER: &str = "http://192.168.1.20:11434";
+
     fn model(name: &str, in_use: Option<bool>) -> InstalledLocalModel {
         InstalledLocalModel {
             name: name.to_owned(),
@@ -183,14 +186,17 @@ mod tests {
 
     #[test]
     fn delete_question_names_model_size_and_use() {
-        let idle = delete_question(&model("qwen3:8b", Some(false)));
-        assert!(idle.contains("qwen3:8b (5.2 GB)"), "{idle}");
+        let idle = delete_question(&model("qwen3:8b", Some(false)), SERVER);
+        assert!(
+            idle.contains("qwen3:8b (5.2 GB) from Ollama (http://192.168.1.20:11434)?"),
+            "{idle}"
+        );
         assert!(!idle.contains("in use"), "{idle}");
-        assert!(delete_question(&model("qwen3:8b", Some(true))).contains("It is in use"));
-        assert!(delete_question(&model("qwen3:8b", None)).contains("did not say"));
+        assert!(delete_question(&model("qwen3:8b", Some(true)), SERVER).contains("It is in use"));
+        assert!(delete_question(&model("qwen3:8b", None), SERVER).contains("did not say"));
         // Chats are affected whether or not the model is in memory at the moment.
         for in_use in [Some(true), Some(false), None] {
-            let question = delete_question(&model("qwen3:8b", in_use));
+            let question = delete_question(&model("qwen3:8b", in_use), SERVER);
             assert!(question.contains("Chats that use it"), "{question}");
             assert!(question.contains("download it again"), "{question}");
         }
@@ -198,10 +204,13 @@ mod tests {
 
     #[test]
     fn deleting_a_cloud_entry_does_not_promise_a_download() {
-        let question = delete_question(&InstalledLocalModel {
-            hosted: true,
-            ..model("gpt-oss:120b-cloud", Some(false))
-        });
+        let question = delete_question(
+            &InstalledLocalModel {
+                hosted: true,
+                ..model("gpt-oss:120b-cloud", Some(false))
+            },
+            SERVER,
+        );
         assert!(question.contains("Chats that use it"), "{question}");
         assert!(question.contains("add it in Ollama itself"), "{question}");
         assert!(!question.contains("download"), "{question}");
