@@ -492,6 +492,8 @@ async fn a_changed_preset_is_shown_again_before_an_import_can_use_it() {
     chat.folder_id = None;
     chat.folder_context.as_mut().unwrap().imported = true;
     fx.store.create_conversation(&chat).unwrap();
+    // The store keeps times in microseconds.
+    let chat = fx.store.get_conversation(chat.id).unwrap();
 
     let context = chat.folder_context.clone().unwrap();
     let mut preset = fx.store.get_preset(fx.preset_id).unwrap();
