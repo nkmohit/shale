@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -11,11 +12,79 @@ use super::ingestion::{
     macos_flags_are_online_only, walk_indexable_files_with_limits,
     windows_attributes_are_online_only,
 };
+use super::query::fuse_candidates;
+use super::retrieval::CandidateChunk;
 use super::{EmbedError, KnowledgeEmbedder, LineChunk, MAX_WALK_DEPTH};
 use crate::{MemorySecretStore, Store};
 use shale_core::{KnowledgeSkipReason, KnowledgeSkippedFile};
 use std::path::Path;
 use std::sync::Arc;
+
+fn candidate(
+    path: &str,
+    fts_rank: Option<usize>,
+    cosine_sim: f32,
+    is_semantic: bool,
+) -> CandidateChunk {
+    CandidateChunk {
+        folder_id: "folder".into(),
+        relative_path: path.into(),
+        start_line: 1,
+        end_line: 1,
+        content: String::new(),
+        fts_rank,
+        cosine_sim,
+        is_semantic,
+    }
+}
+
+/// Fuses `chunks` in semantic mode and returns `(path, score)`, best first.
+/// Every BM25 hit counts as a distinctive match.
+fn fuse_semantic(chunks: Vec<CandidateChunk>) -> Vec<(String, f32)> {
+    let candidates: HashMap<i64, CandidateChunk> = (1_i64..).zip(chunks).collect();
+    let distinctive_rowids: HashSet<i64> = candidates
+        .iter()
+        .filter(|(_, chunk)| chunk.fts_rank.is_some())
+        .map(|(&rowid, _)| rowid)
+        .collect();
+    fuse_candidates(candidates, true, &distinctive_rowids)
+        .into_iter()
+        .map(|(score, chunk)| (chunk.relative_path, score))
+        .collect()
+}
+
+/// The worked example from #458: BM25 rank 1 with semantic rank 3 must beat
+/// semantic rank 1 with no BM25 match, however large the cosine gap.
+#[test]
+fn exact_bm25_hit_outranks_closer_semantic_chunk_without_lexical_match() {
+    let fused = fuse_semantic(vec![
+        candidate("exact.rs", Some(1), 0.55, true),
+        candidate("paraphrase.md", None, 0.70, true),
+        candidate("other.md", None, 0.60, true),
+    ]);
+    let order: Vec<&str> = fused.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(order, ["exact.rs", "paraphrase.md", "other.md"]);
+}
+
+/// A chunk without a neural vector is scored by its feature-hashed cosine. A
+/// high value there must not push neural hits down the semantic list.
+#[test]
+fn feature_hashed_similarity_does_not_displace_semantic_ranks() {
+    let semantic = || {
+        vec![
+            candidate("first.md", None, 0.50, true),
+            candidate("second.md", None, 0.40, true),
+        ]
+    };
+    let without_hashed = fuse_semantic(semantic());
+
+    let mut mixed = semantic();
+    mixed.push(candidate("not_embedded.md", Some(9), 0.95, false));
+    let mut with_hashed = fuse_semantic(mixed);
+    with_hashed.retain(|(path, _)| path != "not_embedded.md");
+
+    assert_eq!(with_hashed, without_hashed);
+}
 
 #[test]
 fn walk_enforces_file_count_and_depth_limits() -> Result<(), Box<dyn std::error::Error>> {
