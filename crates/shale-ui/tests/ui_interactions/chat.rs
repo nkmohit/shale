@@ -130,7 +130,9 @@ fn ten_thousand_message_layout_and_scroll_stress_latency(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mut TestAppContext) {
+fn empty_state_submit_hands_the_message_over_at_once_and_opens_its_conversation(
+    cx: &mut TestAppContext,
+) {
     let (handle, view, commands) = mount_window(cx, shale_ui::ShaleUiState::default());
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -143,9 +145,10 @@ fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mu
         });
         window.render_frame(cx);
 
-        // Clicking Send with no persisted conversation emits CreateConversation (NOT phantom SendMessage)
+        // Send with no persisted conversation creates it and sends the message in one command,
+        // so that no message waits in the UI, where quitting would lose it.
         window.click("composer-send-btn", cx);
-        let create_req_id = {
+        let (create_req_id, started_id) = {
             let cmds = commands.lock().unwrap();
             assert!(
                 !cmds
@@ -155,17 +158,26 @@ fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mu
             );
             cmds.iter()
                 .find_map(|c| match c {
-                    AppCommand::CreateConversation { request_id, .. } => *request_id,
+                    AppCommand::StartConversation {
+                        request_id: Some(request_id),
+                        conversation_id,
+                        content,
+                        ..
+                    } if content == "Explain Rust Pin<T> invariants" => {
+                        Some((*request_id, *conversation_id))
+                    }
                     _ => None,
                 })
-                .expect("CreateConversation must carry a correlation request_id")
+                .expect("StartConversation with the message")
         };
 
-        // Once engine responds with correlated ConversationCreated containing real persisted ID, SendMessage flushes
-        let persisted_conv = shale_core::Conversation::new("Explain Rust Pin<T> invariants");
-        let persisted_id = persisted_conv.id;
+        // The window opens the conversation, and nothing is sent a second time.
+        commands.lock().unwrap().clear();
+        let mut persisted_conv = shale_core::Conversation::new("Explain Rust Pin<T> invariants");
+        persisted_conv.id = started_id;
         let persisted_tree = shale_core::ConversationTree::new(persisted_conv);
         view.update(cx, |v, cx| {
+            v.state_mut().multi_window_scoped = true;
             v.apply_core_event(
                 CoreEvent::ConversationCreated {
                     request_id: Some(create_req_id),
@@ -176,12 +188,16 @@ fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mu
             );
         });
         window.render_frame(cx);
-
-        let cmds = commands.lock().unwrap();
-        assert!(cmds.iter().any(|c| matches!(
+        let active_id = view
+            .read(cx)
+            .state()
+            .active_tree
+            .as_ref()
+            .map(|tree| tree.conversation().id);
+        assert_eq!(active_id, Some(started_id));
+        assert!(!commands.lock().unwrap().iter().any(|c| matches!(
             c,
-            AppCommand::SendMessage { conversation_id, parent_id, content, .. }
-            if *conversation_id == persisted_id && parent_id.is_none() && content.contains("Pin<T>")
+            AppCommand::SendMessage { .. } | AppCommand::StartConversation { .. }
         )));
     })
     .unwrap();
@@ -1361,7 +1377,7 @@ fn run_concurrent_two_window_create_order_case(cx: &mut TestAppContext, deliver_
     );
 
     // Submit distinct first messages + attachments in both blank windows before either create resolves.
-    let req_a = cx
+    let (req_a, conv_a_id) = cx
         .update_window(handle_a.into(), |_, window, cx| {
             window.render_frame(cx);
             let composer = view_a.read(cx).composer_input().clone();
@@ -1384,14 +1400,18 @@ fn run_concurrent_two_window_create_order_case(cx: &mut TestAppContext, deliver_
             );
             cmds.iter()
                 .find_map(|c| match c {
-                    AppCommand::CreateConversation { request_id, .. } => *request_id,
+                    AppCommand::StartConversation {
+                        request_id: Some(request_id),
+                        conversation_id,
+                        ..
+                    } => Some((*request_id, *conversation_id)),
                     _ => None,
                 })
-                .expect("Window A CreateConversation must carry request_id")
+                .expect("Window A StartConversation must carry request_id")
         })
         .unwrap();
 
-    let req_b = cx
+    let (req_b, conv_b_id) = cx
         .update_window(handle_b.into(), |_, window, cx| {
             window.render_frame(cx);
             let composer = view_b.read(cx).composer_input().clone();
@@ -1414,24 +1434,28 @@ fn run_concurrent_two_window_create_order_case(cx: &mut TestAppContext, deliver_
             );
             cmds.iter()
                 .find_map(|c| match c {
-                    AppCommand::CreateConversation { request_id, .. } => *request_id,
+                    AppCommand::StartConversation {
+                        request_id: Some(request_id),
+                        conversation_id,
+                        ..
+                    } => Some((*request_id, *conversation_id)),
                     _ => None,
                 })
-                .expect("Window B CreateConversation must carry request_id")
+                .expect("Window B StartConversation must carry request_id")
         })
         .unwrap();
 
     assert_ne!(
         req_a, req_b,
-        "concurrent CreateConversation requests across windows must have distinct request_ids"
+        "concurrent StartConversation requests across windows must have distinct request_ids"
     );
 
-    let conv_a = shale_core::Conversation::new("Window A initial prompt");
-    let conv_a_id = conv_a.id;
+    let mut conv_a = shale_core::Conversation::new("Window A initial prompt");
+    conv_a.id = conv_a_id;
     let tree_a = shale_core::ConversationTree::new(conv_a);
 
-    let conv_b = shale_core::Conversation::new("Window B initial prompt");
-    let conv_b_id = conv_b.id;
+    let mut conv_b = shale_core::Conversation::new("Window B initial prompt");
+    conv_b.id = conv_b_id;
     let tree_b = shale_core::ConversationTree::new(conv_b);
 
     let ev_a = CoreEvent::ConversationCreated {
@@ -1463,67 +1487,55 @@ fn run_concurrent_two_window_create_order_case(cx: &mut TestAppContext, deliver_
         .unwrap();
     }
 
-    // Assert exact destination conversation ID, parent_id, content, and attachments for Window A.
+    // Assert exact destination conversation ID, content, and attachments for Window A.
     let sends_a: Vec<_> = cmds_a
         .lock()
         .unwrap()
         .iter()
         .filter_map(|c| match c {
-            AppCommand::SendMessage {
+            AppCommand::StartConversation {
                 conversation_id,
-                parent_id,
                 content,
                 attachments,
                 ..
-            } => Some((
-                *conversation_id,
-                *parent_id,
-                content.clone(),
-                attachments.clone(),
-            )),
+            } => Some((*conversation_id, content.clone(), attachments.clone())),
+            AppCommand::SendMessage { .. } => panic!("the message must be sent only once"),
             _ => None,
         })
         .collect();
     assert_eq!(
         sends_a.len(),
         1,
-        "Window A must emit exactly one SendMessage"
+        "Window A must send its message exactly once"
     );
     assert_eq!(sends_a[0].0, conv_a_id);
-    assert_eq!(sends_a[0].1, None);
-    assert_eq!(sends_a[0].2, "Window A initial prompt");
-    assert_eq!(sends_a[0].3, vec![att_a1, att_a2]);
+    assert_eq!(sends_a[0].1, "Window A initial prompt");
+    assert_eq!(sends_a[0].2, vec![att_a1, att_a2]);
 
-    // Assert exact destination conversation ID, parent_id, content, and attachments for Window B.
+    // Assert exact destination conversation ID, content, and attachments for Window B.
     let sends_b: Vec<_> = cmds_b
         .lock()
         .unwrap()
         .iter()
         .filter_map(|c| match c {
-            AppCommand::SendMessage {
+            AppCommand::StartConversation {
                 conversation_id,
-                parent_id,
                 content,
                 attachments,
                 ..
-            } => Some((
-                *conversation_id,
-                *parent_id,
-                content.clone(),
-                attachments.clone(),
-            )),
+            } => Some((*conversation_id, content.clone(), attachments.clone())),
+            AppCommand::SendMessage { .. } => panic!("the message must be sent only once"),
             _ => None,
         })
         .collect();
     assert_eq!(
         sends_b.len(),
         1,
-        "Window B must emit exactly one SendMessage"
+        "Window B must send its message exactly once"
     );
     assert_eq!(sends_b[0].0, conv_b_id);
-    assert_eq!(sends_b[0].1, None);
-    assert_eq!(sends_b[0].2, "Window B initial prompt");
-    assert_eq!(sends_b[0].3, vec![att_b]);
+    assert_eq!(sends_b[0].1, "Window B initial prompt");
+    assert_eq!(sends_b[0].2, vec![att_b]);
 
     cx.update_window(handle_a.into(), |_, _, cx| {
         assert_eq!(
@@ -1599,10 +1611,10 @@ fn failed_create_restores_composer_draft_and_subsequent_unrelated_load_or_create
             .unwrap()
             .iter()
             .find_map(|c| match c {
-                AppCommand::CreateConversation { request_id, .. } => *request_id,
+                AppCommand::StartConversation { request_id, .. } => *request_id,
                 _ => None,
             })
-            .expect("CreateConversation must include request_id");
+            .expect("StartConversation must include request_id");
 
         // Engine reports creation failure for this request.
         view.update(cx, |v, cx| {
@@ -1753,13 +1765,14 @@ fn last_create_request_id(commands: &Arc<Mutex<Vec<AppCommand>>>) -> u64 {
         .iter()
         .rev()
         .find_map(|c| match c {
-            AppCommand::CreateConversation { request_id, .. } => *request_id,
+            AppCommand::CreateConversation { request_id, .. }
+            | AppCommand::StartConversation { request_id, .. } => *request_id,
             _ => None,
         })
-        .expect("CreateConversation must carry a request_id")
+        .expect("a create must carry a request_id")
 }
 
-/// Destination, text, and attachments of every `SendMessage` emitted so far.
+/// Destination, text, and attachments of every message sent so far.
 fn sent_messages(
     commands: &Arc<Mutex<Vec<AppCommand>>>,
 ) -> Vec<(
@@ -1773,6 +1786,12 @@ fn sent_messages(
         .iter()
         .filter_map(|c| match c {
             AppCommand::SendMessage {
+                conversation_id,
+                content,
+                attachments,
+                ..
+            }
+            | AppCommand::StartConversation {
                 conversation_id,
                 content,
                 attachments,
@@ -1904,12 +1923,15 @@ fn failed_create_after_opening_another_chat_keeps_the_draft_out_of_that_chat(
         window.render_frame(cx);
         let retry_request = last_create_request_id(&commands);
         assert_ne!(retry_request, old_request);
-        let (retry_chat, created) = create_succeeded(retry_request);
-        apply_event(&view, created, window, cx);
+        let (_, text, attachments) = sent_messages(&commands).pop().expect("sent again");
         assert_eq!(
-            sent_messages(&commands).last(),
-            Some(&(retry_chat, "OLD PROMPT".to_owned(), vec![attachment]))
+            (text.as_str(), attachments),
+            ("OLD PROMPT", vec![attachment])
         );
+        let sent = sent_messages(&commands).len();
+        let (_, created) = create_succeeded(retry_request);
+        apply_event(&view, created, window, cx);
+        assert_eq!(sent_messages(&commands).len(), sent, "sent only once");
     })
     .unwrap();
 }
@@ -1937,7 +1959,7 @@ fn failed_create_does_not_merge_into_text_typed_on_the_blank_chat(cx: &mut TestA
 
 type SentTarget = (String, Option<shale_core::ProviderId>, ProviderKind, String);
 
-/// Text, provider and model of every `SendMessage` emitted so far.
+/// Text, provider and model of every message sent so far.
 fn sent_targets(commands: &Arc<Mutex<Vec<AppCommand>>>) -> Vec<SentTarget> {
     commands
         .lock()
@@ -1945,6 +1967,13 @@ fn sent_targets(commands: &Arc<Mutex<Vec<AppCommand>>>) -> Vec<SentTarget> {
         .iter()
         .filter_map(|c| match c {
             AppCommand::SendMessage {
+                content,
+                provider_id,
+                provider,
+                model_id,
+                ..
+            }
+            | AppCommand::StartConversation {
                 content,
                 provider_id,
                 provider,

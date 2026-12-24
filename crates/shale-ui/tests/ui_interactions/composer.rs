@@ -2031,7 +2031,7 @@ fn issue_460_new_chat_folder_choice_is_persisted_before_its_first_message(cx: &m
         window.render_frame(cx);
         window.click("composer-send-btn", cx);
         let request_id = commands.lock().unwrap().iter().find_map(|c| match c {
-            AppCommand::CreateConversation { request_id, .. } => *request_id,
+            AppCommand::StartConversation { request_id, .. } => *request_id,
             _ => None,
         });
         let created = shale_core::ConversationTree::new(shale_core::Conversation::new("New"));
@@ -2052,21 +2052,12 @@ fn issue_460_new_chat_folder_choice_is_persisted_before_its_first_message(cx: &m
     .unwrap();
 
     let cmds = commands.lock().unwrap();
-    let set_ix = cmds
-        .iter()
-        .position(|c| {
-            matches!(
-                c,
-                AppCommand::SetConversationKnowledgeFolder { folder_id, enabled: Some(false), .. }
-                    if *folder_id == off_folder
-            )
-        })
-        .expect("draft folder choice must be persisted");
-    let send_ix = cmds
-        .iter()
-        .position(|c| matches!(c, AppCommand::SendMessage { .. }))
-        .expect("queued message must be sent");
-    assert!(set_ix < send_ix);
+    // The engine saves the choice between creating the chat and sending the message.
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::StartConversation { knowledge_overrides, .. }
+            if knowledge_overrides.get(&off_folder) == Some(&false)
+    )));
 }
 
 #[gpui_kit::test]

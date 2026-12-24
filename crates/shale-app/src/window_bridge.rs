@@ -19,11 +19,11 @@ use shale_app::{
     RssDemandTracker, RssSnapshot, RssTelemetryControl, StartupTracer, rss_bytes_to_mib,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
-use shale_store::Store;
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
     run_throttled_integrity_check_weak,
 };
+use shale_store::{MaintenanceReport, StorageMaintenance, Store};
 use shale_ui::{
     CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, RssVisibilityCallback,
     STANDALONE_QUICK_ASK_MIN_SIZE, ShaleRootView, ShaleUiState,
@@ -254,6 +254,15 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) integrity_db_path: PathBuf,
     pub(crate) shutdown: Arc<ShutdownCoordinator>,
 }
+
+/// Time between background storage maintenance passes. This is also the longest
+/// time that deleted text normally stays in the `-wal` file of a running app.
+const STORAGE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Time without database writes before an older database is compacted. The last
+/// part of a compaction cannot be cancelled, so it must not start while a reply
+/// is being saved or the user is working.
+const COMPACTION_QUIET_PERIOD: Duration = Duration::from_secs(2 * 60);
 
 /// Applies Shale's application id to `options`.
 ///
@@ -759,6 +768,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         // on a full-DB scan. Uses a Weak<Store> + separate read-only
         // connection + sqlite3_interrupt handle so it never blocks
         // interactive queries or shutdown drain / WAL checkpoint.
+        let maintenance_store = Weak::clone(&integrity_store);
         let integrity_view = view.clone();
         let integrity_stop = shutdown.ui_stop_token();
         let integrity_cancel = shutdown.integrity_cancel_handle();
@@ -819,6 +829,43 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                         error = %err,
                         "background SQLite integrity check skipped due to error"
                     );
+                }
+            }
+        })
+        .detach();
+
+        // Truncate the WAL and return space freed by deletes to the OS while
+        // the app is running. Each pass runs off the UI thread, does no
+        // database work when nothing was written, gives way to user writes,
+        // and stops on shutdown.
+        let maintenance_stop = shutdown.ui_stop_token();
+        let maintenance_cancel = shutdown.integrity_cancel_handle();
+        cx.spawn(async move |cx| {
+            let mut maintenance = StorageMaintenance::new()
+                .with_compaction_quiet_period(COMPACTION_QUIET_PERIOD);
+            loop {
+                let stopped = tokio::select! {
+                    biased;
+                    () = maintenance_stop.cancelled() => true,
+                    () = cx.background_executor().timer(STORAGE_MAINTENANCE_INTERVAL) => false,
+                };
+                if stopped {
+                    break;
+                }
+                let pass_store = Weak::clone(&maintenance_store);
+                let pass_cancel = maintenance_cancel.clone();
+                let (returned, result) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = maintenance.run(&pass_store, &pass_cancel);
+                        (maintenance, result)
+                    })
+                    .await;
+                maintenance = returned;
+                match result {
+                    Ok(report) if report == MaintenanceReport::default() => {}
+                    Ok(report) => tracing::debug!(?report, "storage maintenance pass finished"),
+                    Err(err) => tracing::warn!(error = %err, "storage maintenance pass failed"),
                 }
             }
         })

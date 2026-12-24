@@ -92,10 +92,57 @@ fn quick_ask_arena_handoff_and_empty_enter_promote_transition_cleanly(cx: &mut T
     .unwrap();
 
     let cmds = commands.lock().unwrap();
-    assert!(
-        cmds.iter()
-            .any(|c| matches!(c, AppCommand::CreateConversation { .. }))
-    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::StartConversation { content, .. }
+        if content == "Compare B-trees and LSM trees"
+    )));
+}
+
+/// "Open in Arena" clears `quick_ask_open`, but the standalone window still shows its card.
+#[gpui_kit::test]
+fn standalone_quick_ask_still_opens_the_full_chat_after_open_in_arena(cx: &mut TestAppContext) {
+    for use_button in [false, true] {
+        let mut state = demo_showcase_state();
+        state.standalone_quick_ask = true;
+        state.quick_ask_open = true;
+        state.quick_ask.prompt = "First question".into();
+        state.quick_ask.response.clear();
+        let (handle, view, commands) = mount_window(cx, state);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("quick-ask-arena", cx);
+            window.render_frame(cx);
+            let input = view.read(cx).quick_ask_input().clone();
+            input.update(cx, |input, cx| {
+                input.set_value("Second question", window, cx);
+                input.focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            if use_button {
+                window.click("quick-ask-promote", cx);
+            } else {
+                window.press("secondary-enter", cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let sent: Vec<String> = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|command| match command {
+                AppCommand::StartConversation { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, ["Second question"], "button: {use_button}");
+    }
 }
 
 #[gpui_kit::test]
@@ -145,7 +192,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
             assert!(
                 !cmds.iter().any(|c| matches!(
                     c,
-                    AppCommand::PromoteQuickAsk { .. } | AppCommand::CreateConversation { .. }
+                    AppCommand::PromoteQuickAsk { .. } | AppCommand::StartConversation { .. }
                 )),
                 "plain Enter must stream in place rather than promoting to a full chat"
             );
@@ -360,8 +407,10 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
                 "Cmd-Enter after editing prompt must NOT promote stale answer A"
             );
             assert!(
-                cmds.iter()
-                    .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+                cmds.iter().any(|c| matches!(
+                    c,
+                    AppCommand::StartConversation { content, .. } if content == "Question B"
+                )),
                 "Cmd-Enter after editing prompt must create a new conversation to stream Question B"
             );
         }
@@ -477,7 +526,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
             );
             assert!(
                 cmds.iter()
-                    .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+                    .any(|c| matches!(c, AppCommand::StartConversation { .. })),
                 "Cmd-Enter after QuickAskError must stream fresh in a new conversation"
             );
         }
@@ -531,7 +580,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
             );
             assert!(
                 cmds.iter()
-                    .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+                    .any(|c| matches!(c, AppCommand::StartConversation { .. })),
                 "Cmd-Enter mid-stream must create a new conversation to stream fresh"
             );
         }
@@ -855,8 +904,8 @@ fn quick_ask_open_in_full_chat_switches_initiating_window_and_preserves_second_w
             .lock()
             .unwrap()
             .iter()
-            .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
-        "one Cmd/Ctrl+Enter must not also create a second conversation"
+            .any(|c| matches!(c, AppCommand::StartConversation { .. })),
+        "the shortcut must not also send the answered question again in a new conversation"
     );
 
     let mut conv2 = Conversation::new("What is zero-copy parsing?");
@@ -945,7 +994,7 @@ fn quick_ask_open_in_full_chat_switches_initiating_window_and_preserves_second_w
     .unwrap();
 }
 
-/// Counts the `(RunQuickAsk, CreateConversation, PromoteQuickAsk)` commands emitted by one press
+/// Counts the `(RunQuickAsk, StartConversation, PromoteQuickAsk)` commands emitted by one press
 /// of `key`, after every deferred input event has been delivered.
 fn commands_from_one_quick_ask_key_press(
     cx: &mut TestAppContext,
@@ -999,7 +1048,7 @@ fn commands_from_one_quick_ask_key_press(
     let count = |matches: fn(&AppCommand) -> bool| commands.iter().filter(|c| matches(c)).count();
     (
         count(|c| matches!(c, AppCommand::RunQuickAsk { .. })),
-        count(|c| matches!(c, AppCommand::CreateConversation { .. })),
+        count(|c| matches!(c, AppCommand::StartConversation { .. })),
         count(|c| matches!(c, AppCommand::PromoteQuickAsk { .. })),
     )
 }
@@ -1901,7 +1950,7 @@ fn only_promotion(
     assert!(
         !commands
             .iter()
-            .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+            .any(|c| matches!(c, AppCommand::StartConversation { .. })),
         "the standalone window closes, so it must not queue a send for itself"
     );
     let promotions: Vec<_> = commands

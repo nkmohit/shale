@@ -1490,6 +1490,29 @@ pub enum AppCommand {
         /// [`CoreEvent::ConversationCreated`] or [`CoreEvent::ConversationCreateFailed`].
         request_id: Option<u64>,
     },
+    /// Creates a conversation and sends its first message.
+    ///
+    /// This is one command, so that the message does not wait in the window until
+    /// the conversation exists. It is saved in a second step after the conversation.
+    /// When quitting, that step starts only within the engine's drain time (2
+    /// seconds), so a database that stays busy for longer still loses the message.
+    StartConversation {
+        /// Per-request correlation token, as in [`Self::CreateConversation`].
+        request_id: Option<u64>,
+        /// Allocated by the initiating window.
+        conversation_id: ConversationId,
+        title: Option<String>,
+        preset_id: Option<PresetId>,
+        content: String,
+        attachments: Vec<Attachment>,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: String,
+        params: ModelParams,
+        use_knowledge: bool,
+        /// Knowledge folder choices made in the blank chat, saved before the message is sent.
+        knowledge_overrides: HashMap<String, bool>,
+    },
     /// Renames a conversation.
     RenameConversation {
         conversation_id: ConversationId,
@@ -1847,6 +1870,7 @@ impl AppCommand {
             self,
             Self::SelectConversation { .. }
                 | Self::CreateConversation { .. }
+                | Self::StartConversation { .. }
                 | Self::EditAndBranch { .. }
                 | Self::Regenerate { .. }
                 | Self::SwitchBranch { .. }

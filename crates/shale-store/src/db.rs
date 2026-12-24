@@ -4,12 +4,14 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use shale_core::SecretStore;
 
 use crate::error::{StoreError, StoreResult};
+use crate::integrity::IntegrityCheckCancel;
 use crate::migrations;
 use crate::profile::{ProfileStorage, profile_storage};
 
@@ -520,7 +522,15 @@ PRAGMA synchronous = NORMAL;";
 /// cache to ~8 MiB, and `mmap_size = 0` keeps file-backed database pages in
 /// the OS buffer cache rather than faulting duplicate per-connection `mmap`
 /// mappings into process RSS across large multi-conversation profiles.
+///
+/// * `secure_delete = ON` overwrites deleted rows and freed pages with zeros.
+///   `FAST` is not enough: it leaves old bytes in pages on the freelist.
+/// * `journal_size_limit` (16 MiB) shrinks the `-wal` file on the first commit
+///   after a checkpoint resets it. Without it the file keeps the size of the
+///   largest transaction until exit.
 const POST_WAL_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
+PRAGMA secure_delete = ON;
+PRAGMA journal_size_limit = 16777216;
 PRAGMA cache_size = -8000;
 PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 0;";
@@ -537,12 +547,29 @@ const READ_POOL_SIZE: usize = 4;
 /// page cache to ~4 MiB and disables `mmap` so switching across dozens of
 /// conversations does not pin duplicate file mappings or 64 MiB caches per
 /// pool connection in process RSS.
+/// `secure_delete` and `journal_size_limit` are absent because they only affect
+/// writes.
 const READ_ONLY_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
 PRAGMA query_only = ON;
 PRAGMA foreign_keys = ON;
 PRAGMA cache_size = -4000;
 PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 0;";
+
+/// Selects incremental auto-vacuum for a database that has no pages yet, then
+/// switches it to WAL.
+///
+/// SQLite only accepts a new `auto_vacuum` mode before the first page is
+/// written, and switching to WAL writes that page, so the order matters. An
+/// existing database is converted later by
+/// [`crate::maintenance::StorageMaintenance`], because that needs a `VACUUM`.
+fn enable_auto_vacuum_and_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    if page_count == 0 {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    }
+    conn.execute_batch("PRAGMA journal_mode = WAL;")
+}
 
 /// Applies connection pragmas safely under concurrent first-run opens.
 ///
@@ -556,7 +583,7 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
 
     const MAX_WAL_RETRIES: usize = 100;
     for attempt in 0..MAX_WAL_RETRIES {
-        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+        match enable_auto_vacuum_and_wal(conn) {
             Ok(()) => break,
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if matches!(
@@ -682,6 +709,143 @@ impl ReadPool {
     }
 }
 
+/// Counts one thread waiting for the writer connection until dropped.
+///
+/// Background compaction polls the count and aborts as soon as it is non-zero,
+/// so a long `VACUUM` gives way to user writes.
+pub(crate) struct WaitingWriter<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingWriter<'a> {
+    pub(crate) fn register(waiting_writers: &'a AtomicUsize) -> Self {
+        waiting_writers.fetch_add(1, Ordering::SeqCst);
+        Self(waiting_writers)
+    }
+}
+
+impl Drop for WaitingWriter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Longest time [`MemoryMapPause::pause`] waits for busy connections.
+const MEMORY_MAP_PAUSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Switches memory mapping off on the connections of a [`Store`] so that the
+/// database file can be shortened, and restores it when dropped.
+///
+/// Windows cannot shorten a file while any connection has it mapped. SQLite
+/// ignores that error, so the cut-off end would silently stay in the file. The
+/// connections stay usable meanwhile and read without the mapping.
+pub(crate) struct MemoryMapPause<'a> {
+    store: &'a Store,
+    cancel: &'a IntegrityCheckCancel,
+    /// Mapping size to restore for each paused connection: the writer, then the
+    /// slots of the read pool. A slot without a connection is not paused; the
+    /// connection it opens later is not mapped.
+    previous_sizes: Vec<Option<i64>>,
+}
+
+impl<'a> MemoryMapPause<'a> {
+    /// Prepares a pause. Nothing changes until [`Self::pause`] is called.
+    pub(crate) fn new(store: &'a Store, cancel: &'a IntegrityCheckCancel) -> Self {
+        Self {
+            store,
+            cancel,
+            previous_sizes: vec![None; 1 + store.read_pool_size()],
+        }
+    }
+
+    /// Switches mapping off on every connection that is not paused yet.
+    ///
+    /// Skips a connection that stays busy. The caller has to check the size of
+    /// the file in any case, because other processes can map it too.
+    pub(crate) fn pause(&mut self) -> StoreResult<()> {
+        let deadline = Instant::now() + MEMORY_MAP_PAUSE_TIMEOUT;
+        let mut sizes = self.previous_sizes.iter_mut();
+        if let Some(size) = sizes.next() {
+            pause_memory_map(&self.store.conn, size, self.cancel, deadline)?;
+        }
+        for (slot, size) in self.store.read_slots().zip(sizes) {
+            pause_memory_map(slot, size, self.cancel, deadline)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MemoryMapPause<'_> {
+    fn drop(&mut self) {
+        let mut sizes = self.previous_sizes.iter();
+        if let Some(size) = sizes.next() {
+            restore_memory_map(&self.store.conn, *size, self.cancel);
+        }
+        for (slot, size) in self.store.read_slots().zip(sizes) {
+            restore_memory_map(slot, *size, self.cancel);
+        }
+    }
+}
+
+fn pause_memory_map<C: ConnectionSlot>(
+    connection: &Mutex<C>,
+    previous_size: &mut Option<i64>,
+    cancel: &IntegrityCheckCancel,
+    deadline: Instant,
+) -> StoreResult<()> {
+    if previous_size.is_some() {
+        return Ok(());
+    }
+    let guard = loop {
+        match connection.try_lock() {
+            Ok(guard) => break guard,
+            Err(TryLockError::Poisoned(poisoned)) => {
+                break recover_connection(connection, poisoned)?;
+            }
+            Err(TryLockError::WouldBlock)
+                if cancel.is_cancelled() || Instant::now() >= deadline =>
+            {
+                return Ok(());
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    if let Some(conn) = guard.connection() {
+        *previous_size = Some(memory_map_size(conn)?);
+        conn.execute_batch("PRAGMA mmap_size = 0;")?;
+    }
+    Ok(())
+}
+
+fn restore_memory_map<C: ConnectionSlot>(
+    connection: &Mutex<C>,
+    previous_size: Option<i64>,
+    cancel: &IntegrityCheckCancel,
+) {
+    let Some(size) = previous_size.filter(|size| *size > 0) else {
+        return;
+    };
+    // After cancellation the app is quitting, so do not wait for a connection
+    // that will be closed anyway.
+    let guard = if cancel.is_cancelled() {
+        connection.try_lock().ok()
+    } else {
+        lock_connection(connection).ok()
+    };
+    if let Some(guard) = guard
+        && let Some(conn) = guard.connection()
+        && let Err(err) = conn.execute_batch(&format!("PRAGMA mmap_size = {size};"))
+    {
+        tracing::warn!(error = %err, "could not switch memory mapping back on");
+    }
+}
+
+/// Returns the memory mapping limit of a connection in bytes (`0` if off).
+fn memory_map_size(conn: &Connection) -> StoreResult<i64> {
+    let size = conn
+        .query_row("PRAGMA mmap_size", [], |row| row.get(0))
+        .optional()?;
+    Ok(size.unwrap_or(0))
+}
+
 /// A connection, or a read-pool slot whose connection may not be open yet.
 trait ConnectionSlot {
     fn connection(&self) -> Option<&Connection>;
@@ -767,6 +931,7 @@ const OLD_LOCAL_PRIVATE_PROMPT: &str = "You are a fast, private, local assistant
 /// Every method is synchronous and must not be called from a UI thread.
 pub struct Store {
     conn: Mutex<Connection>,
+    waiting_writers: Arc<AtomicUsize>,
     read_pool: Option<ReadPool>,
     secrets: Arc<dyn SecretStore>,
     /// Serializes changes to MCP servers, which span SQLite and the secret store.
@@ -925,6 +1090,7 @@ impl Store {
             .map(|db_path| ReadPool::new(db_path.clone(), READ_POOL_SIZE));
         Ok(Self {
             conn: Mutex::new(conn),
+            waiting_writers: Arc::new(AtomicUsize::new(0)),
             read_pool,
             secrets,
             mcp_change_lock: Mutex::new(()),
@@ -985,7 +1151,25 @@ impl Store {
     }
 
     fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
+        match self.conn.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                return recover_connection(&self.conn, poisoned);
+            }
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let _waiting = WaitingWriter::register(&self.waiting_writers);
         lock_connection(&self.conn)
+    }
+
+    /// Slots of the read pool, some of which may not hold a connection yet.
+    fn read_slots(&self) -> impl Iterator<Item = &Mutex<Option<Connection>>> {
+        self.read_pool.iter().flat_map(|pool| &pool.slots)
+    }
+
+    /// Number of threads currently blocked on the writer connection.
+    pub(crate) fn waiting_writers(&self) -> &Arc<AtomicUsize> {
+        &self.waiting_writers
     }
 
     /// Runs `f` with exclusive access to the primary (writer) connection.
@@ -1179,11 +1363,48 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        FormerLocation, ProfileStorage, Store, database_in, default_database_locations,
-        default_db_path, is_name_taken, profile_storage, windows_database_locations,
-        write_private_temp_sibling,
+        FormerLocation, MemoryMapPause, ProfileStorage, Store, database_in,
+        default_database_locations, default_db_path, is_name_taken, memory_map_size,
+        profile_storage, windows_database_locations, write_private_temp_sibling,
     };
-    use crate::{MemorySecretStore, StoreError, StoreResult};
+    use crate::{IntegrityCheckCancel, MemorySecretStore, StoreError, StoreResult};
+
+    #[test]
+    fn memory_map_pause_covers_every_connection_and_restores_it() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("mapped.db"),
+            Arc::new(MemorySecretStore::new()),
+        )
+        .unwrap();
+        // Production connections are not mapped, so map the writer and one reader here.
+        store.list_presets().unwrap();
+        assert_eq!(store.open_read_pool_connections(), 1);
+        let map = |conn: &rusqlite::Connection| {
+            conn.execute_batch("PRAGMA mmap_size = 1048576;").unwrap();
+        };
+        store.with_conn(|conn| Ok(map(conn))).unwrap();
+        store.with_read_conn(|conn| Ok(map(conn))).unwrap();
+        let sizes = || -> Vec<i64> {
+            [
+                store.with_conn(|conn| memory_map_size(conn)).unwrap(),
+                store.with_read_conn(memory_map_size).unwrap(),
+            ]
+            .into()
+        };
+        let before = sizes();
+        assert!(before.iter().all(|size| *size > 0), "{before:?}");
+
+        let cancel = IntegrityCheckCancel::new();
+        let mut pause = MemoryMapPause::new(&store, &cancel);
+        pause.pause().unwrap();
+        // A second call must not take 0 for the size to restore.
+        pause.pause().unwrap();
+        assert!(sizes().iter().all(|size| *size == 0));
+
+        drop(pause);
+        assert_eq!(sizes(), before);
+    }
 
     #[test]
     fn default_database_locations_follow_the_platform() {

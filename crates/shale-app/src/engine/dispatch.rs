@@ -378,6 +378,60 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_create_conversation(&s, conv, request_id).await;
             });
         }
+        AppCommand::StartConversation {
+            request_id,
+            conversation_id,
+            title,
+            preset_id,
+            content,
+            attachments,
+            provider_id,
+            provider,
+            model_id,
+            params,
+            use_knowledge,
+            knowledge_overrides,
+        } => {
+            let mut conv = Conversation::new(
+                title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "New Chat".into()),
+            );
+            conv.id = conversation_id;
+            conv.preset_id = preset_id;
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                // After a failure the window gives the text back to the user, so a second try
+                // here could save a message that the user then sends again.
+                if !handle_create_conversation(&s, conv, request_id).await {
+                    return;
+                }
+                for (folder_id, enabled) in knowledge_overrides {
+                    handle_set_conversation_knowledge_folder(
+                        &s,
+                        conversation_id,
+                        folder_id,
+                        Some(enabled),
+                    )
+                    .await;
+                }
+                handle_send_message(
+                    &s,
+                    SendMessageParams {
+                        conversation_id,
+                        parent_id: None,
+                        content,
+                        attachments,
+                        provider_id,
+                        provider,
+                        model_id,
+                        params,
+                        use_knowledge,
+                    },
+                )
+                .await;
+            });
+        }
         AppCommand::RenameConversation {
             conversation_id,
             title,

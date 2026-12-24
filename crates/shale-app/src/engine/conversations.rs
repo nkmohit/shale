@@ -121,11 +121,12 @@ pub(super) async fn handle_clear_composer_draft(
     }
 }
 
+/// Returns whether the conversation was created. The window is told either way.
 pub(super) async fn handle_create_conversation(
     state: &Arc<EngineState>,
     conv: Conversation,
     request_id: Option<u64>,
-) {
+) -> bool {
     let epoch = state.tree_cache_epoch();
     let store = Arc::clone(&state.store);
     let conv_id = conv.id;
@@ -139,12 +140,14 @@ pub(super) async fn handle_create_conversation(
                 tree: Box::new(tree),
             });
             state.emit_conversation_summary_updated(conv_id).await;
+            true
         }
         Ok(Err(err)) => {
             state.emit(CoreEvent::ConversationCreateFailed {
                 request_id,
                 error: format!("Could not create conversation: {err}"),
             });
+            false
         }
         Err(err) => {
             tracing::error!(error = %err, "create conversation panicked");
@@ -152,6 +155,7 @@ pub(super) async fn handle_create_conversation(
                 request_id,
                 error: "Could not create conversation: worker task failed.".to_owned(),
             });
+            false
         }
     }
 }

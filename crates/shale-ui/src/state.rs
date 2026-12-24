@@ -723,7 +723,8 @@ pub(crate) struct ModelSelection {
     pub(crate) model_id: String,
 }
 
-/// Queued outgoing message awaiting its correlated [`CoreEvent::ConversationCreated`] event.
+/// First message of a new chat. The engine has it already; this copy gives the text back when
+/// the chat could not be created, and is dropped at the matching [`CoreEvent::ConversationCreated`].
 #[derive(Debug, Clone)]
 pub struct PendingSend {
     pub request_id: u64,
@@ -736,15 +737,6 @@ pub struct PendingSend {
     pub use_knowledge: bool,
     /// Knowledge folder choices of the blank chat the message was sent from.
     pub knowledge_overrides: HashMap<String, bool>,
-}
-
-/// Resolved first-message dispatch produced when a window's correlated
-/// [`CoreEvent::ConversationCreated`] arrives.
-#[derive(Debug, Clone)]
-pub struct PendingSendDispatch {
-    pub conversation_id: ConversationId,
-    pub parent_id: Option<MessageId>,
-    pub pending: PendingSend,
 }
 
 /// Conversation action that calls the active model outside the composer's own send path.
@@ -1333,7 +1325,6 @@ pub struct CoreEventEffect {
     pub sync_provider_urls: bool,
     pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
-    pub flush_pending_send: Option<PendingSendDispatch>,
     /// Entry of [`ShaleUiState::failed_sends`] the view may put back into the composer, provided
     /// the composer (whose text only the view can read) is still empty.
     pub restore_failed_send: Option<u64>,
@@ -4593,17 +4584,10 @@ impl ShaleUiState {
                         .insert(loaded_id, choices.clone());
                     effect.persist_knowledge_overrides = Some((loaded_id, choices));
                 }
-                if let Some(pending) = pending {
-                    effect.flush_pending_send = Some(PendingSendDispatch {
-                        conversation_id: loaded_id,
-                        parent_id: tree.conversation().active_leaf,
-                        pending,
-                    });
-                }
                 if is_current_create {
                     self.pending_create_request_id = None;
                 }
-                // A superseded create still delivers its message above, but leaves the window on
+                // A superseded create still delivers its message, but leaves the window on
                 // whatever the user opened since.
                 if is_current_create || accepts_uncorrelated {
                     self.apply_loaded_conversation_tree(*tree, &mut effect);
@@ -14933,7 +14917,7 @@ mod tests {
                 pending_sends: vec![PendingSend {
                     request_id: req_a,
                     content: "First message for Window A".into(),
-                    attachments: vec![att_a.clone()],
+                    attachments: vec![att_a],
                     provider_id: None,
                     provider: ProviderKind::Anthropic,
                     model_id: DEFAULT_MODEL_ID.into(),
@@ -14950,7 +14934,7 @@ mod tests {
                 pending_sends: vec![PendingSend {
                     request_id: req_b,
                     content: "First message for Window B".into(),
-                    attachments: vec![att_b.clone()],
+                    attachments: vec![att_b],
                     provider_id: None,
                     provider: ProviderKind::OpenAi,
                     model_id: DEFAULT_OPENAI_MODEL_ID.into(),
@@ -14982,8 +14966,10 @@ mod tests {
             let eff_u_b = win_b.apply_core_event(CoreEvent::ConversationLoaded {
                 tree: Box::new(unrelated_tree),
             });
-            assert!(eff_u_a.flush_pending_send.is_none());
-            assert!(eff_u_b.flush_pending_send.is_none());
+            assert!(eff_u_a.persist_knowledge_overrides.is_none());
+            assert!(eff_u_b.persist_knowledge_overrides.is_none());
+            assert_eq!(win_a.pending_sends.len(), 1);
+            assert_eq!(win_b.pending_sends.len(), 1);
             assert!(win_a.active_tree.is_none());
             assert!(win_b.active_tree.is_none());
 
@@ -15002,37 +14988,16 @@ mod tests {
                 vec![ev_a, ev_b]
             };
 
-            let mut dispatches_a = Vec::new();
-            let mut dispatches_b = Vec::new();
+            // The engine has both messages already, so the windows only drop their copies.
             for ev in events {
-                if let Some(d) = win_a.apply_core_event(ev.clone()).flush_pending_send {
-                    dispatches_a.push(d);
-                }
-                if let Some(d) = win_b.apply_core_event(ev).flush_pending_send {
-                    dispatches_b.push(d);
-                }
+                win_a.apply_core_event(ev.clone());
+                win_b.apply_core_event(ev);
             }
 
-            assert_eq!(dispatches_a.len(), 1);
-            assert_eq!(dispatches_a[0].conversation_id, conv_a_id);
-            assert_eq!(dispatches_a[0].parent_id, None);
-            assert_eq!(
-                dispatches_a[0].pending.content,
-                "First message for Window A"
-            );
-            assert_eq!(dispatches_a[0].pending.attachments, vec![att_a]);
             assert_eq!(win_a.active_conversation_id(), Some(conv_a_id));
             assert!(win_a.pending_sends.is_empty());
             assert!(win_a.pending_create_request_id.is_none());
 
-            assert_eq!(dispatches_b.len(), 1);
-            assert_eq!(dispatches_b[0].conversation_id, conv_b_id);
-            assert_eq!(dispatches_b[0].parent_id, None);
-            assert_eq!(
-                dispatches_b[0].pending.content,
-                "First message for Window B"
-            );
-            assert_eq!(dispatches_b[0].pending.attachments, vec![att_b]);
             assert_eq!(win_b.active_conversation_id(), Some(conv_b_id));
             assert!(win_b.pending_sends.is_empty());
             assert!(win_b.pending_create_request_id.is_none());
@@ -15078,7 +15043,6 @@ mod tests {
             request_id: Some(req_fail),
             error: "SQLite constraint failed".into(),
         });
-        assert!(eff_fail.flush_pending_send.is_none());
         assert_eq!(eff_fail.restore_failed_send, Some(req_fail));
         assert_eq!(win.failed_sends.len(), 1);
         assert_eq!(win.failed_sends[0].content, "Draft that failed to persist");
@@ -15091,25 +15055,23 @@ mod tests {
         assert!(win.notifications.iter().any(|n| n.title == "Create Failed"));
 
         // Subsequent unrelated ConversationLoaded (even when explicitly opened) and
-        // unrelated ConversationCreated must never emit flush_pending_send.
+        // unrelated ConversationCreated must never take the kept message.
         let existing_conv = Conversation::new("Existing Thread");
         let existing_id = existing_conv.id;
         let existing_msg = Message::user(existing_id, None, "prior turn");
         let existing_tree =
             ConversationTree::from_messages(existing_conv, vec![existing_msg]).expect("existing");
         win.pending_conversation_id = Some(existing_id);
-        let eff_load = win.apply_core_event(CoreEvent::ConversationLoaded {
+        win.apply_core_event(CoreEvent::ConversationLoaded {
             tree: Box::new(existing_tree),
         });
-        assert!(eff_load.flush_pending_send.is_none());
         assert_eq!(win.active_conversation_id(), Some(existing_id));
 
         let other_tree = ConversationTree::new(Conversation::new("Other Window Chat"));
-        let eff_created = win.apply_core_event(CoreEvent::ConversationCreated {
+        win.apply_core_event(CoreEvent::ConversationCreated {
             request_id: Some(req_other),
             tree: Box::new(other_tree),
         });
-        assert!(eff_created.flush_pending_send.is_none());
         assert_eq!(win.active_conversation_id(), Some(existing_id));
         assert!(win.composer_attachments.is_empty());
         assert_eq!(win.failed_sends[0].attachments, vec![att_1, att_2]);
