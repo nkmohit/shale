@@ -5,7 +5,7 @@ use shale_core::provider::{ModelPricing, ProviderKind, default_model_pricing};
 use crate::error::ProviderError;
 use crate::http::validate_base_url;
 
-use super::catalog::preset_model;
+use super::catalog::{PresetModelSpec, preset_model};
 use super::{PresetCategory, ProviderPreset};
 
 /// Renders a validated Azure OpenAI base URL from a resource name (and optional
@@ -88,26 +88,28 @@ pub(super) fn litellm_preset() -> ProviderPreset {
         api_key_env_hint: "LITELLM_API_KEY".to_owned(),
         docs_url: "https://docs.litellm.ai/docs/simple_proxy".to_owned(),
         default_models: vec![
-            preset_model(
-                "gpt-6.2-sol",
-                "GPT-6.2 Sol (via LiteLLM)",
-                1_050_000,
-                128_000,
-                true,
-                true,
-                true,
-                default_model_pricing("gpt-6.2-sol").or(Some(ModelPricing::new(2.00, 10.00))),
-            ),
-            preset_model(
-                "claude-sonnet-5-5",
-                "Claude Sonnet 5.5 (via LiteLLM)",
-                1_000_000,
-                128_000,
-                true,
-                true,
-                true,
-                default_model_pricing("claude-sonnet-5-5").or(Some(ModelPricing::new(2.00, 10.00))),
-            ),
+            preset_model(PresetModelSpec {
+                id: "gpt-6.2-sol",
+                display_name: "GPT-6.2 Sol (via LiteLLM)",
+                context_window: 1_050_000,
+                max_output_tokens: 128_000,
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: true,
+                pricing: default_model_pricing("gpt-6.2-sol")
+                    .or(Some(ModelPricing::new(2.00, 10.00))),
+            }),
+            preset_model(PresetModelSpec {
+                id: "claude-sonnet-5-5",
+                display_name: "Claude Sonnet 5.5 (via LiteLLM)",
+                context_window: 1_000_000,
+                max_output_tokens: 128_000,
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: true,
+                pricing: default_model_pricing("claude-sonnet-5-5")
+                    .or(Some(ModelPricing::new(2.00, 10.00))),
+            }),
         ],
         category: PresetCategory::Gateway,
         requires_api_key: false,
@@ -127,36 +129,9 @@ pub(super) fn azure_openai_preset() -> ProviderPreset {
         api_key_env_hint: "AZURE_OPENAI_API_KEY".to_owned(),
         docs_url: "https://learn.microsoft.com/en-us/azure/ai-services/openai/reference".to_owned(),
         default_models: vec![
-            preset_model(
-                "gpt-6.3-astra",
-                "GPT-6.3 Astra (Azure)",
-                1_050_000,
-                128_000,
-                true,
-                true,
-                true,
-                default_model_pricing("gpt-6.3-astra").or(Some(ModelPricing::new(8.00, 40.00))),
-            ),
-            preset_model(
-                "gpt-6.2-sol",
-                "GPT-6.2 Sol (Azure)",
-                1_050_000,
-                128_000,
-                true,
-                true,
-                true,
-                default_model_pricing("gpt-6.2-sol").or(Some(ModelPricing::new(2.00, 10.00))),
-            ),
-            preset_model(
-                "gpt-6-luna",
-                "GPT-6 Luna (Azure)",
-                1_050_000,
-                128_000,
-                true,
-                true,
-                true,
-                default_model_pricing("gpt-6-luna").or(Some(ModelPricing::new(0.10, 0.50))),
-            ),
+            preset_model(PresetModelSpec { id: "gpt-6.3-astra", display_name: "GPT-6.3 Astra (Azure)", context_window: 1_050_000, max_output_tokens: 128_000, supports_vision: true, supports_tools: true, supports_reasoning: true, pricing: default_model_pricing("gpt-6.3-astra").or(Some(ModelPricing::new(8.00, 40.00))) }),
+            preset_model(PresetModelSpec { id: "gpt-6.2-sol", display_name: "GPT-6.2 Sol (Azure)", context_window: 1_050_000, max_output_tokens: 128_000, supports_vision: true, supports_tools: true, supports_reasoning: true, pricing: default_model_pricing("gpt-6.2-sol").or(Some(ModelPricing::new(2.00, 10.00))) }),
+            preset_model(PresetModelSpec { id: "gpt-6-luna", display_name: "GPT-6 Luna (Azure)", context_window: 1_050_000, max_output_tokens: 128_000, supports_vision: true, supports_tools: true, supports_reasoning: true, pricing: default_model_pricing("gpt-6-luna").or(Some(ModelPricing::new(0.10, 0.50))) }),
         ],
         category: PresetCategory::Gateway,
         requires_api_key: true,
@@ -176,39 +151,39 @@ pub(super) fn vercel_ai_gateway_preset() -> ProviderPreset {
         api_key_env_hint: "AI_GATEWAY_API_KEY".to_owned(),
         docs_url: "https://vercel.com/docs/ai-gateway".to_owned(),
         default_models: vec![
-            preset_model(
-                "openai/gpt-6.2-sol",
-                "GPT-6.2 Sol (Vercel Gateway)",
-                1_050_000,
-                128_000,
-                true,
-                true,
-                true,
-                default_model_pricing("openai/gpt-6.2-sol")
+            preset_model(PresetModelSpec {
+                id: "openai/gpt-6.2-sol",
+                display_name: "GPT-6.2 Sol (Vercel Gateway)",
+                context_window: 1_050_000,
+                max_output_tokens: 128_000,
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: true,
+                pricing: default_model_pricing("openai/gpt-6.2-sol")
                     .or(Some(ModelPricing::new(2.00, 10.00))),
-            ),
-            preset_model(
-                "anthropic/claude-sonnet-5-5",
-                "Claude Sonnet 5.5 (Vercel Gateway)",
-                1_000_000,
-                128_000,
-                true,
-                true,
-                true,
-                default_model_pricing("anthropic/claude-sonnet-5-5")
+            }),
+            preset_model(PresetModelSpec {
+                id: "anthropic/claude-sonnet-5-5",
+                display_name: "Claude Sonnet 5.5 (Vercel Gateway)",
+                context_window: 1_000_000,
+                max_output_tokens: 128_000,
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: true,
+                pricing: default_model_pricing("anthropic/claude-sonnet-5-5")
                     .or(Some(ModelPricing::new(2.00, 10.00))),
-            ),
-            preset_model(
-                "google/gemini-4-hydrogen",
-                "Gemini 4 Hydrogen (Vercel Gateway)",
-                1_048_576,
-                65_536,
-                true,
-                true,
-                true,
-                default_model_pricing("google/gemini-4-hydrogen")
+            }),
+            preset_model(PresetModelSpec {
+                id: "google/gemini-4-hydrogen",
+                display_name: "Gemini 4 Hydrogen (Vercel Gateway)",
+                context_window: 1_048_576,
+                max_output_tokens: 65_536,
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: true,
+                pricing: default_model_pricing("google/gemini-4-hydrogen")
                     .or(Some(ModelPricing::new(1.50, 7.50))),
-            ),
+            }),
         ],
         category: PresetCategory::Gateway,
         requires_api_key: true,
@@ -229,27 +204,9 @@ pub(super) fn cloudflare_ai_gateway_preset() -> ProviderPreset {
         api_key_env_hint: "CF_AIG_TOKEN".to_owned(),
         docs_url: "https://developers.cloudflare.com/ai-gateway/usage/chat-completion/".to_owned(),
         default_models: vec![
-            preset_model(
-                "openai/gpt-6.2-sol",
-                "GPT-6.2 Sol (Cloudflare Gateway)",
-                1_050_000,
-                128_000,
-                true,
-                true,
-                true,
-                default_model_pricing("openai/gpt-6.2-sol").or(Some(ModelPricing::new(2.00, 10.00))),
-            ),
-            preset_model(
-                "anthropic/claude-sonnet-5-5",
-                "Claude Sonnet 5.5 (Cloudflare Gateway)",
-                1_000_000,
-                128_000,
-                true,
-                true,
-                true,
-                default_model_pricing("anthropic/claude-sonnet-5-5")
-                    .or(Some(ModelPricing::new(2.00, 10.00))),
-            ),
+            preset_model(PresetModelSpec { id: "openai/gpt-6.2-sol", display_name: "GPT-6.2 Sol (Cloudflare Gateway)", context_window: 1_050_000, max_output_tokens: 128_000, supports_vision: true, supports_tools: true, supports_reasoning: true, pricing: default_model_pricing("openai/gpt-6.2-sol").or(Some(ModelPricing::new(2.00, 10.00))) }),
+            preset_model(PresetModelSpec { id: "anthropic/claude-sonnet-5-5", display_name: "Claude Sonnet 5.5 (Cloudflare Gateway)", context_window: 1_000_000, max_output_tokens: 128_000, supports_vision: true, supports_tools: true, supports_reasoning: true, pricing: default_model_pricing("anthropic/claude-sonnet-5-5")
+                    .or(Some(ModelPricing::new(2.00, 10.00))) }),
         ],
         category: PresetCategory::Gateway,
         requires_api_key: true,

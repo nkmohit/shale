@@ -19,19 +19,27 @@ use super::local::{
 };
 use super::{PresetCategory, ProviderPreset};
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn preset_model(
-    id: &str,
-    display_name: &str,
-    context_window: u32,
-    max_output_tokens: u32,
-    supports_vision: bool,
-    supports_tools: bool,
-    supports_reasoning: bool,
-    pricing: Option<ModelPricing>,
+pub(super) fn preset_model(spec: PresetModelSpec<'_>) -> ModelInfo {
+    preset_model_for(ProviderKind::OpenAiCompatible, spec)
+}
+
+/// One model of a preset.
+pub(super) struct PresetModelSpec<'a> {
+    pub(super) id: &'a str,
+    pub(super) display_name: &'a str,
+    pub(super) context_window: u32,
+    pub(super) max_output_tokens: u32,
+    pub(super) supports_vision: bool,
+    pub(super) supports_tools: bool,
+    pub(super) supports_reasoning: bool,
+    pub(super) pricing: Option<ModelPricing>,
+}
+
+pub(super) fn preset_model_for(
+    provider_kind: ProviderKind,
+    spec: PresetModelSpec<'_>,
 ) -> ModelInfo {
-    preset_model_for(
-        ProviderKind::OpenAiCompatible,
+    let PresetModelSpec {
         id,
         display_name,
         context_window,
@@ -40,21 +48,7 @@ pub(super) fn preset_model(
         supports_tools,
         supports_reasoning,
         pricing,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn preset_model_for(
-    provider_kind: ProviderKind,
-    id: &str,
-    display_name: &str,
-    context_window: u32,
-    max_output_tokens: u32,
-    supports_vision: bool,
-    supports_tools: bool,
-    supports_reasoning: bool,
-    pricing: Option<ModelPricing>,
-) -> ModelInfo {
+    } = spec;
     ModelInfo {
         id: id.to_owned(),
         provider_kind,
