@@ -16,7 +16,9 @@ use super::conversations::{
     handle_select_branch_node, handle_select_conversation, handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
-use super::folder_setup::{handle_save_folder_setup, handle_set_conversation_preset};
+use super::folder_setup::{
+    handle_accept_imported_folder_setup, handle_save_folder_setup, handle_set_conversation_preset,
+};
 use super::import_export::{
     dispatch_export_artifact, handle_export_conversation, handle_import_auto,
     handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
@@ -312,6 +314,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Folders, async move {
                 handle_save_folder_setup(&s, folder_id, instructions, default_preset_id).await;
+            });
+        }
+        AppCommand::AcceptImportedFolderSetup { conversation_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_accept_imported_folder_setup(&s, conversation_id).await;
             });
         }
         AppCommand::SetConversationPreset {

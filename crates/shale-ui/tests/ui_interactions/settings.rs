@@ -633,13 +633,20 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         "shale-thread.json"
     );
 
-    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let mut state = demo_showcase_state();
+    let mut folder = shale_core::Folder::new("Client X", 0);
+    folder.instructions = Some("Private rules.".into());
+    let tree = state.active_tree.as_mut().unwrap();
+    tree.conversation_mut().join_folder(Some(&folder));
+    let (handle, view, commands) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("sidebar-settings", cx);
         window.click("settings-nav-Data", cx);
         assert!(window.try_find("settings-data-view").is_some());
+        // The JSON export contains the folder's text, and the card says so beforehand.
+        assert!(window.try_find("settings-export-folder-notice").is_some());
 
         // 1. Knowledge RAG CRUD: Add, Reindex, Remove
         let kf_input = view.read(cx).knowledge_folder_input().clone();
@@ -664,7 +671,7 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
                         conversations_imported: 12,
                         messages_imported: 148,
                         skipped: 0,
-                        warnings: vec![],
+                        warnings: vec!["The chat \"A\" came with instructions.".into()],
                     },
                 },
                 window,
@@ -673,6 +680,7 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         });
         window.render_frame(cx);
         assert!(window.try_find("settings-import-summary").is_some());
+        assert!(window.try_find("settings-import-warnings").is_some());
 
         // 3. External IDE / App Config Import
         let ext_input = view.read(cx).external_config_path_input().clone();

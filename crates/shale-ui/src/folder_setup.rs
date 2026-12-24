@@ -28,6 +28,35 @@ pub(crate) struct Selection {
 pub struct FolderEditor {
     pub folder_id: FolderId,
     pub default_preset_id: Option<PresetId>,
+    /// Escape was pressed with unsaved changes, and the dialog asks what to do with them.
+    pub(crate) confirms_discard: bool,
+}
+
+/// What a button next to the folder line does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderSetupAction {
+    /// Takes over the current setup of the folder.
+    UseCurrent,
+    /// Takes over the setup of the folder for the first time.
+    UseFolder,
+    /// Starts using the copy that came with an imported chat.
+    AcceptImported,
+    /// Drops a copy whose folder does not exist.
+    Drop,
+    /// Shows the presets to choose from.
+    ChoosePreset,
+    /// Goes on with the preset and model of the other chats.
+    UseWithoutPreset,
+}
+
+/// The line that says what the open chat has from its folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSetupLine {
+    pub text: String,
+    /// Buttons, with their labels.
+    pub actions: Vec<(FolderSetupAction, &'static str)>,
+    /// Nothing can be sent until the user picks one of the actions.
+    pub blocks_sending: bool,
 }
 
 /// Everything the UI tracks about folder setups.
@@ -40,6 +69,8 @@ pub struct FolderUiState {
     applied: Option<(ConversationId, PresetId)>,
     /// Workspace selection, kept aside while a folder's preset is active.
     workspace: Option<Selection>,
+    /// Chat for which the user is choosing another preset.
+    pub(crate) choosing_preset: Option<ConversationId>,
 }
 
 impl ShaleUiState {
@@ -94,19 +125,15 @@ impl ShaleUiState {
     }
 
     /// Loads the preset that the open chat has from its folder (or that the user picked in
-    /// its place), and returns to the workspace selection when no such chat is open.
+    /// its place), and returns to the workspace selection when no such chat is open. If the
+    /// preset was removed, [`Self::missing_preset_reason`] keeps the chat from sending.
     ///
     /// Does nothing while the same chat stays open with the same preset, so later changes
     /// to the model or to parameters are kept. Returns whether the selection changed.
     pub(crate) fn sync_folder_preset(&mut self) -> bool {
         let chat = self.active_tree.as_ref().map(|tree| tree.conversation());
         let wanted = chat
-            .filter(|chat| {
-                let folder = chat.folder_context.as_ref();
-                folder.is_some_and(|folder| folder.preset_id.is_some())
-            })
-            .and_then(|chat| Some((chat.id, chat.preset_id?)))
-            // A deleted preset is skipped.
+            .and_then(|chat| Some((chat.id, chat.preset_over_workspace()?)))
             .filter(|(_, id)| self.presets.iter().any(|preset| preset.id == *id));
         if wanted == self.folder_ui.applied {
             return false;
@@ -135,20 +162,90 @@ impl ShaleUiState {
         true
     }
 
-    /// Records that the user picked `preset_id` while a chat with a folder preset is open.
-    ///
-    /// The pick replaces the folder's preset in this chat and, like every pick, becomes the
-    /// workspace selection. Returns the chat to save it on.
-    pub(crate) fn pick_preset_over_folder(
-        &mut self,
-        preset_id: PresetId,
-    ) -> Option<ConversationId> {
+    /// Records `preset_id` on the open chat if the chat has its preset from a folder.
+    fn pick_on_folder_chat(&mut self, preset_id: PresetId) -> Option<ConversationId> {
         let chat = self.active_tree.as_mut()?.conversation_mut();
-        chat.folder_context.as_ref()?.preset_id?;
+        chat.active_folder_context()?.preset_id?;
         chat.preset_id = Some(preset_id);
-        self.folder_ui.applied = Some((chat.id, preset_id));
-        self.folder_ui.workspace = None;
+        self.folder_ui.choosing_preset = None;
         Some(chat.id)
+    }
+
+    /// Applies a preset that the user picked.
+    ///
+    /// In a chat with a preset from its folder, the pick replaces that preset in this chat
+    /// only. Everything the picked preset leaves open, such as the model, comes from the
+    /// workspace and not from the folder. In any other chat it becomes the workspace preset.
+    pub(crate) fn pick_preset(&mut self, preset: &AssistantPreset) {
+        if self.pick_on_folder_chat(preset.id).is_some() {
+            // Starts again from the workspace selection, also for the same preset.
+            self.folder_ui.applied = None;
+            self.sync_folder_preset();
+        } else {
+            self.apply_preset(preset);
+        }
+    }
+
+    /// Makes a preset that was just saved from the current selection the selected one,
+    /// without changing the model or the parameters.
+    pub(crate) fn adopt_saved_preset(&mut self, preset_id: PresetId) {
+        if let Some(chat_id) = self.pick_on_folder_chat(preset_id) {
+            self.folder_ui.workspace = Some(self.workspace_selection());
+            self.folder_ui.applied = Some((chat_id, preset_id));
+        }
+        self.active_preset_id = Some(preset_id);
+    }
+
+    /// The open chat, if `preset_id` was picked for this chat only.
+    pub(crate) fn chat_with_own_preset(&self, preset_id: PresetId) -> Option<ConversationId> {
+        let chat = self.active_tree.as_ref()?.conversation();
+        (chat.preset_over_workspace() == Some(preset_id)).then_some(chat.id)
+    }
+
+    /// Lets the open chat go on with the preset and model of the other chats.
+    pub(crate) fn use_chat_without_preset(&mut self) -> Option<ConversationId> {
+        let chat = self.active_tree.as_mut()?.conversation_mut();
+        chat.preset_id = None;
+        let id = chat.id;
+        self.folder_ui.choosing_preset = None;
+        self.sync_folder_preset();
+        Some(id)
+    }
+
+    /// Removes a deleted preset from the lists and from the workspace selection. Returns
+    /// whether the selection of the open chat changed.
+    pub(crate) fn forget_preset(&mut self, preset_id: PresetId) -> bool {
+        self.presets.retain(|preset| preset.id != preset_id);
+        let next = self.presets.first().map(|preset| preset.id);
+        let selected = match &mut self.folder_ui.workspace {
+            Some(workspace) => &mut workspace.preset_id,
+            None => &mut self.active_preset_id,
+        };
+        if *selected == Some(preset_id) {
+            *selected = next;
+        }
+        self.sync_folder_preset()
+    }
+
+    /// Why the open chat must not send anything: its own preset was removed.
+    ///
+    /// The preset may have named a local model, so the chat must not move to the workspace
+    /// model, which can be hosted, before the user has said so.
+    pub(crate) fn missing_preset_reason(&self) -> Option<String> {
+        let chat = self.active_tree.as_ref()?.conversation();
+        let id = chat.preset_over_workspace()?;
+        if self.presets.iter().any(|preset| preset.id == id) {
+            return None;
+        }
+        Some(match chat.active_folder_context() {
+            Some(folder) if folder.preset_id == Some(id) => {
+                format!(
+                    "The preset of folder \"{}\" was removed",
+                    folder.folder_name
+                )
+            }
+            _ => "The preset chosen for this chat was removed".to_owned(),
+        })
     }
 
     /// The preset to name when creating a chat: none in a folder with a default preset,
@@ -197,11 +294,28 @@ impl ShaleUiState {
         })
     }
 
-    /// One line that says what the open chat has from its folder, and the label of the
-    /// button that changes it. `None` when folders play no part in this chat.
+    /// Says what the open chat has from its folder, with the buttons that change it. `None`
+    /// when folders play no part in this chat.
     #[must_use]
-    pub fn folder_setup_line(&self) -> Option<(String, Option<&'static str>)> {
+    pub fn folder_setup_line(&self) -> Option<FolderSetupLine> {
+        use FolderSetupAction as Action;
+
         let chat = self.active_tree.as_ref()?.conversation();
+        if let Some(reason) = self.missing_preset_reason() {
+            return Some(FolderSetupLine {
+                // The workspace selection is active while the preset is missing.
+                text: format!(
+                    "{reason}, so nothing is sent (without a preset, this chat uses {} from {}).",
+                    self.active_model_id,
+                    self.active_provider.display_name()
+                ),
+                actions: vec![
+                    (Action::ChoosePreset, "Choose a preset"),
+                    (Action::UseWithoutPreset, "Use without a preset"),
+                ],
+                blocks_sending: true,
+            });
+        }
         let mut parts = Vec::new();
         if let Some(folder) = &chat.folder_context {
             if folder.instructions.is_some() {
@@ -219,22 +333,81 @@ impl ShaleUiState {
         } else {
             parts.join(", ")
         };
-        Some(match folder_setup(chat, &self.folders) {
+        let folder = self
+            .folders
+            .iter()
+            .find(|folder| Some(folder.id) == chat.folder_id);
+        let (text, actions) = match folder_setup(chat, &self.folders) {
             FolderSetup::None => return None,
-            FolderSetup::Current(name) => (format!("From folder {name}: {used}"), None),
+            FolderSetup::Current(name) => (format!("From folder {name}: {used}"), vec![]),
             FolderSetup::Outdated(name) => (
                 format!("From folder {name}, before it was edited: {used}"),
-                Some("Use current"),
+                vec![(Action::UseCurrent, "Use current")],
             ),
-            FolderSetup::NotUsed(name) => (
-                format!("Folder {name} has instructions this chat does not use"),
-                Some("Use them"),
-            ),
+            FolderSetup::NotUsed(name) => {
+                let has_text = folder.is_some_and(|folder| folder.instructions.is_some());
+                let what = if has_text { "instructions" } else { "settings" };
+                (
+                    format!("Folder {name} has {what} this chat does not use"),
+                    vec![(Action::UseFolder, "Use them")],
+                )
+            }
             FolderSetup::Kept(name) => (
                 format!("Kept from folder {name}: {used}"),
-                Some("Stop using"),
+                vec![(Action::Drop, "Stop using")],
             ),
+            FolderSetup::Imported(name) => {
+                let context = chat.folder_context.as_ref();
+                let preset = context.and_then(|context| context.preset_id).map(|id| {
+                    let known = self.presets.iter().find(|preset| preset.id == id);
+                    known.map_or("a preset".to_owned(), |known| {
+                        format!("preset {}", known.name)
+                    })
+                });
+                let text = context.and_then(|context| context.instructions.as_ref());
+                let parts: Vec<String> = text
+                    .map(|_| "instructions".to_owned())
+                    .into_iter()
+                    .chain(preset)
+                    .collect();
+                (
+                    format!(
+                        "Imported from folder {name}, not in use: {}",
+                        parts.join(", ")
+                    ),
+                    vec![
+                        (Action::AcceptImported, "Use them"),
+                        if folder.is_some() {
+                            (Action::UseCurrent, "Use current")
+                        } else {
+                            (Action::Drop, "Remove")
+                        },
+                    ],
+                )
+            }
+        };
+        Some(FolderSetupLine {
+            text,
+            actions,
+            blocks_sending: false,
         })
+    }
+
+    /// Says what a JSON export of the open chat contains from its folder, so that nobody
+    /// shares private instructions unknowingly.
+    #[must_use]
+    pub fn folder_export_notice(&self) -> Option<String> {
+        let chat = self.active_tree.as_ref()?.conversation();
+        let folder = chat.folder_context.as_ref()?;
+        let name = &folder.folder_name;
+        let what = if folder.instructions.is_some() {
+            format!("the instructions this chat has from folder \"{name}\", and the folder's name")
+        } else {
+            format!("the name of folder \"{name}\"")
+        };
+        Some(format!(
+            "The JSON file also contains {what}. The Markdown file does not."
+        ))
     }
 }
 
@@ -302,8 +475,8 @@ mod tests {
         chat.join_folder(Some(&folder));
         open(&mut state, &chat);
 
-        state.apply_preset(&picked);
-        assert_eq!(state.pick_preset_over_folder(picked.id), Some(chat.id));
+        state.pick_preset(&picked);
+        assert_eq!(state.chat_with_own_preset(picked.id), Some(chat.id));
         chat.preset_id = Some(picked.id);
         state.apply_engine_event(CoreEvent::ConversationUpdated {
             conversation: chat.clone(),
@@ -315,7 +488,103 @@ mod tests {
 
         // Outside a folder setup, picking a preset records nothing on the chat.
         open(&mut state, &Conversation::new("unfiled"));
-        assert_eq!(state.pick_preset_over_folder(picked.id), None);
+        state.pick_preset(&picked);
+        assert_eq!(state.chat_with_own_preset(picked.id), None);
+        assert_eq!(state.to_preferences().model_params, state.model_params);
+    }
+
+    /// Workspace on a hosted model. The folder's preset names a local one, and a third
+    /// preset names none.
+    fn state_with_local_folder() -> (ShaleUiState, Conversation, AssistantPreset) {
+        let (mut state, folder, preset) = state_with_folder();
+        state.select_model(ProviderKind::Anthropic, "hosted-model");
+        for p in &mut state.presets {
+            let is_local = p.id == preset.id;
+            p.default_provider = is_local.then_some(ProviderKind::Ollama);
+            p.default_model = is_local.then(|| "local-model".to_owned());
+        }
+        let mut chat = Conversation::new("chat");
+        chat.join_folder(Some(&folder));
+        let without_model = state.presets[2].clone();
+        (state, chat, without_model)
+    }
+
+    #[test]
+    fn folder_model_never_reaches_the_workspace_or_quick_ask() {
+        let (mut state, chat, picked) = state_with_local_folder();
+        let saved = state.to_preferences();
+        let workspace_preset = state.active_preset_id;
+        open(&mut state, &chat);
+        assert_eq!(state.active_model_id, "local-model");
+        assert_eq!(state.quick_ask.provider, ProviderKind::Anthropic);
+        assert_eq!(state.quick_ask.model_id, "hosted-model");
+
+        // The picked preset names no model, so the chat uses the one of the workspace.
+        state.pick_preset(&picked);
+        assert_eq!(state.active_preset_id, Some(picked.id));
+        assert_eq!(state.active_provider, ProviderKind::Anthropic);
+        assert_eq!(state.active_model_id, "hosted-model");
+        // The pick is for this chat only.
+        assert_eq!(state.to_preferences(), saved);
+        open(&mut state, &Conversation::new("unfiled"));
+        assert_eq!(state.active_preset_id, workspace_preset);
+        assert_eq!(state.active_model_id, "hosted-model");
+    }
+
+    #[test]
+    fn removed_folder_preset_blocks_sending_until_the_user_chooses() {
+        let (mut state, chat, picked) = state_with_local_folder();
+        let removed = chat.preset_id.unwrap();
+        open(&mut state, &chat);
+        assert_eq!(state.missing_preset_reason(), None);
+
+        assert!(state.forget_preset(removed));
+        let line = state.folder_setup_line().unwrap();
+        assert!(line.blocks_sending);
+        assert!(
+            line.text
+                .contains("The preset of folder \"Client X\" was removed")
+        );
+        assert!(line.text.contains("hosted-model"), "{}", line.text);
+        let labels: Vec<_> = line.actions.iter().map(|(_, label)| *label).collect();
+        assert_eq!(labels, ["Choose a preset", "Use without a preset"]);
+        // The same after the chat is opened again.
+        open(&mut state, &Conversation::new("unfiled"));
+        assert_eq!(state.missing_preset_reason(), None);
+        open(&mut state, &chat);
+        assert!(state.missing_preset_reason().is_some());
+
+        assert_eq!(state.use_chat_without_preset(), Some(chat.id));
+        assert_eq!(state.missing_preset_reason(), None);
+        assert_eq!(state.active_model_id, "hosted-model");
+
+        open(&mut state, &chat);
+        state.pick_preset(&picked);
+        assert_eq!(state.missing_preset_reason(), None);
+        // A preset the user picked for this chat can be removed as well.
+        state.forget_preset(picked.id);
+        let reason = state.missing_preset_reason().unwrap();
+        assert_eq!(reason, "The preset chosen for this chat was removed");
+    }
+
+    #[test]
+    fn imported_folder_setup_waits_for_the_user() {
+        let (mut state, mut chat, _) = state_with_local_folder();
+        chat.folder_id = None;
+        chat.folder_context.as_mut().unwrap().imported = true;
+        open(&mut state, &chat);
+        assert_eq!(state.active_model_id, "hosted-model");
+        assert_eq!(state.next_turn_instructions().folder_instructions, None);
+        let line = state.folder_setup_line().unwrap();
+        assert!(line.text.contains("not in use: instructions, preset"));
+        assert_eq!(line.actions[0].0, FolderSetupAction::AcceptImported);
+        assert_eq!(line.actions[1].0, FolderSetupAction::Drop);
+        assert!(state.folder_export_notice().unwrap().contains("Client X"));
+    }
+
+    fn line(state: &ShaleUiState) -> (String, Option<&'static str>) {
+        let line = state.folder_setup_line().unwrap();
+        (line.text, line.actions.first().map(|(_, label)| *label))
     }
 
     #[test]
@@ -327,25 +596,28 @@ mod tests {
 
         chat.folder_id = Some(folder.id);
         open(&mut state, &chat);
-        assert_eq!(state.folder_setup_line().unwrap().1, Some("Use them"));
+        assert_eq!(line(&state).1, Some("Use them"));
 
         let mut folder = folder;
+        state.folders[0].instructions = None;
+        let settings_only = "Folder Client X has settings this chat does not use";
+        assert_eq!(line(&state).0, settings_only);
         folder.default_preset_id = None;
         state.folders = vec![folder.clone()];
         let before = state.next_turn_context_budget("").breakdown.system_tokens;
         chat.join_folder(Some(&folder));
         open(&mut state, &chat);
         assert_eq!(
-            state.folder_setup_line(),
-            Some(("From folder Client X: instructions".into(), None))
+            line(&state),
+            ("From folder Client X: instructions".into(), None)
         );
         let after = state.next_turn_context_budget("").breakdown.system_tokens;
         assert!(after > before);
 
         state.folders[0].instructions = Some("New rules.".into());
-        assert_eq!(state.folder_setup_line().unwrap().1, Some("Use current"));
+        assert_eq!(line(&state).1, Some("Use current"));
         state.folders.clear();
-        let (text, action) = state.folder_setup_line().unwrap();
+        let (text, action) = line(&state);
         assert_eq!(text, "Kept from folder Client X: instructions");
         assert_eq!(action, Some("Stop using"));
     }

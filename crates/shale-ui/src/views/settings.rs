@@ -2924,9 +2924,6 @@ impl ShaleRootView {
                                             window,
                                             cx,
                                         );
-                                        this.emit_command(AppCommand::SelectPreset {
-                                            preset_id: pid,
-                                        });
                                         cx.notify();
                                     },
                                 )),
@@ -2967,11 +2964,9 @@ impl ShaleRootView {
                                 .icon(IconName::Delete)
                                 .accessibility_label(format!("Delete preset {}", preset.name))
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.state.presets.retain(|pr| pr.id != pid);
-                                        if this.state.active_preset_id == Some(pid) {
-                                            this.state.active_preset_id =
-                                                this.state.presets.first().map(|pr| pr.id);
+                                    move |this, _, window, cx| {
+                                        if this.state.forget_preset(pid) {
+                                            this.sync_model_param_widgets(window, cx);
                                         }
                                         if this.editing_preset_id == Some(pid) {
                                             this.editing_preset_id = None;
@@ -5338,6 +5333,7 @@ impl ShaleRootView {
                     ),
             )
             .when_some(last_import, |this, summary| {
+                let warnings = summary.warnings;
                 this.child(
                     div()
                         .id("settings-import-summary")
@@ -5362,6 +5358,31 @@ impl ShaleRootView {
                             summary.format
                         )),
                 )
+                .when(!warnings.is_empty(), |this| {
+                    let heading = match warnings.len() {
+                        1 => "1 warning".to_owned(),
+                        n => format!("{n} warnings"),
+                    };
+                    this.child(
+                        v_flex()
+                            .id("settings-import-warnings")
+                            .test_support()
+                            .aria_label(format!("{heading}: {}", warnings.join(" ")))
+                            .w_full()
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .gap(px(4.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(p.warning.opacity(0.35))
+                            .text_size(px(11.5))
+                            .text_color(p.foreground)
+                            .child(div().font_weight(FontWeight::MEDIUM).child(heading))
+                            .children(warnings.into_iter().map(|text| div().child(text))),
+                    )
+                })
             });
 
         // 3. External IDE & App Config Import
@@ -5474,6 +5495,17 @@ impl ShaleRootView {
                         "Writes clean Markdown or lossless branched JSON into Downloads ({default_md_name})."
                     )),
             )
+            .when_some(self.state.folder_export_notice(), |this, notice| {
+                this.child(
+                    div()
+                        .id("settings-export-folder-notice")
+                        .test_support()
+                        .aria_label(notice.clone())
+                        .text_size(px(12.))
+                        .text_color(p.foreground)
+                        .child(notice),
+                )
+            })
             .child(
                 Input::new(&self.export_path_input)
                     .id("settings-export-path-input")

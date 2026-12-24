@@ -8,9 +8,10 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
-use shale_core::{AppCommand, FolderId, PresetId};
+use shale_core::{AppCommand, FolderId, NotificationLevel, PresetId};
 
-use crate::folder_setup::FolderEditor;
+use crate::folder_setup::{FolderEditor, FolderSetupAction};
+use crate::state::PendingSend;
 use crate::theme::{ShalePalette, popover_shadow, text_tooltip};
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -21,14 +22,53 @@ impl ShaleRootView {
         &self.folder_instructions_input
     }
 
-    /// Saves a preset pick on the open chat if it replaces the one from its folder.
-    pub(crate) fn save_preset_pick_on_folder_chat(&mut self, preset_id: PresetId) {
-        if let Some(conversation_id) = self.state.pick_preset_over_folder(preset_id) {
+    /// Saves a preset pick: on the open chat if it replaces the preset from its folder,
+    /// otherwise as the workspace preset.
+    pub(crate) fn save_preset_pick(&mut self, preset_id: PresetId) {
+        if let Some(conversation_id) = self.state.chat_with_own_preset(preset_id) {
             self.emit_command(AppCommand::SetConversationPreset {
                 conversation_id,
                 preset_id: Some(preset_id),
             });
+        } else {
+            self.persist_preferences();
+            self.emit_command(AppCommand::SelectPreset { preset_id });
         }
+    }
+
+    /// Returns `true`, and says why, if the preset of the open chat was removed. The caller
+    /// must then send nothing and keep what the user typed.
+    pub(crate) fn refuse_missing_preset(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(reason) = self.state.missing_preset_reason() else {
+            return false;
+        };
+        self.state.push_notification(
+            NotificationLevel::Warning,
+            "Choose a Preset",
+            format!("{reason}, so nothing was sent. Choose a preset, or use the chat without one."),
+        );
+        cx.notify();
+        true
+    }
+
+    /// Puts a message that waited for its new chat back into the composer, in front of what
+    /// was typed since.
+    pub(crate) fn return_pending_send(
+        &mut self,
+        pending: PendingSend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = self.composer_input.read(cx).value().to_string();
+        let text = if typed.trim().is_empty() {
+            pending.content
+        } else {
+            format!("{}\n\n{typed}", pending.content)
+        };
+        self.state
+            .composer_attachments
+            .splice(0..0, pending.attachments);
+        self.replace_composer_text(text, window, cx);
     }
 
     pub(crate) fn open_folder_editor(
@@ -40,12 +80,10 @@ impl ShaleRootView {
         let Some(folder) = self.state.folders.iter().find(|f| f.id == folder_id) else {
             return;
         };
-        let presets = &self.state.presets;
         self.state.folder_ui.editor = Some(FolderEditor {
             folder_id,
-            default_preset_id: folder
-                .default_preset_id
-                .filter(|id| presets.iter().any(|preset| preset.id == *id)),
+            default_preset_id: folder.default_preset_id,
+            confirms_discard: false,
         });
         let instructions = folder.instructions.clone().unwrap_or_default();
         self.folder_instructions_input.update(cx, |input, cx| {
@@ -58,6 +96,36 @@ impl ShaleRootView {
     pub(crate) fn close_folder_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.folder_ui.editor = None;
         self.sidebar_list_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Handles Escape: closes the dialog if nothing would be lost, and asks otherwise. A
+    /// second Escape returns to the dialog.
+    pub(crate) fn dismiss_folder_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.state.folder_ui.editor else {
+            return;
+        };
+        let text = self.folder_instructions_input.read(cx).value();
+        let folder = self.state.folders.iter().find(|f| f.id == editor.folder_id);
+        let is_changed = folder.is_some_and(|folder| {
+            folder.default_preset_id != editor.default_preset_id
+                || folder.instructions.as_deref().unwrap_or_default().trim() != text.trim()
+        });
+        if is_changed {
+            self.set_discard_question(!editor.confirms_discard, window, cx);
+        } else {
+            self.close_folder_editor(window, cx);
+        }
+    }
+
+    fn set_discard_question(&mut self, ask: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &mut self.state.folder_ui.editor {
+            editor.confirms_discard = ask;
+        }
+        if !ask {
+            self.folder_instructions_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -96,16 +164,69 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// One line naming what the open chat has from its folder, with a button if the user
+    fn run_folder_setup_action(
+        &mut self,
+        action: FolderSetupAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat_id = self.state.active_tree.as_ref().map(|t| t.conversation().id);
+        match action {
+            FolderSetupAction::UseCurrent
+            | FolderSetupAction::UseFolder
+            | FolderSetupAction::Drop => self.refresh_folder_setup(cx),
+            FolderSetupAction::AcceptImported => {
+                if let Some(conversation_id) = chat_id {
+                    self.emit_command(AppCommand::AcceptImportedFolderSetup { conversation_id });
+                }
+            }
+            FolderSetupAction::ChoosePreset => {
+                let choosing = &mut self.state.folder_ui.choosing_preset;
+                *choosing = if *choosing == chat_id { None } else { chat_id };
+            }
+            FolderSetupAction::UseWithoutPreset => {
+                if let Some(conversation_id) = self.state.use_chat_without_preset() {
+                    self.sync_model_param_widgets(window, cx);
+                    self.emit_command(AppCommand::SetConversationPreset {
+                        conversation_id,
+                        preset_id: None,
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// The presets to choose from, while the user replaces a removed one.
+    fn render_preset_choices(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = h_flex().px(px(10.)).pb(px(4.)).gap(px(4.)).flex_wrap();
+        for (idx, preset) in self.state.presets.iter().enumerate() {
+            let preset = preset.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!("{id}-preset-{idx}")))
+                    .outline()
+                    .xsmall()
+                    .label(preset.name.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_preset_and_sync(&preset, window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// One line naming what the open chat has from its folder, with buttons if the user
     /// can change that. `None` for chats that have nothing to do with a folder setup.
     pub(crate) fn render_folder_setup_line(
         &self,
         id: &'static str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (text, action) = self.state.folder_setup_line()?;
+        let setup = self.state.folder_setup_line()?;
+        let text = setup.text;
         let p = ShalePalette::from_app(cx);
-        let line = h_flex()
+        let mut line = h_flex()
             .id(id)
             .test_support()
             .aria_label(text.clone())
@@ -116,27 +237,71 @@ impl ShaleRootView {
             .gap(px(6.))
             .items_center()
             .text_size(px(11.))
-            .text_color(p.muted_foreground)
+            .text_color(if setup.blocks_sending {
+                p.foreground
+            } else {
+                p.muted_foreground
+            })
             .tooltip(text_tooltip(text.clone()))
             .child(Icon::new(IconName::Folder).xsmall().flex_shrink_0())
-            .child(div().min_w_0().flex_1().truncate().child(text))
-            .when_some(action, |line, label| {
-                line.child(
-                    Button::new(SharedString::from(format!("{id}-action")))
-                        .ghost()
-                        .xsmall()
-                        .label(label)
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_folder_setup(cx))),
-                )
-            });
-        Some(line.into_any_element())
+            .child(
+                // The reason why nothing is sent must be readable in full.
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .when(!setup.blocks_sending, |text| text.truncate())
+                    .child(text),
+            );
+        for (idx, (action, label)) in setup.actions.into_iter().enumerate() {
+            let button_id = match idx {
+                0 => format!("{id}-action"),
+                _ => format!("{id}-action-{idx}"),
+            };
+            let mut button = Button::new(SharedString::from(button_id))
+                .xsmall()
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run_folder_setup_action(action, window, cx);
+                }));
+            button = if setup.blocks_sending {
+                button.outline()
+            } else {
+                button.ghost()
+            };
+            if matches!(
+                action,
+                FolderSetupAction::UseCurrent | FolderSetupAction::UseFolder
+            ) {
+                button = button.tooltip(
+                    "Uses the folder's current instructions and preset from the next reply on. \
+                     This also replaces a preset you picked in this chat.",
+                );
+            }
+            line = line.child(button);
+        }
+        let chat = self.state.active_tree.as_ref()?.conversation().id;
+        let is_choosing =
+            setup.blocks_sending && self.state.folder_ui.choosing_preset == Some(chat);
+        Some(
+            v_flex()
+                .w_full()
+                .child(line)
+                .when(is_choosing, |lines| {
+                    lines.child(self.render_preset_choices(id, cx))
+                })
+                .into_any_element(),
+        )
     }
 
     /// The same line for the Inspector, followed by the text of the instructions.
     pub(crate) fn render_folder_setup_details(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let line = self.render_folder_setup_line("inspector-folder-setup", cx)?;
         let p = ShalePalette::from_app(cx);
-        let instructions = self.state.next_turn_instructions().folder_instructions;
+        // Also shown while an imported copy is not in use, so that it can be judged first.
+        let context = self.state.active_tree.as_ref()?.conversation();
+        let context = context.folder_context.as_ref();
+        let is_used = context.is_some_and(|context| !context.imported);
+        let instructions = context.and_then(|context| context.instructions.as_deref());
         let details = v_flex()
             .w_full()
             .rounded(px(6.))
@@ -150,7 +315,11 @@ impl ShaleRootView {
                     div()
                         .id("inspector-folder-instructions")
                         .test_support()
-                        .aria_label("Folder instructions used by this chat")
+                        .aria_label(if is_used {
+                            "Folder instructions used by this chat"
+                        } else {
+                            "Imported folder instructions, not used by this chat"
+                        })
                         .max_h(px(120.))
                         .overflow_y_scroll()
                         .px(px(10.))
@@ -184,12 +353,17 @@ impl ShaleRootView {
         };
 
         let mut presets = h_flex().gap(px(4.)).flex_wrap();
-        let choices = std::iter::once((None, "None".to_owned())).chain(
-            self.state
-                .presets
-                .iter()
-                .map(|preset| (Some(preset.id), preset.name.clone())),
-        );
+        let is_known = |id: &PresetId| self.state.presets.iter().any(|preset| preset.id == *id);
+        // Without this entry the dialog would claim that the folder has no preset.
+        let deleted = editor.default_preset_id.filter(|id| !is_known(id));
+        let choices = std::iter::once((None, "None".to_owned()))
+            .chain(
+                self.state
+                    .presets
+                    .iter()
+                    .map(|preset| (Some(preset.id), preset.name.clone())),
+            )
+            .chain(deleted.map(|id| (Some(id), "Deleted preset".to_owned())));
         for (idx, (preset_id, label)) in choices.enumerate() {
             let button = Button::new(SharedString::from(format!("folder-editor-preset-{idx}")))
                 .xsmall()
@@ -257,10 +431,42 @@ impl ShaleRootView {
                             .child(
                                 "Applies to chats started in this folder or moved into it. Chats \
                                  that are already here keep what they have until you choose \
-                                 \"Use current\" in them. The text is sent to the provider of each \
-                                 chat.",
+                                 \"Use current\" in them. That covers the text and which preset is \
+                                 used: if you edit the preset itself, all chats that use it \
+                                 change. The text is sent to the provider of each chat.",
                             ),
                     )
+                    .when(editor.confirms_discard, |card| {
+                        card.child(
+                            h_flex()
+                                .id("folder-editor-discard-question")
+                                .test_support()
+                                .aria_label("Discard your changes?")
+                                .gap(px(6.))
+                                .items_center()
+                                .text_size(px(12.))
+                                .text_color(p.foreground)
+                                .child(div().flex_1().child("Discard your changes?"))
+                                .child(
+                                    Button::new("folder-editor-keep-editing")
+                                        .outline()
+                                        .small()
+                                        .label("Keep editing")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_discard_question(false, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("folder-editor-discard")
+                                        .danger()
+                                        .small()
+                                        .label("Discard")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_folder_editor(window, cx);
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
                         h_flex()
                             .justify_end()
@@ -292,7 +498,7 @@ impl ShaleRootView {
 pub(crate) fn render_folder_row_buttons(
     view: &Entity<ShaleRootView>,
     f_idx: usize,
-    folder_id: FolderId,
+    (folder_id, folder_name): (FolderId, &str),
     group: &SharedString,
     window: &mut Window,
     cx: &mut App,
@@ -334,7 +540,7 @@ pub(crate) fn render_folder_row_buttons(
     [
         button(
             "new-chat",
-            format!("New chat in folder {f_idx}"),
+            format!("New chat in folder {folder_name}"),
             IconName::Plus,
             Box::new(move |_, window, cx| {
                 cx.stop_propagation();
@@ -345,7 +551,7 @@ pub(crate) fn render_folder_row_buttons(
         ),
         button(
             "settings",
-            format!("Settings of folder {f_idx}"),
+            format!("Settings of folder {folder_name}"),
             IconName::Settings2,
             Box::new(move |_, window, cx| {
                 cx.stop_propagation();

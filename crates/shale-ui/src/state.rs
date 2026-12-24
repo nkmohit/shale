@@ -31,7 +31,7 @@ use shale_core::{
     estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
-use crate::folder_setup::FolderUiState;
+use crate::folder_setup::{FolderUiState, Selection};
 
 pub use shale_core::SendMode;
 
@@ -2892,7 +2892,7 @@ impl ShaleUiState {
             .iter()
             .find(|p| p.hotkey_slot == Some(slot))
             .cloned()?;
-        self.apply_preset(&preset);
+        self.pick_preset(&preset);
         Some(preset.id)
     }
 
@@ -4928,12 +4928,13 @@ impl ShaleUiState {
             )
     }
 
-    /// Returns `active_provider_id` only when its configured [`ProviderKind`] matches `active_provider`.
+    /// Returns the selection's provider ID only when its configured [`ProviderKind`] matches
+    /// the selected one.
     #[must_use]
-    fn matching_active_provider_id(&self) -> Option<ProviderId> {
-        let pid = self.active_provider_id?;
+    fn matching_provider_id(&self, selection: &Selection) -> Option<ProviderId> {
+        let pid = selection.provider_id?;
         match self.providers.iter().find(|c| c.id == pid) {
-            Some(cfg) if cfg.kind == self.active_provider => Some(pid),
+            Some(cfg) if cfg.kind == selection.provider => Some(pid),
             Some(_) => None,
             None => Some(pid),
         }
@@ -4980,31 +4981,24 @@ impl ShaleUiState {
     }
 
     /// Resolves the default `(provider_id, provider, model_id)` for Quick Ask:
-    /// prefers the active model when ready, otherwise the first configured/reachable provider,
-    /// and finally falls back to the active model (never hardcoding OpenAI `gpt-4.1-mini`).
+    /// prefers the workspace model when ready, otherwise the first configured/reachable provider,
+    /// and finally falls back to the workspace model (never hardcoding OpenAI `gpt-4.1-mini`).
+    /// The model of an open folder chat belongs to that chat and is not used.
     #[must_use]
     pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
-        let active_pid = self.matching_active_provider_id();
-        if !self.active_model_id.trim().is_empty()
-            && self.is_provider_ready(active_pid, self.active_provider)
-        {
-            return (
-                active_pid,
-                self.active_provider,
-                self.active_model_id.clone(),
-            );
+        let selection = self.workspace_selection();
+        let pid = self.matching_provider_id(&selection);
+        let has_model = !selection.model_id.trim().is_empty();
+        if has_model && self.is_provider_ready(pid, selection.provider) {
+            return (pid, selection.provider, selection.model_id);
         }
         if let Some(configured) = self.first_configured_model_selection() {
             return configured;
         }
-        if !self.active_model_id.trim().is_empty() {
-            (
-                active_pid,
-                self.active_provider,
-                self.active_model_id.clone(),
-            )
+        if has_model {
+            (pid, selection.provider, selection.model_id)
         } else {
-            (None, self.active_provider, DEFAULT_MODEL_ID.into())
+            (None, selection.provider, DEFAULT_MODEL_ID.into())
         }
     }
 
@@ -5389,22 +5383,20 @@ impl ShaleUiState {
         // Pass 3: no configured/online providers yet -> pick MIN_ARENA_COLUMNS catalog models
         // starting with the active Chat model so the user has 2 selectable slots.
         if targets.is_empty() {
-            if !self.active_model_id.trim().is_empty() {
-                let active_pid = self.matching_active_provider_id().or_else(|| {
+            // Arena belongs to no chat, so the model of an open folder chat is not used.
+            let selection = self.workspace_selection();
+            if !selection.model_id.trim().is_empty() {
+                let active_pid = self.matching_provider_id(&selection).or_else(|| {
                     self.providers
                         .iter()
-                        .find(|c| c.kind == self.active_provider)
+                        .find(|c| c.kind == selection.provider)
                         .map(|c| c.id)
                 });
-                used_models.insert((
-                    active_pid,
-                    self.active_provider,
-                    self.active_model_id.clone(),
-                ));
+                used_models.insert((active_pid, selection.provider, selection.model_id.clone()));
                 targets.push(ArenaTarget {
                     provider_id: active_pid,
-                    provider_kind: self.active_provider,
-                    model_id: self.active_model_id.clone(),
+                    provider_kind: selection.provider,
+                    model_id: selection.model_id,
                     params: ModelParams::default(),
                 });
             }
@@ -5524,10 +5516,11 @@ impl ShaleUiState {
                 params: ModelParams::default(),
             }
         } else {
+            let selection = self.workspace_selection();
             ArenaTarget {
-                provider_id: self.matching_active_provider_id(),
-                provider_kind: self.active_provider,
-                model_id: self.active_model_id.clone(),
+                provider_id: self.matching_provider_id(&selection),
+                provider_kind: selection.provider,
+                model_id: selection.model_id,
                 params: ModelParams::default(),
             }
         }

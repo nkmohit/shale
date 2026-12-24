@@ -5,7 +5,7 @@ use shale_core::{
     MessageStatus, NotificationLevel,
 };
 
-use super::folder_setup::folder_move_notice;
+use super::folder_setup::{folder_move_notice, model_after_move};
 use super::*;
 
 pub(super) async fn handle_select_conversation(
@@ -447,11 +447,13 @@ pub(super) async fn handle_move_conversation_to_folder(
     folder_id: Option<FolderId>,
 ) {
     let store = Arc::clone(&state.store);
+    let preferences = state.current_preferences();
     match tokio::task::spawn_blocking(move || {
         let before = store.get_conversation(conversation_id)?;
         store.move_conversation_to_folder(conversation_id, folder_id)?;
         let after = store.get_conversation(conversation_id)?;
-        let notice = folder_move_notice(&before, &after);
+        let model = model_after_move(&store, &after, &preferences);
+        let notice = folder_move_notice(&before, &after, model);
         Ok::<_, shale_store::StoreError>((after, notice))
     })
     .await

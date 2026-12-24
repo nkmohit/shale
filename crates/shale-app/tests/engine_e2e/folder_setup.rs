@@ -347,6 +347,14 @@ async fn moving_a_chat_changes_only_later_replies_and_says_so() {
     fx.move_chat(chat, Some(plain)).await;
     let notice = fx.move_notice().await;
     assert!(notice.contains("no longer uses"), "{notice}");
+    // Leaving the folder can send the history to another provider, so the notice names it.
+    let workspace = shale_core::AppPreferences::default();
+    let model = format!(
+        "the model of your other chats, {} ({})",
+        workspace.active_model_id,
+        workspace.active_provider.display_name()
+    );
+    assert!(notice.contains(&model), "{notice}");
     assert_eq!(fx.ask(chat, "plain").await, None);
     assert_eq!(fx.store.get_conversation(chat).unwrap().preset_id, None);
     fx.engine.shutdown();

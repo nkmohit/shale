@@ -69,15 +69,19 @@ pub(super) fn persist_tree_tx(
         }
     }
 
-    // The chat goes on as it was told to, but the text did not come from this workspace,
-    // so say that it is there.
-    if let Some(context) = &conv.folder_context
-        && context.instructions.is_some()
-    {
+    // Whoever made the file may have written the instructions, and the preset may name a
+    // hosted model, so neither is used until the user accepts them in the chat.
+    if let Some(context) = &mut conv.folder_context {
+        context.imported = true;
+        let parts = match (&context.instructions, context.preset_id) {
+            (Some(_), Some(_)) => "instructions and a preset",
+            (Some(_), None) => "instructions",
+            _ => "a preset",
+        };
         report.push_warning(format!(
-            "imported conversation {} keeps the instructions it had from folder \"{}\"; \
-             the Inspector shows them and can remove them",
-            conv.id, context.folder_name
+            "The chat \"{}\" came with {parts} from folder \"{}\". Shale does not use them \
+             until you open the chat and choose \"Use them\".",
+            conv.title, context.folder_name
         ));
     }
 

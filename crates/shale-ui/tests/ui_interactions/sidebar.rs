@@ -1011,6 +1011,14 @@ fn folder_settings_and_new_chat_in_folder(cx: &mut TestAppContext) {
         let input = view.read(cx).folder_instructions_input().clone();
         input.update(cx, |s, cx| s.set_value("Be formal.", window, cx));
         window.render_frame(cx);
+        // Escape must not throw the typed text away without asking.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("folder-editor-discard-question").is_some());
+        window.click("folder-editor-keep-editing", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("folder-editor-discard-question").is_none());
+        assert_eq!(input.read(cx).value().as_ref(), "Be formal.");
         window.click("folder-editor-save", cx);
         window.render_frame(cx);
         assert!(window.try_find("shale-folder-editor").is_none());
@@ -1036,4 +1044,88 @@ fn folder_settings_and_new_chat_in_folder(cx: &mut TestAppContext) {
         AppCommand::CreateConversation { folder_id: Some(id), preset_id: None, .. }
             if *id == folder_id
     )));
+}
+
+#[gpui_kit::test]
+fn removed_folder_preset_keeps_the_text_and_sends_nothing(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let mut folder = shale_core::Folder::new("Client X", 0);
+    folder.default_preset_id = Some(shale_core::PresetId::new());
+    state.folders = vec![folder.clone()];
+    let mut chat = shale_core::Conversation::new("chat");
+    chat.join_folder(Some(&folder));
+    let picked = state.presets[0].id;
+    state.active_tree = Some(shale_core::ConversationTree::new(chat.clone()));
+    let (handle, view, commands) = mount_window(cx, state);
+    let sent = |commands: &std::sync::Mutex<Vec<AppCommand>>| {
+        let commands = commands.lock().unwrap();
+        let is_send = |c: &&AppCommand| matches!(c, AppCommand::SendMessage { .. });
+        commands.iter().filter(is_send).count()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).composer_input().clone();
+        input.update(cx, |s, cx| s.set_value("private question", window, cx));
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(sent(&commands), 0);
+        assert_eq!(input.read(cx).value().as_ref(), "private question");
+        let notice = view.read(cx).state().notifications.last().cloned().unwrap();
+        assert!(notice.message.contains("was removed, so nothing was sent"));
+
+        window.click("composer-folder-setup-action", cx);
+        window.render_frame(cx);
+        window.click("composer-folder-setup-preset-0", cx);
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        assert_eq!(sent(&commands), 1);
+    })
+    .unwrap();
+
+    // The pick is saved on the chat and does not become the choice for other chats.
+    let commands = commands.lock().unwrap();
+    assert!(commands.iter().any(|c| matches!(c,
+        AppCommand::SetConversationPreset { conversation_id, preset_id }
+            if *conversation_id == chat.id && *preset_id == Some(picked)
+    )));
+    let is_select = |c: &AppCommand| matches!(c, AppCommand::SelectPreset { .. });
+    assert!(!commands.iter().any(is_select));
+}
+
+#[gpui_kit::test]
+fn message_for_a_new_chat_returns_if_the_folder_preset_was_removed(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let mut folder = shale_core::Folder::new("Client X", 0);
+    folder.default_preset_id = Some(shale_core::PresetId::new());
+    state.folders = vec![folder.clone()];
+    state.active_tree = None;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-new-chat-0", cx);
+        let input = view.read(cx).composer_input().clone();
+        input.update(cx, |s, cx| s.set_value("private question", window, cx));
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        assert_eq!(input.read(cx).value().as_ref(), "");
+
+        let mut chat = shale_core::Conversation::new("chat");
+        chat.join_folder(Some(&folder));
+        let tree = Box::new(shale_core::ConversationTree::new(chat));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+        });
+        assert_eq!(input.read(cx).value().as_ref(), "private question");
+    })
+    .unwrap();
+
+    let commands = commands.lock().unwrap();
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c, AppCommand::SendMessage { .. }))
+    );
 }

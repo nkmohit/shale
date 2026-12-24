@@ -691,7 +691,10 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         folder_id: Option<FolderId>,
     },
-    /// Records the preset the user picked for a chat, in place of its folder's preset.
+    /// Starts using the folder instructions and preset that came with an imported chat.
+    AcceptImportedFolderSetup { conversation_id: ConversationId },
+    /// Records the preset the user picked for a chat in place of its folder's preset, or
+    /// `None` if the chat should go on without one.
     SetConversationPreset {
         conversation_id: ConversationId,
         preset_id: Option<PresetId>,

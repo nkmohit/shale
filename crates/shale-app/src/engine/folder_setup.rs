@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use shale_core::{
-    Conversation, ConversationId, CoreEvent, FolderContext, FolderId, InstructionLayers,
-    ModelParams, NotificationLevel, PresetId, resolve_instructions,
+    AppPreferences, Conversation, ConversationId, CoreEvent, FolderContext, FolderId,
+    InstructionLayers, ModelParams, NotificationLevel, PresetId, resolve_instructions,
 };
+use shale_store::{Store, StoreError, StoreResult};
 
 use super::EngineState;
 
@@ -40,9 +41,35 @@ pub(super) async fn handle_set_conversation_preset(
     conversation_id: ConversationId,
     preset_id: Option<PresetId>,
 ) {
+    change_conversation(state, conversation_id, "Preset Not Saved", move |store| {
+        store.set_conversation_preset(conversation_id, preset_id)
+    })
+    .await;
+}
+
+pub(super) async fn handle_accept_imported_folder_setup(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+) {
+    change_conversation(
+        state,
+        conversation_id,
+        "Instructions Not Saved",
+        move |store| store.accept_imported_folder_setup(conversation_id),
+    )
+    .await;
+}
+
+/// Runs `change` on the store and sends the changed chat to every window.
+async fn change_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    error_title: &'static str,
+    change: impl FnOnce(&Store) -> StoreResult<()> + Send + 'static,
+) {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
-        store.set_conversation_preset(conversation_id, preset_id)?;
+        change(&store)?;
         store.get_conversation(conversation_id)
     })
     .await
@@ -52,13 +79,9 @@ pub(super) async fn handle_set_conversation_preset(
             state.emit(CoreEvent::ConversationUpdated { conversation });
         }
         Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Preset Not Saved",
-                format!("{err}"),
-            );
+            state.notify(NotificationLevel::Error, error_title, format!("{err}"));
         }
-        Err(err) => tracing::error!(error = %err, "set_conversation_preset panicked"),
+        Err(err) => tracing::error!(error = %err, "changing a conversation panicked"),
     }
 }
 
@@ -72,7 +95,7 @@ pub(super) async fn with_folder_setup(
     conversation: &Conversation,
     mut params: ModelParams,
 ) -> ModelParams {
-    let Some(folder) = &conversation.folder_context else {
+    let Some(folder) = conversation.active_folder_context() else {
         return params;
     };
     let has_prompt = {
@@ -83,11 +106,23 @@ pub(super) async fn with_folder_setup(
         // The chat's own prompt wins, so the preset is only read when there is none.
         Some(preset_id) if !has_prompt => {
             let store = Arc::clone(&state.store);
-            // A preset that was deleted meanwhile is skipped.
-            tokio::task::spawn_blocking(move || store.get_preset(preset_id).ok())
-                .await
-                .ok()
-                .flatten()
+            match tokio::task::spawn_blocking(move || store.get_preset(preset_id)).await {
+                Ok(Ok(preset)) => Some(preset),
+                // Deleted after this turn was sent. Windows send nothing once they know.
+                Ok(Err(StoreError::NotFound { .. })) => None,
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Folder Preset Not Used",
+                        format!("This reply does not use the prompt of the folder's preset: {err}"),
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "loading a folder preset panicked");
+                    None
+                }
+            }
         }
         _ => None,
     };
@@ -101,9 +136,37 @@ pub(super) async fn with_folder_setup(
     params
 }
 
-/// Tells the user how a move changes what the chat is told, or `None` if it does not.
-pub(super) fn folder_move_notice(before: &Conversation, after: &Conversation) -> Option<String> {
-    let unchanged = match (&before.folder_context, &after.folder_context) {
+/// The model a moved chat uses next, or `None` if its preset was deleted.
+pub(super) fn model_after_move(
+    store: &Store,
+    after: &Conversation,
+    workspace: &AppPreferences,
+) -> StoreResult<Option<String>> {
+    let preset = match after.preset_over_workspace().map(|id| store.get_preset(id)) {
+        Some(Err(StoreError::NotFound { .. })) => return Ok(None),
+        preset => preset.transpose()?,
+    };
+    let provider = preset.as_ref().and_then(|preset| preset.default_provider);
+    let model = preset.and_then(|preset| preset.default_model);
+    Ok(Some(format!(
+        "{} ({})",
+        model.unwrap_or_else(|| workspace.active_model_id.clone()),
+        provider.unwrap_or(workspace.active_provider).display_name()
+    )))
+}
+
+/// Tells the user how a move changes what the chat is told and which model it uses, or
+/// `None` if it changes neither. `model` comes from [`model_after_move`].
+pub(super) fn folder_move_notice(
+    before: &Conversation,
+    after: &Conversation,
+    model: StoreResult<Option<String>>,
+) -> Option<String> {
+    let (old, new) = (
+        before.active_folder_context(),
+        after.active_folder_context(),
+    );
+    let unchanged = match (old, new) {
         (None, None) => true,
         (Some(old), Some(new)) => old.same_setup(new),
         _ => false,
@@ -120,12 +183,26 @@ pub(super) fn folder_move_notice(before: &Conversation, after: &Conversation) ->
         };
         format!("the {parts} of folder \"{}\"", context.folder_name)
     };
-    Some(match (&before.folder_context, &after.folder_context) {
+    let mut notice = match (old, new) {
         (_, Some(new)) => format!("\"{title}\" uses {} from its next reply on.", describe(new)),
         (Some(old), None) => format!(
             "\"{title}\" no longer uses {} from its next reply on.",
             describe(old)
         ),
         (None, None) => return None,
-    })
+    };
+    // The next reply can go to another provider, together with the whole history.
+    if before.preset_over_workspace() != after.preset_over_workspace() {
+        notice.push_str(&match (model, after.preset_over_workspace()) {
+            (Ok(Some(model)), Some(_)) => format!(" It then uses {model}."),
+            (Ok(Some(model)), None) => {
+                format!(" It then uses the model of your other chats, {model}.")
+            }
+            (Ok(None), _) => {
+                " That preset was removed, so nothing is sent until you choose one.".to_owned()
+            }
+            (Err(err), _) => format!(" Its preset could not be read: {err}."),
+        });
+    }
+    Some(notice)
 }

@@ -363,7 +363,12 @@ pub(super) async fn handle_import_auto(
     match res {
         Ok(Ok(Some(report))) => {
             state.clear_tree_cache();
-            let summary_text = report.summary();
+            let mut summary_text = report.summary();
+            match report.warnings.len() {
+                0 => {}
+                1 => summary_text.push_str(". Settings → Data shows 1 warning."),
+                n => summary_text.push_str(&format!(". Settings → Data shows {n} warnings.")),
+            }
             let summary = ImportSummary {
                 format: report.format.display_name().to_owned(),
                 conversations_imported: report.conversations_imported,

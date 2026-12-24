@@ -1214,18 +1214,22 @@ impl ShaleRootView {
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(mut pending) = self.state.pending_send.take()
         {
-            self.state.apply_folder_preset_to_pending(&mut pending);
-            self.emit_command(AppCommand::SendMessage {
-                conversation_id: persisted_conv_id,
-                parent_id: None,
-                content: pending.content,
-                attachments: pending.attachments,
-                provider_id: pending.provider_id,
-                provider: pending.provider,
-                model_id: pending.model_id,
-                params: pending.params,
-                use_knowledge: pending.use_knowledge,
-            });
+            if self.refuse_missing_preset(cx) {
+                self.return_pending_send(pending, window, cx);
+            } else {
+                self.state.apply_folder_preset_to_pending(&mut pending);
+                self.emit_command(AppCommand::SendMessage {
+                    conversation_id: persisted_conv_id,
+                    parent_id: None,
+                    content: pending.content,
+                    attachments: pending.attachments,
+                    provider_id: pending.provider_id,
+                    provider: pending.provider,
+                    model_id: pending.model_id,
+                    params: pending.params,
+                    use_knowledge: pending.use_knowledge,
+                });
+            }
         }
         if effect.repeat_global_search {
             let cmd = self.state.repeat_global_search(50);
@@ -1784,17 +1788,17 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Applies an [`AssistantPreset`] and synchronizes Inspector sliders & max-tokens input (#29).
+    /// Applies and saves an [`AssistantPreset`] that the user picked, and synchronizes
+    /// Inspector sliders & max-tokens input (#29).
     pub fn apply_preset_and_sync(
         &mut self,
         preset: &AssistantPreset,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.apply_preset(preset);
-        self.save_preset_pick_on_folder_chat(preset.id);
+        self.state.pick_preset(preset);
         self.sync_model_param_widgets(window, cx);
-        self.persist_preferences();
+        self.save_preset_pick(preset.id);
     }
 
     /// Synchronizes `temp_slider`, `top_p_slider`, and `max_tokens_input` with `state.model_params`.
@@ -2612,10 +2616,9 @@ impl ShaleRootView {
         };
         let pid = preset.id;
         self.state.presets.push(preset.clone());
-        self.state.active_preset_id = Some(pid);
+        self.state.adopt_saved_preset(pid);
         self.emit_command(AppCommand::SavePreset { preset });
-        self.save_preset_pick_on_folder_chat(pid);
-        self.emit_command(AppCommand::SelectPreset { preset_id: pid });
+        self.save_preset_pick(pid);
         self.sync_model_param_widgets(window, cx);
         self.state.push_notification(
             NotificationLevel::Success,
@@ -4010,11 +4013,10 @@ impl ShaleRootView {
     fn resolved_quick_ask_provider_id(&self) -> Option<ProviderId> {
         let provider = self.state.quick_ask.provider;
         self.state.quick_ask.provider_id.or_else(|| {
-            if self.state.active_provider == provider {
-                self.state.active_provider_id
-            } else {
-                None
-            }
+            let workspace = self.state.workspace_selection();
+            (workspace.provider == provider)
+                .then_some(workspace.provider_id)
+                .flatten()
         })
     }
 
@@ -4835,7 +4837,7 @@ impl ShaleRootView {
 
         if self.state.folder_ui.editor.is_some() {
             if key == "escape" {
-                self.close_folder_editor(window, cx);
+                self.dismiss_folder_editor(window, cx);
                 cx.stop_propagation();
             }
             return;
@@ -5071,7 +5073,12 @@ impl ShaleRootView {
 
     /// Shows `text` in the composer after its draft was swapped, with the caret at the end so that
     /// typing continues it. Focus does not move, because background events also swap drafts.
-    fn replace_composer_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn replace_composer_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
             cache.clear();
         }
@@ -5459,6 +5466,9 @@ impl ShaleRootView {
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
+        if self.refuse_missing_preset(cx) {
+            return;
+        }
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
             && !self.state.active_provider.is_local()
@@ -5587,6 +5597,9 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        if self.refuse_missing_preset(cx) {
+            return;
+        }
         self.state.begin_compaction(conversation_id);
         self.state.context_budget_popover_open = false;
         self.emit_command(AppCommand::CompactBranch {
@@ -5611,6 +5624,9 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        if self.refuse_missing_preset(cx) {
+            return;
+        }
         self.emit_command(AppCommand::RegenerateTitle {
             conversation_id,
             provider_id: self.state.active_provider_id,
@@ -5838,10 +5854,8 @@ impl ShaleRootView {
 
     fn select_preset_hotkey(&mut self, slot: u8, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(preset_id) = self.state.select_preset_slot(slot) {
-            self.save_preset_pick_on_folder_chat(preset_id);
             self.sync_model_param_widgets(window, cx);
-            self.emit_command(AppCommand::SelectPreset { preset_id });
-            self.persist_preferences();
+            self.save_preset_pick(preset_id);
             cx.notify();
         }
     }
@@ -6154,7 +6168,7 @@ impl Render for ShaleRootView {
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.state.folder_ui.editor.is_some() {
-                    this.close_folder_editor(window, cx);
+                    this.dismiss_folder_editor(window, cx);
                     return;
                 }
                 if this.state.quick_ask_open

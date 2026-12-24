@@ -1995,7 +1995,6 @@ impl ShaleRootView {
                     .cloned()
                 {
                     self.apply_preset_and_sync(&preset, window, cx);
-                    self.emit_command(AppCommand::SelectPreset { preset_id });
                 }
             }
         }

@@ -655,8 +655,14 @@ fn render_sidebar_row(
                 keyed_focus_handle(("focus-sidebar-folder-rename", f_idx), window, cx);
             let delete_focus =
                 keyed_focus_handle(("focus-sidebar-folder-delete", f_idx), window, cx);
-            let folder_row_buttons =
-                render_folder_row_buttons(view, f_idx, folder_id, &folder_group, window, cx);
+            let folder_row_buttons = render_folder_row_buttons(
+                view,
+                f_idx,
+                (folder_id, folder_name.as_str()),
+                &folder_group,
+                window,
+                cx,
+            );
             let view_toggle = view.clone();
             let view_rename = view.clone();
             let view_delete = view.clone();

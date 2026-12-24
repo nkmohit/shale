@@ -474,6 +474,7 @@ fn import_shale_json_bulk_array() {
 fn shale_json_keeps_folder_instructions_without_the_folder() {
     let mut folder = Folder::new("Client X", 0);
     folder.instructions = Some("Be formal.".into());
+    folder.default_preset_id = Some(shale_core::PresetId::new());
     let (mut tree, _) = sample_shale_tree_and_json();
     tree.conversation_mut().join_folder(Some(&folder));
     let exported = export_conversation_json(&tree).unwrap();
@@ -482,10 +483,21 @@ fn shale_json_keeps_folder_instructions_without_the_folder() {
     let report = store
         .import_auto(exported.as_bytes(), ImportOptions::default())
         .unwrap();
-    // The text will be sent to a provider, so the import has to mention it.
-    assert!(report.warnings.iter().any(|w| w.contains("\"Client X\"")));
+    // The text could be sent to a provider and the preset could name a hosted model, so the
+    // import has to mention both.
+    let mentions_both =
+        |w: &String| w.contains("instructions and a preset from folder \"Client X\"");
+    assert!(report.warnings.iter().any(mentions_both), "{report:?}");
     let id = tree.conversation().id;
     let imported = store.load_tree(id).unwrap().conversation().clone();
     assert_eq!(imported.folder_id, None);
-    assert_eq!(imported.folder_context, tree.conversation().folder_context);
+    let copy = imported.folder_context.clone().unwrap();
+    assert_eq!(copy.instructions.as_deref(), Some("Be formal."));
+    assert!(copy.imported);
+    assert_eq!(imported.preset_over_workspace(), None);
+
+    store.accept_imported_folder_setup(id).unwrap();
+    let accepted = store.get_conversation(id).unwrap();
+    assert_eq!(accepted.folder_context, tree.conversation().folder_context);
+    assert_eq!(accepted.preset_over_workspace(), folder.default_preset_id);
 }

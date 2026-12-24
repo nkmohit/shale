@@ -321,6 +321,21 @@ impl Store {
         })
     }
 
+    /// Lets a conversation use the folder setup it was imported with.
+    pub fn accept_imported_folder_setup(&self, id: ConversationId) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let mut conversation = load_conversation(tx, id)?;
+            if let Some(context) = &mut conversation.folder_context {
+                context.imported = false;
+            }
+            let n = tx.execute(
+                "UPDATE conversations SET folder_context_json = ?2 WHERE id = ?1",
+                params![id.to_string(), folder_context_json(&conversation)?],
+            )?;
+            expect_one(n, "conversation", id)
+        })
+    }
+
     /// Sets the preset associated with a conversation.
     pub fn set_conversation_preset(
         &self,

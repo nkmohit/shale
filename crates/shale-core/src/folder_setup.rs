@@ -19,6 +19,10 @@ pub struct FolderContext {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<PresetId>,
+    /// The copy came with an imported chat, and the user has not accepted it yet. Nothing
+    /// of it is used until then, because someone else may have written it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
 }
 
 impl FolderContext {
@@ -29,6 +33,7 @@ impl FolderContext {
             folder_name: folder.name.clone(),
             instructions: non_blank(folder.instructions.as_deref()).map(str::to_owned),
             preset_id: folder.default_preset_id,
+            imported: false,
         };
         (context.instructions.is_some() || context.preset_id.is_some()).then_some(context)
     }
@@ -46,7 +51,8 @@ impl Conversation {
     /// The previous folder's instructions and preset leave with it. A preset the user
     /// picked for this chat stays, unless the new folder has a default preset.
     pub fn join_folder(&mut self, folder: Option<&Folder>) {
-        if self.folder_preset_id().is_some() {
+        let old_preset = self.folder_context.as_ref().and_then(|c| c.preset_id);
+        if old_preset.is_some() && self.preset_id == old_preset {
             self.preset_id = None;
         }
         self.folder_id = folder.map(|folder| folder.id);
@@ -56,11 +62,28 @@ impl Conversation {
         }
     }
 
+    /// The chat's copy of its folder's setup, unless it was imported and not accepted yet.
+    #[must_use]
+    pub fn active_folder_context(&self) -> Option<&FolderContext> {
+        self.folder_context.as_ref().filter(|copy| !copy.imported)
+    }
+
     /// The preset this chat has from its folder, or `None` once the user picked another.
     #[must_use]
     pub fn folder_preset_id(&self) -> Option<PresetId> {
-        let from_folder = self.folder_context.as_ref()?.preset_id?;
+        let from_folder = self.active_folder_context()?.preset_id?;
         (self.preset_id == Some(from_folder)).then_some(from_folder)
+    }
+
+    /// The preset of this chat that replaces the workspace preset: the one from its folder,
+    /// or the one the user picked in its place.
+    ///
+    /// If that preset no longer exists, nothing may be sent until the user chooses. The
+    /// workspace preset can belong to another provider, so it must not take over unseen.
+    #[must_use]
+    pub fn preset_over_workspace(&self) -> Option<PresetId> {
+        self.active_folder_context()?.preset_id?;
+        self.preset_id
     }
 }
 
@@ -130,6 +153,7 @@ pub fn resolve_instructions<'a>(layers: InstructionLayers<'a>) -> ResolvedInstru
     ResolvedInstructions {
         folder_instructions: layers
             .folder
+            .filter(|folder| !folder.imported)
             .and_then(|folder| non_blank(folder.instructions.as_deref())),
         prompt,
         source,
@@ -147,8 +171,10 @@ pub enum FolderSetup<'a> {
     Outdated(&'a str),
     /// The folder has a setup that this chat never took over.
     NotUsed(&'a str),
-    /// The folder was deleted, or the chat was imported without it.
+    /// The folder was deleted.
     Kept(&'a str),
+    /// The copy came with an imported chat and is not used until the user accepts it.
+    Imported(&'a str),
 }
 
 /// Compares a chat's copy with the folder it is in.
@@ -158,6 +184,7 @@ pub fn folder_setup<'a>(conversation: &'a Conversation, folders: &'a [Folder]) -
         .folder_id
         .and_then(|id| folders.iter().find(|folder| folder.id == id));
     match (&conversation.folder_context, folder) {
+        (Some(copy), _) if copy.imported => FolderSetup::Imported(&copy.folder_name),
         (None, None) => FolderSetup::None,
         (Some(used), None) => FolderSetup::Kept(&used.folder_name),
         (used, Some(folder)) => match (used, FolderContext::of(folder)) {
@@ -256,6 +283,37 @@ mod tests {
         assert_eq!(chat.folder_preset_id(), None);
         chat.join_folder(Some(&folder(None, Some(first))));
         assert_eq!(chat.preset_id, Some(first));
+    }
+
+    #[test]
+    fn imported_copy_is_not_used_until_accepted() {
+        let (from_folder, picked) = (PresetId::new(), PresetId::new());
+        let shared = folder(Some("rules"), Some(from_folder));
+        let mut chat = Conversation::new("chat");
+        chat.join_folder(Some(&shared));
+        assert_eq!(chat.preset_over_workspace(), Some(from_folder));
+        chat.folder_context.as_mut().unwrap().imported = true;
+
+        assert_eq!(chat.folder_preset_id(), None);
+        assert_eq!(chat.preset_over_workspace(), None);
+        let resolved = resolve_instructions(InstructionLayers {
+            folder: chat.folder_context.as_ref(),
+            ..InstructionLayers::default()
+        });
+        assert_eq!(resolved.system_prompt(), None);
+        assert_eq!(
+            folder_setup(&chat, &[shared]),
+            FolderSetup::Imported("Client X")
+        );
+
+        let mut accepted = chat.clone();
+        accepted.folder_context.as_mut().unwrap().imported = false;
+        accepted.preset_id = Some(picked);
+        assert_eq!(accepted.preset_over_workspace(), Some(picked));
+
+        // Dropping the copy also drops the preset that came with it.
+        chat.join_folder(None);
+        assert_eq!((chat.preset_id, chat.folder_context), (None, None));
     }
 
     #[test]
