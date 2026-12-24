@@ -140,15 +140,10 @@ pub(super) async fn handle_delete_conversation(
     state.invalidate_cached_tree(conversation_id);
 
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || {
-        store.delete_conversation_returning_usage(conversation_id)
-    })
-    .await
-    {
-        Ok(Ok((_deleted, removed_usage))) => {
+    match tokio::task::spawn_blocking(move || store.delete_conversation(conversation_id)).await {
+        Ok(Ok(_deleted)) => {
             state.invalidate_cached_tree(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
-            state.remove_incremental_cost(&removed_usage).await;
         }
         Ok(Err(err)) => {
             state.clear_conversation_deleted(conversation_id);

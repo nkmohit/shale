@@ -10,6 +10,7 @@ mod presets;
 mod prompts;
 mod providers;
 mod settings;
+mod usage_ledger;
 
 use std::str::FromStr;
 
@@ -21,11 +22,10 @@ use shale_core::{ConversationId, CoreError, MessageId};
 
 use crate::error::{StoreError, StoreResult};
 
-pub use conversations::DeletedUsageEntry;
 pub use mcp::{McpServerImport, mcp_env_account, mcp_header_account, mcp_url_query_account};
 
 pub(crate) use conversations::{conversation_exists_tx, insert_conversation_tx};
-pub(crate) use messages::insert_message_tx;
+pub(crate) use messages::{insert_message_tx, insert_message_without_spend_tx};
 pub(crate) use presets::upsert_preset_tx;
 pub(crate) use prompts::upsert_prompt_template_tx;
 pub(crate) use providers::upsert_provider_config_tx;

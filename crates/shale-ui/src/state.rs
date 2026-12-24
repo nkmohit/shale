@@ -3850,8 +3850,8 @@ impl ShaleUiState {
             } => {
                 if let Some(monthly) = monthly_summary {
                     self.monthly_cost_summary = monthly.clone();
-                    self.cost_summaries.insert(CostPeriod::Last30Days, monthly);
-                } else if period == CostPeriod::Last30Days {
+                    self.cost_summaries.insert(CostPeriod::ThisMonth, monthly);
+                } else if period == CostPeriod::ThisMonth {
                     self.monthly_cost_summary = summary.clone();
                 }
                 self.cost_summaries.insert(period, summary.clone());
@@ -4752,7 +4752,7 @@ impl ShaleUiState {
     }
 
     /// Returns the real database cost summary for the currently selected period
-    /// (`7d`, `30d`, or `All`), with zero fabricated scaling.
+    /// (`7d`, `30d`, `Month`, or `All`), with zero fabricated scaling.
     #[must_use]
     pub fn displayed_cost_summary(&self) -> CostSummary {
         self.cost_summaries
@@ -4761,7 +4761,7 @@ impl ShaleUiState {
             .unwrap_or_else(|| self.cost_summary.clone())
     }
 
-    /// Returns the rolling 30-day ("This month") spend summary for the sidebar
+    /// Returns the calendar-month ("This month") spend summary for the sidebar
     /// meter, independent of the Settings period selector.
     #[must_use]
     pub fn monthly_cost_summary(&self) -> &CostSummary {
@@ -4864,7 +4864,7 @@ impl ShaleUiState {
         )
     }
 
-    /// Evaluates the current rolling-30-day monthly spend against `monthly_budget_usd`
+    /// Evaluates the current calendar month's spend against `monthly_budget_usd`
     /// and `budget_warning_pct`.
     #[must_use]
     pub fn monthly_spend_status(&self) -> SpendStatus {

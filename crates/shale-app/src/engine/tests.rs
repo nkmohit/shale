@@ -20,6 +20,7 @@ use super::settings::{
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usage};
 use super::*;
+use chrono::{TimeZone as _, Utc};
 use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, ExternalAppKind, Folder,
     Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig,
@@ -2065,5 +2066,54 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
     assert!(
         rx.try_recv().is_err(),
         "a normal page must not raise a notification"
+    );
+}
+
+/// The live totals must match what the ledger says after a restart: each request is
+/// priced at the rates of its own date and counted only in the periods it falls into.
+#[tokio::test]
+async fn live_totals_price_and_place_requests_by_their_own_date() {
+    let (state, _events) = test_engine_state();
+    let change = Utc
+        .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+        .single()
+        .expect("valid UTC date");
+    let last_month = CostPeriod::ThisMonth
+        .since(Utc::now())
+        .expect("a month has a start")
+        - chrono::Duration::microseconds(1);
+    state
+        .emit_cost_summary_for_period(CostPeriod::AllTime)
+        .await;
+    *state.active_cost_period.lock().unwrap() = CostPeriod::AllTime;
+
+    let record = |occurred_at| shale_core::UsageRecord {
+        source: shale_core::UsageSource::Title,
+        provider_kind: ProviderKind::Google,
+        model_id: "gemini-3.8-flash".into(),
+        occurred_at,
+        usage: TokenUsage {
+            input_tokens: 1_000_000,
+            ..TokenUsage::default()
+        },
+        cost_usd: None,
+    };
+    for occurred_at in [change - chrono::Duration::microseconds(1), change] {
+        state.record_ledger_usage(record(occurred_at)).await;
+    }
+    let live = |period| {
+        let cache = state.cost_cache.lock().unwrap();
+        cache.as_ref().unwrap().summaries[&period].clone()
+    };
+    // One request at $0.75 and one at $1.50.
+    assert!((live(CostPeriod::AllTime).total_cost_usd - 2.25).abs() < 1e-9);
+
+    let this_month = live(CostPeriod::ThisMonth);
+    state.record_ledger_usage(record(last_month)).await;
+    assert_eq!(live(CostPeriod::ThisMonth), this_month);
+    assert_eq!(live(CostPeriod::AllTime).total_requests, 3);
+    assert_eq!(
+        live(CostPeriod::AllTime),
+        state.store.compute_cost_summary().unwrap()
     );
 }

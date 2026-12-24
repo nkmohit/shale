@@ -5,7 +5,7 @@ use std::time::Instant;
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    ProviderId, ProviderKind, ResponseLatency, TokenUsage, UsageRecord, UsageSource,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -450,6 +450,29 @@ pub(super) fn resolve_partial_usage(
     }
 }
 
+/// Records a finished, stopped or failed reply whose conversation was deleted mid-stream. There
+/// is no message row left to carry its usage, but the tokens were still billed.
+pub(super) async fn record_discarded_usage(
+    state: &Arc<EngineState>,
+    message: &Message,
+    usage: Option<TokenUsage>,
+) {
+    if let (Some(usage), Some(provider_kind), Some(model_id)) =
+        (usage, message.provider_id, message.model_id.clone())
+    {
+        state
+            .record_ledger_usage(UsageRecord {
+                source: UsageSource::Chat,
+                provider_kind,
+                model_id,
+                occurred_at: message.created_at,
+                usage,
+                cost_usd: None,
+            })
+            .await;
+    }
+}
+
 pub(super) async fn finalize_cancelled(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
@@ -461,11 +484,12 @@ pub(super) async fn finalize_cancelled(
 ) {
     let conversation_id = assistant_msg.conversation_id;
     let message_id = assistant_msg.id;
+    let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
     if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        record_discarded_usage(state, assistant_msg, resolved_usage).await;
         return;
     }
 
-    let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
     let out_tokens = resolved_usage.map_or(0, |u| u.output_tokens);
     let total_ms = started.elapsed().as_millis() as u64;
     let latency = if first_token_ms.is_some() || out_tokens > 0 {
@@ -485,6 +509,7 @@ pub(super) async fn finalize_cancelled(
         let _persist_guard = persist_lock.lock().await;
         if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
         {
+            record_discarded_usage(state, assistant_msg, resolved_usage).await;
             return;
         }
         let store = Arc::clone(&state.store);
@@ -495,6 +520,7 @@ pub(super) async fn finalize_cancelled(
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id) =>
             {
+                record_discarded_usage(state, assistant_msg, resolved_usage).await;
                 return;
             }
             Ok(Err(err)) => {
@@ -527,6 +553,8 @@ pub(super) async fn finalize_cancelled(
     }
 }
 
+/// Finishes a failed turn. The caller sets `assistant_msg.usage` to whatever the
+/// provider already reported, such as earlier tool rounds, so it is counted.
 pub(super) async fn persist_and_emit_stream_error(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
@@ -537,6 +565,7 @@ pub(super) async fn persist_and_emit_stream_error(
     let conversation_id = assistant_msg.conversation_id;
     let message_id = assistant_msg.id;
     if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        record_discarded_usage(state, assistant_msg, assistant_msg.usage).await;
         return false;
     }
 
@@ -545,6 +574,7 @@ pub(super) async fn persist_and_emit_stream_error(
         let _persist_guard = persist_lock.lock().await;
         if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
         {
+            record_discarded_usage(state, assistant_msg, assistant_msg.usage).await;
             return false;
         }
         let store = Arc::clone(&state.store);
@@ -555,6 +585,7 @@ pub(super) async fn persist_and_emit_stream_error(
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id) =>
             {
+                record_discarded_usage(state, assistant_msg, assistant_msg.usage).await;
                 return false;
             }
             Ok(Err(err)) => {
@@ -566,7 +597,7 @@ pub(super) async fn persist_and_emit_stream_error(
         }
     }
 
-    state.finalize_stream_and_emit(
+    let emitted = state.finalize_stream_and_emit(
         conversation_id,
         message_id,
         suppress_events,
@@ -576,7 +607,11 @@ pub(super) async fn persist_and_emit_stream_error(
             message_id,
             error,
         },
-    )
+    );
+    if emitted {
+        state.record_message_cost(assistant_msg).await;
+    }
+    emitted
 }
 
 pub(super) fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {
