@@ -259,7 +259,11 @@ impl Attachment {
 }
 
 /// Returns `scheme://host[:port]` of an `http(s)` URL, or `None` for anything else.
-pub(crate) fn web_origin(url: &str) -> Option<String> {
+///
+/// This is the part of a web address that is safe to save, share or show in an
+/// error. The user info, path, query and fragment can each hold a secret.
+#[must_use]
+pub fn web_origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {

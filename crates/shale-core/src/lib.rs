@@ -228,7 +228,7 @@ pub use tool_media::{
 pub use tree::{
     Attachment, AttachmentKind, BranchMapRow, Conversation, ConversationTree, Folder, InChatMatch,
     MCP_ATTACHMENT_PATH, Message, MessageStatus, ModelBinding, Role, StopReason, SubtreeNode,
-    move_text_to_reasoning, turn_request_count,
+    move_text_to_reasoning, turn_request_count, web_origin,
 };
 pub use voice::{
     AudioCapability, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE, DEFAULT_TRANSCRIPTION_MODEL,

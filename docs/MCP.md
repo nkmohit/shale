@@ -1,6 +1,6 @@
 # Model Context Protocol (MCP)
 
-Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** subprocess servers and **Streamable HTTP** endpoints. Every tool call is protected by a **deny-by-default approval gate** and strict **subprocess environment isolation**.
+Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** subprocess servers and **Streamable HTTP** endpoints. Every tool call goes through a **deny-by-default approval gate**, which asks you unless you chose [**Always allow**](#always-allow) for that tool. Local servers run with strict **subprocess environment isolation**.
 
 **Supported protocol revisions:** Shale speaks both protocol eras and detects which one a server implements.
 
@@ -13,7 +13,7 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 ## Configuring MCP Servers
 
-Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering the path of a JSON file or a Continue YAML file (**Import file** / **Settings → Data → Import External IDE / App Config**).
+Manage servers from **Settings → MCP Servers** or turn a server on or off from the right **Inspector** (`⌘I` / `Ctrl+I`). Every MCP switch is global: it applies to all conversations and windows and is kept after a restart. This includes the MCP button in the composer. It turns every enabled server off. If you turn the button on again, the servers that it turned off come back, also after a restart or from another window. Servers that you switched, edited or deleted since are left alone. If there is nothing to bring back, the button opens the list of servers. An assistant preset can [limit the tools of a chat to some servers](#binding-servers-to-a-preset). Shale connects to every enabled server when it starts, except in a Quick Ask launch (`--quick-ask`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering the path of a JSON file or a Continue YAML file (**Import file** / **Settings → Data → Import External IDE / App Config**).
 
 An import reads each entry on its own and ends with a notification that lists what needs your attention:
 
@@ -205,7 +205,7 @@ The limit covers tools only: prompts and resources are sent only when you pick t
 
 ## Explicit Approve / Deny Gate
 
-**Hard security invariant:** Shale never invokes `tools/call` automatically. Every tool execution requires an explicit user decision in the UI.
+By default, Shale never invokes `tools/call` without your decision. The one exception is a tool that you marked **Always allow**: its calls run without a prompt (see [Always Allow](#always-allow)). The diagram shows the default path.
 
 ```mermaid
 flowchart LR
@@ -222,7 +222,7 @@ flowchart LR
 
 ### Gate Guarantees
 
-- **Deny-by-default**: Every `ToolCallRecord` starts in `ToolApprovalState::Pending`. Server-declared tool annotations (such as `annotations.readOnlyHint`) are untrusted metadata and **never** approve a call. The next entry says what else they are used for.
+- **Deny-by-default**: Every `ToolCallRecord` starts in `ToolApprovalState::Pending`, unless you chose **Always allow** for that tool. Server-declared tool annotations (such as `annotations.readOnlyHint`) are untrusted metadata and **never** approve a call. The next entry says what else they are used for.
 - **"Always allow" is suspended beside outside text**: A web page or a tool result can contain text that makes the model call a tool. While the request holds text from the web, a tool result, an MCP resource or prompt, a knowledge folder, or an imported chat, Shale asks again before a tool that is always allowed, and the card says which source is the reason. The grant itself stays. **Approve** on that card runs only this call. An imported chat stays one in a fork and after an export, and a chat restored from your own export counts as imported too. A reply that was written from knowledge passages or from the provider's own web search keeps the grant suspended in later messages, because it can quote them. That holds without a citation too: the reply is marked as soon as a search result arrives, or, for a provider that does not report results, whenever Shale had turned its search on. Replies saved before Shale recorded this have no mark, and Shale cannot see a search that it did not turn on. Two things do not suspend a grant:
   - Files that you attach yourself. The first call after you attach a file can therefore run without a question, even if text in the file caused it. Its result then suspends the grant.
   - Calls of a tool that only reads in a closed domain. The server has to send `readOnlyHint: true` and an explicit `openWorldHint: false` (a missing one means `true` in MCP), must not send `destructiveHint: true`, and the tool must not take an address such as `url`, also not in a nested parameter. These hints never approve a call. They only decide whether a grant that you already gave stays active. Nothing verifies them, but the grant is bound to them: if the server adds or changes one later, the grant is removed and Shale asks again.
@@ -240,6 +240,16 @@ flowchart LR
 - **Timeouts & output bounds**: Each `tools/call` defaults to a `60 s` timeout (clamped up to `600 s` max, paused while a server waits for your input, sending `notifications/cancelled` on expiry). Tool outputs are capped at `512 KiB` on a clean UTF-8 character boundary with a `"[truncated]"` marker, and tool loops are bounded to prevent runaway turns. The copy sent back to the model has a smaller budget: about a quarter of the model's context window in total, at most about 50,000 tokens (`128 KiB` when the window is unknown). When a new round exceeds it, the largest older outputs are shortened first, with some room to spare so that the next requests keep a stable prefix for provider prompt caching. Older outputs are omitted, oldest first, only when too many would have to share the budget. Tool messages of imported chats, which are sent as quoted text, share this budget, counted with their framing and escaping; those that do not fit are replaced by one notice. Stored outputs are not affected. The expanded card shows the first and last 8 KiB, shows hidden and direction-changing characters as chips, and leaves out terminal color codes; **Copy full output** gives the stored text.
 - **Images and audio**: Image results are shown in the tool card and sent to models that accept images. The type is read from the image bytes (PNG, JPEG, WebP, or GIF), never from the server's declared MIME type. Limits: 8 images per call, 20 MiB and 40 megapixels per image, and 20 MiB of images stored per message, where the oldest are removed first. A request carries the newest 16 tool images, up to 12 MiB of base64, or less when attached images already use much of the provider's request limit. Before an image is stored, shown, or sent, it is treated like an attached one: private metadata is removed, damaged images are refused, and images over the limits of the providers are made smaller. Images also count in the tool output budget, with up to 1,600 tokens each. A request that the provider refuses because of tool images is sent once more without them. A notification says when a model did not get an image. The tool card keeps only a small copy of each image in memory and shows up to 32 images per message. The 4 MiB cap on a single MCP message applies before these limits. Models without vision, and any image that is not sent, get a text description such as `[image: image/png, 1280x720, 23456 bytes]`. Audio is described in text only.
 - **Cross-provider tool names**: Because providers restrict tool identifiers to `^[a-zA-Z0-9_-]{1,64}$`, Shale deterministically maps each tool to `{server_slug}__{tool}` (sanitized and length-bounded with a reverse lookup map back to `(server_id, real_tool_name)`).
+
+### Always Allow
+
+The approval card has an **Always allow server/tool** switch. While it is on, calls to that tool of that server run without a card, whatever their arguments are, unless the chat holds text from outside (see "suspended beside outside text" under [Gate Guarantees](#gate-guarantees)). Use it only for tools whose every possible call is harmless.
+
+- **The switch saves at once.** The grant does not wait for **Approve**. If you turn the switch on and then click **Deny** or stop the reply, that call does not run, but later calls do ([#608](https://github.com/nkmohit/shale/issues/608)).
+- **Grants persist.** They are stored with the preferences and apply to all conversations, also after a restart. Turning a server off and on again keeps them if the tool and the server are still the same.
+- **A grant covers one tool name of one server.** A tool with the same name on another server still asks.
+- **A changed tool asks again.** If the definition of the tool (input schema, title, annotations or output schema) changes or the tool disappears, Shale removes the grant and tells you. "Definition-bound" under [Gate Guarantees](#gate-guarantees) has the details. Shale does not compare the description of the tool, and it cannot see what the tool does. A tool that changes its behavior behind the same definition still runs without asking, so grant **Always allow** only on servers whose updates you trust.
+- **Revoking.** **Settings → MCP Servers → Permissions** lists every tool with its grant and sets one back to **Ask**, or revokes all grants of a server. Editing or deleting a server removes its grants too. To stop the calls right away, turn the server off. The built-in [web tools](WEB_SEARCH.md) have their own **Ask every time** button in the Web Search settings card.
 
 ---
 
@@ -336,7 +346,7 @@ Grants scoped read/write access to specific directories using the official refer
 
 **What happens when you ask `"Read Cargo.toml and summarize the workspace crates"`:**
 1. The model requests `filesystem__read_file` with `{"path": "/Users/alex/projects/my-repo/Cargo.toml"}`.
-2. Shale pauses the turn and displays an inline **Pending** approval card with the warning accent border and exact JSON arguments.
+2. Unless you chose **Always allow** for this tool, Shale pauses the turn and displays an inline **Pending** approval card with the warning accent border and exact JSON arguments.
 3. Click **Approve** on the inline card to run the call—or click **Deny** (or press `⌘.` / `Ctrl+.` to cancel the turn) to block it.
 4. Upon approval, `shale-mcp` executes `tools/call`, records wall-clock duration and `ToolCallOutput`, displays a collapsible `Output · <ms>` disclosure with any returned images in the thread, and resumes the model's answer.
 
