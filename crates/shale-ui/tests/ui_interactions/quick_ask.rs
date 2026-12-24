@@ -802,3 +802,72 @@ fn quick_ask_open_in_full_chat_switches_initiating_window_and_preserves_second_w
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn quick_ask_stopped_by_safety_filter_shows_reason_and_is_not_promotable(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.quick_ask_open = true;
+    state.quick_ask.clear_answer();
+    state.quick_ask.answered_prompt = Some("Tell me".into());
+    state.quick_ask.active_request_id = Some(1);
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 1,
+                    text_delta: "Here is how".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    request_id: 1,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::EndedEarly(StopReason::ContentFilter {
+                        provider_reason: "SAFETY".into(),
+                    }),
+                },
+                window,
+                cx,
+            );
+        });
+        let quick_ask = &view.read(cx).state().quick_ask;
+        assert_eq!(quick_ask.response, "Here is how");
+        assert!(!quick_ask.has_promotable_answer_for("Tell me"));
+        let first_model = quick_ask.model_id.clone();
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("quick-ask-ended-early").label(),
+            Some("Stopped by the provider's safety filter (SAFETY)")
+        );
+
+        // Picking another model to try again keeps the partial answer, so the notice stays too.
+        window.click("quick-ask-model-chip", cx);
+        window.render_frame(cx);
+        let other_model = view
+            .read(cx)
+            .state()
+            .quick_ask_model_options()
+            .iter()
+            .position(|option| option.model_id != first_model)
+            .expect("catalog should include another model");
+        window.click(
+            gpui_kit::SharedString::from(format!("quick-ask-model-option-{other_model}")),
+            cx,
+        );
+        window.render_frame(cx);
+        let quick_ask = &view.read(cx).state().quick_ask;
+        assert_ne!(quick_ask.model_id, first_model);
+        assert_eq!(quick_ask.response, "Here is how");
+        assert_eq!(
+            window.find("quick-ask-ended-early").label(),
+            Some("Stopped by the provider's safety filter (SAFETY)")
+        );
+    })
+    .unwrap();
+}

@@ -10,6 +10,7 @@ use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
+use shale_core::MessageStatus;
 
 use crate::motion::render_streaming_caret;
 use crate::state::{AppMode, SettingsTab};
@@ -20,6 +21,7 @@ use crate::theme::{
 use crate::views::ShaleRootView;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
+    render_ended_early_notice,
 };
 
 impl ShaleRootView {
@@ -48,9 +50,18 @@ impl ShaleRootView {
         };
         let response_text = qa.response.clone();
         let error_text = qa.error.clone();
+        let ended_early = match &qa.response_status {
+            Some(MessageStatus::EndedEarly(reason)) => Some(render_ended_early_notice(
+                "quick-ask-ended-early".into(),
+                reason,
+                p,
+            )),
+            _ => None,
+        };
         let is_streaming = qa.is_streaming;
         let reduced_motion = self.is_reduced_motion(cx);
-        let show_answer_pane = has_response || is_streaming || error_text.is_some();
+        let show_answer_pane =
+            has_response || is_streaming || error_text.is_some() || ended_early.is_some();
         let is_focused = self
             .quick_ask_input
             .read(cx)
@@ -407,6 +418,7 @@ impl ShaleRootView {
                                             .code_block_actions(code_block_copy_actions),
                                     )
                                 })
+                                .children(ended_early)
                                 .when(is_streaming && !has_response, |el| {
                                     el.child(
                                         div()

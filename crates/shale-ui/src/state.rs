@@ -3193,6 +3193,8 @@ impl ShaleUiState {
                     if latency.is_some() {
                         self.quick_ask.latency = latency;
                     }
+                    // An `EndedEarly` notice is drawn from `response_status`, so it stays with the
+                    // answer when `error` is cleared or replaced.
                     if let MessageStatus::Error(err) = status {
                         self.quick_ask.error = Some(err);
                     }
@@ -5412,11 +5414,15 @@ pub fn format_model_count(count: usize) -> String {
 }
 
 /// Computes automatic semantic winner badges (`Fastest TTFT`, `Lowest Cost`, `Highest tok/s`)
-/// across all eligible (non-failed, non-cancelled) columns of an [`ArenaSession`].
+/// across all eligible (non-failed, non-cancelled, not ended early) columns of an [`ArenaSession`].
 #[must_use]
 pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
-    let is_eligible =
-        |c: &ArenaColumn| !matches!(c.status, MessageStatus::Error(_) | MessageStatus::Cancelled);
+    let is_eligible = |c: &ArenaColumn| {
+        !matches!(
+            c.status,
+            MessageStatus::Error(_) | MessageStatus::Cancelled | MessageStatus::EndedEarly(_)
+        )
+    };
 
     let min_ttft = session
         .columns

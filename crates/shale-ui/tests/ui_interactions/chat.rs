@@ -1457,6 +1457,56 @@ fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut 
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn reply_stopped_by_safety_filter_shows_the_provider_reason(cx: &mut TestAppContext) {
+    // One reply blocked before any text, one cut off part way.
+    for content in ["", "Here is how"] {
+        let mut state = shale_ui::ShaleUiState::default();
+        state.mode = AppMode::Chat;
+        let conv = Conversation::new("Safety Stop Test");
+        let conv_id = conv.id;
+        let user = Message::user(conv_id, None, "Tell me");
+        let asst = Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            content,
+            MessageStatus::Streaming,
+        );
+        let asst_id = asst.id;
+        state.active_tree =
+            Some(ConversationTree::from_messages(conv, vec![user, asst]).expect("valid tree"));
+        let (handle, view, _) = mount_window(cx, state);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("msg-ended-early-1").is_none());
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::StreamFinished {
+                        conversation_id: conv_id,
+                        message_id: asst_id,
+                        usage: None,
+                        latency: None,
+                        status: MessageStatus::EndedEarly(StopReason::ContentFilter {
+                            provider_reason: "SAFETY".into(),
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("msg-ended-early-1").label(),
+                Some("Stopped by the provider's safety filter (SAFETY)")
+            );
+        })
+        .unwrap();
+    }
+}
+
 /// Builds a prompt with a finished reply (viewed) and a regenerated sibling still streaming.
 fn viewing_old_reply_while_sibling_streams() -> (
     shale_ui::ShaleUiState,

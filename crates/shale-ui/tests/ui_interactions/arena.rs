@@ -901,3 +901,79 @@ fn arena_continue_in_chat_and_column_continue_display_promoted_thread_in_initiat
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn arena_column_stopped_by_safety_filter_shows_notice_and_is_not_a_candidate(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let cols = vec![
+            ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+        ];
+        let session = ArenaSession::new("Compare safety stops", cols).unwrap();
+        let session_id = session.id;
+        let blocked = MessageStatus::EndedEarly(StopReason::ContentFilter {
+            provider_reason: "SAFETY".into(),
+        });
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            // The blocked column is faster and cheaper, but must not win badges.
+            for (column_index, ttft_ms, cost, status) in [
+                (0, 10, 0.0, blocked),
+                (1, 200, 0.01, MessageStatus::Complete),
+            ] {
+                v.apply_core_event(
+                    CoreEvent::ArenaDelta {
+                        session_id,
+                        column_index,
+                        text_delta: "Here is how".into(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+                v.apply_core_event(
+                    CoreEvent::ArenaColumnFinished {
+                        session_id,
+                        column_index,
+                        usage: None,
+                        latency: Some(ResponseLatency::from_metrics(ttft_ms, 1500, 160)),
+                        cost_usd: Some(cost),
+                        status,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        window.render_frame(cx);
+
+        assert_eq!(
+            window.find("arena-col-ended-early-0").label(),
+            Some("Stopped by the provider's safety filter (SAFETY)")
+        );
+        assert!(window.try_find("arena-col-ended-early-1").is_none());
+        assert!(window.try_find("arena-badge-fastest-0").is_none());
+        assert!(window.try_find("arena-badge-fastest-1").is_some());
+
+        commands.lock().unwrap().clear();
+        window.click("arena-pick-winner-0", cx);
+        assert!(commands.lock().unwrap().is_empty());
+    })
+    .unwrap();
+}
