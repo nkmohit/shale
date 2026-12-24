@@ -12,6 +12,7 @@ mod context_gauge;
 mod distinct_names;
 pub mod menus;
 pub mod motion;
+mod plain_text;
 pub mod state;
 pub mod status;
 pub mod theme;
@@ -30,6 +31,7 @@ pub use bench_probe::{
     dropped_frame_threshold_ms, input_phase_offset,
 };
 pub use menus::register_app_menus;
+pub use plain_text::{strip_markdown_plain, try_strip_markdown_plain};
 pub use state::{
     ActivePathNode, AppMode, ArenaBranchPoint, ArenaColumnBadges, ArtifactPaneState,
     ArtifactViewMode, BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback,
@@ -43,8 +45,7 @@ pub use state::{
     default_toast_duration_ms, demo_math_mermaid_state, demo_showcase_state,
     filtered_slash_commands, find_case_insensitive_ranges, format_branch_preview,
     format_message_timestamp_in, format_message_timestamp_local,
-    next_create_conversation_request_id, sanitized_export_filename, short_preset_label,
-    strip_markdown_plain, word_count,
+    next_create_conversation_request_id, sanitized_export_filename, short_preset_label, word_count,
 };
 pub use status::{AnnouncementQueue, MAX_NOTIFICATION_LOG_ENTRIES, NotificationLogEntry};
 pub use theme::{

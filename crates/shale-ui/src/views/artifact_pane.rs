@@ -21,15 +21,14 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, FocusHandle, Font, FontId, FontWeight,
-    HighlightStyle, Hsla, IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, ListState,
-    MouseButton, MouseDownEvent, ParentElement as _, Pixels, SharedString, Styled as _, StyledText,
-    TextRun, Window, div, list, point, prelude::*, px, uniform_list,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle, Hsla,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Role, SharedString, Styled as _,
+    StyledText, Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES,
-    DiffLine, NotificationLevel, SideCell, SideCellKind, build_side_by_side_hunks,
-    format_line_quote,
+    AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, ConversationId, ConversationTree,
+    DEFAULT_DIFF_CONTEXT_LINES, DiffLine, MessageId, NotificationLevel, SideCell, SideCellKind,
+    build_side_by_side_hunks, format_line_quote, has_versions_on_other_branches,
 };
 
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
@@ -42,8 +41,50 @@ use crate::views::rich_blocks::{
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
 use crate::views::{ArtifactCodeScrollKey, MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
-/// Maximum lines exposed in Code/Diff views to keep indexing and diff layout
-/// bounded even for very large pasted files.
+/// Shown when another branch holds versions of the opened artifact.
+const OTHER_BRANCH_VERSIONS: &str =
+    "Versions on this branch. Another branch has other versions of this artifact.";
+
+/// What the search for versions on other branches depends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OtherBranchKey {
+    conversation_id: ConversationId,
+    active_leaf: Option<MessageId>,
+    message_count: usize,
+    /// A reply on a branch in the background counts once it ends.
+    is_generating_elsewhere: bool,
+    artifact_id: String,
+    version_count: usize,
+    /// Length of the latest version. Its text decides only for an artifact without a file name,
+    /// and it changes with every update of a stream. `None` stands for both cases that need no
+    /// new search: a file name, and a reply that is not complete yet.
+    latest_len: Option<usize>,
+}
+
+impl OtherBranchKey {
+    fn new(
+        tree: &ConversationTree,
+        history: &ArtifactHistory,
+        is_generating_elsewhere: bool,
+    ) -> Self {
+        let is_complete = |id| tree.get(id).is_some_and(|msg| !msg.status.is_in_progress());
+        Self {
+            conversation_id: tree.conversation().id,
+            active_leaf: tree.conversation().active_leaf,
+            message_count: tree.len(),
+            is_generating_elsewhere,
+            artifact_id: history.id.clone(),
+            version_count: history.version_count(),
+            latest_len: history
+                .latest()
+                .filter(|rev| history.filename.is_none() && is_complete(rev.message_id))
+                .map(|rev| rev.byte_len),
+        }
+    }
+}
+
+/// Maximum lines rendered eagerly in a single frame in Code/Diff views to keep
+/// frame pacing well under 8.3 ms even for very large pasted files.
 const MAX_VISIBLE_ARTIFACT_LINES: usize = 2_000;
 
 /// Uniform row height (in pixels) for each monospace code line in the virtualized
@@ -455,6 +496,28 @@ impl ShaleRootView {
             cx,
         ));
 
+        // Versions stay with their branch. Without this line, a regenerated reply that starts
+        // again at v1 looks as if the earlier versions were lost.
+        if let Some((history, _)) = &active_pair
+            && self.has_other_branch_versions(history)
+        {
+            inner = inner.child(
+                div()
+                    .id("artifact-pane-other-branch-versions")
+                    .test_support()
+                    .role(Role::Note)
+                    .aria_label(OTHER_BRANCH_VERSIONS)
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .text_size(px(11.))
+                    .text_color(p.muted_foreground)
+                    .child(OTHER_BRANCH_VERSIONS),
+            );
+        }
+
         // Optional Artifact selector dropdown list
         if dropdown_open {
             inner = inner.child(self.render_artifact_dropdown(
@@ -589,6 +652,23 @@ impl ShaleRootView {
             .and_then(|tree| tree.get(rev.message_id))
             .is_some_and(|message| message.status.is_in_progress());
         BlockProgress::new(rev.closed, is_streaming)
+    }
+
+    /// Tells whether a branch that is not shown holds a version of `history`. The answer is
+    /// kept, because finding it reads the messages of all other branches.
+    fn has_other_branch_versions(&mut self, history: &ArtifactHistory) -> bool {
+        let Some(tree) = self.state.active_tree.as_ref() else {
+            return false;
+        };
+        let key = OtherBranchKey::new(tree, history, self.state.generating_branch().is_some());
+        if let Some((known, answer)) = &self.other_branch_versions
+            && *known == key
+        {
+            return *answer;
+        }
+        let answer = has_versions_on_other_branches(tree, history);
+        self.other_branch_versions = Some((key, answer));
+        answer
     }
 
     fn render_artifact_header(
@@ -2946,7 +3026,38 @@ fn compute_code_line_ranges(content: &str, max_lines: usize) -> (Vec<Range<usize
 
 #[cfg(test)]
 mod tests {
+    use shale_core::{Conversation, Message, MessageStatus, ProviderKind, extract_tree_artifacts};
+
     use super::*;
+
+    #[test]
+    fn other_branches_are_not_searched_again_with_every_update_of_a_stream() {
+        for (info, searches_at_the_end) in [("rust:main.rs", false), ("rust", true)] {
+            let key = |lines: usize, status: MessageStatus| {
+                let mut conversation = Conversation::new("Stream");
+                conversation.id = ConversationId::from_uuid(uuid::Uuid::nil());
+                let conv_id = conversation.id;
+                let mut tree = ConversationTree::new(conversation);
+                let body = "let value = compute();\n".repeat(lines);
+                let mut reply = Message::assistant(
+                    conv_id,
+                    None,
+                    ProviderKind::Anthropic,
+                    "claude-sonnet-4-6",
+                    format!("```{info}\n{body}"),
+                    status,
+                );
+                reply.id = MessageId::from_uuid(uuid::Uuid::nil());
+                tree.insert_message(reply).expect("reply");
+                let histories = extract_tree_artifacts(&tree);
+                OtherBranchKey::new(&tree, histories.first().expect("artifact"), false)
+            };
+            let streaming = key(20, MessageStatus::Streaming);
+            assert_eq!(streaming, key(40, MessageStatus::Streaming), "{info}");
+            let ended = key(40, MessageStatus::Complete);
+            assert_eq!(streaming != ended, searches_at_the_end, "{info}");
+        }
+    }
 
     #[test]
     fn artifact_pane_width_reserves_chat_space_at_1280px_with_inspector() {
