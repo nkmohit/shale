@@ -5309,6 +5309,7 @@ impl ShaleRootView {
                             .child(
                                 Switch::new("general-restore-last-chat")
                                     .small()
+                                    .accessibility_label("Reopen last chat at launch")
                                     .checked(self.state.restore_last_conversation)
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.set_restore_last_conversation(*checked, cx);
