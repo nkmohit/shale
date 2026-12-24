@@ -567,7 +567,7 @@ fn a_wal_that_holds_the_whole_database_is_read_next_to_an_empty_file() {
     let crashed = Library {
         dir,
         path,
-        conversations: library.conversations.clone(),
+        conversations: library.conversations,
     };
     let (store, report) = crashed.salvage();
     assert!(report.history_complete(), "{report:?}");

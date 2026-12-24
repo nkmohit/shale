@@ -193,7 +193,7 @@ fn settings_deletes_wait_for_confirmation(cx: &mut TestAppContext) {
         (
             "settings-nav-Data",
             "settings-knowledge-remove-0".into(),
-            "files on disk are not changed",
+            "Your own files stay where they are",
             |c| matches!(c, AppCommand::RemoveKnowledgeFolder { .. }),
         ),
         (

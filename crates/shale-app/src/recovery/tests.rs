@@ -367,17 +367,14 @@ fn a_database_that_changes_during_the_recovery_is_not_replaced() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = write_damaged_library(dir.path());
     let wal = append_path_suffix(&db_path, "-wal");
-    let other_program = {
-        let wal = wal.clone();
-        move |count| {
-            // After the copy was made and before the files are exchanged.
-            if count == 4 {
-                let mut content = std::fs::read(&wal)?;
-                content.extend([0; 32]);
-                std::fs::write(&wal, content)?;
-            }
-            Ok(())
+    let other_program = move |count| {
+        // After the copy was made and before the files are exchanged.
+        if count == 4 {
+            let mut content = std::fs::read(&wal)?;
+            content.extend([0; 32]);
+            std::fs::write(&wal, content)?;
         }
+        Ok(())
     };
     let (result, _) = with_step_hook(other_program, || start(&db_path));
     let err = result.err().expect("must stop").to_string();
