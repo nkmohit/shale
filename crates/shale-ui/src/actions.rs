@@ -1,6 +1,10 @@
-//! GPUI keyboard actions and keybinding registration for Shale.
+//! GPUI keyboard actions, the shortcut table, and keybinding registration for Shale.
+//!
+//! [`SHORTCUTS`] is the single source of truth: [`register_keybindings`], Settings → Keybindings,
+//! the keyboard cheat sheet, the Command Palette badges, and the generated tables in
+//! `docs/KEYBINDINGS.md` are all derived from it.
 
-use gpui_kit::{App, KeyBinding};
+use gpui_kit::{Action, App, KeyBinding};
 
 gpui_kit::actions!(
     shale,
@@ -63,121 +67,764 @@ gpui_kit::actions!(
     ]
 );
 
+/// Root workspace context that every binding is scoped to.
+const WORKSPACE: &[&str] = &["Shale"];
+
+/// Contexts for the tool-approval keys. gpui-kit's `Input` binds the same keys to editing commands,
+/// and the deepest matching context wins. The second context therefore sits at the depth of the
+/// composer's own `Input`, so that Shale's handler runs first and can answer from an empty composer.
+/// When it does not answer, it calls `cx.propagate()`, which hands the key on to the editing command.
+/// Other text inputs are deliberately not matched.
+const PENDING_APPROVAL: &[&str] = &[
+    "Shale && PendingApproval",
+    "(Shale && PendingApproval) > ShaleComposer > Input",
+];
+
+/// Builds a boxed instance of a unit action.
+pub(crate) type ActionBuilder = fn() -> Box<dyn Action>;
+
+pub(crate) fn build<A: Action + Default>() -> Box<dyn Action> {
+    Box::new(A::default())
+}
+
+fn bind<A: Action + Default>(keystroke: &'static str, context: &'static str) -> KeyBinding {
+    KeyBinding::new(keystroke, A::default(), Some(context))
+}
+
+/// One action and the keystrokes (in GPUI syntax) that trigger it on each platform.
+pub(crate) struct ActionKeys {
+    pub(crate) build: ActionBuilder,
+    bind: fn(&'static str, &'static str) -> KeyBinding,
+    mac: &'static [&'static str],
+    other: &'static [&'static str],
+}
+
+const fn keys<A: Action + Default>(
+    mac: &'static [&'static str],
+    other: &'static [&'static str],
+) -> ActionKeys {
+    ActionKeys {
+        build: build::<A>,
+        bind: bind::<A>,
+        mac,
+        other,
+    }
+}
+
+impl ActionKeys {
+    fn keystrokes(&self, mac: bool) -> &'static [&'static str] {
+        if mac { self.mac } else { self.other }
+    }
+
+    /// Fully qualified action name, for example `shale::NewChat`.
+    fn name(&self) -> &'static str {
+        (self.build)().name()
+    }
+}
+
+/// Heading that a [`Shortcut`] is listed under in the app and in the docs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutSection {
+    Navigation,
+    Composer,
+    ToolApproval,
+    Conversation,
+    Artifacts,
+    Appearance,
+    /// App and window commands from the macOS menu bar. Other platforms have no handler for them.
+    MacApp,
+}
+
+impl ShortcutSection {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Navigation,
+        Self::Composer,
+        Self::ToolApproval,
+        Self::Conversation,
+        Self::Artifacts,
+        Self::Appearance,
+        Self::MacApp,
+    ];
+
+    pub(crate) const fn title(self) -> &'static str {
+        match self {
+            Self::Navigation => "Navigation & Search",
+            Self::Composer => "Composer & Streaming",
+            Self::ToolApproval => "Tool Approval",
+            Self::Conversation => "Conversation & Presets",
+            Self::Artifacts => "Artifacts",
+            Self::Appearance => "Appearance & Zoom",
+            Self::MacApp => "macOS App & Window",
+        }
+    }
+}
+
+/// One row of the shortcut reference. Closely related actions share a row.
+pub(crate) struct Shortcut {
+    pub(crate) section: ShortcutSection,
+    pub(crate) label: &'static str,
+    /// Explanation for the generated tables in `docs/KEYBINDINGS.md`, which only the test reads.
+    #[cfg_attr(not(test), expect(dead_code))]
+    notes: &'static str,
+    contexts: &'static [&'static str],
+    /// Set for actions that approve, allow, deny, stop, delete, clear, or quit something. The Command
+    /// Palette never preselects them, so Return runs them only after the user has moved to the entry.
+    needs_explicit_choice: bool,
+    pub(crate) actions: &'static [ActionKeys],
+}
+
+impl Shortcut {
+    /// Whether this row covers the action with the fully qualified name `action_name`.
+    pub(crate) fn contains(&self, action_name: &str) -> bool {
+        self.actions.iter().any(|keys| keys.name() == action_name)
+    }
+
+    /// Formatted keys for this row, or `None` when none of its actions has a shortcut.
+    pub(crate) fn keys_label(&self, mac: bool) -> Option<String> {
+        let labels: Vec<String> = self
+            .actions
+            .iter()
+            .flat_map(|action| action.keystrokes(mac))
+            .map(|keystroke| format_keystroke(keystroke, mac))
+            .collect();
+        match labels.as_slice() {
+            [] => None,
+            // A run of numbered slots reads better as a range than as nine keys.
+            [first, .., last] if self.actions.len() > 2 => Some(format!("{first} – {last}")),
+            _ => Some(labels.join(" / ")),
+        }
+    }
+}
+
+/// Every Shale action that can be bound to a key, with its keys on each platform.
+///
+/// Order matters for keys that are bound twice: GPUI prefers the later binding when both contexts
+/// match, so the tool-approval rows must stay below `SendPrompt`.
+pub(crate) static SHORTCUTS: &[Shortcut] = &[
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Command Palette",
+        notes: "Searches actions, conversations, models, presets, and themes",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<OpenCommandPalette>(&["cmd-k"], &["ctrl-k"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Quick Ask",
+        notes: "Opens or closes the floating Quick Ask overlay (or launch it standalone with `shale --quick-ask`)",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleQuickAsk>(
+            &["cmd-shift-space"],
+            &["ctrl-shift-space"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "New Chat",
+        notes: "Creates a chat and focuses the composer",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<NewChat>(&["cmd-n"], &["ctrl-n"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "New Workspace Window",
+        notes: "Opens an independent window that shares the same engine",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<NewWindow>(&["cmd-shift-n"], &["ctrl-shift-n"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "4-Model Arena",
+        notes: "Switches between Chat and Arena. With Quick Ask open, opens its prompt in Arena",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleArenaMode>(&["cmd-shift-a"], &["ctrl-shift-a"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Settings",
+        notes: "Opens the Settings workspace",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<OpenSettings>(&["cmd-,"], &["ctrl-,"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Find in Chat",
+        notes: "Opens the find bar when the chat has messages. Focuses the sidebar filter when the sidebar has focus or the chat is empty",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<FocusSearch>(&["cmd-f"], &["ctrl-f"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Search All Conversations",
+        notes: "No shortcut. Open it from the sidebar search button or the Command Palette",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<OpenGlobalSearch>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Toggle Sidebar",
+        notes: "Shows or collapses the conversation sidebar",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleSidebar>(&["cmd-b"], &["ctrl-b"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Toggle Inspector",
+        notes: "Shows or hides the Inspector (parameters, usage, MCP, branch map)",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleInspector>(&["cmd-i"], &["ctrl-i"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Next / Previous Workspace Region",
+        notes: "Moves focus between the sidebar, thread, composer, and Inspector",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[
+            keys::<CyclePaneNext>(&["f6"], &["f6"]),
+            keys::<CyclePanePrev>(&["shift-f6"], &["shift-f6"]),
+        ],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Keyboard Shortcuts",
+        notes: "Shows or hides the keyboard cheat sheet",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleKeyboardCheatSheet>(&["cmd-/"], &["ctrl-/"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Dismiss Overlay / Cancel Edit",
+        notes: "Closes the open overlay, menu, or find bar. Otherwise cancels Edit & Branch, then closes the artifact pane",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<DismissOverlay>(&["escape"], &["escape"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Composer,
+        label: "Send Prompt",
+        notes: "Sends the chat or Arena prompt in either send-key mode. In Quick Ask, opens the exchange in a full chat",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<SendPrompt>(&["cmd-enter"], &["ctrl-enter"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Composer,
+        label: "Stop Generation",
+        notes: "Cancels the active chat, Arena, or Quick Ask stream",
+        contexts: WORKSPACE,
+        // Stopping also denies a tool call that is waiting for approval.
+        needs_explicit_choice: true,
+        actions: &[keys::<StopGeneration>(&["cmd-."], &["ctrl-."])],
+    },
+    Shortcut {
+        section: ShortcutSection::Composer,
+        label: "Attach File",
+        notes: "Opens the file picker and attaches files to the message",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<AttachFile>(&["cmd-u"], &["ctrl-u"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Composer,
+        label: "Paste Raw Text",
+        notes: "Pastes into the focused composer without collapsing long text into a snippet attachment",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<PasteRaw>(&["cmd-shift-v"], &["ctrl-shift-v"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Composer,
+        label: "System Prompt Editor",
+        notes: "Shows or hides the system prompt editor in the Inspector",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleSystemPromptEditor>(
+            &["cmd-shift-s"],
+            &["ctrl-shift-s"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Composer,
+        label: "Context Budget Breakdown",
+        notes: "Shows or hides token usage by system prompt, history, attachments, and draft",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleContextBudget>(
+            &["cmd-shift-b"],
+            &["ctrl-shift-b"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::ToolApproval,
+        label: "Approve Tool Call",
+        notes: "Approves the first pending MCP tool call. Active in Chat while an approval card is waiting, no overlay is open, the composer is empty, and focus is in the composer or outside text inputs",
+        contexts: PENDING_APPROVAL,
+        needs_explicit_choice: true,
+        actions: &[keys::<ApprovePendingTool>(&["cmd-enter"], &["ctrl-enter"])],
+    },
+    Shortcut {
+        section: ShortcutSection::ToolApproval,
+        label: "Deny Tool Call",
+        notes: "Denies the first pending MCP tool call, under the same conditions",
+        contexts: PENDING_APPROVAL,
+        needs_explicit_choice: true,
+        actions: &[keys::<DenyPendingTool>(
+            &["cmd-backspace"],
+            &["ctrl-backspace"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Edit & Branch",
+        notes: "Loads your latest message and its attachments into the composer to create a sibling branch. Press `Esc` to cancel. An unsent draft is set aside and comes back after you cancel or send",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<EditAndBranch>(&["cmd-e"], &["ctrl-e"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Compact & Summarize Branch",
+        notes: "Summarizes the active branch into a new continuation branch",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<CompactActiveBranch>(
+            &["cmd-shift-m"],
+            &["ctrl-shift-m"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Regenerate Title",
+        notes: "Generates a new title for the conversation",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<RegenerateConversationTitle>(
+            &["cmd-shift-r"],
+            &["ctrl-shift-r"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Select Preset 1–9",
+        notes: "Applies the preset assigned to that slot. See [Assistant Presets](#assistant-presets)",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[
+            keys::<SelectPreset1>(&["cmd-1"], &["ctrl-1"]),
+            keys::<SelectPreset2>(&["cmd-2"], &["ctrl-2"]),
+            keys::<SelectPreset3>(&["cmd-3"], &["ctrl-3"]),
+            keys::<SelectPreset4>(&["cmd-4"], &["ctrl-4"]),
+            keys::<SelectPreset5>(&["cmd-5"], &["ctrl-5"]),
+            keys::<SelectPreset6>(&["cmd-6"], &["ctrl-6"]),
+            keys::<SelectPreset7>(&["cmd-7"], &["ctrl-7"]),
+            keys::<SelectPreset8>(&["cmd-8"], &["ctrl-8"]),
+            keys::<SelectPreset9>(&["cmd-9"], &["ctrl-9"]),
+        ],
+    },
+    Shortcut {
+        section: ShortcutSection::Artifacts,
+        label: "Toggle Artifact Pane",
+        notes: "Shows or hides the artifact pane. The other keys in this table work while it is open",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleArtifactPane>(
+            &["cmd-shift-e"],
+            &["ctrl-shift-e"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Artifacts,
+        label: "Cycle Artifact View",
+        notes: "Steps through the available code, unified diff, split diff, and preview views",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<CycleArtifactViewMode>(
+            &["cmd-shift-d"],
+            &["ctrl-shift-d"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Artifacts,
+        label: "Previous / Next Artifact Version",
+        notes: "Steps through the revisions of the artifact",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[
+            keys::<PrevArtifactVersion>(&["cmd-["], &["ctrl-["]),
+            keys::<NextArtifactVersion>(&["cmd-]"], &["ctrl-]"]),
+        ],
+    },
+    Shortcut {
+        section: ShortcutSection::Artifacts,
+        label: "Previous / Next Diff Hunk",
+        notes: "Steps through the changes in the selected revision",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[
+            keys::<PrevDiffHunk>(&["alt-up"], &["alt-up"]),
+            keys::<NextDiffHunk>(&["alt-down"], &["alt-down"]),
+        ],
+    },
+    Shortcut {
+        section: ShortcutSection::Artifacts,
+        label: "Copy Artifact",
+        notes: "Copies the selected revision to the clipboard",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<CopyActiveArtifact>(
+            &["cmd-shift-c"],
+            &["ctrl-shift-c"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Appearance,
+        label: "Toggle Theme",
+        notes: "Switches between Shale Dark and Shale Light",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleTheme>(&["cmd-shift-t"], &["ctrl-shift-t"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Appearance,
+        label: "Performance Chip",
+        notes: "Shows or hides live memory and frame rate in the title bar",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<TogglePerfChip>(&["cmd-shift-p"], &["ctrl-shift-p"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Appearance,
+        label: "Zoom In",
+        notes: "Increases the interface font size",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ZoomIn>(&["cmd-=", "cmd-+"], &["ctrl-=", "ctrl-+"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Appearance,
+        label: "Zoom Out",
+        notes: "Decreases the interface font size",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ZoomOut>(&["cmd--"], &["ctrl--"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Appearance,
+        label: "Reset Zoom",
+        notes: "Restores the default interface font size",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ZoomReset>(&["cmd-0"], &["ctrl-0"])],
+    },
+    // The context keeps these keys recordable while Settings captures a global shortcut.
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "About Shale",
+        notes: "Shows the version. In the Shale menu and the Command Palette",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<About>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Hide Shale",
+        notes: "Hides every Shale window",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<Hide>(&["cmd-h"], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Hide Others",
+        notes: "Hides all other apps",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<HideOthers>(&["cmd-alt-h"], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Show All Apps",
+        notes: "Shows hidden apps again. In the Shale menu and the Command Palette",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ShowAll>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Quit Shale",
+        notes: "Closes all windows and quits",
+        contexts: WORKSPACE,
+        needs_explicit_choice: true,
+        actions: &[keys::<Quit>(&["cmd-q"], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Minimize Window",
+        notes: "Minimizes the active window to the Dock",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<Minimize>(&["cmd-m"], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Zoom Window",
+        notes: "Switches the active window between its own size and the size of the screen. In the Window menu and the Command Palette",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ZoomWindow>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Bring All to Front",
+        notes: "Raises every Shale window. In the Window menu and the Command Palette",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<BringAllToFront>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Shale Documentation",
+        notes: "Opens the documentation in the browser. In the Help menu and the Command Palette",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<OpenDocumentation>(&[], &[])],
+    },
+];
+
+/// Formats a GPUI keystroke for display, for example `cmd-shift-k` as `⌘⇧K`, or `ctrl-shift-k` as
+/// `Ctrl+Shift+K` when `mac` is false.
+pub(crate) fn format_keystroke(keystroke: &str, mac: bool) -> String {
+    let mut out = String::new();
+    let mut key = keystroke;
+    // Strip modifiers from the front so that the `-` key itself (`cmd--`) is left intact.
+    'modifiers: loop {
+        for (prefix, glyph, text) in [
+            ("cmd-", "⌘", "Cmd+"),
+            ("ctrl-", "⌃", "Ctrl+"),
+            ("alt-", "⌥", "Alt+"),
+            ("shift-", "⇧", "Shift+"),
+        ] {
+            if let Some(rest) = key.strip_prefix(prefix) {
+                out.push_str(if mac { glyph } else { text });
+                key = rest;
+                continue 'modifiers;
+            }
+        }
+        break;
+    }
+    match key {
+        "enter" => out.push_str(if mac { "↵" } else { "Enter" }),
+        "backspace" => out.push_str(if mac { "⌫" } else { "Backspace" }),
+        "up" => out.push_str(if mac { "↑" } else { "Up" }),
+        "down" => out.push_str(if mac { "↓" } else { "Down" }),
+        "escape" => out.push_str("Esc"),
+        "space" => out.push_str("Space"),
+        _ => out.push_str(&key.to_uppercase()),
+    }
+    out
+}
+
+/// Formats `mac` or `other`, whichever applies to the platform Shale was built for.
+pub(crate) fn platform_keystroke_label(mac: &str, other: &str) -> String {
+    let is_mac = cfg!(target_os = "macos");
+    format_keystroke(if is_mac { mac } else { other }, is_mac)
+}
+
+/// Returns the formatted primary key of `action` on this platform, or `None` if it has none.
+pub(crate) fn shortcut_label(action: &dyn Action) -> Option<String> {
+    let is_mac = cfg!(target_os = "macos");
+    SHORTCUTS
+        .iter()
+        .flat_map(|shortcut| shortcut.actions)
+        .find(|keys| keys.name() == action.name())
+        .and_then(|keys| keys.keystrokes(is_mac).first())
+        .map(|keystroke| format_keystroke(keystroke, is_mac))
+}
+
+/// Whether the Command Palette must leave `action` unselected until the user moves to it.
+pub(crate) fn needs_explicit_choice(action: &dyn Action) -> bool {
+    SHORTCUTS
+        .iter()
+        .any(|shortcut| shortcut.needs_explicit_choice && shortcut.contains(action.name()))
+}
+
 /// Registers Shale's full keyboard shortcut map with GPUI.
 ///
 /// Call once during application startup after `gpui_kit::init(cx)`.
 pub fn register_keybindings(cx: &mut App) {
-    let ctx = Some("Shale");
-    let approval_ctx = Some("Shale && PendingApproval");
-    let approval_input_ctx = Some("(Shale && PendingApproval) > Input");
+    let is_mac = cfg!(target_os = "macos");
+    let mut bindings = Vec::new();
+    for shortcut in SHORTCUTS {
+        for &context in shortcut.contexts {
+            for action in shortcut.actions {
+                for &keystroke in action.keystrokes(is_mac) {
+                    bindings.push((action.bind)(keystroke, context));
+                }
+            }
+        }
+    }
+    cx.bind_keys(bindings);
+}
 
-    #[cfg(target_os = "macos")]
-    cx.bind_keys([
-        KeyBinding::new("cmd-k", OpenCommandPalette, ctx),
-        KeyBinding::new("cmd-shift-space", ToggleQuickAsk, ctx),
-        KeyBinding::new("cmd-n", NewChat, ctx),
-        KeyBinding::new("cmd-shift-n", NewWindow, ctx),
-        KeyBinding::new("cmd-enter", SendPrompt, ctx),
-        KeyBinding::new("cmd-enter", ApprovePendingTool, approval_ctx),
-        KeyBinding::new("cmd-backspace", DenyPendingTool, approval_ctx),
-        KeyBinding::new("cmd-enter", ApprovePendingTool, approval_input_ctx),
-        KeyBinding::new("cmd-backspace", DenyPendingTool, approval_input_ctx),
-        KeyBinding::new("cmd-shift-a", ToggleArenaMode, ctx),
-        KeyBinding::new("cmd-,", OpenSettings, ctx),
-        KeyBinding::new("cmd-1", SelectPreset1, ctx),
-        KeyBinding::new("cmd-2", SelectPreset2, ctx),
-        KeyBinding::new("cmd-3", SelectPreset3, ctx),
-        KeyBinding::new("cmd-4", SelectPreset4, ctx),
-        KeyBinding::new("cmd-5", SelectPreset5, ctx),
-        KeyBinding::new("cmd-6", SelectPreset6, ctx),
-        KeyBinding::new("cmd-7", SelectPreset7, ctx),
-        KeyBinding::new("cmd-8", SelectPreset8, ctx),
-        KeyBinding::new("cmd-9", SelectPreset9, ctx),
-        KeyBinding::new("cmd-f", FocusSearch, ctx),
-        KeyBinding::new("cmd-e", EditAndBranch, ctx),
-        KeyBinding::new("cmd-.", StopGeneration, ctx),
-        KeyBinding::new("cmd-b", ToggleSidebar, ctx),
-        KeyBinding::new("cmd-i", ToggleInspector, ctx),
-        KeyBinding::new("cmd-shift-e", ToggleArtifactPane, ctx),
-        KeyBinding::new("cmd-shift-d", CycleArtifactViewMode, ctx),
-        KeyBinding::new("cmd-[", PrevArtifactVersion, ctx),
-        KeyBinding::new("cmd-]", NextArtifactVersion, ctx),
-        KeyBinding::new("alt-up", PrevDiffHunk, ctx),
-        KeyBinding::new("alt-down", NextDiffHunk, ctx),
-        KeyBinding::new("cmd-shift-c", CopyActiveArtifact, ctx),
-        KeyBinding::new("cmd-u", AttachFile, ctx),
-        KeyBinding::new("cmd-shift-v", PasteRaw, ctx),
-        KeyBinding::new("cmd-shift-s", ToggleSystemPromptEditor, ctx),
-        KeyBinding::new("cmd-shift-t", ToggleTheme, ctx),
-        KeyBinding::new("cmd-shift-p", TogglePerfChip, ctx),
-        KeyBinding::new("cmd-shift-b", ToggleContextBudget, ctx),
-        KeyBinding::new("cmd-shift-m", CompactActiveBranch, ctx),
-        KeyBinding::new("cmd-shift-r", RegenerateConversationTitle, ctx),
-        KeyBinding::new("cmd-/", ToggleKeyboardCheatSheet, ctx),
-        KeyBinding::new("cmd-=", ZoomIn, ctx),
-        KeyBinding::new("cmd-+", ZoomIn, ctx),
-        KeyBinding::new("cmd--", ZoomOut, ctx),
-        KeyBinding::new("cmd-0", ZoomReset, ctx),
-        KeyBinding::new("f6", CyclePaneNext, ctx),
-        KeyBinding::new("shift-f6", CyclePanePrev, ctx),
-        KeyBinding::new("escape", DismissOverlay, ctx),
-        // Standard macOS app and window shortcuts, shown in the menu bar. The
-        // context keeps them recordable while capturing a global shortcut.
-        KeyBinding::new("cmd-h", Hide, ctx),
-        KeyBinding::new("cmd-alt-h", HideOthers, ctx),
-        KeyBinding::new("cmd-q", Quit, ctx),
-        KeyBinding::new("cmd-m", Minimize, ctx),
-    ]);
+/// Whether an action name or a palette text says that it does something the user must not trigger by
+/// accident. Tests use it to find entries that lack the `needs_explicit_choice` mark.
+#[cfg(test)]
+pub(crate) fn sounds_consequential(text: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "approve", "allow", "deny", "reject", "stop", "cancel", "abort", "delete", "remove",
+        "erase", "discard", "clear", "quit",
+    ];
+    // Split `CamelCase` names too. Without that, "CycleArtifact" would contain "clear".
+    let mut words = String::new();
+    for c in text.chars() {
+        if c.is_uppercase() {
+            words.push(' ');
+        }
+        words.extend(c.to_lowercase());
+    }
+    words
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| VERBS.iter().any(|verb| word.starts_with(verb)))
+}
 
-    #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([
-        KeyBinding::new("ctrl-k", OpenCommandPalette, ctx),
-        KeyBinding::new("ctrl-shift-space", ToggleQuickAsk, ctx),
-        KeyBinding::new("ctrl-n", NewChat, ctx),
-        KeyBinding::new("ctrl-shift-n", NewWindow, ctx),
-        KeyBinding::new("ctrl-enter", SendPrompt, ctx),
-        KeyBinding::new("ctrl-enter", ApprovePendingTool, approval_ctx),
-        KeyBinding::new("ctrl-backspace", DenyPendingTool, approval_ctx),
-        KeyBinding::new("ctrl-enter", ApprovePendingTool, approval_input_ctx),
-        KeyBinding::new("ctrl-backspace", DenyPendingTool, approval_input_ctx),
-        KeyBinding::new("ctrl-shift-a", ToggleArenaMode, ctx),
-        KeyBinding::new("ctrl-,", OpenSettings, ctx),
-        KeyBinding::new("ctrl-1", SelectPreset1, ctx),
-        KeyBinding::new("ctrl-2", SelectPreset2, ctx),
-        KeyBinding::new("ctrl-3", SelectPreset3, ctx),
-        KeyBinding::new("ctrl-4", SelectPreset4, ctx),
-        KeyBinding::new("ctrl-5", SelectPreset5, ctx),
-        KeyBinding::new("ctrl-6", SelectPreset6, ctx),
-        KeyBinding::new("ctrl-7", SelectPreset7, ctx),
-        KeyBinding::new("ctrl-8", SelectPreset8, ctx),
-        KeyBinding::new("ctrl-9", SelectPreset9, ctx),
-        KeyBinding::new("ctrl-f", FocusSearch, ctx),
-        KeyBinding::new("ctrl-e", EditAndBranch, ctx),
-        KeyBinding::new("ctrl-.", StopGeneration, ctx),
-        KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
-        KeyBinding::new("ctrl-i", ToggleInspector, ctx),
-        KeyBinding::new("ctrl-shift-e", ToggleArtifactPane, ctx),
-        KeyBinding::new("ctrl-shift-d", CycleArtifactViewMode, ctx),
-        KeyBinding::new("ctrl-[", PrevArtifactVersion, ctx),
-        KeyBinding::new("ctrl-]", NextArtifactVersion, ctx),
-        KeyBinding::new("alt-up", PrevDiffHunk, ctx),
-        KeyBinding::new("alt-down", NextDiffHunk, ctx),
-        KeyBinding::new("ctrl-shift-c", CopyActiveArtifact, ctx),
-        KeyBinding::new("ctrl-u", AttachFile, ctx),
-        KeyBinding::new("ctrl-shift-v", PasteRaw, ctx),
-        KeyBinding::new("ctrl-shift-s", ToggleSystemPromptEditor, ctx),
-        KeyBinding::new("ctrl-shift-t", ToggleTheme, ctx),
-        KeyBinding::new("ctrl-shift-p", TogglePerfChip, ctx),
-        KeyBinding::new("ctrl-shift-b", ToggleContextBudget, ctx),
-        KeyBinding::new("ctrl-shift-m", CompactActiveBranch, ctx),
-        KeyBinding::new("ctrl-shift-r", RegenerateConversationTitle, ctx),
-        KeyBinding::new("ctrl-/", ToggleKeyboardCheatSheet, ctx),
-        KeyBinding::new("ctrl-=", ZoomIn, ctx),
-        KeyBinding::new("ctrl-+", ZoomIn, ctx),
-        KeyBinding::new("ctrl--", ZoomOut, ctx),
-        KeyBinding::new("ctrl-0", ZoomReset, ctx),
-        KeyBinding::new("f6", CyclePaneNext, ctx),
-        KeyBinding::new("shift-f6", CyclePanePrev, ctx),
-        KeyBinding::new("escape", DismissOverlay, ctx),
-    ]);
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashSet};
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    const DOC: &str = include_str!("../../../docs/KEYBINDINGS.md");
+    const DOC_BEGIN: &str = "<!-- BEGIN GENERATED SHORTCUTS -->";
+    const DOC_END: &str = "<!-- END GENERATED SHORTCUTS -->";
+
+    fn generated_doc_tables() -> String {
+        let mut out = String::new();
+        for section in ShortcutSection::ALL {
+            let _ = write!(
+                out,
+                "\n### {}\n\n\
+                 | Action | macOS | Windows / Linux | GPUI Action (`shale::*`) | Notes |\n\
+                 | --- | --- | --- | --- | --- |\n",
+                section.title()
+            );
+            for shortcut in SHORTCUTS.iter().filter(|s| s.section == section) {
+                let key_cell = |mac| {
+                    shortcut
+                        .keys_label(mac)
+                        .map_or_else(|| "—".to_owned(), |keys| format!("`{keys}`"))
+                };
+                let names: Vec<String> = shortcut
+                    .actions
+                    .iter()
+                    .map(|a| format!("`{}`", a.name().trim_start_matches("shale::")))
+                    .collect();
+                let names = match names.as_slice() {
+                    [first, .., last] if names.len() > 2 => format!("{first} – {last}"),
+                    _ => names.join(", "),
+                };
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {names} | {} |",
+                    shortcut.label,
+                    key_cell(true),
+                    key_cell(false),
+                    shortcut.notes
+                );
+            }
+        }
+        out.push('\n');
+        out
+    }
+
+    #[test]
+    fn keybindings_doc_matches_shortcut_table() {
+        let doc = DOC.replace("\r\n", "\n");
+        let (_, rest) = doc.split_once(DOC_BEGIN).expect("begin marker");
+        let (body, _) = rest.split_once(DOC_END).expect("end marker");
+        let expected = generated_doc_tables();
+        assert!(
+            body.trim() == expected.trim(),
+            "docs/KEYBINDINGS.md is out of date. Replace the text between the markers with:\n{expected}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn every_registered_action_is_in_the_shortcut_table_once(cx: &mut gpui_kit::TestAppContext) {
+        let registered: BTreeSet<&str> = cx.update(|cx| {
+            cx.all_action_names()
+                .iter()
+                .copied()
+                .filter(|name| name.starts_with("shale::"))
+                .collect()
+        });
+        let mut listed = BTreeSet::new();
+        for action in SHORTCUTS.iter().flat_map(|shortcut| shortcut.actions) {
+            assert!(
+                listed.insert(action.name()),
+                "{} is listed twice",
+                action.name()
+            );
+        }
+        assert!(registered.contains("shale::NewChat"));
+        assert_eq!(registered, listed);
+    }
+
+    #[test]
+    fn consequential_actions_need_an_explicit_choice() {
+        assert!(needs_explicit_choice(&ApprovePendingTool));
+        assert!(needs_explicit_choice(&DenyPendingTool));
+        assert!(needs_explicit_choice(&StopGeneration));
+        assert!(needs_explicit_choice(&Quit));
+        assert!(!needs_explicit_choice(&NewChat));
+        for action in SHORTCUTS.iter().flat_map(|shortcut| shortcut.actions) {
+            let name = action.name();
+            assert!(
+                !sounds_consequential(name) || needs_explicit_choice((action.build)().as_ref()),
+                "{name} must set `needs_explicit_choice`"
+            );
+        }
+    }
+
+    #[test]
+    fn no_key_is_bound_twice_in_the_same_context() {
+        for mac in [true, false] {
+            let mut seen = HashSet::new();
+            for shortcut in SHORTCUTS {
+                for context in shortcut.contexts {
+                    for action in shortcut.actions {
+                        for keystroke in action.keystrokes(mac) {
+                            assert!(
+                                seen.insert((context, keystroke)),
+                                "{keystroke} is bound twice in {context}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keystrokes_are_formatted_per_platform() {
+        assert_eq!(format_keystroke("cmd-shift-k", true), "⌘⇧K");
+        assert_eq!(format_keystroke("ctrl-shift-k", false), "Ctrl+Shift+K");
+        assert_eq!(format_keystroke("cmd--", true), "⌘-");
+        assert_eq!(format_keystroke("ctrl-+", false), "Ctrl++");
+        assert_eq!(format_keystroke("alt-up", true), "⌥↑");
+        assert_eq!(format_keystroke("ctrl-backspace", false), "Ctrl+Backspace");
+        assert_eq!(format_keystroke("shift-f6", false), "Shift+F6");
+    }
 }

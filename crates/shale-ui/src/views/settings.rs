@@ -21,6 +21,7 @@ use shale_core::{
     UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
+use crate::actions::ShortcutSection;
 use crate::state::{
     BUILTIN_PROVIDER_PRESETS, SendMode, SettingsTab, ShaleUiState, TOAST_PROGRESS_DURATION_MS,
     format_global_shortcut_display, sanitized_export_filename,
@@ -30,6 +31,7 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
+use crate::views::overlays::shortcut_reference_rows;
 use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
 
 impl ShaleRootView {
@@ -4092,7 +4094,7 @@ impl ShaleRootView {
                                             .aria_label(format!(
                                                 "Current global shortcut: {current_shortcut_label}"
                                             ))
-                                            .child(kbd_chip(current_shortcut_label.clone(), cx)),
+                                            .child(kbd_chip(current_shortcut_label, cx)),
                                     )
                                     .child(
                                         Button::new("global-hotkey-record-btn")
@@ -4263,44 +4265,6 @@ impl ShaleRootView {
                     }),
             );
 
-        let send_shortcut = match self.state.send_mode {
-            SendMode::EnterSends => "↵",
-            SendMode::ModEnterSends => platform_shortcut("⌘↵", "Ctrl+↵"),
-        };
-        let rows = [
-            ("Command Palette", platform_shortcut("⌘K", "Ctrl+K")),
-            ("Quick Ask Spotlight", current_shortcut_label.as_str()),
-            ("New Conversation", platform_shortcut("⌘N", "Ctrl+N")),
-            ("Send Prompt", send_shortcut),
-            ("Slash Commands & Prompt Library", "/"),
-            (
-                "Toggle System Prompt Editor",
-                platform_shortcut("⌘⇧S", "Ctrl+Shift+S"),
-            ),
-            (
-                "Multi-Model Arena",
-                platform_shortcut("⌘⇧A", "Ctrl+Shift+A"),
-            ),
-            ("Find in Chat", platform_shortcut("⌘F", "Ctrl+F")),
-            ("Edit & Branch", platform_shortcut("⌘E", "Ctrl+E")),
-            ("Stop Generation", platform_shortcut("⌘.", "Ctrl+.")),
-            ("Toggle Sidebar", platform_shortcut("⌘B", "Ctrl+B")),
-            ("Toggle Inspector", platform_shortcut("⌘I", "Ctrl+I")),
-            ("Toggle Theme", platform_shortcut("⌘⇧T", "Ctrl+Shift+T")),
-            ("Keyboard Cheat-Sheet", platform_shortcut("⌘/", "Ctrl+/")),
-            ("Select Preset 1–9", platform_shortcut("⌘1–9", "Ctrl+1–9")),
-            (
-                "Zoom In / Out / Reset",
-                platform_shortcut("⌘+ / ⌘- / ⌘0", "Ctrl++ / Ctrl+- / Ctrl+0"),
-            ),
-            (
-                "Open New Workspace Window",
-                platform_shortcut("⌘⇧N", "Ctrl+Shift+N"),
-            ),
-            ("Cycle Workspace Regions", "F6 / Shift+F6"),
-            ("Dismiss Overlay / Cancel Edit", "Esc"),
-        ];
-
         let mut card = v_flex()
             .w_full()
             .rounded(px(8.))
@@ -4309,24 +4273,42 @@ impl ShaleRootView {
             .border_color(p.border)
             .overflow_hidden();
 
-        for (idx, (label, shortcut)) in rows.into_iter().enumerate() {
+        for (section_idx, section) in ShortcutSection::ALL.into_iter().enumerate() {
+            let rows = shortcut_reference_rows(section, self.state.send_mode);
+            if rows.is_empty() {
+                continue;
+            }
             card = card.child(
-                h_flex()
-                    .h(px(36.))
+                div()
                     .px(px(14.))
-                    .when(idx > 0, |this| {
+                    .pt(px(12.))
+                    .pb(px(6.))
+                    .when(section_idx > 0, |this| {
                         this.border_t_1().border_color(p.border_subtle)
                     })
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(p.foreground)
-                            .child(label),
-                    )
-                    .child(kbd_chip(shortcut, cx)),
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.tertiary)
+                    .child(section.title().to_uppercase()),
             );
+            for (label, keys) in rows {
+                card = card.child(
+                    h_flex()
+                        .h(px(36.))
+                        .px(px(14.))
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(p.foreground)
+                                .child(label),
+                        )
+                        .child(kbd_chip(keys, cx)),
+                );
+            }
         }
 
         v_flex()
