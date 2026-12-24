@@ -258,8 +258,12 @@ async fn configured_knowledge_embedder(
 
 /// Resolves the optional embedding client for a chat turn. An invalid
 /// configuration is only logged, triggering automatic lexical fallback.
+///
+/// A `local_only` turn (see [`ModelParams::local_only`]) also gets no client for a hosted
+/// endpoint, which would receive the text of the message.
 pub(super) async fn resolve_knowledge_embedder(
     state: &Arc<EngineState>,
+    local_only: bool,
 ) -> Option<Arc<OpenAiEmbeddingClient>> {
     configured_knowledge_embedder(state)
         .await
@@ -269,6 +273,11 @@ pub(super) async fn resolve_knowledge_embedder(
                 "invalid semantic embedding configuration; falling back to built-in lexical retrieval"
             );
             None
+        })
+        .filter(|client| {
+            !local_only
+                || shale_core::endpoint_class(client.endpoint_url())
+                    == shale_core::EndpointClass::Local
         })
 }
 
@@ -585,7 +594,7 @@ pub(super) async fn inject_knowledge_context(
     }
 
     let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
-        resolve_knowledge_embedder(state).await
+        resolve_knowledge_embedder(state, params.local_only).await
     {
         let store_sem = Arc::clone(&state.store);
         let model_id_check = client.model_id().to_owned();
