@@ -517,7 +517,7 @@ fn import_mcp_server_never_replaces_or_inherits_secrets() {
         ..imported.clone()
     };
     assert_eq!(
-        store.import_mcp_server(&imported).unwrap(),
+        store.import_mcp_server(&imported, &[]).unwrap(),
         McpServerImport::Added(expected.clone())
     );
     assert_eq!(store.get_mcp_server("github").unwrap(), original);
@@ -531,18 +531,32 @@ fn import_mcp_server_never_replaces_or_inherits_secrets() {
     // Same URL but without the secret is still a different definition.
     let without_secret = http_server("github", "https://real.example/mcp?key=q", "");
     assert!(matches!(
-        store.import_mcp_server(&without_secret).unwrap(),
+        store.import_mcp_server(&without_secret, &[]).unwrap(),
         McpServerImport::Added(added) if added.id == "github-3"
     ));
 
     // Re-importing known definitions is a no-op, whichever id they ended up with.
     assert_eq!(
-        store.import_mcp_server(&original).unwrap(),
+        store.import_mcp_server(&original, &[]).unwrap(),
         McpServerImport::AlreadyPresent(original.clone())
     );
     assert_eq!(
-        store.import_mcp_server(&imported).unwrap(),
+        store.import_mcp_server(&imported, &[]).unwrap(),
         McpServerImport::AlreadyPresent(expected)
     );
     assert_eq!(store.list_mcp_servers().unwrap().len(), 3);
+
+    // A file whose placeholder was left unset still describes the server for which the user
+    // has entered the value, so it neither adds a copy nor touches that value.
+    let mut without_header = original.clone();
+    if let McpTransport::Http { headers, .. } = &mut without_header.transport {
+        headers.clear();
+    }
+    assert_eq!(
+        store
+            .import_mcp_server(&without_header, &["authorization".to_owned()])
+            .unwrap(),
+        McpServerImport::AlreadyPresent(original.clone())
+    );
+    assert_eq!(store.get_mcp_server("github").unwrap(), original);
 }

@@ -12,6 +12,7 @@ use shale_store::{KnowledgeEmbedder, format_cited_context};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::web_tools::last_web_source_number;
 use super::*;
 
 pub(super) fn knowledge_folder_to_summary(
@@ -130,6 +131,7 @@ fn cited_passage_to_citation(
         end_line: p.end_line,
         excerpt: p.excerpt,
         score: p.score,
+        url: None,
     }
 }
 
@@ -593,8 +595,9 @@ impl EngineState {
 /// Performs optional Local Knowledge RAG retrieval for a streaming turn.
 ///
 /// Injects prompt-injection-hardened `<retrieved_document>` citations into
-/// `params.system_prompt` and emits `KnowledgeCitationsLoaded`. Returns
-/// `false` if `cancel` fired while waiting for semantic query embeddings.
+/// `params.system_prompt`, emits `KnowledgeCitationsLoaded`, and returns those
+/// citations. Returns `None` if `cancel` fired while waiting for semantic query
+/// embeddings.
 pub(super) async fn inject_knowledge_context(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -603,17 +606,17 @@ pub(super) async fn inject_knowledge_context(
     params: &mut ModelParams,
     cancel: &CancellationToken,
     suppress_events: &AtomicBool,
-) -> bool {
+) -> Option<Vec<KnowledgeCitation>> {
     let Some(query_text) = history
         .iter()
         .rev()
         .find(|m| m.role == Role::User)
         .map(|m| m.content.clone())
     else {
-        return true;
+        return Some(Vec::new());
     };
     if query_text.trim().is_empty() {
-        return true;
+        return Some(Vec::new());
     }
 
     // The reply goes on without passages, but the user must know that it is not grounded.
@@ -634,14 +637,14 @@ pub(super) async fn inject_knowledge_context(
     match tokio::task::spawn_blocking(move || store_check.has_enabled_knowledge_chunks(None)).await
     {
         Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return true,
+        Ok(Ok(false)) => return Some(Vec::new()),
         Ok(Err(err)) => {
             warn_unavailable(&err);
-            return true;
+            return Some(Vec::new());
         }
         Err(err) => {
             warn_unavailable(&err);
-            return true;
+            return Some(Vec::new());
         }
     }
 
@@ -673,7 +676,7 @@ pub(super) async fn inject_knowledge_context(
                 res = client.embed(&query_slice) => Some(res),
             };
             if cancel.is_cancelled() {
-                return false;
+                return None;
             }
             match embed_outcome {
                 Some(Ok(mut vecs)) if vecs.len() == 1 => {
@@ -703,17 +706,23 @@ pub(super) async fn inject_knowledge_context(
         None
     };
 
+    // Web sources of earlier messages are sent again with their numbers, so this
+    // message's passages continue after them.
+    let numbers_in_use = last_web_source_number(history);
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         let sem_ref = semantic_query
             .as_ref()
             .map(|(model, vec)| (model.as_str(), vec.as_slice()));
-        let search_res = store.query_knowledge_with_semantic_vector(
+        let mut search_res = store.query_knowledge_with_semantic_vector(
             None,
             &query_text,
             DEFAULT_KNOWLEDGE_TOP_K,
             sem_ref,
         )?;
+        for passage in &mut search_res.passages {
+            passage.citation_index += numbers_in_use;
+        }
         let cited = format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
         let folder_names = if cited.passages.is_empty() {
             HashMap::new()
@@ -734,21 +743,22 @@ pub(super) async fn inject_knowledge_context(
                     params.system_prompt = Some(cited.text);
                 }
             }
+            // Only passages that made it into the prompt are sources of the answer.
+            let citations: Vec<KnowledgeCitation> = cited
+                .passages
+                .into_iter()
+                .map(|p| cited_passage_to_citation(p, &folder_names))
+                .collect();
             if !suppress_events.load(Ordering::SeqCst)
                 && !state.is_conversation_deleted(conversation_id)
             {
-                // Only passages that made it into the prompt are sources of the answer.
-                let citations: Vec<KnowledgeCitation> = cited
-                    .passages
-                    .into_iter()
-                    .map(|p| cited_passage_to_citation(p, &folder_names))
-                    .collect();
                 state.emit(CoreEvent::KnowledgeCitationsLoaded {
                     conversation_id,
                     message_id,
-                    citations,
+                    citations: citations.clone(),
                 });
             }
+            return Some(citations);
         }
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
@@ -759,7 +769,7 @@ pub(super) async fn inject_knowledge_context(
         }
     }
 
-    true
+    Some(Vec::new())
 }
 
 #[cfg(test)]
