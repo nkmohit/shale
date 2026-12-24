@@ -89,6 +89,10 @@ cargo build --release -p shale-app
 # Run deterministic performance & memory gates
 cargo run --release -p shale-bench -- ci --fail-on-budget
 
+# Compare with a shale-bench that was built from main (as the PR gate does). In
+# shale-bench, raise `WORKLOAD_REVISION` when a change alters what a gate measures.
+cargo run --profile bench-gates -p shale-bench -- regression --baseline <main-shale-bench>
+
 # Run the ignored 100k-message FTS5 latency test (requires --release on an idle host)
 cargo test --release --locked -p shale-store --test search_fts5 -- --ignored --nocapture
 ```

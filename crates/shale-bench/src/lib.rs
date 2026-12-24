@@ -4,22 +4,29 @@
 
 pub mod budgets;
 pub mod compare;
+pub mod corpus;
 pub mod hardware;
 pub mod knowledge;
 pub mod mock_server;
+pub mod regression;
 pub mod runner;
 pub mod seed;
 pub mod soak;
 pub mod stats;
 pub mod ui_gates;
 
-pub use budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
+pub use budgets::{
+    CiBudgets, DesktopBudgets, GateMeasurement, GateStatus, LatencyBucket, worst_bucket,
+};
 pub use compare::{
     AppComparisonSummary, AppTargetSpec, COMPARE_CSV_HEADER, CacheDropOutcome, CacheDropPolicy,
     CompareConfig, CompareDataset, CompareReport, CompareRunMode, CompareRunRow,
     IsolatedLaunchSpec, LaunchPhase, PhaseComparisonStats, ProfileDatasetStatus,
     attempt_drop_os_page_cache, build_isolated_launch_spec, candidate_paths_for_platform,
     format_compare_csv, format_compare_markdown, run_comparison,
+};
+pub use corpus::{
+    Fts5QueryBucket, composer_draft, fts5_query_buckets, generate_mixed_thread, open_fence_reply,
 };
 pub use hardware::{
     HardwareInfo, ProcessTreeMemory, WindowsHardwareFields, current_process_rss_bytes,
@@ -39,6 +46,11 @@ pub use mock_server::{
     MockServerHandle, compute_token_emit_offsets, consume_arena_streams, expected_response_tokens,
     run_standalone_mock_server, spawn_mock_server,
 };
+pub use regression::{
+    DEFAULT_MAX_SLOWDOWN_PCT, DEFAULT_REGRESSION_ROUNDS, LatencySamples, MetricComparison,
+    RegressionConfig, RegressionReport, WORKLOAD_REVISION, format_regression_report,
+    measure_latency_samples, run_regression_check,
+};
 pub use runner::{
     CiRunConfig, CiSuiteReport, WorkingSetProbeResult, format_ci_csv, format_ci_markdown,
     release_binary_candidates, resolve_bench_binary, run_ci_suite, run_working_set_probe,
@@ -56,8 +68,8 @@ pub use soak::{
     SoakSample, SoakWorkloadStats, format_soak_json, format_soak_markdown, linear_regression_slope,
     run_soak_benchmark,
 };
-pub use stats::{SummaryStats, csv_escape, percentile_sorted};
+pub use stats::{SummaryStats, csv_escape, fastest_per_sample, percentile_sorted};
 pub use ui_gates::{
-    AppRuntimeGateOptions, bench_app_runtime_gates, bench_app_runtime_gates_with_binary,
-    bench_headless_ui_gates,
+    AppRuntimeGateOptions, UiGateReport, bench_app_runtime_gates,
+    bench_app_runtime_gates_with_binary, bench_headless_ui_gates,
 };

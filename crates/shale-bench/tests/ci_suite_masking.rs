@@ -244,6 +244,23 @@ fn ci_workflow_enforces_pr_and_headline_budget_gates() {
         pr_job.contains("shale-bench") && pr_job.contains("--fail-on-budget"),
         "pr-budget-gates must enforce shale-bench ci --fail-on-budget"
     );
+    assert!(
+        pr_job.contains("cargo build --profile bench-gates -p shale-bench --locked")
+            && !pr_job.contains("cargo run"),
+        "pr-budget-gates must measure optimized code, not a debug build"
+    );
+    assert!(
+        pr_job.contains("shale-bench regression --baseline main-benchmark/shale-bench"),
+        "pr-budget-gates must compare pull requests with main on the same runner"
+    );
+    let store_step = pr_job
+        .split("      - name: ")
+        .find(|step| step.contains("actions/cache/save@"))
+        .expect("main must store its benchmark");
+    assert!(
+        store_step.contains("if: ${{ github.ref == 'refs/heads/main' }}"),
+        "only main may store the benchmark that pull requests are compared with"
+    );
 
     assert!(
         perf_job.contains("--app-gates") && perf_job.contains("--require-app-gates"),

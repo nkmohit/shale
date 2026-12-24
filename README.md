@@ -50,14 +50,14 @@ All numbers below are reproducible **headless library and storage microbenchmark
 | **Release Download Size (`gzip -9`)** | `target/release/shale` (`-C link-arg=-fuse-ld=mold -C force-unwind-tables=no`, stripped) | `< 30.0 MB` gzip-9 (`< 60.0 MB` raw) | **20.93 MB** (`20,932,936 B` gzip-9; **48.99 MB** / `48,991,688 B` raw) |
 | **ConversationTree Load** | 10,000 branching messages (`from_messages`) | `p50 < 25.0 ms` | **6.03 ms** (`p95 10.00 ms`) |
 | **Branch Switch** | `switch_sibling` at depth 1,000 (100 switches) | `p50 < 1.0 ms` | **0.056 ms** (`56.3 µs`) |
-| **SQLite FTS5 Search** | 100,000 messages (2,000 chats × 50), 50 `Store::search_messages` queries | `p50 < 50.0 ms` | **21.21 ms** (`358.1 MiB` DB) |
+| **SQLite FTS5 Search** | 100,000 messages (2,000 chats × 50), 50 `Store::search_messages` queries (older, easier workload; see [`BENCHMARKS.md`](BENCHMARKS.md#gpui-and-app-runtime-proxies-gates-8a9c)) | `p50 < 50.0 ms` | **21.21 ms** (`358.1 MiB` DB) |
 | **Local Knowledge Base Hybrid RAG** | 1,000 local docs (`1,193` chunks indexed at `857 docs/s`), 30 BM25 + 256-dim `i8` lexical feature-hashed RRF queries | `p50 < 200.0 ms` | **4.20 ms** (`p95 5.50 ms`) |
 | **Store Working-Set RSS (Headless)** | 50 chats × 500 messages (25,000 `shale-store` trees via headless `Store::load_tree`, isolated child; excludes GPUI, fonts, layout, GPU buffers) | `< 250 MiB` | **134.66 MiB** (`132.2 MiB` PSS) |
 | **4-Way Arena Flush CPU, Tokens Dropped (Headless)** | 4 concurrent `shale-providers` streams × 80 tok/s (`323.3` agg tok/s, 8 ms coalescer + Markdown string append/block split; no GPUI paint) | `p95 < 2.0 ms`, 0 dropped tokens | **0.014 ms p95** (`p50 0.008 ms`, `800/800` tokens, 0 dropped) |
 
 > **Measurement scope:** The CI gate table above covers headless crate operations and binary size on a 2-vCPU Lavapipe VM. **Hardware-GPU full-GUI working-set RAM** (50 chats × 500 messages including GPUI, fonts, text layout, and GPU buffers), **end-to-end token-to-pixel latency**, **GPU frame pacing / FPS** (and dropped frames), and **native Metal/DirectX Electron competitor baselines** are **not yet measured** and are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
 
-`shale-bench ci` runs 13 gates in total. The other six are CPU or software-rendering proxies: headless GPUI scroll, token-to-pixel and keystroke-to-glyph timings (8a–8c), and cold start, idle RSS and idle CPU of the real binary under Xvfb/Lavapipe (9a–9c). Their CI results are in [`BENCHMARKS.md`](BENCHMARKS.md#gpui-and-app-runtime-proxies-gates-8a9c).
+`shale-bench ci` runs 13 gates in total. The other six are CPU or software-rendering proxies: headless GPUI scroll, stream-delta-to-paint and key-input-to-paint timings (8a–8c), and cold start, idle RSS and idle CPU of the real binary under Xvfb/Lavapipe (9a–9c). Their CI results are in [`BENCHMARKS.md`](BENCHMARKS.md#gpui-and-app-runtime-proxies-gates-8a9c).
 
 Reproduce all 13 CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
 

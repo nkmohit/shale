@@ -381,11 +381,51 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test-ubuntu-latest
+          shared-key: pr-budget-gates
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # The ceilings are for optimized code. `bench-gates` is the release profile without fat LTO.
+      - name: Build optimized benchmark
+        run: cargo build --profile bench-gates -p shale-bench --locked
+
       - name: Run scaled deterministic & headless GPUI budget gates
-        run: cargo run -p shale-bench --locked -- ci --messages 10000 --fail-on-budget
+        run: target/bench-gates/shale-bench ci --messages 10000 --fail-on-budget
+
+      # The ceilings leave room for slow runners, so a pull request can lose half the speed and
+      # still pass them. Timings stored from another run would not help, because runners differ
+      # by up to a factor of two. So main stores its benchmark binary, and both binaries take
+      # turns on this machine. Only runs on main can write a cache that all pull requests read.
+      - name: Restore the benchmark of main
+        if: ${{ github.event_name == 'pull_request' }}
+        id: main-benchmark
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: main-benchmark
+          key: main-benchmark-${{ github.event.pull_request.base.sha }}
+          restore-keys: main-benchmark-
+
+      - name: Compare median latencies with main
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          set -euo pipefail
+          if [ ! -x main-benchmark/shale-bench ]; then
+            echo "::warning::No benchmark of main is stored yet, so only the absolute ceilings were checked"
+            exit 0
+          fi
+          target/bench-gates/shale-bench regression --baseline main-benchmark/shale-bench
+
+      - name: Collect the benchmark of main
+        if: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          mkdir -p main-benchmark
+          cp target/bench-gates/shale-bench main-benchmark/
+
+      - name: Store the benchmark of main
+        if: ${{ github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: main-benchmark
+          key: main-benchmark-${{ github.sha }}
 
   render-screenshots:
     name: Headless render_screenshots (xvfb/lavapipe)
