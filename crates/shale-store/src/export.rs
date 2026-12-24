@@ -4,14 +4,17 @@
 //! MCP secrets (those never enter the database), and Markdown omits attachment
 //! payloads, listing attachment names only. JSON includes attachment payloads
 //! but never where a file was stored locally, and only the host of a fetched
-//! URL.
+//! URL. Local Knowledge sources are named by folder and path below that folder,
+//! web sources by title and host; only JSON includes their short excerpts.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize, Serializer};
-use shale_core::{Attachment, Conversation, ConversationTree, Message, MessageStatus, Role};
+use shale_core::{
+    Attachment, Conversation, ConversationTree, KnowledgeCitation, Message, MessageStatus, Role,
+};
 
 use crate::error::{StoreError, StoreResult};
 use crate::importers::{
@@ -122,18 +125,20 @@ struct JsonExportRef<'a> {
     messages: Vec<PortableMessage<'a>>,
 }
 
-/// Returns `message` with the source of every attachment made safe to share and
-/// without the search services of its tool calls.
+/// Returns `message` with the source of every attachment and citation made safe to
+/// share, and without the search services of its tool calls.
 ///
 /// Conversations saved by older versions, and the exports they wrote, can still
 /// hold absolute file paths and secret URLs, so neither an export nor an import
 /// can rely on ingestion having removed them. A search service can name the host
 /// of the user's own SearXNG instance, and only a waiting call needs it.
 pub(crate) fn redact_private_details(message: &Message) -> Cow<'_, Message> {
-    if message
-        .attachments
-        .iter()
-        .all(Attachment::is_source_redacted)
+    let citations = KnowledgeCitation::portable_list(&message.citations);
+    if citations == message.citations
+        && message
+            .attachments
+            .iter()
+            .all(Attachment::is_source_redacted)
         && message.tool_calls.iter().all(|c| c.destination.is_none())
     {
         return Cow::Borrowed(message);
@@ -143,10 +148,38 @@ pub(crate) fn redact_private_details(message: &Message) -> Cow<'_, Message> {
     for attachment in &mut message.attachments {
         attachment.redact_source();
     }
+    message.citations = citations;
     for call in &mut message.tool_calls {
         call.destination = None;
     }
     Cow::Owned(message)
+}
+
+/// Lists the sources of a reply: a Local Knowledge passage as
+/// ``- [1] `docs/guide/setup.md:12-48` ``, a web page as
+/// ``- [2] `Title` <https://example.com>``. Excerpts are left out, as attachment
+/// contents are.
+fn markdown_sources(message: &Message) -> Option<String> {
+    let citations = KnowledgeCitation::portable_list(&message.citations);
+    if citations.is_empty() {
+        return None;
+    }
+    let mut list = String::from("**Sources**\n");
+    for cite in &citations {
+        let index = cite.citation_index;
+        if let Some(url) = &cite.url {
+            let title = cite.relative_path.replace('`', "'");
+            let _ = write!(list, "\n- [{index}] `{title}` <{url}>");
+            continue;
+        }
+        let file = format!("{}/{}", cite.folder_name, cite.relative_path).replace('`', "'");
+        let _ = write!(list, "\n- [{index}] `{file}:{}", cite.start_line);
+        if cite.end_line != cite.start_line {
+            let _ = write!(list, "-{}", cite.end_line);
+        }
+        list.push('`');
+    }
+    Some(list)
 }
 
 /// Serializes a message through [`redact_private_details`], so that a copy
@@ -176,7 +209,8 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
 /// The output round-trips through [`parse_conversation_json`], except that local
-/// attachment paths are left out and attachment URLs are reduced to their host.
+/// attachment paths are left out and the URLs of attachments and web sources are
+/// reduced to their host.
 ///
 /// A conversation too large to import again is refused with
 /// [`StoreError::ExportTooLarge`] or [`StoreError::ExportNotImportable`], so an
@@ -563,6 +597,7 @@ fn write_message(
             .collect();
         trailers.push(format!("_Attachments: {}_", names.join(", ")));
     }
+    trailers.extend(markdown_sources(msg));
     for call in &msg.tool_calls {
         trailers.push(format!(
             "_Tool call: `{}` on `{}`_",

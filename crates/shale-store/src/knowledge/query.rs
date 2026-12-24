@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use rusqlite::params;
+
 use crate::db::Store;
 use crate::error::StoreResult;
 use crate::search::sanitize_fts_query;
@@ -395,10 +397,16 @@ impl Store {
                 fuse_candidates(candidates, active_semantic.is_some(), &distinctive_rowids);
             truncate_keeping_best_semantic_match(&mut scored, top_k);
 
+            let mut file_hash = conn.prepare_cached(
+                "SELECT content_hash FROM knowledge_documents
+                 WHERE folder_id = ?1 AND relative_path = ?2",
+            )?;
             let passages = scored
                 .into_iter()
                 .enumerate()
                 .map(|(idx, (score, cand))| {
+                    let content_hash = file_hash
+                        .query_row(params![cand.folder_id, cand.relative_path], |r| r.get(0))?;
                     // Stored chunks may be longer than an excerpt, so narrow the range to
                     // the lines that survive.
                     let kept = excerpt_prefix(&cand.content);
@@ -410,7 +418,7 @@ impl Store {
                     } else {
                         (cand.end_line, kept.to_owned())
                     };
-                    CitedPassage {
+                    Ok(CitedPassage {
                         citation_index: idx + 1,
                         folder_id: cand.folder_id,
                         relative_path: cand.relative_path,
@@ -418,9 +426,10 @@ impl Store {
                         end_line,
                         excerpt,
                         score,
-                    }
+                        content_hash,
+                    })
                 })
-                .collect();
+                .collect::<StoreResult<Vec<_>>>()?;
 
             let mode = match active_semantic {
                 Some((model_id, _)) => KnowledgeRetrievalMode::SemanticHybrid {

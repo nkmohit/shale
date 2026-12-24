@@ -52,6 +52,15 @@ Shale wires the Local Folder Knowledge Base end-to-end across Settings, the righ
 3. **Inline `[1]` Citations in Chat**:
    - When RAG is enabled and at least one folder is on for the conversation, sending a prompt automatically queries SQLite via `Store::query_knowledge_with_semantic_vector` (falling back to lexical retrieval if semantic embeddings are disabled or fail), injects `format_cited_context`, and attaches expandable `[1]` Sources drawers to the assistant message (`CoreEvent::KnowledgeCitationsLoaded`).
 
+### Sources Saved With a Reply
+
+The passages that were in the prompt are saved with the reply (`Message::citations`, column `messages.citations_json`) before it is generated. Web pages that the reply cites are saved the same way, with title, full address, and excerpt, as soon as they are found. Sources stay with the reply after a restart, in forks, and on the old branch when you edit, regenerate, or compact. Replies written before this was added have no saved sources.
+
+- **What is saved**: citation number, folder id and name, path below the folder, line range, score, a hash of the file as it was indexed, and at most the first 500 characters of the passage. The excerpt shows what the model was given after the file has changed. The full path of the folder is not saved with the reply. A folder that is your home directory is saved as `~`.
+- **Changed files**: Opening or forking a conversation compares each cited file with the saved hash (`Store::check_citation_files`). The hash is from the last indexing before the reply. The Sources drawer then says **File differs from the version used for this reply**, **File not found**, or **Folder is not in Local Knowledge**. Shale reads a file for this only when its size or time differs from the index, and never outside a registered folder.
+- **Exports**: Markdown lists the sources of each reply as `folder/path:lines`, without excerpts, and web pages by title and host. JSON also holds the short excerpts, the hash, and the folder id, and importing it restores the sources. Neither contains the location of the folder on your computer. As with `@url`, the rest of a web address is left out of the source list, because it can be a secret link. Tool calls in a JSON export still contain the addresses they used.
+- **Deletion**: Removing a folder from Local Knowledge deletes its index, but replies keep their saved sources until the conversation is deleted.
+
 ---
 
 ## Managing Knowledge Folders (`shale_store::Store`)

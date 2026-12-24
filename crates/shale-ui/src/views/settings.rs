@@ -5778,7 +5778,7 @@ impl ShaleRootView {
                     .text_size(px(12.))
                     .text_color(p.muted_foreground)
                     .child(format!(
-                        "Writes clean Markdown or lossless branched JSON into Downloads ({default_md_name})."
+                        "Writes clean Markdown or lossless branched JSON into Downloads ({default_md_name}). JSON also contains short excerpts of the Local Knowledge files and web pages used in replies."
                     )),
             )
             .child(

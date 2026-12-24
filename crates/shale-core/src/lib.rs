@@ -66,7 +66,7 @@ pub use events::{
     ConversationSummary, CoreEvent, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT,
     DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS, DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind,
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
-    KnowledgeEmbeddingConfig, KnowledgeFolderProposal, KnowledgeFolderSummary,
+    KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary,
     KnowledgeIndexReport, KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit,
     KnowledgeSkipReason, KnowledgeSkippedFile, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
     MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, SearchIndexStatus, SendMode, ToolRefusal,

@@ -39,7 +39,7 @@ use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
 /// Element id range reserved per message row for its citations.
-const CITATION_IDS_PER_ROW: usize = 1024;
+const CITATION_IDS_PER_ROW: usize = shale_core::KnowledgeCitation::MAX_INDEX + 1;
 
 /// Warning banner naming why the provider ended a reply early.
 pub(crate) fn render_ended_early_notice(
@@ -1178,12 +1178,9 @@ fn render_message_row(
             }
         });
 
-        let citations_info = root
-            .state
-            .message_citations
-            .get(&msg_id)
-            .filter(|c| !c.is_empty())
-            .map(|c| (c.clone(), root.state.expanded_sources.contains(&msg_id)));
+        let citations = root.state.citations_for_message(msg);
+        let citations_info = (!citations.is_empty())
+            .then(|| (citations, root.state.expanded_sources.contains(&msg_id)));
 
         let tool_calls_info = if msg.tool_calls.is_empty() {
             Vec::new()
@@ -1387,6 +1384,14 @@ fn render_message_row(
 
         for cite in &citations {
             let cite_idx = cite.index;
+            let mut cite_label = format!(
+                "Citation [{cite_idx}] {}, {}",
+                cite.location(),
+                cite.folder_name
+            );
+            if let Some(notice) = cite.status_notice() {
+                cite_label = format!("{cite_label}. {notice}");
+            }
             let view_pill = view.clone();
             let cite_focus = keyed_focus_handle(
                 ("focus-citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx),
@@ -1401,11 +1406,7 @@ fn render_message_row(
                         ("citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx).into()
                     })
                     .test_support()
-                    .aria_label(format!(
-                        "Citation [{cite_idx}] {}, {}",
-                        cite.location(),
-                        cite.folder_name
-                    ))
+                    .aria_label(cite_label)
                     .track_focus(&cite_focus)
                     .tab_index(0)
                     .tab_stop(true)
@@ -1512,6 +1513,17 @@ fn render_message_row(
                                         .child(cite.folder_name.clone()),
                                 ),
                         )
+                        .when_some(cite.status_notice(), |this, notice| {
+                            this.child(
+                                div()
+                                    .id(("citation-status", ix * CITATION_IDS_PER_ROW + c_ix))
+                                    .test_support()
+                                    .aria_label(notice)
+                                    .text_size(px(11.))
+                                    .text_color(p.warning_on_tint)
+                                    .child(notice),
+                            )
+                        })
                         .when_some(cite.url.clone(), |row, url| {
                             let link_focus = keyed_focus_handle(
                                 ("focus-citation-link", ix * CITATION_IDS_PER_ROW + c_ix),

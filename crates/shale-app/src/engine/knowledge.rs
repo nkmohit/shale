@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use shale_core::{
-    AppPreferences, ConversationId, ConversationKnowledgeOverride, CoreEvent, KnowledgeCitation,
-    KnowledgeEmbeddingConfig, KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexRun,
-    KnowledgeIndexState, Message, ModelParams, NotificationLevel, ProviderConfig, Role, WindowId,
+    AppPreferences, ConversationId, ConversationKnowledgeOverride, ConversationTree, CoreEvent,
+    KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal,
+    KnowledgeFolderSummary, KnowledgeIndexRun, KnowledgeIndexState, Message, MessageId,
+    ModelParams, NotificationLevel, ProviderConfig, Role, WindowId,
 };
 use shale_providers::{
     OpenAiEmbeddingClient, ProviderError, is_loopback_base_url, resolve_embeddings_url,
@@ -18,6 +19,7 @@ use shale_store::{
     resolve_knowledge_root, simplify_windows_path, strip_verbatim_prefix,
 };
 use tokio::runtime::Handle as RuntimeHandle;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use super::web_tools::last_web_source_number;
@@ -313,8 +315,117 @@ fn cited_passage_to_citation(
         end_line: p.end_line,
         excerpt: p.excerpt,
         score: p.score,
+        file_hash: Some(p.content_hash),
+        file_status: KnowledgeFileStatus::Unknown,
         url: None,
     }
+}
+
+/// Copy of `citation` to save with the reply. Its folder name has none of the parent
+/// directories that [`distinct_folder_names`] may add for display, because the saved
+/// name is also written to exports. Performs a blocking SQLite read.
+fn citation_to_save(store: &shale_store::Store, citation: &KnowledgeCitation) -> KnowledgeCitation {
+    let mut saved = citation.clone();
+    if let Ok(folder) = store.get_knowledge_folder(&citation.folder_id) {
+        saved.folder_name = saved_folder_name(folder, dirs::home_dir().as_deref());
+    }
+    saved.shorten_excerpt();
+    saved
+}
+
+/// Plain name of `folder`. The home directory is `~`, since its name is the user's.
+fn saved_folder_name(folder: shale_store::KnowledgeFolder, home: Option<&Path>) -> String {
+    let is_home = home.is_some_and(|home| {
+        let root = Path::new(&folder.root_path);
+        root == home || home.canonicalize().is_ok_and(|home| root == home)
+    });
+    if is_home { "~".into() } else { folder.name }
+}
+
+/// Saves the citations of a reply before the text that uses them is generated, so that
+/// they survive a crash or a restart during the reply.
+pub(super) async fn save_message_citations(
+    state: &Arc<EngineState>,
+    message: &Message,
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
+) {
+    let (conversation_id, message_id) = (message.conversation_id, message.id);
+    let is_discarded =
+        || suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id);
+    let _persist_guard = persist_lock.lock().await;
+    if is_discarded() {
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    let citations = message.citations.clone();
+    match tokio::task::spawn_blocking(move || {
+        store.update_message_citations(message_id, &citations)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            state.update_cached_message_citations(conversation_id, message_id, &message.citations);
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. })) if is_discarded() => {}
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to save the sources of a reply", err)
+        }
+        Err(err) => state.report_persistence_error("Saving the sources of a reply failed", err),
+    }
+}
+
+/// Citations of every finished reply in `tree` that has some, oldest reply first.
+///
+/// A reply that is still being written can get more web sources while its files are
+/// compared, so the result would replace the newer list with an old one.
+pub(super) fn cited_messages(tree: &ConversationTree) -> Vec<(MessageId, Vec<KnowledgeCitation>)> {
+    let mut cited: Vec<&Message> = tree
+        .all_messages()
+        .filter(|message| !message.citations.is_empty() && !message.status.is_in_progress())
+        .collect();
+    cited.sort_by_key(|message| (message.created_at, message.id));
+    cited
+        .into_iter()
+        .map(|message| (message.id, message.citations.clone()))
+        .collect()
+}
+
+/// Compares the files cited in a conversation that was just opened with the files on
+/// disk, and emits one `KnowledgeCitationsLoaded` per reply. Runs in the background,
+/// because reading the files can take a while; the opened conversation already shows its
+/// saved citations.
+pub(super) fn spawn_citation_check(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    mut cited: Vec<(MessageId, Vec<KnowledgeCitation>)>,
+) {
+    if cited.is_empty() {
+        return;
+    }
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        let all_citations = cited.iter_mut().flat_map(|(_, citations)| citations);
+        if let Err(err) = state.store.check_citation_files(all_citations) {
+            tracing::warn!(error = %err, "could not compare cited files with the files on disk");
+        }
+        let folder_names = knowledge_folder_names(&state.store);
+        for (message_id, mut citations) in cited {
+            for citation in &mut citations {
+                if let Some(name) = folder_names.get(&citation.folder_id) {
+                    citation.folder_name.clone_from(name);
+                }
+            }
+            if state.is_conversation_deleted(conversation_id) {
+                return;
+            }
+            state.emit(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id,
+                message_id,
+                citations,
+            });
+        }
+    });
 }
 
 pub(super) struct TokioEmbeddingAdapter {
@@ -1402,29 +1513,34 @@ impl EngineState {
 ///
 /// Searches only the folders selected for the conversation: its own overrides,
 /// then the folder defaults. Injects prompt-injection-hardened
-/// `<retrieved_document>` citations into `params.system_prompt`, emits
-/// `KnowledgeCitationsLoaded`, and returns those citations. Returns `None` if
-/// `cancel` fired while waiting for folder changes or semantic query embeddings.
+/// `<retrieved_document>` citations into `params.system_prompt`, adds them to
+/// `assistant_msg` in the form to save, emits `KnowledgeCitationsLoaded`, and returns
+/// the citations of the reply. Returns `None` if `cancel` fired while waiting for
+/// folder changes or semantic query embeddings.
+///
+/// A continued reply already has sources, and its text uses their numbers. They stay,
+/// and only passages that are not among them get new numbers.
 pub(super) async fn inject_knowledge_context(
     state: &Arc<EngineState>,
     provider: &ProviderConfig,
-    assistant_msg: &Message,
+    assistant_msg: &mut Message,
     history: &[Message],
     params: &mut ModelParams,
     cancel: &CancellationToken,
     suppress_events: &AtomicBool,
 ) -> Option<Vec<KnowledgeCitation>> {
     let (conversation_id, message_id) = (assistant_msg.conversation_id, assistant_msg.id);
+    let mut citations = assistant_msg.citations.clone();
     let Some(query_text) = history
         .iter()
         .rev()
         .find(|m| m.role == Role::User)
         .map(|m| m.content.clone())
     else {
-        return Some(Vec::new());
+        return Some(citations);
     };
     if query_text.trim().is_empty() {
-        return Some(Vec::new());
+        return Some(citations);
     }
 
     tokio::select! {
@@ -1444,14 +1560,14 @@ pub(super) async fn inject_knowledge_context(
     .await;
     let mut folder_ids = match selected {
         Ok(Ok(Some(ids))) => ids,
-        Ok(Ok(None)) => return Some(Vec::new()),
+        Ok(Ok(None)) => return Some(citations),
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "could not resolve knowledge folders; continuing without citations");
-            return Some(Vec::new());
+            return Some(citations);
         }
         Err(err) => {
             tracing::error!(error = %err, "knowledge folder resolution task panicked");
-            return Some(Vec::new());
+            return Some(citations);
         }
     };
 
@@ -1516,7 +1632,11 @@ pub(super) async fn inject_knowledge_context(
 
     // Web sources of earlier messages are sent again with their numbers, so this
     // message's passages continue after them.
-    let numbers_in_use = last_web_source_number(history);
+    let earlier = citations.clone();
+    let numbers_in_use = earlier
+        .iter()
+        .map(|citation| citation.citation_index)
+        .fold(last_web_source_number(history), usize::max);
     let state_search = Arc::clone(state);
     match tokio::task::spawn_blocking(move || {
         let store = &state_search.store;
@@ -1534,8 +1654,18 @@ pub(super) async fn inject_knowledge_context(
             DEFAULT_KNOWLEDGE_TOP_K,
             sem_ref,
         )?;
+        let mut next_number = numbers_in_use + 1;
         for passage in &mut search_res.passages {
-            passage.citation_index += numbers_in_use;
+            let known = earlier.iter().find(|citation| {
+                citation.url.is_none()
+                    && citation.folder_id == passage.folder_id
+                    && citation.relative_path == passage.relative_path
+                    && citation.start_line == passage.start_line
+                    && citation.end_line == passage.end_line
+                    && citation.file_hash.as_ref() == Some(&passage.content_hash)
+            });
+            passage.citation_index = known.map_or(next_number, |citation| citation.citation_index);
+            next_number += usize::from(known.is_none());
         }
         let cited = format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
         let folder_names = if cited.passages.is_empty() {
@@ -1543,29 +1673,36 @@ pub(super) async fn inject_knowledge_context(
         } else {
             knowledge_folder_names(store)
         };
-        Ok::<_, shale_store::StoreError>((cited, folder_names))
+        // Only passages that made it into the prompt are sources of the answer.
+        let new_citations: Vec<KnowledgeCitation> = cited
+            .passages
+            .into_iter()
+            .filter(|p| p.citation_index > numbers_in_use)
+            .map(|p| cited_passage_to_citation(p, &folder_names))
+            .collect();
+        let saved: Vec<KnowledgeCitation> = new_citations
+            .iter()
+            .map(|citation| citation_to_save(store, citation))
+            .collect();
+        Ok::<_, shale_store::StoreError>((cited.text, new_citations, saved))
     })
     .await
     {
-        Ok(Ok((cited, folder_names))) if !cited.passages.is_empty() => {
+        Ok(Ok((context, new_citations, saved))) if !context.is_empty() => {
             if !cancel.is_cancelled() {
                 state.disclose_remote_knowledge_use(provider).await;
             }
+            citations.extend(new_citations);
             match &mut params.system_prompt {
                 Some(existing) if !existing.trim().is_empty() => {
                     existing.push_str("\n\n");
-                    existing.push_str(&cited.text);
+                    existing.push_str(&context);
                 }
                 _ => {
-                    params.system_prompt = Some(cited.text);
+                    params.system_prompt = Some(context);
                 }
             }
-            // Only passages that made it into the prompt are sources of the answer.
-            let citations: Vec<KnowledgeCitation> = cited
-                .passages
-                .into_iter()
-                .map(|p| cited_passage_to_citation(p, &folder_names))
-                .collect();
+            assistant_msg.citations.extend(saved);
             if !suppress_events.load(Ordering::SeqCst)
                 && !state.is_conversation_deleted(conversation_id)
             {
@@ -1586,7 +1723,7 @@ pub(super) async fn inject_knowledge_context(
         }
     }
 
-    Some(Vec::new())
+    Some(citations)
 }
 
 #[cfg(test)]
@@ -1640,6 +1777,20 @@ mod tests {
             folder_labels(&[("docs", "/Users/sam/docs"), ("docs", "/Volumes/sam/docs")]),
             ["~/docs", "sam/docs"]
         );
+    }
+
+    #[test]
+    fn saved_folder_names_hold_no_parent_directory_and_not_the_user_name() {
+        let home = tempfile::tempdir().unwrap();
+        let docs = home.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let store =
+            shale_store::Store::open_in_memory(Arc::new(shale_store::MemorySecretStore::new()))
+                .unwrap();
+        let docs = store.add_knowledge_folder("", &docs).unwrap();
+        let root = store.add_knowledge_folder("sam", home.path()).unwrap();
+        assert_eq!(saved_folder_name(docs, Some(home.path())), "docs");
+        assert_eq!(saved_folder_name(root, Some(home.path())), "~");
     }
 
     #[test]
@@ -1698,33 +1849,81 @@ mod folder_change_tests {
         folder
     }
 
-    /// Runs the retrieval step of sending a message and returns the system prompt.
-    async fn retrieve(state: &Arc<EngineState>) -> Option<String> {
-        let conversation_id = ConversationId::new();
+    /// Runs the retrieval step for `reply` and returns the system prompt.
+    async fn retrieve_for(state: &Arc<EngineState>, reply: &mut Message) -> Option<String> {
         let mut params = ModelParams::default();
+        let question = Message::user(reply.conversation_id, None, "zirconium reactor manual");
         let citations = inject_knowledge_context(
             state,
             &ProviderConfig::for_kind(ProviderKind::Ollama),
-            &Message::assistant(
-                conversation_id,
-                None,
-                ProviderKind::Ollama,
-                "test-model",
-                "",
-                shale_core::MessageStatus::Streaming,
-            ),
-            &[Message::user(
-                conversation_id,
-                None,
-                "zirconium reactor manual",
-            )],
+            reply,
+            &[question],
             &mut params,
             &CancellationToken::new(),
             &AtomicBool::new(false),
         )
-        .await;
-        assert!(citations.is_some(), "the message was cancelled");
+        .await
+        .expect("the message was not cancelled");
+        let numbers = |list: &[KnowledgeCitation]| -> Vec<usize> {
+            list.iter()
+                .map(|citation| citation.citation_index)
+                .collect()
+        };
+        assert_eq!(numbers(&citations), numbers(&reply.citations));
         params.system_prompt
+    }
+
+    fn new_reply() -> Message {
+        Message::assistant(
+            ConversationId::new(),
+            None,
+            ProviderKind::Ollama,
+            "test-model",
+            "",
+            shale_core::MessageStatus::Streaming,
+        )
+    }
+
+    /// Runs the retrieval step of sending a message and returns the system prompt.
+    async fn retrieve(state: &Arc<EngineState>) -> Option<String> {
+        retrieve_for(state, &mut new_reply()).await
+    }
+
+    /// The first part of a continued reply already refers to its sources by number.
+    #[tokio::test]
+    async fn a_continued_reply_keeps_its_sources_and_their_numbers() {
+        let (state, _rx) = test_engine_state();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = index_docs(&state, dir.path());
+        let mut reply = new_reply();
+        in_time(retrieve_for(&state, &mut reply))
+            .await
+            .expect("a citation");
+        reply.citations.push(KnowledgeCitation {
+            citation_index: 4,
+            url: Some("https://example.com/".into()),
+            ..KnowledgeCitation::default()
+        });
+        std::fs::write(
+            dir.path().join("new.md"),
+            "Zirconium reactor manual, part two.\n",
+        )
+        .expect("write doc");
+        state
+            .store
+            .index_knowledge_folder(&folder.id)
+            .expect("index folder");
+
+        let prompt = in_time(retrieve_for(&state, &mut reply))
+            .await
+            .expect("citations");
+        let sources: Vec<(usize, &str)> = reply
+            .citations
+            .iter()
+            .map(|c| (c.citation_index, c.relative_path.as_str()))
+            .collect();
+        assert_eq!(sources, [(1, "reactor.md"), (4, ""), (5, "new.md")]);
+        assert!(prompt.contains("[1] reactor.md") && prompt.contains("[5] new.md"));
     }
 
     #[tokio::test]

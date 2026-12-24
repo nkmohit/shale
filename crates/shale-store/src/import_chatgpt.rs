@@ -2055,6 +2055,7 @@ fn convert(
             provider_id: (k.role == Role::Assistant).then_some(ProviderKind::OpenAi),
             attachments,
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: micros_to_dt(times[key]),

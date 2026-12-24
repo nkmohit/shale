@@ -15,6 +15,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+use crate::events::KnowledgeCitation;
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
@@ -217,7 +218,7 @@ impl Attachment {
 }
 
 /// Returns `scheme://host[:port]` of an `http(s)` URL, or `None` for anything else.
-fn web_origin(url: &str) -> Option<String> {
+pub(crate) fn web_origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -417,6 +418,9 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallRecord>,
+    /// Local Knowledge passages in the prompt of this reply, and web pages found for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<KnowledgeCitation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -475,6 +479,7 @@ impl Message {
             provider_id: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),
@@ -504,6 +509,7 @@ impl Message {
             provider_id: Some(provider_id),
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),
@@ -530,6 +536,7 @@ impl Message {
             provider_id: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),
@@ -556,6 +563,7 @@ impl Message {
             provider_id: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),
@@ -1100,6 +1108,7 @@ impl ConversationTree {
             provider_id: target.provider_id,
             attachments,
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),

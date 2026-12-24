@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use shale_core::{
-    AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId, Message,
-    MessageId, MessageStatus, PresetId, ToolCallRecord,
+    AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId,
+    KnowledgeCitation, Message, MessageId, MessageStatus, PresetId, ToolCallRecord,
 };
 
 use super::*;
@@ -457,6 +457,20 @@ impl TreeCache {
         }
     }
 
+    fn update_message_citations(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        citations: &[KnowledgeCitation],
+    ) {
+        self.bump_version(conversation_id);
+        if let Some(entry) = self.entries.get_mut(&conversation_id)
+            && let Some(slot) = entry.tree.get_mut(message_id)
+        {
+            slot.citations = citations.to_vec();
+        }
+    }
+
     fn clear_folder(&mut self, folder_id: FolderId) {
         self.global_epoch = self.global_epoch.saturating_add(1);
         for entry in self.entries.values_mut() {
@@ -750,6 +764,17 @@ impl EngineState {
     ) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.update_message_tool_calls(conversation_id, message_id, tool_calls);
+        }
+    }
+
+    pub(super) fn update_cached_message_citations(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        citations: &[KnowledgeCitation],
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_message_citations(conversation_id, message_id, citations);
         }
     }
 

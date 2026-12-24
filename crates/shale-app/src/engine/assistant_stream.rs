@@ -19,7 +19,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::image_metadata::clean_history_images;
 use super::images::{fit_history_images, omitted_images_warning};
-use super::knowledge::inject_knowledge_context;
+use super::knowledge::{inject_knowledge_context, save_message_citations};
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
     record_refused_tool_call,
@@ -310,7 +310,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             inject_knowledge_context(
                 &state,
                 &resolved_cfg,
-                &assistant_msg,
+                &mut assistant_msg,
                 &history,
                 &mut params,
                 &cancel,
@@ -318,7 +318,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             )
             .await
         } else {
-            Some(Vec::new())
+            // A continued reply keeps the sources of its first part.
+            Some(assistant_msg.citations.clone())
         };
         let Some(knowledge_citations) = knowledge_citations else {
             finalize_cancelled(
@@ -332,6 +333,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .await;
             return;
         };
+        if use_knowledge && !assistant_msg.citations.is_empty() {
+            save_message_citations(&state, &assistant_msg, &suppress_events, &persist_lock).await;
+        }
 
         let effective_provider_id = Some(resolved_cfg.id);
         // Images are replayed with the whole branch, so one image from an earlier vision turn
@@ -734,6 +738,15 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     Ok(CoalescedEvent::WebCitation(page)) => {
                         if let Some(web) = &web {
                             web.add_native_citation(&state, &page, &suppress_events);
+                            if web.add_pages_to(&mut assistant_msg) {
+                                save_message_citations(
+                                    &state,
+                                    &assistant_msg,
+                                    &suppress_events,
+                                    &persist_lock,
+                                )
+                                .await;
+                            }
                         }
                     }
                     Ok(CoalescedEvent::ReplayState {

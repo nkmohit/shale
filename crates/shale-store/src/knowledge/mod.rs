@@ -41,6 +41,7 @@ mod preview;
 mod query;
 mod retrieval;
 mod security;
+mod source_status;
 #[cfg(test)]
 mod tests;
 
@@ -378,6 +379,8 @@ pub struct CitedPassage {
     pub excerpt: String,
     /// Combined hybrid retrieval score (higher is more relevant).
     pub score: f32,
+    /// Hash of the whole file as it was indexed.
+    pub content_hash: String,
 }
 
 /// Result of [`Store::query_knowledge`] and semantic query variants.
