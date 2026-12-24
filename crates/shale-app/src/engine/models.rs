@@ -335,21 +335,42 @@ impl EngineState {
             let providers = store.list_provider_configs()?;
             let mut configured_keys = Vec::new();
             let mut configured_provider_ids = Vec::new();
+            let mut unreadable_provider_ids = Vec::new();
             for cfg in &providers {
-                let has_keychain = secrets.has(&cfg.keychain_account).unwrap_or(false);
+                // Asked first: if the keychain answers in between, the key counts as unreadable
+                // until the engine reports the providers again, and never as missing.
+                let may_miss_key = secrets.may_miss_saved_secret(&cfg.keychain_account);
+                let stored_key = secrets.has(&cfg.keychain_account);
+                if let Err(err) = &stored_key {
+                    tracing::warn!(provider_id = %cfg.id, error = %err, "could not read a saved API key");
+                }
+                let is_unreadable = may_miss_key || stored_key.is_err();
+                let has_keychain = stored_key.unwrap_or(false);
                 let has_env = resolve_env_api_key(cfg).is_some();
                 if has_keychain || has_env {
                     configured_provider_ids.push(cfg.id);
                     if !configured_keys.contains(&cfg.kind) {
                         configured_keys.push(cfg.kind);
                     }
+                } else if is_unreadable && cfg.kind.requires_api_key() {
+                    unreadable_provider_ids.push(cfg.id);
                 }
             }
-            Ok::<_, shale_store::StoreError>((providers, configured_keys, configured_provider_ids))
+            Ok::<_, shale_store::StoreError>((
+                providers,
+                configured_keys,
+                configured_provider_ids,
+                unreadable_provider_ids,
+            ))
         })
         .await
         {
-            Ok(Ok((providers, configured_keys, configured_provider_ids))) => {
+            Ok(Ok((
+                providers,
+                configured_keys,
+                configured_provider_ids,
+                unreadable_provider_ids,
+            ))) => {
                 {
                     let mut cache = self
                         .provider_cache
@@ -359,6 +380,9 @@ impl EngineState {
                         cache.configs = Some(providers.clone());
                     }
                 }
+                self.emit(CoreEvent::ProviderKeysUnreadable {
+                    provider_ids: unreadable_provider_ids,
+                });
                 self.emit(CoreEvent::ProvidersUpdated {
                     providers,
                     configured_keys,

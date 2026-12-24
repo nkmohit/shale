@@ -1952,6 +1952,8 @@ pub struct ShaleUiState {
     pub submitted_arena_prompt: Option<String>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
+    /// See [`CoreEvent::ProviderKeysUnreadable`].
+    pub(crate) unreadable_key_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
@@ -2138,6 +2140,7 @@ impl Default for ShaleUiState {
             submitted_chat_prompt: None,
             submitted_arena_prompt: None,
             configured_keys: Vec::new(),
+            unreadable_key_provider_ids: Vec::new(),
             configured_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
@@ -3659,6 +3662,10 @@ impl ShaleUiState {
                     self.sync_default_arena_slots();
                 }
                 effect.sync_provider_urls = true;
+            }
+            CoreEvent::ProviderKeysUnreadable { provider_ids } => {
+                // `ProvidersUpdated` follows and applies it.
+                self.unreadable_key_provider_ids = provider_ids;
             }
             CoreEvent::PresetsUpdated {
                 presets,

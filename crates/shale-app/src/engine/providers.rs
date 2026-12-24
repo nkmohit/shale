@@ -495,23 +495,26 @@ impl EngineState {
     /// Also refuses to send a chat that ran locally to a hosted card, unless the user picked a
     /// hosted model for it. The window records such a pick on the chat before it sends anything,
     /// and the commands of one chat run in order, so the stored model is up to date here.
+    ///
+    /// Also returns where the card points now, for the record on the chat.
     pub(super) async fn choose_chat_provider(
         &self,
         conversation_id: ConversationId,
         provider_id: Option<ProviderId>,
         provider_kind: ProviderKind,
         local_only: bool,
-    ) -> Result<Option<ProviderId>, String> {
+    ) -> Result<(Option<ProviderId>, EndpointClass), String> {
         let (key, card) = self
             .choose_card(provider_id, provider_kind, local_only)
             .await?;
-        if card.endpoint_class() == EndpointClass::Hosted
+        let endpoint = card.endpoint_class();
+        if endpoint == EndpointClass::Hosted
             && let Some(bound) = self.bound_model(conversation_id).await?
             && !bound.may_continue_on(&card)
         {
             return Err(ProviderChoiceError::WouldLeaveDevice(provider_kind).to_string());
         }
-        Ok(key.provider_id())
+        Ok((key.provider_id(), endpoint))
     }
 
     /// Returns the model that a stored chat continues with, if any is known.

@@ -1061,6 +1061,10 @@ pub enum CoreEvent {
         #[serde(default)]
         configured_provider_ids: Vec<ProviderId>,
     },
+    /// Providers without a known key whose saved key could not be read, for example because the OS
+    /// keychain is locked or has not answered. Sent right before each [`Self::ProvidersUpdated`],
+    /// which does not list them as configured.
+    ProviderKeysUnreadable { provider_ids: Vec<ProviderId> },
     /// Assistant presets updated.
     PresetsUpdated {
         presets: Vec<AssistantPreset>,

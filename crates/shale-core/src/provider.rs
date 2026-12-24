@@ -272,6 +272,12 @@ pub trait SecretStore: Send + Sync {
         false
     }
 
+    /// Whether a saved secret for `account` may exist although [`Self::get`] finds none, because
+    /// persistent storage has not answered or cannot be reached.
+    fn may_miss_saved_secret(&self, _account: &str) -> bool {
+        false
+    }
+
     /// Starts a group of changes that may need to be undone, for stores that
     /// cannot currently see every persisted secret.
     ///

@@ -78,7 +78,8 @@ impl ShaleUiState {
     }
 
     /// Whether the card is known and there, but cannot answer. A removed card or an unclear one
-    /// is not replaced: Shale asks. "Local Private" is not either, whatever its model.
+    /// is not replaced: Shale asks. "Local Private" is not either, whatever its model. A key that
+    /// could not be read is not a missing key, so its provider is not replaced either.
     fn has_no_answer(&self, selection: &ChatSelection) -> bool {
         !selection.params.local_only
             && self
@@ -89,6 +90,7 @@ impl ShaleUiState {
                 )
                 .is_ok()
             && !self.is_provider_ready(selection.provider_id, selection.provider)
+            && !self.has_unreadable_key(selection.provider_id, selection.provider)
     }
 
     fn replace_unusable_default(&mut self) {
@@ -175,6 +177,9 @@ impl ShaleUiState {
 
     /// Returns the model that the user can go back to from a stand-in: the original default, or
     /// from a local stand-in any hosted model that is ready.
+    ///
+    /// The offer ends for all chats once the user has chosen a model anywhere, because the default
+    /// is their own choice from then on. Other chats keep the model they record.
     #[must_use]
     pub(crate) fn model_to_return_to(&self) -> Option<CardModel> {
         let default = self.default_selection();
@@ -294,6 +299,20 @@ impl ShaleUiState {
             )
     }
 
+    /// Whether this provider is not ready only because its saved key could not be read.
+    pub(crate) fn has_unreadable_key(
+        &self,
+        provider_id: Option<ProviderId>,
+        kind: ProviderKind,
+    ) -> bool {
+        !self.is_provider_ready(provider_id, kind)
+            && self.providers.iter().any(|card| {
+                card.kind == kind
+                    && provider_id.is_none_or(|id| card.id == id)
+                    && self.unreadable_key_provider_ids.contains(&card.id)
+            })
+    }
+
     /// Returns `true` when requests to this provider are known to fail for want of a key or a
     /// running server.
     ///
@@ -305,7 +324,7 @@ impl ShaleUiState {
         provider_id: Option<ProviderId>,
         kind: ProviderKind,
     ) -> bool {
-        if self.is_provider_ready(provider_id, kind) {
+        if self.is_provider_ready(provider_id, kind) || self.has_unreadable_key(provider_id, kind) {
             return false;
         }
         if !kind.is_local() {
@@ -354,6 +373,11 @@ impl ShaleUiState {
                         .to_owned(),
                 );
             }
+        }
+        if self.has_unreadable_key(self.active_provider_id, kind) {
+            return Some(format!(
+                "Shale could not read a saved API key for {label}: the OS keychain is locked or not available. Unlock it and restart Shale, add the key again, or switch model."
+            ));
         }
         if !self.is_provider_unusable(self.active_provider_id, kind) {
             return None;
@@ -593,6 +617,104 @@ mod tests {
         assert!(!state.to_preferences().active_model_is_stand_in);
         state.apply_core_event(ollama(false, &[]));
         assert_eq!(model_of(&state), (OLLAMA, "qwen3:8b"));
+    }
+
+    #[test]
+    fn a_choice_in_one_chat_ends_the_offer_in_every_chat_but_changes_no_other_model() {
+        let mut state = started(&[]);
+        state.apply_core_event(ollama(true, &["qwen3:8b"]));
+        let first = open_new_chat(&mut state, true);
+        open_new_chat(&mut state, true);
+        set_keys(&mut state, &[ANTHROPIC]);
+        let (provider_id, provider, model_id) = state.model_to_return_to().expect("offer");
+        state.select_model_with_provider(provider_id, provider, model_id);
+
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(first),
+        });
+        assert_eq!(model_of(&state), (OLLAMA, "qwen3:8b"));
+        assert_eq!(state.model_to_return_to(), None);
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_is_not_a_missing_key() {
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::PreferencesLoaded {
+            preferences: AppPreferences::default(),
+        });
+        let anthropic = state
+            .providers
+            .iter()
+            .find(|c| c.kind == ANTHROPIC)
+            .map(|c| c.id)
+            .expect("Anthropic card");
+        state.apply_core_event(CoreEvent::ProviderKeysUnreadable {
+            provider_ids: vec![anthropic],
+        });
+        set_keys(&mut state, &[]);
+        state.apply_core_event(ollama(true, &["qwen3:8b"]));
+        open_new_chat(&mut state, false);
+        assert_eq!(model_of(&state), (ANTHROPIC, DEFAULT_MODEL_ID));
+        assert_eq!(state.quick_ask.provider, ANTHROPIC);
+        assert!(!state.to_preferences().active_model_is_stand_in);
+        assert!(!state.is_provider_unusable(Some(anthropic), ANTHROPIC));
+        let notice = state.active_provider_setup_notice().expect("notice");
+        assert!(notice.contains("could not read"), "{notice}");
+
+        // The keychain answers. With the key, nothing has changed.
+        let mut with_key = state.clone();
+        with_key.apply_core_event(CoreEvent::ProviderKeysUnreadable {
+            provider_ids: Vec::new(),
+        });
+        set_keys(&mut with_key, &[ANTHROPIC]);
+        assert_eq!(model_of(&with_key), (ANTHROPIC, DEFAULT_MODEL_ID));
+        assert_eq!(with_key.active_provider_setup_notice(), None);
+
+        // Without one, the key is really missing.
+        state.apply_core_event(CoreEvent::ProviderKeysUnreadable {
+            provider_ids: Vec::new(),
+        });
+        set_keys(&mut state, &[]);
+        assert_eq!(model_of(&state), (OLLAMA, "qwen3:8b"));
+    }
+
+    #[test]
+    fn a_chat_that_ran_on_an_edited_local_address_asks_before_it_is_hosted_again() {
+        let mut card = ProviderConfig::for_kind(COMPATIBLE);
+        card.id = ProviderId::new();
+        let at = |url: &str| {
+            let mut card = card.clone();
+            card.base_url = url.into();
+            providers_with_keys(&[card], &[])
+        };
+        let hosted = "https://api.example.com/v1";
+        let mut state = started(&[]);
+        state.apply_core_event(at(hosted));
+        state.select_model_with_provider(Some(card.id), COMPATIBLE, "mine");
+        // The chat starts with the default. Nobody picks a model in it.
+        state.restore_workspace_selection();
+        let chat = open_new_chat(&mut state, true);
+        let bound = chat.conversation().model_binding.clone().expect("binding");
+        assert!(!bound.chosen_by_user);
+        assert_eq!(bound.endpoint, Some(EndpointClass::Hosted));
+
+        // The engine reports the turn that ran on the local address.
+        state.apply_core_event(at("http://127.0.0.1:8000/v1"));
+        assert_eq!(state.active_request_provider_id(), Ok(Some(card.id)));
+        let mut conversation = chat.conversation().clone();
+        conversation.model_binding = Some(shale_core::ModelBinding {
+            endpoint: Some(EndpointClass::Local),
+            ..bound
+        });
+        state.apply_core_event(CoreEvent::ConversationUpdated { conversation });
+
+        state.apply_core_event(at(hosted));
+        assert_eq!(
+            state.active_request_provider_id(),
+            Err(ProviderChoiceError::WouldLeaveDevice(COMPATIBLE))
+        );
+        state.select_model_with_provider(Some(card.id), COMPATIBLE, "mine");
+        assert_eq!(state.active_request_provider_id(), Ok(Some(card.id)));
     }
 
     #[test]

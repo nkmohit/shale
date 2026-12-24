@@ -132,6 +132,14 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
         } => Some(configured_provider_ids.contains(&provider.id)),
         _ => None,
     };
+    let is_unreadable = |event: &CoreEvent| match event {
+        CoreEvent::ProviderKeysUnreadable { provider_ids } => {
+            Some(provider_ids.contains(&provider.id))
+        }
+        _ => None,
+    };
+    let unreadable = recv_until(&mut events, |event| is_unreadable(event).is_some()).await;
+    assert_eq!(is_unreadable(&unreadable), Some(true), "not a missing key");
     let before = recv_until(&mut events, |event| is_configured(event).is_some()).await;
     assert_eq!(is_configured(&before), Some(false));
     let first_request = tokio::time::timeout(TEST_DEADLINE, mcp_requests.recv())
@@ -156,6 +164,7 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
         )
     })
     .await;
+    recv_until(&mut events, |event| is_unreadable(event) == Some(false)).await;
     recv_until(&mut events, |event| is_configured(event) == Some(true)).await;
     recv_until(&mut events, |event| {
         matches!(
@@ -181,6 +190,54 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
     .expect("the MCP server must reconnect with its saved credentials");
 
     handle.shutdown_and_wait().await;
+}
+
+/// Keychain that is there but locked, so that every read fails.
+struct LockedKeychain;
+
+impl SecretStore for LockedKeychain {
+    fn get(&self, _account: &str) -> CoreResult<Option<SecretKey>> {
+        Err(CoreError::SecretStoreUnavailable("locked".into()))
+    }
+
+    fn set(&self, _account: &str, _secret: &SecretKey) -> CoreResult<()> {
+        Err(CoreError::SecretStoreUnavailable("locked".into()))
+    }
+
+    fn delete(&self, _account: &str) -> CoreResult<()> {
+        Err(CoreError::SecretStoreUnavailable("locked".into()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_in_a_locked_keychain_is_reported_as_unreadable_and_not_as_missing() {
+    let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    provider.display_name = "Locked Provider".to_owned();
+    provider.keychain_account = "provider:locked-427".to_owned();
+    let empty = Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>;
+    let locked = Arc::new(LockedKeychain) as Arc<dyn SecretStore>;
+    for (secrets, expected) in [(empty, false), (locked, true)] {
+        let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+        store.upsert_provider_config(&provider).unwrap();
+        let (handle, mut events) = ShaleEngine::spawn_on(
+            &tokio::runtime::Handle::current(),
+            store,
+            secrets,
+            EngineConfig {
+                auto_detect_local: false,
+                ..EngineConfig::default()
+            },
+        );
+        let event = recv_until(&mut events, |event| {
+            matches!(event, CoreEvent::ProviderKeysUnreadable { .. })
+        })
+        .await;
+        let CoreEvent::ProviderKeysUnreadable { provider_ids } = event else {
+            unreachable!("recv_until matched the event");
+        };
+        assert_eq!(provider_ids.contains(&provider.id), expected);
+        handle.shutdown_and_wait().await;
+    }
 }
 
 /// Keychain that rejects every change while `rejecting` is set.

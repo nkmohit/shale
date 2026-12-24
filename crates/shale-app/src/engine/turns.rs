@@ -4,15 +4,15 @@ use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
-    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, ReturnedPromptSource, TokenUsage,
+    EndpointClass, FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding,
+    ModelParams, NotificationLevel, ProviderId, ProviderKind, ResponseLatency,
+    ReturnedPromptSource, TokenUsage,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::conversations::handle_select_conversation;
 use super::image_metadata::clean_message_images;
-use super::providers::complete_binding;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -54,45 +54,41 @@ pub(super) struct RegenerateParams {
 /// Records the model and parameters of a turn on its conversation, so reopening the chat
 /// continues with them. Writes only when they changed.
 ///
-/// `provider_id` is the card that [`EngineState::choose_provider`] accepted for this turn. For
-/// the model the chat already has, the stored endpoint class stays, even if the address of the
-/// card was edited since: only a new choice by the user may turn a local chat into a hosted one.
+/// `provider_id` and `endpoint` are the card that [`EngineState::choose_chat_provider`] accepted
+/// for this turn and the class of its address. A turn on a local address marks the chat as local,
+/// also if the model stays the same and only the address of its card was edited. A turn never
+/// takes that mark away: only a new choice by the user may turn a local chat into a hosted one.
 fn bind_turn_selection(
     store: &Store,
     tree: &mut ConversationTree,
     provider_id: Option<ProviderId>,
+    endpoint: EndpointClass,
     provider: ProviderKind,
     model_id: &str,
     params: ModelParams,
 ) -> shale_store::StoreResult<()> {
     let conversation = tree.conversation_mut();
-    let previous = conversation
-        .model_binding
-        .as_ref()
-        .filter(|bound| bound.provider == provider && bound.model_id == model_id);
-    let model = match previous {
-        Some(bound) if bound.provider_id == provider_id && bound.endpoint.is_some() => {
-            bound.clone()
-        }
-        _ => complete_binding(
-            store,
-            ModelBinding {
-                provider_id,
-                provider,
-                model_id: model_id.to_owned(),
-                endpoint: None,
-                scanned_url: None,
-                // The same choice, now linked to its card.
-                chosen_by_user: previous.is_some_and(|bound| {
-                    bound.chosen_by_user
-                        && (bound.provider_id == provider_id || !bound.names_a_card())
-                }),
-            },
-        )?,
+    let bound = conversation.model_binding.as_ref();
+    let was_local = bound.is_some_and(|bound| bound.endpoint == Some(EndpointClass::Local));
+    let model = ModelBinding {
+        provider_id,
+        provider,
+        model_id: model_id.to_owned(),
+        endpoint: Some(if was_local {
+            EndpointClass::Local
+        } else {
+            endpoint
+        }),
+        scanned_url: None,
+        // Still the choice of the user if it is the same model, now linked to its card.
+        chosen_by_user: bound.is_some_and(|bound| {
+            bound.chosen_by_user
+                && bound.provider == provider
+                && bound.model_id == model_id
+                && (bound.provider_id == provider_id || !bound.names_a_card())
+        }),
     };
-    if conversation.model_binding.as_ref() == Some(&model)
-        && conversation.model_params.as_ref() == Some(&params)
-    {
+    if bound == Some(&model) && conversation.model_params.as_ref() == Some(&params) {
         return Ok(());
     }
     store.set_conversation_selection(conversation.id, conversation.preset_id, &model, &params)?;
@@ -113,11 +109,11 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         params,
         use_knowledge,
     } = req;
-    let provider_id = match state
+    let (provider_id, endpoint) = match state
         .choose_chat_provider(conversation_id, provider_id, provider, params.local_only)
         .await
     {
-        Ok(id) => id,
+        Ok(chosen) => chosen,
         Err(reason) => {
             state.emit(CoreEvent::PromptReturned {
                 source: ReturnedPromptSource::Chat {
@@ -219,6 +215,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             &store,
             &mut tree,
             provider_id,
+            endpoint,
             provider,
             &bound_model_id,
             params_clone,
@@ -299,11 +296,11 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         params,
         use_knowledge,
     } = req;
-    let provider_id = match state
+    let (provider_id, endpoint) = match state
         .choose_chat_provider(conversation_id, provider_id, provider, params.local_only)
         .await
     {
-        Ok(id) => id,
+        Ok(chosen) => chosen,
         Err(reason) => {
             // The window already shows the edited branch. Show the stored chat again before
             // the returned prompt resumes the edit in it.
@@ -366,6 +363,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             &store,
             &mut tree,
             provider_id,
+            endpoint,
             provider,
             &bound_model_id,
             params_clone,
@@ -425,11 +423,11 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         params,
         use_knowledge,
     } = req;
-    let provider_id = match state
+    let (provider_id, endpoint) = match state
         .choose_chat_provider(conversation_id, provider_id, provider, params.local_only)
         .await
     {
-        Ok(id) => id,
+        Ok(chosen) => chosen,
         Err(reason) => {
             state.ask_for_provider(format!("{model_id}: {reason}"));
             return;
@@ -484,6 +482,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             &store,
             &mut tree,
             provider_id,
+            endpoint,
             provider,
             &bound_model_id,
             params_clone,

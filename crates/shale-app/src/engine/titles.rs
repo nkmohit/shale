@@ -6,7 +6,7 @@ use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
     NotificationLevel, ProviderId, ProviderKind, Role, truncate_conversation_title,
 };
-use shale_providers::{ChatRequest, PromptReuse};
+use shale_providers::{ChatRequest, LlmProvider, PromptReuse};
 
 use super::*;
 
@@ -93,6 +93,18 @@ pub(super) async fn collect_provider_completion(
         .resolve_provider_client(provider_id, provider, params.local_only)
         .await
         .ok()?;
+    collect_completion(state, client.as_ref(), model_id, prompt, params, timeout).await
+}
+
+/// [`collect_provider_completion`] with a client that is already known.
+async fn collect_completion(
+    state: &EngineState,
+    client: &dyn LlmProvider,
+    model_id: &str,
+    prompt: String,
+    params: ModelParams,
+    timeout: Duration,
+) -> Option<String> {
     let cancel = state.shutdown.child_token();
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
@@ -119,11 +131,14 @@ pub(super) async fn collect_provider_completion(
 /// Spawns a fire-and-forget background task to refine a new conversation's title
 /// after its first completed assistant turn. Never blocks streaming and never
 /// overwrites titles manually set via [`AppCommand::RenameConversation`].
+///
+/// `client` is the one that answered. Looking up the card again could reach another address,
+/// because the user may have edited it while the answer was still streaming.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_spawn_background_auto_title(
     state: Arc<EngineState>,
     conversation_id: ConversationId,
-    provider_id: Option<ProviderId>,
+    client: Arc<dyn LlmProvider>,
     provider: ProviderKind,
     model_id: String,
     first_user_content: String,
@@ -192,10 +207,9 @@ pub(super) fn maybe_spawn_background_auto_title(
             ..ModelParams::default()
         };
 
-        let Some(raw) = collect_provider_completion(
+        let Some(raw) = collect_completion(
             &state,
-            provider_id,
-            provider,
+            client.as_ref(),
             &target_model,
             prompt,
             params,
@@ -258,7 +272,7 @@ pub(super) async fn handle_regenerate_title(
         .choose_chat_provider(conversation_id, provider_id, provider, local_only)
         .await
     {
-        Ok(id) => id,
+        Ok((id, _)) => id,
         Err(reason) => {
             state.ask_for_provider(format!("{model_id}: {reason}"));
             return;

@@ -890,6 +890,13 @@ impl SecretStore for DeferredSecretStore {
         )
     }
 
+    fn may_miss_saved_secret(&self, account: &str) -> bool {
+        let _ = self.wait_status();
+        // What was set or removed in this session is known without the keychain.
+        !lock_ignoring_poison(&self.inner.session_changes).contains_key(account)
+            && self.inner.keychain().is_none()
+    }
+
     fn begin_transaction(&self) -> Option<Box<dyn SecretTransaction + '_>> {
         let _ = self.wait_status();
         let shared = self
