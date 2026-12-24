@@ -5,8 +5,8 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId, CoreEvent,
-    MAX_ARENA_COLUMNS, Message, MessageStatus, ModelPricing, NotificationLevel, ResponseLatency,
-    TokenUsage, estimate_cost_for_model,
+    GenerationMeter, MAX_ARENA_COLUMNS, Message, MessageStatus, ModelPricing, NotificationLevel,
+    ResponseLatency, TokenUsage, estimate_cost_for_model,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -14,7 +14,7 @@ use shale_providers::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-use super::turns::resolve_partial_usage;
+use super::turns::{resolve_partial_usage, status_for_finish};
 use super::*;
 
 pub(super) struct ArenaRun {
@@ -84,6 +84,7 @@ impl Drop for ArenaColumnGuard {
                     latency: None,
                     cost_usd: None,
                     pricing: None,
+                    generation: GenerationMeter::default(),
                     status: MessageStatus::Error(STREAM_PANIC_ERROR.to_owned()),
                 };
                 finish_arena_column(&state, completion, &mut guard).await;
@@ -195,6 +196,7 @@ pub(super) async fn run_arena_column(
                 latency: None,
                 cost_usd: None,
                 pricing: None,
+                generation: GenerationMeter::default(),
                 status: MessageStatus::Cancelled,
             },
             &mut guard,
@@ -223,6 +225,7 @@ pub(super) async fn run_arena_column(
                     latency: None,
                     cost_usd: None,
                     pricing: None,
+                    generation: GenerationMeter::default(),
                     status,
                 },
                 &mut guard,
@@ -242,6 +245,7 @@ pub(super) async fn run_arena_column(
                 latency: None,
                 cost_usd: None,
                 pricing: None,
+                generation: GenerationMeter::default(),
                 status: MessageStatus::Cancelled,
             },
             &mut guard,
@@ -274,6 +278,7 @@ pub(super) async fn run_arena_column(
                     latency: None,
                     cost_usd: None,
                     pricing: None,
+                    generation: GenerationMeter::default(),
                     status: MessageStatus::Cancelled,
                 },
                 &mut guard,
@@ -296,6 +301,7 @@ pub(super) async fn run_arena_column(
                     latency: None,
                     cost_usd: None,
                     pricing: None,
+                    generation: GenerationMeter::default(),
                     status,
                 },
                 &mut guard,
@@ -319,7 +325,8 @@ pub(super) async fn run_arena_column(
     let mut final_usage = None;
     let mut final_latency = None;
     let mut final_cost = None;
-    let mut first_token_ms = None;
+    let mut finish_reason = None;
+    let mut generation = GenerationMeter::default();
 
     let status = loop {
         let item = tokio::select! {
@@ -328,12 +335,16 @@ pub(super) async fn run_arena_column(
             next_item = stream.next() => match next_item {
                 Some(item) => item,
                 None if cancel.is_cancelled() => break MessageStatus::Cancelled,
-                None => break MessageStatus::Complete,
+                None => break status_for_finish(finish_reason.as_ref()),
             },
         };
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
-                first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+                generation.record_delta(
+                    started.elapsed().as_millis() as u64,
+                    !delta.text.is_empty(),
+                    delta.reasoning.as_deref().is_some_and(|r| !r.is_empty()),
+                );
                 if let Ok(mut arenas) = state.active_arenas.lock()
                     && let Some(run) = arenas.get_mut(&session_id)
                 {
@@ -359,32 +370,41 @@ pub(super) async fn run_arena_column(
                 }
                 final_latency = Some(summary.latency);
                 final_cost = summary.cost_usd;
+                finish_reason = Some(summary.finish_reason);
             }
             Ok(
                 CoalescedEvent::ToolCall { .. }
                 | CoalescedEvent::WebCitation(_)
                 | CoalescedEvent::ReplayState { .. },
             ) => {}
-            // The summary's latency already accounts for it.
-            Ok(CoalescedEvent::OutputStarted) => {}
+            Ok(CoalescedEvent::OutputStarted) => {
+                generation.record_output_started(started.elapsed().as_millis() as u64);
+            }
             Err(ProviderError::Cancelled) => break MessageStatus::Cancelled,
             Err(_) if cancel.is_cancelled() => break MessageStatus::Cancelled,
             Err(err) => break MessageStatus::Error(err.to_string()),
         }
     };
+    let early_stop_notice = match &status {
+        MessageStatus::EndedEarly(reason) => {
+            Some(format!("{}: {}", target.model_id, reason.notice()))
+        }
+        _ => None,
+    };
 
     // A lane that failed before its first token has no latency worth showing.
     let failed_without_output =
-        matches!(status, MessageStatus::Error(_)) && first_token_ms.is_none();
+        matches!(status, MessageStatus::Error(_)) && generation.first_delta_ms().is_none();
+    // Without a summary from the stream, use what this loop observed.
     let latency = final_latency.or_else(|| {
         if failed_without_output {
             return None;
         }
         let total_ms = started.elapsed().as_millis() as u64;
-        Some(ResponseLatency::from_metrics(
-            first_token_ms.unwrap_or(total_ms),
+        Some(ResponseLatency::from_generation(
+            generation.first_delta_ms().unwrap_or(total_ms),
             total_ms,
-            final_usage.map_or(0, |u| u.output_tokens),
+            final_usage.and_then(|u| generation.sample(&u)),
         ))
     });
 
@@ -397,11 +417,20 @@ pub(super) async fn run_arena_column(
             latency,
             cost_usd: final_cost,
             pricing,
+            generation,
             status,
         },
         &mut guard,
     )
     .await;
+
+    if let Some(notice) = early_stop_notice {
+        state.notify(
+            NotificationLevel::Warning,
+            "Arena Reply Stopped Early",
+            notice,
+        );
+    }
 }
 
 struct ArenaColumnCompletion {
@@ -413,6 +442,8 @@ struct ArenaColumnCompletion {
     /// Discovered pricing for the column's model, if any. `None` falls back to
     /// the built-in price table.
     pricing: Option<ModelPricing>,
+    /// When output arrived, to time a reply whose tokens have to be estimated.
+    generation: GenerationMeter,
     status: MessageStatus,
 }
 
@@ -433,10 +464,10 @@ impl ArenaColumnCompletion {
                 self.usage = resolved;
                 // Both were derived from the usage that was just replaced.
                 self.cost_usd = None;
-                let output_tokens = resolved.map_or(0, |u| u.output_tokens);
+                let sample = resolved.and_then(|u| self.generation.sample_estimated(&u));
                 self.latency = self
                     .latency
-                    .map(|l| ResponseLatency::from_metrics(l.ttft_ms, l.total_ms, output_tokens));
+                    .map(|l| ResponseLatency::from_generation(l.ttft_ms, l.total_ms, sample));
             }
         }
         if self.cost_usd.is_none()
@@ -668,6 +699,9 @@ mod tests {
     }
 
     fn completion(session_id: ArenaSessionId, status: MessageStatus) -> ArenaColumnCompletion {
+        let mut generation = GenerationMeter::default();
+        generation.record_delta(100, false, true);
+        generation.record_delta(1_100, true, false);
         ArenaColumnCompletion {
             session_id,
             column_index: 1,
@@ -675,6 +709,7 @@ mod tests {
             latency: Some(ResponseLatency::from_metrics(100, 1_100, 0)),
             cost_usd: None,
             pricing: None,
+            generation,
             status,
         }
     }

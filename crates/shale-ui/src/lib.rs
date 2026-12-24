@@ -6,6 +6,7 @@
 extern crate gpui_kit as gpui;
 
 pub mod actions;
+mod distinct_names;
 pub mod local_models;
 pub mod menus;
 pub mod motion;
@@ -20,14 +21,15 @@ pub use state::{
     BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback, CoreEventEffect,
     DeleteTarget, FrameTimingTracker, InChatFindField, InChatFindMatch, KnowledgeCitation,
     KnowledgeFolder, MAX_CACHED_MESSAGE_CITATIONS, MIN_ARENA_COLUMNS, ModelPickerOption,
-    ModelPickerTarget, PendingDelete, PendingSend, PerfMetrics, ProviderPreset,
-    QuickAskModelOption, QuickAskState, SendMode, SettingsTab, ShaleUiState, SidebarDisplayRow,
-    SlashCommand, TOAST_ERROR_DURATION_MS, TOAST_INFO_DURATION_MS, TOAST_PROGRESS_DURATION_MS,
-    TOAST_WARNING_DURATION_MS, ToastMessage, benchmark_10k_state, compute_arena_badges,
-    default_toast_duration_ms, demo_math_mermaid_state, demo_showcase_state,
-    filtered_slash_commands, find_case_insensitive_ranges, format_branch_preview,
-    format_message_timestamp_in, format_message_timestamp_local, sanitized_export_filename,
-    short_preset_label, strip_markdown_plain, word_count,
+    ModelPickerTarget, PendingDelete, PendingSend, PendingSendDispatch, PerfMetrics,
+    ProviderPreset, QuickAskModelOption, QuickAskState, SendMode, SettingsTab, ShaleUiState,
+    SidebarDisplayRow, SlashCommand, SlashMenuItem, TOAST_ERROR_DURATION_MS,
+    TOAST_INFO_DURATION_MS, TOAST_PROGRESS_DURATION_MS, TOAST_WARNING_DURATION_MS, ToastMessage,
+    benchmark_10k_state, compute_arena_badges, default_toast_duration_ms, demo_math_mermaid_state,
+    demo_showcase_state, filtered_slash_commands, find_case_insensitive_ranges,
+    format_branch_preview, format_message_timestamp_in, format_message_timestamp_local,
+    next_create_conversation_request_id, sanitized_export_filename, short_preset_label,
+    strip_markdown_plain, word_count,
 };
 pub use theme::{
     SYSTEM_UI_FONT_FAMILY, ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, TintedRowColors,
@@ -41,5 +43,6 @@ pub use theme::{
     tabular_mono_features,
 };
 pub use views::overlays::parse_highlighted_snippet;
+pub use views::quick_ask::STANDALONE_QUICK_ASK_MIN_SIZE;
 pub use views::startup_error::{StartupErrorAction, StartupErrorView};
 pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView};

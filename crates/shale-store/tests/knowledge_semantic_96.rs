@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_store::{
-    KnowledgeEmbedder, KnowledgeRetrievalMode, MemorySecretStore, Store, cosine_similarity_f32_le,
-    encode_semantic_vector, normalize_f32_vector,
+    EmbedError, KnowledgeEmbedder, KnowledgeRetrievalMode, MemorySecretStore, Store,
+    cosine_similarity_f32_le, encode_semantic_vector, normalize_f32_vector,
 };
 use tempfile::TempDir;
 
@@ -91,9 +91,11 @@ impl KnowledgeEmbedder for ConceptEmbedder {
         &self.model
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         if self.fail.load(Ordering::SeqCst) {
-            return Err("simulated embedding server unreachable".into());
+            return Err(EmbedError::Unavailable(
+                "simulated embedding server unreachable".into(),
+            ));
         }
         Ok(texts.iter().map(|t| Self::embed_one(t)).collect())
     }
@@ -295,9 +297,9 @@ fn failing_embedder_trips_per_run_circuit_breaker_across_multiple_files() {
             "broken-embedder"
         }
 
-        fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Err("simulated timeout".into())
+            Err(EmbedError::Unavailable("simulated timeout".into()))
         }
     }
 
@@ -327,9 +329,11 @@ fn failing_embedder_trips_per_run_circuit_breaker_across_multiple_files() {
     assert_eq!(stats.files_indexed, 5);
     assert_eq!(
         embedder.calls.load(Ordering::SeqCst),
-        1,
-        "circuit breaker must stop calling failing embedder after the first error"
+        2,
+        "circuit breaker must stop after one failed batch and one failed probe"
     );
+    assert_eq!(stats.semantic_chunks_embedded, 0);
+    assert_eq!(stats.semantic_chunks_failed, 5);
 }
 
 #[test]
@@ -408,7 +412,7 @@ fn pure_semantic_threshold_rejects_below_and_accepts_above_cutoff() {
             "fixed-unit-2d"
         }
 
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
             Ok(texts.iter().map(|_| vec![1.0_f32, 0.0_f32]).collect())
         }
     }

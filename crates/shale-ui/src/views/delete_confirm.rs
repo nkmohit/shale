@@ -1,7 +1,7 @@
 //! Confirmation dialog shown before any destructive delete.
 //!
-//! Deletes are irreversible, so a delete button only records a [`PendingDelete`]. UI state
-//! changes and the matching [`AppCommand`] are deferred to
+//! Deletes are irreversible (`DELETE FROM ...` plus OS keychain removal), so a delete button only
+//! records a [`PendingDelete`]. UI state changes and the matching [`AppCommand`] are deferred to
 //! [`ShaleRootView::confirm_pending_delete`].
 
 use gpui_kit::TestSupportExt as _;
@@ -12,16 +12,89 @@ use gpui_kit::{
     ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Styled as _, Window, div, prelude::*, px,
 };
-use shale_core::AppCommand;
+use shale_core::{AppCommand, ConversationId};
 
 use crate::local_models::delete_question;
 use crate::state::{DeleteTarget, PendingDelete};
 use crate::theme::{ShalePalette, popover_shadow};
 use crate::views::ShaleRootView;
 
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
 /// Returns the dialog title, consequence text, and confirm button label for `pending`.
 fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) {
+    let name = &pending.name;
     match &pending.target {
+        DeleteTarget::Conversation {
+            message_count,
+            branch_count,
+            ..
+        } => {
+            let messages = count_label(*message_count, "message", "messages");
+            // The branch count of a thread that is not open arrives asynchronously from the engine.
+            let contents = match branch_count {
+                Some(branches) if *branches > 0 => {
+                    format!(
+                        "{messages} across {}",
+                        count_label(*branches, "branch", "branches")
+                    )
+                }
+                _ => messages,
+            };
+            (
+                "Delete conversation?",
+                format!(
+                    "“{name}” ({contents}) will be permanently deleted. This cannot be undone."
+                ),
+                "Delete",
+            )
+        }
+        DeleteTarget::ApiKey { .. } | DeleteTarget::WebSearchKey { .. } => (
+            "Delete API key?",
+            format!(
+                "The API key for “{name}” will be removed from the OS keychain. This cannot be undone."
+            ),
+            "Delete key",
+        ),
+        DeleteTarget::ProviderConfig { .. } => (
+            "Remove provider?",
+            format!(
+                "The configuration for “{name}” will be removed. A saved API key stays in the OS \
+                 keychain; clear the key first to remove it too."
+            ),
+            "Remove",
+        ),
+        DeleteTarget::Preset { .. } => (
+            "Delete preset?",
+            format!("The preset “{name}” will be permanently deleted. This cannot be undone."),
+            "Delete",
+        ),
+        DeleteTarget::PromptTemplate { .. } => (
+            "Delete prompt template?",
+            format!(
+                "The prompt template “{name}” will be permanently deleted. This cannot be undone."
+            ),
+            "Delete",
+        ),
+        DeleteTarget::KnowledgeFolder { .. } => (
+            "Remove knowledge folder?",
+            format!(
+                "“{name}” and its search index will be removed from Shale. The files on disk are \
+                 not changed."
+            ),
+            "Remove",
+        ),
+        DeleteTarget::McpServer { .. } => (
+            "Delete MCP server?",
+            format!(
+                "“{name}” will be deleted. Its stored environment and header secrets will be \
+                 removed from the OS keychain, and its always-allow tool approvals will be \
+                 cleared. This cannot be undone."
+            ),
+            "Delete",
+        ),
         DeleteTarget::LocalModel {
             model, base_url, ..
         } => ("Delete model?", delete_question(model, base_url), "Delete"),
@@ -47,6 +120,48 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Opens the confirmation dialog for a sidebar thread, including its message and branch count.
+    pub(crate) fn request_delete_conversation(
+        &mut self,
+        conversation_id: ConversationId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = self
+            .state
+            .conversations
+            .iter()
+            .find(|c| c.id == conversation_id);
+        let open_tree = self
+            .state
+            .active_tree
+            .as_ref()
+            .filter(|t| t.conversation().id == conversation_id);
+        let name = summary
+            .map(|c| c.title.clone())
+            .or_else(|| open_tree.map(|t| t.conversation().title.clone()))
+            .unwrap_or_default();
+        // The open tree is fresher than the sidebar summary while a turn is in flight.
+        let message_count = open_tree
+            .map(|t| t.len())
+            .or_else(|| summary.map(|c| c.message_count))
+            .unwrap_or(0);
+        let branch_count = open_tree.map(|t| t.branch_count());
+        if branch_count.is_none() {
+            self.emit_command(AppCommand::CountConversationBranches { conversation_id });
+        }
+        self.request_delete(
+            DeleteTarget::Conversation {
+                conversation_id,
+                message_count,
+                branch_count,
+            },
+            name,
+            window,
+            cx,
+        );
+    }
+
     /// Closes the confirmation dialog without deleting anything and restores focus.
     pub(crate) fn cancel_pending_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.pending_delete = None;
@@ -67,6 +182,57 @@ impl ShaleRootView {
         self.focus_handle.focus(window, cx);
 
         match pending.target {
+            DeleteTarget::Conversation {
+                conversation_id, ..
+            } => self.delete_conversation(conversation_id, window, cx),
+            DeleteTarget::ApiKey {
+                provider_id,
+                provider,
+                account,
+            } => {
+                // The keychain can refuse, so the card shows the key until the engine reports the
+                // result.
+                self.emit_command(AppCommand::DeleteApiKey {
+                    provider_id: Some(provider_id),
+                    provider,
+                    account,
+                });
+            }
+            DeleteTarget::WebSearchKey { backend } => {
+                self.emit_command(AppCommand::DeleteWebSearchKey { backend });
+            }
+            DeleteTarget::ProviderConfig { provider_id } => {
+                self.state.providers.retain(|c| c.id != provider_id);
+                self.sync_provider_url_widgets(window, cx);
+                self.emit_command(AppCommand::DeleteProviderConfig { provider_id });
+            }
+            DeleteTarget::Preset { preset_id } => {
+                self.state.presets.retain(|pr| pr.id != preset_id);
+                if self.state.active_preset_id == Some(preset_id) {
+                    self.state.active_preset_id = self.state.presets.first().map(|pr| pr.id);
+                }
+                if self.editing_preset_id == Some(preset_id) {
+                    self.editing_preset_id = None;
+                }
+                self.emit_command(AppCommand::DeletePreset { preset_id });
+            }
+            DeleteTarget::PromptTemplate {
+                template_id,
+                command,
+            } => {
+                self.state.prompt_library.remove(&command);
+                if self.editing_prompt_id.as_deref() == Some(template_id.as_str()) {
+                    self.reset_prompt_editor(window, cx);
+                }
+                self.emit_command(AppCommand::DeletePromptTemplate { command });
+            }
+            DeleteTarget::KnowledgeFolder { folder_id } => {
+                self.state.knowledge_folders.retain(|f| f.id != folder_id);
+                self.emit_command(AppCommand::RemoveKnowledgeFolder { folder_id });
+            }
+            DeleteTarget::McpServer { server_id } => {
+                self.delete_mcp_server(&server_id, window, cx);
+            }
             DeleteTarget::LocalModel {
                 provider_id,
                 base_url,
@@ -80,6 +246,29 @@ impl ShaleRootView {
             }
         }
         cx.notify();
+    }
+
+    fn delete_conversation(
+        &mut self,
+        conversation_id: ConversationId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.conversations.retain(|c| c.id != conversation_id);
+        self.state.bump_sidebar_generation();
+        if self
+            .state
+            .active_tree
+            .as_ref()
+            .is_some_and(|t| t.conversation().id == conversation_id)
+        {
+            self.state.active_tree = None;
+            self.state.invalidate_active_path_cache();
+            self.cancel_edit_and_branch(window, cx);
+            self.scroller.update(cx, |s, cx| s.reset(0, cx));
+        }
+        self.state.active_thread_menu_id = None;
+        self.emit_command(AppCommand::DeleteConversation { conversation_id });
     }
 
     pub(crate) fn render_delete_confirm(

@@ -567,3 +567,50 @@ fn sanitize_openapi_schema_handles_500_deep_nested_schemas_without_stack_overflo
         .join()
         .expect("500-deep schema test must not overflow stack");
 }
+
+/// Provider clients accept a proxy given by a name on loopback, while a target
+/// on loopback stays refused (review of #729).
+#[tokio::test]
+async fn proxy_configured_by_name_may_be_on_loopback_but_the_target_may_not() {
+    struct NamedProxyResolver(IpAddr);
+    impl Resolve for NamedProxyResolver {
+        fn resolve(&self, name: Name) -> Resolving {
+            let ip = if name.as_str() == "localhost" {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                self.0
+            };
+            Box::pin(async move { Ok(Box::new(std::iter::once(SocketAddr::new(ip, 0))) as Addrs) })
+        }
+    }
+
+    for (target, reaches_proxy) in [("93.184.216.34", true), ("127.0.0.1", false)] {
+        let (port, accepts, canary) = spawn_connection_canary().await;
+        let provider = OpenAiProvider::new_with_resolver_and_proxy(
+            &cfg(ProviderKind::OpenAi, "https://api.example.com/v1"),
+            Some(SecretKey::new("sk-named-proxy")),
+            Arc::new(NamedProxyResolver(target.parse().expect("target IP"))),
+            &format!("http://localhost:{port}"),
+        )
+        .expect("construct proxied OpenAI provider");
+        let err = provider
+            .stream_chat(
+                ChatRequest::new(
+                    "gpt-4.1",
+                    vec![Message::user(ConversationId::new(), None, "hi")],
+                    ModelParams::default(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("fake proxy does not complete the HTTPS tunnel"));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst) > 0,
+            reaches_proxy,
+            "{target}: {err:?}"
+        );
+        canary.abort();
+    }
+}

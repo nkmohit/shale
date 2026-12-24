@@ -204,6 +204,7 @@ fn the_question_closes_when_another_window_changes_the_address(cx: &mut TestAppC
             providers: vec![card],
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
+            session_only_provider_ids: Vec::new(),
         }
     };
     let is_asking = |cx: &mut TestAppContext| {
@@ -396,7 +397,7 @@ fn model_picker_follows_the_installed_models() {
         provider_kind: ProviderKind::Ollama,
         context_window: 8_192,
         max_output_tokens: 0,
-        supports_vision: false,
+        supports_vision: None,
         supports_tools: false,
         supports_reasoning: false,
         pricing: None,

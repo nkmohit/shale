@@ -16,6 +16,10 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 | **LM Studio** (`lm_studio`) | `http://localhost:1234/v1` | None (optional) | — | `provider:lm_studio` | `GET /v1/models` (auto-detect `:1234`) |
 | **OpenAI-Compatible** (`open_ai_compatible`) | User-configured (or [Built-In Preset](#built-in-provider-presets)) | `Authorization: Bearer <key>` (if set) | Preset `api_key_env_hint` | `provider:openai_compatible` (or `provider:<preset>`) | `GET {base}/models` |
 
+### Image Input
+
+Shale holds back images only from models that are known to be text-only. It asks, in this order: the provider's model list from this session, what the same provider reported before the last restart, and a built-in list of well-known model names. If none of them knows the model, the images are sent and any error from the provider is shown.
+
 ---
 
 ## Cloud Providers
@@ -26,6 +30,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 - **Endpoints**: Streams `POST {base}/chat/completions` with `stream_options: { "include_usage": true }`. Refreshes models via `GET {base}/models` (filtering out embedding, audio, image-generation, moderation, and legacy instruct IDs).
 - **Reasoning models (`o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`)**: Shale automatically switches `max_tokens` → `max_completion_tokens`, omits unsupported `temperature`/`top_p` parameters, and maps Inspector **Reasoning effort** (`low` / `medium` / `high`) to `reasoning_effort`.
 - **Cached token accounting**: `prompt_tokens_details.cached_tokens` is billed at the discounted cached rate in `ModelPricing::estimate_cost_usd`.
+- **Reasoning token accounting**: OpenAI and OpenRouter include reasoning tokens in `completion_tokens`, xAI reports them separately. When `total_tokens` shows that they are separate, Shale adds them to the output tokens, so they are billed once on every server.
 
 ### Anthropic
 
@@ -59,7 +64,8 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 - **Configuration**: Open **Settings → Providers → OpenRouter** and add your key, or set `OPENROUTER_API_KEY`.
 - **Model & Pricing Sync**: Fetches the full catalog from `GET https://openrouter.ai/api/v1/models` off the UI thread, converting OpenRouter's per-token USD strings into Shale's per-million `ModelPricing`.
-- **Cost tracking**: Costs are estimated from the token counts the API reports. For chat replies, the cost shown on a message, the session cost in the inspector, **Usage & Cost**, and the monthly budget use Shale's built-in price table (`default_model_pricing`), not the synced OpenRouter prices. A model missing from that table shows no cost on its messages and adds $0 to the totals and the budget, and a listed model can differ from OpenRouter's current price ([#517](https://github.com/nkmohit/shale/issues/517)). Arena columns are the exception: they use the synced price when there is one, and that amount also counts in **Usage & Cost** and the budget. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
+- **Cost tracking**: Costs are estimated from the token counts the API reports. For chat replies, the cost shown on a message, the session cost in the inspector, **Usage & Cost**, and the monthly budget use Shale's built-in price table (`default_model_pricing`), not the synced OpenRouter prices. A model missing from that table shows no cost on its messages and adds $0 to the totals and the budget, and a listed model can differ from OpenRouter's current price ([#517](https://github.com/nkmohit/shale/issues/517)). Arena columns, Quick Ask, automatic titles and compaction are the exceptions: they use the synced price when there is one, and that amount counts in **Usage & Cost** and the budget. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
+- **Prompt-length tiers**: `pricing.overrides` entries whose only condition is `min_prompt_tokens` become `ModelPricing::long_context`, which Arena columns, Quick Ask, titles and compaction use. Chat replies through OpenRouter, like those of every other provider, take the tier from the built-in table (GPT-6 and GPT-5.4 to 5.6 above 272K prompt tokens, Claude Haiku 5.5 above 100K, Gemini 3.1 Pro above 200K, Grok 4.x from 200K).
 - **Keep-Alives & Attribution**: Gracefully ignores `: OPENROUTER PROCESSING` SSE comments and sends `HTTP-Referer: https://github.com/nkmohit/shale` and `X-Title: Shale`.
 
 ---
@@ -91,6 +97,18 @@ A `provider_docs_sync` test compares the preset and discovery tables on this pag
 | **Nebius AI** (`nebius`) | `https://api.studio.nebius.com/v1` | `provider:nebius` | `NEBIUS_API_KEY` |
 | **SiliconFlow** (`siliconflow`) | `https://api.siliconflow.cn/v1` | `provider:siliconflow` | `SILICONFLOW_API_KEY` |
 | **Novita AI** (`novita`) | `https://api.novita.ai/v3/openai` | `provider:novita` | `NOVITA_API_KEY` |
+
+### Verified Starter Models
+
+| Preset | Starter models (the first one is the default) |
+| --- | --- |
+| Groq | `openai/gpt-oss-120b`, `openai/gpt-oss-20b` |
+| DeepSeek | `deepseek-flash`, `deepseek-v4-pro` |
+| Together AI | `moonshotai/Kimi-K3.1-Pro`, `zai-org/GLM-5.3`, `deepseek-ai/DeepSeek-V4.1-Flash-1017`, `Qwen/Qwen3.5-9B` |
+| Mistral | `mistral-large-latest`, `mistral-small-latest` |
+| Cerebras | `gpt-oss-120b`, `qwen-3.8-27b` |
+
+These models, limits and prices were checked on each provider's official pages on 2026-12-23. DeepSeek charges half price outside its peak hours (01:00 to 04:00 and 06:00 to 10:00 UTC on weekdays); Shale estimates cost at the peak rate. Installing a preset again refreshes its list but never changes a model you already chose.
 
 ### Gateway Presets
 
@@ -254,12 +272,13 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 Shale separates provider metadata from secrets at the type-system level:
 
 1. **Zero plaintext persistence**: `ProviderConfig` contains only `id`, `kind`, `display_name`, `base_url`, `enabled`, and `keychain_account` (e.g., `"provider:anthropic"`, `"provider:groq"`). Raw keys are never written to SQLite, FTS5, settings files, or conversation exports.
-2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"` (`keyring` v3 with `apple-native`, `windows-native`, `async-secret-service`, `async-io`, and `crypto-rust`):
-   - **macOS**: macOS Keychain
-   - **Windows**: Windows Credential Manager. One credential holds at most 1,280 UTF-16 units, so a longer secret is split: the account entry holds a manifest, and the parts are in `<account>#shale-split-<slot>-<index>` entries. Deleting the secret in Shale removes all of them, also if some parts were already removed by hand.
-   - **Linux**: D-Bus Secret Service (GNOME Keyring or KWallet). A Secret Service daemon must be running on the session bus.
+2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"`:
+   - **macOS**: macOS Keychain (`keyring` v3 `apple-native`)
+   - **Windows**: Windows Credential Manager (`keyring` v3 `windows-native`). One credential holds at most 1,280 UTF-16 units, so a longer secret is split: the account entry holds a manifest, and the parts are in `<account>#shale-split-<slot>-<index>` entries. Deleting the secret in Shale removes all of them, also if some parts were already removed by hand.
+   - **Linux**: D-Bus Secret Service via `oo7` (GNOME Keyring or KWallet). A Secret Service daemon must be running on the session bus.
    - **Headless / no Secret Service / tests**: `MemorySecretStore` (volatile in-memory). Keys are never written to disk and are discarded when the process exits.
    - **Slow or locked keychain**: Shale waits 3 seconds for the keychain at startup, then uses session-only memory so the app stays usable. If the keychain answers later (for example after you unlock it), Shale switches to it, saves the keys entered in the meantime (they replace what is stored there), applies the removals, and reloads provider and MCP credentials. It lists any change the keychain rejects. To retry a rejected key, press **Save** on that provider or MCP server again; a secret field can stay blank. A secret whose removal was rejected stays in the keychain under service `shale` and the listed account name, where you can delete it with your system's keychain app.
+   - **Linux without a default keyring**: Saving a new key asks the Secret Service to create a default keyring. If you cancel that prompt, or the service cannot show it, Shale keeps the key in memory for this session only and says so. Keys that are already stored are not affected. The provider card then shows "Session only". Press **Save** again to get the prompt back. If you save or remove another secret in Shale later and there is an unlocked default keyring by then, Shale also stores the keys you declined before, unless the keyring already has a newer key for the same provider. If you cancel the prompt to unlock an existing keyring, Shale reports an error and changes nothing.
 3. **Hardened in-memory representation (`SecretKey`)**:
    - `Debug` and `Display` always output `"[REDACTED]"`.
    - `Serialize` and `Deserialize` are intentionally not implemented.

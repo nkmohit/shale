@@ -449,3 +449,139 @@ async fn openai_list_models_excludes_responses_only_models() {
         ]
     );
 }
+
+/// Streams one answer that ends with `usage` and returns what the decoder reports.
+async fn decoded_usage(
+    kind: ProviderKind,
+    model: &str,
+    usage: Value,
+) -> shale_core::provider::TokenUsage {
+    let sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+        json!({"choices": [], "usage": usage}),
+    );
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let sse = sse.clone();
+            async move { sse_response(vec![Bytes::from(sse)]) }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(kind, format!("{base}/v1")),
+        Some(SecretKey::new("sk-usage-test")),
+    )
+    .expect("build");
+    let mut stream = provider
+        .stream_chat(
+            ChatRequest::new(model, vec![sample_user_msg("hi")], ModelParams::default()),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("stream_chat");
+    let mut reported = None;
+    while let Some(part) = stream.next().await {
+        if let StreamPart::Usage(usage) = part.expect("stream part") {
+            reported = Some(usage);
+        }
+    }
+    reported.expect("usage reported")
+}
+
+#[tokio::test]
+async fn reasoning_tokens_are_billed_once_whether_or_not_completion_tokens_include_them() {
+    // The sample answer of xAI's Chat Completions reference: 32 + 9 + 94 = 135.
+    let xai = decoded_usage(
+        ProviderKind::OpenAiCompatible,
+        "grok-4.7",
+        json!({
+            "prompt_tokens": 32,
+            "completion_tokens": 9,
+            "total_tokens": 135,
+            "prompt_tokens_details": {"cached_tokens": 6},
+            "completion_tokens_details": {"reasoning_tokens": 94}
+        }),
+    )
+    .await;
+    assert_eq!(xai.input_tokens, 32);
+    assert_eq!(xai.output_tokens, 103);
+    assert_eq!(xai.reasoning_tokens, 94);
+    let cost = shale_core::provider::estimate_cost_for_model(
+        ProviderKind::OpenAiCompatible,
+        "grok-4.7",
+        &xai,
+    )
+    .expect("grok-4.7 is priced");
+    assert!((cost - 0.000_673).abs() < 1e-12, "got {cost}");
+
+    // Every other server includes reasoning in `completion_tokens`, also for Grok through
+    // OpenRouter. Without a total there is no evidence of separate counting.
+    for (kind, model, total) in [
+        (ProviderKind::OpenAi, "gpt-6.2-sol", Some(135)),
+        (ProviderKind::OpenRouter, "x-ai/grok-4.7", Some(135)),
+        (
+            ProviderKind::OpenAiCompatible,
+            "deepseek-reasoner",
+            Some(135),
+        ),
+        (ProviderKind::OpenAiCompatible, "deepseek-reasoner", None),
+    ] {
+        let mut usage = json!({
+            "prompt_tokens": 32,
+            "completion_tokens": 103,
+            "completion_tokens_details": {"reasoning_tokens": 94}
+        });
+        if let Some(total) = total {
+            usage["total_tokens"] = json!(total);
+        }
+        let decoded = decoded_usage(kind, model, usage).await;
+        assert_eq!(decoded.output_tokens, 103, "{model}, total {total:?}");
+        assert_eq!(decoded.reasoning_tokens, 94, "{model}, total {total:?}");
+    }
+}
+
+/// xAI reports reasoning beside `completion_tokens`. The numbers are from its API reference.
+#[tokio::test]
+async fn reasoning_reported_beside_the_completion_counts_as_output() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let raw_sse = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":9,\"total_tokens\":151,\"prompt_tokens_details\":{\"cached_tokens\":8},\"completion_tokens_details\":{\"reasoning_tokens\":110}}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            ([("content-type", "text/event-stream")], raw_sse)
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/v1")),
+        Some(SecretKey::new("sk-test-openai-key")),
+    )
+    .expect("build openai");
+
+    let req = ChatRequest::new(
+        "grok-4",
+        vec![sample_user_msg("Hi")],
+        ModelParams::default(),
+    );
+    let mut stream = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("stream_chat");
+    let mut usage = None;
+    while let Some(item) = stream.next().await {
+        if let StreamPart::Usage(u) = item.expect("stream part") {
+            usage = Some(u);
+        }
+    }
+    let usage = usage.expect("usage present");
+    assert_eq!((usage.input_tokens, usage.cached_tokens), (32, 8));
+    assert_eq!((usage.output_tokens, usage.reasoning_tokens), (119, 110));
+    assert_eq!(usage.visible_output_tokens(), 9);
+    assert_eq!(usage.total_tokens(), 151);
+}

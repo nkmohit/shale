@@ -19,12 +19,14 @@ use std::time::Duration;
 use encoding_rs::{Decoder, Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use futures::StreamExt as _;
 use reqwest::header::{CONTENT_TYPE, LOCATION};
+use shale_net::{
+    DnsPolicy, authority_has_at, has_control_chars, is_blocked_host, is_loopback_host_name,
+};
 use url::{Host, Url};
 
 use crate::html_text::HtmlTextExtractor;
 use crate::http::{
-    CONNECT_TIMEOUT, DnsPolicy, HardenedClient, HttpSendError, ProxyMode, build_hardened_client,
-    is_blocked_host,
+    CONNECT_TIMEOUT, HardenedClient, HttpSendError, ProxyMode, build_hardened_client,
 };
 
 /// Maximum extracted text kept for an `@url` context attachment (512 KiB).
@@ -81,14 +83,11 @@ pub fn validate_context_url(raw: &str) -> Result<Url, String> {
     if trimmed.is_empty() {
         return Err("URL must not be empty".into());
     }
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if has_control_chars(trimmed) {
         return Err("URL contains invalid control characters".into());
     }
-    if let Some((_, rest)) = trimmed.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        if authority.contains('@') {
-            return Err("URLs with embedded credentials (user:pass@) are not allowed".into());
-        }
+    if authority_has_at(trimmed) {
+        return Err("URLs with embedded credentials (user:pass@) are not allowed".into());
     }
 
     let parsed = Url::parse(trimmed).map_err(|err| format!("Invalid URL: {err}"))?;
@@ -134,8 +133,7 @@ pub fn validate_context_url(raw: &str) -> Result<Url, String> {
             let lower = domain.trim_end_matches('.').to_ascii_lowercase();
             if lower.is_empty()
                 || !lower.contains('.')
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
+                || is_loopback_host_name(&lower)
                 || lower.ends_with(".local")
                 || lower.ends_with(".lan")
                 || lower.ends_with(".internal")
