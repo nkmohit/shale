@@ -930,6 +930,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn quitting_does_not_save_the_beginning_of_an_invalid_token_limit() -> anyhow::Result<()> {
+        let mut app = QuittingApp::new()?;
+        let window = app.open_window();
+        let view = window.1.upgrade().expect("view is alive");
+        app.cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.state_mut().model_params.max_tokens = Some(8192);
+            });
+        });
+        drop(view);
+        for text in ["1", "16", "16,"] {
+            app.type_max_tokens(&window, text);
+        }
+        assert_eq!(app.sent_changes(), 0, "the edit must still be waiting");
+
+        app.cx.quit();
+
+        assert_eq!(app.stored_after()?.model_params.max_tokens, Some(8192));
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn termination_signal_saves_text_typed_just_before() -> anyhow::Result<()> {

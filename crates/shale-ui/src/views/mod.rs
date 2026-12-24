@@ -237,6 +237,9 @@ pub struct ShaleRootView {
     toast_timer_task: Option<Task<()>>,
     /// Sends edited preferences after a pause in typing; replaced by each further edit.
     preference_save_task: Option<Task<()>>,
+    /// Stored token limit from before the Max tokens edit in progress, from its first valid
+    /// change until the text becomes invalid or the edit ends.
+    max_tokens_before_edit: Option<Option<u32>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -772,21 +775,32 @@ impl ShaleRootView {
         ));
 
         // Max tokens sync & persistence. An empty field means "not set"; anything that is not
-        // a positive number is left alone while typing and rejected when the edit ends.
+        // a positive number is left alone while typing and rejected when the edit ends. Each
+        // valid step is queued, so "16" would stay behind when "16,000" is typed. As soon as
+        // the text is invalid, the value from before the edit is therefore queued again.
         subscriptions.push(cx.subscribe_in(
             &max_tokens_input,
             window,
             |this, input, event: &InputEvent, window, cx| {
                 let parsed = parse_max_tokens(&input.read(cx).value());
-                if let Some(limit) = parsed
-                    && this.state.model_params.max_tokens != limit
-                {
+                let current = this.state.model_params.max_tokens;
+                let limit = match parsed {
+                    Some(limit) => {
+                        if limit != current {
+                            this.max_tokens_before_edit.get_or_insert(current);
+                        }
+                        limit
+                    }
+                    None => this.max_tokens_before_edit.take().unwrap_or(current),
+                };
+                if limit != current {
                     this.change_preference_after_pause(
                         shale_core::PreferenceChange::MaxTokens(limit),
                         cx,
                     );
                 }
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.max_tokens_before_edit = None;
                     if parsed.is_none() {
                         this.warn_invalid_max_tokens(cx);
                         let stored = this.max_tokens_text();
@@ -1074,6 +1088,7 @@ impl ShaleRootView {
             frame_sampler_generation: 0,
             toast_timer_task: None,
             preference_save_task: None,
+            max_tokens_before_edit: None,
             _subscriptions: subscriptions,
         };
         view.sync_frame_sampler(window, cx);
@@ -1906,6 +1921,8 @@ impl ShaleRootView {
         let max_tokens_unfinished =
             shown_max_tokens.is_none() && max_tokens_input.focus_handle(cx).is_focused(window);
         if shown_max_tokens != Some(self.state.model_params.max_tokens) && !max_tokens_unfinished {
+            // The value came from elsewhere and replaces the text, which ends the edit.
+            self.max_tokens_before_edit = None;
             let max_tokens = self.max_tokens_text();
             self.max_tokens_input
                 .update(cx, |input, cx| input.set_value(max_tokens, window, cx));

@@ -1013,6 +1013,67 @@ fn unset_max_tokens_and_top_p_are_shown_as_unset_and_can_be_cleared_574(cx: &mut
     );
 }
 
+/// The beginning of "16,000" is a valid number, but it must not stay behind as the limit.
+#[gpui_kit::test]
+fn invalid_max_tokens_typed_key_by_key_bring_the_stored_value_back_574(cx: &mut TestAppContext) {
+    let limit = |limit| PreferenceChange::MaxTokens(Some(limit));
+    for (steps, pause_after, sent) in [
+        (&["1", "16", "16,", "16,000"][..], None, vec![limit(8192)]),
+        (&["4", "4k"][..], None, vec![limit(8192)]),
+        (&["1", "1.", "1.5"][..], None, vec![limit(8192)]),
+        // The pause saves 16 before the text becomes invalid.
+        (
+            &["1", "16", "16,", "16,000"][..],
+            Some("16"),
+            vec![limit(16), limit(8192)],
+        ),
+        // Going on from invalid to valid text is an ordinary edit.
+        (&["16", "16,", "16", "160"][..], None, vec![limit(160)]),
+    ] {
+        let mut state = inspector_state();
+        state.model_params.max_tokens = Some(8192);
+        let (handle, view, commands) = mount_window(cx, state);
+        let input = cx.read(|cx| view.read(cx).max_tokens_input().clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            input.update(cx, |s, cx| s.focus(window, cx));
+        })
+        .unwrap();
+        // Input events reach the view between window updates.
+        for &text in steps {
+            cx.update_window(handle.into(), |_, window, cx| {
+                input.update(cx, |s, cx| s.replace_all(text, window, cx));
+                window.render_frame(cx);
+            })
+            .unwrap();
+            if pause_after == Some(text) {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+            }
+        }
+        cx.update_window(handle.into(), |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        let PreferenceChange::MaxTokens(expected) = sent.last().unwrap() else {
+            unreachable!("only token limits are listed");
+        };
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).state().model_params.max_tokens,
+                *expected,
+                "typed {steps:?}"
+            );
+            assert_eq!(
+                input.read(cx).value().as_ref(),
+                expected.unwrap().to_string(),
+                "typed {steps:?}"
+            );
+        });
+        assert_eq!(preference_changes(&commands), sent, "typed {steps:?}");
+    }
+}
+
 #[gpui_kit::test]
 fn message_timestamps_switch_is_saved_575(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
