@@ -14,6 +14,7 @@ use shale_core::{
     WEB_SEARCH_TOOL, WebSearchBackend, late_keychain_note,
 };
 
+use crate::state::DeleteTarget;
 use crate::theme::{ShaleFocusRingExt as _, ShalePalette, text_tooltip};
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -292,10 +293,13 @@ impl ShaleRootView {
                                 .small()
                                 .label("Clear key")
                                 .disabled(!has_key)
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.emit_command(AppCommand::DeleteWebSearchKey {
-                                        backend: selected,
-                                    });
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.request_delete(
+                                        DeleteTarget::WebSearchKey { backend: selected },
+                                        selected.label(),
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         )
                     }),

@@ -1056,6 +1056,21 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click("settings-web-search-save-btn", cx);
         assert_eq!(key_input.read(cx).value().as_ref(), "");
+
+        // Clearing the key asks first, like every other delete.
+        let cleared = || {
+            let commands = commands.lock().unwrap();
+            commands
+                .iter()
+                .filter(|c| matches!(c, AppCommand::DeleteWebSearchKey { backend } if *backend == brave))
+                .count()
+        };
+        window.click("settings-web-search-clear-key-btn", cx);
+        let message = window.find("delete-confirm-message").label().unwrap_or_default().to_string();
+        assert!(message.contains("Brave"), "{message}");
+        assert_eq!(cleared(), 0);
+        window.click("delete-confirm-accept", cx);
+        assert_eq!(cleared(), 1);
     })
     .unwrap();
 
