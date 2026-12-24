@@ -1768,9 +1768,11 @@ mod tests {
         assert_eq!(contents.len(), 3);
         let parts = contents[2]["parts"].as_array().expect("user parts");
         assert_eq!(parts.len(), 3);
-        assert_eq!(
-            parts[0]["functionResponse"]["response"]["output"],
-            "native output"
+        let output = &parts[0]["functionResponse"]["response"]["output"];
+        assert!(
+            output
+                .as_str()
+                .is_some_and(|text| text.contains("\nnative output\n</untrusted_text>"))
         );
         assert!(
             parts[1]["text"]

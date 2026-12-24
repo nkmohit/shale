@@ -167,11 +167,13 @@ async fn only_the_origin_gets_reasoning_back_and_an_imported_chat_has_none() {
         other_computer
             .import_auto(file.to_string().as_bytes(), ImportOptions::default())
             .expect("import");
-        let imported = other_computer.get_message(reply).expect("imported reply");
+        let imported = other_computer
+            .get_message(reply.to_foreign())
+            .expect("imported reply");
         assert_eq!(imported.reasoning.as_deref(), Some(THOUGHT));
         assert!(imported.tool_calls[0].provider_state.is_some());
         assert_eq!(imported.reasoning_origin, None);
-        let body = request_body(&listener, &card, model, &other_computer, id).await;
+        let body = request_body(&listener, &card, model, &other_computer, id.to_foreign()).await;
         assert!(!body.contains(THOUGHT), "{kind:?}, imported: {body}");
     }
 }

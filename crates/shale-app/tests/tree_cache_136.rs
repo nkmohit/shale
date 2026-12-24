@@ -696,7 +696,7 @@ async fn tree_cache_invalidation_on_delete_folder_delete_and_import() {
     // A newer export of the same conversation adds its new turn, names the
     // conversation in the summary, and must not leave the old tree in the cache.
     let mut follow_up = Message::user(
-        imported_id,
+        import_tree.conversation().id,
         import_tree.conversation().active_leaf,
         "Asked on another machine",
     );

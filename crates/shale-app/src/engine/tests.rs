@@ -4167,7 +4167,9 @@ async fn deleted_chat_imported_again_opens_and_ignores_late_writes_of_the_old_on
         );
     }
 
-    handle_select_conversation(&state, conversation_id, state.current_selection(None)).await;
+    // The copy has the same IDs, marked as imported.
+    let reply_id = reply_id.to_foreign();
+    handle_select_conversation(&state, conversation_id.to_foreign(), 0).await;
     let Ok(CoreEvent::ConversationLoaded { tree }) = event_rx.try_recv() else {
         panic!("the imported chat must open");
     };
@@ -4214,29 +4216,31 @@ async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() 
     state.store.save_tree(&tree).expect("save");
 
     let title_request = capture_next_chat_request(&state).await;
-    let start_title_task = || {
+    let start_title_task = |id: ConversationId, prompt: &Message, answer: &Message| {
         maybe_spawn_background_auto_title(
             Arc::clone(&state),
-            conversation_id,
+            id,
             None,
             ProviderKind::OpenAiCompatible,
             "mock-model".into(),
-            (&prompt, &answer),
+            (prompt, answer),
             LocalRuntime::default(),
         );
     };
-    start_title_task();
+    start_title_task(conversation_id, &prompt, &answer);
     handle_delete_conversation(&state, conversation_id).await;
     import_exported_tree(&state, &tree).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!title_request.is_finished(), "the old task must give up");
 
     // The imported chat gets a title like any other chat.
-    start_title_task();
+    let imported_id = conversation_id.to_foreign();
+    let stored = |id: MessageId| state.store.get_message(id.to_foreign()).expect("copy");
+    start_title_task(imported_id, &stored(prompt.id), &stored(answer.id));
     tokio::time::timeout(Duration::from_secs(10), async {
         while state
             .store
-            .get_conversation(conversation_id)
+            .get_conversation(imported_id)
             .expect("imported chat")
             .title
             == "New Chat"

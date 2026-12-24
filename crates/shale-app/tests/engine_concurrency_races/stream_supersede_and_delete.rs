@@ -603,16 +603,17 @@ async fn deleted_chat_opens_in_every_window_after_it_is_imported_again() {
         window.open(&handle, conversation_id).await;
     }
 
-    let is_listed = move |s: &ShaleUiState| s.conversations.iter().any(|c| c.id == conversation_id);
-    // Twice, because the second deletion must work like the first.
-    for _ in 0..2 {
+    let is_listed = |s: &ShaleUiState, id| s.conversations.iter().any(|c| c.id == id);
+    // The import marks the IDs of its copy, so the second deletion is one of an imported chat.
+    let imported_id = conversation_id.to_foreign();
+    for conversation_id in [conversation_id, imported_id] {
         handle
             .send(AppCommand::DeleteConversation { conversation_id })
             .expect("send DeleteConversation");
         for window in &mut windows {
             window
                 .wait_until("chat disappears", |s| {
-                    s.active_tree.is_none() && !is_listed(s)
+                    s.active_tree.is_none() && !is_listed(s, conversation_id)
                 })
                 .await;
         }
@@ -631,15 +632,17 @@ async fn deleted_chat_opens_in_every_window_after_it_is_imported_again() {
             })
             .expect("send ImportAuto");
         for window in &mut windows {
-            window.wait_until("chat is listed again", is_listed).await;
+            window
+                .wait_until("chat is listed again", |s| is_listed(s, imported_id))
+                .await;
             assert!(window.state.active_tree.is_none());
         }
         for window in &mut windows {
-            window.open(&handle, conversation_id).await;
+            window.open(&handle, imported_id).await;
             let opened = window.state.active_tree.as_ref().expect("open chat");
             assert_eq!(opened.current_active_path().len(), 2);
             assert_eq!(
-                opened.get(reply).expect("reply").status,
+                opened.get(reply.to_foreign()).expect("reply").status,
                 MessageStatus::Cancelled
             );
             assert!(!window.state.is_streaming(), "composer must offer Send");
