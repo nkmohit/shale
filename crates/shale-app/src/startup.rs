@@ -8,8 +8,8 @@ use shale_store::{DefaultDatabase, PreparedDatabase};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 use crate::cli::{
-    CliConfig, OpenedStore, database_location_error_message, open_store_with_recovery,
-    prepare_startup_database,
+    CliConfig, DamagedDatabaseError, OpenedStore, database_location_error_message,
+    open_store_accepting_history_loss, open_store_with_recovery, prepare_startup_database,
 };
 use crate::demo::seed_demo_data;
 use crate::diagnostics::Diagnostics;
@@ -40,9 +40,22 @@ pub struct StartupResources {
     pub runtime: Runtime,
 }
 
-/// A fatal startup error that was already logged and presented.
+/// Why [`prepare_startup`] returned nothing to run.
 #[derive(Debug)]
-pub struct StartupFailed;
+pub enum StartupFailed {
+    /// A fatal error that was already logged and presented.
+    Presented,
+    /// The user has to be asked first. Nothing was presented.
+    HistoryUnreadable(Box<UnreadableHistory>),
+}
+
+/// A database whose history cannot be read completely.
+#[derive(Debug)]
+pub struct UnreadableHistory {
+    pub damaged: DamagedDatabaseError,
+    /// Keep it while the user is asked, so that no other start moves the files.
+    pub prepared: PreparedDatabase,
+}
 
 /// Chooses and opens the database, seeds demo data, and builds the Tokio runtime.
 ///
@@ -61,13 +74,44 @@ pub fn prepare_startup(
         } else {
             report_startup_error(&message, &config.resolved_db_path(), diagnostics, presenter);
         }
-        StartupFailed
+        StartupFailed::Presented
     })?;
-    let db_path = prepared.database.path.clone();
-    create_resources(config, prepared, secrets).map_err(|err| {
-        report_startup_error(&format!("{err:#}"), &db_path, diagnostics, presenter);
-        StartupFailed
+    let database = prepared.database.clone();
+    let result = match open_store_with_recovery(&database.path, secrets) {
+        Ok(opened) => {
+            // Another Shale may move the file only while no process has it open.
+            drop(prepared);
+            create_resources(config, database.clone(), opened)
+        }
+        Err(err) => match err.downcast::<DamagedDatabaseError>() {
+            Ok(damaged) => {
+                return Err(StartupFailed::HistoryUnreadable(Box::new(
+                    UnreadableHistory { damaged, prepared },
+                )));
+            }
+            Err(err) => Err(err),
+        },
+    };
+    result.map_err(|err| {
+        report_startup_error(&format!("{err:#}"), &database.path, diagnostics, presenter);
+        StartupFailed::Presented
     })
+}
+
+/// Like [`prepare_startup`], but starts without the unreadable part of the history. Only call
+/// this after the user agreed. The caller shows the error.
+///
+/// # Errors
+///
+/// Fails when the new database or the runtime cannot be created.
+pub fn prepare_startup_without_history(
+    config: &CliConfig,
+    prepared: &PreparedDatabase,
+    secrets: Arc<dyn SecretStore>,
+) -> anyhow::Result<StartupResources> {
+    let database = prepared.database.clone();
+    let opened = open_store_accepting_history_loss(&database.path, secrets)?;
+    create_resources(config, database, opened)
 }
 
 /// Runs before the store and the window open: normally a quick rename, and only
@@ -112,13 +156,9 @@ fn log_startup_error(message: &str, diagnostics: &Diagnostics) {
 
 fn create_resources(
     config: &CliConfig,
-    prepared: PreparedDatabase,
-    secrets: Arc<dyn SecretStore>,
+    database: DefaultDatabase,
+    opened: OpenedStore,
 ) -> anyhow::Result<StartupResources> {
-    let database = prepared.database.clone();
-    let opened = open_store_with_recovery(&database.path, secrets)?;
-    // Another Shale may move the file only while no process has it open.
-    drop(prepared);
     if config.demo_seed {
         let seeded = seed_demo_data(&opened.store)
             .map_err(|err| anyhow::anyhow!("could not add the demo conversations: {err:#}"))?;

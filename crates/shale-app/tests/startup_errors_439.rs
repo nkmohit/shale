@@ -150,7 +150,9 @@ fn corrupt_database_that_cannot_be_quarantined_is_presented() {
     let report = failed_startup(&db_path);
     set_mode(0o700);
     assert!(
-        report.message.contains("could not be quarantined"),
+        report
+            .message
+            .contains("could not be recovered automatically"),
         "{}",
         report.message
     );
@@ -172,7 +174,7 @@ fn failed_reinitialization_after_quarantine_is_presented() {
     assert!(
         report
             .message
-            .contains("failed to initialize a fresh database"),
+            .contains("could not be recovered automatically"),
         "{}",
         report.message
     );

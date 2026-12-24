@@ -62,6 +62,10 @@ const MOVE_LOCK_SUFFIX: &str = ".move-lock";
 /// Suffix of the partial file written while copying across volumes.
 const STAGING_SUFFIX: &str = ".relocating";
 
+/// Suffix of the file that names the renames of a database recovery while they are
+/// under way (`recovery/exchange.rs` in `shale-app`).
+const RECOVERY_MARKER_SUFFIX: &str = ".recovery-pending";
+
 /// Suffix of an old database that was copied and then kept.
 const KEPT_COPY_SUFFIX: &str = ".before-move";
 
@@ -234,6 +238,28 @@ fn choose_database(
         path: target.to_path_buf(),
         status,
     };
+    // An interrupted recovery can have left the database without its main file or
+    // its WAL. The code that opens it repairs that, but only in this place.
+    // A folder that cannot be read is dealt with below.
+    let recovery_was_interrupted = |path| {
+        matches!(
+            file_len(&sidecar_path(path, RECOVERY_MARKER_SUFFIX)),
+            Ok(Some(_))
+        )
+    };
+    if recovery_was_interrupted(target) {
+        return Ok(at_target(DefaultDatabaseStatus::NotChecked));
+    }
+    if let Ok(legacy) = legacy
+        && recovery_was_interrupted(legacy)
+    {
+        return Ok(DefaultDatabase {
+            path: legacy.to_path_buf(),
+            status: DefaultDatabaseStatus::MoveFailed {
+                reason: "a database recovery there was interrupted".to_owned(),
+            },
+        });
+    }
     let target_file = probe(target).map_err(|err| unreachable_at(target.display(), &err))?;
     let legacy = match legacy {
         Ok(legacy) => legacy,
@@ -1024,6 +1050,30 @@ mod tests {
         for suffix in SQLITE_SIDECAR_SUFFIXES {
             assert!(!sidecar_path(path, suffix).exists(), "left {suffix}");
         }
+    }
+
+    #[test]
+    fn a_database_whose_recovery_was_interrupted_is_not_moved() {
+        // Only the WAL is left at the old place, and the marker names the rest.
+        let profile = Profile::new();
+        std::fs::create_dir_all(profile.legacy.parent().unwrap()).unwrap();
+        std::fs::write(sidecar_path(&profile.legacy, "-wal"), "wal").unwrap();
+        let marker = sidecar_path(&profile.legacy, RECOVERY_MARKER_SUFFIX);
+        std::fs::write(&marker, "{}").unwrap();
+        let chosen = profile.prepare();
+        assert_eq!(chosen.path, profile.legacy);
+        assert!(matches!(
+            chosen.status,
+            DefaultDatabaseStatus::MoveFailed { .. }
+        ));
+        assert!(marker.exists() && !profile.target.exists());
+
+        std::fs::create_dir_all(profile.target.parent().unwrap()).unwrap();
+        std::fs::write(sidecar_path(&profile.target, RECOVERY_MARKER_SUFFIX), "{}").unwrap();
+        assert_eq!(
+            profile.prepare(),
+            profile.at_target(DefaultDatabaseStatus::NotChecked)
+        );
     }
 
     #[test]

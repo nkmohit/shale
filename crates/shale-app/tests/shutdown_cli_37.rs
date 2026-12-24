@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use shale_app::cli::shared_folder_warning;
 use shale_app::cli::{
-    adjust_event_for_secret_status, integrity_check_notification, open_store_with_recovery,
-    validate_db_path_arg,
+    DamagedDatabaseError, adjust_event_for_secret_status, integrity_check_notification,
+    open_store_accepting_history_loss, open_store_with_recovery, validate_db_path_arg,
 };
 #[cfg(target_os = "linux")]
 use shale_app::rss::sample_process_rss_bytes;
@@ -398,7 +398,14 @@ fn corrupt_database_is_quarantined_with_sidecars_and_fresh_db_initialized() {
     fs::write(&shm_path, b"stale shm bytes").expect("write stale shm");
 
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-    let opened = open_store_with_recovery(&db_path, secrets).expect("recover corrupt db");
+    // Nothing can be salvaged from garbage, so the user has to agree first.
+    let refused = open_store_with_recovery(&db_path, Arc::clone(&secrets))
+        .err()
+        .expect("must not silently start with an empty database");
+    assert!(refused.is::<DamagedDatabaseError>());
+    assert_eq!(fs::read(&db_path).expect("read corrupt db"), garbage);
+
+    let opened = open_store_accepting_history_loss(&db_path, secrets).expect("recover corrupt db");
 
     let notice = opened
         .recovery_notice
@@ -450,7 +457,7 @@ fn quarantined_database_files_are_readable_only_by_the_owner() {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("widen file");
     }
 
-    let opened = open_store_with_recovery(&db_path, Arc::new(MemorySecretStore::new()))
+    let opened = open_store_accepting_history_loss(&db_path, Arc::new(MemorySecretStore::new()))
         .expect("recover damaged database");
     let quarantine_path = opened.recovery_notice.expect("notice").quarantine_path;
 

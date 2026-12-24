@@ -518,6 +518,15 @@ WHERE id IN (SELECT session_id FROM usage_ledger_arena_seed);
 DROP TABLE usage_ledger_arena_seed;
 "#;
 
+/// The part of migration 10 that fills an empty ledger from stored messages and Arena
+/// sessions, for a database rescue: there the migration ran before the rows were copied.
+pub(crate) fn usage_ledger_backfill() -> &'static str {
+    let start = V10_USAGE_LEDGER
+        .find("-- Reusing messages.seq")
+        .unwrap_or_default();
+    &V10_USAGE_LEDGER[start..]
+}
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
