@@ -14,7 +14,8 @@ use gpui_kit::{
     px,
 };
 use shale_core::{
-    AppCommand, ProviderId, ProviderKind, Role, SearchHit, ShaleThemeTokens, ThemeAppearance,
+    AppCommand, ProviderId, ProviderKind, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit,
+    ShaleThemeTokens, ThemeAppearance,
 };
 
 use crate::actions::{
@@ -2844,44 +2845,22 @@ pub(crate) fn shortcut_reference_rows(
 
 /// Parses a search snippet into `(text, is_highlighted)` segments.
 ///
-/// Handles `<mark>...</mark>` tags emitted by full-text search without ever leaking raw tags,
-/// and falls back to case-insensitive `query` matching when no `<mark>` markers are present.
+/// Splits on the [`SNIPPET_OPEN`] and [`SNIPPET_CLOSE`] markers that full-text search puts
+/// around matches, never leaking them, and falls back to case-insensitive `query` matching
+/// when there are none. Everything else, such as a literal `<mark>` tag, is message text.
 #[must_use]
 pub fn parse_highlighted_snippet(snippet: &str, query: &str) -> Vec<(String, bool)> {
     let cleaned = snippet.replace('\n', " ");
 
-    if cleaned.contains("<mark>") || cleaned.contains("</mark>") {
+    if cleaned.contains(SNIPPET_OPEN) || cleaned.contains(SNIPPET_CLOSE) {
         let mut segments = Vec::new();
-        let mut rest = cleaned.as_str();
-        while let Some(open_idx) = rest.find("<mark>") {
-            let before = &rest[..open_idx];
-            if !before.is_empty() {
-                let stripped = before.replace("</mark>", "");
-                if !stripped.is_empty() {
-                    segments.push((stripped, false));
-                }
+        let mut highlighted = false;
+        for part in cleaned.split_inclusive([SNIPPET_OPEN, SNIPPET_CLOSE]) {
+            let text = part.trim_end_matches([SNIPPET_OPEN, SNIPPET_CLOSE]);
+            if !text.is_empty() {
+                segments.push((text.to_owned(), highlighted));
             }
-            let after_open = &rest[open_idx + "<mark>".len()..];
-            if let Some(close_idx) = after_open.find("</mark>") {
-                let marked = &after_open[..close_idx];
-                if !marked.is_empty() {
-                    segments.push((marked.to_owned(), true));
-                }
-                rest = &after_open[close_idx + "</mark>".len()..];
-            } else {
-                let tail = after_open.replace("<mark>", "");
-                if !tail.is_empty() {
-                    segments.push((tail, true));
-                }
-                rest = "";
-                break;
-            }
-        }
-        if !rest.is_empty() {
-            let stripped = rest.replace("</mark>", "").replace("<mark>", "");
-            if !stripped.is_empty() {
-                segments.push((stripped, false));
-            }
+            highlighted = part.ends_with(SNIPPET_OPEN);
         }
         return segments;
     }
@@ -2925,7 +2904,7 @@ pub fn parse_highlighted_snippet(snippet: &str, query: &str) -> Vec<(String, boo
     segments
 }
 
-/// Renders a search hit snippet with styled Indigo-bordered highlight spans (never raw `<mark>` tags).
+/// Renders a search hit snippet with styled Indigo-bordered highlight spans (never raw markers).
 fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> impl IntoElement {
     let segments = parse_highlighted_snippet(snippet, query);
 
@@ -2936,10 +2915,12 @@ fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> im
         .line_height(px(18.))
         .text_color(p.muted_foreground);
 
-    for (seg, is_match) in segments {
+    for (idx, (seg, is_match)) in segments.into_iter().enumerate() {
         if is_match {
             row = row.child(
                 div()
+                    .id(("search-match", idx))
+                    .test_support()
                     .px(px(3.))
                     .rounded(px(3.))
                     .bg(p.primary.opacity(0.20))
@@ -2947,7 +2928,8 @@ fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> im
                     .border_color(p.primary.opacity(0.45))
                     .text_color(p.foreground)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .whitespace_nowrap()
+                    // A quoted phrase or a long token can be wider than the row.
+                    .max_w_full()
                     .child(seg),
             );
         } else {

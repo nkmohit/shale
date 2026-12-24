@@ -8,12 +8,23 @@ use crate::provider::{ProviderKind, TokenUsage};
 use crate::tree::Role;
 use crate::usage_by_day::UsageTotals;
 
+/// Marker inserted before a matched term in [`SearchHit::snippet`].
+///
+/// The markers are private-use characters, not tags such as `<mark>`, because
+/// messages about HTML contain those literally. Snippet builders drop the two
+/// characters from the message text, so every marker is a real match boundary.
+pub const SNIPPET_OPEN: char = '\u{E000}';
+/// Marker inserted after a matched term in [`SearchHit::snippet`].
+pub const SNIPPET_CLOSE: char = '\u{E001}';
+
 /// Single full-text search result matching a message in SQLite FTS5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub conversation_id: ConversationId,
     pub conversation_title: String,
     pub message_id: MessageId,
+    /// Excerpt of the message. Matches are enclosed in [`SNIPPET_OPEN`] and
+    /// [`SNIPPET_CLOSE`], which never occur in the excerpt's own text.
     pub snippet: String,
     pub role: Role,
     pub created_at: DateTime<Utc>,

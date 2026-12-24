@@ -28,6 +28,7 @@ pub mod relocate;
 pub mod repo;
 pub mod salvage;
 pub mod search;
+mod search_matches;
 pub mod secrets;
 #[cfg(all(
     feature = "system-keyring",

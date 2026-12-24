@@ -43,7 +43,8 @@ pub mod voice;
 pub mod web_search;
 
 pub use analytics::{
-    CostPeriod, CostSummary, ModelCostBreakdown, SearchHit, UsageRecord, UsageSource,
+    CostPeriod, CostSummary, ModelCostBreakdown, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit,
+    UsageRecord, UsageSource,
 };
 pub use arena::{
     ArenaAttemptUsage, ArenaColumn, ArenaContext, ArenaSession, ArenaSessionSummary,

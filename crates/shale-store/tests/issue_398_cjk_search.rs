@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, params};
 use shale_core::{Conversation, Message, MessageStatus, ProviderKind};
-use shale_store::{MemorySecretStore, Store, migrations};
+use shale_store::{MemorySecretStore, SNIPPET_CLOSE, SNIPPET_OPEN, Store, migrations};
 use tempfile::tempdir;
 
 const MIXED: &str = "我喜欢用Rust编程，日本語の文章も検索したい";
@@ -48,7 +48,7 @@ fn finds_and_highlights_words_inside_unspaced_text() {
             continue;
         }
         assert_eq!(found.len(), 1, "{query}");
-        let marked = format!("<mark>{query}</mark>");
+        let marked = format!("{SNIPPET_OPEN}{query}{SNIPPET_CLOSE}");
         assert!(found[0].contains(&marked), "{query}: {}", found[0]);
     }
 

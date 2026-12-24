@@ -56,7 +56,7 @@ fn seed_exports_sqlite_fts5_portable_json_and_chatgpt_deterministically() {
     );
     assert!(
         store_hits.iter().any(|h| h.snippet.contains(SNIPPET_OPEN)),
-        "expected shale-store <mark> highlight markers"
+        "expected shale-store highlight markers"
     );
     let (safe_store_hits, _) = store
         .search_messages("\"unclosed OR NEAR( foo:bar -baz *", 10)
