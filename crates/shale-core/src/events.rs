@@ -356,6 +356,29 @@ pub struct KnowledgeFolderSummary {
     /// What the last completed index run left out (`None` before the first run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_report: Option<KnowledgeIndexReport>,
+    #[serde(default)]
+    pub index_state: KnowledgeIndexState,
+    /// Approximate database space used by the index, once a run has measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_bytes: Option<u64>,
+}
+
+/// Whether a knowledge folder has a usable, current index.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "message", rename_all = "snake_case")]
+pub enum KnowledgeIndexState {
+    /// No index run has ever completed, for example because the first was interrupted.
+    #[default]
+    Never,
+    /// An index run is in progress.
+    Indexing,
+    /// The last index run completed.
+    Ready,
+    /// The last run did not find the folder's files at its path, for example because
+    /// its drive is disconnected. The earlier index was kept.
+    Unreachable,
+    /// The last index run since the app started failed, with the reason.
+    Failed(String),
 }
 
 /// Why an eligible file in a knowledge folder was not indexed.
@@ -455,6 +478,17 @@ pub struct KnowledgeIndexReport {
     pub eligible_files: usize,
     /// Whether the scan stopped before it had visited the whole folder.
     pub scan_incomplete: bool,
+    /// Approximate database space the folder's index used after the run (`None` in
+    /// reports of versions that did not measure it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_bytes: Option<u64>,
+    /// Volume that held the folder. Can change when the computer restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<u64>,
+    /// Whether a later run did not find the folder's files and changed nothing. The
+    /// other fields then still describe the last completed run.
+    #[serde(default)]
+    pub unreachable: bool,
 }
 
 impl KnowledgeIndexReport {
@@ -1049,8 +1083,18 @@ pub enum CoreEvent {
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,
+        /// New or changed files written in this run.
         files_indexed: usize,
+        /// Chunks written in this run.
         chunks_indexed: usize,
+        /// Files that could not be indexed, including online-only ones.
+        files_skipped: usize,
+        /// Files taken out of the index in this run.
+        files_removed: usize,
+        /// Files in the index after this run.
+        doc_count: u64,
+        /// Chunks in the index after this run.
+        chunk_count: u64,
         elapsed_ms: u64,
     },
     /// Retrieved local knowledge citations attached to an assistant message.

@@ -6,6 +6,7 @@ mod artifact_pane;
 mod composer;
 mod empty_state;
 mod inspector;
+mod knowledge;
 pub mod overlays;
 mod quick_ask;
 pub mod rich_blocks;
@@ -5956,6 +5957,7 @@ impl Render for ShaleRootView {
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
                     || this.state.pending_arena_over_budget_confirm
+                    || this.state.confirm_remove_knowledge_folder.is_some()
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
@@ -5974,6 +5976,7 @@ impl Render for ShaleRootView {
                 this.state.context_budget_popover_open = false;
                 this.state.pending_over_budget_confirm = false;
                 this.state.pending_arena_over_budget_confirm = false;
+                this.state.confirm_remove_knowledge_folder = None;
                 if !had_modal_overlay && this.active_prompt_vars.is_some() {
                     this.active_prompt_vars = None;
                 }

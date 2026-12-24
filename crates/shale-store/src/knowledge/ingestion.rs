@@ -165,6 +165,21 @@ impl DirIdentity {
     }
 }
 
+/// Identifies the volume that holds `path`, to notice that another one is mounted
+/// there. `None` if it cannot be determined.
+#[cfg(not(windows))]
+pub(super) fn volume_id(path: &Path) -> Option<u64> {
+    DirIdentity::of(path).ok().map(|id| id.device)
+}
+
+/// The standard library has no stable access to the volume serial number, so the
+/// creation time of the drive or share root stands in for it. FAT volumes have none.
+#[cfg(windows)]
+pub(super) fn volume_id(path: &Path) -> Option<u64> {
+    let volume_root = path.ancestors().last()?;
+    DirIdentity::of(volume_root).ok().map(|id| id.file)
+}
+
 pub(super) struct ExistingDoc {
     pub(super) id: String,
     pub(super) content_hash: String,
@@ -666,7 +681,7 @@ pub(super) fn load_scoped_ignore_rules(
 ) -> Result<Rc<Vec<IgnoreRule>>, &'static str> {
     let mut loaded: Option<Vec<IgnoreRule>> = None;
     for ignore_name in [".gitignore", ".shaleignore"] {
-        let ignore_path = dir.join(ignore_name);
+        let ignore_path = on_disk_path(dir, ignore_name);
         let bytes =
             match read_file_safely_within_root(canonical_root, &ignore_path, MAX_IGNORE_FILE_BYTES)
             {
@@ -692,6 +707,28 @@ pub(super) fn load_scoped_ignore_rules(
         Some(rules) => Rc::new(rules),
         None => Rc::clone(inherited),
     })
+}
+
+/// Path of the file that `name` opens in the canonical directory `dir`, spelled as on
+/// disk. A file system that ignores case also opens `.GitIgnore` as `.gitignore`, and
+/// the safe reader rejects any path that is not in its canonical spelling.
+fn on_disk_path(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    let is_symlink = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if is_symlink {
+        return path;
+    }
+    match fs::canonicalize(&path) {
+        Ok(canonical)
+            if canonical.parent() == Some(dir)
+                && canonical
+                    .file_name()
+                    .is_some_and(|on_disk| on_disk.eq_ignore_ascii_case(name)) =>
+        {
+            canonical
+        }
+        _ => path,
+    }
 }
 
 pub(super) fn parse_ignore_rules(base_dir: &str, content: &str, out: &mut Vec<IgnoreRule>) {

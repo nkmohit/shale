@@ -25,6 +25,7 @@ pub mod search;
 pub mod secrets;
 #[cfg(feature = "system-keyring")]
 mod split_secrets;
+mod windows_path;
 
 pub use db::{Store, write_private_file, write_private_file_atomic, write_private_file_unique};
 pub use error::{StoreError, StoreResult};
@@ -51,6 +52,7 @@ pub use knowledge::{
 };
 pub use search::{ReindexBatch, SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
+pub use windows_path::{simplify_windows_path, strip_verbatim_prefix};
 
 #[cfg(feature = "system-keyring")]
 pub use secrets::KeyringSecretStore;

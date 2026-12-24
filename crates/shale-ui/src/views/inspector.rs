@@ -12,7 +12,7 @@ use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     Window, div, prelude::*, px, relative,
 };
-use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
+use shale_core::{AppCommand, KnowledgeIndexState, McpServerStatus, ReasoningEffort, Role};
 
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{ShaleUiState, format_branch_preview};
@@ -641,6 +641,7 @@ impl ShaleRootView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
+                                    .disabled(folder.index_state == KnowledgeIndexState::Indexing)
                                     .accessibility_label(format!("Reindex folder {idx}"))
                                     .tooltip("Reindex folder")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -660,12 +661,8 @@ impl ShaleRootView {
                                     .accessibility_label(format!("Remove folder {idx}"))
                                     .tooltip("Remove folder")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state
-                                            .knowledge_folders
-                                            .retain(|f| f.id != folder_id_remove);
-                                        this.emit_command(AppCommand::RemoveKnowledgeFolder {
-                                            folder_id: folder_id_remove.clone(),
-                                        });
+                                        this.state.confirm_remove_knowledge_folder =
+                                            Some(folder_id_remove.clone());
                                         cx.notify();
                                     })),
                                 )
@@ -688,6 +685,20 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+                sec = sec
+                    .children(self.render_knowledge_index_status(
+                        "inspector-knowledge",
+                        idx,
+                        folder,
+                        &p,
+                    ))
+                    .children(self.render_knowledge_remove_confirm(
+                        "inspector-knowledge",
+                        idx,
+                        folder,
+                        &p,
+                        cx,
+                    ));
             }
             sec
         });

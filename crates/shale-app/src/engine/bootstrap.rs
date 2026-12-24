@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
+use super::knowledge::resume_interrupted_indexing;
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -260,6 +261,7 @@ pub(super) fn spawn_bootstrap(
                 return;
             }
             knowledge_state.emit_knowledge_folders_updated().await;
+            resume_interrupted_indexing(&knowledge_state).await;
         });
     }
 

@@ -575,6 +575,8 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         window.click("settings-knowledge-add-btn", cx);
         window.click("settings-knowledge-reindex-0", cx);
         window.click("settings-knowledge-remove-0", cx);
+        window.render_frame(cx);
+        window.click("settings-knowledge-remove-confirm-0", cx);
 
         // 2. Universal Auto-Import (8 formats)
         let import_input = view.read(cx).import_path_input().clone();
@@ -1239,8 +1241,10 @@ fn knowledge_folder_row_shows_limit_and_opens_skipped_files(cx: &mut TestAppCont
                             online_only_count: 2,
                             truncated: true,
                             eligible_files: 12_000,
-                            scan_incomplete: false,
+                            ..Default::default()
                         }),
+                        index_state: shale_core::KnowledgeIndexState::Ready,
+                        storage_bytes: None,
                     }],
                 },
                 window,
@@ -1270,6 +1274,140 @@ fn knowledge_folder_row_shows_limit_and_opens_skipped_files(cx: &mut TestAppCont
         window.click("settings-knowledge-skipped-0", cx);
         window.render_frame(cx);
         assert!(window.try_find(list).is_none());
+    })
+    .unwrap();
+}
+
+fn knowledge_folder_summary(
+    index_state: shale_core::KnowledgeIndexState,
+) -> shale_core::KnowledgeFolderSummary {
+    shale_core::KnowledgeFolderSummary {
+        id: "docs".into(),
+        name: "docs".into(),
+        root_path: "/tmp/docs".into(),
+        enabled: true,
+        doc_count: 3_000,
+        chunk_count: 9_000,
+        last_indexed_at: Some(chrono::Utc::now() - chrono::Duration::hours(3)),
+        index_report: None,
+        index_state,
+        storage_bytes: Some(41 * 1024 * 1024),
+    }
+}
+
+fn data_settings_state() -> shale_ui::ShaleUiState {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    state
+}
+
+#[gpui_kit::test]
+fn knowledge_folder_row_shows_the_state_of_its_index(cx: &mut TestAppContext) {
+    use shale_core::KnowledgeIndexState as State;
+
+    let (handle, view, _commands) = mount_window(cx, data_settings_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        for (index_state, badge) in [
+            (State::Never, Some("Needs indexing")),
+            (State::Indexing, Some("Indexing…")),
+            (State::Unreachable, Some("Not reachable")),
+            (State::Failed("disk error".into()), Some("Indexing failed")),
+            (State::Ready, None),
+        ] {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::KnowledgeFoldersUpdated {
+                        folders: vec![knowledge_folder_summary(index_state)],
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.try_find("settings-knowledge-state-0").is_some(),
+                badge.is_some()
+            );
+            let folder = &view.read(cx).state().knowledge_folders[0];
+            assert_eq!(folder.index_badge(), badge);
+            assert_eq!(
+                folder.index_summary().as_deref(),
+                Some("Indexed 3h ago · 41.0 MB")
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn removing_a_knowledge_folder_asks_first(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, data_settings_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let banner = "settings-knowledge-remove-banner-0";
+        for dismiss in ["button", "escape"] {
+            window.click("settings-knowledge-remove-0", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(banner).is_some());
+            let question = view.read(cx).state().knowledge_folders[0].remove_question();
+            assert!(question.contains("Your own files stay where they are"));
+            if dismiss == "button" {
+                window.click("settings-knowledge-remove-cancel-0", cx);
+            } else {
+                window.press("escape", cx);
+            }
+            window.render_frame(cx);
+            assert!(window.try_find(banner).is_none(), "{dismiss}");
+        }
+
+        window.click("settings-knowledge-remove-0", cx);
+        window.render_frame(cx);
+        window.click("settings-knowledge-remove-disable-0", cx);
+        assert!(!view.read(cx).state().knowledge_folders[0].enabled);
+        let is_remove = |c: &AppCommand| matches!(c, AppCommand::RemoveKnowledgeFolder { .. });
+        assert!(!commands.lock().unwrap().iter().any(is_remove));
+
+        window.render_frame(cx);
+        window.click("settings-knowledge-remove-0", cx);
+        window.render_frame(cx);
+        window.click("settings-knowledge-remove-confirm-0", cx);
+        assert!(view.read(cx).state().knowledge_folders.is_empty());
+        assert!(commands.lock().unwrap().iter().any(is_remove));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn paths_of_skipped_files_stay_visible_in_a_narrow_window(cx: &mut TestAppContext) {
+    let mut folder = knowledge_folder_summary(shale_core::KnowledgeIndexState::Ready);
+    folder.index_report = Some(shale_core::KnowledgeIndexReport {
+        skipped_files: vec![shale_core::KnowledgeSkippedFile {
+            relative_path: "projects/notes/.gitignore".into(),
+            // The longest status text there is.
+            reason: shale_core::KnowledgeSkipReason::IgnoreFileUnavailable,
+            earlier_passages_kept: true,
+        }],
+        failed_count: 1,
+        ..Default::default()
+    });
+    let (handle, view, _commands) =
+        mount_window_with_size(cx, data_settings_state(), size(px(900.), px(600.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::KnowledgeFoldersUpdated {
+                    folders: vec![folder],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("settings-knowledge-skipped-0", cx);
+        window.render_frame(cx);
+        let path = window.find("knowledge-skipped-path-0-0").bounds();
+        assert!(path.size.width > px(200.), "{:?}", path.size.width);
     })
     .unwrap();
 }

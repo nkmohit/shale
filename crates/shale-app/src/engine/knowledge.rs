@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
     AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFolderSummary, Message, MessageId, ModelParams, NotificationLevel, Role,
+    KnowledgeFolderSummary, KnowledgeIndexState, Message, MessageId, ModelParams,
+    NotificationLevel, Role,
 };
 use shale_providers::{OpenAiEmbeddingClient, ProviderError, resolve_embeddings_url};
-use shale_store::{KnowledgeEmbedder, format_cited_context};
+use shale_store::{IndexStats, KnowledgeEmbedder, format_cited_context, strip_verbatim_prefix};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -16,8 +17,18 @@ use super::*;
 
 pub(super) fn knowledge_folder_to_summary(
     f: shale_store::KnowledgeFolder,
+    activity: Option<KnowledgeIndexState>,
 ) -> KnowledgeFolderSummary {
+    let index_state = match (f.index_state(), activity) {
+        // More precise than the error message of the run that found this out.
+        (KnowledgeIndexState::Unreachable, Some(KnowledgeIndexState::Failed(_))) => {
+            KnowledgeIndexState::Unreachable
+        }
+        (stored, activity) => activity.unwrap_or(stored),
+    };
     KnowledgeFolderSummary {
+        index_state,
+        storage_bytes: f.index_report.as_ref().and_then(|r| r.storage_bytes),
         id: f.id,
         name: f.name,
         root_path: f.root_path,
@@ -32,19 +43,20 @@ pub(super) fn knowledge_folder_to_summary(
 /// Path components used to tell folders apart. The home directory becomes `~`, so a
 /// label never shows the full home path.
 fn folder_label_components(root_path: &str, home: Option<&Path>) -> Vec<String> {
-    let path = Path::new(root_path);
-    let (prefix, rest) = match home.and_then(|home| path.strip_prefix(home).ok()) {
+    // Labels are never opened, so both sides can lose the Windows `\\?\` prefix. A long
+    // path would otherwise keep it and not be recognized as below the home directory.
+    let root_path = strip_verbatim_prefix(root_path);
+    let home = home.map(|home| home.to_string_lossy());
+    let home = home.as_deref().map(strip_verbatim_prefix);
+    let path = Path::new(&*root_path);
+    let (prefix, rest) = match home.and_then(|home| path.strip_prefix(&*home).ok()) {
         Some(rest) => (Some("~".to_owned()), rest),
         None => (None, path),
     };
     prefix
         .into_iter()
         .chain(rest.components().filter_map(|part| match part {
-            // Windows canonical paths start with `\\?\`, which means nothing to a reader.
-            Component::Prefix(drive) => {
-                let drive = drive.as_os_str().to_string_lossy();
-                Some(drive.trim_start_matches(r"\\?\").to_owned())
-            }
+            Component::Prefix(drive) => Some(drive.as_os_str().to_string_lossy().into_owned()),
             Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
             _ => None,
         }))
@@ -323,10 +335,82 @@ pub(super) async fn handle_test_knowledge_embeddings(
     }
 }
 
-pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: String) {
+/// Indexes `folder_id`, keeping its state in the folder list current, and reports
+/// the outcome once.
+async fn index_folder(state: &Arc<EngineState>, folder_id: String) {
     let embedder = resolve_indexing_embedder(state).await;
+    state.set_knowledge_index_activity(&folder_id, Some(KnowledgeIndexState::Indexing));
+    state.emit_knowledge_folders_updated().await;
+
     let store = Arc::clone(&state.store);
-    let res = tokio::task::spawn_blocking(move || {
+    let fid = folder_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let embedder_ref: Option<&dyn KnowledgeEmbedder> =
+            embedder.as_ref().map(|e| e as &dyn KnowledgeEmbedder);
+        store.index_knowledge_folder_with_embedder(&fid, embedder_ref)
+    })
+    .await;
+    let result: Result<IndexStats, String> = match result {
+        Ok(outcome) => outcome.map_err(|err| err.to_string()),
+        Err(err) => {
+            tracing::error!(error = %err, "knowledge folder index task panicked");
+            Err("indexing stopped unexpectedly".into())
+        }
+    };
+
+    match result {
+        Ok(stats) => {
+            state.set_knowledge_index_activity(&folder_id, None);
+            state.emit(CoreEvent::KnowledgeFolderIndexed {
+                folder_id,
+                files_indexed: stats.files_indexed,
+                chunks_indexed: stats.chunks_written,
+                files_skipped: stats.skipped_files.len(),
+                files_removed: stats.files_removed,
+                doc_count: stats.total_documents,
+                chunk_count: stats.total_chunks,
+                elapsed_ms: stats.elapsed_ms,
+            });
+        }
+        Err(message) => {
+            state.set_knowledge_index_activity(
+                &folder_id,
+                Some(KnowledgeIndexState::Failed(message.clone())),
+            );
+            state.notify(NotificationLevel::Error, "Indexing Failed", message);
+        }
+    }
+    state.emit_knowledge_folders_updated().await;
+}
+
+/// Continues first index runs that never completed, for example because the app was
+/// closed. Runs on the Knowledge lane, so these come before any new folder command.
+///
+/// A folder that is turned off is not searched, so it waits until the user asks.
+pub(super) async fn resume_interrupted_indexing(state: &Arc<EngineState>) {
+    let store = Arc::clone(&state.store);
+    let folders = match tokio::task::spawn_blocking(move || store.list_knowledge_folders()).await {
+        Ok(Ok(folders)) => folders,
+        // Already reported when the folder list was loaded.
+        Ok(Err(_)) => return,
+        Err(err) => {
+            tracing::error!(error = %err, "blocking task panicked while loading knowledge folders");
+            return;
+        }
+    };
+    for folder in folders {
+        if state.shutdown.is_cancelled() {
+            return;
+        }
+        if folder.enabled && folder.last_indexed_at.is_none() {
+            index_folder(state, folder.id).await;
+        }
+    }
+}
+
+pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: String) {
+    let store = Arc::clone(&state.store);
+    let registered = tokio::task::spawn_blocking(move || {
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return Err(shale_store::StoreError::Io(std::io::Error::new(
@@ -334,41 +418,13 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
                 "knowledge folder path must not be empty",
             )));
         }
-        let canonical = std::fs::canonicalize(trimmed)?;
-        let canonical_str = canonical.to_string_lossy().into_owned();
-        let folder = match store
-            .list_knowledge_folders()?
-            .into_iter()
-            .find(|f| f.root_path == canonical_str)
-        {
-            Some(existing) => existing,
-            None => store.add_knowledge_folder("", &canonical)?,
-        };
-        let embedder_ref: Option<&dyn KnowledgeEmbedder> =
-            embedder.as_ref().map(|e| e as &dyn KnowledgeEmbedder);
-        let stats = store.index_knowledge_folder_with_embedder(&folder.id, embedder_ref)?;
-        Ok::<_, shale_store::StoreError>((folder, stats))
+        // Returns the existing folder if the path is already registered.
+        store.add_knowledge_folder("", trimmed)
     })
     .await;
 
-    match res {
-        Ok(Ok((folder, stats))) => {
-            state.emit(CoreEvent::KnowledgeFolderIndexed {
-                folder_id: folder.id,
-                files_indexed: stats.files_indexed,
-                chunks_indexed: stats.chunks_written,
-                elapsed_ms: stats.elapsed_ms,
-            });
-            state.emit_knowledge_folders_updated().await;
-            state.notify(
-                NotificationLevel::Success,
-                "Knowledge Folder Indexed",
-                format!(
-                    "Indexed {} ({} files, {} chunks in {} ms).",
-                    folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
-                ),
-            );
-        }
+    match registered {
+        Ok(Ok(folder)) => index_folder(state, folder.id).await,
         Ok(Err(err)) => {
             state.notify(
                 NotificationLevel::Error,
@@ -382,8 +438,10 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
 
 pub(super) async fn handle_remove_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.remove_knowledge_folder(&folder_id)).await {
+    let fid = folder_id.clone();
+    match tokio::task::spawn_blocking(move || store.remove_knowledge_folder(&fid)).await {
         Ok(Ok(_)) => {
+            state.set_knowledge_index_activity(&folder_id, None);
             state.emit_knowledge_folders_updated().await;
         }
         Ok(Err(err)) => {
@@ -421,30 +479,7 @@ pub(super) async fn handle_toggle_knowledge_folder(
 }
 
 pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
-    let embedder = resolve_indexing_embedder(state).await;
-    let store = Arc::clone(&state.store);
-    let fid = folder_id.clone();
-    match tokio::task::spawn_blocking(move || {
-        let embedder_ref: Option<&dyn KnowledgeEmbedder> =
-            embedder.as_ref().map(|e| e as &dyn KnowledgeEmbedder);
-        store.index_knowledge_folder_with_embedder(&fid, embedder_ref)
-    })
-    .await
-    {
-        Ok(Ok(stats)) => {
-            state.emit(CoreEvent::KnowledgeFolderIndexed {
-                folder_id,
-                files_indexed: stats.files_indexed,
-                chunks_indexed: stats.chunks_written,
-                elapsed_ms: stats.elapsed_ms,
-            });
-            state.emit_knowledge_folders_updated().await;
-        }
-        Ok(Err(err)) => {
-            state.notify(NotificationLevel::Error, "Reindex Failed", format!("{err}"));
-        }
-        Err(err) => tracing::error!(error = %err, "reindex_knowledge_folder panicked"),
-    }
+    index_folder(state, folder_id).await;
 }
 
 pub(super) async fn handle_search_knowledge_preview(
@@ -513,6 +548,17 @@ pub(super) async fn handle_list_indexed_files(
 }
 
 impl EngineState {
+    fn set_knowledge_index_activity(&self, folder_id: &str, activity: Option<KnowledgeIndexState>) {
+        let Ok(mut activities) = self.knowledge_index_activity.lock() else {
+            tracing::error!("knowledge index activity mutex poisoned");
+            return;
+        };
+        match activity {
+            Some(activity) => activities.insert(folder_id.to_owned(), activity),
+            None => activities.remove(folder_id),
+        };
+    }
+
     pub(super) async fn emit_knowledge_folders_updated(self: &Arc<Self>) {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
@@ -523,9 +569,17 @@ impl EngineState {
         .await
         {
             Ok(Ok((folders, files))) => {
+                let activities = self
+                    .knowledge_index_activity
+                    .lock()
+                    .map(|activities| activities.clone())
+                    .unwrap_or_default();
                 let summaries = folders
                     .into_iter()
-                    .map(knowledge_folder_to_summary)
+                    .map(|folder| {
+                        let activity = activities.get(&folder.id).cloned();
+                        knowledge_folder_to_summary(folder, activity)
+                    })
                     .collect();
                 self.emit(CoreEvent::KnowledgeFoldersUpdated { folders: summaries });
                 self.emit(CoreEvent::IndexedFilesLoaded { files });

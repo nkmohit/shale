@@ -16,9 +16,9 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
-    McpServerStatus, McpTransport, NotificationLevel, PromptCategory, PromptImportMode,
-    ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
-    builtin_presets, discover_template_variables,
+    KnowledgeIndexState, McpServerStatus, McpTransport, NotificationLevel, PromptCategory,
+    PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance,
+    UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::state::{
@@ -5066,7 +5066,13 @@ impl ShaleRootView {
                                         .text_color(p.muted_foreground)
                                         .truncate()
                                         .child(folder.path.clone()),
-                                ),
+                                )
+                                .children(self.render_knowledge_index_status(
+                                    "settings-knowledge",
+                                    idx,
+                                    folder,
+                                    &p,
+                                )),
                         )
                         .child(
                             h_flex()
@@ -5080,7 +5086,12 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
-                                    .label("Reindex")
+                                    .label(if folder.index_state == KnowledgeIndexState::Never {
+                                        "Resume indexing"
+                                    } else {
+                                        "Reindex"
+                                    })
+                                    .disabled(folder.index_state == KnowledgeIndexState::Indexing)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
                                             folder_id: fid_reindex.clone(),
@@ -5118,15 +5129,21 @@ impl ShaleRootView {
                                         folder.name
                                     ))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.knowledge_folders.retain(|f| f.id != fid_remove);
-                                        this.emit_command(AppCommand::RemoveKnowledgeFolder {
-                                            folder_id: fid_remove.clone(),
-                                        });
+                                        this.state.confirm_remove_knowledge_folder =
+                                            Some(fid_remove.clone());
                                         cx.notify();
                                     })),
                                 ),
                         ),
                 );
+
+                folder_list = folder_list.children(self.render_knowledge_remove_confirm(
+                    "settings-knowledge",
+                    idx,
+                    folder,
+                    &p,
+                    cx,
+                ));
 
                 if let Some(notice) = folder.index_limit_notice() {
                     folder_list = folder_list.child(
@@ -5197,16 +5214,21 @@ impl ShaleRootView {
                                         .max_h(px(200.))
                                         .overflow_y_scrollbar()
                                         .gap(px(4.))
-                                        .children(report.skipped_files.iter().map(|file| {
-                                            h_flex()
+                                        .children(report.skipped_files.iter().enumerate().map(
+                                            |(file_ix, file)| {
+                                                // The reason goes below the path. Next to it, a
+                                                // long reason leaves no room in a narrow window.
+                                                v_flex()
                                                 .w_full()
-                                                .gap(px(10.))
-                                                .justify_between()
                                                 .text_size(px(11.))
                                                 .child(
                                                     div()
-                                                        .flex_1()
-                                                        .min_w_0()
+                                                        .id(SharedString::from(format!(
+                                                            "knowledge-skipped-path-{idx}-{file_ix}"
+                                                        )))
+                                                        .test_support()
+                                                        .aria_label(file.relative_path.clone())
+                                                        .w_full()
                                                         .truncate()
                                                         .font_family(mono.clone())
                                                         .text_color(p.foreground)
@@ -5214,11 +5236,11 @@ impl ShaleRootView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .flex_shrink_0()
                                                         .text_color(p.muted_foreground)
                                                         .child(file.status_text()),
                                                 )
-                                        }))
+                                            },
+                                        ))
                                         .when(unlisted > 0, |this| {
                                             this.child(
                                                 div()

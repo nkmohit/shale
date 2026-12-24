@@ -842,3 +842,74 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
     handle.shutdown();
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn interrupted_first_index_continues_at_the_next_launch() {
+    let kb_dir = tempfile::tempdir().unwrap();
+    std::fs::write(kb_dir.path().join("a.md"), "resumed content\n").unwrap();
+    let off_dir = tempfile::tempdir().unwrap();
+    std::fs::write(off_dir.path().join("b.md"), "not wanted now\n").unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    // Registered, but the app was closed before the first index was complete.
+    let folder = store.add_knowledge_folder("Notes", kb_dir.path()).unwrap();
+    let off = store.add_knowledge_folder("Off", off_dir.path()).unwrap();
+    store.toggle_knowledge_folder(&off.id, false).unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        base_test_config(),
+    );
+    let mut states = Vec::new();
+    let mut runs = Vec::new();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderIndexed {
+            folder_id,
+            doc_count,
+            ..
+        } => {
+            runs.push((folder_id, doc_count));
+            None
+        }
+        CoreEvent::KnowledgeFoldersUpdated { folders } => {
+            let state_of = |id: &str| {
+                let folder = folders.iter().find(|f| f.id == id).unwrap();
+                folder.index_state.clone()
+            };
+            assert_eq!(state_of(&off.id), KnowledgeIndexState::Never);
+            states.push(state_of(&folder.id));
+            (states.last() == Some(&KnowledgeIndexState::Ready)).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(runs, [(folder.id.clone(), 1)]);
+    assert_eq!(
+        states,
+        [
+            KnowledgeIndexState::Never,
+            KnowledgeIndexState::Indexing,
+            KnowledgeIndexState::Ready
+        ]
+    );
+
+    // A folder that disappeared keeps its index, and the list says why it is old.
+    drop(kb_dir);
+    handle
+        .send(AppCommand::ReindexKnowledgeFolder {
+            folder_id: folder.id.clone(),
+        })
+        .unwrap();
+    let doc_count = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFoldersUpdated { folders } => folders
+            .iter()
+            .find(|f| f.index_state == KnowledgeIndexState::Unreachable)
+            .map(|f| f.doc_count),
+        _ => None,
+    })
+    .await;
+    assert_eq!(doc_count, 1);
+    handle.shutdown();
+}

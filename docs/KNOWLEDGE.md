@@ -36,10 +36,12 @@ Shale wires the Local Folder Knowledge Base end-to-end across Settings, the righ
 1. **Add & Manage Folders (`Settings → Data`)**:
    - Open Settings (`⌘,` / `Ctrl+,`) and select **Data**.
    - In the **Local Knowledge Base (RAG)** card, paste a local directory path and click **Add folder** (or press `Enter`) to register and incrementally index it (`AppCommand::AddKnowledgeFolder`).
-   - Use the card's **RAG** switch to toggle retrieval globally (persisted across restarts), or use per-folder **Reindex** (`AppCommand::ReindexKnowledgeFolder`), enable/disable switch (`AppCommand::ToggleKnowledgeFolder`), and **Remove** (`AppCommand::RemoveKnowledgeFolder`) controls.
+   - Use the card's **RAG** switch to toggle retrieval globally (persisted across restarts), or use per-folder **Reindex** (`AppCommand::ReindexKnowledgeFolder`), enable/disable switch (`AppCommand::ToggleKnowledgeFolder`), and **Remove** (`AppCommand::RemoveKnowledgeFolder`) controls. **Remove** asks first, because it deletes the folder's index; the files on disk are never touched. Turn a folder off to stop using it and keep its index.
+   - Each row shows when the folder was last indexed and about how much database space the index takes ("Indexed 3h ago · 41.0 MB"), and a label when the index is not ready: "Needs indexing", "Indexing…", "Not reachable" or "Indexing failed". The size covers passages, vectors, and the folder's share of the full-text index, and appears after the first run of a version that measures it.
+   - If Shale closes during the first index of a folder, the index continues at the next launch. A folder that is turned off waits for **Resume indexing** instead.
    - To enable **Semantic Embeddings (Optional)**, toggle **Semantic** inside the card, enter an Ollama or OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`) and model name (for example `nomic-embed-text`), optionally click **Test embeddings** to check them (it reports the vector dimensions or the error), click **Save**, and **Reindex** existing folders so semantic vectors are populated. If the endpoint is disabled or unreachable, Shale transparently falls back to built-in lexical BM25 + feature-hashed retrieval.
 2. **Per-Session Controls (Inspector & Composer)**:
-   - **Right Inspector (`⌘I` / `Ctrl+I`)**: Once at least one folder is registered, the **LOCAL KNOWLEDGE** section displays indexed file counts along with per-folder **Reindex**, **Remove**, and enable/disable toggles.
+   - **Right Inspector (`⌘I` / `Ctrl+I`)**: Once at least one folder is registered, the **LOCAL KNOWLEDGE** section displays indexed file counts and the same index status along with per-folder **Reindex**, **Remove**, and enable/disable toggles.
    - **Chat Composer**: Clickable folder pills toggle individual folders on or off, and the **Knowledge RAG** toggle button switches RAG retrieval for outgoing messages.
 3. **Inline `[1]` Citations in Chat**:
    - When RAG is enabled and at least one folder is enabled, sending a prompt automatically queries SQLite via `Store::query_knowledge_with_semantic_vector` (falling back to lexical retrieval if semantic embeddings are disabled or fail), injects `format_cited_context`, and attaches expandable `[1]` Sources drawers to the assistant message (`CoreEvent::KnowledgeCitationsLoaded`).
@@ -52,7 +54,7 @@ All folder management, incremental indexing, and retrieval run synchronously on 
 
 | Method | Signature / Return | Purpose |
 | --- | --- | --- |
-| `Store::add_knowledge_folder` | `(name, root_path) -> StoreResult<KnowledgeFolder>` | Validates that `root_path` is an existing directory, canonicalizes it via `fs::canonicalize`, and registers it enabled by default (UUID v7 `id`). |
+| `Store::add_knowledge_folder` | `(name, root_path) -> StoreResult<KnowledgeFolder>` | Validates that `root_path` is an existing directory, canonicalizes it via `fs::canonicalize`, and registers it enabled by default (UUID v7 `id`). On Windows the path is stored and shown without its `\\?\` prefix, unless it is too long or has a name that only works with it. Rows of older versions that still have the prefix are recognized and shown without it. |
 | `Store::list_knowledge_folders` | `() -> StoreResult<Vec<KnowledgeFolder>>` | Lists all registered folders ordered case-insensitively by `name` then `id`, including cached `doc_count`, `chunk_count`, `last_indexed_at`, and the `index_report` of the last run. |
 | `Store::get_knowledge_folder` | `(folder_id) -> StoreResult<KnowledgeFolder>` | Fetches metadata for a single registered folder. |
 | `Store::toggle_knowledge_folder` | `(folder_id, enabled) -> StoreResult<()>` | Enables or disables a folder for retrieval without deleting its index. |
@@ -72,7 +74,7 @@ All folder management, incremental indexing, and retrieval run synchronously on 
 During `index_knowledge_folder`, Shale walks the canonical folder root in deterministic sorted order with strict safety boundaries:
 
 - **No symlink traversal**: Both directory and file symlinks (`file_type.is_symlink()`) are unconditionally skipped, preventing symlink cycles and preventing reads outside the registered root directory.
-- **`.gitignore` & `.shaleignore` support**: Respects ignore patterns from `.gitignore` and `.shaleignore` files encountered while walking the directory tree.
+- **`.gitignore` & `.shaleignore` support**: Respects ignore patterns from `.gitignore` and `.shaleignore` files encountered while walking the directory tree. On a file system that ignores case, other capitals such as `.GitIgnore` work too.
 - **Hidden files, directories & sensitive-file denylist**: Dotfiles/dotdirs (such as `.env`, `.ssh`, `.git`, `.vscode`) and sensitive secret/key/vault filenames (such as `*.secret.*`, `*.secrets.*`, `.env*`, private keys) are skipped automatically.
 - **Always-skipped build/dependency directories** (`SKIPPED_DIRS`):
   `.git`, `.hg`, `.svn`, `.venv`, `target`, `node_modules`, `dist`, `build`, `vendor`, `__pycache__`.
@@ -114,6 +116,7 @@ Every eligible file is read, hashed, chunked, and vectorized **outside** the SQL
 1. **Deterministic 128-bit FNV-1a `content_hash`**: If a file's relative path already exists in `knowledge_documents` with the same hash (and matching `semantic_model` when a `KnowledgeEmbedder` is active), it is skipped (`IndexStats.files_unchanged`).
 2. **Atomic update on edit**: Modified files have their old `knowledge_chunks` deleted and replaced in one SQLite transaction.
 3. **Pruning**: Files previously stored in `knowledge_documents` that no longer appear on disk, or whose current content cannot be indexed, are pruned from `knowledge_chunks`, `knowledge_chunks_fts`, and `knowledge_documents` (`IndexStats.files_removed`). "Not found" counts as deleted only if the file's folder can be listed at that moment and is still on the same device. If a drive or network share disconnects during a run, its passages are kept: when the whole folder is gone the run fails and changes nothing, and when a subfolder is gone its files are reported as `Unreadable`. A subfolder that is still missing when the next run starts counts as deleted.
+   If the whole folder is missing or completely empty when a run starts, or another volume is mounted at its path and none of the indexed files is there, the run also fails and keeps the index. The row then shows "Not reachable" until a later run finds the files. Shale cannot tell this apart from a folder that was emptied on purpose, so remove such a folder with **Remove**. On Windows another volume is recognized by the creation time of its root, which FAT and exFAT drives do not have.
 4. **Automatic FTS5 optimization**: Whenever a run writes `>= 64` chunks or removes `>= 32` files, Shale runs `INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('optimize')`.
 
 ---

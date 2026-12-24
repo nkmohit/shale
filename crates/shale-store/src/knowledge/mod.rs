@@ -20,12 +20,13 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use shale_core::{KnowledgeIndexReport, KnowledgeSkippedFile, fold_for_match};
+use shale_core::{KnowledgeIndexReport, KnowledgeIndexState, KnowledgeSkippedFile, fold_for_match};
 use uuid::Uuid;
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::repo::from_micros;
+use crate::windows_path::{indexed_file_path, simplify_windows_path};
 
 mod chunking;
 mod citations;
@@ -184,6 +185,21 @@ pub struct KnowledgeFolder {
     pub index_report: Option<KnowledgeIndexReport>,
 }
 
+impl KnowledgeFolder {
+    /// What the database knows about the index. An interrupted first run counts as
+    /// `Never`, because only a completed run sets `last_indexed_at`.
+    #[must_use]
+    pub fn index_state(&self) -> KnowledgeIndexState {
+        if self.index_report.as_ref().is_some_and(|r| r.unreachable) {
+            KnowledgeIndexState::Unreachable
+        } else if self.last_indexed_at.is_some() {
+            KnowledgeIndexState::Ready
+        } else {
+            KnowledgeIndexState::Never
+        }
+    }
+}
+
 /// Summary metrics returned by [`Store::index_knowledge_folder`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -212,6 +228,12 @@ pub struct IndexStats {
     pub files_removed: usize,
     /// Total chunks inserted into SQLite in this run.
     pub chunks_written: usize,
+    /// Documents in the index after this run.
+    #[serde(default)]
+    pub total_documents: u64,
+    /// Chunks in the index after this run.
+    #[serde(default)]
+    pub total_chunks: u64,
     /// Wall-clock duration of the indexing run in milliseconds.
     pub elapsed_ms: u64,
 }
@@ -265,9 +287,9 @@ impl Store {
     /// Registers a local directory as a knowledge folder.
     ///
     /// The path must exist and refer to a directory. It is canonicalized before
-    /// being stored so incremental re-indexing has a stable root. Registering a
-    /// directory whose canonical path is already present returns the existing
-    /// folder idempotently.
+    /// being stored so incremental re-indexing has a stable root, and stored without
+    /// the Windows `\\?\` prefix where possible. Registering a directory whose
+    /// canonical path is already present returns the existing folder idempotently.
     pub fn add_knowledge_folder(
         &self,
         name: &str,
@@ -280,7 +302,8 @@ impl Store {
                 "knowledge folder root path is not a directory",
             )));
         }
-        let root_str = canonical.to_string_lossy().into_owned();
+        let canonical_str = canonical.to_string_lossy();
+        let root_str = simplify_windows_path(&canonical_str).into_owned();
         let trimmed_name = name.trim();
         let final_name = if trimmed_name.is_empty() {
             canonical
@@ -298,8 +321,9 @@ impl Store {
                 .query_row(
                     "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at, index_report_json
                      FROM knowledge_folders
-                     WHERE root_path = ?1",
-                    params![root_str],
+                     WHERE root_path IN (?1, ?2)",
+                    // Older versions stored the canonical form as it is.
+                    params![root_str, canonical_str],
                     read_folder_row,
                 )
                 .optional()?;
@@ -372,12 +396,11 @@ impl Store {
                     let root_path: String = row.get(2)?;
                     let relative_path: String = row.get(3)?;
                     let byte_size: i64 = row.get(4)?;
-                    let abs = Path::new(&root_path).join(&relative_path);
                     Ok(shale_core::IndexedFileEntry {
                         folder_id,
                         folder_name,
+                        absolute_path: indexed_file_path(&root_path, &relative_path),
                         relative_path,
-                        absolute_path: abs.to_string_lossy().into_owned(),
                         size_bytes: u64::try_from(byte_size).unwrap_or(0),
                     })
                 })?
@@ -478,7 +501,8 @@ impl FolderRow {
         Ok(KnowledgeFolder {
             id: self.id,
             name: self.name,
-            root_path: self.root_path,
+            // Older versions stored paths with the Windows `\\?\` prefix.
+            root_path: simplify_windows_path(&self.root_path).into_owned(),
             enabled: self.enabled,
             doc_count: u64::try_from(self.doc_count).unwrap_or(0),
             chunk_count: u64::try_from(self.chunk_count).unwrap_or(0),
