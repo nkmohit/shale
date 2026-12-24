@@ -4973,7 +4973,7 @@ impl ShaleRootView {
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
                                     .child(
-                                        "Index local Markdown, code, and notes folders with built-in lexical BM25 + hashed feature-vector citations (plus optional Ollama / OpenAI-compatible semantic embeddings).",
+                                        "Index local Markdown, code, and notes folders with built-in lexical BM25 + hashed feature-vector citations (plus optional Ollama / OpenAI-compatible semantic embeddings). Folder switches here set the default for every chat; use the composer or Inspector to change one chat.",
                                     ),
                             ),
                     )

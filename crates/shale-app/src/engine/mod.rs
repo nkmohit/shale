@@ -103,6 +103,10 @@ const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
 /// Key in `app_settings` storing versioned user workspace preferences.
 const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
 
+/// Key in `app_settings` recording that the user closed the notice that knowledge
+/// excerpts are sent to a provider outside this device.
+const KNOWLEDGE_DISCLOSURE_SETTING_KEY: &str = "knowledge.remote_disclosure_acknowledged.v1";
+
 /// Maximum number of knowledge passages retrieved per RAG-enabled turn.
 const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
 
@@ -451,6 +455,14 @@ struct EngineState {
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
     rss_bytes: Arc<AtomicU64>,
+    /// Held while reading and emitting the knowledge override snapshot so
+    /// concurrent conversation lanes cannot deliver an older snapshot last.
+    knowledge_override_emit_lock: tokio::sync::Mutex<()>,
+    /// Folders turned off for a conversation whose choice could not be saved.
+    /// They stay excluded from its retrieval until a later choice is saved.
+    unsaved_knowledge_exclusions: Mutex<HashSet<(ConversationId, String)>>,
+    /// Folders whose removal is queued or running. No conversation searches them.
+    knowledge_folders_being_removed: Mutex<HashSet<String>>,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -538,6 +550,9 @@ impl ShaleEngine {
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
             rss_bytes: Arc::clone(&rss_bytes),
+            knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
+            unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
+            knowledge_folders_being_removed: Mutex::new(HashSet::new()),
         });
 
         // Background RSS sampler task (runs off UI thread).

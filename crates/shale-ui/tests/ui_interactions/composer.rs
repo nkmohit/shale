@@ -1005,6 +1005,258 @@ fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn issue_460_knowledge_pill_changes_only_the_open_conversation(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    let (conv_id, folder_id) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-knowledge-0", cx);
+            let state = view.read(cx).state();
+            let folder = &state.knowledge_folders[0];
+            assert!(folder.enabled, "the folder default must not change");
+            assert!(!state.is_knowledge_folder_active(folder));
+            assert!(!state.uses_knowledge());
+            let ids = (state.active_conversation_id().unwrap(), folder.id.clone());
+
+            // Another conversation still uses the folder.
+            let other = shale_core::ConversationTree::new(shale_core::Conversation::new("Other"));
+            view.update(cx, |v, cx| {
+                v.state_mut()
+                    .apply_core_event(CoreEvent::ConversationLoaded {
+                        tree: Box::new(other),
+                    });
+                cx.notify();
+            });
+            assert!(view.read(cx).state().uses_knowledge());
+            ids
+        })
+        .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SetConversationKnowledgeFolder { conversation_id, folder_id: fid, enabled: Some(false) }
+            if *conversation_id == conv_id && *fid == folder_id
+    )));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, AppCommand::ToggleKnowledgeFolder { .. }))
+    );
+}
+
+#[gpui_kit::test]
+fn issue_460_folder_mention_changes_only_the_open_conversation(cx: &mut TestAppContext) {
+    // Knowledge RAG off, one folder on by default and one off by default.
+    let mut state = demo_showcase_state();
+    state.notifications.clear();
+    state.knowledge_rag_enabled = false;
+    let mut off_by_default = state.knowledge_folders[0].clone();
+    off_by_default.id = "private".into();
+    off_by_default.name = "private".into();
+    off_by_default.enabled = false;
+    state.knowledge_folders.push(off_by_default);
+    let defaults: Vec<bool> = state.knowledge_folders.iter().map(|f| f.enabled).collect();
+    let conv_id = state.active_conversation_id().unwrap();
+    // Another chat with its own choice, which must survive too.
+    let chosen = shale_core::ConversationTree::new(shale_core::Conversation::new("Chosen"));
+    let chosen_choices = std::collections::HashMap::from([("private".to_owned(), false)]);
+    state
+        .conversation_knowledge_overrides
+        .insert(chosen.conversation().id, chosen_choices.clone());
+    let (handle, view, commands) = mount_window(cx, state);
+
+    for folder_name in ["docs", "private"] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let draft = format!("@folder {folder_name}");
+            let composer = view.read(cx).composer_input().clone();
+            composer.update(cx, |s, cx| {
+                s.set_value(draft.clone(), window, cx);
+                s.set_cursor_position(
+                    gpui_kit::component::input::Position::new(0, draft.chars().count() as u32),
+                    window,
+                    cx,
+                );
+                cx.emit(gpui_kit::component::input::InputEvent::Change);
+            });
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(view.read(cx).state().mention_menu_open);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        let state = view.read(cx).state();
+        assert!(!state.knowledge_rag_enabled, "the setting is for all chats");
+        assert!(!state.uses_knowledge());
+        assert!(
+            state
+                .notifications
+                .iter()
+                .any(|n| n.title == "Knowledge RAG Is Off"),
+            "the user must learn why the folder is not searched"
+        );
+        assert_eq!(state.active_knowledge_folders().count(), 2);
+
+        view.update(cx, |v, _| {
+            let state = v.state_mut();
+            let now: Vec<bool> = state.knowledge_folders.iter().map(|f| f.enabled).collect();
+            assert_eq!(now, defaults, "the defaults must not change");
+            assert_eq!(
+                state.conversation_knowledge_overrides[&chosen.conversation().id],
+                chosen_choices
+            );
+            let untouched =
+                shale_core::ConversationTree::new(shale_core::Conversation::new("Untouched"));
+            for other in [untouched, chosen] {
+                state.apply_core_event(CoreEvent::ConversationLoaded {
+                    tree: Box::new(other),
+                });
+                assert!(!state.uses_knowledge());
+                // Even when the user turns Knowledge RAG on later.
+                let active: Vec<_> = state
+                    .active_knowledge_folders()
+                    .map(|f| f.name.clone())
+                    .collect();
+                assert_eq!(active, ["docs"]);
+            }
+        });
+    })
+    .unwrap();
+
+    let commands = commands.lock().unwrap();
+    let choices: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SetConversationKnowledgeFolder {
+                conversation_id,
+                folder_id,
+                enabled,
+            } => Some((*conversation_id, folder_id.as_str(), *enabled)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        choices,
+        [
+            (conv_id, "demo-docs", None),
+            (conv_id, "private", Some(true))
+        ]
+    );
+    assert!(!commands.iter().any(|c| matches!(
+        c,
+        AppCommand::ToggleKnowledgeFolder { .. } | AppCommand::SavePreferences { .. }
+    )));
+}
+
+#[gpui_kit::test]
+fn issue_460_rag_button_shows_the_setting_when_no_folder_is_on(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let folder_id = state.knowledge_folders[0].id.clone();
+    let _ = state.set_knowledge_folder_active(&folder_id, false);
+    let (handle, _view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("composer-knowledge-toggle").label(),
+            Some("Knowledge RAG enabled, no folder on in this chat")
+        );
+        window.click("composer-knowledge-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("composer-knowledge-toggle").label(),
+            Some("Knowledge RAG disabled")
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn issue_460_turning_a_folder_off_is_always_stored_and_only_on_can_follow_the_default() {
+    let mut state = demo_showcase_state();
+    let folder_id = state.knowledge_folders[0].id.clone();
+    let choose = |state: &mut shale_ui::ShaleUiState, default_enabled, enabled| {
+        state.knowledge_folders[0].enabled = default_enabled;
+        let command = state.set_knowledge_folder_active(&folder_id, enabled);
+        assert_eq!(
+            state.is_knowledge_folder_active(&state.knowledge_folders[0]),
+            enabled
+        );
+        match command {
+            Some(AppCommand::SetConversationKnowledgeFolder { enabled, .. }) => enabled,
+            other => panic!("expected a folder choice, got {other:?}"),
+        }
+    };
+    assert_eq!(choose(&mut state, true, false), Some(false));
+    assert_eq!(choose(&mut state, true, true), None);
+    assert_eq!(choose(&mut state, false, true), Some(true));
+    // The stored default can still be "on" here, so "off" must be explicit.
+    assert_eq!(choose(&mut state, false, false), Some(false));
+}
+
+#[gpui_kit::test]
+fn issue_460_new_chat_folder_choice_is_persisted_before_its_first_message(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.active_tree = None;
+    state.composer_attachments.clear();
+    let mut second_folder = state.knowledge_folders[0].clone();
+    second_folder.id = "second".into();
+    state.knowledge_folders.push(second_folder);
+    let off_folder = state.knowledge_folders[0].id.clone();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-knowledge-0", cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Hello", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        let created = shale_core::ConversationTree::new(shale_core::Conversation::new("New"));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(created),
+                },
+                window,
+                cx,
+            );
+        });
+        let state = view.read(cx).state();
+        assert!(!state.is_knowledge_folder_active(&state.knowledge_folders[0]));
+        assert!(state.draft_knowledge_overrides.is_empty());
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    let set_ix = cmds
+        .iter()
+        .position(|c| {
+            matches!(
+                c,
+                AppCommand::SetConversationKnowledgeFolder { folder_id, enabled: Some(false), .. }
+                    if *folder_id == off_folder
+            )
+        })
+        .expect("draft folder choice must be persisted");
+    let send_ix = cmds
+        .iter()
+        .position(|c| matches!(c, AppCommand::SendMessage { .. }))
+        .expect("queued message must be sent");
+    assert!(set_ix < send_ix);
+}
+
+#[gpui_kit::test]
 fn composer_toolbar_controls_do_not_clip_at_900x600_across_scales_and_large_threads(
     cx: &mut TestAppContext,
 ) {

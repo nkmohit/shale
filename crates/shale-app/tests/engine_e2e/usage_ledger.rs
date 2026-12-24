@@ -145,6 +145,7 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
     let mut h = spawn(400.0, 8).await;
     h.handle
         .send(AppCommand::RunQuickAsk {
+            window_id: WindowId::new(),
             request_id: 1,
             prompt: "Explain Pin".into(),
             provider_id: None,
@@ -166,6 +167,7 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
 
     h.handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: "Explain Pin".into(),
             response: "Pin prevents moves.".into(),

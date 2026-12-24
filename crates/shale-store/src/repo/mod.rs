@@ -2,7 +2,7 @@
 
 mod analytics;
 mod arena;
-mod conversations;
+pub(crate) mod conversations;
 mod folders;
 mod mcp;
 mod messages;
@@ -63,7 +63,7 @@ pub(crate) fn enum_from_string<T: DeserializeOwned>(
         .map_err(|e| StoreError::corrupt(ctx, e))
 }
 
-pub(super) fn parse_id<T: FromStr<Err = uuid::Error>>(
+pub(crate) fn parse_id<T: FromStr<Err = uuid::Error>>(
     ctx: &'static str,
     s: &str,
 ) -> StoreResult<T> {

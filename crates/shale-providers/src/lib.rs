@@ -60,7 +60,8 @@ pub use gemini::{
 };
 pub use html_text::strip_html_to_text;
 pub use http::{
-    DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
+    DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_loopback_base_url,
+    is_loopback_ip, is_private_ip,
 };
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
