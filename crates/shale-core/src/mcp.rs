@@ -736,7 +736,7 @@ mod tests {
             },
             McpToolSpec {
                 output_schema: Some(serde_json::json!({"type": "object"})),
-                ..tool.clone()
+                ..tool
             },
         ] {
             assert_ne!(

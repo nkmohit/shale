@@ -885,6 +885,7 @@ fn cache_test_tools() -> Vec<McpToolSpec> {
             name: name.into(),
             description: format!("{name} a file"),
             input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            ..McpToolSpec::default()
         })
         .collect()
 }
