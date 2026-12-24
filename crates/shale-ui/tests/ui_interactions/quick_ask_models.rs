@@ -80,6 +80,47 @@ fn quick_ask_inherits_active_provider_and_model_including_openai_compatible(
 }
 
 #[gpui_kit::test]
+fn quick_ask_sends_the_parameters_and_preset_of_its_own_window(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.configured_keys = vec![ProviderKind::Anthropic];
+    let presets = shale_core::builtin_presets();
+    let own = presets[1].clone();
+    state.presets = presets;
+    // The preset's prompt must be sent even while the parameters have none of their own.
+    state.active_preset_id = Some(own.id);
+    state.model_params = shale_core::ModelParams {
+        temperature: Some(1.25),
+        ..shale_core::ModelParams::default()
+    };
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Question", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+
+        let commands = commands.lock().unwrap();
+        let params = commands
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::RunQuickAsk { params, .. } => Some(params),
+                _ => None,
+            })
+            .expect("RunQuickAsk emitted");
+        assert_eq!(params.temperature, Some(1.25));
+        assert_eq!(params.system_prompt.as_ref(), Some(&own.system_prompt));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn quick_ask_model_chip_switches_models_and_warns_when_provider_has_no_key(
     cx: &mut TestAppContext,
 ) {

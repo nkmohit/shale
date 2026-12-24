@@ -243,6 +243,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             response,
             provider,
             model_id,
+            params,
             usage,
             latency,
         } => {
@@ -261,6 +262,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                         response,
                         provider,
                         model_id,
+                        params,
                         usage,
                         latency,
                     },

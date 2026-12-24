@@ -40,7 +40,6 @@ fn should_deliver_event_to_window(
 ) -> bool {
     match event {
         CoreEvent::SearchResults { window_id, .. }
-        | CoreEvent::ArenaStarted { window_id, .. }
         | CoreEvent::ArenaSessionsListed { window_id, .. }
         | CoreEvent::ArenaSessionsListFailed { window_id }
         | CoreEvent::ArenaSessionLoaded { window_id, .. } => *window_id == target_window_id,
@@ -728,6 +727,22 @@ mod tests {
         assert!(!should_deliver_event_to_window(&ev_b, win_a, false));
         assert!(should_deliver_event_to_window(&shared, win_a, false));
         assert!(should_deliver_event_to_window(&shared, win_b, false));
+        // Every window lists a run that is going, so that it can be stopped from there.
+        let started = CoreEvent::ArenaStarted {
+            window_id: win_a,
+            session: Box::new(
+                shale_core::ArenaSession::new(
+                    "Compare",
+                    vec![shale_core::ArenaColumn::new(
+                        shale_core::ProviderKind::OpenAi,
+                        "gpt-4.1",
+                        shale_core::ModelParams::default(),
+                    )],
+                )
+                .expect("valid session"),
+            ),
+        };
+        assert!(should_deliver_event_to_window(&started, win_b, false));
         assert!(should_deliver_event_to_window(&list_a, win_a, false));
         assert!(!should_deliver_event_to_window(&list_a, win_b, false));
         assert!(!should_deliver_event_to_window(&notice, win_a, false));

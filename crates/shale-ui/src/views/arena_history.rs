@@ -1,4 +1,4 @@
-//! Arena history: a list of past runs that can be reopened or deleted.
+//! Arena history: a list of runs. Past ones can be reopened or deleted, live ones stopped.
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -207,7 +207,20 @@ impl ShaleRootView {
             relative_time_short(summary.created_at)
         );
 
-        let actions = if confirming {
+        let actions = if summary.is_running {
+            // Also for a run of another window: that window may be closed, and the run costs money.
+            h_flex().flex_shrink_0().child(
+                Button::new(SharedString::from(format!("arena-history-stop-{ix}")))
+                    .outline()
+                    .xsmall()
+                    .label("Stop")
+                    .accessibility_label(format!("Stop Arena run: {title}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.emit_command(AppCommand::StopArena { session_id });
+                        cx.notify();
+                    })),
+            )
+        } else if confirming {
             h_flex()
                 .gap(px(6.))
                 .items_center()
@@ -253,7 +266,7 @@ impl ShaleRootView {
                         .xsmall()
                         .label("Reopen")
                         .accessibility_label(format!("Reopen Arena run: {title}"))
-                        .disabled(summary.is_running || self.state.is_arena_streaming())
+                        .disabled(self.state.is_arena_streaming())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.request_arena_reopen(session_id, cx);
                         })),
@@ -264,7 +277,6 @@ impl ShaleRootView {
                         .xsmall()
                         .icon(IconName::Delete)
                         .accessibility_label(format!("Delete Arena run: {title}"))
-                        .disabled(summary.is_running)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.arena_history.confirm_delete = Some(session_id);
                             cx.notify();

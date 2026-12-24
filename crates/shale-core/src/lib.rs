@@ -165,6 +165,7 @@ mod tests {
             response: "Write-ahead logging.".into(),
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
         };
@@ -184,6 +185,7 @@ mod tests {
             response: "Hello".into(),
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
         };

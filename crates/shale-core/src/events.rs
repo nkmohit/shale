@@ -571,6 +571,8 @@ pub enum AppCommand {
     /// Permanently deletes a persisted arena session.
     DeleteArenaSession { session_id: ArenaSessionId },
     /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
+    ///
+    /// `params` are used as sent, because each window has its own model, parameters and preset.
     RunQuickAsk {
         request_id: u64,
         prompt: String,
@@ -591,6 +593,8 @@ pub enum AppCommand {
         response: String,
         provider: ProviderKind,
         model_id: String,
+        /// The asking window's parameters, used when `response` is empty and must be streamed.
+        params: ModelParams,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
     },

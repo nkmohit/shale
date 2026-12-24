@@ -197,6 +197,7 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
             response: String::new(),
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
         })

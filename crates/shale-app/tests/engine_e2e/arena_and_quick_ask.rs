@@ -150,6 +150,7 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             response: "Amortized O(1) time.".into(),
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
         })
@@ -707,6 +708,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
             response: streamed.clone(),
             provider: ProviderKind::OpenAiCompatible,
             model_id: model,
+            params: ModelParams::default(),
             usage: Some(expected_usage),
             latency: Some(expected_latency),
         })
@@ -1233,6 +1235,100 @@ async fn arena_runs_of_two_windows_stream_side_by_side() {
     mock.shutdown().await;
 }
 
+/// The window of a run can be closed while the run goes on, so any window must be able to find it
+/// in its list and stop it.
+#[tokio::test]
+async fn another_window_lists_and_stops_a_running_arena_run() {
+    // More than a minute of output, so the run cannot end by itself during the test.
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(20.0, 5, 2_000))
+        .await
+        .expect("spawn mock server");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    let target = ArenaTarget::new(
+        ProviderKind::OpenAiCompatible,
+        MOCK_ARENA_MODELS[0].0,
+        ModelParams::default(),
+    );
+    handle
+        .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
+            prompt: "Which queue?".into(),
+            targets: vec![target.clone(), target],
+        })
+        .unwrap();
+    let mut arrived = [String::new(), String::new()];
+    recv_until(&mut rx, Duration::from_secs(10), |ev| {
+        if let CoreEvent::ArenaDelta {
+            column_index,
+            text_delta,
+            ..
+        } = ev
+        {
+            arrived[column_index].push_str(&text_delta);
+        }
+        arrived.iter().all(|text| !text.is_empty()).then_some(())
+    })
+    .await;
+
+    let other_window = shale_core::WindowId::new();
+    let list = || {
+        handle
+            .send(AppCommand::ListArenaSessions {
+                window_id: other_window,
+                limit: 10,
+            })
+            .unwrap();
+    };
+    let listed = |ev| match ev {
+        CoreEvent::ArenaSessionsListed {
+            window_id,
+            sessions,
+            ..
+        } if window_id == other_window => Some(sessions),
+        _ => None,
+    };
+    list();
+    let rows = recv_until(&mut rx, Duration::from_secs(10), listed).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].is_running);
+
+    let session_id = rows[0].id;
+    handle.send(AppCommand::StopArena { session_id }).unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::ArenaRunEnded { session_id: ended } if ended == session_id => Some(()),
+        _ => None,
+    })
+    .await;
+    list();
+    let rows = recv_until(&mut rx, Duration::from_secs(10), listed).await;
+    assert!(!rows[0].is_running);
+
+    let saved = store.load_arena_session(session_id).unwrap();
+    for (column, arrived) in saved.columns.iter().zip(&arrived) {
+        assert_eq!(column.status, MessageStatus::Cancelled);
+        assert!(column.content.starts_with(arrived.as_str()));
+    }
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
+
 #[tokio::test]
 async fn running_arena_session_cannot_be_deleted_or_reopened() {
     // Slow stream so the run is still live while the commands are handled.
@@ -1346,6 +1442,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
                 .into(),
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
         })
@@ -1413,6 +1510,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             response: "FTS5 defaults to the unicode61 tokenizer with prefix indexing.".into(),
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
         })
@@ -1528,4 +1626,116 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
     );
 
     reopened_handle.shutdown_and_wait().await;
+}
+
+/// Quick Ask runs with the parameters of the window that asked, not with those of the preset that
+/// was chosen last in any window. That also holds when its question is opened as a chat before
+/// there is an answer.
+#[tokio::test]
+async fn quick_ask_uses_the_parameters_of_its_own_window() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Replies to every request and passes its JSON body on.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (body_tx, mut bodies) = mpsc::unbounded_channel::<serde_json::Value>();
+    let mock_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let body_tx = body_tx.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                    // The body is complete as soon as it parses.
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(body) = serde_json::from_slice(&request[end + 4..])
+                    {
+                        let _ = body_tx.send(body);
+                        break;
+                    }
+                }
+                let sse = concat!(
+                    r#"data: {"id":"1","object":"chat.completion.chunk","choices":[{"index":0,"#,
+                    r#""delta":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}"#,
+                    "\n\ndata: [DONE]\n\n"
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    // Another window chooses a preset.
+    let chosen_elsewhere = shale_core::builtin_presets()[1].id;
+    handle
+        .send(AppCommand::SelectPreset {
+            preset_id: chosen_elsewhere,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::PresetsUpdated {
+            active_preset_id, ..
+        } if active_preset_id == Some(chosen_elsewhere) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let params = ModelParams {
+        system_prompt: Some("Prompt of this window".into()),
+        ..ModelParams::default()
+    };
+    let run = AppCommand::RunQuickAsk {
+        request_id: 1,
+        prompt: "Question".into(),
+        provider_id: None,
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "gpt-4.1".into(),
+        params: params.clone(),
+    };
+    let open_as_chat = AppCommand::PromoteQuickAsk {
+        conversation_id: None,
+        prompt: "Question".into(),
+        response: String::new(),
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "gpt-4.1".into(),
+        params,
+        usage: None,
+        latency: None,
+    };
+    for command in [run, open_as_chat] {
+        let label = format!("{command:?}");
+        handle.send(command).unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(10), bodies.recv())
+            .await
+            .expect("request sent")
+            .expect("mock server is running");
+        assert_eq!(
+            body["messages"][0]["content"], "Prompt of this window",
+            "{label}: {body}"
+        );
+    }
+
+    handle.shutdown();
+    mock_task.abort();
 }

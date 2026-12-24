@@ -21,7 +21,7 @@ use super::*;
 pub(super) struct ArenaRun {
     /// Window that started the run and that alone may replace it.
     window_id: WindowId,
-    session: ArenaSession,
+    pub(super) session: ArenaSession,
     pub(super) cancel: CancellationToken,
     remaining_columns: usize,
     /// Serializes every SQLite write for this session, so that a column
@@ -47,6 +47,10 @@ impl Drop for ArenaColumnGuard {
 
 pub(super) fn dispatch_stop_arena(state: &Arc<EngineState>, session_id: ArenaSessionId) {
     state.cancel_arena_session(session_id);
+    // A window that missed the end of the run still offers Stop for it. Tell it again.
+    if !state.is_arena_session_active(session_id) {
+        state.emit(CoreEvent::ArenaRunEnded { session_id });
+    }
 }
 
 pub(super) async fn handle_run_arena(
@@ -628,6 +632,45 @@ mod tests {
             },
         );
         session_id
+    }
+
+    #[tokio::test]
+    async fn list_and_stop_report_what_is_really_running() {
+        let (state, mut rx) = test_engine_state();
+        let session_id = register_live_run(&state);
+        // As if the first save had failed: the run still costs money, so it must be listed.
+        state.store.delete_arena_session(session_id).unwrap();
+        let window_id = WindowId::new();
+        super::super::arena_history::handle_list_arena_sessions(&state, window_id, 10).await;
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            matches!(
+                &events[..],
+                [CoreEvent::ArenaSessionsListed { sessions, .. }]
+                    if sessions.len() == 1 && sessions[0].id == session_id && sessions[0].is_running
+            ),
+            "{events:?}"
+        );
+
+        // A live run reports its own end, once its columns have stopped.
+        dispatch_stop_arena(&state, session_id);
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state.active_arenas.lock().unwrap()[&session_id]
+                .cancel
+                .is_cancelled()
+        );
+
+        // A window that missed that end still offers Stop, and must learn that the run is over.
+        state.active_arenas.lock().unwrap().clear();
+        dispatch_stop_arena(&state, session_id);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CoreEvent::ArenaRunEnded { session_id: ended }) if ended == session_id
+        ));
     }
 
     fn completion(session_id: ArenaSessionId, status: MessageStatus) -> ArenaColumnCompletion {

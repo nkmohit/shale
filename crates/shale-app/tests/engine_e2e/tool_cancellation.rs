@@ -25,17 +25,7 @@ async fn stop_generation_on_conversation_a_leaves_conversation_b_pending_mcp_app
             config: mock_stdio_mcp_config("mock-fs", &crash_flag),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, tools }
-            if servers.iter().any(|(cfg, st)| {
-                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    wait_mcp_connected(&mut rx, "mock-fs").await;
 
     let conv_a = shale_core::ConversationId::new();
     let conv_b = shale_core::ConversationId::new();
@@ -183,18 +173,7 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
             config: mock_stdio_mcp_config("mock-multi", &crash_flag),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, tools }
-            if servers.iter().any(|(cfg, st)| {
-                cfg.id == "mock-multi"
-                    && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && tools.len() >= 2 =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    wait_mcp_connected(&mut rx, "mock-multi").await;
 
     let conv_id = shale_core::ConversationId::new();
     handle
@@ -288,17 +267,7 @@ async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denie
             config: mock_stdio_slow_mcp_config("mock-slow", &started_flag, &cancel_log),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, tools }
-            if servers.iter().any(|(cfg, st)| {
-                cfg.id == "mock-slow" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    wait_mcp_connected(&mut rx, "mock-slow").await;
 
     let conv_id = shale_core::ConversationId::new();
     handle
@@ -444,17 +413,7 @@ async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
             config: mock_stdio_slow_mcp_config("mock-slow", &started_flag, &cancel_log),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, tools }
-            if servers.iter().any(|(cfg, st)| {
-                cfg.id == "mock-slow" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && tools.iter().any(|tool| tool.name == "echo_tool") =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    wait_mcp_connected(&mut rx, "mock-slow").await;
 
     handle
         .send(AppCommand::SetToolAlwaysAllow {
@@ -606,17 +565,7 @@ async fn branch_navigation_keeps_pending_mcp_approval_on_streaming_branch() {
             config: mock_stdio_mcp_config("mock-fs", &crash_flag),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, tools }
-            if servers.iter().any(|(cfg, st)| {
-                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    wait_mcp_connected(&mut rx, "mock-fs").await;
 
     handle
         .send(AppCommand::Regenerate {

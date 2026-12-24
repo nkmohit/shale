@@ -1030,6 +1030,7 @@ async fn failed_selection_and_promotion_name_the_conversation_and_window() {
             response: "Answer".into(),
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
         },

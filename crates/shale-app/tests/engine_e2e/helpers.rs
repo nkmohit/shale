@@ -20,6 +20,35 @@ where
     .expect("timed out waiting for expected CoreEvent")
 }
 
+/// Waits until the engine reports the outcome of connecting to `server_id`.
+///
+/// Starting the server's Python process can take longer than any short limit on a busy machine.
+/// The engine limits the connection itself and reports a failure as an error status, so this
+/// waits for that report. The outer limit only keeps an engine that never reports from hanging
+/// the test run.
+pub(super) async fn wait_mcp_connected(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    server_id: &str,
+) {
+    recv_until(rx, Duration::from_secs(60), |ev| {
+        let CoreEvent::McpServersUpdated { servers, tools } = ev else {
+            return None;
+        };
+        let (_, status) = servers.iter().find(|(cfg, _)| cfg.id == server_id)?;
+        match status {
+            shale_core::McpServerStatus::Connected { tool_count } => {
+                let listed = tools.iter().filter(|tool| tool.server_id == server_id);
+                (*tool_count > 0 && listed.count() == *tool_count).then_some(())
+            }
+            shale_core::McpServerStatus::Error(error) => {
+                panic!("MCP server {server_id} did not start: {error}")
+            }
+            _ => None,
+        }
+    })
+    .await;
+}
+
 pub(super) fn test_engine_config() -> EngineConfig {
     EngineConfig {
         auto_detect_local: false,

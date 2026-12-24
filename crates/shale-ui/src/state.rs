@@ -3338,6 +3338,13 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::ArenaStarted { window_id, session } => {
+                // Every window lists the run, so that it can be stopped from any of them, also
+                // after its own window has closed.
+                if let Some(rows) = &mut self.arena_history.sessions
+                    && rows.iter().all(|row| row.id != session.id)
+                {
+                    rows.insert(0, ArenaSessionSummary::new(&session, true));
+                }
                 if window_id != self.window_id {
                     return effect;
                 }
@@ -5707,8 +5714,9 @@ impl ShaleUiState {
         }
     }
 
-    /// Returns the parameters an Arena column uses unless it has its own override: the live chat
-    /// parameters, falling back to the active preset's system prompt when none is set.
+    /// Returns the parameters that Quick Ask uses, and an Arena column without its own override:
+    /// this window's chat parameters, falling back to the active preset's system prompt when none
+    /// is set.
     #[must_use]
     pub fn inherited_arena_params(&self) -> ModelParams {
         let is_set = |prompt: &String| !prompt.trim().is_empty();

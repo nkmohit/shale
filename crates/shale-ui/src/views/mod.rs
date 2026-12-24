@@ -3883,7 +3883,7 @@ impl ShaleRootView {
         let provider = self.state.quick_ask.provider;
         let provider_id = self.resolved_quick_ask_provider_id();
         let model_id = self.state.quick_ask.model_id.clone();
-        let params = self.state.model_params.clone();
+        let params = self.state.inherited_arena_params();
 
         self.state.quick_ask.clear_answer();
         self.state.quick_ask.prompt = prompt.clone();
@@ -3970,7 +3970,7 @@ impl ShaleRootView {
                 provider_id,
                 provider,
                 model_id,
-                params: self.state.model_params.clone(),
+                params: self.state.inherited_arena_params(),
                 use_knowledge: false,
             });
             self.emit_command(AppCommand::CreateConversation {
@@ -4015,6 +4015,7 @@ impl ShaleRootView {
             response,
             provider,
             model_id,
+            params: self.state.inherited_arena_params(),
             usage,
             latency,
         });

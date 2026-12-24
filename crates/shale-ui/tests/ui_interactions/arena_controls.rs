@@ -627,6 +627,74 @@ fn arena_history_lists_reopens_and_deletes_past_runs(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn arena_history_stops_a_run_of_another_window(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    let column = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default());
+    let session = ArenaSession::new("Costly question", vec![column.clone(), column])
+        .expect("valid arena session");
+    let session_id = session.id;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("arena-history-toggle", cx);
+        view.update(cx, |v, cx| {
+            let window_id = v.state().window_id;
+            v.apply_core_event(
+                CoreEvent::ArenaSessionsListed {
+                    window_id,
+                    sessions: Vec::new(),
+                    has_more: false,
+                },
+                window,
+                cx,
+            );
+            // The run starts elsewhere while the list is open here.
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: shale_core::WindowId::new(),
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            assert!(v.state().arena_session.is_none());
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history-open-0").is_none());
+        assert!(window.try_find("arena-history-delete-0").is_none());
+        assert_eq!(
+            window
+                .find("arena-history-stop-0")
+                .label()
+                .map(|l| l.to_string()),
+            Some("Stop Arena run: Costly question".to_owned())
+        );
+
+        commands.lock().unwrap().clear();
+        window.click("arena-history-stop-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
+            [AppCommand::StopArena { session_id: id }] if id == session_id
+        ));
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::ArenaRunEnded { session_id }, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history-stop-0").is_none());
+        commands.lock().unwrap().clear();
+        window.click("arena-history-open-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
+            [AppCommand::OpenArenaSession { session_id: id, .. }] if id == session_id
+        ));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn reopening_an_arena_run_restores_its_prompt_only_in_the_window_that_asked(
     cx: &mut TestAppContext,
 ) {

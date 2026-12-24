@@ -560,6 +560,7 @@ fn selection_superseding_commands(
                 response: "Answer".into(),
                 provider: ProviderKind::OpenAiCompatible,
                 model_id,
+                params: ModelParams::default(),
                 usage: None,
                 latency: None,
             },
