@@ -7,8 +7,8 @@ use shale_core::{
     ArenaColumn, ArenaContext, ArenaRequest, ArenaSession, ArenaSessionId, ArenaTarget,
     ConversationId, CoreEvent, GenerationMeter, ImageTokenRule, LOCAL_PRIVATE_PRESET_ID,
     MAX_ARENA_COLUMNS, Message, MessageId, MessageStatus, ModelPricing, NoticeScope,
-    NotificationLevel, ProviderConfig, ProviderId, ReplyPricing, RequestLimits, ResponseLatency,
-    TokenUsage, WindowId, clean_imported_messages, estimate_cost_with_images,
+    NotificationLevel, ProviderConfig, ProviderId, RatedReply, ReplyPricing, RequestLimits,
+    ResponseLatency, TokenUsage, WindowId, clean_imported_messages, estimate_cost_with_images,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -591,11 +591,25 @@ pub(super) async fn handle_retry_arena_column(
 
     let request = ArenaColumnRequest::new(&session, column_index, &history, request_target);
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.save_arena_session(&session)).await {
+    // The rating was for the answer that is gone now.
+    let reply = RatedReply::ArenaColumn {
+        session_id,
+        column_index,
+    };
+    let saved = tokio::task::spawn_blocking(move || {
+        store.set_reply_rating(reply, None)?;
+        store.save_arena_session(&session)
+    });
+    match saved.await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => state.report_persistence_error("Failed to persist Arena session", err),
         Err(err) => state.report_persistence_error("Arena session persistence task failed", err),
     }
+    state.emit(CoreEvent::ReplyRated {
+        reply,
+        rating: None,
+    });
+    state.dispatch_rating_summary();
     tokio::spawn(with_notice_scope(
         NoticeScope::Window(window_id),
         run_arena_column(Arc::clone(state), request, col_cancel),

@@ -277,6 +277,7 @@ pub(super) async fn handle_delete_conversation(
             state.forget_unsaved_replies(conversation_id).await;
             state.forget_drafts(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
+            state.dispatch_rating_summary();
         }
         Ok(Err(err)) => {
             state.clear_conversation_deleted(conversation_id);
@@ -688,6 +689,8 @@ pub(super) async fn handle_delete_message(
             state
                 .emit_conversation_summary_updated(conversation_id)
                 .await;
+            // The ratings of the removed replies are gone too.
+            state.dispatch_rating_summary();
             true
         }
         Ok(Ok(None)) => {

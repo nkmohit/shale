@@ -19,6 +19,7 @@ use super::messages::{
     MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
 };
 use super::presets::find_preset;
+use super::ratings::conversation_ratings;
 use super::settings::set_setting_tx;
 use super::{
     enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json, parse_id, parse_opt_id,
@@ -489,11 +490,11 @@ impl Store {
         self.with_read_conn(|conn| load_conversation(conn, id))
     }
 
-    /// Loads the whole conversation (every branch) and the branch choices
-    /// remembered at its forks, using two indexed queries over one snapshot.
+    /// Loads the whole conversation (every branch), the branch choices remembered at its
+    /// forks and its ratings, with one indexed query for each over one snapshot.
     pub fn load_tree(&self, id: ConversationId) -> StoreResult<ConversationTree> {
         self.record_load_tree_call();
-        let (conversation, raw_rows, branch_choices) = self.with_read_snapshot(|conn| {
+        let (conversation, raw_rows, branch_choices, ratings) = self.with_read_snapshot(|conn| {
             let conversation = load_conversation(conn, id)?;
             let sql = format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC"
@@ -504,7 +505,12 @@ impl Store {
             for row in rows {
                 raw_rows.push(row?);
             }
-            Ok((conversation, raw_rows, load_branch_choices(conn, id)?))
+            Ok((
+                conversation,
+                raw_rows,
+                load_branch_choices(conn, id)?,
+                conversation_ratings(conn, id)?,
+            ))
         })?;
         let mut messages = Vec::with_capacity(raw_rows.len());
         for row in raw_rows {
@@ -512,6 +518,9 @@ impl Store {
         }
         let mut tree = ConversationTree::from_messages(conversation, messages)?;
         tree.restore_branch_choices(branch_choices);
+        for (message_id, rating) in ratings {
+            tree.set_rating(message_id, Some(rating));
+        }
         Ok(tree)
     }
 

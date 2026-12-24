@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use shale_core::{
     AppCommand, ArenaContext, Conversation, ConversationId, CoreEvent, MessageId, ModelBinding,
-    NoticeScope, NotificationLevel,
+    NoticeScope, NotificationLevel, RatedReply,
 };
 
 use crate::hotkey::HotkeyCommand;
@@ -71,6 +71,7 @@ use super::quick_ask::{
     PromoteQuickAskRequest, QuickAskStreamRequest, dispatch_cancel_quick_ask,
     dispatch_run_quick_ask, handle_promote_quick_ask,
 };
+use super::ratings::handle_rate_reply;
 use super::resume::{ContinueReplyParams, handle_continue_reply};
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
@@ -349,6 +350,23 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             state.enqueue_lane(LaneKey::Arena, async move {
                 handle_delete_arena_session(&s, session_id).await;
             });
+        }
+        AppCommand::RateReply { reply, rating } => {
+            state.rating_queue.push(reply, rating);
+            let s = Arc::clone(state);
+            match reply {
+                RatedReply::Message {
+                    conversation_id, ..
+                } => state.enqueue_lane(
+                    LaneKey::Conversation(conversation_id),
+                    with_notice_scope(NoticeScope::Conversation(conversation_id), async move {
+                        handle_rate_reply(&s, reply).await;
+                    }),
+                ),
+                RatedReply::ArenaColumn { .. } => state.enqueue_lane(LaneKey::Arena, async move {
+                    handle_rate_reply(&s, reply).await;
+                }),
+            }
         }
         AppCommand::RunQuickAsk {
             window_id,
@@ -1264,6 +1282,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         }
         AppCommand::RequestCostSummary { period } => {
             state.dispatch_cost_summary(period);
+            state.dispatch_rating_summary();
         }
         AppCommand::RebindGlobalShortcut { shortcut } => {
             dispatch_hotkey_command(state, HotkeyCommand::RebindQuickAsk { shortcut });

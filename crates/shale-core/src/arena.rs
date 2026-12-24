@@ -1,5 +1,7 @@
 //! Multi-model side-by-side arena comparison models.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +10,7 @@ use crate::events::KnowledgeCitation;
 use crate::ids::{ArenaSessionId, ConversationId, MessageId, ProviderId};
 use crate::outside_text::TextOrigin;
 use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
+use crate::rating::ReplyRating;
 use crate::reply_pricing::ReplyPricing;
 use crate::tree::{Attachment, Message, MessageStatus, count_images};
 
@@ -151,6 +154,10 @@ pub struct ArenaSession {
     /// Conversation this run continues, or `None` for a standalone prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ArenaContext>,
+    /// The user's ratings by column index. Independent of `winner`: picking a winner
+    /// rates nothing, and a rating picks no winner.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ratings: BTreeMap<usize, ReplyRating>,
 }
 
 impl ArenaSession {
@@ -169,6 +176,7 @@ impl ArenaSession {
             winner: None,
             created_at: Utc::now(),
             context: None,
+            ratings: BTreeMap::new(),
         })
     }
 
@@ -216,6 +224,8 @@ impl ArenaSession {
             });
         }
         *col = fresh;
+        // It was given to the answer that is replaced now.
+        self.ratings.remove(&column_index);
         if self.winner == Some(column_index) {
             self.winner = None;
         }
@@ -349,6 +359,18 @@ impl ArenaSession {
         Ok(())
     }
 
+    /// Sets the rating of `column_index`, or takes it back with `None`.
+    pub fn set_rating(&mut self, column_index: usize, rating: Option<ReplyRating>) {
+        match rating {
+            Some(rating) if column_index < self.columns.len() => {
+                self.ratings.insert(column_index, rating);
+            }
+            _ => {
+                self.ratings.remove(&column_index);
+            }
+        }
+    }
+
     /// Returns the winning column, if one has been picked.
     #[must_use]
     pub fn winning_column(&self) -> Option<&ArenaColumn> {
@@ -359,12 +381,16 @@ impl ArenaSession {
     ///
     /// A run cut short by a crash or forced quit is persisted mid-stream. No task will ever finish
     /// those columns, so a reopened session must not present them as live.
-    pub fn cancel_interrupted_columns(&mut self) {
+    /// Returns whether there were any.
+    pub fn cancel_interrupted_columns(&mut self) -> bool {
+        let mut changed = false;
         for col in &mut self.columns {
             if col.status.is_in_progress() {
                 col.status = MessageStatus::Cancelled;
+                changed = true;
             }
         }
+        changed
     }
 
     /// Total estimated USD cost across all columns in the session, including retried attempts.

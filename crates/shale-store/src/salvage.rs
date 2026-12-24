@@ -353,6 +353,14 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
          WHERE conversation_id NOT IN (SELECT id FROM conversations)",
         [],
     )?;
+    // A rating goes with its reply, and foreign keys are off during the copy.
+    dest.execute(
+        "DELETE FROM reply_ratings
+         WHERE (message_id IS NOT NULL AND message_id NOT IN (SELECT id FROM messages))
+            OR (arena_session_id IS NOT NULL
+                AND arena_session_id NOT IN (SELECT id FROM arena_sessions))",
+        [],
+    )?;
     // Adds only what is missing.
     dest.execute_batch(branch_choices_backfill())?;
     repair_knowledge(dest, &mut report)?;
@@ -417,7 +425,8 @@ INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES ('rebuild');
 
 /// Whether schema version 1 already had `table`.
 fn is_initial_table(table: &str) -> bool {
-    !["prompt_templates", "usage_ledger"].contains(&table) && !table.starts_with("knowledge_")
+    !["prompt_templates", "usage_ledger", "reply_ratings"].contains(&table)
+        && !table.starts_with("knowledge_")
 }
 
 fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {

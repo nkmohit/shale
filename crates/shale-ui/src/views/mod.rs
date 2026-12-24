@@ -32,6 +32,7 @@ pub mod overlays;
 mod primary_selection;
 mod provider_setup;
 pub(crate) mod quick_ask;
+mod rating;
 #[cfg(test)]
 mod redraw_tests;
 pub mod rich_blocks;
@@ -122,6 +123,8 @@ use crate::theme::{
     is_high_contrast_theme_name, is_shale_theme_applied, platform_shortcut,
     system_appearance_is_dark,
 };
+
+pub use rating::save_open_rating_notes;
 
 /// Callback invoked when the user requests opening a new independent workspace window
 /// (optionally focused on a specific conversation).
@@ -373,6 +376,11 @@ pub struct ShaleRootView {
     pub(crate) sidebar_search_input: Entity<InputState>,
     pub(crate) new_folder_input: Option<Entity<InputState>>,
     pub(crate) rename_input: Option<Entity<InputState>>,
+    pub(crate) rating_note_input: Entity<InputState>,
+    /// Contains the note field and its buttons, to notice when the focus leaves them.
+    pub(crate) rating_note_focus: FocusHandle,
+    /// The open note as it was loaded or last sent to be stored.
+    pub(crate) saved_rating_note: Option<String>,
     pub(crate) composer_input: Entity<TextareaState>,
     drafts: composer_drafts::ComposerDrafts,
     /// Whether the composer held a draft at any time since the last modifier key change. See
@@ -667,6 +675,36 @@ impl ShaleRootView {
         subscriptions.push(cx.on_window_closed(move |cx, closed_window| {
             if closed_window == this_window {
                 let _ = this_view.update(cx, |this, _| this.cancel_dictation());
+            }
+        }));
+
+        // Rating note Enter-to-save
+        let rating_note_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("What was good or bad? (optional)"));
+        subscriptions.push(cx.subscribe_in(
+            &rating_note_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_rating_note(window, cx);
+                }
+            },
+        ));
+
+        // Text in the note field is saved when the focus leaves it, also because its row
+        // or the whole window goes away. Quitting is covered by `save_open_rating_notes`.
+        let rating_note_focus = cx.focus_handle();
+        subscriptions.push(
+            cx.on_focus_out(&rating_note_focus, window, |this, _, window, cx| {
+                this.save_rating_draft(cx);
+                this.close_hidden_rating_note(window, cx);
+            }),
+        );
+        let own_window = window.window_handle().window_id();
+        let weak_view = cx.weak_entity();
+        subscriptions.push(cx.on_window_closed(move |cx, closed_window| {
+            if closed_window == own_window {
+                let _ = weak_view.update(cx, |this, cx| this.save_rating_draft(cx));
             }
         }));
 
@@ -1074,6 +1112,9 @@ impl ShaleRootView {
             sidebar_search_input,
             new_folder_input: None,
             rename_input: None,
+            rating_note_input,
+            rating_note_focus,
+            saved_rating_note: None,
             composer_input,
             drafts: composer_drafts::ComposerDrafts::default(),
             composer_had_draft_since_modifier_change: false,
@@ -1432,7 +1473,14 @@ impl ShaleRootView {
             .model_picker_target
             .is_some()
             .then(|| self.model_picker_matches(cx));
+        let had_rating_note = self.state.rating_note_editor.is_some();
         let mut effect = self.state.apply_engine_event(event);
+        if had_rating_note {
+            if self.state.rating_note_editor.is_none() {
+                self.release_rating_note_focus(window, cx);
+            }
+            self.close_hidden_rating_note(window, cx);
+        }
         if was_confirming_delete && self.state.pending_delete.is_none() {
             // The item is gone, and with it the focused dialog and the button that opened it.
             // Without a rendered focus target the workspace shortcuts would stop working.
@@ -7836,6 +7884,12 @@ impl ShaleRootView {
             .expect("rename_input is initialized when renaming a folder or conversation")
     }
 
+    /// Returns the inline rating note input state entity.
+    #[must_use]
+    pub fn rating_note_input(&self) -> &Entity<InputState> {
+        &self.rating_note_input
+    }
+
     /// Returns the Knowledge Base add-folder [`InputState`] entity.
     #[must_use]
     pub fn knowledge_folder_input(&self) -> &Entity<InputState> {
@@ -9859,7 +9913,11 @@ impl Render for ShaleRootView {
                 }),
             )
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                if this.is_folder_editor_on_top() {
+                if this.is_rating_note_focused(window, cx) {
+                    this.close_rating_note(window, cx);
+                    return;
+                }
+                if this.state.folder_ui.editor.is_some() {
                     this.dismiss_folder_editor(window, cx);
                     return;
                 }

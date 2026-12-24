@@ -40,19 +40,19 @@ use shale_core::{
     MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
     McpResourceTemplateSpec, McpServerAuth, McpServerConfig, McpServerStatus, McpToolAnnotations,
     McpToolHint, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId,
-    MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, Notice, NoticeScope,
+    MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, ModelRatings, Notice, NoticeScope,
     NotificationDuration, NotificationLevel, PresetId, PresetInstance, PromptLibrary, PromptSource,
     PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ProviderPrice,
-    ReadAloudStatus, ReasoningEffort, ReplyPricing, RequestLimits, ResponseLatency, Role,
-    SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
-    StoredData, TokenEstimator, TokenMeasurement, TokenUsage, ToolApprovalState, ToolCallId,
-    ToolCallRecord, ToolRefusal, UnsentDraft, UpdateCheckStatus, VoiceConfig, VoiceSessionId,
-    WindowId, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
-    estimate_message_tokens, estimate_message_tokens_without_images, estimate_tokens,
-    estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match,
-    inline_image_data, is_builtin_theme_name, is_image_generation_model, move_text_to_reasoning,
-    next_image_price_usd, normalize_lowercase_char, request_limits, reserved_output_tokens,
-    server_address,
+    RatedReply, ReadAloudStatus, ReasoningEffort, ReplyPricing, ReplyRating, RequestLimits,
+    ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
+    SpendScope, SpendStatus, StoredData, Thumb, TokenEstimator, TokenMeasurement, TokenUsage,
+    ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal, UnsentDraft, UpdateCheckStatus,
+    VoiceConfig, VoiceSessionId, WindowId, builtin_model_catalog, builtin_presets,
+    estimate_cost_for_model, estimate_message_tokens, estimate_message_tokens_without_images,
+    estimate_tokens, estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts,
+    fold_for_match, inline_image_data, is_builtin_theme_name, is_image_generation_model,
+    move_text_to_reasoning, next_image_price_usd, normalize_lowercase_char, request_limits,
+    reserved_output_tokens, server_address,
 };
 
 use crate::actions::global_shortcut_rules;
@@ -1425,6 +1425,14 @@ struct ComposerDraft {
     pending_mcp_requests: Vec<PendingMcpRequest>,
     /// Images still being converted; see [`ShaleUiState::pending_image_conversions`].
     pending_image_conversions: Vec<AttachmentId>,
+}
+
+/// The reply whose rating note is being written in this window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RatingNoteEditor {
+    pub reply: RatedReply,
+    /// Verdict the note is saved with. Follows changes made in other windows.
+    pub thumb: Thumb,
 }
 
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
@@ -2983,6 +2991,9 @@ pub struct ShaleUiState {
     pub usage_table_open: bool,
     /// Providers whose model rows are hidden in the Usage & Cost table.
     pub collapsed_usage_providers: HashSet<ProviderKind>,
+    /// Ratings per model for each period the engine has reported.
+    pub rating_summaries: HashMap<CostPeriod, Vec<ModelRatings>>,
+    pub rating_note_editor: Option<RatingNoteEditor>,
     pub monthly_budget_usd: f64,
     pub budget_warning_pct: f64,
     /// Seconds a chat request may wait for response headers before it fails.
@@ -3278,6 +3289,8 @@ impl Default for ShaleUiState {
             awaited_usage_period: None,
             usage_table_open: false,
             collapsed_usage_providers: HashSet::new(),
+            rating_summaries: HashMap::new(),
+            rating_note_editor: None,
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
             response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
@@ -5797,6 +5810,13 @@ impl ShaleUiState {
             // Handled by the root view, which owns the text of the dialog.
             CoreEvent::FolderSaveFinished { .. } => {}
             CoreEvent::ConversationDeleted { conversation_id } => {
+                // The note has nothing left to belong to, so it is not saved.
+                if self.rating_note_editor.is_some_and(|editor| {
+                    matches!(editor.reply, RatedReply::Message { conversation_id: rated, .. }
+                        if rated == conversation_id)
+                }) {
+                    self.rating_note_editor = None;
+                }
                 self.prune_conversation_citations(conversation_id);
                 // Another window may delete the thread while this one still asks about it.
                 if matches!(
@@ -5919,6 +5939,15 @@ impl ShaleUiState {
                     }
                     self.message_citation_order
                         .retain(|id| !removed.contains(id));
+                    if matches!(
+                        self.rating_note_editor,
+                        Some(RatingNoteEditor {
+                            reply: RatedReply::Message { message_id, .. },
+                            ..
+                        }) if removed.contains(&message_id)
+                    ) {
+                        self.rating_note_editor = None;
+                    }
                     if self
                         .editing_message_id
                         .is_some_and(|id| removed.contains(&id))
@@ -6539,6 +6568,46 @@ impl ShaleUiState {
                 {
                     let _ = session.pick_winner(column_index);
                 }
+            }
+            CoreEvent::ReplyRated { reply, rating } => {
+                if let Some(editor) = self
+                    .rating_note_editor
+                    .as_mut()
+                    .filter(|editor| editor.reply == reply)
+                {
+                    match &rating {
+                        Some(rating) => editor.thumb = rating.thumb,
+                        None => self.rating_note_editor = None,
+                    }
+                }
+                if let Some(row_ix) = self.rated_row(reply) {
+                    effect.push_remeasure_row(row_ix);
+                }
+                match reply {
+                    RatedReply::Message {
+                        conversation_id,
+                        message_id,
+                    } => {
+                        if let Some(tree) = &mut self.active_tree
+                            && tree.conversation().id == conversation_id
+                        {
+                            tree.set_rating(message_id, rating);
+                        }
+                    }
+                    RatedReply::ArenaColumn {
+                        session_id,
+                        column_index,
+                    } => {
+                        if let Some(session) = &mut self.arena_session
+                            && session.id == session_id
+                        {
+                            session.set_rating(column_index, rating);
+                        }
+                    }
+                }
+            }
+            CoreEvent::RatingSummaryUpdated { period, by_model } => {
+                self.rating_summaries.insert(period, by_model);
             }
             CoreEvent::QuickAskDelta {
                 window_id,
@@ -8788,6 +8857,74 @@ impl ShaleUiState {
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         tools
+    }
+
+    /// Returns the ratings per model for the currently selected period, or `None`
+    /// until the backend responds.
+    #[must_use]
+    pub fn displayed_ratings(&self) -> Option<&[ModelRatings]> {
+        self.rating_summaries
+            .get(&self.cost_period)
+            .map(Vec::as_slice)
+    }
+
+    /// Returns the rating of `reply` if that reply is loaded in this window.
+    #[must_use]
+    pub fn rating(&self, reply: RatedReply) -> Option<&ReplyRating> {
+        match reply {
+            RatedReply::Message {
+                conversation_id,
+                message_id,
+            } => self
+                .active_tree
+                .as_ref()
+                .filter(|tree| tree.conversation().id == conversation_id)?
+                .rating(message_id),
+            RatedReply::ArenaColumn {
+                session_id,
+                column_index,
+            } => self
+                .arena_session
+                .as_ref()
+                .filter(|session| session.id == session_id)?
+                .ratings
+                .get(&column_index),
+        }
+    }
+
+    /// Whether `reply` is part of the chat branch or Arena run that this window shows.
+    #[must_use]
+    pub(crate) fn shows_reply(&self, reply: RatedReply) -> bool {
+        match reply {
+            RatedReply::Message {
+                conversation_id,
+                message_id,
+            } => {
+                self.mode == AppMode::Chat
+                    && self
+                        .active_tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.conversation().id == conversation_id)
+                    && self.active_row_index(message_id).is_some()
+            }
+            RatedReply::ArenaColumn {
+                session_id,
+                column_index,
+            } => {
+                self.mode == AppMode::Arena
+                    && self.arena_session.as_ref().is_some_and(|session| {
+                        session.id == session_id && column_index < session.columns.len()
+                    })
+            }
+        }
+    }
+
+    /// Row index of a rated chat reply on the open branch.
+    pub(crate) fn rated_row(&self, reply: RatedReply) -> Option<usize> {
+        match reply {
+            RatedReply::Message { message_id, .. } => self.active_row_index(message_id),
+            RatedReply::ArenaColumn { .. } => None,
+        }
     }
 
     /// Returns the calendar-month ("This month") spend summary for the sidebar

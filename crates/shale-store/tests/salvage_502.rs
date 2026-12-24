@@ -8,7 +8,8 @@ use std::sync::Arc;
 use rusqlite::Connection;
 use shale_core::{
     ArenaColumn, ArenaSession, Conversation, ConversationId, Folder, Message, MessageId,
-    MessageStatus, ModelParams, ProviderKind, TokenUsage, UsageRecord, UsageSource,
+    MessageStatus, ModelParams, ProviderKind, RatedReply, ReplyRating, Thumb, TokenUsage,
+    UsageRecord, UsageSource,
 };
 use shale_store::{
     MemorySecretStore, MissingRows, SalvageReport, Store, StoreError, checkpoint_store_wal,
@@ -822,6 +823,47 @@ fn lost_ledger_rows_are_restored_and_never_shared() {
         (after.0 - before.0 - 0.25).abs() < 1e-9,
         "{after:?} {before:?}"
     );
+}
+
+/// Ratings come along, except those of a reply that was lost.
+#[test]
+fn ratings_are_kept_with_their_replies() {
+    let library = Library::create();
+    let store = open(&library.path);
+    let session = save_arena_session(&store);
+    let conversation_id = library.conversations[0];
+    let replies: Vec<MessageId> = store
+        .load_tree(conversation_id)
+        .expect("tree")
+        .current_active_path()
+        .iter()
+        .filter(|message| message.can_be_rated())
+        .map(|message| message.id)
+        .collect();
+    let rating = ReplyRating::new(Thumb::Down, Some("Too long"));
+    for &message_id in &replies[..2] {
+        let reply = RatedReply::Message {
+            conversation_id,
+            message_id,
+        };
+        store.set_reply_rating(reply, Some(&rating)).expect("rate");
+    }
+    drop(store);
+    library.sql(&format!(
+        "PRAGMA foreign_keys = OFF;
+         DELETE FROM messages WHERE id = '{}';
+         INSERT INTO reply_ratings (arena_session_id, arena_column, provider_id, model_id,
+             replied_at, rating)
+         VALUES ('{}', 0, 'open_ai', 'gpt-4.1', 1, 1);",
+        replies[1], session.id
+    ));
+
+    let (store, _) = library.salvage();
+    let tree = store.load_tree(conversation_id).expect("tree");
+    assert_eq!(tree.rating(replies[0]), Some(&rating));
+    assert_eq!(tree.rating(replies[1]), None);
+    let session = store.load_arena_session(session.id).expect("session");
+    assert_eq!(session.ratings.len(), 1);
 }
 
 #[test]

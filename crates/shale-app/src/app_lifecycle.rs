@@ -292,11 +292,13 @@ pub(crate) fn install_quit_hooks(
         if cx.windows().is_empty() {
             // GPUI drops the closed window, and with it the view, only after this callback.
             let unsaved = close_windows.unsaved_preference_changes(cx);
-            // Deferred, so that the closed window has reported its unsent text by then, whether
+            // Deferred, so that the closed window has reported its unsent text and its open rating
+            // note by then, whether
             // from its own close handler or when its view was dropped.
             let shutdown = Arc::clone(&close_shutdown);
             cx.defer(move |cx| {
                 shale_ui::flush_composer_drafts(cx);
+                shale_ui::save_open_rating_notes(cx);
                 shutdown.begin_shutdown(unsaved);
                 cx.quit();
             });
@@ -314,6 +316,7 @@ pub(crate) fn install_quit_hooks(
     let quit_windows = windows.clone();
     cx.on_app_quit(move |cx| {
         shale_ui::flush_composer_drafts(cx);
+        shale_ui::save_open_rating_notes(cx);
         quit_shutdown.begin_shutdown(quit_windows.unsaved_preference_changes(cx));
         quit_shutdown.wait_finished_for(QUIT_CALLBACK_DRAIN_TIMEOUT);
         std::future::ready(())
@@ -334,6 +337,7 @@ pub(crate) fn quit_on_termination_signal(
     cx.spawn(async move |cx| {
         // An error means the watcher thread is gone, so no signal will arrive.
         if watcher.await.is_ok() {
+            cx.update(shale_ui::save_open_rating_notes);
             // `begin_shutdown` must run here, on the main thread, because macOS
             // hotkey teardown is main-thread-only.
             cx.update(|cx| {
@@ -1071,6 +1075,61 @@ mod tests {
             Some("Answer in French.")
         );
         app.cx.quit();
+        Ok(())
+    }
+
+    /// The note that is being written must reach the engine before it is told to stop.
+    #[test]
+    fn open_rating_note_is_sent_before_the_engine_stops() -> anyhow::Result<()> {
+        use gpui::AppContext as _;
+        use shale_core::{AppCommand, ConversationId, MessageId, RatedReply, Thumb};
+
+        for close_window in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let (coord, store) = coordinator_for_quit_test(&dir.path().join("note.db"))?;
+            drop(store);
+            let ui_stop = coord.ui_stop_token();
+            let stopped_when_sent = Arc::new(Mutex::new(Vec::new()));
+            let sent = Arc::clone(&stopped_when_sent);
+            let on_command: shale_ui::CommandCallback = Arc::new(move |command| {
+                if matches!(command, AppCommand::RateReply { .. }) {
+                    let mut sent = sent.lock().unwrap_or_else(|e| e.into_inner());
+                    sent.push(ui_stop.is_cancelled());
+                }
+            });
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                install_quit_hooks(cx, &coord, &HotkeyWindowRouter::default());
+            });
+            let mut state = shale_ui::ShaleUiState::default();
+            state.rating_note_editor = Some(shale_ui::state::RatingNoteEditor {
+                reply: RatedReply::Message {
+                    conversation_id: ConversationId::new(),
+                    message_id: MessageId::new(),
+                },
+                thumb: Thumb::Down,
+            });
+            let window = cx.add_window(|window, cx| {
+                let view =
+                    cx.new(|cx| shale_ui::ShaleRootView::with_state(state, on_command, window, cx));
+                let note = view.read(cx).rating_note_input().clone();
+                note.update(cx, |note, cx| note.set_value("Too long", window, cx));
+                gpui_kit::component::Root::new(view, window, cx)
+            });
+            if close_window {
+                window.update(&mut cx, |_, window, _| window.remove_window())?;
+                cx.run_until_parked();
+                assert!(coord.ui_stop_token().is_cancelled());
+            }
+            cx.quit();
+            assert_eq!(
+                *stopped_when_sent.lock().unwrap_or_else(|e| e.into_inner()),
+                [false],
+                "close window: {close_window}"
+            );
+        }
         Ok(())
     }
 

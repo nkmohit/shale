@@ -104,6 +104,10 @@ pub(super) async fn handle_open_arena_session(
     let store = Arc::clone(&state.store);
     let loaded = tokio::task::spawn_blocking(move || {
         let mut session = store.load_arena_session(session_id)?;
+        if session.cancel_interrupted_columns() {
+            // The store takes a rating only for a column that it knows as ended.
+            store.save_arena_session(&session)?;
+        }
         // The chat or the message it continued may have been deleted since. The run is then a
         // standalone one, or picking a winner and running it again would fail.
         let mut context_message_count = None;
@@ -122,7 +126,6 @@ pub(super) async fn handle_open_arena_session(
     .await;
     match loaded {
         Ok(Ok((mut session, context_message_count))) => {
-            session.cancel_interrupted_columns();
             // Runs from before the shortest measured window have rates that mean nothing.
             for latency in session
                 .columns
@@ -165,7 +168,11 @@ pub(super) async fn handle_delete_arena_session(
     match tokio::task::spawn_blocking(move || store.delete_arena_session(session_id)).await {
         // Also emitted when the row was already gone, so stale history rows disappear.
         // The usage ledger keeps the spend, so the totals do not change.
-        Ok(Ok(_)) => state.emit(CoreEvent::ArenaSessionDeleted { session_id }),
+        Ok(Ok(_)) => {
+            state.emit(CoreEvent::ArenaSessionDeleted { session_id });
+            // Its ratings went with it.
+            state.dispatch_rating_summary();
+        }
         Ok(Err(err)) => state.notify(
             NotificationLevel::Error,
             "Delete Failed",

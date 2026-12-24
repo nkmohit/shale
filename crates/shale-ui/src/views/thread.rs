@@ -26,7 +26,8 @@ use shale_core::markdown::{
 };
 use shale_core::{
     AppCommand, ConversationId, McpToolAnnotations, McpToolHint, MessageId, MessageStatus,
-    ProviderKind, Role, StopReason, ToolApprovalState, ToolCallId, ToolCallRecord, ToolImage,
+    ProviderKind, RatedReply, Role, StopReason, ToolApprovalState, ToolCallId, ToolCallRecord,
+    ToolImage,
 };
 
 use crate::fallback::is_missing_key_error;
@@ -45,6 +46,7 @@ use crate::theme::{
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::generated_image::ImageOwner;
 use crate::views::model_markdown::{describe_destination, follow_link, model_markdown};
+use crate::views::rating::{RatingFocus, render_rating_buttons, render_rating_note};
 use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
 use crate::views::{
     MIN_POINTER_TARGET, ShaleRootView, approval_args, attachments, keyed_focus_handle, tool_images,
@@ -444,6 +446,9 @@ fn render_message_row(
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
+    let rating_prefix = format!("msg-rate-{ix}");
+    let rating_focus = RatingFocus::new(&rating_prefix, window, cx);
+    let rating_focused = rating_focus.is_focused(window);
 
     // The user-message header buttons are tab stops, so their hover-revealed group must also be
     // painted while either has focus. Otherwise keyboard focus lands on controls nobody can see.
@@ -528,6 +533,20 @@ fn render_message_row(
     let images_block = view.update(cx, |this, cx| {
         this.render_generated_images(ImageOwner::Message(msg_id), cx)
     });
+    // Rows without thumbs, such as a reply that is still being written, have no control that
+    // could take the focus.
+    let has_only_thumbs = view
+        .read(cx)
+        .state
+        .active_tree
+        .as_ref()
+        .is_some_and(|tree| {
+            tree.rating(msg_id).is_none() && tree.get(msg_id).is_some_and(|msg| msg.can_be_rated())
+        });
+    if has_only_thumbs {
+        rating_focus.leave_note_button(window, cx);
+    }
+
     let cx: &App = cx;
 
     // Build the row while borrowing `&Message` directly from the active tree via
@@ -1296,6 +1315,14 @@ fn render_message_row(
                 })
         });
 
+        let rated_reply = RatedReply::Message {
+            conversation_id: conv_id,
+            message_id: msg_id,
+        };
+        let rating = tree.rating(msg_id);
+        // Keep the actions of a rated reply visible, so that its rating can be seen.
+        let show_rating = rating.is_some() || rating_focused;
+
         let mut secondary_left = h_flex().items_center().gap(px(4.)).flex_wrap();
         // A turn that failed before producing anything has nothing to copy or fork from.
         let failed_without_output = matches!(msg.status, MessageStatus::Error(_))
@@ -1321,6 +1348,16 @@ fn render_message_row(
                         });
                     }),
             );
+        }
+
+        if msg.can_be_rated() {
+            secondary_left = secondary_left.child(render_rating_buttons(
+                view,
+                &rating_prefix,
+                rated_reply,
+                rating,
+                &rating_focus,
+            ));
         }
 
         if is_assistant && !failed_without_output {
@@ -1511,6 +1548,9 @@ fn render_message_row(
                                 let Ok(provider_id) = this.request_provider_for(&model, cx) else {
                                     return;
                                 };
+                                // A reply that is being written takes no rating.
+                                this.save_rating_draft(cx);
+                                this.close_rating_note(window, cx);
                                 let command = AppCommand::ContinueReply {
                                     conversation_id: conv_id,
                                     assistant_message_id: msg_id,
@@ -1567,7 +1607,11 @@ fn render_message_row(
             .justify_between()
             .gap(px(6.))
             .flex_wrap()
-            .opacity(if always_show_secondary { 1.0 } else { 0.0 })
+            .opacity(if always_show_secondary || show_rating {
+                1.0
+            } else {
+                0.0
+            })
             .group_hover(row_group.clone(), |s| s.opacity(1.0))
             .child(secondary_left)
             .when_some(word_tok_badge, |this, badge| this.child(badge));
@@ -2052,6 +2096,12 @@ fn render_message_row(
         ));
     }
 
+    let rated_reply = RatedReply::Message {
+        conversation_id: conv_id,
+        message_id: msg_id,
+    };
+    let rating_note = render_rating_note(view, view.read(cx), rated_reply);
+
     let row_gap = if compact { px(4.) } else { px(6.) };
     let inner = if is_user {
         v_flex()
@@ -2087,6 +2137,7 @@ fn render_message_row(
             .when_some(ended_early_notice, |this, notice| this.child(notice))
             .when_some(unsaved_banner, |this, unsaved| this.child(unsaved))
             .child(div().pt(px(2.)).child(actions_row))
+            .when_some(rating_note, |this, note| this.child(note))
     };
 
     let user_py = if compact { px(6.) } else { px(8.) };

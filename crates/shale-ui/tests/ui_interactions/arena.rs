@@ -1191,7 +1191,7 @@ fn arena_keyboard_alone_reaches_every_column_and_keeps_focus_in_view(cx: &mut Te
                            key: &str,
                            prefix: &str,
                            idx: usize| {
-                for _ in 0..60 {
+                for _ in 0..90 {
                     window.press(key, cx);
                     for col in 0..col_count {
                         if [

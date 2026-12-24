@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, ProviderId, ProviderKind, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit,
-    ShaleThemeTokens, ThemeAppearance,
+    ShaleThemeTokens, ThemeAppearance, Thumb,
 };
 
 use crate::actions::{
@@ -85,6 +85,7 @@ pub(crate) enum PaletteAction {
     RegenerateTitle,
     ToggleContextBudget,
     UnloadActiveModel,
+    RateLastReply(Thumb),
     ApplyTheme(ShaleThemeTokens),
     MatchSystemTheme,
     SelectConversation(shale_core::ConversationId),
@@ -538,6 +539,22 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         gpui_action: Some(build::<OpenDocumentation>),
         action: PaletteAction::Dispatch(build::<OpenDocumentation>),
     },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::ThumbsUp,
+        label: "Rate Last Reply: Good",
+        subtitle: Some("Thumbs up or down; run it again to take the rating back"),
+        gpui_action: None,
+        action: PaletteAction::RateLastReply(Thumb::Up),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::ThumbsDown,
+        label: "Rate Last Reply: Bad",
+        subtitle: Some("Thumbs up or down; run it again to take the rating back"),
+        gpui_action: None,
+        action: PaletteAction::RateLastReply(Thumb::Down),
+    },
 ];
 
 const PALETTE_GROUP_COUNT: usize = 7;
@@ -805,6 +822,9 @@ impl ShaleRootView {
 
     /// Hides entries whose handler would do nothing in the current state.
     fn palette_command_available(&self, command: &PaletteCommand) -> bool {
+        if matches!(command.action, PaletteAction::RateLastReply(_)) {
+            return self.last_rateable_reply().is_some();
+        }
         let Some(build) = command.gpui_action else {
             return true;
         };
@@ -2755,6 +2775,13 @@ impl ShaleRootView {
             PaletteAction::CompactBranch => self.compact_active_branch(window, cx),
             PaletteAction::RegenerateTitle => self.regenerate_active_title(window, cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
+            PaletteAction::RateLastReply(thumb) => {
+                self.rate_last_reply(thumb, window, cx);
+                if self.is_rating_note_focused(window, cx) {
+                    // The note field has just taken the focus and must keep it.
+                    return;
+                }
+            }
             PaletteAction::UnloadActiveModel => {
                 if let Ok(provider_id) = self.chat_request_provider(cx) {
                     self.emit_command(AppCommand::UnloadLocalModels {

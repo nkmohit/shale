@@ -38,6 +38,7 @@ use crate::provider::{
     DEFAULT_OPENAI_FAST_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig,
     ProviderKind, ResponseLatency, SecretKey, TokenUsage,
 };
+use crate::rating::{ModelRatings, RatedReply, ReplyRating};
 use crate::reply_pricing::{ProviderPrice, ReplyPricing};
 use crate::save::{FileIdentity, SavePermission};
 use crate::theme::ShaleThemeTokens;
@@ -1601,6 +1602,12 @@ pub enum AppCommand {
     },
     /// Permanently deletes a persisted arena session.
     DeleteArenaSession { session_id: ArenaSessionId },
+    /// Rates a finished chat reply or Arena column, replacing any earlier rating.
+    /// `None` takes the rating back, together with its note.
+    RateReply {
+        reply: RatedReply,
+        rating: Option<ReplyRating>,
+    },
     /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
     ///
     /// `params` are used as sent, because each window has its own model, parameters and preset.
@@ -2550,6 +2557,16 @@ pub enum CoreEvent {
     },
     /// A persisted arena session no longer exists.
     ArenaSessionDeleted { session_id: ArenaSessionId },
+    /// The stored rating of `reply` is now `rating` (`None` if it was taken back).
+    ReplyRated {
+        reply: RatedReply,
+        rating: Option<ReplyRating>,
+    },
+    /// Ratings per provider and model for replies written in `period`.
+    RatingSummaryUpdated {
+        period: CostPeriod,
+        by_model: Vec<ModelRatings>,
+    },
     /// Incremental streamed text delta for an in-place Quick Ask request.
     QuickAskDelta {
         window_id: WindowId,

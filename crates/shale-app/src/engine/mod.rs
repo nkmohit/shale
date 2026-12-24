@@ -33,6 +33,7 @@ mod notices;
 mod preferences;
 mod providers;
 mod quick_ask;
+mod ratings;
 mod request_tokens;
 mod resume;
 mod scheduler;
@@ -907,6 +908,7 @@ struct EngineState {
     reported_semantic_fallback: Mutex<Option<String>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
+    rating_queue: self::ratings::RatingQueue,
     cost_cache: Mutex<Option<CostSummaryCache>>,
     /// Set once a failing cost summary was reported, until one succeeds again.
     cost_failure_notified: AtomicBool,
@@ -1064,6 +1066,7 @@ impl ShaleEngine {
             reported_semantic_fallback: Mutex::new(None),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
+            rating_queue: self::ratings::RatingQueue::default(),
             cost_cache: Mutex::new(None),
             cost_failure_notified: AtomicBool::new(false),
             knowledge_override_emit_lock: tokio::sync::Mutex::new(()),

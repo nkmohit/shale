@@ -24,6 +24,7 @@ use crate::mcp::ToolCallRecord;
 use crate::outside_text::{EXTERNAL_PROMPT_LABEL, TextOrigin};
 use crate::provider::{ModelParams, ProviderConfig, ProviderKind, ResponseLatency, TokenUsage};
 use crate::provider_choice::{EndpointClass, endpoint_class};
+use crate::rating::ReplyRating;
 use crate::reply_pricing::{ReplyPricing, reply_cost_usd};
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
@@ -861,6 +862,9 @@ pub struct ConversationTree {
     messages: IdMap<MessageId, Message>,
     children: IdMap<Option<MessageId>, Vec<MessageId>>,
     preferred_child: IdMap<MessageId, MessageId>,
+    /// Kept beside the messages, not in them: see [`crate::rating`].
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    ratings: IdMap<MessageId, ReplyRating>,
 }
 
 /// Returns `proposed`, or one microsecond after `latest` if `proposed` is not later.
@@ -915,6 +919,7 @@ impl ConversationTree {
             messages: IdMap::default(),
             children: IdMap::default(),
             preferred_child: IdMap::default(),
+            ratings: IdMap::default(),
         }
     }
 
@@ -1042,6 +1047,7 @@ impl ConversationTree {
             messages: msg_map,
             children,
             preferred_child: IdMap::default(),
+            ratings: IdMap::default(),
         };
 
         if has_branches && let Some(leaf) = tree.conversation.active_leaf {
@@ -1124,6 +1130,25 @@ impl ConversationTree {
     /// Looks up a mutable message by ID.
     pub fn get_mut(&mut self, id: MessageId) -> Option<&mut Message> {
         self.messages.get_mut(&id)
+    }
+
+    /// Returns the user's rating of message `id`, if it has one.
+    #[must_use]
+    pub fn rating(&self, id: MessageId) -> Option<&ReplyRating> {
+        self.ratings.get(&id)
+    }
+
+    /// Sets the rating of message `id`, or takes it back with `None`. Does nothing
+    /// if the tree has no such message.
+    pub fn set_rating(&mut self, id: MessageId, rating: Option<ReplyRating>) {
+        match rating {
+            Some(rating) if self.messages.contains_key(&id) => {
+                self.ratings.insert(id, rating);
+            }
+            _ => {
+                self.ratings.remove(&id);
+            }
+        }
     }
 
     /// Iterates over all messages across all branches in arbitrary order.
@@ -1427,7 +1452,7 @@ impl ConversationTree {
     ///
     /// Cloned messages have their `usage` and `latency` cleared because those metrics
     /// belong to the original conversation's API calls and must not be double-counted
-    /// in cost analytics.
+    /// in cost analytics. Ratings are not copied either, so that each one counts once.
     ///
     /// The copy of an imported chat or message still counts as imported.
     pub fn fork_from(&self, pivot_id: MessageId, new_title: impl Into<String>) -> CoreResult<Self> {
@@ -1461,6 +1486,7 @@ impl ConversationTree {
                 FastIdBuildHasher::default(),
             ),
             preferred_child: IdMap::default(),
+            ratings: IdMap::default(),
         };
 
         let forked_at = forked.conversation.updated_at;
@@ -1594,6 +1620,7 @@ impl ConversationTree {
             self.messages.remove(&id);
             self.children.remove(&Some(id));
             self.preferred_child.remove(&id);
+            self.ratings.remove(&id);
             active_leaf_removed |= self.conversation.active_leaf == Some(id);
         }
 

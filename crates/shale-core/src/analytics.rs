@@ -48,6 +48,14 @@ pub enum CostPeriod {
 }
 
 impl CostPeriod {
+    /// Every period, in the order Settings shows them.
+    pub const ALL: [Self; 4] = [
+        Self::Last7Days,
+        Self::Last30Days,
+        Self::ThisMonth,
+        Self::AllTime,
+    ];
+
     /// Computes the inclusive UTC lower bound (`created_at >= since`) relative
     /// to `now`, or `None` for [`CostPeriod::AllTime`].
     #[must_use]

@@ -1,5 +1,7 @@
 //! Arena session persistence.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Row, params};
 use shale_core::{ArenaSession, ArenaSessionId, ConversationId, CoreError, Message, MessageId};
@@ -11,6 +13,7 @@ use super::conversations::{
     conversation_exists_tx, keep_branch_choices_before_insert_tx, move_active_leaf_tx,
 };
 use super::messages::insert_message_without_spend_tx;
+use super::ratings::arena_ratings;
 use super::usage_ledger::sync_arena_usage_tx;
 use super::{
     bump_updated_at, from_micros, opt_to_json, parse_id, parse_json, parse_opt_json, to_micros,
@@ -83,7 +86,9 @@ impl Store {
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("arena session", id))?;
-            arena_from_row(row)
+            let mut session = arena_from_row(row)?;
+            session.ratings = arena_ratings(conn, session.id)?;
+            Ok(session)
         })
     }
 
@@ -97,13 +102,16 @@ impl Store {
                 "SELECT id, prompt, columns_json, winner, created_at, context_json FROM arena_sessions
                  ORDER BY created_at DESC, id LIMIT ?1",
             )?;
-            let sessions = stmt
+            let mut sessions = stmt
                 .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
                     Ok(arena_row(r)
                         .map_err(StoreError::from)
                         .and_then(arena_from_row))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            for session in sessions.iter_mut().flatten() {
+                session.ratings = arena_ratings(conn, session.id)?;
+            }
             Ok(sessions)
         })
     }
@@ -168,6 +176,7 @@ pub(super) fn arena_row(r: &Row<'_>) -> rusqlite::Result<ArenaRow> {
     ))
 }
 
+/// Builds the session without its ratings, which are in another table.
 pub(super) fn arena_from_row(
     (id, prompt, columns, winner, created, context): ArenaRow,
 ) -> StoreResult<ArenaSession> {
@@ -178,5 +187,6 @@ pub(super) fn arena_from_row(
         winner: winner.and_then(|w| usize::try_from(w).ok()),
         created_at: from_micros("arena created_at", created)?,
         context: parse_opt_json("arena context", context)?,
+        ratings: BTreeMap::new(),
     })
 }
