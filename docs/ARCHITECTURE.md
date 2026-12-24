@@ -309,7 +309,7 @@ Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 
 ### Opt-In Release Update Checker
 
-`crates/shale-providers/src/updater.rs` provides `UpdateChecker` for privacy-first release verification:
+`crates/shale-providers/src/updater/` provides `UpdateChecker` for privacy-first release verification:
 
 - **Strictly manual / opt-in**: Shale never runs automatic background update polling or phone-home telemetry. `UpdateChecker::check_latest_release(current_version)` runs only when explicitly invoked by the user.
 - **SemVer 2.0.0 ordering (`SemVer`)**: Parses tags with optional `v`/`V` prefix, pre-release identifiers, and ignored `+build` metadata (`SemVer::parse_tag`). Stable releases always sort higher than pre-releases of the same core version, and GitHub draft releases are skipped (`UpdateStatus::UpToDate`).
