@@ -171,6 +171,15 @@ const MIN_LINES_TO_COMPARE_LINES: usize = 6;
 /// artifact list is rebuilt while the pane renders, so the work per block must be bounded.
 const MAX_REVISION_CANDIDATES: usize = 16;
 
+/// Minimum resizable width of the right-hand Artifact / Diff Side Pane in logical pixels.
+pub const ARTIFACT_PANE_MIN_WIDTH: f32 = 360.0;
+
+/// Maximum resizable width of the right-hand Artifact / Diff Side Pane in logical pixels.
+pub const ARTIFACT_PANE_MAX_WIDTH: f32 = 680.0;
+
+/// Default width of the right-hand Artifact / Diff Side Pane in logical pixels.
+pub const ARTIFACT_PANE_DEFAULT_WIDTH: f32 = 460.0;
+
 /// One revision (`v1`, `v2`, …) of an extracted artifact along the active branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRevision {

@@ -68,15 +68,17 @@ async fn call_after(
         base_test_config(),
     );
     let limit = Duration::from_secs(10);
-    recv_until(&mut rx, limit, |event| match event {
+    let definition = recv_until(&mut rx, limit, |event| match event {
         CoreEvent::McpServersUpdated { tools, .. } => {
-            tools.iter().any(|t| t.server_id == SERVER).then_some(())
+            let tool = tools.iter().find(|t| t.server_id == SERVER)?;
+            Some(tool.approval_binding())
         }
         _ => None,
     })
     .await;
     handle
         .send(AppCommand::SetToolAlwaysAllow {
+            shown_definition: Some(definition),
             server_id: SERVER.into(),
             tool_name: "echo_tool".into(),
             allowed: true,
@@ -92,6 +94,7 @@ async fn call_after(
 
     handle
         .send(AppCommand::SendMessage {
+            preset_id: shale_core::ActivePreset::None,
             conversation_id: chat.conversation().id,
             parent_id: chat.conversation().active_leaf,
             content: "Summarise this".into(),

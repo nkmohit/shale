@@ -115,7 +115,7 @@ fn undersized_targets(surface: &str, window: &Window) -> Vec<String> {
 }
 
 /// A chat whose artifact has two revisions, opened as a diff so version and hunk steppers show.
-fn artifact_diff_state() -> ShaleUiState {
+fn artifact_diff_state() -> Box<ShaleUiState> {
     let mut tree = ConversationTree::new(Conversation::new("Artifact diff"));
     let conversation_id = tree.conversation().id;
     let mut parent = None;
@@ -137,21 +137,22 @@ fn artifact_diff_state() -> ShaleUiState {
     state.artifact_pane.open = true;
     state.artifact_pane.selected_version_idx = 1;
     state.artifact_pane.view_mode = shale_ui::ArtifactViewMode::UnifiedDiff;
-    state
+    Box::new(state)
 }
 
-/// The demo chat with one UI state changed.
-fn demo_state_with(change: impl FnOnce(&mut ShaleUiState)) -> ShaleUiState {
+/// The demo chat with one UI state changed. Boxed, because a dozen of them do not fit on the stack
+/// of a test thread.
+fn demo_state_with(change: impl FnOnce(&mut ShaleUiState)) -> Box<ShaleUiState> {
     let mut state = demo_showcase_state();
     state.inspector_collapsed = false;
     change(&mut state);
-    state
+    Box::new(state)
 }
 
 #[gpui_kit::test]
 fn every_click_target_is_24px_or_meets_the_spacing_exception(cx: &mut TestAppContext) {
     // Each surface names a control that proves the surface was really rendered.
-    let mut surfaces: Vec<(String, &str, ShaleUiState)> = [
+    let mut surfaces: Vec<(String, &str, Box<ShaleUiState>)> = [
         (
             "chat",
             "inspector-knowledge-remove-0",
@@ -219,7 +220,7 @@ fn every_click_target_is_24px_or_meets_the_spacing_exception(cx: &mut TestAppCon
 
     let mut failures = Vec::new();
     for (surface, marker, state) in surfaces {
-        let (handle, _, _) = mount_window(cx, state);
+        let (handle, _, _) = mount_window(cx, *state);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(
@@ -239,7 +240,7 @@ fn secret_visibility_toggle_reveals_and_hides_the_field(cx: &mut TestAppContext)
         state.mode = AppMode::Settings;
         state.settings_tab = SettingsTab::Providers;
     });
-    let (handle, _, _) = mount_window(cx, state);
+    let (handle, _, _) = mount_window(cx, *state);
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -260,7 +261,7 @@ fn icon_actions_named_in_issue_499_have_separate_24px_targets(cx: &mut TestAppCo
     let state = demo_state_with(|state| {
         state.preview_attachment_id = state.composer_attachments.first().map(|a| a.id);
     });
-    let (handle, view, _) = mount_window(cx, state);
+    let (handle, view, _) = mount_window(cx, *state);
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -391,7 +392,7 @@ fn closing_the_attachment_preview_from_the_keyboard_returns_focus_to_its_attachm
         second.id = shale_core::AttachmentId::new();
         state.composer_attachments.push(second);
     });
-    let (handle, view, _) = mount_window(cx, state);
+    let (handle, view, _) = mount_window(cx, *state);
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);

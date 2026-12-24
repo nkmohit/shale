@@ -64,7 +64,7 @@ impl ShaleUiState {
     pub fn sync_active_model(&mut self) {
         // Before both have arrived, a chosen default looks untouched and every key is missing.
         if self.providers_loaded && self.preferences_hydrated {
-            self.replace_unusable_default();
+            self.without_choice(Self::replace_unusable_default);
             self.move_empty_chat_to_stand_in();
         }
         self.sync_quick_ask_model();

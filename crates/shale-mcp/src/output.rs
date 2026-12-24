@@ -765,9 +765,25 @@ impl ResultParts {
 /// Text is capped at [`MAX_OUTPUT_BYTES`]. Images and audio are identified from
 /// their bytes, never from the declared MIME type, and images outside the
 /// `shale_core::tool_media` limits are replaced by a placeholder that says why.
-/// Annotations and any other server-provided metadata are ignored.
+/// Content annotations and any other server-provided metadata are ignored.
 #[must_use]
 pub fn format_tool_result(result: &Value) -> ToolCallOutput {
+    format_scrubbed_tool_result(result, str::to_owned)
+}
+
+/// [`format_tool_result`] that passes the text of a failed call through `scrub`.
+///
+/// An exception often quotes the server's configuration, such as a connection
+/// string. A successful result is data the user asked for and stays as it is: an
+/// env value can be an ordinary word or path that the result needs.
+pub(crate) fn format_scrubbed_tool_result(
+    result: &Value,
+    scrub: impl Fn(&str) -> String,
+) -> ToolCallOutput {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut collected = ResultParts::default();
     for part in result
         .get("content")
@@ -777,11 +793,21 @@ pub fn format_tool_result(result: &Value) -> ToolCallOutput {
     {
         collected.add(part);
     }
-    let structured = result
+    let mut structured = result
         .get("structuredContent")
         .filter(|v| !v.is_null())
         .cloned();
     let mut content = collected.lines.join("\n");
+    // Before the content is cut: half a credential would no longer match.
+    if is_error {
+        content = scrub(&content);
+        structured = structured.map(|value| scrub_strings(&value, &scrub));
+        for part in &mut collected.parts {
+            if let ToolOutputPart::ResourceLink { uri } = part {
+                *uri = scrub(uri);
+            }
+        }
+    }
     if content.is_empty()
         && let Some(structured) = &structured
     {
@@ -815,6 +841,7 @@ pub(crate) fn mark_schema_mismatch(output: ToolCallOutput, reason: &str) -> Tool
         content,
         is_error: true,
         structured_content: output.structured_content,
+        parts: output.parts,
     }
 }
 
@@ -1033,6 +1060,7 @@ mod tests {
             content: format!("{}end", "x".repeat(MAX_OUTPUT_BYTES - 3)),
             is_error: false,
             structured_content: Some(json!({"count": "1"})),
+            parts: Vec::new(),
         };
         let marked = mark_schema_mismatch(output.clone(), &"r".repeat(100_000));
         assert!(marked.is_error);

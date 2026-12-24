@@ -624,35 +624,75 @@ const V17_ARENA_CONTEXT: &str = r#"
 ALTER TABLE arena_sessions ADD COLUMN context_json TEXT;
 "#;
 
-/// Schema version 18: where the text came from that a reply or summary was written from, as a JSON
+/// Schema version 18: remember which FTS5 indexes still hold deleted words.
+///
+/// Deleting an FTS5 row only appends a tombstone. The words and positions of
+/// the deleted text stay readable in older index segments until those are
+/// merged. The triggers record that durably, in the same transaction as the
+/// delete, and [`crate::maintenance::StorageMaintenance`] merges the segments
+/// in the background. FTS5's own `secure-delete` option is not used because it
+/// makes each deleted message take several milliseconds on a large index.
+///
+/// Both indexes start out queued, to clear what earlier versions left behind.
+const V18_FTS_PURGE_QUEUE: &str = r#"
+CREATE TABLE fts_purge_queue (
+    fts_table TEXT PRIMARY KEY NOT NULL
+) WITHOUT ROWID;
+INSERT INTO fts_purge_queue(fts_table) VALUES ('messages_fts'), ('knowledge_chunks_fts');
+
+CREATE TRIGGER messages_fts_purge_after_delete AFTER DELETE ON messages BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
+END;
+
+CREATE TRIGGER messages_fts_purge_after_update AFTER UPDATE OF content, status_json ON messages
+WHEN COALESCE(json_extract(old.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND (
+    new.content != old.content
+    OR COALESCE(json_extract(new.status_json, '$.status'), '') IN ('pending', 'streaming')
+ )
+BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
+END;
+
+CREATE TRIGGER knowledge_fts_purge_after_delete AFTER DELETE ON knowledge_chunks BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
+END;
+
+CREATE TRIGGER knowledge_fts_purge_after_update
+AFTER UPDATE OF content, relative_path ON knowledge_chunks BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
+END;
+"#;
+
+/// Schema version 19: where the text came from that a reply or summary was written from, as a JSON
 /// list. `NULL` for messages saved before this was recorded.
-const V18_MESSAGE_OUTSIDE_ORIGINS: &str = r#"
+const V19_MESSAGE_OUTSIDE_ORIGINS: &str = r#"
 ALTER TABLE messages ADD COLUMN outside_origins_json TEXT;
 "#;
 
-/// Schema version 19: number of pictures that a reply made, for its price.
+/// Schema version 20: number of pictures that a reply made, for its price.
 ///
 /// The ledger has it too, because some models are sold per picture.
-const V19_GENERATED_IMAGES: &str = r#"
+const V20_GENERATED_IMAGES: &str = r#"
 ALTER TABLE messages ADD COLUMN generated_images INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage_ledger ADD COLUMN generated_images INTEGER NOT NULL DEFAULT 0;
 "#;
 
-/// Schema version 20: the price that was decided when a reply was made
+/// Schema version 21: the price that was decided when a reply was made
 /// ([`shale_core::ReplyPricing`]). Existing replies keep NULL and are priced by model name,
 /// because nothing tells which server they came from.
-const V20_REPLY_PRICING: &str = r#"
+const V21_REPLY_PRICING: &str = r#"
 ALTER TABLE messages ADD COLUMN pricing_json TEXT;
 ALTER TABLE usage_ledger ADD COLUMN pricing_json TEXT;
 "#;
 
-/// Schema version 21: what each conversation continues with, so reopening a chat keeps its
+/// Schema version 22: what each conversation continues with, so reopening a chat keeps its
 /// provider card, model, parameters and system prompt.
 ///
 /// `endpoint_class` and `model_chosen` are not needed to send a message. They record whether the
 /// chat ran on this machine and whether the user picked the model, which cannot be found out
 /// once the card is gone. Existing chats keep `NULL`, because nothing recorded it for them.
-const V21_CONVERSATION_MODEL_BINDING: &str = r#"
+const V22_CONVERSATION_MODEL_BINDING: &str = r#"
 ALTER TABLE conversations ADD COLUMN provider_id TEXT;
 ALTER TABLE conversations ADD COLUMN provider_kind TEXT;
 ALTER TABLE conversations ADD COLUMN model_id TEXT;
@@ -662,12 +702,12 @@ ALTER TABLE conversations ADD COLUMN model_chosen INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE conversations ADD COLUMN params_json TEXT;
 "#;
 
-/// Schema version 22: instructions and default preset of a folder, and the copy that
+/// Schema version 23: instructions and default preset of a folder, and the copy that
 /// each chat keeps of them.
 ///
 /// `default_preset_id` has no foreign key, like `conversations.preset_id`: a preset that
 /// no longer exists is skipped when the instructions are resolved.
-const V22_FOLDER_INSTRUCTIONS: &str = r#"
+const V23_FOLDER_INSTRUCTIONS: &str = r#"
 ALTER TABLE folders ADD COLUMN instructions TEXT;
 ALTER TABLE folders ADD COLUMN default_preset_id TEXT;
 ALTER TABLE conversations ADD COLUMN folder_context_json TEXT;
@@ -762,28 +802,33 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 18,
-        name: "message_outside_origins",
-        sql: V18_MESSAGE_OUTSIDE_ORIGINS,
+        name: "fts_purge_queue",
+        sql: V18_FTS_PURGE_QUEUE,
     },
     Migration {
         version: 19,
-        name: "generated_images",
-        sql: V19_GENERATED_IMAGES,
+        name: "message_outside_origins",
+        sql: V19_MESSAGE_OUTSIDE_ORIGINS,
     },
     Migration {
         version: 20,
-        name: "reply_pricing",
-        sql: V20_REPLY_PRICING,
+        name: "generated_images",
+        sql: V20_GENERATED_IMAGES,
     },
     Migration {
         version: 21,
-        name: "conversation_model_binding",
-        sql: V21_CONVERSATION_MODEL_BINDING,
+        name: "reply_pricing",
+        sql: V21_REPLY_PRICING,
     },
     Migration {
         version: 22,
+        name: "conversation_model_binding",
+        sql: V22_CONVERSATION_MODEL_BINDING,
+    },
+    Migration {
+        version: 23,
         name: "folder_instructions",
-        sql: V22_FOLDER_INSTRUCTIONS,
+        sql: V23_FOLDER_INSTRUCTIONS,
     },
 ];
 

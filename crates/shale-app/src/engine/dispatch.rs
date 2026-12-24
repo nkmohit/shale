@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use shale_core::{
     AppCommand, ArenaContext, Conversation, ConversationId, CoreEvent, MessageId, ModelBinding,
-    NotificationLevel,
+    NoticeScope, NotificationLevel,
 };
 
 use crate::hotkey::HotkeyCommand;
@@ -30,11 +30,13 @@ use super::costs::handle_update_monthly_budget;
 use super::database_backup::{
     handle_backup_database, handle_cancel_database_restore, handle_prepare_database_restore,
 };
+use super::drafts::{SendOutcome, end_send};
 use super::folder_setup::{handle_accept_imported_folder_setup, handle_save_folder_setup};
 use super::import_export::{
-    dispatch_export_artifact, dispatch_export_usage_csv, dispatch_save_image,
-    handle_count_html_export_redactions, handle_export_conversation, handle_import_auto,
-    handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
+    ExportDestination, dispatch_check_save_destination, dispatch_export_artifact,
+    dispatch_export_conversation, dispatch_export_usage_csv, dispatch_save_image,
+    handle_count_html_export_redactions, handle_import_auto, handle_import_chatgpt,
+    handle_import_default_external_config, handle_import_external_config,
 };
 use super::knowledge::{
     IndexRunKind, dispatch_cancel_knowledge_index, enqueue_add_knowledge_folder,
@@ -49,9 +51,11 @@ use super::local_models::{
 };
 use super::local_runtime::handle_unload_local_models;
 use super::mcp::{
-    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
-    handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
-    handle_set_mcp_servers_paused,
+    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_respond_to_elicitation,
+    dispatch_revoke_server_always_allow, dispatch_set_tool_always_allow,
+    dispatch_sign_in_mcp_server, handle_delete_mcp_server, handle_save_mcp_server,
+    handle_set_mcp_oauth_client_id, handle_set_mcp_server_enabled, handle_set_mcp_servers_paused,
+    handle_sign_out_mcp_server,
 };
 use super::mcp_context::{
     handle_complete_mcp_argument, handle_get_mcp_prompt, handle_read_mcp_resource,
@@ -72,8 +76,9 @@ use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
     dispatch_hotkey_command, handle_acknowledge_startup_notice, handle_check_for_updates,
     handle_delete_preset, handle_delete_prompt_template, handle_import_prompt_templates,
-    handle_import_zed_theme, handle_record_prompt_template_use, handle_save_preferences,
-    handle_save_preset, handle_save_prompt_template, handle_select_preset,
+    handle_import_zed_theme, handle_record_prompt_template_use,
+    handle_restore_builtin_prompt_templates, handle_save_preferences_snapshot, handle_save_preset,
+    handle_save_prompt_template, handle_save_voice_settings, handle_select_preset,
     handle_set_provider_price,
 };
 use super::streaming::dispatch_stop_generation;
@@ -242,9 +247,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             targets,
         } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_run_arena(&s, prompt, targets, None, &[]).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_run_arena(&s, window_id, prompt, targets, None, &[]).await;
+                }),
+            );
         }
         AppCommand::RunArenaFromConversation {
             window_id,
@@ -262,9 +270,20 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 use_knowledge,
             };
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_run_arena(&s, prompt, targets, Some(context), &may_leave_device).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_run_arena(
+                        &s,
+                        window_id,
+                        prompt,
+                        targets,
+                        Some(context),
+                        &may_leave_device,
+                    )
+                    .await;
+                }),
+            );
         }
         AppCommand::StopArenaColumn {
             session_id,
@@ -280,10 +299,20 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             may_leave_device,
         } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_retry_arena_column(&s, session_id, column_index, target, may_leave_device)
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_retry_arena_column(
+                        &s,
+                        window_id,
+                        session_id,
+                        column_index,
+                        target,
+                        may_leave_device,
+                    )
                     .await;
-            });
+                }),
+            );
         }
         AppCommand::PickArenaWinner {
             session_id,
@@ -384,7 +413,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                         response,
                         response_status,
                         unsent_draft,
-                        preset_id,
+                        preset_id: preset_id.id(),
                         model: ModelBinding {
                             provider_id,
                             provider,
@@ -397,6 +426,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                         usage,
                         latency,
                         pricing,
+                        tool_scope,
                     },
                 )
                 .await;
@@ -459,6 +489,97 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_set_conversation_selection(&s, conversation_id, preset_id, model, params)
                     .await;
             });
+        }
+        AppCommand::StartConversation {
+            request_id,
+            conversation_id,
+            title,
+            folder_id,
+            selection,
+            preset_id,
+            content,
+            attachments,
+            provider_id,
+            provider,
+            model_id,
+            params,
+            use_knowledge,
+            knowledge_overrides,
+        } => {
+            let mut conv = Conversation::new(
+                title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "New Chat".into()),
+            );
+            conv.id = conversation_id;
+            conv.folder_id = folder_id;
+            conv.preset_id = preset_id.id();
+            // Set now, so that a later change of the default does not reach this chat.
+            if let Some((model, params)) = selection.clone() {
+                conv.model_binding = Some(model);
+                conv.model_params = Some(params);
+            }
+            let tool_scope = state.request_tool_scope(preset_id);
+            // A draft of a chat that does not exist yet would not be stored.
+            let send_id = state.begin_send(None, &content, &attachments);
+            let s = Arc::clone(state);
+            let start = async move {
+                // After a failure the window gives the text back to the user, so a second try
+                // here could save a message that the user then sends again.
+                if !handle_create_conversation(&s, window_id, conv, request_id).await {
+                    // Not while quitting: the window is gone, so the draft keeps the message.
+                    if !s.shutdown.is_cancelled() {
+                        end_send(&s, send_id, conversation_id, SendOutcome::KeptByWindow).await;
+                    }
+                    return;
+                }
+                for (folder_id, enabled) in knowledge_overrides {
+                    handle_set_conversation_knowledge_folder(
+                        &s,
+                        conversation_id,
+                        folder_id,
+                        Some(enabled),
+                    )
+                    .await;
+                }
+                // A picture, or a draft written for another model.
+                let goes_on_with = selection.filter(|(model, _)| {
+                    (model.provider_id, model.provider, &model.model_id)
+                        != (provider_id, provider, &model_id)
+                });
+                handle_send_message(
+                    &s,
+                    SendMessageParams {
+                        send_id,
+                        conversation_id,
+                        parent_id: None,
+                        content,
+                        attachments,
+                        provider_id,
+                        provider,
+                        model_id,
+                        params,
+                        use_knowledge,
+                        tool_scope,
+                    },
+                )
+                .await;
+                if let Some((model, params)) = goes_on_with {
+                    let preset_id = preset_id.id();
+                    handle_set_conversation_selection(
+                        &s,
+                        conversation_id,
+                        preset_id,
+                        model,
+                        params,
+                    )
+                    .await;
+                }
+            };
+            state.enqueue_conversation_task(
+                conversation_id,
+                with_notice_scope(NoticeScope::Conversation(conversation_id), start),
+            );
         }
         AppCommand::RenameConversation {
             conversation_id,
@@ -736,29 +857,33 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             conversation_id,
             format,
             destination_path,
-            overwrite_existing,
-        } => {
-            let s = Arc::clone(state);
-            if !state.try_spawn_background_task(
-                BackgroundTaskKey::ExportConversation(conversation_id),
-                move |cancel| async move {
-                    handle_export_conversation(
-                        &s,
-                        conversation_id,
-                        format,
-                        destination_path,
-                        overwrite_existing,
-                        cancel,
-                    )
-                    .await;
-                },
-            ) {
-                tracing::debug!(
-                    %conversation_id,
-                    "deduplicated in-flight ExportConversation request"
-                );
-            }
-        }
+        } => dispatch_export_conversation(
+            state,
+            conversation_id,
+            format,
+            ExportDestination::Requested(destination_path),
+        ),
+        AppCommand::CheckSaveDestination {
+            window_id,
+            request_id,
+            destination,
+        } => dispatch_check_save_destination(state, window_id, request_id, destination),
+        AppCommand::ExportConversationToConfirmedPath {
+            window_id,
+            conversation_id,
+            format,
+            destination,
+            permission,
+        } => dispatch_export_conversation(
+            state,
+            conversation_id,
+            format,
+            ExportDestination::Picked {
+                path: destination,
+                permission,
+                window_id,
+            },
+        ),
         AppCommand::CountHtmlExportRedactions {
             conversation_id,
             options,
@@ -963,7 +1088,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_set_web_search_key(&s, backend, None).await;
             });
         }
-        AppCommand::SavePreferences { mut preferences } => {
+        AppCommand::SavePreferences { preferences } => {
             // Applied before the save is queued so a message sent right after
             // flipping the web search toggle already sees the new value.
             state.apply_web_search_preference(&preferences);
@@ -971,9 +1096,19 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             // Sampled now, not in the lane: what matters is what the UI knew when it sent this.
             let based_on_loaded = state.preferences_loaded.load(Ordering::SeqCst);
             state.enqueue_lane(LaneKey::Preferences, async move {
-                // Another window may have set a price that this one does not know yet.
-                preferences.provider_prices = s.current_preferences().provider_prices;
-                handle_save_preferences(&s, preferences).await;
+                handle_save_preferences_snapshot(&s, preferences, based_on_loaded).await;
+            });
+        }
+        AppCommand::SavePreferenceChanges { states } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_save_preference_changes(&s, &states).await;
+            });
+        }
+        AppCommand::ChangePreference { change } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                super::settings::handle_change_preference(&s, change).await;
             });
         }
         AppCommand::AcknowledgeStartupNotice { id } => {

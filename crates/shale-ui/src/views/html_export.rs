@@ -134,7 +134,6 @@ impl ShaleRootView {
                                         // If this is empty, the engine names the file after the
                                         // title that is left after redaction.
                                         destination_path: custom.trim().to_owned(),
-                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();

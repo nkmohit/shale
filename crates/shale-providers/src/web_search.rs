@@ -125,7 +125,7 @@ impl WebSearchClient {
         let ctx = ReqCtx {
             label: self.backend.label(),
             secret: self.api_key.as_ref(),
-            retry: RetryRule::Transient,
+            retry: RetryRule::OnlyIfRefused,
         };
         let endpoint = join_url(&self.base_url, "search");
 
@@ -143,7 +143,7 @@ impl WebSearchClient {
                         params.append_pair("count", &limit.to_string());
                     }
                 }
-                get_json_billed(|| self.http.get(url.clone()).headers(headers.clone()), &ctx).await
+                get_json(|| self.http.get(url.clone()).headers(headers.clone()), &ctx).await
             }
             WebSearchBackend::Tavily | WebSearchBackend::Kagi => {
                 let limit_field = if self.backend == WebSearchBackend::Tavily {
@@ -152,7 +152,7 @@ impl WebSearchClient {
                     "limit"
                 };
                 let body = json!({ "query": query, limit_field: limit });
-                get_json_billed(
+                get_json(
                     || {
                         self.http
                             .post(&endpoint)

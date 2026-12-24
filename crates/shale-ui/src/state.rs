@@ -10,9 +10,14 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::activity::{ActivityEvent, ActivitySource, ActivityTracker};
 use crate::fallback::{StandIn, is_missing_key_error};
 use crate::selection::{AnswerSource, ChatSelection};
-use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
+use crate::status::{AnnouncedAction, AnnouncementQueue, NotificationLogEntry};
+use chrono::{
+    DateTime, Datelike as _, Duration, FixedOffset, Local, NaiveDate, NaiveTime, Offset as _,
+    TimeZone, Utc,
+};
 use serde_json::json;
 use shale_core::late_keychain_note;
 use shale_core::local_runtime::{ModelHost, OllamaSettings, ServedContext};
@@ -21,24 +26,27 @@ use shale_core::shortcut::{GlobalShortcut, Platform, parse_shortcut};
 use shale_core::usage_by_day::{UsageByDay, UsageChart, UsageTotals};
 use shale_core::vision::{ModelVisionSupport, vision_support_by_name};
 use shale_core::{
-    AppCommand, AppPreferences, ArenaColumn, ArenaRequest, ArenaSession, ArenaSessionId,
-    ArenaTarget, ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId,
-    AttachmentKind, AttachmentRefusal, AutoTitleMode, BranchMapRow, BudgetStatus,
-    ContextWindowBudget, Conversation, ConversationId, ConversationSummary, ConversationTree,
-    CoreEvent, CostPeriod, CostSummary, DEFAULT_DIFF_CONTEXT_LINES,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
-    DiscoveredRuntimeSummary, EndpointClass, ExportFormat, Folder, FolderId, GlobalHotkeyState,
-    GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport, ImageSize, ImageTokenRule, ImageUsage,
-    ImportSummary, IndexedFileEntry, InstalledLocalModel, KnowledgeFileStatus,
-    KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog,
-    McpPromptSpec, McpRequestId, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig,
-    McpServerStatus, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message,
-    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
-    PresetId, PresetInstance, PromptLibrary, PromptSource, PromptTemplate, ProviderChoiceError,
-    ProviderConfig, ProviderId, ProviderKind, ProviderPrice, ReasoningEffort, ReplyPricing,
-    RequestLimits, ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, StoredData, TokenEstimator,
-    TokenMeasurement, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus,
+    ActivePreset, AppCommand, AppPreferences, ArenaColumn, ArenaRequest, ArenaSession,
+    ArenaSessionId, ArenaSessionSummary, ArenaTarget, ArtifactHistory, ArtifactRevision,
+    AssistantPreset, Attachment, AttachmentId, AttachmentKind, AttachmentRefusal, AudioCapability,
+    AutoTitleMode, BranchMapRow, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
+    ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
+    DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
+    DEFAULT_OPENAI_MODEL_ID, DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME,
+    DictationStatus, DiscoveredRuntimeSummary, EndpointClass, ExportFormat, Folder, FolderId,
+    GlobalHotkeyState, GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport, ImageSize,
+    ImageTokenRule, ImageUsage, ImportSummary, IndexedFileEntry, InstalledLocalModel,
+    KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit,
+    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
+    McpResourceTemplateSpec, McpServerAuth, McpServerConfig, McpServerStatus, McpToolAnnotations,
+    McpToolHint, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId,
+    MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, Notice, NoticeScope,
+    NotificationDuration, NotificationLevel, PresetId, PresetInstance, PromptLibrary, PromptSource,
+    PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ProviderPrice,
+    ReadAloudStatus, ReasoningEffort, ReplyPricing, RequestLimits, ResponseLatency, Role,
+    SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
+    StoredData, TokenEstimator, TokenMeasurement, TokenUsage, ToolApprovalState, ToolCallId,
+    ToolCallRecord, ToolRefusal, UnsentDraft, UpdateCheckStatus, VoiceConfig, VoiceSessionId,
     WindowId, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
     estimate_message_tokens, estimate_message_tokens_without_images, estimate_tokens,
     estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match,
@@ -55,6 +63,8 @@ use crate::local_models::LocalModelsPanel;
 use crate::model_picker::ModelPickerCache;
 
 pub use shale_core::SendMode;
+
+use shale_core::PreferenceChange;
 
 use crate::plain_text::strip_markdown_plain;
 use crate::theme::{format_bytes, format_number};
@@ -114,13 +124,32 @@ pub struct PendingDelete {
 /// Number of past Arena runs requested per history page.
 pub const ARENA_HISTORY_PAGE_SIZE: usize = 100;
 
-/// Provider, model and parameters that a window sends its messages with.
+/// Provider, model and parameters that a window starts new chats with.
 #[derive(Debug, Clone, PartialEq)]
 struct ChatSettings {
     provider_id: Option<ProviderId>,
+    provider_id_is_exact: bool,
+    model_was_picked: bool,
+    scanned_url: Option<String>,
     provider: ProviderKind,
     model_id: String,
+    is_stand_in: bool,
     params: ModelParams,
+}
+
+impl ChatSettings {
+    fn stored(preferences: &AppPreferences) -> Self {
+        Self {
+            provider_id: preferences.active_provider_id,
+            provider_id_is_exact: preferences.active_provider_id_is_exact,
+            model_was_picked: preferences.active_model_was_picked,
+            scanned_url: preferences.active_scanned_url.clone(),
+            provider: preferences.active_provider,
+            model_id: preferences.active_model_id.clone(),
+            is_stand_in: preferences.active_model_is_stand_in,
+            params: preferences.model_params.clone(),
+        }
+    }
 }
 
 /// Arena history list shown in place of the comparison columns while open.
@@ -788,11 +817,6 @@ pub struct PendingSend {
     pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
     pub model_id: String,
-    /// Whether the user chose the model, see [`shale_core::ModelBinding::chosen_by_user`].
-    pub model_chosen: bool,
-    /// The model is for this message only: `/image`, or a restored draft that was written for
-    /// another model. The chat goes on with the model of the window.
-    pub is_one_off: bool,
     pub params: ModelParams,
     pub use_knowledge: bool,
     /// Knowledge folder choices of the blank chat the message was sent from.
@@ -1437,7 +1461,6 @@ pub struct CoreEventEffect {
     pub persist_preferences: bool,
     /// A preset that this window could not save. Its text belongs back in the preset editor.
     pub unsaved_preset: Option<AssistantPreset>,
-    pub flush_pending_send: Option<PendingSendDispatch>,
     /// Entry of [`ShaleUiState::failed_sends`] the view may put back into the composer, provided
     /// the composer (whose text only the view can read) is still empty.
     pub restore_failed_send: Option<u64>,
@@ -1451,26 +1474,28 @@ pub struct CoreEventEffect {
     /// Text the composer must show because the event ended Edit & Branch mode. The matching
     /// attachments are already back in [`ShaleUiState::composer_attachments`].
     pub restore_composer_text: Option<String>,
-    /// Prompt of this window that the engine did not send and that belongs back in its composer.
-    pub returned_prompt: Option<ReturnedPrompt>,
+    /// Arena prompt of this window that the engine did not send and that belongs back in the
+    /// Arena composer.
+    pub returned_arena_prompt: Option<String>,
+    /// News for a user who may be looking elsewhere.
+    pub activity: Option<ActivityEvent>,
 }
 
-/// A prompt on its way to the engine, to recognise it if it is returned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubmittedPrompt {
-    /// The chat it goes to, or `None` while that chat is being created.
-    pub conversation_id: Option<ConversationId>,
-    /// The message it replaces, if it is an edit.
-    pub editing_message_id: Option<MessageId>,
-    pub content: String,
-}
-
-/// An unsent prompt to put back into a composer.
+/// One tool of an MCP server as listed in Settings, with its approval setting.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ReturnedPrompt {
-    pub source: ReturnedPromptSource,
-    pub content: String,
-    pub attachments: Vec<Attachment>,
+pub struct McpToolPermission {
+    pub name: String,
+    /// Title and hints as the server reports them, unverified.
+    pub title: Option<String>,
+    pub hints: Vec<McpToolHint>,
+    /// The [`McpToolSpec::approval_binding`] that the row stands for, or `None`
+    /// while the server does not offer the tool. A grant is given for this value,
+    /// not for whatever the server offers at the time of the click.
+    pub definition: Option<serde_json::Value>,
+    pub always_allowed: bool,
+    /// The tool asks again, but its grant is still on disk, because removing it
+    /// failed. It can come back after a restart.
+    pub is_revocation_unsaved: bool,
 }
 
 impl CoreEventEffect {
@@ -2826,10 +2851,6 @@ pub struct ShaleUiState {
     pub providers: Vec<ProviderConfig>,
     /// Whether `providers` holds the stored cards rather than the built-in defaults.
     pub providers_loaded: bool,
-    /// Prompt this window sent to a chat that the engine has not accepted yet.
-    pub submitted_chat_prompt: Option<SubmittedPrompt>,
-    /// Prompt this window sent to Arena that the engine has not accepted yet.
-    pub submitted_arena_prompt: Option<String>,
     /// Last Arena request of this window, until the engine accepts it or asks about it.
     pub(crate) submitted_arena_command: Option<AppCommand>,
     pub(crate) pending_arena_leave: Option<PendingArenaLeave>,
@@ -2858,9 +2879,6 @@ pub struct ShaleUiState {
     /// built-in ones before that.
     pub presets_loaded: bool,
     pub active_preset_id: Option<PresetId>,
-    /// `false` until the engine has sent the stored presets. `presets` holds the shipped
-    /// defaults before that, which must not count as an earlier version of the stored ones.
-    presets_hydrated: bool,
     pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
     /// MCP requests for user input that wait for an answer, oldest first.
@@ -2868,6 +2886,8 @@ pub struct ShaleUiState {
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_catalog: McpCatalog,
     pub pending_mcp_requests: Vec<PendingMcpRequest>,
+    /// OAuth sign-in state of remote MCP servers.
+    pub mcp_auth: Vec<McpServerAuth>,
     /// Servers that the engine paused for the MCP button in the composer, as it last
     /// reported them. Use [`Self::composer_mcp_status`] to read the button's state.
     pub mcp_paused_servers: Vec<String>,
@@ -2935,6 +2955,8 @@ pub struct ShaleUiState {
     /// Per-column parameter overrides, indexed like `arena_slots`. A missing or `None` entry
     /// inherits the active chat preset and parameters.
     arena_param_overrides: Vec<Option<ModelParams>>,
+    /// Whether [`Self::arena_param_overrides`] come from a past run that continued a chat.
+    arena_overrides_are_from_a_chat: bool,
     /// Column whose parameter editor is open.
     pub arena_param_editor: Option<usize>,
     pub arena_history: ArenaHistoryState,
@@ -3173,8 +3195,6 @@ impl Default for ShaleUiState {
             tool_refusals: Vec::new(),
             providers: ProviderConfig::default_configs(),
             providers_loaded: false,
-            submitted_chat_prompt: None,
-            submitted_arena_prompt: None,
             submitted_arena_command: None,
             pending_arena_leave: None,
             configured_keys: Vec::new(),
@@ -3193,13 +3213,13 @@ impl Default for ShaleUiState {
             presets,
             presets_loaded: false,
             active_preset_id,
-            presets_hydrated: false,
             prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
             elicitations: Vec::new(),
             mcp_tools: Vec::new(),
             mcp_catalog: McpCatalog::default(),
             pending_mcp_requests: Vec::new(),
+            mcp_auth: Vec::new(),
             mcp_paused_servers: Vec::new(),
             always_allow_tools: HashSet::new(),
             unsaved_always_allow_revocations: HashSet::new(),
@@ -3238,6 +3258,7 @@ impl Default for ShaleUiState {
             arena_session: None,
             arena_slots: Vec::new(),
             arena_param_overrides: Vec::new(),
+            arena_overrides_are_from_a_chat: false,
             arena_param_editor: None,
             arena_history: ArenaHistoryState::default(),
             arena_slots_customized: false,
@@ -4376,6 +4397,7 @@ impl ShaleUiState {
             && !self.keyboard_cheatsheet_open
             && self.pending_delete.is_none()
             && self.folder_ui.editor.is_none()
+            && !self.notification_history_open
             && self.model_picker_target.is_none()
             && self.first_pending_tool_call().is_some()
     }
@@ -4809,7 +4831,35 @@ impl ShaleUiState {
         }
     }
 
-    /// Counts total tools exposed across enabled and connected MCP servers.
+    /// The active preset as commands name it. Until the stored presets arrive, the ones shown
+    /// are only the built-in list.
+    #[must_use]
+    pub fn active_preset_for_command(&self) -> ActivePreset {
+        self.preset_for_command(self.active_preset_id)
+    }
+
+    /// Names the preset `id` in a command. "No preset" lifts the limit on MCP servers, so it is
+    /// said only when it is known.
+    pub(crate) fn preset_for_command(&self, id: Option<PresetId>) -> ActivePreset {
+        // An open chat names its own preset, whatever is loaded.
+        if !self.presets_loaded && self.workspace_selection.is_none() {
+            return ActivePreset::Unknown;
+        }
+        id.map_or(ActivePreset::None, ActivePreset::Id)
+    }
+
+    /// Whether the open chat or the active preset is local only, so speech and message text
+    /// must not go to a hosted audio service.
+    #[must_use]
+    pub fn local_network_only(&self) -> bool {
+        self.model_params.local_only
+            || self
+                .active_preset()
+                .is_some_and(|preset| preset.is_local_only() || preset.stays_local())
+    }
+
+    /// Counts the tools that a message sent now can use: those of enabled and connected MCP
+    /// servers that the active preset allows.
     #[must_use]
     pub fn connected_mcp_tool_count(&self) -> usize {
         self.mcp_servers
@@ -4902,13 +4952,40 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    /// What this window starts new chats with. An open chat has its own model and parameters.
     fn chat_settings(&self) -> ChatSettings {
+        let default = self.default_selection();
         ChatSettings {
-            provider_id: self.active_provider_id,
-            provider: self.active_provider,
-            model_id: self.active_model_id.clone(),
-            params: self.model_params.clone(),
+            provider_id: default.provider_id,
+            provider_id_is_exact: default.provider_id_is_exact,
+            model_was_picked: default.model_was_picked,
+            scanned_url: default.scanned_url,
+            provider: default.provider,
+            model_id: default.model_id,
+            is_stand_in: self.default_stand_in != StandIn::No,
+            params: default.params,
         }
+    }
+
+    /// Records that the user chose the default for new chats here, so that the next save makes it
+    /// the default of new windows too, even if it is what this window had before.
+    pub(crate) fn note_default_was_chosen(&mut self) {
+        self.saved_chat_settings = None;
+    }
+
+    /// Runs a change of the default for new chats that the user did not make, such as a repair.
+    /// It is saved only if no other window has chosen a default since.
+    pub(crate) fn without_choice<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+        let is_unchanged = self.saved_chat_settings.as_ref() == Some(&self.chat_settings());
+        let is_shared = self.saved_chat_settings == self.default_chat_settings;
+        let result = change(self);
+        if is_unchanged {
+            self.saved_chat_settings = Some(self.chat_settings());
+            if is_shared {
+                self.default_chat_settings = self.saved_chat_settings.clone();
+            }
+        }
+        result
     }
 
     /// Activates a preset by 1-based hotkey slot (`1..=9`), returning its [`PresetId`].
@@ -4925,13 +5002,11 @@ impl ShaleUiState {
         Some(preset.id)
     }
 
-    /// Shows `tree`. `created_here` and `pending` are for a new chat, see
-    /// [`Self::adopt_selection_of_new_chat`].
+    /// Shows `tree`. `created_here` is for a new chat, see [`Self::adopt_selection_of_new_chat`].
     fn apply_loaded_conversation_tree(
         &mut self,
         tree: ConversationTree,
         created_here: bool,
-        pending: Option<&PendingSend>,
         effect: &mut CoreEventEffect,
     ) {
         let loaded_id = tree.conversation().id;
@@ -4971,7 +5046,7 @@ impl ShaleUiState {
         self.touch_active_conversation_citations();
         if switched_conversation {
             self.restore_conversation_selection();
-            self.adopt_selection_of_new_chat(created_here, pending);
+            self.adopt_selection_of_new_chat(created_here);
             self.sync_active_model();
             effect.sync_model_params = true;
             let _ = self.enforce_message_citations_cap();
@@ -5049,32 +5124,51 @@ impl ShaleUiState {
     }
 
     /// Applies a preference change in this window and queues it to be saved.
+    ///
+    /// A system prompt written in an open chat belongs to that chat, and so does every parameter
+    /// in a chat with a preset from its folder. These are recorded on the chat instead, see
+    /// [`Self::bind_edited_conversation`].
     pub fn change_preference(&mut self, change: PreferenceChange) {
-        // Written to the last saved values too: this is no choice of a model, so saving it must
-        // not make this window's model the shared default.
-        for params in std::iter::once(&mut self.model_params).chain(
-            [
-                &mut self.saved_chat_settings,
-                &mut self.default_chat_settings,
-            ]
-            .into_iter()
-            .flatten()
-            .map(|settings| &mut settings.params),
-        ) {
-            match &change {
-                PreferenceChange::SystemPrompt(prompt) => {
-                    params.system_prompt.clone_from(prompt);
-                }
-                PreferenceChange::MaxTokens(limit) => params.max_tokens = *limit,
-                PreferenceChange::Temperature(temperature) => {
-                    params.temperature = *temperature;
-                }
-                PreferenceChange::TopP(top_p) => params.top_p = *top_p,
-                PreferenceChange::ShowTimestamps(_) => {}
+        let is_chat_open = self.workspace_selection.is_some();
+        let stays_in_chat = match &change {
+            PreferenceChange::ShowTimestamps(_) => false,
+            PreferenceChange::SystemPrompt(_) => is_chat_open,
+            PreferenceChange::MaxTokens(_)
+            | PreferenceChange::Temperature(_)
+            | PreferenceChange::TopP(_) => is_chat_open && self.is_folder_preset_chat(),
+        };
+        let write_to = |params: &mut ModelParams| match &change {
+            PreferenceChange::SystemPrompt(prompt) => params.system_prompt.clone_from(prompt),
+            PreferenceChange::MaxTokens(limit) => params.max_tokens = *limit,
+            PreferenceChange::Temperature(temperature) => params.temperature = *temperature,
+            PreferenceChange::TopP(top_p) => params.top_p = *top_p,
+            PreferenceChange::ShowTimestamps(_) => {}
+        };
+        match &change {
+            PreferenceChange::ShowTimestamps(show) => self.show_timestamps = *show,
+            PreferenceChange::SystemPrompt(prompt) => self.set_system_prompt(prompt.clone()),
+            _ => {
+                write_to(&mut self.model_params);
+                self.selection_follows_conversation = false;
             }
         }
-        if let PreferenceChange::ShowTimestamps(show) = &change {
-            self.show_timestamps = *show;
+        if stays_in_chat {
+            return;
+        }
+        // Written to the last saved values too: this is no choice of a model, so saving it must
+        // not make this window's model the shared default.
+        let default = self.workspace_selection.as_mut().map(|s| &mut s.params);
+        let saved = [
+            &mut self.saved_chat_settings,
+            &mut self.default_chat_settings,
+        ];
+        for params in saved
+            .into_iter()
+            .flatten()
+            .map(|settings| &mut settings.params)
+            .chain(default)
+        {
+            write_to(params);
         }
         let setting = std::mem::discriminant(&change);
         self.unconfirmed_preferences
@@ -5084,6 +5178,12 @@ impl ShaleUiState {
             progress: PreferenceSaveProgress::Waiting,
             changed_at: std::time::Instant::now(),
         });
+    }
+
+    /// Drops unsaved edits of the parameters that a preset has just replaced.
+    pub(crate) fn forget_unsaved_param_edits(&mut self) {
+        self.unconfirmed_preferences
+            .retain(|pending| matches!(pending.change, PreferenceChange::ShowTimestamps(_)));
     }
 
     /// Returns the preference changes to send now and marks them as sent. Includes changes
@@ -5099,8 +5199,9 @@ impl ShaleUiState {
             .collect()
     }
 
-    /// Stores a new or edited preset. An edit of the active preset takes effect at once, and
-    /// the preset's hotkey slot is taken from any other preset, as the engine does on save.
+    /// Stores a new or edited preset. An edit of the preset for new chats takes effect at once.
+    /// An open chat keeps the parameters it has. The preset's hotkey slot is taken from any other
+    /// preset, as the engine does on save.
     pub fn store_preset(&mut self, preset: AssistantPreset) {
         if let Some(slot) = preset.hotkey_slot {
             for other in &mut self.presets {
@@ -5114,71 +5215,75 @@ impl ShaleUiState {
             return;
         };
         let previous = std::mem::replace(stored, preset.clone());
-        if self.active_preset_id == Some(preset.id) {
-            self.reapply_edited_preset(&previous, &preset);
-        }
+        self.with_default_selection(|state| {
+            if state.active_preset_id == Some(preset.id) {
+                state.reapply_edited_preset(&previous, &preset);
+            }
+        });
+        self.sync_quick_ask_model();
     }
 
-    /// Removes a preset. If it was active, no preset is active afterwards, and its prompt and
-    /// parameters are no longer sent. A notice tells the user when that also ends a limit on
-    /// MCP servers.
+    /// Removes a preset. If new chats used it, they use none afterwards, and its prompt and
+    /// parameters are no longer sent. A notice tells the user when that also ends a limit on MCP
+    /// servers. An open chat keeps the prompt of the preset, and the engine keeps its limit.
     pub fn remove_preset(&mut self, preset_id: PresetId) {
         let Some(index) = self.presets.iter().position(|p| p.id == preset_id) else {
             return;
         };
         let removed = self.presets.remove(index);
-        if self.active_preset_id == Some(preset_id) {
-            self.active_preset_id = None;
-            self.replace_preset_params(&removed.applied_params(), &ModelParams::default());
-            if !removed.enabled_mcp_servers.is_empty() {
-                self.push_notification(
-                    NotificationLevel::Warning,
-                    "MCP server limit ended",
-                    format!(
-                        "The deleted preset \"{}\" limited which MCP servers chats could use. New messages can now use every enabled server. To limit them again, select a preset with bound servers.",
-                        removed.name
-                    ),
-                );
+        let was_default = self.with_default_selection(|state| {
+            let was_default = state.active_preset_id == Some(preset_id);
+            if was_default {
+                state.active_preset_id = None;
+                state.replace_preset_params(&removed.applied_params(), &ModelParams::default());
             }
+            was_default
+        });
+        if was_default && !removed.enabled_mcp_servers.is_empty() {
+            self.push_notification(
+                NotificationLevel::Warning,
+                "MCP server limit ended",
+                format!(
+                    "The deleted preset \"{}\" limited which MCP servers chats could use. New chats can now use every enabled server. To limit them again, select a preset with bound servers.",
+                    removed.name
+                ),
+            );
         }
+        self.refresh_conversation_selection();
+        self.sync_quick_ask_model();
     }
 
     /// Moves the live model and parameters from one version of the active preset to the next.
     /// Values the user changed since selecting the preset stay as they are.
     fn reapply_edited_preset(&mut self, previous: &AssistantPreset, edited: &AssistantPreset) {
-        let live_params = self.model_params.clone();
-        let live_model = (
-            self.active_provider_id,
-            self.active_provider,
-            self.active_model_id.clone(),
-        );
+        let live = self.active_selection();
         let model_edited = previous.default_provider != edited.default_provider
-            || previous.default_model != edited.default_model;
-        let model_overridden = previous
-            .default_provider
-            .is_some_and(|provider| provider != self.active_provider)
+            || previous.default_model != edited.default_model
+            || previous.default_instance != edited.default_instance;
+        let model_overridden = live.model_was_picked
+            || live.scanned_url.is_some()
+            || previous
+                .default_provider
+                .is_some_and(|provider| provider != live.provider)
             || previous
                 .default_model
                 .as_ref()
-                .is_some_and(|model| *model != self.active_model_id);
-
-        // `apply_preset` drops these, but the user's own edits stay.
-        let unconfirmed = std::mem::take(&mut self.unconfirmed_preferences);
-        self.apply_preset(edited);
-        self.unconfirmed_preferences = unconfirmed;
-        if !model_edited || model_overridden {
-            (
-                self.active_provider_id,
-                self.active_provider,
-                self.active_model_id,
-            ) = live_model;
-            self.sync_quick_ask_model();
+                .is_some_and(|model| *model != live.model_id);
+        if model_edited && !model_overridden {
+            let params = live.params.clone();
+            let mut selection = self.with_preset(live, edited);
+            selection.params = params;
+            self.put_selection(selection);
         }
-        self.model_params = live_params;
-        self.replace_preset_params(&previous.applied_params(), &edited.applied_params());
+        let (before, after) = (previous.applied_params(), edited.applied_params());
+        if !model_overridden && self.model_params.local_only == before.local_only {
+            self.model_params.local_only = after.local_only;
+        }
+        self.replace_preset_params(&before, &after);
     }
 
     /// Replaces each live parameter that still has its value from `previous` with `next`.
+    /// [`ModelParams::local_only`] is a promise and not a value that a preset can take back.
     fn replace_preset_params(&mut self, previous: &ModelParams, next: &ModelParams) {
         let live = &mut self.model_params;
         if live.temperature == previous.temperature {
@@ -5201,36 +5306,64 @@ impl ShaleUiState {
             live.system_prompt.clone_from(&next.system_prompt);
         }
         // An edit that is still waiting to be saved is void once the preset replaced it.
-        let live = self.to_preferences();
+        let live = AppPreferences {
+            show_timestamps: self.show_timestamps,
+            model_params: self.model_params.clone(),
+            ..AppPreferences::default()
+        };
         self.unconfirmed_preferences
             .retain(|pending| pending.change.is_applied_in(&live));
     }
 
     /// Takes over the stored presets, including edits and deletions made in another window.
+    /// Returns whether the preferences must be saved, because the provider of the default was
+    /// corrected.
     fn replace_presets(
         &mut self,
         presets: Vec<AssistantPreset>,
         active_preset_id: Option<PresetId>,
-    ) {
-        let first = !std::mem::replace(&mut self.presets_hydrated, true);
-        let untouched = self.saved_chat_settings.as_ref() == Some(&self.chat_settings());
-        if !first && let Some(previous) = self.active_preset().cloned() {
-            match presets.iter().find(|p| p.id == previous.id) {
-                Some(stored) if *stored != previous => {
-                    self.reapply_edited_preset(&previous, stored);
+    ) -> bool {
+        // The first list only replaces the built-in presets. After that, a change comes from the
+        // preset editor of another window.
+        let first = !std::mem::replace(&mut self.presets_loaded, true);
+        self.submitted_presets.retain(|p| !presets.contains(p));
+        // The event carries the default for new windows, not the preset of an open chat.
+        let previous_id = self.default_selection().preset_id;
+        let persist = self.without_choice(|state| {
+            if !first {
+                state.with_default_selection(|state| state.note_stored_presets(&presets));
+                let previous = previous_id.and_then(|id| state.preset(id)).cloned();
+                if let Some(previous) = previous {
+                    match presets.iter().find(|p| p.id == previous.id) {
+                        Some(stored) if *stored != previous => {
+                            state.with_default_selection(|state| {
+                                state.reapply_edited_preset(&previous, stored);
+                            });
+                        }
+                        Some(_) => {}
+                        None => state.remove_preset(previous.id),
+                    }
                 }
-                Some(_) => {}
-                None => self.remove_preset(previous.id),
             }
-            if untouched {
-                // An edit from another window is not a choice made here.
-                self.saved_chat_settings = Some(self.chat_settings());
-            }
-        }
-        self.presets = presets;
-        if first || !self.multi_window_scoped {
-            self.active_preset_id = active_preset_id;
-        }
+            state.presets = presets;
+            state.with_default_selection(|state| {
+                if (first || !state.multi_window_scoped)
+                    && state.active_preset_id != active_preset_id
+                {
+                    if std::mem::take(&mut state.local_promise_was_adopted) {
+                        state.model_params.local_only = false;
+                    }
+                    state.forget_choices_of_previous_preset(active_preset_id);
+                    state.active_preset_id = active_preset_id;
+                }
+                state.repair_active_provider_id()
+            })
+        });
+        self.without_choice(Self::adopt_local_promise_of_default);
+        self.refresh_conversation_selection();
+        self.sync_active_model();
+        self.sync_default_arena_slots();
+        persist
     }
 
     /// Returns `true` when a Quick Ask event answers the request this window is waiting on.
@@ -5503,8 +5636,7 @@ impl ShaleUiState {
             CoreEvent::ConversationLoaded { mut tree } => {
                 self.keep_unconfirmed_selection(tree.conversation_mut());
                 let loaded_id = tree.conversation().id;
-                self.submitted_chat_prompt
-                    .take_if(|sent| holds_submitted_edit(&tree, sent));
+                self.track_loaded_tree(&tree);
                 if self.multi_window_scoped {
                     let active_matches = self
                         .active_tree
@@ -5519,9 +5651,9 @@ impl ShaleUiState {
                         return effect;
                     }
                 }
-                // Never flush `pending_sends` on generic `ConversationLoaded`; only the
-                // correlated `ConversationCreated` for this window's create request may dispatch it.
-                self.apply_loaded_conversation_tree(*tree, false, None, &mut effect);
+                // Keep `pending_sends` on a generic `ConversationLoaded`. Only the matching
+                // `ConversationCreated` or `ConversationCreateFailed` answers one.
+                self.apply_loaded_conversation_tree(*tree, false, &mut effect);
             }
             CoreEvent::ConversationCreated { request_id, tree } => {
                 let accepts_uncorrelated = self.accepts_uncorrelated_create(request_id);
@@ -5548,39 +5680,10 @@ impl ShaleUiState {
                 if is_current_create {
                     self.pending_create_request_id = None;
                 }
-                let parent_id = tree.conversation().active_leaf;
-                let conversation = tree.conversation().clone();
-                // A superseded create still delivers its message below, but leaves the window on
+                // A superseded create still delivers its message, but leaves the window on
                 // whatever the user opened since.
                 if is_current_create || accepts_uncorrelated {
-                    self.apply_loaded_conversation_tree(
-                        *tree,
-                        is_current_create,
-                        pending.as_ref(),
-                        &mut effect,
-                    );
-                }
-                if let Some(mut pending) = pending {
-                    match self.apply_folder_preset_to_pending(&conversation, &mut pending) {
-                        Ok(()) => {
-                            effect.flush_pending_send = Some(PendingSendDispatch {
-                                conversation_id: loaded_id,
-                                parent_id,
-                                pending,
-                            });
-                        }
-                        Err(reason) => {
-                            if is_current_create && self.composer_attachments.is_empty() {
-                                effect.restore_failed_send = Some(pending.request_id);
-                            }
-                            self.failed_sends.push(pending);
-                            self.push_notification(
-                                NotificationLevel::Warning,
-                                "Message Not Sent",
-                                reason,
-                            );
-                        }
-                    }
+                    self.apply_loaded_conversation_tree(*tree, is_current_create, &mut effect);
                 }
             }
             CoreEvent::ConversationCreateFailed { request_id, error } => {
@@ -5608,6 +5711,19 @@ impl ShaleUiState {
                 }
                 self.push_notification(NotificationLevel::Error, "Create Failed", error);
             }
+            CoreEvent::ConversationLoadFailed {
+                conversation_id, ..
+            } => {
+                // Stop waiting, so a later lag resync refreshes the chat on screen again.
+                if self.pending_conversation_id == Some(conversation_id) {
+                    self.pending_conversation_id = None;
+                }
+            }
+            // The root view owns the composer and handles these.
+            CoreEvent::ComposerDraftLoaded { .. }
+            | CoreEvent::SendRejected { .. }
+            | CoreEvent::EditRejected { .. }
+            | CoreEvent::QuickAskPromotionFailed { .. } => {}
             CoreEvent::ConversationUpdated { mut conversation } => {
                 self.keep_unconfirmed_selection(&mut conversation);
                 let mut leaf_changed = false;
@@ -5703,7 +5819,7 @@ impl ShaleUiState {
                     .as_ref()
                     .is_some_and(|point| point.conversation_id == conversation_id)
                 {
-                    self.arena_branch_point = None;
+                    self.change_arena_branch_point(None);
                 }
                 if let Some(session) = &mut self.arena_session
                     && session
@@ -5841,13 +5957,6 @@ impl ShaleUiState {
                 conversation_id,
                 message,
             } => {
-                if message.role == Role::User {
-                    self.submitted_chat_prompt.take_if(|sent| {
-                        sent.conversation_id == Some(conversation_id)
-                            && sent.editing_message_id.is_none()
-                            && sent.content == message.content
-                    });
-                }
                 let mut added_to_active = false;
                 let streaming_reply_id = (message.role == Role::Assistant
                     && message.status.is_in_progress())
@@ -6016,6 +6125,71 @@ impl ShaleUiState {
                 }
                 if matched_active {
                     self.mark_message_text_dirty(message_id);
+                    self.announce_reply_finished(message_id);
+                    if let Some(tree) = self.active_tree.as_ref() {
+                        let (active_usage, active_cost_usd) = tree.active_path_usage_and_cost();
+                        let active_unknown_costs = tree.active_path_unknown_costs();
+                        let cache = self.active_path_cache.get_mut();
+                        cache.active_usage = active_usage;
+                        cache.active_cost_usd = active_cost_usd;
+                        cache.active_unknown_costs = active_unknown_costs;
+                    }
+                    self.invalidate_branch_map_cache();
+                    if let Some(ix) = self.active_row_index(message_id) {
+                        if let Some((before, after)) = token_delta {
+                            let cache = self.active_path_cache.get_mut();
+                            cache.history_tokens = cache
+                                .history_tokens
+                                .saturating_sub(before)
+                                .saturating_add(after);
+                        }
+                        effect.remeasure_row = Some(ix);
+                    }
+                    self.follow_joined_artifact();
+                }
+            }
+            CoreEvent::ReplySaveStateChanged {
+                conversation_id: _,
+                message_id,
+                saved,
+            } => {
+                let changed = if saved {
+                    self.unsaved_reply_ids.remove(&message_id)
+                } else {
+                    self.unsaved_reply_ids.insert(message_id)
+                };
+                if changed {
+                    effect.remeasure_row = self.active_row_index(message_id);
+                }
+            }
+            CoreEvent::StreamError {
+                conversation_id,
+                message_id,
+                error,
+                usage,
+            } => {
+                self.announced_reply_ids.remove(&message_id);
+                effect.activity = self.track_reply_ended(
+                    conversation_id,
+                    message_id,
+                    &MessageStatus::Error(error.clone()),
+                );
+                let mut matched_active = false;
+                let mut token_delta: Option<(usize, usize)> = None;
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                {
+                    if let Some(msg) = tree.get_mut(message_id) {
+                        let before = estimate_message_tokens(msg);
+                        msg.status = MessageStatus::Error(error.clone());
+                        msg.usage = usage;
+                        let after = estimate_message_tokens(msg);
+                        token_delta = Some((before, after));
+                    }
+                    matched_active = true;
+                }
+                if matched_active {
+                    self.mark_message_text_dirty(message_id);
                     if let Some(tree) = self.active_tree.as_ref() {
                         let (active_usage, active_cost_usd) = tree.active_path_usage_and_cost();
                         let active_unknown_costs = tree.active_path_unknown_costs();
@@ -6041,60 +6215,9 @@ impl ShaleUiState {
                     self.push_reply_error(conversation_id, error);
                 }
             }
-            CoreEvent::ArenaStarted { window_id, session } => {
-                // Every window lists the run, so that it can be stopped from any of them, also
-                // after its own window has closed.
-                if let Some(rows) = &mut self.arena_history.sessions
-                    && rows.iter().all(|row| row.id != session.id)
-                {
-                    rows.insert(0, ArenaSessionSummary::new(&session, true));
-                }
-                if matched_active {
-                    self.mark_message_text_dirty(message_id);
-                    self.invalidate_branch_map_cache();
-                    if let Some(ix) = self.active_row_index(message_id) {
-                        if let Some((before, after)) = token_delta {
-                            let cache = self.active_path_cache.get_mut();
-                            cache.history_tokens = cache
-                                .history_tokens
-                                .saturating_sub(before)
-                                .saturating_add(after);
-                        }
-                        effect.remeasure_row = Some(ix);
-                    }
-                    self.follow_joined_artifact();
-                }
-                self.push_notification(NotificationLevel::Error, "Stream error", error);
-            }
-            CoreEvent::PromptReturned {
-                source,
-                content,
-                attachments,
-            } => {
-                // The event goes to every window. Only the one that submitted the text takes it.
-                let is_own = match source {
-                    ReturnedPromptSource::Chat {
-                        conversation_id,
-                        editing_message_id,
-                    } => self
-                        .submitted_chat_prompt
-                        .take_if(|sent| {
-                            sent.content == content
-                                && sent.editing_message_id == editing_message_id
-                                && sent.conversation_id.is_none_or(|id| id == conversation_id)
-                        })
-                        .is_some(),
-                    ReturnedPromptSource::Arena => self
-                        .submitted_arena_prompt
-                        .take_if(|sent| *sent == content)
-                        .is_some(),
-                };
-                if is_own {
-                    effect.returned_prompt = Some(ReturnedPrompt {
-                        source,
-                        content,
-                        attachments,
-                    });
+            CoreEvent::ArenaPromptReturned { window_id, prompt } => {
+                if window_id == self.window_id {
+                    effect.returned_arena_prompt = Some(prompt);
                 }
             }
             CoreEvent::MessageAttachmentAdded {
@@ -6116,8 +6239,15 @@ impl ShaleUiState {
                     effect.remeasure_row = Some(ix);
                 }
             }
-            CoreEvent::ArenaLeavesDevice { request, columns } => {
-                // The event goes to every window. Only the one that made the request asks.
+            CoreEvent::ArenaLeavesDevice {
+                window_id,
+                request,
+                columns,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
+                // An answer to an earlier request must not bring up a later one.
                 let is_own = |command: &mut AppCommand| match (&request, command) {
                     (
                         ArenaRequest::Run {
@@ -6148,10 +6278,17 @@ impl ShaleUiState {
                     });
                 }
             }
-            CoreEvent::ArenaStarted { session } => {
-                // Accepted, so the same text from another window is not this one's any more.
-                self.submitted_arena_prompt
-                    .take_if(|sent| *sent == session.prompt);
+            CoreEvent::ArenaStarted { window_id, session } => {
+                // Every window lists the run, so that it can be stopped from any of them, also
+                // after its own window has closed.
+                if let Some(rows) = &mut self.arena_history.sessions
+                    && rows.iter().all(|row| row.id != session.id)
+                {
+                    rows.insert(0, ArenaSessionSummary::new(&session, true));
+                }
+                if window_id != self.window_id {
+                    return effect;
+                }
                 self.submitted_arena_command.take_if(|sent| {
                     matches!(sent, AppCommand::RunArenaFromConversation { prompt, .. }
                         if *prompt == session.prompt)
@@ -6338,6 +6475,16 @@ impl ShaleUiState {
                     matches!(sent, AppCommand::RetryArenaColumn { session_id: id, column_index: index, .. }
                         if (*id, *index) == (session_id, column_index))
                 });
+                // The Stop button in the list of every window depends on this.
+                if let Some(row) = self
+                    .arena_history
+                    .sessions
+                    .iter_mut()
+                    .flatten()
+                    .find(|row| row.id == session_id)
+                {
+                    row.is_running = true;
+                }
                 if let Some(session) = &mut self.arena_session
                     && session.id == session_id
                     && let Some(slot) = session.columns.get_mut(column_index)
@@ -6684,10 +6831,11 @@ impl ShaleUiState {
                 self.configured_provider_ids = configured_provider_ids;
                 self.session_only_provider_ids = session_only_provider_ids;
                 self.invalidate_model_picker_catalog();
-                self.link_scanned_selection();
-                effect.persist_preferences =
-                    self.with_default_selection(Self::repair_active_provider_id);
-                self.adopt_local_promise_of_default();
+                self.without_choice(Self::link_scanned_selection);
+                effect.persist_preferences = self.without_choice(|state| {
+                    state.with_default_selection(Self::repair_active_provider_id)
+                });
+                self.without_choice(Self::adopt_local_promise_of_default);
                 self.refresh_conversation_selection();
                 self.sync_active_model();
                 if first_report {
@@ -6713,36 +6861,7 @@ impl ShaleUiState {
                 presets,
                 active_preset_id,
             } => {
-                // The first list only replaces the built-in presets. After that, a change comes
-                // from the preset editor of another window.
-                let is_first_list = !std::mem::replace(&mut self.presets_loaded, true);
-                if !is_first_list {
-                    self.with_default_selection(|state| state.note_stored_presets(&presets));
-                }
-                self.submitted_presets.retain(|p| !presets.contains(p));
-                self.presets = presets;
-                // The event carries the default for new chats, not the preset of an open chat.
-                effect.persist_preferences = self.with_default_selection(|state| {
-                    if state.active_preset_id != active_preset_id {
-                        if std::mem::take(&mut state.local_promise_was_adopted) {
-                            state.model_params.local_only = false;
-                        }
-                        state.forget_choices_of_previous_preset(active_preset_id);
-                    }
-                    state.active_preset_id = active_preset_id;
-                    state.repair_active_provider_id()
-                });
-                self.adopt_local_promise_of_default();
-                self.refresh_conversation_selection();
-                // The ID of "Local Private" stays, see `resolve_conversation_selection`.
-                if self.workspace_selection.is_some()
-                    && self.active_preset().is_none()
-                    && let Some(id) = self.active_preset_id
-                {
-                    self.active_preset_id = self.kept_id_of_missing_preset(id);
-                }
-                self.sync_active_model();
-                self.sync_default_arena_slots();
+                effect.persist_preferences = self.replace_presets(presets, active_preset_id);
                 effect.sync_model_params = true;
             }
             CoreEvent::PresetNotSaved { preset } => {
@@ -6760,8 +6879,27 @@ impl ShaleUiState {
             CoreEvent::PreferencesNotSaved => self.budget_awaiting_confirmation = None,
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
+                let previously_loaded = self
+                    .last_loaded_preferences
+                    .replace(Box::new(preferences.clone()));
+                self.unconfirmed_preferences.retain(|pending| {
+                    let change = &pending.change;
+                    match pending.progress {
+                        PreferenceSaveProgress::Waiting => true,
+                        PreferenceSaveProgress::Sent => !change.is_applied_in(&preferences),
+                        // Only an unchanged stored value leaves the unsaved one in place.
+                        PreferenceSaveProgress::Failed => {
+                            !change.is_applied_in(&preferences)
+                                && previously_loaded.as_deref().is_some_and(|previous| {
+                                    change.value_in(previous).is_applied_in(&preferences)
+                                })
+                        }
+                    }
+                });
+                for pending in &self.unconfirmed_preferences {
+                    pending.change.apply_to(&mut preferences);
+                }
                 let keeps_stand_in = self.keeps_stand_in_over(&preferences);
-                let stored = preferences.clone();
                 self.send_mode = preferences.send_mode;
                 self.load_theme_choice(&preferences);
                 self.ui_font_scale = preferences.ui_font_scale;
@@ -6789,10 +6927,10 @@ impl ShaleUiState {
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
                 self.response_header_timeout_secs = preferences.response_header_timeout_secs;
-                self.ollama = preferences.ollama;
+                self.ollama = preferences.ollama.clone();
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 effect.sync_provider_prices = self.provider_prices != preferences.provider_prices;
-                self.provider_prices = preferences.provider_prices;
+                self.provider_prices = preferences.provider_prices.clone();
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
                 self.notification_duration = preferences.notification_duration;
@@ -6807,34 +6945,49 @@ impl ShaleUiState {
                     self.global_hotkey_status.shortcut =
                         format_global_shortcut_display(&self.global_quick_ask_shortcut);
                 }
-                self.knowledge_embeddings = preferences.knowledge_embeddings;
-                self.web_search = preferences.web_search;
-                self.voice = preferences.voice;
+                self.knowledge_embeddings = preferences.knowledge_embeddings.clone();
+                self.web_search = preferences.web_search.clone();
+                self.voice = preferences.voice.clone();
                 self.always_allow_tools = preferences
                     .always_allow_tools
-                    .into_iter()
-                    .filter(|k| parse_scoped_tool_key(k).is_some())
+                    .iter()
+                    .filter(|key| parse_scoped_tool_key(key).is_some())
+                    .cloned()
                     .collect();
-                // Preferences hold the default for new chats. An open chat keeps its own.
-                effect.persist_preferences = self.with_default_selection(|state| {
-                    // If a stand-in stays, the stored default is the one that it replaces, and
-                    // only the parameters are news.
-                    if !keeps_stand_in {
-                        state.default_stand_in = StandIn::saved(stored.active_model_is_stand_in);
-                        state.restore_provider_id(&stored);
-                        state.active_scanned_url = stored.active_scanned_url;
-                        state.active_provider = stored.active_provider;
-                        state.active_model_id = stored.active_model_id;
-                        state.link_scanned_selection();
-                    }
-                    state.model_params = stored.model_params;
-                    state.local_promise_was_adopted = false;
-                    state.repair_active_provider_id()
-                });
-                self.adopt_local_promise_of_default();
-                self.refresh_conversation_selection();
-                effect.sync_model_params = true;
-                self.sync_active_model();
+                let stored = ChatSettings::stored(&preferences);
+                // The stored model and parameters are only where a new window starts: this
+                // may be the echo of a choice that the user made in another window.
+                if hydrate_window {
+                    // Preferences hold the default for new chats. An open chat keeps its own.
+                    effect.persist_preferences = self.with_default_selection(|state| {
+                        // If a stand-in stays, the stored default is the one that it replaces, and
+                        // only the parameters are news.
+                        if !keeps_stand_in {
+                            state.default_stand_in =
+                                StandIn::saved(preferences.active_model_is_stand_in);
+                            state.restore_provider_id(&preferences);
+                            state
+                                .active_scanned_url
+                                .clone_from(&preferences.active_scanned_url);
+                            state.active_provider = preferences.active_provider;
+                            state
+                                .active_model_id
+                                .clone_from(&preferences.active_model_id);
+                            state.link_scanned_selection();
+                        }
+                        state.model_params.clone_from(&preferences.model_params);
+                        state.local_promise_was_adopted = false;
+                        state.repair_active_provider_id()
+                    });
+                    self.saved_chat_settings = Some(self.chat_settings());
+                    self.default_chat_settings = self.saved_chat_settings.clone();
+                    self.without_choice(Self::adopt_local_promise_of_default);
+                    self.refresh_conversation_selection();
+                    effect.sync_model_params = true;
+                    self.sync_active_model();
+                } else {
+                    self.default_chat_settings = Some(stored);
+                }
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = true;
                 effect.sync_send_mode = Some(self.send_mode);
@@ -6856,6 +7009,23 @@ impl ShaleUiState {
                 }
                 effect.sync_knowledge_embeddings = true;
                 effect.sync_web_search = true;
+                effect.sync_voice = true;
+            }
+            CoreEvent::AlwaysAllowChanged {
+                granted,
+                unsaved_revocations,
+            } => {
+                self.always_allow_tools = granted.into_iter().collect();
+                self.unsaved_always_allow_revocations = unsaved_revocations.into_iter().collect();
+            }
+            CoreEvent::PreferenceChangeFailed { change } => {
+                // Every window hears this, and an edit made since then has its own answer.
+                for pending in &mut self.unconfirmed_preferences {
+                    if pending.progress == PreferenceSaveProgress::Sent && pending.change == change
+                    {
+                        pending.progress = PreferenceSaveProgress::Failed;
+                    }
+                }
             }
             CoreEvent::WebSearchKeysUpdated {
                 configured,
@@ -8762,7 +8932,6 @@ impl ShaleUiState {
             .cloned()
             .collect();
         always_allow.sort();
-        let default_selection = self.default_selection();
 
         let chat_settings = self
             .default_chat_settings
@@ -8811,14 +8980,14 @@ impl ShaleUiState {
             always_allow_tools: always_allow,
             // Owned by the engine, which fills in its own copy when saving.
             always_allow_schema_fingerprints: BTreeMap::new(),
-            active_provider_id: default_selection.provider_id,
-            active_provider_id_is_exact: default_selection.provider_id_is_exact,
-            active_model_was_picked: default_selection.model_was_picked,
-            active_scanned_url: default_selection.scanned_url,
-            active_provider: default_selection.provider,
-            active_model_id: default_selection.model_id,
-            active_model_is_stand_in: self.default_stand_in != StandIn::No,
-            model_params: default_selection.params,
+            active_provider_id: chat_settings.provider_id,
+            active_provider_id_is_exact: chat_settings.provider_id_is_exact,
+            active_model_was_picked: chat_settings.model_was_picked,
+            active_scanned_url: chat_settings.scanned_url,
+            active_provider: chat_settings.provider,
+            active_model_id: chat_settings.model_id,
+            active_model_is_stand_in: chat_settings.is_stand_in,
+            model_params: chat_settings.params,
         };
         prefs.sanitize();
         prefs
@@ -8887,6 +9056,138 @@ impl ShaleUiState {
             .or_else(|| listed_window(&self.models))
             .unwrap_or_else(|| unlisted.window(host, settings));
         window as usize
+    }
+
+    /// Returns whether this window still shows defaults because the engine has not sent it
+    /// the stored preferences yet.
+    #[must_use]
+    pub const fn awaits_stored_preferences(&self) -> bool {
+        self.multi_window_scoped && !self.preferences_hydrated
+    }
+
+    /// Builds the command that saves the preferences after the user changed one of them.
+    pub fn save_preferences_command(&mut self) -> AppCommand {
+        if !self.awaits_stored_preferences() {
+            return AppCommand::SavePreferences {
+                preferences: self.preferences_to_save(),
+            };
+        }
+        let preferences = self.to_preferences();
+        let states = &mut self.preference_states_before_hydration;
+        if states.is_empty() {
+            states.push(Self::default().to_preferences());
+        }
+        // The same change made again adds no step, but the earlier steps are sent again.
+        if states.last() != Some(&preferences) {
+            states.push(preferences);
+        }
+        AppCommand::SavePreferenceChanges {
+            states: states.clone(),
+        }
+    }
+
+    fn apply_dictation_status(
+        &mut self,
+        session_id: VoiceSessionId,
+        status: DictationStatus,
+        effect: &mut CoreEventEffect,
+    ) {
+        let Some(session) = self
+            .dictation
+            .as_mut()
+            .filter(|session| session.session_id == session_id)
+        else {
+            return;
+        };
+        match status {
+            DictationStatus::Recording => session.phase = DictationPhase::Recording,
+            DictationStatus::Transcribing => session.phase = DictationPhase::Transcribing,
+            DictationStatus::Interrupted { reason } => {
+                session.phase = DictationPhase::Interrupted;
+                if !session.discarded {
+                    self.push_notification(
+                        NotificationLevel::Warning,
+                        "Recording kept",
+                        format!(
+                            "{reason} What you said so far is kept: press the microphone button to transcribe it, or Esc to discard it."
+                        ),
+                    );
+                }
+            }
+            DictationStatus::Completed { text } => {
+                if !session.discarded {
+                    effect.insert_dictation = Some(text);
+                }
+                self.dictation = None;
+            }
+            DictationStatus::Cancelled => self.dictation = None,
+            DictationStatus::Failed { error } => {
+                self.dictation = None;
+                self.push_notification(NotificationLevel::Error, "Dictation failed", error);
+            }
+        }
+    }
+
+    fn apply_read_aloud_status(
+        &mut self,
+        session_id: VoiceSessionId,
+        message_id: MessageId,
+        status: ReadAloudStatus,
+    ) {
+        let is_current = self
+            .read_aloud
+            .is_some_and(|reading| reading.session_id == session_id);
+        match status {
+            // Session ids are time-ordered, so a late event of a replaced session
+            // cannot take over from the one started after it.
+            ReadAloudStatus::Speaking => {
+                if self
+                    .read_aloud
+                    .is_none_or(|reading| reading.session_id <= session_id)
+                {
+                    self.read_aloud = Some(ReadAloudSession {
+                        session_id,
+                        message_id,
+                    });
+                }
+            }
+            ReadAloudStatus::Finished if is_current => self.read_aloud = None,
+            ReadAloudStatus::Failed { error } if is_current => {
+                self.read_aloud = None;
+                self.push_notification(NotificationLevel::Error, "Could not read aloud", error);
+            }
+            ReadAloudStatus::Finished | ReadAloudStatus::Failed { .. } => {}
+        }
+    }
+
+    /// Latest finished response with text on the active branch.
+    #[must_use]
+    pub fn last_readable_response(&self) -> Option<MessageId> {
+        let tree = self.active_tree.as_ref()?;
+        (0..self.active_message_count())
+            .rev()
+            .filter_map(|row| self.active_path_node(row))
+            .filter_map(|node| tree.get(node.message_id))
+            .find(|message| {
+                message.role == Role::Assistant
+                    && message.status != MessageStatus::Streaming
+                    && !message.content.trim().is_empty()
+            })
+            .map(|message| message.id)
+    }
+
+    /// Returns [`Self::to_preferences`] to be saved now.
+    ///
+    /// A model or parameter chosen in this window since the last save becomes the default for
+    /// new windows. Without such a choice, the default stays what another window made it.
+    pub fn preferences_to_save(&mut self) -> AppPreferences {
+        let preferences = self.to_preferences();
+        let own = self.chat_settings();
+        if self.saved_chat_settings.as_ref() != Some(&own) {
+            self.default_chat_settings = Some(own.clone());
+            self.saved_chat_settings = Some(own);
+        }
+        preferences
     }
 
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's
@@ -9833,6 +10134,7 @@ impl ShaleUiState {
     /// when no provider is configured yet.
     #[must_use]
     pub fn default_arena_targets(&self) -> Vec<ArenaTarget> {
+        let params = self.inherited_arena_params();
         let options = self.arena_default_options();
         // Image models can be picked for a column but are never a default opponent.
         let chat_options = || options.iter().filter(|opt| !opt.supports_image_output);
@@ -9910,7 +10212,7 @@ impl ShaleUiState {
                     provider_id: active_pid,
                     provider_kind: selection.provider,
                     model_id: selection.model_id,
-                    params: ModelParams::default(),
+                    params: params.clone(),
                 });
             }
             for opt in chat_options() {
@@ -9969,17 +10271,38 @@ impl ShaleUiState {
     }
 
     /// Returns the parameters that Quick Ask uses, and an Arena column without its own override:
-    /// this window's chat parameters, falling back to the active preset's system prompt when none
-    /// is set.
+    /// those of this window, falling back to the active preset's system prompt when none is set.
+    /// An open chat has its own prompt, also if that is empty.
     #[must_use]
     pub fn inherited_arena_params(&self) -> ModelParams {
         let is_set = |prompt: &String| !prompt.trim().is_empty();
-        let mut params = self.model_params.clone();
-        params.system_prompt = params.system_prompt.filter(is_set).or_else(|| {
-            self.active_preset()
+        let selection = self.selection_outside_chats();
+        let mut params = selection.params;
+        params.system_prompt = params.system_prompt.filter(is_set);
+        let has_own_prompt = self.workspace_selection.is_some() && !self.is_folder_preset_chat();
+        if params.system_prompt.is_none() && !has_own_prompt {
+            params.system_prompt = selection
+                .preset_id
+                .and_then(|id| self.preset(id))
                 .map(|preset| preset.system_prompt.clone())
-                .filter(is_set)
-        });
+                .filter(is_set);
+        }
+        params
+    }
+
+    /// Returns what a column without its own override runs with on `target`.
+    ///
+    /// A run that continues a chat uses the parameters of that chat. Otherwise a hosted column
+    /// gets no prompt that must stay on this computer or the local network.
+    fn inherited_params_for(&self, target: &ArenaTarget) -> ModelParams {
+        if let Some(point) = &self.arena_branch_point {
+            return self.arena_branch_params(point);
+        }
+        let mut params = self.inherited_arena_params();
+        if params.local_only && !self.is_local_target(target) {
+            params.local_only = false;
+            params.system_prompt = None;
+        }
         params
     }
 
@@ -10014,12 +10337,30 @@ impl ShaleUiState {
     /// Overrides every column whose recorded parameters differ from the inherited ones, so that
     /// running `session` again reproduces it.
     fn pin_arena_params_from_session(&mut self, session: &ArenaSession) {
-        let inherited = self.inherited_arena_params();
-        self.arena_param_overrides = session
+        let overrides = session
             .columns
             .iter()
-            .map(|col| (col.params != inherited).then(|| col.params.clone()))
+            .map(|col| {
+                let inherited = self.inherited_params_for(&ArenaTarget {
+                    provider_id: col.provider_id,
+                    provider_kind: col.provider_kind,
+                    model_id: col.model_id.clone(),
+                    params: ModelParams::default(),
+                });
+                (col.params != inherited).then(|| col.params.clone())
+            })
             .collect();
+        self.arena_param_overrides = overrides;
+        self.arena_overrides_are_from_a_chat = session.context.is_some();
+    }
+
+    /// Makes the next Arena runs start without a chat, or with the chat of `point`. Parameters
+    /// that a past run had from its chat go with that chat.
+    pub(crate) fn change_arena_branch_point(&mut self, point: Option<ArenaBranchPoint>) {
+        self.arena_branch_point = point;
+        if std::mem::take(&mut self.arena_overrides_are_from_a_chat) {
+            self.arena_param_overrides.clear();
+        }
     }
 
     /// Shows a past Arena session and makes its models and parameters the next run's columns.
@@ -10030,23 +10371,25 @@ impl ShaleUiState {
         session: ArenaSession,
         context_message_count: Option<usize>,
     ) {
-        self.pin_arena_params_from_session(&session);
         self.pending_arena_over_budget_confirm = false;
         self.pending_arena_retry_column = None;
-        self.arena_branch_point =
-            session
-                .context
-                .zip(context_message_count)
-                .map(|(context, message_count)| ArenaBranchPoint {
-                    conversation_id: context.conversation_id,
-                    leaf_id: context.leaf_id,
-                    title: self
-                        .conversations
-                        .iter()
-                        .find(|c| c.id == context.conversation_id)
-                        .map_or_else(|| "New chat".to_owned(), |c| c.title.clone()),
-                    message_count,
-                });
+        let point = session
+            .context
+            .zip(context_message_count)
+            .map(|(context, message_count)| ArenaBranchPoint {
+                conversation_id: context.conversation_id,
+                leaf_id: context.leaf_id,
+                title: self
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == context.conversation_id)
+                    .map_or_else(|| "New chat".to_owned(), |c| c.title.clone()),
+                message_count,
+                // The columns bring the parameters that the chat had then.
+                params: ModelParams::default(),
+            });
+        self.change_arena_branch_point(point);
+        self.pin_arena_params_from_session(&session);
         self.arena_session = Some(session);
         self.arena_slots = self.resolved_arena_targets();
         self.arena_slots_customized = true;
@@ -10078,9 +10421,11 @@ impl ShaleUiState {
     #[must_use]
     pub fn resolved_arena_targets(&self) -> Vec<ArenaTarget> {
         let mut targets = self.arena_models_for_next_run();
-        let inherited = self.inherited_arena_params();
         for (idx, target) in targets.iter_mut().enumerate() {
-            target.params = self.arena_param_override(idx).unwrap_or(&inherited).clone();
+            target.params = self
+                .arena_param_override(idx)
+                .cloned()
+                .unwrap_or_else(|| self.inherited_params_for(target));
         }
         targets
     }
@@ -10163,7 +10508,7 @@ impl ShaleUiState {
                 provider_id: self.matching_provider_id(&selection),
                 provider_kind: selection.provider,
                 model_id: selection.model_id,
-                params: ModelParams::default(),
+                params: self.inherited_arena_params(),
             }
         }
     }
@@ -10187,7 +10532,7 @@ impl ShaleUiState {
             message_count: path.len(),
             params: self.model_params.clone(),
         };
-        self.arena_branch_point = Some(point);
+        self.change_arena_branch_point(Some(point));
         if self.arena_session.is_some() && !self.is_arena_streaming() {
             self.arena_slots = self.resolved_arena_targets();
             self.arena_session = None;
@@ -11088,24 +11433,6 @@ fn strip_inline_markdown_links(input: &str) -> String {
         }
     }
     out
-}
-
-/// Returns whether the active branch of `tree` holds the edit in `sent`, so it was accepted.
-fn holds_submitted_edit(tree: &ConversationTree, sent: &SubmittedPrompt) -> bool {
-    let conversation = tree.conversation();
-    let (Some(target), Some(leaf)) = (
-        sent.editing_message_id.and_then(|id| tree.get(id)),
-        conversation.active_leaf,
-    ) else {
-        return false;
-    };
-    sent.conversation_id == Some(conversation.id)
-        && tree.active_path(leaf).iter().any(|m| {
-            m.role == Role::User
-                && m.id != target.id
-                && m.parent_id == target.parent_id
-                && m.content == sent.content
-        })
 }
 
 /// Counts words in a message body.
@@ -13738,7 +14065,7 @@ mod tests {
 
     #[test]
     fn resolved_arena_targets_carry_active_preset_prompt_and_params() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let preset = code_reviewer_preset();
 
         // Slots already exist when the preset is selected, so the change must still reach them.
@@ -13777,7 +14104,7 @@ mod tests {
 
     #[test]
     fn completed_arena_session_reruns_with_the_newly_selected_preset() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let columns = state
             .resolved_arena_targets()
             .into_iter()
@@ -13804,7 +14131,7 @@ mod tests {
 
     #[test]
     fn arena_param_override_follows_its_column_and_can_be_reset() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         assert!(state.add_arena_slot());
         let custom = ModelParams {
             temperature: Some(1.5),
@@ -15307,7 +15634,7 @@ mod tests {
 
     #[test]
     fn applying_a_preset_drops_an_unsaved_prompt_edit() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         state.change_preference(PreferenceChange::SystemPrompt(Some("Draft".into())));
         let preset = state.presets[0].clone();
         state.apply_preset(&preset);
@@ -15317,6 +15644,7 @@ mod tests {
     fn window_state() -> ShaleUiState {
         ShaleUiState {
             multi_window_scoped: true,
+            providers_loaded: true,
             ..ShaleUiState::default()
         }
     }
@@ -16450,6 +16778,7 @@ mod tests {
         };
         for index in 0..150 {
             let _ = state.apply_core_event(CoreEvent::ContextAttachmentReady {
+                target: None,
                 window_id: state.window_id,
                 attachment: test_image(&format!("shot-{index}.png"), 30),
                 source_url: None,
@@ -17305,8 +17634,6 @@ mod tests {
                     provider_id: None,
                     provider: ProviderKind::Anthropic,
                     model_id: DEFAULT_MODEL_ID.into(),
-                    model_chosen: false,
-                    is_one_off: false,
                     params: ModelParams::default(),
                     use_knowledge: false,
                     knowledge_overrides: HashMap::new(),
@@ -17324,8 +17651,6 @@ mod tests {
                     provider_id: None,
                     provider: ProviderKind::OpenAi,
                     model_id: DEFAULT_OPENAI_MODEL_ID.into(),
-                    model_chosen: false,
-                    is_one_off: false,
                     params: ModelParams::default(),
                     use_knowledge: true,
                     knowledge_overrides: HashMap::new(),
@@ -17410,8 +17735,6 @@ mod tests {
                 provider_id: None,
                 provider: ProviderKind::Anthropic,
                 model_id: DEFAULT_MODEL_ID.into(),
-                model_chosen: false,
-                is_one_off: false,
                 params: ModelParams::default(),
                 use_knowledge: false,
                 knowledge_overrides: HashMap::new(),

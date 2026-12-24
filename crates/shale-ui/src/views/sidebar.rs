@@ -16,13 +16,16 @@ use shale_core::{AppCommand, FolderId};
 
 use crate::actions::NewChat;
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
-use crate::state::{AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState};
+use crate::state::{
+    AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState, SidebarFocusTarget,
+    relative_time_short,
+};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_known_usd, format_usd,
+    ShaleFocusRingExt as _, ShalePalette, focus_ring_inset_shadow, format_known_usd, format_usd,
     tabular_mono_features,
 };
 use crate::views::folder_setup::render_folder_row_buttons;
-use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn sync_sidebar_list_state(&mut self, row_count: usize) {
@@ -691,7 +694,7 @@ fn render_sidebar_row(
             let rename_focus =
                 keyed_focus_handle(sidebar_focus_id("folder-rename", folder_id), window, cx);
             let delete_focus =
-                keyed_focus_handle(("focus-sidebar-folder-delete", f_idx), window, cx);
+                keyed_focus_handle(sidebar_focus_id("folder-delete", folder_id), window, cx);
             let folder_row_buttons = render_folder_row_buttons(
                 view,
                 f_idx,

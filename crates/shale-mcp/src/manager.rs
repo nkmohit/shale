@@ -17,8 +17,9 @@ use shale_core::mcp::{
 };
 use shale_core::mcp_credentials::{arg_credentials, url_path_credentials};
 use shale_core::{
-    ConversationId, McpCatalog, McpCompletionRef, McpServerConfig, McpServerStatus, McpToolSpec,
-    McpTransport, TextOrigin, ToolCallId, ToolCallOutput, ToolCallRecord,
+    ConversationId, McpCatalog, McpCompletionRef, McpOAuthIndexStore, McpServerAuth,
+    McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, SecretStore, TextOrigin,
+    ToolCallId, ToolCallOutput, ToolCallRecord,
 };
 use tokio::sync::watch;
 
@@ -939,7 +940,7 @@ impl McpManager {
 
     /// Re-fetches the tool list from a connected server and revokes any
     /// `Always allow` grants whose tool disappeared or whose definition
-    /// changed.
+    /// ([`McpToolSpec::approval_binding`]) changed.
     pub async fn refresh_tools(&self, server_id: &str) -> McpResult<Vec<McpToolSpec>> {
         let client = self
             .inner
@@ -1036,8 +1037,9 @@ impl McpManager {
     ///
     /// When enabling (`allowed = true`), the server must be enabled and
     /// connected and must currently expose `tool_name`; the grant is bound to
-    /// the tool's live [`McpToolSpec::approval_binding`] and is automatically invalidated if the
-    /// server is reconfigured, removed, or changes the tool's schema.
+    /// the tool's live [`McpToolSpec::approval_binding`] and is automatically
+    /// invalidated if the server is reconfigured, removed, or changes the
+    /// tool's schemas, title or annotations.
     pub fn set_always_allow(
         &self,
         server_id: &str,

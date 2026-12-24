@@ -478,6 +478,10 @@ fn arena_enforces_over_budget_confirmation_for_remote_models(cx: &mut TestAppCon
 fn arena_column_params_can_be_overridden_and_reset_from_the_header(cx: &mut TestAppContext) {
     let mut state = shale_ui::ShaleUiState::default();
     state.mode = AppMode::Arena;
+    state.configured_keys = vec![ProviderKind::OpenAi, ProviderKind::Anthropic];
+    state.providers_loaded = true;
+    state.presets_loaded = true;
+    state.preferences_hydrated = true;
     let preset = state.presets[2].clone();
     state.apply_preset(&preset);
     let (handle, view, commands) = mount_window(cx, state);

@@ -1861,7 +1861,7 @@ impl ShaleRootView {
                             .accessibility_label("Remove conversation context")
                             .tooltip("Send the prompt without the conversation")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.arena_branch_point = None;
+                                this.state.change_arena_branch_point(None);
                                 cx.notify();
                             })),
                     ),

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel,
-    ProviderId, ProviderKind, SearchIndexStatus, StoredData,
+    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, ProviderId, ProviderKind,
+    SearchIndexStatus,
 };
 use shale_providers::detect_local_servers;
 use shale_store::repo::McpCredentialMigration;
@@ -16,6 +16,8 @@ use super::dispatch::dispatch_command;
 use super::drafts::{SendOutcome, end_send, flush_drafts_for_shutdown};
 use super::knowledge::resume_interrupted_indexing;
 use super::mcp::{emit_paused_mcp_servers, reconcile_saved_always_allow};
+use super::preferences::{load_preferences, send_preferences_to_new_window};
+use super::quick_ask::report_failed_promotion;
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -340,39 +342,9 @@ pub(super) fn spawn_bootstrap(
             if !wait_for_bootstrap_signal(&mut ready_rx, &pref_state.shutdown).await {
                 return;
             }
-            let store = Arc::clone(&pref_state.store);
-            match tokio::task::spawn_blocking(move || {
-                store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-            })
-            .await
-            {
-                Ok(Ok(opt_prefs)) => {
-                    let mut prefs = opt_prefs.unwrap_or_default();
-                    prefs.sanitize();
-                    if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
-                        *saved = SavedAlwaysAllow::from_preferences(&prefs);
-                    }
-                    pref_state.set_cached_preferences(&prefs);
-                    pref_state.resize_ollama_catalogs();
-                    pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        error = %err,
-                        "failed to load AppPreferences during bootstrap; using defaults"
-                    );
-                    pref_state.emit(CoreEvent::PreferencesLoaded {
-                        preferences: AppPreferences::default(),
-                    });
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "blocking task panicked while loading AppPreferences"
-                    );
-                    pref_state.report_unreadable(StoredData::Preferences, INTERNAL_ERROR.into());
-                }
-            }
+            // After a failed load the windows keep the defaults they start with. Sending them
+            // defaults as loaded preferences would let them save those over the stored ones.
+            load_preferences(&pref_state).await;
         });
     }
 
@@ -508,42 +480,6 @@ pub(super) fn spawn_bootstrap(
                         Err(RecvError::Lagged(_)) => {}
                         Err(RecvError::Closed) => break,
                     }
-                    emit_paused_mcp_servers(&mcp_state).await;
-                    mcp_state.emit_mcp_snapshot();
-
-                    let connect_state = Arc::clone(&mcp_state);
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = connect_state.shutdown.cancelled() => {}
-                            errors = connect_state.mcp.connect_all_enabled() => {
-                                if connect_state.shutdown.is_cancelled() {
-                                    return;
-                                }
-                                for (server_id, err) in errors {
-                                    tracing::warn!(
-                                        server_id = %server_id,
-                                        error = %err,
-                                        "MCP server failed to connect"
-                                    );
-                                }
-                                reconcile_saved_always_allow(&connect_state).await;
-                                connect_state.emit_mcp_snapshot();
-                            }
-                        }
-                    });
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        error = %err,
-                        "failed to load MCP server configs during bootstrap"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "blocking task panicked while loading MCP servers"
-                    );
                 }
             }
         }));
@@ -695,6 +631,7 @@ fn start_persisted_mcp_servers(state: &Arc<EngineState>, mut ready_rx: watch::Re
                 if mcp_state.shutdown.is_cancelled() {
                     return;
                 }
+                emit_paused_mcp_servers(&mcp_state).await;
                 mcp_state.emit_mcp_snapshot();
 
                 let connect_state = Arc::clone(&mcp_state);
@@ -852,25 +789,10 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             let restore_prepared = store.path().is_some_and(shale_store::is_restore_prepared);
             let conversations = store.list_conversations().unwrap_or_default();
             let folders = store.list_folders().unwrap_or_default();
-            let preferences = store
-                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let themes = super::themes::read_imported_themes(&store).unwrap_or_else(|err| {
-                tracing::warn!(error = %err, "failed to load imported themes for a new window");
-                Vec::new()
-            });
-            (
-                conversations,
-                folders,
-                preferences,
-                themes,
-                restore_prepared,
-            )
+            (conversations, folders, restore_prepared)
         })
         .await;
-        if let Ok((conversations, folders, mut preferences, themes, restore_prepared)) = snapshot {
+        if let Ok((conversations, folders, restore_prepared)) = snapshot {
             if s.shutdown.is_cancelled() {
                 return;
             }
@@ -882,13 +804,6 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
                 conversations,
                 folders,
             });
-            // Themes go first: the preferences may name an imported theme as active.
-            if !themes.is_empty() {
-                s.emit(CoreEvent::ThemesImported { themes });
-            }
-            s.emit(CoreEvent::PreferencesLoaded { preferences });
-            // An unreadable list must not count as loaded, so this reports it instead.
-            s.emit_presets_updated().await;
         }
         if s.shutdown.is_cancelled() {
             return;

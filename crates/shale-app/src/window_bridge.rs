@@ -1875,6 +1875,8 @@ mod tests {
         };
         engine
             .send(AppCommand::StartConversation {
+                folder_id: None,
+                selection: None,
                 request_id: Some(request_id),
                 conversation_id: ConversationId::new(),
                 title: None,

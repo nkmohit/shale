@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, TimeZone as _, Utc};
 use shale_core::usage_by_day::{UsageByDay, UsageTotals};
 use shale_core::{
-    AppPreferences, CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderConfig,
-    ProviderKind, ReplyPricing, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord,
+    CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderConfig, ProviderKind,
+    ReplyPricing, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord,
     estimate_cost_with_images_at,
 };
 
@@ -112,52 +112,22 @@ struct CostUpdate {
 }
 
 /// Changes only the budget fields of the stored preferences.
-///
-/// Starts from the stored row, not from the cached copy: "Always allow" changes write
-/// the row without refreshing the cache, so saving the cached copy would grant a
-/// revoked tool again. Runs on [`LaneKey::Preferences`], which keeps other writers out
-/// between the read and the write.
 pub(super) async fn handle_update_monthly_budget(
     state: &Arc<EngineState>,
     monthly_budget_usd: f64,
     warning_pct: Option<f64>,
     confirm_over_budget: Option<bool>,
 ) {
-    let Some(mut prefs) = stored_preferences(state).await else {
-        return;
-    };
-    prefs.monthly_budget_usd = monthly_budget_usd;
-    if let Some(pct) = warning_pct {
-        prefs.budget_warning_pct = pct;
-    }
-    if let Some(confirm) = confirm_over_budget {
-        prefs.confirm_over_budget_send = confirm;
-    }
-    handle_save_preferences(state, prefs).await;
-}
-
-/// Preferences to change and save again, or `None` if they cannot be read: writing defaults
-/// instead would replace all of them. The user has been told then.
-pub(super) async fn stored_preferences(state: &Arc<EngineState>) -> Option<AppPreferences> {
-    let store = Arc::clone(&state.store);
-    let stored = tokio::task::spawn_blocking(move || {
-        store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+    edit_stored_preferences(state, |prefs| {
+        prefs.monthly_budget_usd = monthly_budget_usd;
+        if let Some(pct) = warning_pct {
+            prefs.budget_warning_pct = pct;
+        }
+        if let Some(confirm) = confirm_over_budget {
+            prefs.confirm_over_budget_send = confirm;
+        }
     })
     .await;
-    let mut prefs = match stored {
-        Ok(Ok(stored)) => stored.unwrap_or_default(),
-        Ok(Err(err)) => {
-            state.report_persistence_error("Failed to read preferences", err);
-            return None;
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "reading preferences panicked");
-            return None;
-        }
-    };
-    // The row can still list a grant whose removal could not be saved.
-    prefs.always_allow_tools = state.saved_always_allow().into_keys();
-    Some(prefs)
 }
 
 impl EngineState {

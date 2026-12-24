@@ -16,14 +16,16 @@ use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::input::Copy as CopySelection;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle, Hsla,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Role, SharedString, Styled as _,
-    StyledText, Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, FocusHandle, Font, FontId, FontWeight,
+    HighlightStyle, Hsla, IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, ListState,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Role, SharedString, Styled as _,
+    StyledText, TextRun, Window, div, list, point, prelude::*, px, uniform_list,
 };
 use shale_core::{
     AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, ConversationId, ConversationTree,
@@ -32,8 +34,7 @@ use shale_core::{
 };
 
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
-use crate::theme::{ShalePalette, TintedRowColors, tabular_mono_features};
-use crate::views::ShaleRootView;
+use crate::theme::{ShaleFocusRingExt as _, ShalePalette, TintedRowColors, tabular_mono_features};
 use crate::views::model_markdown::model_markdown;
 use crate::views::rich_blocks::{
     BlockProgress, BoundedGenCache, render_mermaid_diagram_card_with_id_suffix,
@@ -83,8 +84,8 @@ impl OtherBranchKey {
     }
 }
 
-/// Maximum lines rendered eagerly in a single frame in Code/Diff views to keep
-/// frame pacing well under 8.3 ms even for very large pasted files.
+/// Maximum lines exposed in Code/Diff views to keep indexing and diff layout
+/// bounded even for very large pasted files.
 const MAX_VISIBLE_ARTIFACT_LINES: usize = 2_000;
 
 /// Uniform row height (in pixels) for each monospace code line in the virtualized

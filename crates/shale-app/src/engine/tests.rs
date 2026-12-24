@@ -13,8 +13,13 @@ use super::import_export::{
 };
 use super::local_runtime::LocalRuntime;
 use super::mcp::{
-    handle_delete_mcp_server, handle_save_mcp_server, handle_set_tool_always_allow,
-    reconcile_saved_always_allow, saved_grant_fingerprint, settle_saved_always_allow_for_tool,
+    handle_delete_mcp_server, handle_revoke_server_always_allow, handle_save_mcp_server,
+    handle_set_tool_always_allow, reconcile_saved_always_allow, saved_grant_fingerprint,
+    settle_saved_always_allow_for_tool,
+};
+use super::preferences::{
+    PREFERENCES_SETTING_KEY, UNREADABLE_PREFERENCES_BACKUP_KEY, load_preferences, read_preferences,
+    write_preferences,
 };
 use super::providers::{
     ProviderCacheKey, handle_install_provider_preset, resolve_env_api_key_with,
@@ -41,8 +46,8 @@ use chrono::{TimeZone as _, Utc};
 use shale_core::{
     AssistantPreset, AutoTitleMode, Conversation, ConversationTree, ExportFormat, ExternalAppKind,
     Folder, Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate,
-    ProviderConfig, ReasoningEffort, SearchIndexStatus, StopReason, TextOrigin, TokenUsage,
-    ToolCallOutput, ToolCallRecord, WindowId,
+    ProviderConfig, ReasoningEffort, SavePermission, SearchIndexStatus, StopReason, TextOrigin,
+    TokenUsage, ToolCallOutput, ToolCallRecord, WindowId,
 };
 use shale_providers::LinuxPackageFormat;
 use shale_store::repo::TitleOrigin;
@@ -344,6 +349,7 @@ fn test_engine_state_with_store_and_notices(
         local_contexts: Mutex::default(),
         reported_omitted_images: Mutex::new(HashSet::new()),
         reported_smaller_images: Mutex::new(HashSet::new()),
+        reported_semantic_fallback: Mutex::new(None),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
@@ -353,6 +359,9 @@ fn test_engine_state_with_store_and_notices(
         knowledge_folders_being_removed: Mutex::new(HashSet::new()),
         partial_knowledge_search_notices: PartialKnowledgeSearchNotices::default(),
         knowledge_vector_release_scheduled: AtomicBool::new(false),
+        running_work: RunningWork::default(),
+        // Nothing was bootstrapped here, and a window sync must not start it in between.
+        workspace_tasks_started: AtomicBool::new(true),
     });
     (state, event_rx, notice_rx)
 }
@@ -3653,11 +3662,19 @@ async fn failed_selection_and_promotion_name_the_conversation_and_window() {
             response: "Answer".into(),
             response_status: None,
             unsent_draft: None,
-            provider: ProviderKind::OpenAi,
-            model_id: "gpt-4.1".into(),
+            preset_id: None,
+            model: shale_core::ModelBinding {
+                provider_id: None,
+                provider: ProviderKind::OpenAi,
+                model_id: "gpt-4.1".into(),
+                endpoint: None,
+                scanned_url: None,
+                chosen_by_user: false,
+            },
             params: ModelParams::default(),
             usage: None,
             latency: None,
+            pricing: None,
             tool_scope: state.request_tool_scope(shale_core::ActivePreset::None),
         },
     )
@@ -3971,7 +3988,7 @@ async fn a_finished_reply_laid_over_an_older_tree_keeps_its_outside_origins() {
     state.overlay_and_emit_selected_conversation(
         stale,
         conversation_id,
-        state.current_selection_seq(),
+        state.current_selection(None),
         0,
     );
     let mut shown = None;
@@ -4367,7 +4384,12 @@ async fn deleted_chat_imported_again_opens_and_ignores_late_writes_of_the_old_on
 
     // The copy has the same IDs, marked as imported.
     let reply_id = reply_id.to_foreign();
-    handle_select_conversation(&state, conversation_id.to_foreign(), 0).await;
+    handle_select_conversation(
+        &state,
+        conversation_id.to_foreign(),
+        state.current_selection(None),
+    )
+    .await;
     let Ok(CoreEvent::ConversationLoaded { tree }) = event_rx.try_recv() else {
         panic!("the imported chat must open");
     };
@@ -4456,7 +4478,7 @@ async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() 
 }
 
 /// Engine state after a start with one saved `srv::danger_tool` grant.
-fn engine_state_with_saved_grant() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+fn engine_state_with_saved_grant() -> (Arc<EngineState>, CoreEventReceiver) {
     let (state, rx) = test_engine_state();
     let schema = serde_json::json!({"type": "object"});
     let preferences = AppPreferences {
@@ -4487,10 +4509,7 @@ fn engine_state_with_saved_grant() -> (Arc<EngineState>, mpsc::UnboundedReceiver
 
 /// Asserts that nothing grants a tool: not the stored row, not the approval gate and
 /// not the last preferences sent to the UI, which are returned.
-fn assert_no_always_allow_grant(
-    state: &EngineState,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-) -> AppPreferences {
+fn assert_no_always_allow_grant(state: &EngineState, rx: &mut CoreEventReceiver) -> AppPreferences {
     let stored: AppPreferences = state
         .store
         .get_setting_json(PREFERENCES_SETTING_KEY)
@@ -4513,7 +4532,7 @@ fn assert_no_always_allow_grant(
 #[tokio::test]
 async fn budget_change_does_not_restore_a_revoked_always_allow_grant() {
     let (state, mut rx) = engine_state_with_saved_grant();
-    handle_set_tool_always_allow(&state, "srv".into(), "danger_tool".into(), false).await;
+    handle_set_tool_always_allow(&state, "srv".into(), "danger_tool".into(), false, None).await;
     assert_no_always_allow_grant(&state, &mut rx);
 
     handle_update_monthly_budget(&state, 42.0, Some(70.0), Some(true)).await;
@@ -5266,4 +5285,439 @@ async fn unreadable_providers_and_presets_are_reported_to_the_windows() {
             shale_core::StoredData::Presets
         ]
     );
+}
+
+/// The last `AlwaysAllowChanged` sent so far as `(granted, unsaved_revocations)`.
+fn last_always_allow(
+    rx: &mut crate::event_channel::CoreEventReceiver,
+) -> Option<(Vec<String>, Vec<String>)> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            CoreEvent::AlwaysAllowChanged {
+                granted,
+                unsaved_revocations,
+            } => Some((granted, unsaved_revocations)),
+            _ => None,
+        })
+        .last()
+}
+
+/// Waits until everything queued on the preferences lane so far has run.
+async fn drain_preferences_lane(state: &Arc<EngineState>) {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = done_tx.send(());
+    });
+    done_rx.await.expect("lane runs");
+}
+
+/// Every window has to hear of a revocation before it is saved, and nothing that
+/// is sent while it waits may show the tool as allowed again.
+#[tokio::test]
+async fn windows_hear_of_a_revocation_before_it_is_saved() {
+    let mut app = UnreliableStorage::new().await;
+    for server_id in ["notes", "other"] {
+        app.set_allowed(server_id, true).await;
+    }
+    let notes = "notes::write_note".to_owned();
+    let other = "other::write_note".to_owned();
+    let both = vec![notes, other.clone()];
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((both.clone(), Vec::new()))
+    );
+
+    let revocations = [
+        AppCommand::SetToolAlwaysAllow {
+            server_id: "notes".into(),
+            tool_name: "write_note".into(),
+            allowed: false,
+            shown_definition: None,
+        },
+        AppCommand::RevokeServerAlwaysAllow {
+            server_id: "notes".into(),
+        },
+    ];
+    for revocation in revocations {
+        app.set_allowed("notes", false).await;
+        app.set_allowed("other", false).await;
+        for server_id in ["notes", "other"] {
+            app.set_allowed(server_id, true).await;
+        }
+        last_always_allow(&mut app.event_rx);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        app.state.enqueue_lane(LaneKey::Preferences, async move {
+            let _ = release_rx.await;
+        });
+
+        dispatch_from_main_window(&app.state, revocation);
+        assert_eq!(
+            last_always_allow(&mut app.event_rx),
+            Some((vec![other.clone()], Vec::new()))
+        );
+        assert_eq!(
+            request_write_note(&app.state),
+            shale_core::ToolApprovalState::Pending
+        );
+        // A window opened now, or any save that reports the old list, agrees.
+        let old_list = app.state.preferences_with_saved_always_allow();
+        assert_eq!(old_list.always_allow_tools, both);
+        app.state.emit_preferences(old_list);
+        app.deliver_events();
+        assert_eq!(app.ui_allows, std::slice::from_ref(&other));
+
+        release_tx.send(()).expect("release the lane");
+        drain_preferences_lane(&app.state).await;
+        assert_eq!(app.stored_grants(), std::slice::from_ref(&other));
+        assert_eq!(
+            last_always_allow(&mut app.event_rx),
+            Some((vec![other.clone()], Vec::new()))
+        );
+    }
+    app.state.mcp.shutdown().await;
+}
+
+/// Settings has to tell a grant in force, a revocation that is not saved, and a
+/// grant that could not be saved apart.
+#[tokio::test]
+async fn windows_hear_which_grants_are_in_force_when_writes_fail() {
+    let mut app = UnreliableStorage::new().await;
+    let notes = vec!["notes::write_note".to_owned()];
+    app.set_allowed("notes", true).await;
+    app.fail_writes();
+
+    // Off, but still on disk.
+    handle_revoke_server_always_allow(&app.state, "notes").await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), notes.clone()))
+    );
+    app.assert_next_call_asks().await;
+
+    // A grant that cannot be saved is not in force, and it never was on disk.
+    app.set_allowed("other", true).await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), notes.clone()))
+    );
+    assert!(!app.state.mcp.is_always_allowed("other", "write_note"));
+
+    // Trying again saves the revocation, although no grant is left to remove.
+    app.restore_writes();
+    handle_revoke_server_always_allow(&app.state, "notes").await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), Vec::new()))
+    );
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+/// A preferences save that fails can still drop a grant that other windows show.
+#[tokio::test]
+async fn windows_hear_of_a_grant_dropped_by_a_failed_preferences_save() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.fail_writes();
+    handle_save_preferences(&app.state, AppPreferences::default()).await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), vec!["notes::write_note".to_owned()]))
+    );
+    app.state.mcp.shutdown().await;
+}
+
+/// A command that the engine loop handles without any I/O.
+fn ordinary_command() -> AppCommand {
+    AppCommand::SearchConversations {
+        window_id: WindowId::new(),
+        request_seq: 0,
+        query: String::new(),
+        limit: 1,
+    }
+}
+
+/// An urgent command that the engine loop handles without any I/O.
+fn urgent_command() -> AppCommand {
+    AppCommand::CancelQuickAsk {
+        window_id: WindowId::new(),
+        request_id: None,
+    }
+}
+
+/// Sends copies of `command` until the queue refuses one, and returns how many it took.
+fn fill_queue(commands: &CommandSender, command: &AppCommand) -> usize {
+    (0..)
+        .take_while(|_| match commands.send(command.clone()) {
+            Ok(()) => true,
+            Err(refused) => {
+                assert!(matches!(*refused, mpsc::error::TrySendError::Full(_)));
+                false
+            }
+        })
+        .count()
+}
+
+/// Issue #292: a full command queue still takes a Stop or an answer to an approval, and
+/// carries it out after everything the user did before.
+#[test]
+fn full_command_queue_keeps_room_for_urgent_commands_in_order() {
+    let (commands, mut cmd_rx) = CommandSender::channel();
+    let ordinary = COMMAND_CAPACITY - COMMAND_SLOTS_FOR_URGENT;
+    assert_eq!(fill_queue(&commands, &ordinary_command()), ordinary);
+    let approval = AppCommand::ApproveToolCall {
+        conversation_id: ConversationId::new(),
+        message_id: MessageId::new(),
+        tool_call_id: shale_core::ToolCallId::new(),
+    };
+    commands.send(urgent_command()).expect("room for a cancel");
+    commands.send(approval).expect("room for an answer");
+
+    let queued: Vec<_> = std::iter::from_fn(|| cmd_rx.try_recv().ok())
+        .map(|queued| queued.command)
+        .collect();
+    assert_eq!(queued.len(), ordinary + 2);
+    assert!(matches!(
+        queued[ordinary..],
+        [
+            AppCommand::CancelQuickAsk { .. },
+            AppCommand::ApproveToolCall { .. }
+        ]
+    ));
+
+    drop(cmd_rx);
+    assert!(matches!(
+        *commands
+            .send(ordinary_command())
+            .expect_err("engine is gone"),
+        mpsc::error::TrySendError::Closed(_)
+    ));
+}
+
+fn message_commands(conversation_id: ConversationId) -> [AppCommand; 3] {
+    let (provider, model_id) = (ProviderKind::OpenAiCompatible, "model".to_owned());
+    let preset_id = shale_core::ActivePreset::None;
+    [
+        AppCommand::SendMessage {
+            conversation_id,
+            parent_id: None,
+            content: "A long message".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider,
+            model_id: model_id.clone(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+            preset_id,
+        },
+        AppCommand::EditAndBranch {
+            conversation_id,
+            target_message_id: MessageId::new(),
+            new_content: "A long edit".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider,
+            model_id: model_id.clone(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+            preset_id,
+        },
+        AppCommand::PromoteQuickAsk {
+            model_chosen: false,
+            pricing: None,
+            provider_id: None,
+            window_id: WindowId::new(),
+            conversation_id: Some(conversation_id),
+            prompt: "Question".into(),
+            response: "Answer".into(),
+            response_status: Some(MessageStatus::Complete),
+            unsent_draft: None,
+            provider,
+            model_id,
+            params: ModelParams::default(),
+            usage: None,
+            latency: None,
+            preset_id,
+        },
+    ]
+}
+
+/// A refused message, edit or Quick Ask answer must not be lost, because the window has
+/// already let go of its text.
+#[tokio::test]
+async fn text_that_a_full_queue_refuses_is_given_back() {
+    let (mut state, mut events) = test_engine_state();
+    Arc::get_mut(&mut state)
+        .expect("nobody else holds the state")
+        .config
+        .auto_detect_local = false;
+    let conversation = shale_core::Conversation::new("Existing");
+    let chat = conversation.id;
+    state.store.create_conversation(&conversation).unwrap();
+
+    let (commands, cmd_rx) = CommandSender::channel();
+    fill_queue(&commands, &ordinary_command());
+    for command in message_commands(chat) {
+        commands
+            .send(command)
+            .expect("text may use the reserved slots");
+    }
+    drop(cmd_rx);
+
+    let (commands, cmd_rx) = CommandSender::channel();
+    fill_queue(&commands, &ordinary_command());
+    fill_queue(&commands, &urgent_command());
+    for command in message_commands(chat) {
+        commands.send(command).expect_err("the queue is full");
+    }
+    let engine = tokio::spawn(run_engine_loop(
+        Arc::clone(&state),
+        cmd_rx,
+        commands.refused_tx.clone(),
+        None,
+    ));
+    let (mut message, mut edit, mut answer) = (false, false, false);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !(message && edit && answer) {
+            match events.recv().await.expect("engine runs") {
+                CoreEvent::SendRejected { conversation_id } => message |= conversation_id == chat,
+                CoreEvent::EditRejected { content, .. } => edit |= content == "A long edit",
+                CoreEvent::QuickAskPromotionFailed {
+                    conversation_id, ..
+                } => answer |= conversation_id == chat,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the text comes back");
+
+    commands
+        .send(AppCommand::LoadComposerDraft {
+            window_id: WindowId::new(),
+            conversation_id: Some(chat),
+            request_seq: 1,
+            take_new_chat_draft: false,
+        })
+        .expect("the queue is empty again");
+    let draft = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let CoreEvent::ComposerDraftLoaded { draft, .. } =
+                events.recv().await.expect("engine runs")
+            {
+                break draft;
+            }
+        }
+    })
+    .await
+    .expect("the draft arrives");
+    assert_eq!(draft.text, "A long message");
+
+    state.shutdown.cancel();
+    engine.await.expect("engine loop");
+}
+
+/// Issue #292: windows that stop reading, or are gone, must not slow down the engine, the
+/// other windows or the exit, and refused commands are reported once there is room again.
+#[tokio::test]
+async fn stalled_windows_and_full_queues_hold_up_neither_the_engine_nor_the_exit() {
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    let (mut state, mut stalled_primary) = test_engine_state();
+    Arc::get_mut(&mut state)
+        .expect("nobody else holds the state")
+        .config
+        .auto_detect_local = false;
+    let stalled_secondary = state.event_broadcaster.subscribe();
+    let (conversation_id, message_id) = (ConversationId::new(), MessageId::new());
+    let approval = CoreEvent::ToolApprovalRequested {
+        conversation_id,
+        message_id,
+        tool_call: shale_core::ToolCallRecord::pending("fs", "read", serde_json::json!({})),
+    };
+    let error = CoreEvent::StreamError {
+        conversation_id,
+        message_id,
+        error: "rate limited".into(),
+        usage: None,
+    };
+    state.emit(approval.clone());
+    state.emit(error.clone());
+    for i in 0..10_000 {
+        state.notify(NotificationLevel::Info, "Progress", i.to_string());
+    }
+
+    let (commands, cmd_rx) = CommandSender::channel();
+    let mut refused = commands.refused_tx.subscribe();
+    let window_id = WindowId::new();
+    let create = AppCommand::CreateConversation {
+        title: Some("After the stall".into()),
+        folder_id: None,
+        preset_id: None,
+        request_id: Some(41),
+    };
+    fill_queue(&commands, &ordinary_command());
+    fill_queue(&commands, &urgent_command());
+    commands
+        .send_from_window(window_id, create.clone())
+        .expect_err("the queue is full");
+    assert!(
+        !refused.has_changed().expect("sender lives"),
+        "a window cannot recover while the queue is full"
+    );
+
+    let mut attentive = state.event_broadcaster.subscribe();
+    let engine = tokio::spawn(run_engine_loop(
+        Arc::clone(&state),
+        cmd_rx,
+        commands.refused_tx.clone(),
+        None,
+    ));
+    tokio::time::timeout(LIMIT, refused.changed())
+        .await
+        .expect("the refusals are reported")
+        .expect("sender lives");
+    assert_eq!(refused.borrow().total(), 3);
+
+    let mut loaded_in_other_window = async || {
+        commands.send(create.clone()).expect("there is room again");
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                match attentive.recv().await {
+                    Ok(CoreEvent::ConversationCreated { .. }) => break,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => panic!("engine is gone"),
+                }
+            }
+        })
+        .await
+        .expect("another window keeps working");
+    };
+    loaded_in_other_window().await;
+
+    assert!(stalled_primary.take_missed() > 0, "the window must resync");
+    let waiting: Vec<_> = std::iter::from_fn(|| stalled_primary.try_recv().ok()).collect();
+    assert_eq!(waiting[..2], [approval, error]);
+    assert!(waiting.iter().any(|event| matches!(
+        event,
+        CoreEvent::ConversationCreateFailed {
+            request_id: Some(41),
+            ..
+        }
+    )));
+    assert!(waiting.iter().any(|event| matches!(
+        event,
+        CoreEvent::Notification { title, .. } if title == "Action Not Carried Out"
+    )));
+
+    drop(stalled_primary);
+    loaded_in_other_window().await;
+
+    fill_queue(&commands, &ordinary_command());
+    state.shutdown.cancel();
+    tokio::time::timeout(LIMIT, engine)
+        .await
+        .expect("quitting must not hang")
+        .expect("engine loop");
+    drop(stalled_secondary);
 }

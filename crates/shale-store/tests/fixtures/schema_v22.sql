@@ -1,4 +1,4 @@
--- Frozen Shale schema version 22, as shipped by pull request #889.
+-- Frozen Shale schema version 22, as shipped by pull request #812.
 -- Never edit this file: it stands for databases that already exist on disk.
 
 CREATE TABLE schema_migrations (
@@ -11,7 +11,7 @@ CREATE TABLE folders (
     id         TEXT PRIMARY KEY NOT NULL,
     name       TEXT NOT NULL,
     sort_order INTEGER NOT NULL DEFAULT 0
-, instructions TEXT, default_preset_id TEXT);
+);
 
 CREATE TABLE presets (
     id          TEXT PRIMARY KEY NOT NULL,
@@ -30,7 +30,7 @@ CREATE TABLE conversations (
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
     active_leaf TEXT
-, message_count INTEGER NOT NULL DEFAULT 0, last_preview TEXT, title_source TEXT, provider_id TEXT, provider_kind TEXT, model_id TEXT, endpoint_class TEXT, scanned_url TEXT, model_chosen INTEGER NOT NULL DEFAULT 0, params_json TEXT, folder_context_json TEXT);
+, message_count INTEGER NOT NULL DEFAULT 0, last_preview TEXT, title_source TEXT, provider_id TEXT, provider_kind TEXT, model_id TEXT, endpoint_class TEXT, scanned_url TEXT, model_chosen INTEGER NOT NULL DEFAULT 0, params_json TEXT);
 
 CREATE INDEX idx_conversations_list   ON conversations(pinned DESC, updated_at DESC);
 
@@ -304,6 +304,33 @@ CREATE TABLE branch_choices (
     PRIMARY KEY (conversation_id, parent_id)
 ) WITHOUT ROWID;
 
+CREATE TABLE fts_purge_queue (
+    fts_table TEXT PRIMARY KEY NOT NULL
+) WITHOUT ROWID;
+
+CREATE TRIGGER messages_fts_purge_after_delete AFTER DELETE ON messages BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
+END;
+
+CREATE TRIGGER messages_fts_purge_after_update AFTER UPDATE OF content, status_json ON messages
+WHEN COALESCE(json_extract(old.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND (
+    new.content != old.content
+    OR COALESCE(json_extract(new.status_json, '$.status'), '') IN ('pending', 'streaming')
+ )
+BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
+END;
+
+CREATE TRIGGER knowledge_fts_purge_after_delete AFTER DELETE ON knowledge_chunks BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
+END;
+
+CREATE TRIGGER knowledge_fts_purge_after_update
+AFTER UPDATE OF content, relative_path ON knowledge_chunks BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
+END;
+
 INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (1, 'initial_schema', 0),
     (2, 'local_knowledge_base', 0),
@@ -322,8 +349,8 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (15, 'conversation_title_source', 0),
     (16, 'branch_choices', 0),
     (17, 'arena_context', 0),
-    (18, 'message_outside_origins', 0),
-    (19, 'generated_images', 0),
-    (20, 'reply_pricing', 0),
-    (21, 'conversation_model_binding', 0),
-    (22, 'folder_instructions', 0);
+    (18, 'fts_purge_queue', 0),
+    (19, 'message_outside_origins', 0),
+    (20, 'generated_images', 0),
+    (21, 'reply_pricing', 0),
+    (22, 'conversation_model_binding', 0);

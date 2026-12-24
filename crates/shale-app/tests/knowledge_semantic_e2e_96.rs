@@ -878,6 +878,7 @@ async fn local_only_turns_never_use_a_hosted_embeddings_address() {
         ..ModelParams::default()
     };
     let send = |content: &str, parent_id, local_only| AppCommand::SendMessage {
+        preset_id: shale_core::ActivePreset::None,
         conversation_id,
         parent_id,
         content: content.into(),
@@ -926,6 +927,7 @@ async fn local_only_turns_never_use_a_hosted_embeddings_address() {
         (
             "edit",
             AppCommand::EditAndBranch {
+                preset_id: shale_core::ActivePreset::None,
                 conversation_id,
                 target_message_id: message_id(Role::User),
                 new_content: format!("{question} again"),
@@ -940,6 +942,7 @@ async fn local_only_turns_never_use_a_hosted_embeddings_address() {
         (
             "regenerate",
             AppCommand::Regenerate {
+                preset_id: shale_core::ActivePreset::None,
                 conversation_id,
                 assistant_message_id: assistant_id,
                 provider_id: Some(cfg.id),

@@ -4,14 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     EndpointClass, FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding,
-    ModelParams, NotificationLevel, ProviderId, ProviderKind, ReturnedPromptSource, StopReason,
-    TokenUsage,
+    ModelParams, NotificationLevel, ProviderId, ProviderKind, StopReason, TokenUsage,
 };
 use shale_providers::FinishReason;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
-use super::conversations::handle_select_conversation;
+use super::drafts::{SendOutcome, end_send};
 use super::folder_setup::with_folder_setup;
 use super::image_metadata::clean_message_images;
 use super::images::fit_new_attachments;
@@ -159,14 +158,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
     {
         Ok(chosen) => chosen,
         Err(reason) => {
-            state.emit(CoreEvent::PromptReturned {
-                source: ReturnedPromptSource::Chat {
-                    conversation_id,
-                    editing_message_id: None,
-                },
-                content,
-                attachments,
-            });
+            end_send(state, send_id, conversation_id, SendOutcome::Rejected).await;
             state.ask_for_provider(format!("{model_id}: {reason}"));
             return;
         }
@@ -234,8 +226,8 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             MessageStatus::Streaming,
         );
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
-        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
+        // Before the turn is stored, because a failure after that would hand back a message that is
+        // already saved.
         if let Some(endpoint) = endpoint {
             bind_turn_selection(
                 &store,
@@ -246,6 +238,32 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
                 &bound_model_id,
                 params_clone,
             )?;
+        }
+        // Last of the steps that can fail, because a failure after this would hand back a message
+        // that is already saved.
+        tree.conversation_mut().updated_at = store.insert_turn(&user_msg, &assistant_msg)?;
+        // Here and not after the task: quitting drops the handler but lets this closure finish.
+        task_state.finish_send(send_id, conversation_id, SendOutcome::Saved);
+
+        // Auto-title brand new conversations from the first user prompt. Only now, so that a chat
+        // never has the title of a message that is not in it. The message is saved, so a failure
+        // here must not reject it.
+        let mut conversations_changed = created_conversation;
+        let existing_title = tree.conversation().title.trim();
+        if auto_title_enabled
+            && (existing_title.is_empty()
+                || existing_title.eq_ignore_ascii_case("new chat")
+                || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
+            && let Some(derived) = derive_conversation_title(&content_clone)
+        {
+            match store.set_automatic_title(conversation_id, &derived, user_id) {
+                Ok(true) => {
+                    tree.conversation_mut().title = derived;
+                    conversations_changed = true;
+                }
+                Ok(false) => {}
+                Err(err) => tracing::warn!(error = %err, "could not store an automatic title"),
+            }
         }
 
         Ok::<_, shale_store::StoreError>((
@@ -355,14 +373,9 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     {
         Ok(chosen) => chosen,
         Err(reason) => {
-            // The window already shows the edited branch. Show the stored chat again before
-            // the returned prompt resumes the edit in it.
-            handle_select_conversation(state, conversation_id, state.current_selection_seq()).await;
-            state.emit(CoreEvent::PromptReturned {
-                source: ReturnedPromptSource::Chat {
-                    conversation_id,
-                    editing_message_id: Some(target_message_id),
-                },
+            state.emit(CoreEvent::EditRejected {
+                conversation_id,
+                target_message_id,
                 content: new_content,
                 attachments,
             });
@@ -385,6 +398,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let model_clone = model_id.clone();
     let bound_model_id = model_id.clone();
     let params_clone = params.clone();
+    let (rejected_content, rejected_attachments) = (new_content.clone(), attachments.clone());
 
     let prep = tokio::task::spawn_blocking(move || {
         let omitted_images = clean_message_images(&mut new_content, &mut attachments);
@@ -410,8 +424,8 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             MessageStatus::Streaming,
         );
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
-        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
+        // Before the turn is stored, because a failure after that would hand back a message that is
+        // already saved.
         if let Some(endpoint) = endpoint {
             bind_turn_selection(
                 &store,
@@ -423,6 +437,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
                 params_clone,
             )?;
         }
+        tree.conversation_mut().updated_at = store.insert_turn(&branched_msg, &assistant_msg)?;
 
         Ok::<_, shale_store::StoreError>((
             tree,
@@ -434,22 +449,15 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     })
     .await;
 
-    let (tree, assistant_msg, history, omitted_images, smaller_images) = match prep {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Edit & Branch Failed",
-                format!("{err}"),
-            );
-            return;
-        }
+    let saved = match prep {
+        Ok(Ok(tuple)) => Ok(tuple),
+        Ok(Err(err)) => Err(err.to_string()),
         Err(err) => {
             tracing::error!(error = %err, "edit_and_branch preparation panicked");
             Err("unexpected internal error".to_owned())
         }
     };
-    let (tree, assistant_msg, history, omitted_images) = match saved {
+    let (tree, assistant_msg, history, omitted_images, smaller_images) = match saved {
         Ok(tuple) => tuple,
         Err(error) => {
             state.notify(NotificationLevel::Error, "Edit & Branch Failed", error);

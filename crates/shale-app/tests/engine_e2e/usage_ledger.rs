@@ -183,11 +183,11 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
             provider: ProviderKind::OpenAi,
             model_id: MODEL.into(),
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            params: ModelParams::default(),
             usage: Some(usage),
             latency: None,
             pricing: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {

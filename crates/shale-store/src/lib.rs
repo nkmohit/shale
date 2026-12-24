@@ -45,8 +45,8 @@ pub use backup::{
     restore_database_from_backup, verify_backup_file,
 };
 pub use db::{
-    Store, write_private_file, write_private_file_atomic, write_private_file_unique,
-    write_untrusted_file_unique,
+    PermittedWrite, Store, permission_for_existing_file, write_permitted_file, write_private_file,
+    write_private_file_unique, write_untrusted_file_unique,
 };
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};

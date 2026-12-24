@@ -1,6 +1,4 @@
-use shale_core::{
-    Conversation, ConversationId, Message, MessageId, ProviderId, ReturnedPromptSource,
-};
+use shale_core::{Conversation, ConversationId, Message, MessageId, ProviderId};
 
 use super::helpers::*;
 use super::*;
@@ -10,8 +8,12 @@ const KIND: ProviderKind = ProviderKind::OpenAiCompatible;
 /// What the user sees when a request is held back.
 #[derive(Debug, PartialEq)]
 enum HeldBack {
-    /// The prompt is returned and a notification asks for a provider.
-    Returned(ReturnedPromptSource, String),
+    /// The message goes back to its composer and a notification asks for a provider.
+    MessageReturned,
+    /// The edit goes back to its composer and a notification asks for a provider.
+    EditReturned(String),
+    /// The Arena prompt goes back to its composer and a notification asks for a provider.
+    ArenaReturned(String),
     /// A notification asks for a provider. There is no typed text to return.
     Asked,
     /// The Quick Ask card shows the question and keeps its prompt.
@@ -40,11 +42,8 @@ fn all_requests(
         local_only,
         ..ModelParams::default()
     };
-    let chat = |editing_message_id| ReturnedPromptSource::Chat {
-        conversation_id,
-        editing_message_id,
-    };
     let send = |content: &str, parent_id| AppCommand::SendMessage {
+        preset_id: shale_core::ActivePreset::None,
         conversation_id,
         parent_id,
         content: content.into(),
@@ -56,19 +55,16 @@ fn all_requests(
         use_knowledge: false,
     };
     vec![
-        (
-            "send",
-            send("secret", None),
-            HeldBack::Returned(chat(None), "secret".into()),
-        ),
+        ("send", send("secret", None), HeldBack::MessageReturned),
         (
             "continue",
             send("Continue", Some(assistant_id)),
-            HeldBack::Returned(chat(None), "Continue".into()),
+            HeldBack::MessageReturned,
         ),
         (
             "edit",
             AppCommand::EditAndBranch {
+                preset_id: shale_core::ActivePreset::None,
                 conversation_id,
                 target_message_id: user_id,
                 new_content: "edited".into(),
@@ -79,11 +75,12 @@ fn all_requests(
                 params: params(),
                 use_knowledge: false,
             },
-            HeldBack::Returned(chat(Some(user_id)), "edited".into()),
+            HeldBack::EditReturned("edited".into()),
         ),
         (
             "regenerate",
             AppCommand::Regenerate {
+                preset_id: shale_core::ActivePreset::None,
                 conversation_id,
                 assistant_message_id: assistant_id,
                 provider_id,
@@ -133,6 +130,7 @@ fn all_requests(
         (
             "arena",
             AppCommand::RunArena {
+                window_id: WindowId::new(),
                 prompt: "secret".into(),
                 targets: vec![
                     ArenaTarget {
@@ -142,7 +140,7 @@ fn all_requests(
                     2
                 ],
             },
-            HeldBack::Returned(ReturnedPromptSource::Arena, "secret".into()),
+            HeldBack::ArenaReturned("secret".into()),
         ),
     ]
 }
@@ -181,6 +179,7 @@ async fn unclear_card_holds_back_every_kind_of_request() {
         let conversation_id = ConversationId::new();
         handle
             .send(AppCommand::SendMessage {
+                preset_id: shale_core::ActivePreset::None,
                 conversation_id,
                 parent_id: None,
                 content: "hello".into(),
@@ -210,10 +209,16 @@ async fn unclear_card_holds_back_every_kind_of_request() {
                 handle.send(command).unwrap();
                 let mut returned = None;
                 let outcome = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-                    CoreEvent::PromptReturned {
-                        source, content, ..
-                    } => {
-                        returned = Some(HeldBack::Returned(source, content));
+                    CoreEvent::SendRejected { .. } => {
+                        returned = Some(HeldBack::MessageReturned);
+                        None
+                    }
+                    CoreEvent::EditRejected { content, .. } => {
+                        returned = Some(HeldBack::EditReturned(content));
+                        None
+                    }
+                    CoreEvent::ArenaPromptReturned { prompt, .. } => {
+                        returned = Some(HeldBack::ArenaReturned(prompt));
                         None
                     }
                     CoreEvent::Notification { title, .. } if title == "Choose a Provider" => {
@@ -238,6 +243,7 @@ async fn unclear_card_holds_back_every_kind_of_request() {
         // In Arena, an unclear column holds back only itself and says why.
         handle
             .send(AppCommand::RunArena {
+                window_id: WindowId::new(),
                 prompt: "hello".into(),
                 targets: vec![arena_target(None), arena_target(Some(cards[1].id))],
             })
@@ -317,12 +323,13 @@ async fn arena_columns_carry_the_card_they_ran_on() {
     // The only card with a URL is still found without an ID.
     handle
         .send(AppCommand::RunArena {
+            window_id: WindowId::new(),
             prompt: "hello".into(),
             targets: vec![arena_target(None), arena_target(Some(card.id))],
         })
         .unwrap();
     let ids = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => Some(
+        CoreEvent::ArenaStarted { session, .. } => Some(
             session
                 .columns
                 .iter()
@@ -481,7 +488,7 @@ fn card_with_two_addresses(server: &shale_bench::MockServerHandle) -> (ProviderC
 
 async fn save_card(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     card: &ProviderConfig,
 ) {
     handle
@@ -593,6 +600,7 @@ async fn a_turn_on_an_edited_local_address_keeps_the_chat_local() {
         .unwrap();
     save_card(&handle, &mut rx, &hosted).await;
     let continue_reply = AppCommand::ContinueReply {
+        preset_id: shale_core::ActivePreset::None,
         conversation_id,
         assistant_message_id: assistant_id,
         provider_id: Some(hosted.id),
@@ -695,6 +703,7 @@ async fn a_reply_continued_on_a_local_address_keeps_the_chat_local() {
 
     handle
         .send(AppCommand::ContinueReply {
+            preset_id: shale_core::ActivePreset::None,
             conversation_id,
             assistant_message_id: assistant_id,
             provider_id: Some(local.id),
@@ -771,6 +780,7 @@ async fn automatic_title_uses_the_client_that_answered() {
 
     handle
         .send(AppCommand::SendMessage {
+            preset_id: shale_core::ActivePreset::None,
             conversation_id: ConversationId::new(),
             parent_id: None,
             content: "Please compare these two private contracts for me".into(),

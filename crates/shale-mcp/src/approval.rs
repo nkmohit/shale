@@ -16,10 +16,12 @@
 //! for that exact id, and an id can never be decided twice. The one way back is
 //! a call approved only by an `Always allow` grant that is withdrawn before the
 //! call is sent: it returns to `Pending` for the user to decide. Dropping an
-//! in-flight call does not rewrite it as `Denied`. Server-provided annotations
-//! never approve a call. A grant is bound to them (see
-//! [`McpToolSpec::approval_binding`]), so changing them revokes it, and they decide
-//! whether a grant that the user gave stays active while outside text is in the chat.
+//! in-flight call does not rewrite it as `Denied`.
+//!
+//! Server-provided annotations never approve a call. An `Always allow` grant is
+//! bound to them (see [`McpToolSpec::approval_binding`]), so changing them revokes
+//! it, and they decide whether a grant that the user gave stays active while outside
+//! text is in the chat.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -144,8 +146,9 @@ pub(crate) struct RegisterOutcome {
 
 #[derive(Debug, Clone)]
 struct AlwaysAllowEntry {
-    /// [`McpToolSpec::approval_binding`] captured when the grant was created. When `Some`,
-    /// auto-approval only applies while the live tool's schema matches exactly.
+    /// [`McpToolSpec::approval_binding`] captured when the grant was created.
+    /// When `Some`, auto-approval only applies while the live tool's binding
+    /// matches exactly.
     expected_schema: Option<Value>,
 }
 
@@ -787,6 +790,7 @@ impl ApprovalGate {
             content: format!("Tool call not run: {reason}"),
             is_error: true,
             structured_content: None,
+            parts: Vec::new(),
         });
         entry.record.finished_at = Some(Utc::now());
         Some(entry.record)
@@ -880,14 +884,14 @@ mod tests {
         assert!(gate.allow_tool_always("s", "t", Some(schema.clone())));
 
         let granted = gate
-            .register_with_policy(None, record(), Some(&schema))
+            .register_with_policy(None, record(), Some(&schema), &[])
             .unwrap()
             .id;
         assert!(gate.get(granted).unwrap().auto_approved);
 
         assert!(gate.revoke_tool_always("s", "t"));
         let asked = gate
-            .register_with_policy(None, record(), Some(&schema))
+            .register_with_policy(None, record(), Some(&schema), &[])
             .unwrap()
             .id;
         assert_eq!(

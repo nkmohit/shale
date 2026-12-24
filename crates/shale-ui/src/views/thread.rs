@@ -25,8 +25,8 @@ use shale_core::markdown::{
     ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
 };
 use shale_core::{
-    AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, StopReason,
-    ToolApprovalState, ToolCallId, ToolCallRecord, ToolImage,
+    AppCommand, ConversationId, McpToolAnnotations, McpToolHint, MessageId, MessageStatus,
+    ProviderKind, Role, StopReason, ToolApprovalState, ToolCallId, ToolCallRecord, ToolImage,
 };
 
 use crate::fallback::is_missing_key_error;
@@ -47,7 +47,8 @@ use crate::views::generated_image::ImageOwner;
 use crate::views::model_markdown::{describe_destination, follow_link, model_markdown};
 use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
 use crate::views::{
-    ShaleRootView, approval_args, attachments, keyed_focus_handle, tool_images, tool_output_preview,
+    MIN_POINTER_TARGET, ShaleRootView, approval_args, attachments, keyed_focus_handle, tool_images,
+    tool_output_preview,
 };
 
 /// Element id range reserved per message row for its citations.
@@ -153,9 +154,26 @@ impl ShaleRootView {
     ) {
         self.plain_copy_task = None;
         self.state.set_plain_copy_result(msg_id, plain.is_some());
+        self.state.announce("Copied plain");
         let text = plain.unwrap_or_else(|| content.trim().to_owned());
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         cx.notify();
+    }
+
+    fn copy_message_markdown(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
+        if let Some(message) = self
+            .state
+            .active_tree
+            .as_ref()
+            .and_then(|tree| tree.get(message_id))
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(message.content.clone()));
+            self.state.copied_message_id = Some(message_id);
+            self.state.copied_plain_message_id = None;
+            self.plain_copy_task = None;
+            self.state.announce("Copied");
+            cx.notify();
+        }
     }
 
     pub(crate) fn render_thread(
@@ -795,6 +813,7 @@ fn render_message_row(
                                         this.state.copied_message_id = Some(msg_id);
                                         this.state.copied_plain_message_id = None;
                                         this.plain_copy_task = None;
+                                        this.state.announce("Copied");
                                         cx.notify();
                                     }
                                 });
@@ -1298,19 +1317,7 @@ fn render_message_row(
                     .tooltip("Copy Markdown")
                     .on_click(move |_, _, cx| {
                         view_copy.update(cx, |this, cx| {
-                            if let Some(text) = this
-                                .state
-                                .active_tree
-                                .as_ref()
-                                .and_then(|t| t.get(msg_id))
-                                .map(|m| m.content.clone())
-                            {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-                                this.state.copied_message_id = Some(msg_id);
-                                this.state.copied_plain_message_id = None;
-                                this.plain_copy_task = None;
-                                cx.notify();
-                            }
+                            this.copy_message_markdown(msg_id, cx);
                         });
                     }),
             );
@@ -1337,6 +1344,34 @@ fn render_message_row(
         }
 
         if is_assistant {
+            if !msg.content.trim().is_empty() {
+                let reading = root
+                    .state
+                    .read_aloud
+                    .is_some_and(|reading| reading.message_id == msg_id);
+                let view_read = view.clone();
+                secondary_left = secondary_left.child(
+                    Button::new(("msg-read-aloud", ix))
+                        .ghost()
+                        .xsmall()
+                        .label(if reading {
+                            "Stop reading"
+                        } else {
+                            "Read aloud"
+                        })
+                        .tooltip(if reading {
+                            "Stop reading this message"
+                        } else {
+                            "Read this message aloud"
+                        })
+                        .on_click(move |_, _, cx| {
+                            view_read.update(cx, |this, cx| {
+                                this.toggle_read_aloud(msg_id, cx);
+                            });
+                        }),
+                );
+            }
+
             let view_regen = view.clone();
             secondary_left = secondary_left.child(
                 Button::new(("msg-regen", ix))

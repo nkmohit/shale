@@ -6,9 +6,9 @@ use std::time::Instant;
 use shale_core::{
     ArenaColumn, ArenaContext, ArenaRequest, ArenaSession, ArenaSessionId, ArenaTarget,
     ConversationId, CoreEvent, GenerationMeter, ImageTokenRule, LOCAL_PRIVATE_PRESET_ID,
-    MAX_ARENA_COLUMNS, Message, MessageId, MessageStatus, ModelPricing, NotificationLevel,
-    ProviderConfig, ProviderId, ReplyPricing, RequestLimits, ResponseLatency, ReturnedPromptSource,
-    TokenUsage, clean_imported_messages, estimate_cost_with_images,
+    MAX_ARENA_COLUMNS, Message, MessageId, MessageStatus, ModelPricing, NoticeScope,
+    NotificationLevel, ProviderConfig, ProviderId, ReplyPricing, RequestLimits, ResponseLatency,
+    TokenUsage, WindowId, clean_imported_messages, estimate_cost_with_images,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -25,6 +25,7 @@ use super::images::{
 };
 use super::knowledge::{KnowledgeContext, retrieve_knowledge_context};
 use super::local_runtime::local_prompt_tokens;
+use super::notices::with_notice_scope;
 use super::streaming::next_stream_event;
 use super::turns::{resolve_partial_usage, status_for_finish};
 use super::*;
@@ -312,23 +313,19 @@ pub(super) async fn handle_run_arena(
         }
     }
     if refused.len() == targets.len() {
-        state.emit(CoreEvent::PromptReturned {
-            source: ReturnedPromptSource::Arena,
-            content: prompt,
-            attachments: Vec::new(),
-        });
+        state.emit(CoreEvent::ArenaPromptReturned { window_id, prompt });
         state.ask_for_provider(refused.join("\n"));
         return;
     }
     if let Some(context) = context
         && !leaving.is_empty()
     {
-        state.emit(CoreEvent::PromptReturned {
-            source: ReturnedPromptSource::Arena,
-            content: prompt.clone(),
-            attachments: Vec::new(),
+        state.emit(CoreEvent::ArenaPromptReturned {
+            window_id,
+            prompt: prompt.clone(),
         });
         state.emit(CoreEvent::ArenaLeavesDevice {
+            window_id,
             request: ArenaRequest::Run {
                 conversation_id: context.conversation_id,
                 prompt,
@@ -484,6 +481,7 @@ pub(super) async fn handle_retry_arena_column(
     match choose_column_provider(state, stored.context, &target).await {
         Ok((_, true)) if !may_leave_device => {
             state.emit(CoreEvent::ArenaLeavesDevice {
+                window_id,
                 request: ArenaRequest::Retry { session_id },
                 columns: vec![column_index],
             });

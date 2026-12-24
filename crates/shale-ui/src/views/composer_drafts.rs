@@ -370,7 +370,14 @@ impl ShaleRootView {
     pub(super) fn attach_to_draft_of(&mut self, target: ComposerTarget, attachment: Attachment) {
         if self.shows_draft_of(&target) {
             // The window has come back to that chat.
-            self.state.draft_attachments_mut().push(attachment);
+            let limits = self.state.active_request_limits();
+            let attachments = self.state.draft_attachments_mut();
+            match limits.check_new_attachment(attachments, &attachment) {
+                Ok(()) => attachments.push(attachment),
+                Err(refusal) => self
+                    .state
+                    .notify_attachment_refused(attachment.name, refusal),
+            }
             return;
         }
         self.emit_command(AppCommand::AddDraftAttachment {

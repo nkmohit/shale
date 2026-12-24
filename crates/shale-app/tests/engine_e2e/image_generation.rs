@@ -10,6 +10,7 @@ use super::*;
 
 fn send(conversation_id: ConversationId, model_id: &str) -> AppCommand {
     AppCommand::SendMessage {
+        preset_id: shale_core::ActivePreset::None,
         conversation_id,
         parent_id: None,
         content: "a paper boat on a quiet lake at sunset".into(),
@@ -23,7 +24,7 @@ fn send(conversation_id: ConversationId, model_id: &str) -> AppCommand {
 }
 
 /// Waits for the turn to finish and returns the images announced on the way.
-async fn finish_turn(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> Vec<Attachment> {
+async fn finish_turn(rx: &mut CoreEventReceiver) -> Vec<Attachment> {
     let mut images = Vec::new();
     recv_until(rx, Duration::from_secs(10), |ev| match ev {
         CoreEvent::MessageAttachmentAdded { attachment, .. } => {
@@ -41,7 +42,7 @@ async fn finish_turn(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> Vec<Attachm
     images
 }
 
-async fn next_cost_summary(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> CostSummary {
+async fn next_cost_summary(rx: &mut CoreEventReceiver) -> CostSummary {
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::CostSummaryUpdated { summary, .. } => Some(summary),
         _ => None,
@@ -126,6 +127,7 @@ async fn generated_images_are_stored_priced_shown_in_arena_and_saved() {
     // Arena columns hold the image and its price.
     handle
         .send(AppCommand::RunArena {
+            window_id: WindowId::new(),
             prompt: "a paper boat".into(),
             targets: vec![ArenaTarget {
                 provider_id,
@@ -352,6 +354,7 @@ async fn regenerating_twice_orders_one_picture() {
     // Every window sends its commands through a sender of the one engine.
     gate.send_replace(false);
     let regenerate = || AppCommand::Regenerate {
+        preset_id: shale_core::ActivePreset::None,
         conversation_id,
         assistant_message_id: first_reply.id,
         provider_id: None,
@@ -462,6 +465,7 @@ async fn a_gemini_picture_request_holds_the_prompt_and_nothing_else_from_the_cha
     .await;
 
     let ask = |attachments| AppCommand::SendMessage {
+        preset_id: shale_core::ActivePreset::None,
         conversation_id,
         parent_id: None,
         content: "a red kite".into(),

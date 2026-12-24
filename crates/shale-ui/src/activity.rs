@@ -638,6 +638,7 @@ mod tests {
     ) -> Option<ActivityEvent> {
         state
             .apply_core_event(CoreEvent::StreamFinished {
+                pricing: None,
                 conversation_id,
                 message_id,
                 usage: None,

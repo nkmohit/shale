@@ -161,6 +161,9 @@ async fn requests_offer_only_the_tools_of_servers_bound_to_the_active_preset() {
     let promoted_id = ConversationId::new();
     handle
         .send(AppCommand::PromoteQuickAsk {
+            model_chosen: false,
+            pricing: None,
+            provider_id: None,
             window_id: shale_core::WindowId::new(),
             conversation_id: Some(promoted_id),
             prompt: "Use every tool.".into(),
@@ -328,7 +331,9 @@ async fn unreadable_presets_do_not_lift_the_limit_of_the_active_one() {
             CoreEvent::PresetsUpdated { presets, .. } => {
                 panic!("sent {} presets after a failed read", presets.len())
             }
-            CoreEvent::Notification { title, .. } => told_failure |= title == "Preset Error",
+            CoreEvent::Notification { title, .. } => {
+                told_failure |= title == "Could Not Read Your Data"
+            }
             CoreEvent::ConversationsLoaded { .. } => synced = true,
             _ => {}
         }

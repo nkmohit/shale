@@ -1474,8 +1474,8 @@ mod tests {
                 }
                 CardSource::AnsweredInPreset => {
                     active_preset = answered.clone();
-                    // The answer has to be saved, or a restart would ask again.
-                    assert!(update_preset(&mut state, &answered));
+                    // The window with the preset editor saves the answer.
+                    update_preset(&mut state, &answered);
                     Some(hosted.id)
                 }
                 CardSource::ScannedServer => {
@@ -1555,8 +1555,9 @@ mod tests {
         assert_eq!(writes, [("provider_routing.rs".to_owned(), 2)]);
     }
 
+    /// The edit moves the default at once, so a later removal of the old provider changes nothing.
     #[test]
-    fn preset_edited_earlier_is_no_answer_to_a_later_removal() {
+    fn preset_moved_to_another_provider_takes_the_default_with_it() {
         let (hosted, local) = hosted_and_local_openai();
         let on_local = AssistantPreset {
             id: shale_core::PresetId::new(),
@@ -1566,13 +1567,24 @@ mod tests {
             default_instance: Some(PresetInstance::of(&hosted)),
             ..on_local.clone()
         };
-        let mut state = state_with(&[&hosted, &local]);
-        state.presets = vec![on_local.clone()];
-        state.apply_preset(&on_local);
-        // The chat stays on the local server when its preset is moved to the hosted one.
-        update_preset(&mut state, &on_hosted);
-        assert_eq!(state.active_request_provider_id(), Ok(Some(local.id)));
-        assert_asks_after_removal(&mut state, &on_hosted, &hosted);
+        for picked_by_hand in [false, true] {
+            let mut state = state_with(&[&hosted, &local]);
+            state.presets = vec![on_local.clone()];
+            state.apply_preset(&on_local);
+            if picked_by_hand {
+                select(&mut state, &local, "qwen");
+            }
+            update_preset(&mut state, &on_hosted);
+            // A model picked by hand stays where it is.
+            let expected = if picked_by_hand { local.id } else { hosted.id };
+            assert_eq!(state.active_request_provider_id(), Ok(Some(expected)));
+            load_providers(&mut state, &[&hosted]);
+            if picked_by_hand {
+                assert_nothing_is_sent(&state);
+            } else {
+                assert_eq!(state.active_request_provider_id(), Ok(Some(hosted.id)));
+            }
+        }
     }
 
     /// Providers have not arrived, everything else has.

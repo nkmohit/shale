@@ -60,17 +60,15 @@ fn fresh_profile_with_only_an_openai_key_sends_to_an_openai_model(cx: &mut TestA
         input.update(cx, |s, cx| s.set_value("Hello", window, cx));
         window.render_frame(cx);
         window.click("composer-send-btn", cx);
-        let pending = view.read(cx).state().pending_sends.first().cloned();
-        assert_eq!(pending.expect("queued send").provider, ProviderKind::OpenAi);
     })
     .unwrap();
-    assert!(
-        commands
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| matches!(c, AppCommand::CreateConversation { .. }))
-    );
+    assert!(commands.lock().unwrap().iter().any(|c| matches!(
+        c,
+        AppCommand::StartConversation {
+            provider: ProviderKind::OpenAi,
+            ..
+        }
+    )));
 }
 
 #[gpui_kit::test]
@@ -143,6 +141,7 @@ fn missing_key_turn_offers_setup_actions_and_drops_actions_that_need_output(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::StreamError {
+                    usage: None,
                     conversation_id: conv_id,
                     message_id,
                     error: MISSING_KEY.into(),

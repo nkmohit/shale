@@ -128,7 +128,7 @@ fn arena_from_here_runs_on_the_branch_and_continue_returns_to_it(cx: &mut TestAp
                 prompt,
                 targets,
                 use_knowledge: false,
-                may_leave_device: _,
+                ..
             },
         ] = sent.as_slice()
         else {
@@ -350,15 +350,16 @@ fn arena_question_names_the_hosted_columns_and_sends_only_what_it_asked(cx: &mut
         view.update(cx, |v, cx| v.set_mode(AppMode::Arena, window, cx));
         window.render_frame(cx);
         let input = view.read(cx).arena_composer_input().clone();
-        let hold = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        let own_id = view.read(cx).state().window_id;
+        let hold = |window_id, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
             view.update(cx, |v, cx| {
                 for event in [
-                    CoreEvent::PromptReturned {
-                        source: shale_core::ReturnedPromptSource::Arena,
-                        content: "How large?".into(),
-                        attachments: Vec::new(),
+                    CoreEvent::ArenaPromptReturned {
+                        window_id,
+                        prompt: "How large?".into(),
                     },
                     CoreEvent::ArenaLeavesDevice {
+                        window_id,
                         request: shale_core::ArenaRequest::Run {
                             conversation_id,
                             prompt: "How large?".into(),
@@ -372,8 +373,9 @@ fn arena_question_names_the_hosted_columns_and_sends_only_what_it_asked(cx: &mut
             window.render_frame(cx);
         };
         // The request of another window is not this one's to confirm.
-        hold(window, cx);
+        hold(shale_core::WindowId::new(), window, cx);
         assert!(window.try_find("arena-leaves-device-banner").is_none());
+        assert_eq!(input.read(cx).value().as_ref(), "");
 
         input.update(cx, |s, cx| s.set_value("How large?", window, cx));
         window.render_frame(cx);
@@ -383,7 +385,7 @@ fn arena_question_names_the_hosted_columns_and_sends_only_what_it_asked(cx: &mut
             Some(AppCommand::RunArenaFromConversation { may_leave_device, .. })
                 if may_leave_device.is_empty()
         ));
-        hold(window, cx);
+        hold(own_id, window, cx);
         assert_eq!(input.read(cx).value().as_ref(), "How large?");
         let question = window.find("arena-leaves-device-question");
         let label = question.label().expect("label");
@@ -413,7 +415,7 @@ fn arena_question_names_the_hosted_columns_and_sends_only_what_it_asked(cx: &mut
         assert!(window.try_find("arena-leaves-device-banner").is_none());
 
         // Cancel leaves the prompt and sends nothing.
-        hold(window, cx);
+        hold(own_id, window, cx);
         window.click("arena-leaves-device-cancel", cx);
         window.render_frame(cx);
         assert!(window.try_find("arena-leaves-device-banner").is_none());
@@ -454,6 +456,7 @@ fn arena_question_for_a_retry_sends_that_column(cx: &mut TestAppContext) {
         ));
         view.update(cx, |v, cx| {
             let event = CoreEvent::ArenaLeavesDevice {
+                window_id: v.state().window_id,
                 request: shale_core::ArenaRequest::Retry { session_id },
                 columns: vec![1],
             };

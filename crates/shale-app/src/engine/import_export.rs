@@ -9,9 +9,9 @@ use chrono::Utc;
 use shale_core::usage_by_day::{usage_csv, usage_csv_file_name};
 use shale_core::{
     Attachment, ConversationId, ConversationTree, CoreEvent, CostPeriod, ExportFormat,
-    ExternalAppKind, HtmlExportOptions, HtmlExportReport, ImportSummary, InstructionLayers,
-    McpServerConfig, McpTransport, NotificationLevel, ProviderConfig, RedactionCounts, SecretKey,
-    resolve_instructions,
+    ExternalAppKind, FileIdentity, HtmlExportOptions, HtmlExportReport, ImportSummary,
+    InstructionLayers, McpServerConfig, NotificationLevel, ProviderConfig, RedactionCounts,
+    SavePermission, SecretKey, WindowId, is_portal_document, resolve_instructions,
 };
 use shale_providers::{
     ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, current_target_platform,
@@ -21,9 +21,10 @@ use shale_providers::{
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::repo::McpServerImport;
 use shale_store::{
-    HtmlExport, ImportOptions, Store, StoreError, export_conversation_html,
+    HtmlExport, ImportOptions, PermittedWrite, Store, StoreError, export_conversation_html,
     export_conversation_json, export_conversation_markdown, html_export_title,
-    write_private_file_atomic, write_private_file_unique, write_untrusted_file_unique,
+    permission_for_existing_file, write_permitted_file, write_private_file_unique,
+    write_untrusted_file_unique,
 };
 
 use super::costs::{local_day_of, local_offset_at};
@@ -72,6 +73,7 @@ enum ExportOutcome {
     Written {
         requested: PathBuf,
         written: PathBuf,
+        redactions: RedactionCounts,
     },
     /// The user has not agreed to replace the file at this path. Nothing was written.
     NeedsReplaceConfirmation {
@@ -182,27 +184,50 @@ async fn handle_export_conversation(
         }
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
         let title = export_title(&tree, format);
-        let resolved = resolve_export_path(
-            &destination_path,
-            &title,
-            format,
-            export_dir_override.as_deref(),
-        )?;
-        let (payload, redactions) = render_export(&store, &tree, format)?;
+        let resolved = match &destination {
+            ExportDestination::Requested(raw) => {
+                resolve_export_path(raw, &title, format, export_dir_override.as_deref())?
+            }
+            ExportDestination::Picked { path, .. } => path.clone(),
+        };
+        let (payload, redactions) = render_export(&state_for_overlay.store, &tree, format)?;
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(ExportOutcome::Cancelled);
         }
-        // Save dialogs return absolute paths. Any other path is a default or a bare name
-        // that nobody confirmed, so it never replaces a file even if the flag is set.
-        let written = if overwrite_existing && Path::new(destination_path.trim()).is_absolute() {
-            write_private_file_atomic(&resolved, payload.as_bytes())?;
-            resolved.clone()
-        } else if is_generated_export_name(&destination_path, &title, format) {
-            write_generated_file(&resolved, "conversation", payload.as_bytes(), false)?
-        } else {
-            write_private_file_unique(&resolved, payload.as_bytes())?
+        let result = match &destination {
+            ExportDestination::Picked {
+                permission,
+                window_id,
+                ..
+            } => match write_permitted_file(&resolved, payload.as_bytes(), permission) {
+                Ok(PermittedWrite::Written(written)) => Ok(written),
+                Ok(PermittedWrite::Taken(existing)) => {
+                    return Ok(ExportOutcome::NeedsReplaceConfirmation {
+                        path: resolved,
+                        existing,
+                        window_id: *window_id,
+                    });
+                }
+                Err(error) => Err(error),
+            },
+            ExportDestination::Requested(raw) if is_generated_export_name(raw, &title, format) => {
+                write_generated_file(&resolved, "conversation", payload.as_bytes(), false)
+            }
+            ExportDestination::Requested(_) => {
+                write_private_file_unique(&resolved, payload.as_bytes())
+            }
         };
-        Ok::<_, shale_store::StoreError>(Some((resolved, written, redactions)))
+        Ok::<_, shale_store::StoreError>(match result {
+            Ok(written) => ExportOutcome::Written {
+                requested: resolved,
+                written,
+                redactions,
+            },
+            Err(error) => ExportOutcome::WriteFailed {
+                path: resolved,
+                error,
+            },
+        })
     })
     .await;
 
@@ -212,10 +237,14 @@ async fn handle_export_conversation(
         return;
     }
     match res {
-        Ok(Ok(Some((requested, written, redactions)))) => {
+        Ok(Ok(ExportOutcome::Written {
+            requested,
+            written,
+            redactions,
+        })) => {
             let mut message = format!(
                 "Exported conversation to {}{}",
-                written.display(),
+                shown_path(&written),
                 kept_existing_note(&requested, &written)
             );
             if let ExportFormat::Html(options) = format {
@@ -1341,9 +1370,15 @@ pub(super) fn dispatch_export_usage_csv(state: &Arc<EngineState>, period: CostPe
 pub(super) fn dispatch_save_image(state: &Arc<EngineState>, attachment: Box<Attachment>) {
     let s = Arc::clone(state);
     let export_dir_override = state.config.export_dir_override.clone();
+    let flatpak_sandbox = state.config.flatpak_sandbox;
     let task_key = super::scheduler::BackgroundTaskKey::SaveImage(attachment.id);
     if !state.try_spawn_background_task(task_key, move |_cancel| async move {
         let res = tokio::task::spawn_blocking(move || {
+            if flatpak_sandbox {
+                return Err(
+                    "the Flatpak version of Shale cannot reach your Downloads folder".to_owned(),
+                );
+            }
             let bytes = attachment
                 .data_base64
                 .as_deref()
@@ -1392,5 +1427,24 @@ pub(super) fn dispatch_save_image(state: &Arc<EngineState>, attachment: Box<Atta
         }
     }) {
         tracing::debug!("deduplicated in-flight SaveImage request");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_of_renamed_servers_is_cut() {
+        let renamed = |count: usize, id: &str| {
+            let ids: Vec<_> = (0..count)
+                .map(|n| (format!("{id}{n}"), format!("{id}{n}-2")))
+                .collect();
+            renamed_servers_text(&ids)
+        };
+        assert_eq!(renamed(2, "s"), "`s0` as `s0-2`, `s1` as `s1-2`");
+        let text = renamed(11, "s");
+        assert!(text.ends_with("`s7` as `s7-2` and 3 more"), "{text}");
+        assert!(renamed(100, &"x".repeat(50_000)).chars().count() < 9_000);
     }
 }

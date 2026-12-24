@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use shale_core::{AppPreferences, CoreEvent, DecodedPreferences, NotificationLevel};
+use shale_core::{AppPreferences, CoreEvent, DecodedPreferences, NotificationLevel, StoredData};
 use shale_store::{Store, StoreResult};
 
 use super::settings::handle_save_preferences;
@@ -72,6 +72,11 @@ pub(super) async fn load_preferences(state: &Arc<EngineState>) -> bool {
         unreadable_fields,
     }) = read_preferences_or_report(state).await
     else {
+        // The windows must not wait for them without a word.
+        state.report_unreadable(
+            StoredData::Preferences,
+            "the database could not be read".into(),
+        );
         return false;
     };
 
@@ -80,6 +85,7 @@ pub(super) async fn load_preferences(state: &Arc<EngineState>) -> bool {
     }
     state.choose_voice_settings(preferences.voice.clone());
     state.set_cached_preferences(&preferences);
+    state.resize_ollama_catalogs();
     state.preferences_loaded.store(true, Ordering::SeqCst);
     state.emit_preferences(preferences);
 

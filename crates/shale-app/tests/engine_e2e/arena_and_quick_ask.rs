@@ -155,11 +155,11 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            params: ModelParams::default(),
             usage: None,
             latency: None,
             pricing: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -756,11 +756,11 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
             provider: ProviderKind::OpenAiCompatible,
             model_id: model,
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            params: ModelParams::default(),
             usage: Some(expected_usage),
             latency: Some(expected_latency),
             pricing: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -880,11 +880,11 @@ async fn quick_asks_in_two_windows_run_independently() {
                         provider: ProviderKind::OpenAiCompatible,
                         model_id: MOCK_ARENA_MODELS[0].0.to_owned(),
                         model_chosen: false,
-                        preset_id: None,
-                        params: None,
+                        params: ModelParams::default(),
                         usage: None,
                         latency: None,
                         pricing: None,
+                        preset_id: shale_core::ActivePreset::None,
                     },
                     _ => continue,
                 };
@@ -1620,11 +1620,11 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            params: ModelParams::default(),
             usage: None,
             latency: None,
             pricing: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send Arena PromoteQuickAsk");
 
@@ -1695,11 +1695,11 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-20250514".into(),
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            params: ModelParams::default(),
             usage: None,
             latency: None,
             pricing: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send Quick Ask PromoteQuickAsk");
 
@@ -1850,11 +1850,11 @@ async fn promote_quick_ask_keeps_the_status_of_an_unfinished_reply() {
                 provider: ProviderKind::OpenAi,
                 model_id: "gpt-4.1".into(),
                 model_chosen: false,
-                preset_id: None,
-                params: None,
+                params: ModelParams::default(),
                 usage: None,
                 latency: None,
                 pricing: None,
+                preset_id: shale_core::ActivePreset::None,
             })
             .unwrap();
         recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -1901,11 +1901,11 @@ async fn promote_quick_ask_offers_the_unsent_draft_until_a_window_takes_it() {
         provider: ProviderKind::OpenAi,
         model_id: "gpt-4.1".into(),
         model_chosen: false,
-        preset_id: None,
-        params: None,
+        params: ModelParams::default(),
         usage: None,
         latency: None,
         pricing: None,
+        preset_id: shale_core::ActivePreset::None,
     };
     handle.send(promotion).unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -2006,11 +2006,11 @@ async fn failed_quick_ask_promotion_names_the_conversation_it_could_not_save() {
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            params: ModelParams::default(),
             usage: None,
             latency: None,
             pricing: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let error = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -2080,6 +2080,7 @@ async fn promoted_arena_winner_answers_the_next_message() {
     let model_id = MOCK_ARENA_MODELS[0].0;
     handle
         .send(AppCommand::RunArena {
+            window_id: WindowId::new(),
             prompt: "Compare".into(),
             targets: vec![
                 ArenaTarget::new(
@@ -2092,7 +2093,7 @@ async fn promoted_arena_winner_answers_the_next_message() {
         })
         .unwrap();
     let session = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => Some(session),
+        CoreEvent::ArenaStarted { session, .. } => Some(session),
         _ => None,
     })
     .await;
@@ -2111,11 +2112,11 @@ async fn promoted_arena_winner_answers_the_next_message() {
             provider: column.provider_kind,
             model_id: column.model_id.clone(),
             model_chosen: true,
-            preset_id: None,
-            params: Some(ModelParams {
+            preset_id: shale_core::ActivePreset::None,
+            params: ModelParams {
                 system_prompt: Some("Prompt of the comparison".into()),
                 ..ModelParams::default()
-            }),
+            },
             usage: None,
             latency: None,
             pricing: None,
@@ -2139,6 +2140,7 @@ async fn promoted_arena_winner_answers_the_next_message() {
     // Exactly what the composer sends for a follow-up.
     handle
         .send(AppCommand::SendMessage {
+            preset_id: shale_core::ActivePreset::None,
             conversation_id,
             parent_id,
             content: "Follow-up".into(),
@@ -2194,6 +2196,7 @@ async fn promoted_arena_winner_answers_the_next_message() {
     .await;
     handle
         .send(AppCommand::SendMessage {
+            preset_id: shale_core::ActivePreset::None,
             conversation_id,
             parent_id: None,
             content: "Private".into(),
@@ -2205,12 +2208,11 @@ async fn promoted_arena_winner_answers_the_next_message() {
             use_knowledge: false,
         })
         .unwrap();
-    let returned = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::PromptReturned { content, .. } => Some(content),
-        _ => None,
+    recv_until(&mut rx, Duration::from_secs(3), |ev| {
+        matches!(ev, CoreEvent::SendRejected { conversation_id: id } if id == conversation_id)
+            .then_some(())
     })
     .await;
-    assert_eq!(returned, "Private");
     assert_eq!(store.get_conversation(conversation_id).unwrap(), recorded);
 
     // Back again, now at a hosted address. A chat that ran locally is still marked as such.
@@ -2279,4 +2281,124 @@ async fn promoted_arena_winner_answers_the_next_message() {
 
     handle.shutdown();
     mock.shutdown().await;
+}
+
+/// Quick Ask runs with the parameters of the window that asked, not with those of the preset that
+/// was chosen last in any window. That also holds when its question is opened as a chat before
+/// there is an answer.
+#[tokio::test]
+async fn quick_ask_uses_the_parameters_of_its_own_window() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Replies to every request and passes its JSON body on.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (body_tx, mut bodies) = mpsc::unbounded_channel::<serde_json::Value>();
+    let mock_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let body_tx = body_tx.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                    // The body is complete as soon as it parses.
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(body) = serde_json::from_slice(&request[end + 4..])
+                    {
+                        let _ = body_tx.send(body);
+                        break;
+                    }
+                }
+                let sse = concat!(
+                    r#"data: {"id":"1","object":"chat.completion.chunk","choices":[{"index":0,"#,
+                    r#""delta":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}"#,
+                    "\n\ndata: [DONE]\n\n"
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    // Another window chooses a preset.
+    let chosen_elsewhere = shale_core::builtin_presets()[1].id;
+    handle
+        .send(AppCommand::SelectPreset {
+            preset_id: chosen_elsewhere,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::PresetsUpdated {
+            active_preset_id, ..
+        } if active_preset_id == Some(chosen_elsewhere) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let params = ModelParams {
+        system_prompt: Some("Prompt of this window".into()),
+        ..ModelParams::default()
+    };
+    let run = AppCommand::RunQuickAsk {
+        window_id: WindowId::new(),
+        request_id: 1,
+        prompt: "Question".into(),
+        provider_id: None,
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "gpt-4.1".into(),
+        params: params.clone(),
+    };
+    let open_as_chat = AppCommand::PromoteQuickAsk {
+        model_chosen: false,
+        pricing: None,
+        provider_id: None,
+        window_id: WindowId::new(),
+        response_status: None,
+        unsent_draft: None,
+        conversation_id: None,
+        prompt: "Question".into(),
+        response: String::new(),
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "gpt-4.1".into(),
+        params,
+        usage: None,
+        latency: None,
+        preset_id: shale_core::ActivePreset::None,
+    };
+    for command in [run, open_as_chat] {
+        let label = format!("{command:?}");
+        handle.send(command).unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(10), bodies.recv())
+            .await
+            .expect("request sent")
+            .expect("mock server is running");
+        assert_eq!(
+            body["messages"][0]["content"], "Prompt of this window",
+            "{label}: {body}"
+        );
+    }
+
+    handle.shutdown();
+    mock_task.abort();
 }

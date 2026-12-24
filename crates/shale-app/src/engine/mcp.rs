@@ -8,10 +8,10 @@ use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::mcp_credentials::arg_credentials;
 use shale_core::{
-    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent,
-    MAX_TOOL_IMAGE_BYTES_PER_MESSAGE, McpServerConfig, Message, MessageId, NotificationLevel,
-    TextOrigin, TokenMeasurement, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
-    estimate_tool_schema_tokens, trim_tool_images,
+    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, ElicitationId,
+    ElicitationResponse, MAX_TOOL_IMAGE_BYTES_PER_MESSAGE, McpServerConfig, McpTransport, Message,
+    MessageId, NotificationLevel, TextOrigin, TokenMeasurement, ToolApprovalState, ToolCallId,
+    ToolCallOutput, ToolCallRecord, estimate_tool_schema_tokens, trim_tool_images,
 };
 use shale_mcp::{ApprovalError, BrowserLauncher, DEFAULT_CALL_TIMEOUT};
 use shale_providers::{ChatRequest, sha256_hex};
@@ -234,6 +234,7 @@ pub(super) struct ToolRoundContext<'a> {
     /// Origins of the outside text that the model had read when it made the calls,
     /// see [`TextOrigin::suspends_grants`].
     pub(super) outside_origins: &'a [TextOrigin],
+    pub(super) tool_scope: &'a ToolScope,
     /// Built-in web tools for this turn, when the web search toggle is on.
     pub(super) web: Option<&'a WebTurn>,
     pub(super) cancel: &'a CancellationToken,
@@ -488,6 +489,10 @@ pub(super) async fn execute_round_tool_calls(
                 }
 
                 let mut completed = loop {
+                    // Waiting for an answer is not work, but running the tool is.
+                    let asks_user =
+                        assistant_msg.tool_calls[idx].approval == ToolApprovalState::Pending;
+                    let tool_call = ctx.running.tool_call(asks_user);
                     break tokio::select! {
                         _ = ctx.cancel.cancelled() => {
                             // Dropping `await_and_execute` already ran. If
@@ -1342,6 +1347,72 @@ pub(super) async fn emit_paused_mcp_servers(state: &Arc<EngineState>) {
         Ok(Err(err)) => tracing::warn!(error = %err, "could not read the paused MCP servers"),
         Err(err) => tracing::error!(error = %err, "reading the paused MCP servers panicked"),
     }
+}
+
+/// Starts a browser sign-in. It can wait minutes for the user, so it runs
+/// outside the MCP lane, which must stay free for other server commands.
+pub(super) fn dispatch_sign_in_mcp_server(state: &Arc<EngineState>, server_id: String) {
+    let s = Arc::clone(state);
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = s.shutdown.cancelled() => {}
+            () = sign_in_and_connect(&s, &server_id) => {}
+        }
+    });
+}
+
+async fn sign_in_and_connect(state: &Arc<EngineState>, server_id: &str) {
+    let launcher = Arc::clone(&state.config.browser_opener.0);
+    let signed_in = state.mcp.sign_in(server_id, launcher).await;
+    state.emit_mcp_snapshot();
+    match signed_in {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "MCP Sign-In Failed",
+                format!("Server `{server_id}`: {err}"),
+            );
+            return;
+        }
+    }
+    match state.mcp.connect(server_id).await {
+        Ok(()) => reconcile_saved_always_allow(state).await,
+        Err(err) => state.notify(
+            NotificationLevel::Warning,
+            "MCP Connection Failed",
+            format!("Signed in to `{server_id}`, but it failed to connect: {err}"),
+        ),
+    }
+    state.emit_mcp_snapshot();
+}
+
+pub(super) async fn handle_sign_out_mcp_server(state: &Arc<EngineState>, server_id: String) {
+    if let Err(err) = state.mcp.sign_out(&server_id).await {
+        state.notify(
+            NotificationLevel::Error,
+            "MCP Sign-Out Failed",
+            format!("Server `{server_id}`: {err}"),
+        );
+    }
+    state.emit_mcp_snapshot();
+}
+
+pub(super) async fn handle_set_mcp_oauth_client_id(
+    state: &Arc<EngineState>,
+    server_id: String,
+    client_id: Option<String>,
+) {
+    if let Err(err) = state.mcp.set_oauth_client_id(&server_id, client_id).await {
+        state.notify(
+            NotificationLevel::Error,
+            "MCP Save Failed",
+            format!("Could not save the OAuth client ID for `{server_id}`: {err}"),
+        );
+    }
+    state.emit_mcp_snapshot();
 }
 
 impl EngineState {

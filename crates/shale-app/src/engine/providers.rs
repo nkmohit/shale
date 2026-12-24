@@ -740,7 +740,9 @@ impl EngineState {
                         select_provider_config(configs, provider_id, provider_kind)
                             .and_then(|chosen| require_allowed_endpoint(chosen, local_only))
                             .map_err(|e| e.to_string())?;
-                    if let Some(entry) = cache.entries.get(&cache_key)
+                    if proxy.is_none() && honors_proxy_settings(&cfg) {
+                        LookupStep::ReadProxySettings
+                    } else if let Some(entry) = cache.entries.get(&cache_key)
                         && entry.config == cfg
                         && entry.proxy_fingerprint == proxy_fingerprint(&cfg, proxy.as_ref())
                     {

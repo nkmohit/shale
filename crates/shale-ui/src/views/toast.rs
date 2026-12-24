@@ -14,9 +14,9 @@ use gpui_kit::{
 use shale_core::NotificationLevel;
 
 use crate::state::{AppMode, ModelPickerTarget};
-use crate::theme::{ShalePalette, popover_shadow, tabular_mono_features};
-use crate::views::ShaleRootView;
+use crate::theme::{ShalePalette, TEXT_TINT_MAX_OPACITY, popover_shadow, tabular_mono_features};
 use crate::views::provider_setup::PROVIDER_NOTICE_TOAST_INSET;
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView};
 
 /// Maximum number of notification pills rendered simultaneously in the stack.
 const MAX_VISIBLE_TOASTS: usize = 3;
@@ -190,6 +190,7 @@ impl ShaleRootView {
             let title = toast.title.clone();
             let message = toast.message.clone();
             let missing_key_provider = self.state.provider_named_in_missing_key_error(&message);
+            let opens = toast.opens.zip(toast.open_label());
             let a11y_label = if count > 1 {
                 format!("{title} (×{count}): {message}")
             } else {
@@ -356,6 +357,33 @@ impl ShaleRootView {
                                                             },
                                                         )),
                                                     ),
+                                            )
+                                        })
+                                        .when_some(opens, |el, (source, label)| {
+                                            el.child(
+                                                h_flex().pt(px(4.)).child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "toast-open-{idx}"
+                                                    )))
+                                                    .outline()
+                                                    .xsmall()
+                                                    .when_some(open_focus_handle, |el, handle| {
+                                                        el.track_focus(&handle)
+                                                    })
+                                                    .label(label)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            // Such a toast has no dismissal to record.
+                                                            let _ = this
+                                                                .state
+                                                                .dismiss_notification(toast_id);
+                                                            this.ensure_toast_timer(cx);
+                                                            this.open_from_notice(
+                                                                source, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                ),
                                             )
                                         }),
                                 ),

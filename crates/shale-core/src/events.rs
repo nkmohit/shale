@@ -15,6 +15,8 @@ use crate::artifact::{
     ARTIFACT_PANE_DEFAULT_WIDTH, ARTIFACT_PANE_MAX_WIDTH, ARTIFACT_PANE_MIN_WIDTH,
 };
 use crate::context_budget::SpendScope;
+use crate::draft::{ComposerTarget, UnsentDraft};
+use crate::elicitation::{ElicitationRequest, ElicitationResponse};
 use crate::folder_setup::{FolderSaveOutcome, FolderSettings, ImportedSetupOffer};
 use crate::html_export::{HtmlExportOptions, HtmlExportReport};
 use crate::ids::{
@@ -37,6 +39,7 @@ use crate::provider::{
     ProviderKind, ResponseLatency, SecretKey, TokenUsage,
 };
 use crate::reply_pricing::{ProviderPrice, ReplyPricing};
+use crate::save::{FileIdentity, SavePermission};
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{
     Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, ModelBinding,
@@ -621,6 +624,11 @@ impl AppPreferences {
             "always_allow_tools" => self.always_allow_tools.clear(),
             "confirm_over_budget_send" => self.confirm_over_budget_send = true,
             "knowledge_rag_enabled" => self.knowledge_rag_enabled = false,
+            // The default kind is a hosted service. Shale asks instead of sending anything there.
+            "active_provider" | "active_provider_id" => {
+                self.active_provider_id = Some(ProviderId::UNRESOLVED);
+                self.active_model_was_picked = false;
+            }
             _ => {}
         }
     }
@@ -643,6 +651,10 @@ impl AppPreferences {
                         let slot = target.entry(key.clone()).or_insert(Value::Null);
                         merge_changed(slot, old, value);
                     }
+                }
+                // An empty list or `None` may be left out.
+                for key in before.keys().filter(|key| !after.contains_key(*key)) {
+                    target.remove(key);
                 }
             } else {
                 *target = after.clone();
@@ -671,15 +683,23 @@ impl AppPreferences {
         let model = |preferences: &Self| {
             (
                 preferences.active_provider_id,
+                preferences.active_provider_id_is_exact,
+                preferences.active_model_was_picked,
+                preferences.active_scanned_url.clone(),
                 preferences.active_provider,
                 preferences.active_model_id.clone(),
+                preferences.active_model_is_stand_in,
             )
         };
         if model(before) != model(after) {
             (
                 self.active_provider_id,
+                self.active_provider_id_is_exact,
+                self.active_model_was_picked,
+                self.active_scanned_url,
                 self.active_provider,
                 self.active_model_id,
+                self.active_model_is_stand_in,
             ) = model(after);
         }
         if (before.is_dark, &before.active_theme_name) != (after.is_dark, &after.active_theme_name)
@@ -1622,14 +1642,15 @@ pub enum AppCommand {
         model_id: String,
         /// Whether the user chose the model, see [`ModelBinding::chosen_by_user`].
         model_chosen: bool,
-        preset_id: Option<PresetId>,
-        /// Parameters and system prompt of the answer, which the chat continues with.
-        /// `None` means those of the active preset.
-        params: Option<ModelParams>,
+        /// Parameters and system prompt of the answer, which the chat continues with. They are
+        /// also used when `response` is empty and must be streamed.
+        params: ModelParams,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
         /// Price of the reply, see [`crate::Message::pricing`].
         pricing: Option<ReplyPricing>,
+        /// See [`Self::SendMessage`].
+        preset_id: ActivePreset,
     },
     /// Executes an FTS5 full-text search across stored conversations, scoped
     /// to the originating window and monotonic per-window request sequence.
@@ -1691,6 +1712,35 @@ pub enum AppCommand {
         preset_id: Option<PresetId>,
         model: ModelBinding,
         params: ModelParams,
+    },
+    /// Creates a conversation and sends its first message.
+    ///
+    /// This is one command, so that the message does not wait in the window until
+    /// the conversation exists. It is saved in a second step after the conversation.
+    /// When quitting, that step starts only within the engine's drain time (2
+    /// seconds), so a database that stays busy for longer still loses the message.
+    StartConversation {
+        /// Per-request correlation token, as in [`Self::CreateConversation`].
+        request_id: Option<u64>,
+        /// Allocated by the initiating window.
+        conversation_id: ConversationId,
+        title: Option<String>,
+        /// Folder whose instructions and preset the chat gets.
+        folder_id: Option<FolderId>,
+        /// Model and parameters that the chat continues with. The message itself can go to
+        /// another model, see `model_id`.
+        selection: Option<(ModelBinding, ModelParams)>,
+        /// See [`Self::SendMessage`].
+        preset_id: ActivePreset,
+        content: String,
+        attachments: Vec<Attachment>,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: String,
+        params: ModelParams,
+        use_knowledge: bool,
+        /// Knowledge folder choices made in the blank chat, saved before the message is sent.
+        knowledge_overrides: HashMap<String, bool>,
     },
     /// Renames a conversation.
     RenameConversation {
@@ -1869,6 +1919,9 @@ pub enum AppCommand {
     /// Removes a web search backend API key from the OS keychain.
     DeleteWebSearchKey { backend: WebSearchBackend },
     /// Exports a conversation to Markdown, JSON, or HTML on disk.
+    ///
+    /// Never replaces an existing file: if the name is taken, the export gets a numbered
+    /// name such as `name (2).md`.
     ExportConversation {
         conversation_id: ConversationId,
         format: ExportFormat,
@@ -2197,6 +2250,32 @@ pub enum TokenMeasurement {
     },
 }
 
+impl AppCommand {
+    /// Whether issuing this command supersedes the issuing window's in-flight
+    /// [`AppCommand::SelectConversation`].
+    ///
+    /// Shared by the engine (which drops the superseded load) and the UI (which
+    /// forgets the conversation it was waiting for) so the two cannot disagree.
+    /// Never applies across windows: one window's command must not cancel
+    /// another window's selection.
+    #[must_use]
+    pub const fn supersedes_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectConversation { .. }
+                | Self::CreateConversation { .. }
+                | Self::StartConversation { .. }
+                | Self::EditAndBranch { .. }
+                | Self::Regenerate { .. }
+                | Self::SwitchBranch { .. }
+                | Self::SelectBranchNode { .. }
+                | Self::RevealMessage { .. }
+                | Self::ForkConversation { .. }
+                | Self::PromoteQuickAsk { .. }
+        )
+    }
+}
+
 /// Arena request that [`CoreEvent::ArenaLeavesDevice`] asks about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArenaRequest {
@@ -2207,18 +2286,6 @@ pub enum ArenaRequest {
     },
     /// [`AppCommand::RetryArenaColumn`].
     Retry { session_id: ArenaSessionId },
-}
-
-/// Where a prompt in [`CoreEvent::PromptReturned`] was submitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ReturnedPromptSource {
-    /// The chat composer, with the message that was being edited, if any.
-    Chat {
-        conversation_id: ConversationId,
-        editing_message_id: Option<MessageId>,
-    },
-    /// The Arena composer.
-    Arena,
 }
 
 /// Stored data that a window needs before the user can choose a model or send anything.
@@ -2403,22 +2470,18 @@ pub enum CoreEvent {
         window_id: WindowId,
         session: Box<ArenaSession>,
     },
-    /// A prompt was not sent because it is unclear which provider card it is meant for.
+    /// An Arena prompt was not sent because it is unclear which provider cards it is meant for.
     ///
-    /// Nothing was stored or sent. The window that submitted it puts the text back.
-    PromptReturned {
-        source: ReturnedPromptSource,
-        content: String,
-        attachments: Vec<Attachment>,
-    },
+    /// Nothing was stored or sent. `window_id` puts the text back. Chat messages come back as
+    /// [`Self::SendRejected`] and [`Self::EditRejected`].
+    ArenaPromptReturned { window_id: WindowId, prompt: String },
     /// An Arena request was not sent, because its chat ran on this computer or the local network
-    /// and `columns` are hosted. The window that made it asks the user.
+    /// and `columns` are hosted. `window_id` asks the user.
     ArenaLeavesDevice {
+        window_id: WindowId,
         request: ArenaRequest,
         columns: Vec<usize>,
     },
-    /// A new multi-model arena session has started.
-    ArenaStarted { session: Box<ArenaSession> },
     /// Incremental streamed delta for one column in an arena session.
     ArenaDelta {
         session_id: ArenaSessionId,

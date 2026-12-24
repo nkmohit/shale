@@ -1328,6 +1328,9 @@ pub(crate) enum RetryRule {
     /// attempt is a full charge, such as a picture: the headers arrive when the picture is
     /// done, so a gateway can answer 504 while the server is still drawing it.
     OnlyIfNotStarted,
+    /// Like [`Self::OnlyIfNotStarted`], for services which do not document 529. There it can come
+    /// from anything on the way, so it does not say that the search did not run.
+    OnlyIfRefused,
 }
 
 impl RetryRule {
@@ -1341,6 +1344,7 @@ impl RetryRule {
                 503 => states_wait,
                 _ => false,
             },
+            Self::OnlyIfRefused => status == 429 || (status == 503 && states_wait),
         }
     }
 }
@@ -1511,22 +1515,6 @@ where
 {
     let cancel = CancellationToken::new();
     let resp = send_request(make, ctx, &cancel, &mut 0, None).await?;
-    parse_json_body(resp, ctx).await
-}
-
-/// Like [`get_json`], for requests that cost money each time they run: sends the request again
-/// only after an answer which says that it was not carried out.
-pub(crate) async fn get_json_billed<F>(
-    make: F,
-    ctx: &ReqCtx<'_>,
-) -> Result<serde_json::Value, ProviderError>
-where
-    F: Fn() -> HardenedRequest,
-{
-    let cancel = CancellationToken::new();
-    let resp =
-        send_request_with_retries(make, ctx, &cancel, &mut 0, None, RetryRule::NotCarriedOut)
-            .await?;
     parse_json_body(resp, ctx).await
 }
 
@@ -1888,7 +1876,7 @@ impl<D: SseDecoder> DriveState<D> {
     /// arrived yet.
     fn take_replay(&mut self, err: &ProviderError) -> Option<Duration> {
         // A stream that has started may already be billed in full.
-        if self.request.retry == RetryRule::OnlyIfNotStarted
+        if self.request.retry != RetryRule::Transient
             || !self.server_reported
             || !self.replayable
             || self.decoder.saw_output()
@@ -2260,6 +2248,8 @@ mod tests {
                 body: Value::Null,
                 label: "test",
                 secret: None,
+                retry: RetryRule::Transient,
+                max_event_bytes: crate::sse::MAX_EVENT_BYTES,
                 attempts: 0,
                 header_timeout: Duration::from_secs(60),
             },

@@ -135,6 +135,7 @@ async fn continue_image_heavy_conversation(kind: ProviderKind, sse: &str) {
     for turn in 0..2 {
         engine
             .send(AppCommand::SendMessage {
+                preset_id: shale_core::ActivePreset::None,
                 conversation_id: conversation.id,
                 parent_id: None,
                 content: format!("Question {turn}"),

@@ -17,6 +17,7 @@ mod costs;
 mod database_backup;
 mod diagnostics;
 mod dispatch;
+mod drafts;
 mod folder_setup;
 mod foreign_image;
 mod image_metadata;
@@ -40,6 +41,7 @@ mod settings;
 mod stream_recovery;
 mod streaming;
 mod system_codec;
+mod terminal_snapshots;
 mod themes;
 mod titles;
 mod tool_scope;
@@ -79,8 +81,8 @@ use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, ArenaSessionId, AttachmentId, ConversationId, CoreEvent,
-    CostPeriod, DiscoveredRuntimeSummary, MessageId, ModelInfo, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, SecretStore, ToolRefusal, WindowId,
+    CostPeriod, DiscoveredRuntimeSummary, McpOAuthIndexStore, MessageId, ModelInfo, ModelParams,
+    Notice, NotificationLevel, ProviderId, ProviderKind, SecretStore, ToolRefusal, WindowId,
 };
 use shale_mcp::{McpManager, OAuthOptions, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -104,6 +106,7 @@ use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::compaction::CompactionRegistry;
 use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::drafts::DraftBook;
 use self::images::SmallerImage;
 use self::knowledge::KnowledgeIndexJobs;
 use self::local_runtime::LocalContexts;
@@ -898,6 +901,8 @@ struct EngineState {
     reported_omitted_images: Mutex<HashSet<(AttachmentId, ProviderKind)>>,
     /// Images of earlier messages that the user was told are made smaller for a provider.
     reported_smaller_images: Mutex<HashSet<SmallerImage>>,
+    /// The last warning that semantic retrieval fell back to keyword search.
+    reported_semantic_fallback: Mutex<Option<String>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
@@ -911,6 +916,10 @@ struct EngineState {
     unsaved_knowledge_exclusions: Mutex<HashSet<(ConversationId, String)>>,
     /// Folders whose removal is queued or running. No conversation searches them.
     knowledge_folders_being_removed: Mutex<HashSet<String>>,
+    running_work: RunningWork,
+    /// Set once the MCP servers and other work for workspace windows have started. In
+    /// Quick Ask mode that happens only when such a window joins.
+    workspace_tasks_started: AtomicBool,
     partial_knowledge_search_notices: PartialKnowledgeSearchNotices,
     /// Whether the task that frees idle knowledge vectors is running.
     knowledge_vector_release_scheduled: AtomicBool,
@@ -1050,6 +1059,7 @@ impl ShaleEngine {
             local_contexts: Mutex::default(),
             reported_omitted_images: Mutex::new(HashSet::new()),
             reported_smaller_images: Mutex::new(HashSet::new()),
+            reported_semantic_fallback: Mutex::new(None),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
@@ -1059,6 +1069,8 @@ impl ShaleEngine {
             knowledge_folders_being_removed: Mutex::new(HashSet::new()),
             partial_knowledge_search_notices: PartialKnowledgeSearchNotices::default(),
             knowledge_vector_release_scheduled: AtomicBool::new(false),
+            running_work: running_work.clone(),
+            workspace_tasks_started: AtomicBool::new(false),
         });
 
         // RSS sampler task: paused, with no timer armed, until a focused, visible window

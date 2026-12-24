@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use shale_core::{FileIdentity, SavePermission, SecretStore};
 
 use crate::error::{StoreError, StoreResult};
+use crate::integrity::IntegrityCheckCancel;
 use crate::knowledge::VectorMemory;
 use crate::migrations;
 use crate::profile::{ProfileStorage, profile_storage};
@@ -361,10 +362,43 @@ pub fn write_permitted_file(
     permission: &SavePermission,
 ) -> StoreResult<PermittedWrite> {
     let path = path.as_ref();
-    let tmp = write_private_temp_sibling(path, contents, false)?;
-    // Re-check destination right before atomic rename to reject symlink races.
-    reject_symlink_or_non_file(path)?;
-    tmp.persist(path)
+    let may_replace = match permission {
+        SavePermission::KeepBoth => {
+            return write_private_file_unique(path, contents).map(PermittedWrite::Written);
+        }
+        SavePermission::Replace(agreed) => Some(agreed),
+        SavePermission::CreateOnly => None,
+    };
+    // Usually spares writing a file that has to be thrown away. The look below decides.
+    if let Some(existing) = identify_file(path)?
+        && may_replace != Some(&existing)
+    {
+        return Ok(PermittedWrite::Taken(existing));
+    }
+    let mut tmp = write_private_temp_sibling(path, contents, false)?;
+
+    let _replacing = REPLACING_FILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Looks again if a file appears between the look and the rename. More than one repeat means
+    // that the name is blocked in a way that looking does not show.
+    for _ in 0..3 {
+        match identify_file(path)? {
+            Some(existing) if may_replace == Some(&existing) => {
+                tmp.persist(path)?;
+                return Ok(PermittedWrite::Written(path.to_path_buf()));
+            }
+            Some(existing) => return Ok(PermittedWrite::Taken(existing)),
+            None if tmp.persist_if_free(path)? => {
+                return Ok(PermittedWrite::Written(path.to_path_buf()));
+            }
+            None => {}
+        }
+    }
+    Err(StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("the file name is in use: {}", path.display()),
+    )))
 }
 
 /// Highest number that [`write_private_file_unique`] tries before it gives up.

@@ -703,6 +703,9 @@ fn selection_superseding_commands(
         (
             "PromoteQuickAsk",
             AppCommand::PromoteQuickAsk {
+                model_chosen: false,
+                pricing: None,
+                provider_id: None,
                 window_id: WindowId::new(),
                 conversation_id: None,
                 prompt: "Asked by B".into(),
