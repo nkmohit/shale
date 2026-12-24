@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use shale_core::{AppCommand, Conversation, ConversationId, NotificationLevel};
+use shale_core::{AppCommand, Conversation, ConversationId, ModelBinding, NotificationLevel};
 
 use crate::hotkey::HotkeyCommand;
 
@@ -13,7 +13,8 @@ use super::conversations::{
     handle_create_conversation, handle_create_folder, handle_delete_conversation,
     handle_delete_folder, handle_fork_conversation, handle_move_conversation_to_folder,
     handle_pin_conversation, handle_rename_conversation, handle_rename_folder,
-    handle_select_branch_node, handle_select_conversation, handle_switch_branch,
+    handle_select_branch_node, handle_select_conversation, handle_set_conversation_selection,
+    handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
@@ -196,8 +197,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             prompt,
             response,
+            provider_id,
             provider,
             model_id,
+            model_chosen,
+            preset_id,
+            params,
             usage,
             latency,
         } => {
@@ -214,8 +219,16 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         conversation_id: conv_id,
                         prompt,
                         response,
-                        provider,
-                        model_id,
+                        preset_id,
+                        model: ModelBinding {
+                            provider_id,
+                            provider,
+                            model_id,
+                            endpoint: None,
+                            scanned_url: None,
+                            chosen_by_user: model_chosen,
+                        },
+                        params,
                         usage,
                         latency,
                     },
@@ -255,6 +268,18 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_conversation_task(cid, async move {
                 handle_create_conversation(&s, conv).await;
+            });
+        }
+        AppCommand::SetConversationSelection {
+            conversation_id,
+            preset_id,
+            model,
+            params,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_set_conversation_selection(&s, conversation_id, preset_id, model, params)
+                    .await;
             });
         }
         AppCommand::RenameConversation {

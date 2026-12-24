@@ -22,7 +22,9 @@ use crate::provider::{
     SecretKey, TokenUsage,
 };
 use crate::theme::ShaleThemeTokens;
-use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
+use crate::tree::{
+    Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, ModelBinding,
+};
 
 /// Supported conversation export file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -581,8 +583,16 @@ pub enum AppCommand {
         conversation_id: Option<ConversationId>,
         prompt: String,
         response: String,
+        /// Card that answered, or [`ProviderId::UNRESOLVED`] if that is unclear.
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: String,
+        /// Whether the user chose the model, see [`ModelBinding::chosen_by_user`].
+        model_chosen: bool,
+        preset_id: Option<PresetId>,
+        /// Parameters and system prompt of the answer, which the chat continues with.
+        /// `None` means those of the active preset.
+        params: Option<ModelParams>,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
     },
@@ -601,6 +611,14 @@ pub enum AppCommand {
         title: Option<String>,
         folder_id: Option<FolderId>,
         preset_id: Option<PresetId>,
+    },
+    /// Binds a conversation to a preset, model, and parameters so reopening it
+    /// continues with the same persona and model.
+    SetConversationSelection {
+        conversation_id: ConversationId,
+        preset_id: Option<PresetId>,
+        model: ModelBinding,
+        params: ModelParams,
     },
     /// Renames a conversation.
     RenameConversation {

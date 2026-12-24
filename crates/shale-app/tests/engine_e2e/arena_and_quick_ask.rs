@@ -147,8 +147,12 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             conversation_id: None,
             prompt: "What is the complexity of Vec::push?".into(),
             response: "Amortized O(1) time.".into(),
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
         })
@@ -699,8 +703,12 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
             conversation_id: None,
             prompt: "Explain Rust Pin in one sentence.".into(),
             response: streamed.clone(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model,
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: Some(expected_usage),
             latency: Some(expected_latency),
         })
@@ -1010,8 +1018,12 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             prompt: "Compare lock-free queues and mutex queues".into(),
             response: "Lock-free queues avoid blocking but require careful memory reclamation."
                 .into(),
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
         })
@@ -1077,8 +1089,12 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             conversation_id: Some(qa_conv_id),
             prompt: "How does SQLite FTS5 tokenize text?".into(),
             response: "FTS5 defaults to the unicode61 tokenizer with prefix indexing.".into(),
+            provider_id: None,
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-20250514".into(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
         })
@@ -1194,4 +1210,251 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
     );
 
     reopened_handle.shutdown_and_wait().await;
+}
+
+/// Issue #464: "Continue in chat" must keep talking to the winning model and endpoint,
+/// not to whichever model is globally active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promoted_arena_winner_answers_the_next_message() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(2_000.0, 1, 8))
+        .await
+        .expect("spawn mock server");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // Two custom endpoints: only the first one works. The second is saved last, so an
+    // unpinned request would be routed to it.
+    let mut winner = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    winner.display_name = "A winner".into();
+    winner.base_url = mock.base_url_v1();
+    winner.enabled = true;
+    let mut other = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    other.display_name = "B other".into();
+    other.base_url = "http://127.0.0.1:9/v1".into();
+    other.enabled = true;
+    let mut ui = shale_ui::ShaleUiState::default();
+    for config in [&winner, &other] {
+        handle
+            .send(AppCommand::SaveProviderConfig {
+                config: config.clone(),
+            })
+            .unwrap();
+        let updated = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ProvidersUpdated { ref providers, .. }
+                if providers.iter().any(|p| p.id == config.id) =>
+            {
+                Some(ev)
+            }
+            _ => None,
+        })
+        .await;
+        ui.apply_core_event(updated);
+    }
+    ui.select_model(ProviderKind::Anthropic, "globally-active-model");
+
+    let model_id = MOCK_ARENA_MODELS[0].0;
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Compare".into(),
+            targets: vec![
+                ArenaTarget::new(
+                    ProviderKind::OpenAiCompatible,
+                    model_id,
+                    ModelParams::default(),
+                )
+                .with_provider_id(winner.id),
+            ],
+        })
+        .unwrap();
+    let session = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaStarted { session } => Some(session),
+        _ => None,
+    })
+    .await;
+    let column = &session.columns[0];
+    assert_eq!(column.provider_id, Some(winner.id));
+
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            conversation_id: None,
+            prompt: session.prompt.clone(),
+            response: "Winning answer".into(),
+            provider_id: column.provider_id,
+            provider: column.provider_kind,
+            model_id: column.model_id.clone(),
+            model_chosen: true,
+            preset_id: None,
+            params: Some(ModelParams {
+                system_prompt: Some("Prompt of the comparison".into()),
+                ..ModelParams::default()
+            }),
+            usage: None,
+            latency: None,
+        })
+        .unwrap();
+    let tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree),
+        _ => None,
+    })
+    .await;
+    let conversation_id = tree.conversation().id;
+    let parent_id = tree.conversation().active_leaf;
+    ui.apply_core_event(CoreEvent::ConversationLoaded { tree });
+    assert_eq!(ui.active_provider_id, Some(winner.id));
+    assert_eq!(ui.active_model_id, model_id);
+    assert_eq!(
+        ui.model_params.system_prompt.as_deref(),
+        Some("Prompt of the comparison")
+    );
+
+    // Exactly what the composer sends for a follow-up.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id,
+            parent_id,
+            content: "Follow-up".into(),
+            attachments: Vec::new(),
+            provider_id: ui.active_provider_id,
+            provider: ui.active_provider,
+            model_id: ui.active_model_id.clone(),
+            params: ui.model_params.clone(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let status = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id: id,
+            status,
+            ..
+        } if id == conversation_id => Some(status),
+        CoreEvent::StreamError { error, .. } => panic!("follow-up was misrouted: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(status, MessageStatus::Complete);
+    let recorded = store.get_conversation(conversation_id).unwrap();
+    assert_eq!(
+        recorded.model_params.as_ref(),
+        Some(&ui.model_params),
+        "a turn records the parameters it used"
+    );
+    let bound = shale_core::ModelBinding {
+        provider_id: Some(winner.id),
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: model_id.into(),
+        endpoint: Some(shale_core::EndpointClass::Local),
+        scanned_url: None,
+        chosen_by_user: true,
+    };
+    assert_eq!(recorded.model_binding.as_ref(), Some(&bound));
+
+    // The card is removed: nothing is sent or stored, and the chat still names that card.
+    handle
+        .send(AppCommand::DeleteProviderConfig {
+            provider_id: winner.id,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().all(|p| p.id != winner.id) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id,
+            parent_id: None,
+            content: "Private".into(),
+            attachments: Vec::new(),
+            provider_id: bound.provider_id,
+            provider: bound.provider,
+            model_id: bound.model_id.clone(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let returned = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::PromptReturned { content, .. } => Some(content),
+        _ => None,
+    })
+    .await;
+    assert_eq!(returned, "Private");
+    assert_eq!(store.get_conversation(conversation_id).unwrap(), recorded);
+
+    // Back again, now at a hosted address. A chat that ran locally is still marked as such.
+    winner.base_url = "https://api.example.invalid/v1".into();
+    store.upsert_provider_config(&winner).unwrap();
+    handle
+        .send(AppCommand::SetConversationSelection {
+            conversation_id,
+            preset_id: None,
+            model: bound.clone(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+    let updated = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationUpdated { conversation } => Some(conversation),
+        _ => None,
+    })
+    .await;
+    assert_eq!(updated.model_binding, Some(bound));
+
+    // Two endpoints again, so that a missing ID is unclear.
+    let mut third = other.clone();
+    third.id = shale_core::ProviderId::new();
+    store.upsert_provider_config(&third).unwrap();
+
+    // The user then picks another model: the binding follows and survives a reload.
+    let model = shale_core::ModelBinding {
+        provider_id: None,
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "picked-later".into(),
+        endpoint: None,
+        scanned_url: None,
+        chosen_by_user: true,
+    };
+    handle
+        .send(AppCommand::SetConversationSelection {
+            conversation_id,
+            preset_id: None,
+            model,
+            params: ModelParams::default(),
+        })
+        .unwrap();
+    handle
+        .send(AppCommand::SelectConversation { conversation_id })
+        .unwrap();
+    let reloaded = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        reloaded.conversation(),
+        &store.get_conversation(conversation_id).unwrap()
+    );
+    let binding = reloaded
+        .conversation()
+        .model_binding
+        .clone()
+        .expect("binding");
+    assert_eq!(binding.model_id, "picked-later");
+    assert_eq!(
+        binding.provider_id,
+        Some(shale_core::ProviderId::UNRESOLVED),
+        "with two endpoints, a choice without a card is saved as undecided, never guessed"
+    );
+
+    handle.shutdown();
+    mock.shutdown().await;
 }

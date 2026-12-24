@@ -21,7 +21,10 @@ use gpui_kit::{
     Styled as _, Window, div, point, prelude::*, px,
 };
 use shale_core::diff::{DiffLine, LineDiff, compute_line_diff};
-use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel};
+use shale_core::{
+    AppCommand, ArenaColumn, MAX_ARENA_COLUMNS, MessageStatus, ModelBinding, ModelParams,
+    NotificationLevel,
+};
 
 use crate::motion::{
     ARENA_COLUMN_SLIDE_PX, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
@@ -182,6 +185,19 @@ where
         },
     )
     .into_any_element()
+}
+
+/// Returns what a chat continues with after the user picked `column` as the answer to keep.
+fn arena_winner_selection(column: &ArenaColumn) -> (ModelBinding, ModelParams) {
+    let model = ModelBinding {
+        provider_id: column.provider_id,
+        provider: column.provider_kind,
+        model_id: column.model_id.clone(),
+        endpoint: None,
+        scanned_url: None,
+        chosen_by_user: true,
+    };
+    (model, column.params.clone())
 }
 
 impl ShaleRootView {
@@ -395,10 +411,9 @@ impl ShaleRootView {
                                     {
                                         let prompt = s.prompt.clone();
                                         let response = col.content.clone();
-                                        let provider = col.provider_kind;
-                                        let model_id = col.model_id.clone();
+                                        let (model, params) = arena_winner_selection(col);
                                         this.emit_promote_to_chat(
-                                            prompt, response, provider, model_id, None, None,
+                                            prompt, response, model, params, None, None,
                                         );
                                         this.set_mode(AppMode::Chat, window, cx);
                                     }
@@ -1373,10 +1388,9 @@ impl ShaleRootView {
                                         {
                                             let prompt = s.prompt.clone();
                                             let response = c.content.clone();
-                                            let provider = c.provider_kind;
-                                            let model_id = c.model_id.clone();
+                                            let (model, params) = arena_winner_selection(c);
                                             this.emit_promote_to_chat(
-                                                prompt, response, provider, model_id, None, None,
+                                                prompt, response, model, params, None, None,
                                             );
                                             this.set_mode(AppMode::Chat, window, cx);
                                         }

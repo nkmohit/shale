@@ -169,11 +169,19 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 ///
 /// The output round-trips through [`parse_conversation_json`], except that local
 /// attachment paths are left out and attachment URLs are reduced to their host.
+///
+/// The model and system prompt the chat continues with are left out too: provider IDs only mean
+/// something on this machine, and the prompt may be private.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
+    let conversation = Conversation {
+        model_binding: None,
+        model_params: None,
+        ..tree.conversation().clone()
+    };
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
         version: EXPORT_VERSION,
-        conversation: tree.conversation(),
+        conversation: &conversation,
         messages: sorted_messages(tree)
             .into_iter()
             .map(PortableMessage)
@@ -202,8 +210,15 @@ pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
             parsed.version
         )));
     }
+    // Exports carry neither. A file that does must not bring a hidden system prompt with it, or
+    // choose where the chat is sent.
+    let conversation = Conversation {
+        model_binding: None,
+        model_params: None,
+        ..parsed.conversation
+    };
     Ok(ConversationTree::from_messages(
-        parsed.conversation,
+        conversation,
         parsed.messages,
     )?)
 }

@@ -9,6 +9,7 @@ pub mod actions;
 pub mod menus;
 pub mod motion;
 mod provider_choice;
+mod selection;
 pub mod state;
 pub mod theme;
 pub mod views;

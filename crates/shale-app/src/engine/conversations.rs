@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use shale_core::{
     Conversation, ConversationId, ConversationTree, CoreEvent, Folder, FolderId, MessageId,
-    MessageStatus, NotificationLevel,
+    MessageStatus, ModelBinding, ModelParams, NotificationLevel, PresetId,
 };
 
+use super::providers::complete_binding;
 use super::*;
 
 pub(super) async fn handle_select_conversation(
@@ -87,6 +88,39 @@ pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: C
             );
         }
         Err(err) => tracing::error!(error = %err, "create conversation panicked"),
+    }
+}
+
+/// Persists the preset, model, and parameters `conversation_id` continues with.
+pub(super) async fn handle_set_conversation_selection(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    preset_id: Option<PresetId>,
+    model: ModelBinding,
+    params: ModelParams,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let model = complete_binding(&store, model)?;
+        store.set_conversation_selection(conversation_id, preset_id, &model, &params)?;
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Model Selection Not Saved",
+                format!("Could not save this chat's preset and model: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "set_conversation_selection panicked"),
     }
 }
 

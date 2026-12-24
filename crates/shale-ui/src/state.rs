@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::selection::ChatSelection;
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
@@ -177,7 +178,7 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/system",
-        description: "Edit the active thread's system prompt inline",
+        description: "Edit this chat's system prompt (or the default for new chats when none is open)",
         category: "COMMAND",
         is_action: true,
         template: "",
@@ -353,6 +354,8 @@ pub struct PendingSend {
     pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
     pub model_id: String,
+    /// Whether the user chose the model, see [`shale_core::ModelBinding::chosen_by_user`].
+    pub model_chosen: bool,
     pub params: ModelParams,
     pub use_knowledge: bool,
 }
@@ -1868,6 +1871,19 @@ pub struct ShaleUiState {
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
+    /// Whether the user picked the active model for this chat, see
+    /// [`shale_core::ModelBinding::chosen_by_user`].
+    pub(crate) active_model_chosen: bool,
+    /// Where the active card pointed when its model was chosen for this chat.
+    pub(crate) active_endpoint: Option<EndpointClass>,
+    /// Workspace default parked while `active_*` holds the open conversation's selection.
+    pub(crate) workspace_selection: Option<ChatSelection>,
+    /// `true` while the active selection is the conversation's own, unchanged by the user.
+    pub(crate) selection_follows_conversation: bool,
+    /// The user typed in the system prompt of the open chat, and it is not saved yet.
+    pub(crate) system_prompt_edited: bool,
+    /// Selection this window saved on the open chat, until the engine confirms it.
+    pub(crate) unconfirmed_selection: Option<(ConversationId, ChatSelection)>,
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
     pub providers: Vec<ProviderConfig>,
@@ -2045,6 +2061,12 @@ impl Default for ShaleUiState {
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),
+            workspace_selection: None,
+            active_model_chosen: false,
+            active_endpoint: None,
+            selection_follows_conversation: false,
+            system_prompt_edited: false,
+            unconfirmed_selection: None,
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
             providers: ProviderConfig::default_configs(),
@@ -2839,6 +2861,7 @@ impl ShaleUiState {
             self.scanned_url_of_pick(self.active_provider_id, provider, &model_id);
         self.active_provider = provider;
         self.active_model_id = model_id;
+        self.commit_model_choice();
         self.sync_quick_ask_model();
     }
 
@@ -2851,26 +2874,6 @@ impl ShaleUiState {
             .cloned()?;
         self.apply_preset(&preset);
         Some(preset.id)
-    }
-
-    /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
-    pub fn apply_preset(&mut self, preset: &AssistantPreset) {
-        self.active_preset_id = Some(preset.id);
-        if preset.default_provider.is_some() || preset.default_model.is_some() {
-            self.active_scanned_url = None;
-        }
-        if let Some(provider) = preset.default_provider {
-            self.active_provider_id = self.provider_id_for_preset(provider);
-            self.active_provider = provider;
-        }
-        if let Some(model) = &preset.default_model {
-            self.active_model_id = model.clone();
-        }
-        self.model_params = preset.default_params.clone();
-        if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
-            self.model_params.system_prompt = Some(preset.system_prompt.clone());
-        }
-        self.sync_quick_ask_model();
     }
 
     /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
@@ -2945,7 +2948,8 @@ impl ShaleUiState {
                 self.folders = folders;
                 self.bump_sidebar_generation();
             }
-            CoreEvent::ConversationLoaded { tree } => {
+            CoreEvent::ConversationLoaded { mut tree } => {
+                self.keep_unconfirmed_selection(tree.conversation_mut());
                 let loaded_id = tree.conversation().id;
                 self.submitted_chat_prompt
                     .take_if(|sent| holds_submitted_edit(&tree, sent));
@@ -2968,15 +2972,21 @@ impl ShaleUiState {
                     self.pending_conversation_id = None;
                 }
                 self.accept_initial_conversation = false;
-                self.awaiting_new_conversation = false;
+                let created_here = std::mem::take(&mut self.awaiting_new_conversation);
                 self.active_tree = Some(*tree);
                 self.invalidate_message_text_cache();
                 self.rebuild_active_path_cache();
                 self.touch_active_conversation_citations();
                 if switched_conversation {
+                    self.restore_conversation_selection();
+                    self.adopt_selection_of_new_chat(created_here);
+                    effect.sync_model_params = true;
                     let _ = self.enforce_message_citations_cap();
                     self.artifact_pane.reset_for_conversation_change();
                 } else {
+                    let previous_params = self.model_params.clone();
+                    self.refresh_conversation_selection();
+                    effect.sync_model_params = self.model_params != previous_params;
                     self.reconcile_artifact_pane_for_active_branch();
                 }
                 let count = self.active_message_count();
@@ -3011,8 +3021,10 @@ impl ShaleUiState {
                 self.sync_compaction_in_progress();
                 effect.reset_scroller = Some(count);
             }
-            CoreEvent::ConversationUpdated { conversation } => {
+            CoreEvent::ConversationUpdated { mut conversation } => {
+                self.keep_unconfirmed_selection(&mut conversation);
                 let mut leaf_changed = false;
+                let is_active = self.active_conversation_id() == Some(conversation.id);
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation.id
                 {
@@ -3048,6 +3060,12 @@ impl ShaleUiState {
                 if sidebar_changed {
                     self.bump_sidebar_generation();
                 }
+                if is_active {
+                    // Another window may have changed this chat's selection.
+                    let previous_params = self.model_params.clone();
+                    self.refresh_conversation_selection();
+                    effect.sync_model_params = self.model_params != previous_params;
+                }
             }
             CoreEvent::ConversationSummaryUpdated { summary } => {
                 if let Some(existing) = self.conversations.iter_mut().find(|c| c.id == summary.id) {
@@ -3076,6 +3094,10 @@ impl ShaleUiState {
                     self.invalidate_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
                     effect.reset_scroller = Some(0);
+                }
+                if self.active_tree.is_none() && self.workspace_selection.is_some() {
+                    self.restore_workspace_selection();
+                    effect.sync_model_params = true;
                 }
                 self.sync_compaction_in_progress();
             }
@@ -3516,6 +3538,7 @@ impl ShaleUiState {
                     self.models.retain(|m| m.provider_kind != provider);
                     self.models.extend(models);
                 }
+                self.refresh_conversation_selection();
                 self.sync_quick_ask_model();
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
@@ -3530,6 +3553,7 @@ impl ShaleUiState {
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
                 self.link_scanned_selection();
+                self.refresh_conversation_selection();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3539,7 +3563,16 @@ impl ShaleUiState {
                 active_preset_id,
             } => {
                 self.presets = presets;
-                self.active_preset_id = active_preset_id;
+                if let Some(workspace) = &mut self.workspace_selection {
+                    // The event carries the workspace default, not this chat's preset.
+                    workspace.preset_id = active_preset_id;
+                    self.refresh_conversation_selection();
+                    if self.active_preset().is_none() {
+                        self.active_preset_id = None;
+                    }
+                } else {
+                    self.active_preset_id = active_preset_id;
+                }
                 effect.sync_model_params = true;
             }
             CoreEvent::PromptTemplatesUpdated { templates } => {
@@ -3580,12 +3613,23 @@ impl ShaleUiState {
                     .into_iter()
                     .filter(|k| parse_scoped_tool_key(k).is_some())
                     .collect();
-                self.active_provider_id = preferences.active_provider_id;
-                self.active_scanned_url = preferences.active_scanned_url;
-                self.active_provider = preferences.active_provider;
-                self.active_model_id = preferences.active_model_id;
-                self.link_scanned_selection();
-                self.model_params = preferences.model_params;
+                if let Some(workspace) = &mut self.workspace_selection {
+                    // Preferences hold the default for new chats. The open chat keeps its own.
+                    workspace.provider_id = preferences.active_provider_id;
+                    workspace.scanned_url = preferences.active_scanned_url;
+                    workspace.provider = preferences.active_provider;
+                    workspace.model_id = preferences.active_model_id;
+                    workspace.params = preferences.model_params;
+                    self.link_scanned_selection();
+                    self.refresh_conversation_selection();
+                } else {
+                    self.active_provider_id = preferences.active_provider_id;
+                    self.active_scanned_url = preferences.active_scanned_url;
+                    self.active_provider = preferences.active_provider;
+                    self.active_model_id = preferences.active_model_id;
+                    self.link_scanned_selection();
+                    self.model_params = preferences.model_params;
+                }
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
@@ -4672,6 +4716,7 @@ impl ShaleUiState {
             .cloned()
             .collect();
         always_allow.sort();
+        let default_selection = self.default_selection();
 
         let mut prefs = AppPreferences {
             send_mode: self.send_mode,
@@ -4697,11 +4742,11 @@ impl ShaleUiState {
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
             always_allow_tools: always_allow,
-            active_provider_id: self.active_provider_id,
-            active_scanned_url: self.active_scanned_url.clone(),
-            active_provider: self.active_provider,
-            active_model_id: self.active_model_id.clone(),
-            model_params: self.model_params.clone(),
+            active_provider_id: default_selection.provider_id,
+            active_scanned_url: default_selection.scanned_url,
+            active_provider: default_selection.provider,
+            active_model_id: default_selection.model_id,
+            model_params: default_selection.params,
         };
         prefs.sanitize();
         prefs

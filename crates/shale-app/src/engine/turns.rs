@@ -4,13 +4,14 @@ use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
-    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, ReturnedPromptSource, TokenUsage,
+    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding, ModelParams,
+    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, ReturnedPromptSource, TokenUsage,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::conversations::handle_select_conversation;
+use super::providers::complete_binding;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -47,6 +48,56 @@ pub(super) struct RegenerateParams {
     pub(super) model_id: String,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+}
+
+/// Records the model and parameters of a turn on its conversation, so reopening the chat
+/// continues with them. Writes only when they changed.
+///
+/// `provider_id` is the card that [`EngineState::choose_provider`] accepted for this turn. For
+/// the model the chat already has, the stored endpoint class stays, even if the address of the
+/// card was edited since: only a new choice by the user may turn a local chat into a hosted one.
+fn bind_turn_selection(
+    store: &Store,
+    tree: &mut ConversationTree,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: &str,
+    params: ModelParams,
+) -> shale_store::StoreResult<()> {
+    let conversation = tree.conversation_mut();
+    let previous = conversation
+        .model_binding
+        .as_ref()
+        .filter(|bound| bound.provider == provider && bound.model_id == model_id);
+    let model = match previous {
+        Some(bound) if bound.provider_id == provider_id && bound.endpoint.is_some() => {
+            bound.clone()
+        }
+        _ => complete_binding(
+            store,
+            ModelBinding {
+                provider_id,
+                provider,
+                model_id: model_id.to_owned(),
+                endpoint: None,
+                scanned_url: None,
+                // The same choice, now linked to its card.
+                chosen_by_user: previous.is_some_and(|bound| {
+                    bound.chosen_by_user
+                        && (bound.provider_id == provider_id || !bound.names_a_card())
+                }),
+            },
+        )?,
+    };
+    if conversation.model_binding.as_ref() == Some(&model)
+        && conversation.model_params.as_ref() == Some(&params)
+    {
+        return Ok(());
+    }
+    store.set_conversation_selection(conversation.id, conversation.preset_id, &model, &params)?;
+    conversation.model_binding = Some(model);
+    conversation.model_params = Some(params);
+    Ok(())
 }
 
 pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessageParams) {
@@ -90,6 +141,8 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
     let task_state = Arc::clone(state);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
+    let bound_model_id = model_id.clone();
+    let params_clone = params.clone();
     let auto_title_enabled = state.current_preferences().auto_title_mode != AutoTitleMode::Off
         && !state.is_manually_renamed(conversation_id);
 
@@ -155,6 +208,14 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        bind_turn_selection(
+            &store,
+            &mut tree,
+            provider_id,
+            provider,
+            &bound_model_id,
+            params_clone,
+        )?;
 
         Ok::<_, shale_store::StoreError>((
             tree,
@@ -259,6 +320,8 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let store = Arc::clone(&state.store);
     let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
+    let bound_model_id = model_id.clone();
+    let params_clone = params.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -285,6 +348,14 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        bind_turn_selection(
+            &store,
+            &mut tree,
+            provider_id,
+            provider,
+            &bound_model_id,
+            params_clone,
+        )?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })
@@ -359,6 +430,8 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
     let store = Arc::clone(&state.store);
     let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
+    let bound_model_id = model_id.clone();
+    let params_clone = params.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -389,6 +462,14 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        bind_turn_selection(
+            &store,
+            &mut tree,
+            provider_id,
+            provider,
+            &bound_model_id,
+            params_clone,
+        )?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })

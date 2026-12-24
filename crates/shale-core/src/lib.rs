@@ -120,7 +120,7 @@ pub use tokens::{
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
-    MessageStatus, Role, SubtreeNode,
+    MessageStatus, ModelBinding, Role, SubtreeNode,
 };
 
 #[cfg(test)]
@@ -167,8 +167,12 @@ mod tests {
             conversation_id: Some(conv_id),
             prompt: "What is WAL?".into(),
             response: "Write-ahead logging.".into(),
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
         };
@@ -186,8 +190,12 @@ mod tests {
             conversation_id: None,
             prompt: "Hi".into(),
             response: "Hello".into(),
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
         };

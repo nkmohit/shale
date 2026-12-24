@@ -182,27 +182,50 @@ impl ShaleUiState {
             .then(|| server.base_url.clone())
     }
 
-    /// Links a selection from a scanned server to the card that now has the saved address.
-    ///
-    /// Until there is such a card, the selection stays undecided and requests are refused.
-    pub(crate) fn link_scanned_selection(&mut self) {
-        let names_a_card = self
-            .active_provider_id
-            .is_some_and(|id| id != ProviderId::UNRESOLVED);
-        if !self.providers_loaded || names_a_card {
-            return;
-        }
-        let Some(url) = &self.active_scanned_url else {
-            return;
-        };
+    /// Returns the one local card that now has the address of a scanned server.
+    pub(crate) fn card_at_scanned_url(&self, kind: ProviderKind, url: &str) -> Option<ProviderId> {
         let mut cards = self.providers.iter().filter(|c| {
-            c.kind == self.active_provider
+            c.kind == kind
                 && c.endpoint_class() == EndpointClass::Local
                 && is_same_endpoint(url, c.effective_base_url())
         });
-        if let (Some(card), None) = (cards.next(), cards.next()) {
-            self.active_provider_id = Some(card.id);
+        match (cards.next(), cards.next()) {
+            (Some(card), None) => Some(card.id),
+            _ => None,
+        }
+    }
+
+    /// Links a selection from a scanned server to the card that now has the saved address. This
+    /// covers the active selection and the default for new chats.
+    ///
+    /// Until there is such a card, the selection stays undecided and requests are refused.
+    pub(crate) fn link_scanned_selection(&mut self) {
+        if !self.providers_loaded {
+            return;
+        }
+        let linked = |id: Option<ProviderId>, kind: ProviderKind, url: Option<&str>| {
+            let names_a_card = id.is_some_and(|id| id != ProviderId::UNRESOLVED);
+            url.filter(|_| !names_a_card)
+                .and_then(|url| self.card_at_scanned_url(kind, url))
+        };
+        let active = linked(
+            self.active_provider_id,
+            self.active_provider,
+            self.active_scanned_url.as_deref(),
+        );
+        let workspace = self
+            .workspace_selection
+            .as_ref()
+            .and_then(|w| linked(w.provider_id, w.provider, w.scanned_url.as_deref()));
+        if active.is_some() {
+            self.active_provider_id = active;
             self.active_scanned_url = None;
+        }
+        if let Some(selection) = &mut self.workspace_selection
+            && workspace.is_some()
+        {
+            selection.provider_id = workspace;
+            selection.scanned_url = None;
         }
     }
 

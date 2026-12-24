@@ -962,7 +962,7 @@ fn render_message_row(
                     .tooltip("Regenerate response")
                     .on_click(move |_, _, cx| {
                         view_regen.update(cx, |this, cx| {
-                            let Ok(provider_id) = this.chat_request_provider(cx) else {
+                            let Ok(provider_id) = this.begin_turn(cx) else {
                                 return;
                             };
                             let use_knowledge = this.state.knowledge_rag_enabled
@@ -1009,7 +1009,7 @@ fn render_message_row(
                         .tooltip("Continue generating from where it stopped")
                         .on_click(move |_, _, cx| {
                             view_continue.update(cx, |this, cx| {
-                                let Ok(provider_id) = this.chat_request_provider(cx) else {
+                                let Ok(provider_id) = this.begin_turn(cx) else {
                                     return;
                                 };
                                 let use_knowledge = this.state.knowledge_rag_enabled

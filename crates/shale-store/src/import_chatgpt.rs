@@ -1553,6 +1553,8 @@ fn convert(
         folder_id: None,
         pinned: false,
         preset_id: None,
+        model_binding: None,
+        model_params: None,
         created_at: micros_to_dt(raw.create_time.and_then(secs_to_micros).unwrap_or(min_time)),
         updated_at: micros_to_dt(raw.update_time.and_then(secs_to_micros).unwrap_or(max_time)),
         active_leaf: active_leaf.map(&message_id),

@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use shale_core::{
-    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
+    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelBinding, ModelParams,
     NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
 };
 use shale_providers::{
@@ -13,6 +13,7 @@ use shale_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::providers::complete_binding;
 use super::titles::derive_conversation_title;
 use super::*;
 
@@ -305,8 +306,10 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) conversation_id: ConversationId,
     pub(super) prompt: String,
     pub(super) response: String,
-    pub(super) provider: ProviderKind,
-    pub(super) model_id: String,
+    pub(super) preset_id: Option<PresetId>,
+    pub(super) model: ModelBinding,
+    /// `None` means those of the active preset.
+    pub(super) params: Option<ModelParams>,
     pub(super) usage: Option<TokenUsage>,
     pub(super) latency: Option<ResponseLatency>,
 }
@@ -319,26 +322,36 @@ pub(super) async fn handle_promote_quick_ask(
         conversation_id,
         prompt,
         response,
-        provider,
-        model_id,
+        preset_id,
+        model,
+        params,
         usage,
         latency,
     } = req;
     let store = Arc::clone(&state.store);
     let should_stream = response.trim().is_empty();
-    let model_clone = model_id.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let title = derive_conversation_title(&prompt).unwrap_or_else(|| "Quick Ask".into());
         let mut conv = Conversation::new(title);
         conv.id = conversation_id;
+        // Follow-ups must go to the model that answered, not to whichever model is
+        // globally active.
+        let model = complete_binding(&store, model)?;
+        let (provider, model_clone) = (model.provider, model.model_id.clone());
+        let params = match params {
+            Some(params) => params,
+            None => resolve_active_preset_params(&store)?.unwrap_or_default(),
+        };
+        conv.preset_id = preset_id;
+        conv.model_binding = Some(model);
+        conv.model_params = Some(params.clone());
         let conv_id = conv.id;
         let mut tree = shale_core::ConversationTree::new(conv);
         let user_msg = Message::user(conv_id, None, prompt);
         let u_id = tree.insert_message(user_msg.clone())?;
 
         let stream_payload = if should_stream {
-            let params = resolve_active_preset_params(&store)?.unwrap_or_default();
             let assistant_msg = Message::assistant(
                 conv_id,
                 Some(u_id),
@@ -372,21 +385,24 @@ pub(super) async fn handle_promote_quick_ask(
     match res {
         Ok(Ok((tree, stream_payload))) => {
             let promoted_id = tree.conversation().id;
+            let binding = tree.conversation().model_binding.clone();
             state.cache_tree(tree.clone());
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
             state.emit_conversation_summary_updated(promoted_id).await;
-            if let Some((conv_id, assistant_msg, history, params)) = stream_payload {
+            if let Some((conv_id, assistant_msg, history, params)) = stream_payload
+                && let Some(binding) = binding
+            {
                 spawn_assistant_stream(
                     Arc::clone(state),
                     AssistantStreamParams {
                         conversation_id: conv_id,
                         assistant_msg,
                         history,
-                        provider_id: None,
-                        provider_kind: provider,
-                        model_id,
+                        provider_id: binding.provider_id,
+                        provider_kind: binding.provider,
+                        model_id: binding.model_id,
                         params,
                         use_knowledge: false,
                     },

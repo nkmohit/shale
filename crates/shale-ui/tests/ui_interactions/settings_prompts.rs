@@ -805,3 +805,135 @@ fn issue_353_settings_prompts_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
     })
     .unwrap();
 }
+
+/// Issue #464: choices made in an open chat are saved on that chat, `/system` edits do
+/// not leak into other chats, and a chat whose endpoint is gone is not rerouted.
+#[gpui_kit::test]
+fn chat_selection_is_saved_per_conversation_and_never_rerouted(cx: &mut TestAppContext) {
+    let mut other = shale_core::ConversationTree::new(shale_core::Conversation::new("Other"));
+    let other_id = other.conversation().id;
+    other.conversation_mut().model_binding = Some(shale_core::ModelBinding {
+        provider_id: Some(shale_core::ProviderId::new()),
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "removed-local-model".into(),
+        endpoint: None,
+        scanned_url: None,
+        chosen_by_user: true,
+    });
+    other.conversation_mut().model_params = Some(ModelParams::default());
+
+    let mut state = demo_showcase_state();
+    state.providers_loaded = true;
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+    let first_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let default_model = state.active_model_id.clone();
+    let default_prompt = state.model_params.system_prompt.clone();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // An unsent system prompt edit is saved on its own chat when another chat opens.
+        window.click("inspector-system-prompt-toggle", cx);
+        window.render_frame(cx);
+        let sys_input = view.read(cx).inspector_system_prompt_input().clone();
+        sys_input.update(cx, |s, cx| s.replace_all("Only in this chat.", window, cx));
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(other),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SetConversationSelection { conversation_id, params, .. }
+                    if *conversation_id == first_id
+                        && params.system_prompt.as_deref() == Some("Only in this chat.")
+            )),
+            "the edit must be saved on the chat it was made in"
+        );
+        assert_eq!(view.read(cx).state().active_model_id, "removed-local-model");
+        assert_ne!(
+            view.read(cx).state().model_params.system_prompt.as_deref(),
+            Some("Only in this chat.")
+        );
+
+        // The chat's endpoint is gone: refuse to send and keep the draft.
+        commands.lock().unwrap().clear();
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_value("Private question", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SendMessage { .. })),
+            "a message must not be rerouted to another provider"
+        );
+        assert_eq!(composer.read(cx).value().as_ref(), "Private question");
+
+        // Picking a preset with its own model binds this chat and unblocks it.
+        window.press(&mod_shortcut("2"), cx);
+        window.render_frame(cx);
+        let preset = view.read(cx).state().active_preset_id;
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::SetConversationSelection { conversation_id, preset_id, .. }
+                if *conversation_id == other_id && *preset_id == preset
+        )));
+    })
+    .unwrap();
+    assert_ne!(default_model, "removed-local-model");
+    assert_ne!(default_prompt.as_deref(), Some("Only in this chat."));
+}
+
+/// Issue #464: "New Chat" starts from the workspace default, not from the chat being left.
+#[gpui_kit::test]
+fn new_chat_starts_from_the_default_model_not_the_open_chat(cx: &mut TestAppContext) {
+    let mut tree = ConversationTree::new(Conversation::new("Cloud chat"));
+    tree.conversation_mut().model_binding = Some(shale_core::ModelBinding {
+        provider_id: None,
+        provider: ProviderKind::OpenAi,
+        model_id: "old-cloud-model".into(),
+        endpoint: None,
+        scanned_url: None,
+        chosen_by_user: true,
+    });
+    let mut state = demo_showcase_state();
+    state.select_model(ProviderKind::Ollama, "local-default");
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().active_model_id, "old-cloud-model");
+
+        window.press(&mod_shortcut("n"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().active_model_id, "local-default");
+        assert_eq!(view.read(cx).state().active_provider, ProviderKind::Ollama);
+    })
+    .unwrap();
+}

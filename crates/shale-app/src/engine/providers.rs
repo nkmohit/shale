@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use shale_core::{
-    CoreEvent, NotificationLevel, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
-    SecretKey, resolve_provider_card,
+    CoreEvent, ModelBinding, NotificationLevel, ProviderChoiceError, ProviderConfig, ProviderId,
+    ProviderKind, SecretKey, resolve_provider_card,
 };
 use shale_providers::{
     build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
@@ -90,6 +90,34 @@ pub(super) fn select_provider_config(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Fills in what the engine knows about a model choice before it is stored with a chat: the card
+/// and the class of its address.
+///
+/// Never stores a guess. A given ID stays as it is, also if its card is gone, so that no other
+/// card takes over. A missing ID becomes the only card that can be meant, or
+/// [`ProviderId::UNRESOLVED`], which makes Shale ask. It stays missing only if there is no card
+/// of a built-in kind, because requests then use the default address.
+pub(super) fn complete_binding(
+    store: &Store,
+    mut binding: ModelBinding,
+) -> Result<ModelBinding, shale_store::StoreError> {
+    if binding.provider_id.is_some() && binding.endpoint.is_some() {
+        return Ok(binding);
+    }
+    let cards = store.list_provider_configs()?;
+    if binding.provider_id.is_none() {
+        binding.provider_id = match select_provider_config(&cards, None, binding.provider) {
+            Ok((ProviderCacheKey::ById(id), _)) => Some(id),
+            Ok((ProviderCacheKey::DefaultKind(_), _)) => None,
+            Err(_) => Some(ProviderId::UNRESOLVED),
+        };
+    }
+    if binding.endpoint.is_none() {
+        binding.endpoint = binding.current_endpoint(&cards);
+    }
+    Ok(binding)
 }
 
 pub(super) fn resolve_preset_for_config(

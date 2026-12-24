@@ -8,13 +8,15 @@
 
 use std::net::IpAddr;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ids::ProviderId;
 use crate::provider::{ProviderConfig, ProviderKind};
 
 /// Where an endpoint sends a prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EndpointClass {
     /// This machine or a private network.
     Local,

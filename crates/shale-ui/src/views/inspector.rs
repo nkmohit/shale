@@ -140,6 +140,7 @@ impl ShaleRootView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.model_params.reasoning_effort = target;
+                        this.commit_sampling_choice();
                         this.persist_preferences();
                         cx.notify();
                     }))
