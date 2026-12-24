@@ -340,6 +340,7 @@ fn test_engine_state_with_store_and_notices(
         knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
         unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
         knowledge_folders_being_removed: Mutex::new(HashSet::new()),
+        running_work: RunningWork::default(),
     });
     (state, event_rx, notice_rx)
 }

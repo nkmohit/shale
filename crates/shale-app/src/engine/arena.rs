@@ -460,6 +460,7 @@ pub(super) async fn run_arena_column(
     request: ArenaColumnRequest,
     cancel: CancellationToken,
 ) {
+    let running = state.running_work.begin();
     let ArenaColumnRequest {
         session_id,
         column_index,
@@ -668,7 +669,7 @@ pub(super) async fn run_arena_column(
         .with_window(state.config.coalesce_window)
         .with_pricing(pricing)
         .with_started_at(started);
-    let mut stream = coalesce_stream(part_stream, coalesce_cfg);
+    let mut stream = coalesce_stream(running.note_data_from(part_stream), coalesce_cfg);
 
     let mut final_usage = None;
     let mut final_latency = None;

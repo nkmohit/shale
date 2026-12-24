@@ -28,7 +28,8 @@ use shale_core::{
     AttachmentKind, AudioCapability, AutoTitleMode, BranchMapRow, BudgetStatus,
     ContextWindowBudget, Conversation, ConversationId, ConversationSummary, ConversationTree,
     CoreEvent, CostPeriod, CostSummary, DEFAULT_DIFF_CONTEXT_LINES,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, DictationStatus,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
+    DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME, DictationStatus,
     DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, GlobalHotkeyState,
     GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImportSummary, IndexedFileEntry,
     KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit,
@@ -2561,7 +2562,16 @@ pub struct ShaleUiState {
     /// any more, the branch changed since (for example by a compaction) and that change stands.
     pub pending_scroll_may_switch_branch: bool,
     pub is_dark: bool,
+    /// The theme on screen. While [`Self::theme_follows_system`] is on, it is one of the pair.
     pub active_theme_name: String,
+    pub theme_follows_system: bool,
+    pub system_light_theme: String,
+    pub system_dark_theme: String,
+    /// Whether the system last reported a dark appearance for this window.
+    pub system_is_dark: bool,
+    /// The system's setting at startup, where it was known before GPUI could tell. On Linux
+    /// GPUI says light until the desktop portal answers.
+    pub reported_system_is_dark: Option<bool>,
     pub custom_themes: Vec<ShaleThemeTokens>,
     pub ui_font_scale: f32,
     pub prose_size_px: f32,
@@ -2904,6 +2914,11 @@ impl Default for ShaleUiState {
             pending_scroll_may_switch_branch: false,
             is_dark: true,
             active_theme_name: "Shale Dark".into(),
+            theme_follows_system: false,
+            system_light_theme: DEFAULT_SYSTEM_LIGHT_THEME.into(),
+            system_dark_theme: DEFAULT_SYSTEM_DARK_THEME.into(),
+            system_is_dark: true,
+            reported_system_is_dark: None,
             custom_themes: Vec::new(),
             ui_font_scale: 1.0,
             prose_size_px: 14.0,
@@ -5925,8 +5940,7 @@ impl ShaleUiState {
                     pending.change.apply_to(&mut preferences);
                 }
                 self.send_mode = preferences.send_mode;
-                self.active_theme_name = preferences.active_theme_name.clone();
-                self.is_dark = preferences.is_dark;
+                self.load_theme_choice(&preferences);
                 self.ui_font_scale = preferences.ui_font_scale;
                 self.prose_size_px = preferences.prose_size_px;
                 self.code_size_px = preferences.code_size_px;
@@ -7848,6 +7862,29 @@ impl ShaleUiState {
         distinct_names(&items)
     }
 
+    /// Takes over the theme settings of `preferences`.
+    pub fn load_theme_choice(&mut self, preferences: &AppPreferences) {
+        self.active_theme_name = preferences.active_theme_name.clone();
+        self.is_dark = preferences.is_dark;
+        self.theme_follows_system = preferences.theme_follows_system;
+        self.system_light_theme = preferences.system_light_theme.clone();
+        self.system_dark_theme = preferences.system_dark_theme.clone();
+        self.sync_theme_with_system();
+    }
+
+    /// While following the system, makes the theme for its current appearance the active one.
+    pub fn sync_theme_with_system(&mut self) {
+        if !self.theme_follows_system {
+            return;
+        }
+        self.is_dark = self.system_is_dark;
+        self.active_theme_name = if self.system_is_dark {
+            self.system_dark_theme.clone()
+        } else {
+            self.system_light_theme.clone()
+        };
+    }
+
     /// Snapshots current workspace settings into a sanitized [`AppPreferences`] ready for persistence.
     #[must_use]
     pub fn to_preferences(&self) -> AppPreferences {
@@ -7868,6 +7905,9 @@ impl ShaleUiState {
             send_mode: self.send_mode,
             active_theme_name: self.active_theme_name.clone(),
             is_dark: self.is_dark,
+            theme_follows_system: self.theme_follows_system,
+            system_light_theme: self.system_light_theme.clone(),
+            system_dark_theme: self.system_dark_theme.clone(),
             ui_font_scale: self.ui_font_scale,
             prose_size_px: self.prose_size_px,
             code_size_px: self.code_size_px,

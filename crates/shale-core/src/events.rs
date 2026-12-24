@@ -334,6 +334,13 @@ pub struct AppPreferences {
     pub send_mode: SendMode,
     pub active_theme_name: String,
     pub is_dark: bool,
+    /// Follow the system's light or dark setting by switching between
+    /// [`Self::system_light_theme`] and [`Self::system_dark_theme`]. Off by default, so that
+    /// profiles saved before this setting existed keep the theme they had. New profiles turn
+    /// it on, see [`Self::for_new_profile`].
+    pub theme_follows_system: bool,
+    pub system_light_theme: String,
+    pub system_dark_theme: String,
     pub ui_font_scale: f32,
     pub prose_size_px: f32,
     pub code_size_px: f32,
@@ -403,6 +410,9 @@ impl Default for AppPreferences {
             send_mode: SendMode::EnterSends,
             active_theme_name: "Shale Dark".into(),
             is_dark: true,
+            theme_follows_system: false,
+            system_light_theme: DEFAULT_SYSTEM_LIGHT_THEME.into(),
+            system_dark_theme: DEFAULT_SYSTEM_DARK_THEME.into(),
             ui_font_scale: 1.0,
             prose_size_px: 14.0,
             code_size_px: 13.0,
@@ -450,7 +460,23 @@ pub struct DecodedPreferences {
     pub unreadable_fields: Vec<String>,
 }
 
+/// Theme used in light mode while following the system, unless another one is chosen.
+pub const DEFAULT_SYSTEM_LIGHT_THEME: &str = "Shale Light";
+
+/// Theme used in dark mode while following the system, unless another one is chosen.
+pub const DEFAULT_SYSTEM_DARK_THEME: &str = "Shale Dark";
+
 impl AppPreferences {
+    /// Preferences of a profile that has never saved any. Unlike [`Self::default`], which also
+    /// fills in what an older profile lacks, they follow the system's light or dark setting.
+    #[must_use]
+    pub fn for_new_profile() -> Self {
+        Self {
+            theme_follows_system: true,
+            ..Self::default()
+        }
+    }
+
     /// Decodes a stored preferences blob, falling back per field instead of discarding
     /// everything when one value is unreadable.
     ///
@@ -680,6 +706,13 @@ impl AppPreferences {
             } else {
                 "Shale Light".into()
             };
+        }
+
+        if self.system_light_theme.trim().is_empty() {
+            self.system_light_theme = DEFAULT_SYSTEM_LIGHT_THEME.into();
+        }
+        if self.system_dark_theme.trim().is_empty() {
+            self.system_dark_theme = DEFAULT_SYSTEM_DARK_THEME.into();
         }
 
         let trimmed_shortcut = self.global_quick_ask_shortcut.trim();

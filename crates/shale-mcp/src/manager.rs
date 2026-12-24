@@ -1464,18 +1464,20 @@ impl McpManager {
         tool_call_id: ToolCallId,
         timeout: Duration,
     ) -> Result<ToolCallRecord, ApprovalError> {
-        self.await_and_execute_if(tool_call_id, timeout, std::future::ready(Ok(())))
+        self.await_and_execute_if(tool_call_id, timeout, std::future::ready(Ok(())), || {})
             .await
     }
 
     /// Like [`Self::await_and_execute`], but runs `permit` once the call is approved and before
     /// anything is sent. `Err(reason)` returns the call as denied with that reason, whether the
-    /// user or an `Always allow` grant approved it.
+    /// user or an `Always allow` grant approved it. Calls `on_authorized` when the wait for the
+    /// decision is over and the tool is about to run.
     pub async fn await_and_execute_if(
         &self,
         tool_call_id: ToolCallId,
         timeout: Duration,
         permit: impl Future<Output = Result<(), String>>,
+        on_authorized: impl FnOnce(),
     ) -> Result<ToolCallRecord, ApprovalError> {
         let gate = &self.inner.gate;
         let (mut guard, record, auto_approved_schema) =
@@ -1487,6 +1489,7 @@ impl McpManager {
                     auto_approved_schema,
                 } => (guard, *record, auto_approved_schema),
             };
+        on_authorized();
         let output: ToolCallOutput = match self
             .callable_tool_with_timeout(&record.server_id, &record.tool_name)
         {

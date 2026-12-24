@@ -689,6 +689,21 @@ pub fn persisted_restore_last_conversation(store: &Store) -> bool {
         .restore_last_conversation
 }
 
+/// Reads the saved preferences so that the first frame already shows the right theme. The
+/// engine loads them again and reports any problem to the user.
+#[must_use]
+pub fn persisted_startup_preferences(store: &Store) -> AppPreferences {
+    match read_preferences(store) {
+        Ok(saved) => saved
+            .map(|decoded| decoded.preferences)
+            .unwrap_or_else(AppPreferences::for_new_profile),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to load the saved theme for the first frame");
+            AppPreferences::default()
+        }
+    }
+}
+
 /// Forwards `command` to the app's hotkey daemon and broadcasts the resulting
 /// status. A rebind is saved only once the daemon accepts it, so a rejected
 /// shortcut never replaces the working one at the next start. Runs on its own

@@ -111,6 +111,7 @@ pub(super) async fn run_quick_ask_stream(
     req: QuickAskStreamRequest,
     cancel: CancellationToken,
 ) {
+    let running = state.running_work.begin();
     let _guard = QuickAskGuard {
         state: Arc::clone(&state),
         window_id: req.window_id,
@@ -209,7 +210,7 @@ pub(super) async fn run_quick_ask_stream(
         .with_window(state.config.coalesce_window)
         .with_pricing(state.cached_pricing(Some(resolved_cfg.id), req.provider, &req.model_id))
         .with_started_at(started);
-    let mut stream = coalesce_stream(part_stream, coalesce_cfg);
+    let mut stream = coalesce_stream(running.note_data_from(part_stream), coalesce_cfg);
 
     let mut final_usage = None;
     let mut final_latency = None;

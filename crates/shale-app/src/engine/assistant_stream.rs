@@ -246,6 +246,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         Arc::clone(&persist_lock),
     );
 
+    // Covers the whole turn with its tool rounds, and ends however the task ends.
+    let running = state.running_work.begin();
     let run = async move {
         let _stream_guard = ActiveStreamGuard {
             state: Arc::clone(&state),
@@ -641,7 +643,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             if extends_open_text {
                 coalesce_cfg = coalesce_cfg.with_open_text(assistant_msg.content.ends_with('\n'));
             }
-            let mut stream = coalesce_stream(part_stream, coalesce_cfg);
+            let mut stream = coalesce_stream(running.note_data_from(part_stream), coalesce_cfg);
 
             let mut round_text = String::new();
             let mut round_reasoning = String::new();
@@ -1096,6 +1098,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 cancel: &cancel,
                 suppress_events: &suppress_events,
                 persist_lock: &persist_lock,
+                running: &running,
             };
             let mut round_records =
                 execute_round_tool_calls(&state, &mut assistant_msg, pending_calls, &tool_ctx)

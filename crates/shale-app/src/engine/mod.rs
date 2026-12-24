@@ -62,7 +62,10 @@ pub use chat_restore::ChatRestoreMark;
 pub use diagnostics::EngineRegistrySnapshot;
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
 pub use preferences::save_preference_changes_after_shutdown;
-pub use settings::{persisted_quick_ask_shortcut, persisted_restore_last_conversation};
+pub use settings::{
+    persisted_quick_ask_shortcut, persisted_restore_last_conversation,
+    persisted_startup_preferences,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -90,6 +93,7 @@ use crate::rss::sample_process_rss_bytes;
 use crate::rss_sampler::{
     RssSnapshot, RssTelemetryControl, rss_telemetry_channel, run_rss_sampler,
 };
+use crate::system_activity::RunningWork;
 use crate::voice::{AudioBackend, native_audio_backend};
 
 use self::arena::ArenaRun;
@@ -584,6 +588,7 @@ pub struct EngineHandle {
     rss_update_tx: watch::Sender<RssSnapshot>,
     active_arena_count: Arc<AtomicUsize>,
     active_background_task_count: Arc<AtomicUsize>,
+    running_work: RunningWork,
     shutdown_token: CancellationToken,
     /// Weak so that holding a handle never keeps a stopped engine's state alive.
     state: Weak<EngineState>,
@@ -678,6 +683,12 @@ impl EngineHandle {
     #[must_use]
     pub fn active_background_task_count(&self) -> usize {
         self.active_background_task_count.load(Ordering::SeqCst)
+    }
+
+    /// Tells whether replies, Arena columns, tool calls or other model requests are running.
+    #[must_use]
+    pub fn running_work(&self) -> &RunningWork {
+        &self.running_work
     }
 
     fn drain_and_shutdown_runtime(
@@ -849,6 +860,7 @@ struct EngineState {
     unsaved_knowledge_exclusions: Mutex<HashSet<(ConversationId, String)>>,
     /// Folders whose removal is queued or running. No conversation searches them.
     knowledge_folders_being_removed: Mutex<HashSet<String>>,
+    running_work: RunningWork,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -894,6 +906,7 @@ impl ShaleEngine {
         let rss_poll_interval = config.rss_poll_interval;
         let active_arena_count = Arc::new(AtomicUsize::new(0));
         let active_background_task_count = Arc::new(AtomicUsize::new(0));
+        let running_work = RunningWork::default();
 
         let startup_max_seq = match store.max_message_seq() {
             Ok(seq) => Some(seq),
@@ -967,6 +980,7 @@ impl ShaleEngine {
             knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
             unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
             knowledge_folders_being_removed: Mutex::new(HashSet::new()),
+            running_work: running_work.clone(),
         });
 
         // RSS sampler task: paused, with no timer armed, until a focused, visible window
@@ -1014,6 +1028,7 @@ impl ShaleEngine {
             rss_update_tx,
             active_arena_count,
             active_background_task_count,
+            running_work,
             shutdown_token: shutdown,
             state: Arc::downgrade(&state),
             runtime_handle: rt.clone(),

@@ -25,6 +25,7 @@ use super::tool_scope::ToolScope;
 use super::web_tools::WebTurn;
 use super::web_tools::builtin_web_tool_specs;
 use super::*;
+use crate::system_activity::RunningWorkGuard;
 
 /// Opens a URL in a browser. Defaults to the system browser.
 #[derive(Clone)]
@@ -233,22 +234,25 @@ pub(super) struct ToolRoundContext<'a> {
     pub(super) cancel: &'a CancellationToken,
     pub(super) suppress_events: &'a AtomicBool,
     pub(super) persist_lock: &'a AsyncMutex<()>,
+    pub(super) running: &'a RunningWorkGuard,
 }
 
 /// Waits for approval, then runs the call on its MCP server or, for a built-in
-/// web tool, in-process.
+/// web tool, in-process. Calls `on_authorized` between the two.
 async fn await_and_execute_tool(
     state: &EngineState,
     ctx: &ToolRoundContext<'_>,
     tool_call_id: ToolCallId,
     server_id: &str,
     builtin_web: Option<&WebTurn>,
+    on_authorized: impl FnOnce(),
 ) -> Result<ToolCallRecord, ApprovalError> {
     match builtin_web {
         Some(web) => {
             state
                 .mcp
                 .await_and_execute_builtin(tool_call_id, DEFAULT_CALL_TIMEOUT, |record| {
+                    on_authorized();
                     web.execute(state, record, ctx.suppress_events)
                 })
                 .await
@@ -259,7 +263,12 @@ async fn await_and_execute_tool(
             let scope_check = ctx.tool_scope.check_call(state, server_id);
             state
                 .mcp
-                .await_and_execute_if(tool_call_id, DEFAULT_CALL_TIMEOUT, scope_check)
+                .await_and_execute_if(
+                    tool_call_id,
+                    DEFAULT_CALL_TIMEOUT,
+                    scope_check,
+                    on_authorized,
+                )
                 .await
         }
     }
@@ -422,6 +431,10 @@ pub(super) async fn execute_round_tool_calls(
                 }
 
                 let completed = loop {
+                    // Waiting for an answer is not work, but running the tool is.
+                    let asks_user =
+                        assistant_msg.tool_calls[idx].approval == ToolApprovalState::Pending;
+                    let tool_call = ctx.running.tool_call(asks_user);
                     break tokio::select! {
                         _ = ctx.cancel.cancelled() => {
                             // Dropping `await_and_execute` already ran. If
@@ -439,7 +452,14 @@ pub(super) async fn execute_round_tool_calls(
                                 generation_stopped_record(&assistant_msg.tool_calls[idx])
                             }
                         }
-                        res = await_and_execute_tool(state, ctx, tc_id, &tool_ref.server_id, builtin_web) => {
+                        res = await_and_execute_tool(
+                            state,
+                            ctx,
+                            tc_id,
+                            &tool_ref.server_id,
+                            builtin_web,
+                            || tool_call.started(),
+                        ) => {
                             match res {
                                 Ok(finished) => finished,
                                 // The user turned "Always allow" off during the
@@ -726,7 +746,7 @@ async fn write_always_allow_change(
     let mut preferences = tokio::task::spawn_blocking(move || {
         let mut prefs = read_preferences(&store)?
             .map(|decoded| decoded.preferences)
-            .unwrap_or_default();
+            .unwrap_or_else(AppPreferences::for_new_profile);
         prefs
             .always_allow_tools
             .retain(|key| !withdrawals.contains(key));

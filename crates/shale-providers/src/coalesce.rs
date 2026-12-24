@@ -246,6 +246,7 @@ impl CoalesceState {
 
     fn handle_item(&mut self, item: Option<Result<StreamPart, ProviderError>>) {
         match item {
+            Some(Ok(StreamPart::Progress)) => {}
             Some(Ok(StreamPart::Text(s))) => self.push_visible(&s, false),
             // A refusal is what the user should read, so it joins the visible text.
             Some(Ok(StreamPart::Refusal(s))) => self.push_visible(&s, true),

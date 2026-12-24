@@ -572,6 +572,7 @@ async fn run_branch_compaction(
     snapshot: oneshot::Receiver<Result<BranchSnapshot, CompactionFailure>>,
 ) {
     let state = Arc::clone(&run.state);
+    let _running = state.running_work.begin();
     let conversation_id = req.conversation_id;
 
     let snapshot = match snapshot.await {

@@ -166,7 +166,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
             StreamPart::Finish(f) => finish = Some(f),
             StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
             StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
-            StreamPart::TextWasReasoning => {}
+            StreamPart::TextWasReasoning | StreamPart::Progress => {}
         }
     }
 
@@ -401,7 +401,7 @@ async fn gemini_crlf_sse_thought_function_call_usage_and_no_key_in_uri() {
             StreamPart::Finish(f) => finish = Some(f),
             StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
             StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
-            StreamPart::TextWasReasoning => {}
+            StreamPart::TextWasReasoning | StreamPart::Progress => {}
         }
     }
 

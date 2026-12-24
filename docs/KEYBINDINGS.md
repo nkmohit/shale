@@ -107,6 +107,10 @@ The source in the Artifact Pane has two more keys:
 
 > **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data** (`⌘,` / `Ctrl+,`), or run **Export Conversation** in the Command Palette. An existing file is replaced only if you choose it with **Browse…** and confirm. (On Linux the desktop shows this dialog and asks for the confirmation. A desktop whose dialog never asks replaces the file you choose.) If another file has taken its place or it has changed since then, Shale asks again. For a typed path or the default name, if the name is taken, the export is saved as `name (2).md`. Individual named themes can also be switched from the Command Palette or **Settings → Appearance**.
 
+### Linux PRIMARY selection
+
+On X11 and Wayland, text selected in a message or a text field goes to the PRIMARY selection, and the middle mouse button pastes it into the text field under the pointer. The normal clipboard is not changed. Masked fields such as API keys are never offered.
+
 ### macOS menu bar
 
 On macOS these commands are also in the native menu bar, next to their key equivalents. Items the focused window cannot perform are disabled.
