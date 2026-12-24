@@ -17,12 +17,12 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 | Open Settings | `⌘,` | `Ctrl+,` | `OpenSettings` | Opens the Settings workspace (Providers, MCP, Appearance, Presets, Keybindings, Usage & Cost, Data) |
 | Toggle Sidebar | `⌘B` | `Ctrl+B` | `ToggleSidebar` | Shows or collapses the left conversation sidebar |
 | Toggle Inspector | `⌘I` | `Ctrl+I` | `ToggleInspector` | Shows or hides the right Inspector (parameters, usage, MCP, branch map) |
-| Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel |
+| Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message and its attachments into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel. Any unsent draft is set aside and comes back after you cancel or send |
 | Toggle theme | `⌘⇧T` | `Ctrl+Shift+T` | `ToggleTheme` | Toggles between Dark and Light color themes |
 | Toggle performance chip | `⌘⇧P` | `Ctrl+Shift+P` | `TogglePerfChip` | Shows or hides the live RSS & FPS indicator in the title bar |
 | Dismiss overlay / cancel edit | `Esc` | `Esc` | `DismissOverlay` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels active Edit & Branch mode |
 
-> **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data & Portability** (`⌘,` / `Ctrl+,`). Individual named themes can also be switched from the Command Palette (`⌘K` / `Ctrl+K`) or **Settings → Appearance**.
+> **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data & Portability** (`⌘,` / `Ctrl+,`). An existing file is never replaced: if the name is taken, the export is saved as `name (2).md`. Individual named themes can also be switched from the Command Palette (`⌘K` / `Ctrl+K`) or **Settings → Appearance**.
 
 ### macOS menu bar
 
@@ -70,7 +70,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Rust & Systems Engineer | `⌘2` | `Ctrl+2` | Anthropic `claude-sonnet-5-5`, temperature `0.2`, reasoning `medium` |
 | Code Reviewer | `⌘3` | `Ctrl+3` | OpenAI `gpt-6.2-sol`, temperature `0.1` |
 | Concise Technical Writer | `⌘4` | `Ctrl+4` | Active model, temperature `0.4` |
-| Local Private | `⌘5` | `Ctrl+5` | Ollama `qwen4:35b-a3b`, temperature `0.5` (100% offline) |
+| Local Private | `⌘5` | `Ctrl+5` | Ollama `qwen4:35b-a3b`, temperature `0.5` (local model; web search, `@url`, and MCP servers can still go online) |
 | Custom Presets | `⌘6`–`⌘9` | `Ctrl+6`–`Ctrl+9` | User-defined presets with `hotkey_slot` `6`–`9` |
 
 ---
@@ -84,7 +84,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
 | Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |
 
-**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds.
+**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it.
 
 ---
 

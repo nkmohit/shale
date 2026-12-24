@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use shale_core::{
-    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, ModelPricing, NotificationLevel,
-    ProviderConfig, ProviderId, ProviderKind, builtin_model_catalog,
+    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, ModelPricing, NotificationLevel, ProviderId,
+    ProviderKind, builtin_model_catalog, scheduled_model_pricing_at,
 };
-use shale_providers::{discover_local_runtimes, discover_local_runtimes_at, is_zero_cost_provider};
+use shale_providers::{discover_local_runtimes, discover_local_runtimes_at};
 
 use super::providers::resolve_env_api_key;
 use super::scheduler::BackgroundTaskCancel;
@@ -147,32 +148,50 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
     );
 }
 
+/// Brings rates from a cached listing up to date for a request made at `at`.
+///
+/// Listings keep the rates of the moment they were loaded, so an announced price change
+/// that has since taken effect replaces them. OpenRouter is exempt because its listing
+/// carries live prices of its own, and local models are always free.
+fn listed_rates_at(
+    listed: ModelPricing,
+    provider: ProviderKind,
+    model_id: &str,
+    at: DateTime<Utc>,
+) -> ModelPricing {
+    if provider.is_local() || provider == ProviderKind::OpenRouter {
+        return listed;
+    }
+    scheduled_model_pricing_at(model_id, at).unwrap_or(listed)
+}
+
 impl EngineState {
-    /// Returns the known price of `model_id` on the endpoint `config`: zero for
-    /// local runtimes, otherwise the price in the synced model catalog.
+    /// Rates for a request starting now, from the cached model listings.
     pub(super) fn cached_pricing(
         &self,
-        config: &ProviderConfig,
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: &str,
     ) -> Option<ModelPricing> {
-        // Checked before the catalog, which is empty until the first refresh and
-        // never lists model ids that were typed by hand.
-        if is_zero_cost_provider(config) {
-            return Some(ModelPricing::free());
-        }
-        if let Some(pricing) = self.model_catalog_by_provider.lock().ok().and_then(|map| {
-            map.get(&config.id)?
-                .iter()
-                .find(|m| m.id == model_id)
-                .and_then(|m| m.pricing)
-        }) {
+        let listed = self.listed_pricing(provider_id, provider, model_id)?;
+        Some(listed_rates_at(listed, provider, model_id, Utc::now()))
+    }
+
+    fn listed_pricing(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<ModelPricing> {
+        if let Some(pid) = provider_id
+            && let Some(pricing) = self.model_catalog_by_provider.lock().ok().and_then(|map| {
+                map.get(&pid)?
+                    .iter()
+                    .find(|m| m.id == model_id)
+                    .and_then(|m| m.pricing)
+            })
+        {
             return Some(pricing);
-        }
-        if provider == ProviderKind::OpenAiCompatible {
-            // The per-kind catalog mixes unrelated servers here, so a local model
-            // listed there as free may share its id with a paid one on `config`.
-            return None;
         }
         self.model_catalog.lock().ok().and_then(|map| {
             map.get(&provider)?
@@ -254,6 +273,37 @@ impl EngineState {
             .and_then(|map| find_window(map.get(&provider)?))
     }
 
+    /// Whether the catalog says `model_id` accepts tools, or `None` when the
+    /// model is not listed.
+    pub(super) fn cached_supports_tools(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<bool> {
+        let find_flag = |models: &[ModelInfo]| -> Option<bool> {
+            let bare = model_id.rsplit_once('/').map_or(model_id, |(_, tail)| tail);
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .or_else(|| models.iter().find(|m| m.id == bare))
+                .map(|m| m.supports_tools)
+        };
+        if let Some(pid) = provider_id
+            && let Some(flag) = self
+                .model_catalog_by_provider
+                .lock()
+                .ok()
+                .and_then(|map| find_flag(map.get(&pid)?))
+        {
+            return Some(flag);
+        }
+        self.model_catalog
+            .lock()
+            .ok()
+            .and_then(|map| find_flag(map.get(&provider)?))
+    }
+
     pub(super) async fn emit_providers_updated(self: &Arc<Self>) {
         let gen_before = self
             .provider_cache
@@ -307,5 +357,32 @@ impl EngineState {
                 tracing::error!(error = %err, "blocking task panicked while loading providers");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, TimeZone, Utc};
+    use shale_core::{ModelPricing, ProviderKind};
+
+    use super::listed_rates_at;
+
+    #[test]
+    fn listing_loaded_before_a_price_change_does_not_keep_the_old_rates() {
+        let listed = ModelPricing::with_cached(0.75, 3.75, 0.075);
+        let regular = ModelPricing::with_cached(1.50, 7.50, 0.15);
+        let change = Utc
+            .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+            .single()
+            .expect("valid UTC date");
+        let rates = |provider, at| listed_rates_at(listed, provider, "gemini-3.8-flash", at);
+
+        assert_eq!(
+            rates(ProviderKind::Google, change - Duration::seconds(1)),
+            listed
+        );
+        assert_eq!(rates(ProviderKind::Google, change), regular);
+        // OpenRouter publishes its own prices.
+        assert_eq!(rates(ProviderKind::OpenRouter, change), listed);
     }
 }

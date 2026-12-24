@@ -734,6 +734,7 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
 
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt,
             response: col0_text,

@@ -90,6 +90,9 @@ pub struct CiRunConfig {
     /// Maximum startup timeout in ms waiting for `SHALE_BENCH_READY_FILE`. Default: `15,000`.
     #[serde(default = "default_app_startup_timeout_ms")]
     pub app_startup_timeout_ms: u64,
+    /// Directory for the per-launch Gate 9 app logs. Default: `None` (logs are not kept).
+    #[serde(default)]
+    pub app_log_dir: Option<PathBuf>,
     pub budgets: CiBudgets,
     pub desktop_budgets: DesktopBudgets,
 }
@@ -141,6 +144,7 @@ impl Default for CiRunConfig {
             app_settle_ms: default_app_settle_ms(),
             app_idle_cpu_ms: default_app_idle_cpu_ms(),
             app_startup_timeout_ms: default_app_startup_timeout_ms(),
+            app_log_dir: None,
             budgets: CiBudgets::default(),
             desktop_budgets: DesktopBudgets::default(),
         }
@@ -199,8 +203,27 @@ impl CiSuiteReport {
     }
 }
 
+/// Fails unless a panicking blocking task surfaces as a `JoinError`.
+///
+/// `cargo test` always unwinds, so this runs in the benchmark binary instead: CI
+/// builds it with the same release profile as the desktop app. With
+/// `panic = "abort"` this ends the whole process.
+async fn ensure_task_panics_are_recoverable() -> Result<()> {
+    // `resume_unwind` skips the panic hook, which keeps CI logs free of a scary message.
+    let outcome = tokio::task::spawn_blocking(|| {
+        std::panic::resume_unwind(Box::new("panic recovery probe"));
+    })
+    .await;
+    anyhow::ensure!(
+        outcome.is_err_and(|err| err.is_panic()),
+        "a panicking task was not reported as a recoverable JoinError"
+    );
+    Ok(())
+}
+
 /// Executes all deterministic CI performance gates and returns a [`CiSuiteReport`].
 pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
+    ensure_task_panics_are_recoverable().await?;
     let hardware = HardwareInfo::detect();
     let mut gates = Vec::with_capacity(13);
 
@@ -939,6 +962,13 @@ pub(crate) fn resolve_release_binary_path(explicit: Option<&Path>) -> Option<Pat
 // Publication-Grade Markdown (`BENCHMARKS.md`) & CSV Formatters
 // ============================================================================
 
+/// Keeps multi-line gate notes (such as app output) inside one Markdown table cell.
+fn markdown_table_cell(text: &str) -> String {
+    text.replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\r', '\n'], "<br>")
+}
+
 const GATE_COLD_START_ID: &str = "gate9a_cold_start_first_frame";
 const GATE_IDLE_RSS_ID: &str = "gate9b_idle_rss";
 const GATE_IDLE_CPU_ID: &str = "gate9c_idle_cpu";
@@ -1385,7 +1415,15 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         let _ = writeln!(
             md,
             "| **{}** | {} | `{}` | {} | {} | {} | {} | **{}** | {} |",
-            g.title, g.workload, g.budget_label, p50, p95, p99, max, g.status, g.notes
+            g.title,
+            g.workload,
+            g.budget_label,
+            p50,
+            p95,
+            p99,
+            max,
+            g.status,
+            markdown_table_cell(&g.notes)
         );
     }
 
@@ -1572,8 +1610,9 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
 
     md.push_str("### Reproducing Benchmarks Locally\n\n");
     md.push_str("```bash\n");
-    md.push_str("# 1. Run all deterministic headless CI performance gates\n");
-    md.push_str("cargo run --release -p shale-bench -- ci --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget\n\n");
+    md.push_str("# 1. Run all 13 CI performance gates (gates 9a-9c launch the release app and need a display)\n");
+    md.push_str("cargo build --release -p shale-app\n");
+    md.push_str("cargo run --release -p shale-bench -- ci --app-gates --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget\n\n");
     md.push_str("# 2. Generate identical 1k / 10k / 100k SQLite, JSON, and ChatGPT archives\n");
     md.push_str(
         "cargo run --release -p shale-bench -- seed --preset all --out-dir ./bench-corpus\n\n",
@@ -1647,6 +1686,14 @@ pub fn format_ci_csv(report: &CiSuiteReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_table_cell_keeps_multi_line_app_output_in_one_row() {
+        assert_eq!(
+            markdown_table_cell("run 1 exited:\npanic | here\r\nend"),
+            "run 1 exited:<br>panic \\| here<br>end"
+        );
+    }
 
     #[test]
     fn release_binary_candidates_append_exe_suffix_on_windows() {
