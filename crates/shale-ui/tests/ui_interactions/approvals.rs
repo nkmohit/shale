@@ -236,17 +236,14 @@ fn composer_mcp_toggle_and_window_never_approves_a_requested_call(cx: &mut TestA
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(view.read(cx).state().mcp_enabled_in_composer);
         assert!(view.read(cx).state().connected_mcp_tool_count() > 0);
 
-        // Toggle MCP tools OFF -> disables active servers and emits SaveMcpServer(enabled=false)
+        // Toggle MCP tools OFF -> disables active servers and emits SetMcpServersPaused
         window.click("composer-mcp-toggle", cx);
-        assert!(!view.read(cx).state().mcp_enabled_in_composer);
         assert_eq!(view.read(cx).state().connected_mcp_tool_count(), 0);
 
-        // Toggle MCP tools ON -> restores previously enabled servers
+        // Toggle MCP tools ON -> brings back the paused servers
         window.click("composer-mcp-toggle", cx);
-        assert!(view.read(cx).state().mcp_enabled_in_composer);
         assert!(view.read(cx).state().connected_mcp_tool_count() > 0);
 
         // The engine only requests approval for calls that have to ask. A window whose list
@@ -300,11 +297,11 @@ fn composer_mcp_toggle_and_window_never_approves_a_requested_call(cx: &mut TestA
         let cmds = commands.lock().unwrap();
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, AppCommand::SetMcpServerEnabled { enabled: false, .. }))
+                .any(|c| matches!(c, AppCommand::SetMcpServersPaused { paused: true }))
         );
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, AppCommand::SetMcpServerEnabled { enabled: true, .. }))
+                .any(|c| matches!(c, AppCommand::SetMcpServersPaused { paused: false }))
         );
         assert!(
             !cmds

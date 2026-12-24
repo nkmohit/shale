@@ -28,6 +28,7 @@ use super::knowledge::{
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
     handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
+    handle_set_mcp_servers_paused,
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
 use super::providers::{
@@ -652,6 +653,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Mcp, async move {
                 handle_set_mcp_server_enabled(&s, server_id, enabled).await;
+            });
+        }
+        AppCommand::SetMcpServersPaused { paused } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_set_mcp_servers_paused(&s, paused).await;
             });
         }
         AppCommand::DeleteMcpServer { server_id } => {

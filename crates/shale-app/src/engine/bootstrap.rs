@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
-use super::mcp::reconcile_saved_always_allow;
+use super::mcp::{emit_paused_mcp_servers, reconcile_saved_always_allow};
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -360,6 +360,7 @@ pub(super) fn spawn_bootstrap(
                     if mcp_state.shutdown.is_cancelled() {
                         return;
                     }
+                    emit_paused_mcp_servers(&mcp_state).await;
                     mcp_state.emit_mcp_snapshot();
 
                     let connect_state = Arc::clone(&mcp_state);
@@ -652,6 +653,10 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         if s.shutdown.is_cancelled() {
             return;
         }
+        let lane_state = Arc::clone(&s);
+        s.enqueue_lane(LaneKey::Mcp, async move {
+            emit_paused_mcp_servers(&lane_state).await;
+        });
         s.emit_mcp_snapshot();
         s.emit_cost_summary().await;
     });

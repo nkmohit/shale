@@ -568,3 +568,93 @@ async fn failed_external_import_still_settles_added_servers_before_a_retry_429()
 
     handle.shutdown();
 }
+
+/// The MCP button works on what the engine stored, so it gives the same result after a
+/// restart and from a second window, and never starts a server the user switched off.
+#[tokio::test]
+async fn mcp_button_resumes_only_paused_servers_after_restart_and_from_a_second_window() {
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(dir.path().join("mcp.db"), secrets.clone()).unwrap());
+    store
+        .upsert_mcp_server(&simple_stdio_mcp_config("was_on"))
+        .unwrap();
+    store
+        .upsert_mcp_server(&McpServerConfig {
+            enabled: false,
+            ..simple_stdio_mcp_config("user_off")
+        })
+        .unwrap();
+    let spawn = || {
+        ShaleEngine::spawn_on(
+            &tokio::runtime::Handle::current(),
+            store.clone(),
+            secrets.clone(),
+            base_test_config(),
+        )
+    };
+    let enabled_servers = |event: &CoreEvent| match event {
+        CoreEvent::McpServersUpdated { servers, .. } if servers.len() == 2 => Some(
+            servers
+                .iter()
+                .filter(|(config, _)| config.enabled)
+                .map(|(config, _)| config.id.clone())
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+
+    let (handle, mut rx) = spawn();
+    recv_until(&mut rx, Duration::from_secs(5), |event| {
+        (enabled_servers(&event)? == ["was_on"]).then_some(())
+    })
+    .await;
+    handle
+        .send(AppCommand::SetMcpServersPaused { paused: true })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |event| {
+        enabled_servers(&event)?.is_empty().then_some(())
+    })
+    .await;
+    handle.shutdown_and_wait().await;
+
+    // The next start reports the paused server, also to a window that opens later.
+    let (handle, mut rx) = spawn();
+    let paused = |event| match event {
+        CoreEvent::McpPausedServersUpdated { server_ids } => Some(server_ids),
+        _ => None,
+    };
+    let reported = recv_until(&mut rx, Duration::from_secs(5), paused).await;
+    assert_eq!(reported, ["was_on"]);
+    recv_until(&mut rx, Duration::from_secs(5), |event| {
+        enabled_servers(&event)?.is_empty().then_some(())
+    })
+    .await;
+    handle.send(AppCommand::SyncWindowState).unwrap();
+    let reported = recv_until(&mut rx, Duration::from_secs(5), paused).await;
+    assert_eq!(reported, ["was_on"]);
+
+    // Both windows still show "off" and press the button.
+    for _ in 0..2 {
+        handle
+            .send(AppCommand::SetMcpServersPaused { paused: false })
+            .unwrap();
+    }
+    recv_until(&mut rx, Duration::from_secs(10), |event| {
+        let enabled = enabled_servers(&event)?;
+        assert!(!enabled.contains(&"user_off".to_owned()));
+        match event {
+            CoreEvent::McpServersUpdated { servers, .. } => servers
+                .iter()
+                .any(|(config, status)| {
+                    config.id == "was_on" && matches!(status, McpServerStatus::Connected { .. })
+                })
+                .then_some(()),
+            _ => None,
+        }
+    })
+    .await;
+    assert!(!store.get_mcp_server("user_off").unwrap().enabled);
+    assert!(store.paused_mcp_servers().unwrap().is_empty());
+    handle.shutdown_and_wait().await;
+}

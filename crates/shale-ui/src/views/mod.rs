@@ -57,9 +57,10 @@ use crate::actions::{
     ZoomOut, ZoomReset,
 };
 use crate::state::{
-    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
-    McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, PendingSend,
-    ProviderPreset, SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
+    AppMode, CommandCallback, ComposerMcpStatus, FrameTimingTracker, InChatFindField,
+    InChatFindMatch, McpBlankValue, McpSecretsForm, MentionEntry, ModelPickerOption,
+    ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab, ShaleUiState,
+    SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -3256,45 +3257,35 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Toggles MCP tools on/off for outgoing turns using secret-isolated [`AppCommand::SetMcpServerEnabled`].
-    pub(crate) fn toggle_composer_mcp(&mut self, cx: &mut Context<Self>) {
-        let next_enabled = !self.state.mcp_enabled_in_composer;
-        self.state.mcp_enabled_in_composer = next_enabled;
-
-        if !next_enabled {
-            self.state.mcp_previously_enabled_servers.clear();
-            let mut to_toggle = Vec::new();
-            for (cfg, _) in &mut self.state.mcp_servers {
-                if cfg.enabled {
-                    self.state
-                        .mcp_previously_enabled_servers
-                        .insert(cfg.id.clone());
-                    cfg.enabled = false;
-                    to_toggle.push(cfg.id.clone());
-                }
+    /// Pauses all enabled MCP servers, or brings back those that were paused.
+    ///
+    /// With nothing to bring back it opens the list of servers: enabling one is the
+    /// user's decision, because a local server runs as a program with their rights.
+    pub(crate) fn toggle_composer_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paused = match self.state.composer_mcp_status() {
+            ComposerMcpStatus::On { .. } => true,
+            ComposerMcpStatus::Paused { .. } => false,
+            ComposerMcpStatus::NoneEnabled => {
+                self.state.settings_tab = SettingsTab::Mcp;
+                self.set_mode(AppMode::Settings, window, cx);
+                return;
             }
-            for server_id in to_toggle {
-                self.emit_command(AppCommand::SetMcpServerEnabled {
-                    server_id,
-                    enabled: false,
-                });
+        };
+        // Show the expected result now. The engine reports the real one.
+        if paused {
+            self.state.mcp_paused_servers.clear();
+            for (config, _) in &mut self.state.mcp_servers {
+                if std::mem::take(&mut config.enabled) {
+                    self.state.mcp_paused_servers.push(config.id.clone());
+                }
             }
         } else {
-            let restore_all = self.state.mcp_previously_enabled_servers.is_empty();
-            let mut to_toggle = Vec::new();
-            for (cfg, _) in &mut self.state.mcp_servers {
-                if restore_all || self.state.mcp_previously_enabled_servers.contains(&cfg.id) {
-                    cfg.enabled = true;
-                    to_toggle.push(cfg.id.clone());
-                }
-            }
-            for server_id in to_toggle {
-                self.emit_command(AppCommand::SetMcpServerEnabled {
-                    server_id,
-                    enabled: true,
-                });
+            let resumed = std::mem::take(&mut self.state.mcp_paused_servers);
+            for (config, _) in &mut self.state.mcp_servers {
+                config.enabled |= resumed.contains(&config.id);
             }
         }
+        self.emit_command(AppCommand::SetMcpServersPaused { paused });
         cx.notify();
     }
 

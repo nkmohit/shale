@@ -1471,3 +1471,87 @@ fn settings_mcp_rename_without_a_value_never_deletes_the_saved_secret(cx: &mut T
     })
     .unwrap();
 }
+
+/// The label is what the tooltip and a screen reader say, so it has to match what the
+/// next press does, whatever this window has seen before.
+#[gpui_kit::test]
+fn composer_mcp_button_follows_the_servers_and_never_enables_others(cx: &mut TestAppContext) {
+    // As after a restart: every server is off and this window has paused none.
+    let mut state = demo_showcase_state();
+    for (config, _) in &mut state.mcp_servers {
+        config.enabled = false;
+    }
+    let (handle, view, commands) = mount_window(cx, state);
+    let paused_commands = || -> Vec<bool> {
+        let commands = commands.lock().unwrap();
+        let paused = commands.iter().filter_map(|command| match command {
+            AppCommand::SetMcpServersPaused { paused } => Some(*paused),
+            AppCommand::SetMcpServerEnabled { .. } => panic!("servers are switched as one"),
+            _ => None,
+        });
+        paused.collect()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let label = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            window.render_frame(cx);
+            let button = window.find("composer-mcp-toggle");
+            assert_eq!(button.role(), Some(gpui_kit::Role::Button));
+            button.label().unwrap().to_owned()
+        };
+        let enabled = |cx: &gpui_kit::App| -> Vec<String> {
+            let servers = &view.read(cx).state().mcp_servers;
+            let enabled = servers.iter().filter(|(config, _)| config.enabled);
+            enabled.map(|(config, _)| config.id.clone()).collect()
+        };
+
+        // Nothing to bring back: open the list, enable nothing.
+        assert_eq!(
+            label(window, cx),
+            "MCP is off: no server is enabled. Press to open the list of servers."
+        );
+        window.click("composer-mcp-toggle", cx);
+        assert!(view.read(cx).state().mode == shale_ui::AppMode::Settings);
+        assert!(view.read(cx).state().settings_tab == shale_ui::SettingsTab::Mcp);
+        assert!(enabled(cx).is_empty());
+        assert!(paused_commands().is_empty());
+
+        // The engine reports what an earlier run or another window paused. One of those
+        // servers no longer exists.
+        view.update(cx, |v, cx| {
+            v.set_mode(shale_ui::AppMode::Chat, window, cx);
+            let server_ids = vec!["github".into(), "deleted".into()];
+            let event = CoreEvent::McpPausedServersUpdated { server_ids };
+            v.apply_core_event(event, window, cx);
+        });
+        assert_eq!(
+            label(window, cx),
+            "MCP is off. Press to turn on 1 server that this button turned off."
+        );
+        window.click("composer-mcp-toggle", cx);
+        assert_eq!(enabled(cx), ["github"]);
+        assert_eq!(paused_commands(), [false]);
+        assert_eq!(
+            label(window, cx),
+            "MCP is on: 12 tools from 1 server. Press to turn off."
+        );
+
+        window.click("composer-mcp-toggle", cx);
+        assert!(enabled(cx).is_empty());
+        assert_eq!(paused_commands(), [false, true]);
+
+        // Another window switches a different server on by hand.
+        view.update(cx, |v, cx| {
+            let mut servers = v.state().mcp_servers.clone();
+            servers[0].0.enabled = true;
+            let tools = v.state().mcp_tools.clone();
+            let event = CoreEvent::McpServersUpdated { servers, tools };
+            v.apply_core_event(event, window, cx);
+        });
+        assert_eq!(
+            label(window, cx),
+            "MCP is on: 7 tools from 1 server. Press to turn off."
+        );
+    })
+    .unwrap();
+}

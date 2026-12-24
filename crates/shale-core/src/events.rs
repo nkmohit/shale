@@ -826,6 +826,11 @@ pub enum AppCommand {
     SaveMcpServer { config: McpServerConfig },
     /// Toggles an MCP server's enabled state without round-tripping credentials.
     SetMcpServerEnabled { server_id: String, enabled: bool },
+    /// Pauses every enabled MCP server, or brings back exactly the paused ones.
+    ///
+    /// The engine stores which servers it paused, so this works after a restart and
+    /// from any window. It never enables a server that the user switched off.
+    SetMcpServersPaused { paused: bool },
     /// Removes an MCP server definition.
     DeleteMcpServer { server_id: String },
     /// Parses and imports a Zed theme JSON document.
@@ -975,6 +980,8 @@ pub enum CoreEvent {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
     },
+    /// Ids of the MCP servers that [`AppCommand::SetMcpServersPaused`] would bring back.
+    McpPausedServersUpdated { server_ids: Vec<String> },
     /// Full-text search hits returned along with server-side query latency,
     /// scoped to the originating window and request sequence.
     SearchResults {
