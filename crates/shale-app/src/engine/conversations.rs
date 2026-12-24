@@ -558,7 +558,10 @@ pub(super) async fn handle_reveal_message(
 }
 
 /// Re-reads a conversation header after a storage change and hands it to the cache and the UI.
-async fn emit_stored_conversation(state: &Arc<EngineState>, conversation_id: ConversationId) {
+pub(super) async fn emit_stored_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+) {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || store.get_conversation(conversation_id)).await {
         Ok(Ok(conversation)) => {
