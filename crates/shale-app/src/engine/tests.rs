@@ -1227,7 +1227,7 @@ async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_bac
         let mut save = std::pin::pin!(handle_save_preferences(&state, from_ui));
         tokio::select! {
             biased;
-            () = &mut save => unreachable!("the write lock is held"),
+            _ = &mut save => unreachable!("the write lock is held"),
             () = std::future::ready(()) => {}
         }
         let _ = bound_tx.send(());
