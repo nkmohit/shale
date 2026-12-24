@@ -681,3 +681,95 @@ async fn a_late_column_does_not_bring_a_deleted_prompt_back() {
     assert_eq!(after.len(), 2, "only the seeded messages are left");
     h.handle.shutdown();
 }
+
+/// Another spelling of 127.0.0.1. It is not plainly local, so it counts as hosted.
+fn hosted_card(server: &RecordingServer) -> shale_core::ProviderConfig {
+    let mut card = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    card.display_name = "Hosted".into();
+    card.base_url = server.base_url.replace("127.0.0.1", "2130706433");
+    assert_eq!(card.endpoint_class(), shale_core::EndpointClass::Hosted);
+    card
+}
+
+/// A retry sends the messages of the chat again, so it follows what the chat promises now.
+#[tokio::test]
+async fn retry_respects_a_chat_that_was_marked_local_after_the_run() {
+    let server = RecordingServer::spawn().await;
+    let mut h = Harness::new(server.base_url.clone()).await;
+    let card = hosted_card(&server);
+    h.store.upsert_provider_config(&card).unwrap();
+    let hosted_target = ArenaTarget {
+        provider_id: Some(card.id),
+        ..target("model-a")
+    };
+    let mut conversation = Conversation::new("Hosted so far");
+    let conversation_id = conversation.id;
+    let binding = shale_core::ModelBinding {
+        provider_id: Some(card.id),
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "model-a".into(),
+        endpoint: Some(shale_core::EndpointClass::Hosted),
+        scanned_url: None,
+        chosen_by_user: true,
+    };
+    conversation.model_binding = Some(binding.clone());
+    conversation.model_params = Some(ModelParams::default());
+    let mut tree = ConversationTree::new(conversation);
+    let leaf_id = tree
+        .insert_message(Message::user(conversation_id, None, "secret"))
+        .unwrap();
+    h.store.save_tree(&tree).unwrap();
+    // The engine read the cards before this one was added.
+    h.handle
+        .send(AppCommand::SaveProviderConfig {
+            config: card.clone(),
+        })
+        .unwrap();
+    h.handle
+        .send(AppCommand::RunArenaFromConversation {
+            conversation_id,
+            leaf_id,
+            prompt: "follow-up".into(),
+            targets: vec![hosted_target.clone()],
+            use_knowledge: false,
+        })
+        .unwrap();
+    let session_id = h.started().await;
+    h.finished(&[0]).await;
+    assert_eq!(server.requests().len(), 1);
+
+    h.handle
+        .send(AppCommand::SetConversationSelection {
+            conversation_id,
+            preset_id: Some(shale_core::LOCAL_PRIVATE_PRESET_ID),
+            model: binding,
+            params: ModelParams {
+                local_only: true,
+                ..ModelParams::default()
+            },
+        })
+        .unwrap();
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::ConversationUpdated { conversation }
+            if conversation.model_params.as_ref().is_some_and(|p| p.local_only))
+        .then_some(())
+    })
+    .await;
+    h.handle
+        .send(AppCommand::RetryArenaColumn {
+            session_id,
+            column_index: 0,
+            target: hosted_target,
+        })
+        .unwrap();
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, .. } if title == "Choose a Provider" => Some(()),
+        CoreEvent::ArenaColumnRestarted { .. } => panic!("the private chat was sent"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(server.requests().len(), 1);
+    let kept = h.store.load_arena_session(session_id).unwrap();
+    assert_eq!(kept.columns[0].content, "answer from model-a");
+    h.handle.shutdown();
+}
