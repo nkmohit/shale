@@ -44,10 +44,9 @@ use super::knowledge::{
 };
 use super::local_runtime::handle_unload_local_models;
 use super::mcp::{
-    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_respond_to_elicitation,
-    dispatch_revoke_server_always_allow, dispatch_set_tool_always_allow,
-    dispatch_sign_in_mcp_server, handle_delete_mcp_server, handle_save_mcp_server,
-    handle_set_mcp_oauth_client_id, handle_set_mcp_server_enabled, handle_sign_out_mcp_server,
+    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
+    handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
+    handle_set_mcp_servers_paused,
 };
 use super::mcp_context::{
     handle_complete_mcp_argument, handle_get_mcp_prompt, handle_read_mcp_resource,
@@ -1054,6 +1053,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Mcp, async move {
                 handle_set_mcp_server_enabled(&s, server_id, enabled).await;
+            });
+        }
+        AppCommand::SetMcpServersPaused { paused } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_set_mcp_servers_paused(&s, paused).await;
             });
         }
         AppCommand::DeleteMcpServer { server_id } => {

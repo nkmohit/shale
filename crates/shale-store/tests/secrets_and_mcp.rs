@@ -722,3 +722,99 @@ fn import_mcp_server_never_replaces_or_inherits_secrets() {
     );
     assert_eq!(store.get_mcp_server("github").unwrap(), original);
 }
+
+fn mcp_server(id: &str, enabled: bool) -> McpServerConfig {
+    McpServerConfig {
+        id: id.into(),
+        name: id.into(),
+        transport: McpTransport::Stdio {
+            command: "mcp".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        enabled,
+        tool_timeout_secs: None,
+    }
+}
+
+fn enabled_mcp_servers(store: &Store) -> Vec<String> {
+    let servers = store.list_mcp_servers().unwrap();
+    let enabled = servers.into_iter().filter(|server| server.enabled);
+    enabled.map(|server| server.id).collect()
+}
+
+#[test]
+fn resuming_mcp_after_a_restart_leaves_servers_off_that_the_user_switched_off() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("paused.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Store::open(&path, secrets.clone()).unwrap();
+
+    // With no server on there is nothing to pause, and so nothing to bring back.
+    store
+        .upsert_mcp_server(&mcp_server("user-off", false))
+        .unwrap();
+    assert!(store.pause_mcp_servers().unwrap().is_empty());
+    assert!(store.resume_mcp_servers().unwrap().is_empty());
+    assert!(enabled_mcp_servers(&store).is_empty());
+
+    store.upsert_mcp_server(&mcp_server("a", true)).unwrap();
+    store.upsert_mcp_server(&mcp_server("b", true)).unwrap();
+    assert_eq!(store.pause_mcp_servers().unwrap(), ["a", "b"]);
+    assert!(enabled_mcp_servers(&store).is_empty());
+    // A second window that pauses as well must not empty the list.
+    assert!(store.pause_mcp_servers().unwrap().is_empty());
+    drop(store);
+
+    let store = Store::open(&path, secrets).unwrap();
+    assert_eq!(store.paused_mcp_servers().unwrap(), ["a", "b"]);
+    assert_eq!(store.resume_mcp_servers().unwrap(), ["a", "b"]);
+    assert_eq!(enabled_mcp_servers(&store), ["a", "b"]);
+    assert!(store.resume_mcp_servers().unwrap().is_empty());
+}
+
+#[test]
+fn pausing_again_after_an_import_keeps_the_servers_paused_before() {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    for id in ["a", "b", "switched"] {
+        store.upsert_mcp_server(&mcp_server(id, true)).unwrap();
+    }
+    store.pause_mcp_servers().unwrap();
+
+    // Both count as on for the button, which therefore pauses once more.
+    store
+        .upsert_mcp_server(&mcp_server("imported", true))
+        .unwrap();
+    store.set_mcp_server_enabled("switched", true).unwrap();
+    let mut paused_now = store.pause_mcp_servers().unwrap();
+    paused_now.sort_unstable();
+    assert_eq!(paused_now, ["imported", "switched"]);
+
+    let mut resumed = store.resume_mcp_servers().unwrap();
+    resumed.sort_unstable();
+    assert_eq!(resumed, ["a", "b", "imported", "switched"]);
+}
+
+#[test]
+fn a_paused_mcp_server_that_the_user_changes_is_not_resumed() {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    for id in ["kept", "switched", "edited", "deleted"] {
+        store.upsert_mcp_server(&mcp_server(id, true)).unwrap();
+    }
+    store.pause_mcp_servers().unwrap();
+
+    store.set_mcp_server_enabled("switched", true).unwrap();
+    store.set_mcp_server_enabled("switched", false).unwrap();
+    store
+        .upsert_mcp_server(&mcp_server("edited", false))
+        .unwrap();
+    store.delete_mcp_server("deleted").unwrap();
+    // A new server under the id of the deleted one is a different server.
+    store
+        .upsert_mcp_server(&mcp_server("deleted", false))
+        .unwrap();
+
+    assert_eq!(store.paused_mcp_servers().unwrap(), ["kept"]);
+    assert_eq!(store.resume_mcp_servers().unwrap(), ["kept"]);
+    assert_eq!(enabled_mcp_servers(&store), ["kept"]);
+}

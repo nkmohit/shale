@@ -869,6 +869,39 @@ impl AppMode {
     }
 }
 
+/// What the MCP button in the composer shows and does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerMcpStatus {
+    /// At least one server is enabled. The button pauses all enabled servers.
+    On { servers: usize },
+    /// Every server is off and the button brings back the ones that it paused.
+    Paused { servers: usize },
+    /// Every server is off and the button has none to bring back, so it opens the list.
+    NoneEnabled,
+}
+
+impl ComposerMcpStatus {
+    /// Tooltip and screen reader name: the state, then what pressing the button does.
+    #[must_use]
+    pub fn label(self, tool_count: usize) -> String {
+        let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+        match self {
+            Self::On { servers } => format!(
+                "MCP is on: {} from {}. Press to turn off.",
+                count(tool_count, "tool"),
+                count(servers, "server")
+            ),
+            Self::Paused { servers } => format!(
+                "MCP is off. Press to turn on {} that this button turned off.",
+                count(servers, "server")
+            ),
+            Self::NoneEnabled => {
+                "MCP is off: no server is enabled. Press to open the list of servers.".into()
+            }
+        }
+    }
+}
+
 /// Sub-navigation pages inside the Settings workspace mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
@@ -2722,10 +2755,9 @@ pub struct ShaleUiState {
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_catalog: McpCatalog,
     pub pending_mcp_requests: Vec<PendingMcpRequest>,
-    /// OAuth sign-in state of remote MCP servers.
-    pub mcp_auth: Vec<McpServerAuth>,
-    pub mcp_enabled_in_composer: bool,
-    pub mcp_previously_enabled_servers: HashSet<String>,
+    /// Servers that the engine paused for the MCP button in the composer, as it last
+    /// reported them. Use [`Self::composer_mcp_status`] to read the button's state.
+    pub mcp_paused_servers: Vec<String>,
     /// Tools shown as always allowed. For display only: this copy can be out of
     /// date, so the engine alone decides whether a call may run without asking.
     pub always_allow_tools: HashSet<String>,
@@ -3024,9 +3056,7 @@ impl Default for ShaleUiState {
             mcp_tools: Vec::new(),
             mcp_catalog: McpCatalog::default(),
             pending_mcp_requests: Vec::new(),
-            mcp_auth: Vec::new(),
-            mcp_enabled_in_composer: true,
-            mcp_previously_enabled_servers: HashSet::new(),
+            mcp_paused_servers: Vec::new(),
             always_allow_tools: HashSet::new(),
             unsaved_always_allow_revocations: HashSet::new(),
             expanded_mcp_permissions: HashSet::new(),
@@ -4410,27 +4440,26 @@ impl ShaleUiState {
         self.presets.iter().find(|p| p.id == id)
     }
 
-    /// The active preset as commands name it. Until the stored presets arrive, the ones shown
-    /// are only the built-in list.
+    /// State of the MCP button in the composer, derived from the servers so that it is
+    /// right after a restart and in every window.
     #[must_use]
-    pub fn active_preset_for_command(&self) -> ActivePreset {
-        if !self.presets_hydrated {
-            return ActivePreset::Unknown;
+    pub fn composer_mcp_status(&self) -> ComposerMcpStatus {
+        let servers = self.mcp_servers.iter().map(|(config, _)| config);
+        let enabled = servers.clone().filter(|config| config.enabled).count();
+        if enabled > 0 {
+            return ComposerMcpStatus::On { servers: enabled };
         }
-        self.active_preset_id
-            .map_or(ActivePreset::None, ActivePreset::Id)
+        let paused = servers
+            .filter(|config| self.mcp_paused_servers.contains(&config.id))
+            .count();
+        if paused > 0 {
+            ComposerMcpStatus::Paused { servers: paused }
+        } else {
+            ComposerMcpStatus::NoneEnabled
+        }
     }
 
-    /// Whether the active preset is local only, so speech and message text must
-    /// not go to a hosted audio service.
-    #[must_use]
-    pub fn local_network_only(&self) -> bool {
-        self.active_preset()
-            .is_some_and(AssistantPreset::is_local_only)
-    }
-
-    /// Counts the tools that a message sent now can use: those of enabled and connected MCP
-    /// servers that the active preset allows.
+    /// Counts total tools exposed across enabled and connected MCP servers.
     #[must_use]
     pub fn connected_mcp_tool_count(&self) -> usize {
         self.mcp_servers
@@ -5941,6 +5970,9 @@ impl ShaleUiState {
                 self.mcp_tools = tools;
                 // An open edit form may show a server that this changed or removed.
                 effect.sync_secret_store_placeholders = true;
+            }
+            CoreEvent::McpPausedServersUpdated { server_ids } => {
+                self.mcp_paused_servers = server_ids;
             }
             CoreEvent::McpCatalogUpdated { catalog } => {
                 self.mcp_catalog = catalog;
@@ -11160,7 +11192,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         elicitations: Vec::new(),
         mcp_tools,
         context_gauge,
-        mcp_enabled_in_composer: true,
+        mcp_paused_servers: Vec::new(),
         knowledge_folders,
         composer_attachments,
         arena_session,

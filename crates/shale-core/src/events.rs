@@ -1962,6 +1962,11 @@ pub enum AppCommand {
     SaveMcpServer { config: McpServerConfig },
     /// Toggles an MCP server's enabled state without round-tripping credentials.
     SetMcpServerEnabled { server_id: String, enabled: bool },
+    /// Pauses every enabled MCP server, or brings back exactly the paused ones.
+    ///
+    /// The engine stores which servers it paused, so this works after a restart and
+    /// from any window. It never enables a server that the user switched off.
+    SetMcpServersPaused { paused: bool },
     /// Removes an MCP server definition.
     DeleteMcpServer { server_id: String },
     /// Expands a prompt offered by an MCP server, emitting
@@ -2387,6 +2392,8 @@ pub enum CoreEvent {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
     },
+    /// Ids of the MCP servers that [`AppCommand::SetMcpServersPaused`] would bring back.
+    McpPausedServersUpdated { server_ids: Vec<String> },
     /// Prompts and resources offered by connected MCP servers updated.
     McpCatalogUpdated { catalog: McpCatalog },
     /// An MCP prompt or resource is ready for the composer that requested it.

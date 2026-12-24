@@ -18,7 +18,45 @@ use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::checkpoint_store_wal;
 
+use super::settings::{get_setting_tx, set_setting_tx};
 use super::{expect_one, next_sort, parse_json};
+
+/// Setting with the ids (JSON array) of the servers that
+/// [`Store::pause_mcp_servers`] switched off.
+///
+/// Kept apart from the preferences document because windows save that document as a
+/// whole and could write an outdated list back.
+const PAUSED_MCP_SERVERS_SETTING_KEY: &str = "mcp.paused_servers.v1";
+
+fn paused_server_ids(conn: &Connection) -> StoreResult<Vec<String>> {
+    let Some(json) = get_setting_tx(conn, PAUSED_MCP_SERVERS_SETTING_KEY)? else {
+        return Ok(Vec::new());
+    };
+    // An unreadable list must not block switching servers. Without it, no server is
+    // brought back, which is the safe outcome.
+    Ok(serde_json::from_str(&json).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "ignoring an unreadable list of paused MCP servers");
+        Vec::new()
+    }))
+}
+
+fn set_paused_server_ids(conn: &Connection, ids: &[String]) -> StoreResult<()> {
+    set_setting_tx(
+        conn,
+        PAUSED_MCP_SERVERS_SETTING_KEY,
+        &serde_json::to_string(ids)?,
+    )
+}
+
+/// Takes a server off the paused list because the user switched, saved or deleted it.
+fn forget_paused_server(conn: &Connection, id: &str) -> StoreResult<()> {
+    let mut ids = paused_server_ids(conn)?;
+    if ids.iter().any(|paused| paused == id) {
+        ids.retain(|paused| paused != id);
+        set_paused_server_ids(conn, &ids)?;
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // MCP secret handling
@@ -1121,7 +1159,9 @@ impl Store {
                     persisted_timeout
                 ],
             )?;
-            Ok(())
+            // The saved definition may start something else than the paused one, and it
+            // carries its own `enabled` flag.
+            forget_paused_server(tx, &server.id)
         })
     }
 
@@ -1226,15 +1266,75 @@ impl Store {
 
     /// Toggles an MCP server's `enabled` flag without touching or round-tripping
     /// any stored credentials, returning the rehydrated server config.
+    ///
+    /// This is the user's own decision about one server, so
+    /// [`Self::resume_mcp_servers`] no longer touches it.
     pub fn set_mcp_server_enabled(&self, id: &str, enabled: bool) -> StoreResult<McpServerConfig> {
         self.with_conn(|conn| {
-            let n = conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let n = tx.execute(
                 "UPDATE mcp_servers SET enabled = ?2 WHERE id = ?1",
                 params![id, enabled],
             )?;
-            expect_one(n, "mcp server", id)
+            expect_one(n, "mcp server", id)?;
+            forget_paused_server(&tx, id)?;
+            tx.commit()?;
+            Ok(())
         })?;
         self.get_mcp_server(id)
+    }
+
+    /// Ids of the servers that [`Self::resume_mcp_servers`] would switch on.
+    pub fn paused_mcp_servers(&self) -> StoreResult<Vec<String>> {
+        self.with_read_conn(paused_server_ids)
+    }
+
+    /// Switches every enabled MCP server off and remembers them, in one transaction.
+    /// Returns their ids.
+    ///
+    /// Servers that are still paused from an earlier time stay on the list, so pausing
+    /// again, for example after an import or from a second window, forgets none.
+    pub fn pause_mcp_servers(&self) -> StoreResult<Vec<String>> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let enabled = tx
+                .prepare("SELECT id FROM mcp_servers WHERE enabled = 1 ORDER BY sort_order")?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            if enabled.is_empty() {
+                return Ok(enabled);
+            }
+            tx.execute("UPDATE mcp_servers SET enabled = 0 WHERE enabled = 1", [])?;
+            let mut paused = paused_server_ids(&tx)?;
+            paused.retain(|id| !enabled.contains(id));
+            paused.extend_from_slice(&enabled);
+            set_paused_server_ids(&tx, &paused)?;
+            tx.commit()?;
+            Ok(enabled)
+        })
+    }
+
+    /// Switches the servers of the last [`Self::pause_mcp_servers`] on again and
+    /// forgets the list, in one transaction. Returns the ids that were switched on.
+    ///
+    /// Servers that the user switched, saved or deleted since are not on the list.
+    pub fn resume_mcp_servers(&self) -> StoreResult<Vec<String>> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut resumed = Vec::new();
+            for id in paused_server_ids(&tx)? {
+                let changed = tx.execute(
+                    "UPDATE mcp_servers SET enabled = 1 WHERE id = ?1 AND enabled = 0",
+                    params![id],
+                )?;
+                if changed > 0 {
+                    resumed.push(id);
+                }
+            }
+            set_paused_server_ids(&tx, &[])?;
+            tx.commit()?;
+            Ok(resumed)
+        })
     }
 
     /// Deletes an MCP server and its secrets. Returns `false` if absent.
@@ -1254,7 +1354,8 @@ impl Store {
         };
         self.change_mcp_server(id, plan, |tx, _| {
             tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
-            Ok(())
+            // A server added later under the same id must not inherit the entry.
+            forget_paused_server(tx, id)
         })
     }
 }

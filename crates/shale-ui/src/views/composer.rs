@@ -21,7 +21,8 @@ use gpui_kit::{
 use shale_core::{Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8};
 
 use crate::state::{
-    AppMode, MentionEntry, PendingSend, SendMode, ShaleUiState, SlashMenuItem, short_preset_label,
+    ComposerMcpStatus, MentionEntry, PendingSend, SendMode, ShaleUiState, SlashMenuItem,
+    short_preset_label,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
@@ -533,7 +534,9 @@ impl ShaleRootView {
             ),
         };
         let mcp_count = self.state.connected_mcp_tool_count();
-        let mcp_enabled = self.state.mcp_enabled_in_composer;
+        let mcp_status = self.state.composer_mcp_status();
+        let mcp_enabled = matches!(mcp_status, ComposerMcpStatus::On { .. });
+        let mcp_label = mcp_status.label(mcp_count);
         let rag_enabled = self.state.knowledge_rag_enabled;
         let enabled_folder_count = self.state.active_knowledge_folders().count();
         let attachments = &self.state.composer_attachments;
@@ -2210,12 +2213,10 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .id("composer-mcp-toggle")
+                                    .role(gpui_kit::Role::Button)
                                     .test_support()
-                                    .aria_label(if mcp_enabled {
-                                        format!("MCP tools enabled ({mcp_count})")
-                                    } else {
-                                        "MCP tools disabled".into()
-                                    })
+                                    .aria_label(mcp_label.clone())
+                                    .tooltip(text_tooltip(mcp_label))
                                     .track_focus(&mcp_toggle_focus)
                                     .tab_index(0)
                                     .cursor_pointer()
@@ -2238,8 +2239,8 @@ impl ShaleRootView {
                                     .gap(px(5.))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_composer_mcp(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_composer_mcp(window, cx);
                                     }))
                                     .child(Icon::new(IconName::Cpu).xsmall().text_color(
                                         if mcp_enabled {

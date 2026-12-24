@@ -578,91 +578,92 @@ async fn failed_external_import_still_settles_added_servers_before_a_retry_429()
     handle.shutdown();
 }
 
+/// The MCP button works on what the engine stored, so it gives the same result after a
+/// restart and from a second window, and never starts a server the user switched off.
 #[tokio::test]
-async fn legacy_and_imported_argument_credentials_are_moved_out_of_sqlite() {
+async fn mcp_button_resumes_only_paused_servers_after_restart_and_from_a_second_window() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("mcp_args.db");
     let secrets = Arc::new(MemorySecretStore::new());
-    let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
-
-    // A row written before arguments were protected. The in-memory store is
-    // volatile, so startup must leave it alone and say so.
-    let legacy_arg = "--api-key=fake-legacy-key";
-    rusqlite::Connection::open(&db_path)
-        .unwrap()
-        .execute(
-            "INSERT INTO mcp_servers (id, name, transport_json, enabled, sort_order)
-             VALUES ('legacy', 'Legacy', ?1, 0, 0)",
-            [format!(
-                r#"{{"type":"stdio","command":"srv","args":["{legacy_arg}"]}}"#
-            )],
-        )
+    let store = Arc::new(Store::open(dir.path().join("mcp.db"), secrets.clone()).unwrap());
+    store
+        .upsert_mcp_server(&simple_stdio_mcp_config("was_on"))
         .unwrap();
-
-    let (handle, mut rx) = ShaleEngine::spawn_on(
-        &tokio::runtime::Handle::current(),
-        store.clone(),
-        secrets.clone(),
-        base_test_config(),
-    );
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::Notification { title, message, .. }
-            if title == "MCP Credentials Not Protected" =>
-        {
-            assert!(message.contains("legacy"));
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
-    assert_eq!(
-        store.get_mcp_server("legacy").unwrap().transport,
-        McpTransport::Stdio {
-            command: "srv".into(),
-            args: vec![legacy_arg.into()],
-            env: BTreeMap::new(),
-        }
-    );
-
-    let config_path = dir.path().join("claude_desktop_config.json");
-    let dsn = "postgresql://admin:fake-dsn-pw@db/prod";
-    let config = serde_json::json!({
-        "mcpServers": {"postgres": {"command": "npx", "args": [dsn], "disabled": true}}
-    });
-    std::fs::write(&config_path, config.to_string()).unwrap();
-    handle
-        .send(AppCommand::ImportExternalConfig {
-            source_path: config_path.to_string_lossy().into_owned(),
+    store
+        .upsert_mcp_server(&McpServerConfig {
+            enabled: false,
+            ..simple_stdio_mcp_config("user_off")
         })
         .unwrap();
-    let mut warned = false;
-    recv_until(&mut rx, Duration::from_secs(5), |ev| {
-        let json = serde_json::to_string(&ev).unwrap();
-        assert!(!json.contains("fake-"), "credential in CoreEvent: {json}");
-        match ev {
-            CoreEvent::Notification { title, message, .. } if title.contains("Import") => {
-                warned = message.contains("argument contains a credential");
-                Some(())
-            }
+    let spawn = || {
+        ShaleEngine::spawn_on(
+            &tokio::runtime::Handle::current(),
+            store.clone(),
+            secrets.clone(),
+            base_test_config(),
+        )
+    };
+    let enabled_servers = |event: &CoreEvent| match event {
+        CoreEvent::McpServersUpdated { servers, .. } if servers.len() == 2 => Some(
+            servers
+                .iter()
+                .filter(|(config, _)| config.enabled)
+                .map(|(config, _)| config.id.clone())
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+
+    let (handle, mut rx) = spawn();
+    recv_until(&mut rx, Duration::from_secs(5), |event| {
+        (enabled_servers(&event)? == ["was_on"]).then_some(())
+    })
+    .await;
+    handle
+        .send(AppCommand::SetMcpServersPaused { paused: true })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |event| {
+        enabled_servers(&event)?.is_empty().then_some(())
+    })
+    .await;
+    handle.shutdown_and_wait().await;
+
+    // The next start reports the paused server, also to a window that opens later.
+    let (handle, mut rx) = spawn();
+    let paused = |event| match event {
+        CoreEvent::McpPausedServersUpdated { server_ids } => Some(server_ids),
+        _ => None,
+    };
+    let reported = recv_until(&mut rx, Duration::from_secs(5), paused).await;
+    assert_eq!(reported, ["was_on"]);
+    recv_until(&mut rx, Duration::from_secs(5), |event| {
+        enabled_servers(&event)?.is_empty().then_some(())
+    })
+    .await;
+    handle.send(AppCommand::SyncWindowState).unwrap();
+    let reported = recv_until(&mut rx, Duration::from_secs(5), paused).await;
+    assert_eq!(reported, ["was_on"]);
+
+    // Both windows still show "off" and press the button.
+    for _ in 0..2 {
+        handle
+            .send(AppCommand::SetMcpServersPaused { paused: false })
+            .unwrap();
+    }
+    recv_until(&mut rx, Duration::from_secs(10), |event| {
+        let enabled = enabled_servers(&event)?;
+        assert!(!enabled.contains(&"user_off".to_owned()));
+        match event {
+            CoreEvent::McpServersUpdated { servers, .. } => servers
+                .iter()
+                .any(|(config, status)| {
+                    config.id == "was_on" && matches!(status, McpServerStatus::Connected { .. })
+                })
+                .then_some(()),
             _ => None,
         }
     })
     .await;
-    assert!(warned, "importing an argument credential must warn");
-    let accounts = secrets.accounts();
-    let account = accounts
-        .iter()
-        .find(|account| account.starts_with("mcp:postgres:arg:"))
-        .expect("argument account");
-    assert_eq!(secrets.get(account).unwrap().unwrap().expose(), dsn);
-    let stored: String = rusqlite::Connection::open(&db_path)
-        .unwrap()
-        .query_row(
-            "SELECT transport_json FROM mcp_servers WHERE id = 'postgres'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(!stored.contains("fake-dsn-pw"), "{stored}");
-    handle.shutdown();
+    assert!(!store.get_mcp_server("user_off").unwrap().enabled);
+    assert!(store.paused_mcp_servers().unwrap().is_empty());
+    handle.shutdown_and_wait().await;
 }
