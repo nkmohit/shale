@@ -44,7 +44,7 @@ tracing-subscriber.workspace = true
 # Stay on the ashpd line (and runtime feature) that gpui-kit uses, so that no
 # second zbus 5 stack is linked.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
-x11rb = "0.13.2"
+x11rb = "0.14.0"
 
 [build-dependencies]
 embed-resource = "3.0"
