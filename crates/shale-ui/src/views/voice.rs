@@ -371,6 +371,7 @@ impl ShaleRootView {
     }
 
     /// The fields of the Voice card, which are created with the General page.
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     fn voice_inputs(&self) -> &VoiceInputs {
         self.voice_inputs
             .as_ref()

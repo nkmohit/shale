@@ -7,6 +7,7 @@
 //!
 //! Linux and FreeBSD do not use `keyring`. The same contract is tested there
 //! against a fake Secret Service in `oo7_tests` in `src/secrets.rs`.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 #![cfg(all(
     feature = "system-keyring",
     not(any(target_os = "linux", target_os = "freebsd"))

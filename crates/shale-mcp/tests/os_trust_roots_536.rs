@@ -1,6 +1,8 @@
 //! Regression test for issue #536: MCP HTTP clients trust CAs from the platform
 //! certificate store, not only the Mozilla roots compiled into the binary.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};

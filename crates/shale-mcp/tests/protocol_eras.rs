@@ -1,6 +1,8 @@
 //! Era detection and version negotiation against modern (`2026-07-28`),
 //! legacy (`initialize`) and dual-era servers. See issue #474.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::collections::BTreeMap;

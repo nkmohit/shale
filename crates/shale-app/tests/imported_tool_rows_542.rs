@@ -1,6 +1,8 @@
 //! End-to-end tests for Issue #542: tool rows of an imported chat reach the model, and
 //! stay within the same limit as native tool outputs.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

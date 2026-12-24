@@ -1,6 +1,8 @@
 //! Regression tests for issue #543: the child last viewed at each fork must
 //! survive reloading a conversation from SQLite.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};

@@ -4,6 +4,8 @@
 //! with a single test. It counts Rust allocations only: SQLite allocates through C, and its
 //! memory depends on the database, not on how the file is parsed. There are no time limits.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
 use std::sync::Arc;

@@ -1,5 +1,7 @@
 //! Issue #478: MCP prompts and resources through the engine command protocol.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;

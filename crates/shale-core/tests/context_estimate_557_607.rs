@@ -1,5 +1,7 @@
 //! Issues #557 and #607: the context gauge must count what the next request carries.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use serde_json::json;
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, BudgetStatus, ContextBudgetBreakdown,

@@ -2,6 +2,8 @@
 //! that wrote it. SQLite, reloading and forking keep that origin. An export file
 //! does not contain it, and an import never takes it from a file.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use futures::StreamExt;

@@ -2,6 +2,8 @@
 //! `MessageStatus::Error`, and pre-fix unit-variant `status_json` rows must
 //! still load.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use rusqlite::{Connection, params};

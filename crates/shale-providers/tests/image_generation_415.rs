@@ -2,6 +2,8 @@
 //!
 //! Every test runs against a local `axum` server on `127.0.0.1:0`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

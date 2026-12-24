@@ -1,5 +1,7 @@
 //! Startup with databases that are corrupted on purpose (issue 502).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

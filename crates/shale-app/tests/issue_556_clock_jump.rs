@@ -1,6 +1,8 @@
 //! Engine regression test for issue #556: the message the engine persists must
 //! carry the timestamp the in-memory tree assigned, not the raw clock reading.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

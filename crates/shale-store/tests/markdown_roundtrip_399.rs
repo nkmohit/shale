@@ -1,6 +1,8 @@
 //! Markdown export and import round trips for message text that looks like
 //! document structure (#399, #555, #562).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use proptest::prelude::*;

@@ -1,6 +1,8 @@
 //! Regression tests for issue #459: one failing embedding request must not
 //! disable semantic vectors for every file indexed after it.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;

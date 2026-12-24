@@ -4,6 +4,8 @@
 //! assistant round 2 -> tool results 2 -> final assistant answer) and preserve
 //! provider replay metadata (such as Gemini 3 `thoughtSignature`).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -7,6 +7,8 @@
 //! This is a test binary of its own because a counting global allocator would slow
 //! down the timing gates of `shale-bench ci`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;

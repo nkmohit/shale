@@ -5,6 +5,8 @@
 //! - Quick-ask mode skips initial conversation tree load and persisted MCP server connections.
 //! - Early user `SelectConversation` before bootstrap completes is never clobbered by initial tree load.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 

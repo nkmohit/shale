@@ -3,6 +3,8 @@
 //! tracked background tasks that deduplicate/coalesce concurrent requests and
 //! cancel/drain cleanly on shutdown before SQLite WAL checkpointing.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

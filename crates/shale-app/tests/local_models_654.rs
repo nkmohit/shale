@@ -1,6 +1,8 @@
 //! End-to-end engine tests for issue #654: listing, downloading and deleting models on a
 //! local Ollama server, driven by [`AppCommand`]s against a mock server.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -1,6 +1,8 @@
 //! Regression tests for Issue #401: an OS keychain probe that answers after its
 //! timeout must upgrade the session to the keychain instead of being discarded.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};

@@ -1,5 +1,7 @@
 //! Regression test for photo metadata reaching providers and the database (#643).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

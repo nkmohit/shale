@@ -1,6 +1,8 @@
 //! Regression tests for issue #633: the Local Knowledge sources of a reply are saved
 //! with it, compared with the files on disk, and written to exports.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::sync::Arc;
 

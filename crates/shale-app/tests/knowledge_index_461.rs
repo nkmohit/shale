@@ -1,6 +1,8 @@
 //! Regression tests for issue #461: folder toggles and removals must not wait
 //! behind a long index run, which itself reports progress and can be cancelled.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;

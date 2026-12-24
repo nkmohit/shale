@@ -1,6 +1,8 @@
 //! Regression tests for issue #556: sidebar order, previews and branch order must
 //! survive a system clock that moves backwards.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};

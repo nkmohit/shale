@@ -6,6 +6,8 @@
 //!   serve as an honest, automatic fallback whenever semantic embeddings are
 //!   disabled, fail, or use a mismatched model identifier.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

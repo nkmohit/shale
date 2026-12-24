@@ -1,5 +1,7 @@
 //! Regression tests for issue #402: removing a message together with the branch below it.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use chrono::{Duration, Utc};
 use shale_core::{Conversation, ConversationTree, CoreError, Message, MessageId};
 

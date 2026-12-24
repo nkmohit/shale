@@ -1,5 +1,7 @@
 //! Wire tests for `OpenAiAudioClient` against a local mock of the OpenAI audio API.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

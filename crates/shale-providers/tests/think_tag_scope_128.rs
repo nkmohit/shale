@@ -4,6 +4,8 @@
 //! leading `<think>` tag at the start of the response, or a lone `</think>` that
 //! ends reasoning whose opening tag is in the chat template (issue #447).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;

@@ -8,6 +8,7 @@
 //!
 //! `keyring`'s credential builder is process-global, so these tests live in their own
 //! binary and install an in-process one: the real OS keychain is never touched.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 #![cfg(all(
     feature = "system-keyring",
     not(any(target_os = "linux", target_os = "freebsd"))

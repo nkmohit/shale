@@ -1,5 +1,7 @@
 //! Issue #478: discovery, refresh, and use of MCP prompts and resources.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::collections::BTreeMap;

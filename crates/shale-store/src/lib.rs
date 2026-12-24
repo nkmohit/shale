@@ -10,6 +10,9 @@
 //! All operations are synchronous. Callers on async executors or UI threads
 //! must run them on a blocking worker.
 
+// Two system calls carry an `allow`, each with its reason.
+#![deny(unsafe_code)]
+
 pub mod backup;
 pub mod db;
 mod embedded_document;

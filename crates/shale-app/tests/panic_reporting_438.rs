@@ -1,6 +1,8 @@
 //! A panicking background task must leave a crash report and a notification
 //! while the engine keeps working (issue 438).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

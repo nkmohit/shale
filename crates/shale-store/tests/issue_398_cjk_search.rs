@@ -1,5 +1,7 @@
 //! Conversation search over scripts written without spaces between words (#398).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use rusqlite::{Connection, params};

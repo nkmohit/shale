@@ -1,6 +1,8 @@
 //! End-to-end tests for the Wayland `org.freedesktop.portal.GlobalShortcuts`
 //! transport against a mock session bus.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use shale_app::hotkey::{
     BackendAvailability, HotkeyDaemon, LinuxDbusPortalTransport, MockHotkeyBackend, Platform,
     PortalTransport, QUICK_ASK_SHORTCUT_ID, SessionEnv, parse_shortcut, parse_xdg_trigger,

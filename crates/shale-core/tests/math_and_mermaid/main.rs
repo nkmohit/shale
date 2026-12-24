@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use shale_core::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutGraph, LayoutGroup, MAX_MATH_DEPTH,
     MAX_MATH_INPUT_BYTES, MAX_MATH_TOKENS, MAX_MATRIX_CELLS, MAX_MERMAID_EDGES,

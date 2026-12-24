@@ -5,6 +5,8 @@
 //! - Invalidating the cached provider config and client immediately on
 //!   `SaveApiKey`, `DeleteApiKey`, and `SaveProviderConfig`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

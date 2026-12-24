@@ -3,6 +3,8 @@
 //! The "browser" is an HTTP client that follows the authorization redirect to
 //! Shale's loopback listener. No test opens a real browser or leaves loopback.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::collections::BTreeMap;

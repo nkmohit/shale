@@ -3,6 +3,8 @@
 //! Each address goes through both crates' public URL validation, so the test
 //! fails if either transport stops using the shared `shale-net` blocklist.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::net::IpAddr;

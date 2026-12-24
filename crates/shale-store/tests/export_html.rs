@@ -1,5 +1,7 @@
 //! The shareable HTML export: hostile content, sender choices, redaction, and appearance.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use chrono::{DateTime, Duration, Utc};
 use proptest::prelude::*;
 use shale_core::{

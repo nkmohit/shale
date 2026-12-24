@@ -8,6 +8,8 @@
 //! small corpora check that chunks sharing only common words with a query do not
 //! displace the best match by meaning, in several languages.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::sync::Arc;
 use std::time::Instant;

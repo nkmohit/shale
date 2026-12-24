@@ -3,6 +3,8 @@
 //! This crate never performs network or disk I/O; all side effects cross the
 //! boundary via [`shale_core::AppCommand`] and [`shale_core::CoreEvent`].
 
+#![forbid(unsafe_code)]
+
 extern crate gpui_kit as gpui;
 
 pub mod actions;

@@ -7,6 +7,8 @@
 //! disabled (`reqwest::redirect::Policy::none()`), and every [`ProviderError`]
 //! is scrubbed of credentials and URL query strings.
 
+#![forbid(unsafe_code)]
+
 pub mod anthropic;
 pub mod audio;
 pub mod catalog;

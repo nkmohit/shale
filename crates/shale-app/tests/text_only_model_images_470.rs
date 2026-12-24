@@ -2,6 +2,8 @@
 //! must not be replayed to a model that is known to be text-only, while vision models and
 //! models with unknown vision support still receive them.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -4,6 +4,8 @@
 //! Every test runs 100% locally against ephemeral loopback HTTP servers (`127.0.0.1:0`),
 //! temporary directories, and `MemorySecretStore` — zero real internet requests.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

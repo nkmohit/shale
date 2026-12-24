@@ -2,6 +2,8 @@
 //! that carries `notifications/tools/list_changed` (#476), including how both
 //! and the session itself survive a server outage.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::collections::BTreeMap;

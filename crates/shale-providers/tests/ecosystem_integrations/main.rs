@@ -5,6 +5,8 @@
 //! All network tests run exclusively against ephemeral `127.0.0.1:0` `axum`
 //! mock servers with zero external network access.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::path::Path;
 
 use std::sync::Arc;

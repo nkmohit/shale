@@ -1,5 +1,8 @@
 //! Embeds the Shale icon and version information into the Windows executable.
 
+// A build script reports a failure by panicking.
+#![allow(clippy::expect_used)]
+
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 

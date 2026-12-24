@@ -4,6 +4,8 @@
 //! turns propagate that discovered ceiling into `ChatRequest` even though
 //! `resolve_provider_client` constructs a fresh provider client on every turn.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

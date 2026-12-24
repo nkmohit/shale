@@ -3,6 +3,8 @@
 //! - Non-destructive index / FTS5 rebuild (`repair_store_indexes`)
 //! - Throttled background `PRAGMA quick_check(1)` (`run_throttled_integrity_check`)
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::sync::Arc;
 

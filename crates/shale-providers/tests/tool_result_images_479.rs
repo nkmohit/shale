@@ -1,6 +1,8 @@
 //! Wire tests for images returned by MCP tools (issue #479): how each provider
 //! family receives them, and what is sent when they cannot be used.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::{Arc, Mutex};
 
 use axum::Router;

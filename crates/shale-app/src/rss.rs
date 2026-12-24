@@ -259,9 +259,9 @@ mod tests {
         assert!(page >= 4096 && page.is_power_of_two());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     #[test]
-    fn samples_live_process_rss_on_linux() {
+    fn samples_live_process_rss() {
         let bytes = sample_process_rss_bytes();
         assert!(
             bytes.is_some_and(|b| b > 1024 * 1024),

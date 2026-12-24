@@ -2,6 +2,8 @@
 //! Enforcing per-call and total tool-output budgets on history sent back to the
 //! model while preserving full tool outputs in SQLite/UI records.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

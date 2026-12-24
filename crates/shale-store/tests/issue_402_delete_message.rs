@@ -1,5 +1,7 @@
 //! Regression tests for issue #402: deleting a message subtree from SQLite.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};

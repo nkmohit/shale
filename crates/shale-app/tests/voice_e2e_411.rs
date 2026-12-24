@@ -2,6 +2,8 @@
 //! backend and a mock OpenAI-compatible audio server. Nothing opens a microphone
 //! or plays sound.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

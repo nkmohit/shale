@@ -25,6 +25,7 @@ type ButtonClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 impl ShaleRootView {
     /// Returns the instructions [`TextareaState`] of the folder settings dialog.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn folder_instructions_input(&self) -> &Entity<TextareaState> {
         self.folder_instructions_input
             .as_ref()

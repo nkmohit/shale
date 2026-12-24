@@ -2,6 +2,8 @@
 //! without churning FTS5 while `pending`/`streaming`, and index into FTS5 once
 //! when finalized (`complete`, `cancelled`, `error`) or crash-recovered.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use rusqlite::{Connection, params};

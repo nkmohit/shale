@@ -2,6 +2,8 @@
 //! store, and rows written by earlier versions are migrated without ever losing
 //! a credential (#431).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

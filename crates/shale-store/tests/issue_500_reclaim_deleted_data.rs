@@ -2,6 +2,8 @@
 //! raw database bytes, freed space must return to the filesystem, and the
 //! `-wal` file must not keep the size of the largest transaction.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
