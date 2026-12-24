@@ -1812,10 +1812,7 @@ mod tests {
         };
         let text = StreamPart::Text("a".into());
         assert_eq!(parts_at(1, &[StreamPart::Progress]), []);
-        assert_eq!(
-            parts_at(20, &[StreamPart::Progress, text.clone()]),
-            [text]
-        );
+        assert_eq!(parts_at(20, &[StreamPart::Progress, text.clone()]), [text]);
         assert_eq!(parts_at(45, &[StreamPart::Progress]), []);
         assert_eq!(
             parts_at(50, &[StreamPart::Progress, StreamPart::Progress]),
