@@ -473,6 +473,8 @@ fn a_held_enter_that_opens_a_chat_does_not_touch_its_draft(cx: &mut TestAppConte
     ] {
         let mut state = demo_showcase_state();
         state.send_mode = mode;
+        // Every window of the app has this set. It then ignores chats that it did not ask for.
+        state.multi_window_scoped = true;
         let (handle, view, commands) = mount_window(cx, state);
         let mut store = DraftStore::default();
         cx.update_window(handle.into(), |_, window, cx| {

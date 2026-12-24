@@ -4836,6 +4836,8 @@ impl ShaleRootView {
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
         }
+        // Without this, the window takes the loaded chat for one that another window asked for.
+        self.state.pending_conversation_id = Some(conv_id);
         self.emit_command(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
