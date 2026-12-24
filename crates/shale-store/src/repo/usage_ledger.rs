@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
-use shale_core::{ArenaSession, MessageId, UsageRecord, UsageSource};
+use shale_core::{ArenaSession, MAX_ARENA_COLUMNS, MessageId, UsageRecord, UsageSource};
 
 use crate::db::Store;
 use crate::error::StoreResult;
@@ -128,9 +128,16 @@ pub(super) fn mark_message_usage_counted_tx(conn: &Connection, id: MessageId) ->
     set_message_link(conn, &id.to_string(), COUNTED_ELSEWHERE)
 }
 
-/// Adds or corrects one entry per finished column of a just-saved session.
+/// Adds or corrects one entry per finished attempt of a column of a just-saved session.
+///
+/// Attempt `n` of a column is linked under the key `column + n * MAX_ARENA_COLUMNS`, so the first
+/// one keeps the key it had before columns could be retried.
 pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> StoreResult<()> {
-    if session.columns.iter().all(|c| c.usage.is_none()) {
+    if session
+        .columns
+        .iter()
+        .all(|c| c.usage.is_none() && c.prior_attempts.is_empty())
+    {
         return Ok(());
     }
     let session_id = session.id.to_string();
@@ -142,40 +149,61 @@ pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> 
     let mut linked: BTreeMap<usize, i64> = parse_json("arena usage ledger ids", &linked_json)?;
     let already_linked = linked.len();
 
+    let record = |provider_kind, model_id: &str, usage, cost_usd, started_at: Option<_>| {
+        (!model_id.is_empty()).then(|| UsageRecord {
+            source: UsageSource::Arena,
+            provider_kind,
+            model_id: model_id.to_owned(),
+            occurred_at: started_at.unwrap_or(session.created_at),
+            usage,
+            cost_usd,
+        })
+    };
     for (index, column) in session.columns.iter().enumerate() {
-        let Some(usage) = column.usage.filter(|_| !column.model_id.is_empty()) else {
-            continue;
-        };
-        if let Some(&ledger_id) = linked.get(&index) {
-            let (input, output, reasoning, cached, cache_creation) = usage_columns(Some(&usage));
-            conn.prepare_cached(
-                "UPDATE usage_ledger
-                 SET input_tokens = ?2, output_tokens = ?3, reasoning_tokens = ?4,
-                     cached_tokens = ?5, cache_creation_tokens = ?6, cost_usd = ?7
-                 WHERE id = ?1",
-            )?
-            .execute(params![
-                ledger_id,
-                input,
-                output,
-                reasoning,
-                cached,
-                cache_creation,
-                valid_cost(column.cost_usd),
-            ])?;
-        } else {
-            let ledger_id = insert_entry(
-                conn,
-                &UsageRecord {
-                    source: UsageSource::Arena,
-                    provider_kind: column.provider_kind,
-                    model_id: column.model_id.clone(),
-                    occurred_at: session.created_at,
-                    usage,
-                    cost_usd: column.cost_usd,
-                },
-            )?;
-            linked.insert(index, ledger_id);
+        let earlier = column.prior_attempts.iter().map(|a| {
+            record(
+                a.provider_kind,
+                &a.model_id,
+                a.usage,
+                a.cost_usd,
+                a.started_at,
+            )
+        });
+        let current = column.usage.and_then(|usage| {
+            record(
+                column.provider_kind,
+                &column.model_id,
+                usage,
+                column.cost_usd,
+                column.started_at,
+            )
+        });
+        for (attempt, entry) in earlier.chain([current]).enumerate() {
+            let Some(entry) = entry else {
+                continue;
+            };
+            let key = index + attempt * MAX_ARENA_COLUMNS;
+            if let Some(&ledger_id) = linked.get(&key) {
+                let (input, output, reasoning, cached, cache_creation) =
+                    usage_columns(Some(&entry.usage));
+                conn.prepare_cached(
+                    "UPDATE usage_ledger
+                     SET input_tokens = ?2, output_tokens = ?3, reasoning_tokens = ?4,
+                         cached_tokens = ?5, cache_creation_tokens = ?6, cost_usd = ?7
+                     WHERE id = ?1",
+                )?
+                .execute(params![
+                    ledger_id,
+                    input,
+                    output,
+                    reasoning,
+                    cached,
+                    cache_creation,
+                    valid_cost(entry.cost_usd),
+                ])?;
+            } else {
+                linked.insert(key, insert_entry(conn, &entry)?);
+            }
         }
     }
 

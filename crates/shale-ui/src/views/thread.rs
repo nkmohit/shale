@@ -1057,6 +1057,24 @@ fn render_message_row(
                     }),
             );
 
+            if !msg.status.is_in_progress() {
+                let view_arena = view.clone();
+                secondary_left = secondary_left.child(
+                    Button::new(("msg-arena", ix))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::LayoutDashboard)
+                        .label("Arena")
+                        .accessibility_label("Arena from here")
+                        .tooltip("Arena from here: compare models on the next turn")
+                        .on_click(move |_, window, cx| {
+                            view_arena.update(cx, |this, cx| {
+                                this.open_arena_from(msg_id, window, cx);
+                            });
+                        }),
+                );
+            }
+
             // Later messages answered the text as it stands, so only the last
             // reply can be extended in place.
             if is_last && msg.status.can_continue() {

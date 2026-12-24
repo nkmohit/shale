@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use shale_core::{
     AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId,
@@ -401,6 +402,34 @@ impl TreeCache {
         }
     }
 
+    fn insert_branches(
+        &mut self,
+        conversation_id: ConversationId,
+        messages: &[Message],
+        activate: Option<MessageId>,
+        updated_at: Option<DateTime<Utc>>,
+    ) {
+        self.bump_version(conversation_id);
+        let Some(entry) = self.entries.get_mut(&conversation_id) else {
+            return;
+        };
+        if let Err(err) = entry.tree.insert_branches(messages.to_vec(), activate) {
+            // The stored tree is complete, so reloading it repairs the cache.
+            tracing::warn!(error = %err, "dropping cached tree after a failed branch insert");
+            self.remove_entry(conversation_id);
+            return;
+        }
+        if let Some(updated_at) = updated_at {
+            entry.tree.conversation_mut().updated_at = updated_at;
+        }
+        let estimated_bytes = estimate_tree_bytes(&entry.tree);
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(entry.estimated_bytes)
+            .saturating_add(estimated_bytes);
+        entry.estimated_bytes = estimated_bytes;
+    }
+
     fn update_message_tool_calls(
         &mut self,
         conversation_id: ConversationId,
@@ -738,6 +767,18 @@ impl EngineState {
                 content_delta,
                 reasoning_delta,
             );
+        }
+    }
+
+    pub(super) fn insert_cached_branches(
+        &self,
+        conversation_id: ConversationId,
+        messages: &[Message],
+        activate: Option<MessageId>,
+        updated_at: Option<DateTime<Utc>>,
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.insert_branches(conversation_id, messages, activate, updated_at);
         }
     }
 

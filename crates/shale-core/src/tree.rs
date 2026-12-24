@@ -1014,6 +1014,16 @@ impl ConversationTree {
         Ok(id)
     }
 
+    /// Creation time for a message that is written now, as [`Self::insert_new_message`] chooses
+    /// it: later than every message already in the conversation.
+    #[must_use]
+    pub fn next_message_time(&self) -> DateTime<Utc> {
+        stamp_after(
+            Utc::now(),
+            self.messages.values().map(|m| m.created_at).max(),
+        )
+    }
+
     /// Inserts a message that is being written now, and returns it as stored in the tree.
     ///
     /// Sibling order and the sidebar preview both derive from `created_at`, but the
@@ -1064,6 +1074,23 @@ impl ConversationTree {
             }
             ceiling -= Duration::microseconds(1);
         }
+    }
+
+    /// Inserts `messages` (parents before children) as extra branches, then activates the branch
+    /// through `activate`.
+    ///
+    /// With `activate` set to `None` the active leaf and the remembered branch at every affected
+    /// parent stay as they were, unlike with [`insert_message`](Self::insert_message).
+    pub fn insert_branches(
+        &mut self,
+        messages: Vec<Message>,
+        activate: Option<MessageId>,
+    ) -> CoreResult<()> {
+        self.insert_inactive_messages(messages)?;
+        if let Some(target) = activate {
+            self.switch_to_branch(target)?;
+        }
+        Ok(())
     }
 
     /// Computes the ordered root-to-`leaf` message path in `O(depth)` time.

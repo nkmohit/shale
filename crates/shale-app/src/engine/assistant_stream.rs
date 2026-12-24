@@ -56,7 +56,7 @@ pub(super) struct AssistantStreamParams {
 ///
 /// Only the outgoing copy is changed. Stored messages keep their images, so switching back to
 /// a vision model sends them again.
-fn omit_images_for_text_only_model(history: &mut [Message]) -> usize {
+pub(super) fn omit_images_for_text_only_model(history: &mut [Message]) -> usize {
     let mut omitted = 0;
     for message in history {
         // Attachments of other roles are never sent, so there is nothing to replace.
