@@ -5,7 +5,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::json;
 use shale_core::{
-    Conversation, ConversationId, Message, MessageStatus, ProviderKind, TokenUsage, ToolCallRecord,
+    Conversation, ConversationId, Message, MessageStatus, ProviderKind, StopReason, TokenUsage,
+    ToolCallRecord,
 };
 use shale_store::{MemorySecretStore, Store};
 
@@ -103,14 +104,25 @@ fn stored_tool_loops_cost_the_same_as_the_message_itself() {
     let mut stopped = sol_reply(conversation, 300_000, 1_000);
     stopped.status = MessageStatus::Cancelled;
     stopped.tool_calls = vec![ToolCallRecord::pending("fs", "read", json!({}))];
+    // Ended by a safety filter in the answer after its only tool round: two 200k-token prompts.
+    let mut filtered = sol_reply(conversation, 400_000, 1_000);
+    filtered.status = MessageStatus::EndedEarly(StopReason::ContentFilter {
+        provider_reason: "content_filter".into(),
+    });
+    filtered.tool_calls = vec![ToolCallRecord::pending("fs", "read", json!({}))];
     // A long single request without tools.
     let plain = sol_reply(conversation, 500_000, 4_000);
 
-    let expected = [0.93, 1.215, 2.06];
-    for (message, usd) in [&completed, &stopped, &plain].into_iter().zip(expected) {
+    let expected = [0.93, 1.215, 0.81, 2.06];
+    for (message, usd) in [&completed, &stopped, &filtered, &plain]
+        .into_iter()
+        .zip(expected)
+    {
         assert_usd(message.estimated_cost_usd().unwrap(), usd);
     }
-    store.insert_messages(&[completed, stopped, plain]).unwrap();
+    store
+        .insert_messages(&[completed, stopped, filtered, plain])
+        .unwrap();
     assert_usd(total_since(&store, None), expected.iter().sum());
 
     // The spend stays when the chat is deleted.
