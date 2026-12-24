@@ -186,7 +186,7 @@ async fn send_message(session: &mut Session) -> shale_core::ConversationId {
         })
         .unwrap();
     let conversation_id = recv_until(&mut session.rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
