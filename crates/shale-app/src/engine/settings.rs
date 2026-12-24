@@ -141,7 +141,7 @@ pub(super) async fn handle_save_preferences(
         Ok(embeddings_changed) => {
             state.set_cached_preferences(&preferences);
             state.adopt_always_allow_preferences(&preferences);
-            state.emit(CoreEvent::PreferencesLoaded { preferences });
+            state.emit_preferences(preferences);
             state.reevaluate_monthly_spend_guardrail_from_cache();
             if embeddings_changed {
                 // Folder cards show coverage for the configured embedding model.
@@ -159,7 +159,10 @@ pub(super) async fn handle_save_preferences(
             if preferences.always_allow_tools != listed_by_ui {
                 // Windows still show the stale tools as allowed. Correct that list and
                 // leave their other unsaved settings as they are.
-                state.emit(CoreEvent::PreferencesLoaded { preferences });
+                state.emit_preferences(preferences);
+            } else {
+                // The window that saved may have dropped a grant that others show.
+                state.emit_always_allow();
             }
         }
     }

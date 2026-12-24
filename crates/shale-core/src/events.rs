@@ -1597,6 +1597,9 @@ pub enum AppCommand {
         /// nobody allows a definition that was not on screen. Ignored when revoking.
         shown_definition: Option<serde_json::Value>,
     },
+    /// Revokes every `Always allow` grant of one MCP server, keeping the server
+    /// and its stored secrets.
+    RevokeServerAlwaysAllow { server_id: String },
     /// Fetches the latest available models from a provider.
     RefreshModels {
         provider_id: Option<ProviderId>,
@@ -2188,6 +2191,17 @@ pub enum CoreEvent {
     PreferencesNotSaved,
     /// An [`AppCommand::ChangePreference`] could not be saved. The user is told separately.
     PreferenceChangeFailed { change: PreferenceChange },
+    /// The MCP tools that run without asking, as `"{server_id}::{tool_name}"` keys.
+    ///
+    /// Sent to every window as soon as a grant changes, which can be before the
+    /// change is saved, and after each [`Self::PreferencesLoaded`]. Replaces the
+    /// list in there.
+    AlwaysAllowChanged {
+        granted: Vec<String>,
+        /// Tools that ask again although the grant could not be removed from
+        /// disk, so that it can come back after a restart.
+        unsaved_revocations: Vec<String>,
+    },
     /// Registered local knowledge folders list updated.
     KnowledgeFoldersUpdated {
         folders: Vec<KnowledgeFolderSummary>,

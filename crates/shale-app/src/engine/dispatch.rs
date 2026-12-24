@@ -41,8 +41,9 @@ use super::knowledge::{
     handle_toggle_knowledge_folder,
 };
 use super::mcp::{
-    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
-    handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
+    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_revoke_server_always_allow,
+    dispatch_set_tool_always_allow, handle_delete_mcp_server, handle_save_mcp_server,
+    handle_set_mcp_server_enabled,
 };
 use super::mcp_context::{
     handle_complete_mcp_argument, handle_get_mcp_prompt, handle_read_mcp_resource,
@@ -563,6 +564,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             shown_definition,
         } => {
             dispatch_set_tool_always_allow(state, server_id, tool_name, allowed, shown_definition);
+        }
+        AppCommand::RevokeServerAlwaysAllow { server_id } => {
+            dispatch_revoke_server_always_allow(state, server_id);
         }
         AppCommand::RefreshModels {
             provider_id,

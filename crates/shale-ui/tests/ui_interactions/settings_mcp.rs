@@ -1663,3 +1663,264 @@ fn settings_mcp_never_sends_saved_credentials_to_another_server(cx: &mut TestApp
     })
     .unwrap();
 }
+
+fn always_allow_changed(granted: &[&str], unsaved_revocations: &[&str]) -> CoreEvent {
+    let owned = |keys: &[&str]| keys.iter().map(|key| (*key).to_owned()).collect();
+    CoreEvent::AlwaysAllowChanged {
+        granted: owned(granted),
+        unsaved_revocations: owned(unsaved_revocations),
+    }
+}
+
+/// MCP settings where `filesystem` offers `list_directory` and `read_file`.
+fn mcp_permissions_state() -> shale_ui::ShaleUiState {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    state
+        .expanded_mcp_permissions
+        .insert(state.mcp_servers[0].0.id.clone());
+    state
+}
+
+#[gpui_kit::test]
+fn revoking_a_grant_in_settings_makes_the_next_call_pending(cx: &mut TestAppContext) {
+    let mut state = mcp_permissions_state();
+    state.expanded_mcp_permissions.clear();
+    // `write_file` is granted but not offered by the server right now.
+    state.always_allow_tools = [
+        "filesystem::read_file",
+        "filesystem::write_file",
+        "github::get_pull_request",
+    ]
+    .map(str::to_owned)
+    .into();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-mcp-revoke-all-0").is_none());
+        window.click("settings-mcp-permissions-0", cx);
+        window.render_frame(cx);
+
+        // Sorted by name: list_directory, read_file, write_file.
+        window.click("settings-mcp-tool-ask-filesystem::read_file", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false, .. })
+                if server_id == "filesystem" && tool_name == "read_file"
+        ));
+
+        let (conversation_id, message_id) = {
+            let state = view.read(cx).state();
+            (
+                state.active_tree.as_ref().unwrap().conversation().id,
+                state.active_messages().last().unwrap().id,
+            )
+        };
+        let tool_call = ToolCallRecord::pending("filesystem", "read_file", json!({"path": "a"}));
+        let call_id = tool_call.id;
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id,
+                    message_id,
+                    tool_call,
+                },
+                window,
+                cx,
+            );
+        });
+        let messages = view.read(cx).state().active_messages();
+        let shown = messages
+            .iter()
+            .flat_map(|msg| &msg.tool_calls)
+            .find(|call| call.id == call_id)
+            .expect("requested call is shown");
+        assert_eq!(shown.approval, ToolApprovalState::Pending);
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(command, AppCommand::ApproveToolCall { .. }))
+        );
+
+        window.render_frame(cx);
+        window.click("settings-mcp-revoke-all-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::RevokeServerAlwaysAllow { server_id }) if server_id == "filesystem"
+        ));
+        let state = view.read(cx).state();
+        assert_eq!(
+            state.always_allow_tools,
+            ["github::get_pull_request".to_owned()].into()
+        );
+        // The tool that is not offered has nothing left to manage.
+        assert_eq!(state.mcp_tool_permissions("filesystem").len(), 2);
+    })
+    .unwrap();
+}
+
+/// A grant given in Settings has no approval card, so the row has to show what is
+/// granted, and the click has to name exactly that.
+#[gpui_kit::test]
+fn settings_grant_names_the_definition_the_row_was_drawn_with(cx: &mut TestAppContext) {
+    use gpui_kit::InputEvent as _;
+
+    let mut state = mcp_permissions_state();
+    let tool = state
+        .mcp_tools
+        .iter_mut()
+        .find(|tool| tool.name == "list_directory")
+        .unwrap();
+    tool.title = Some("List a folder".into());
+    tool.annotations = Some(McpToolAnnotations {
+        destructive_hint: Some(true),
+        ..McpToolAnnotations::default()
+    });
+    let shown = tool.approval_binding();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("settings-mcp-tool-hints-filesystem::list_directory")
+                .label(),
+            Some("List a folder. Destructive. Reported by the server, not verified")
+        );
+        // `read_file` reports nothing.
+        assert!(
+            window
+                .try_find("settings-mcp-tool-hints-filesystem::read_file")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("settings-mcp-tool-definition-filesystem::list_directory")
+                .is_none()
+        );
+        window.click("settings-mcp-tool-details-filesystem::list_directory", cx);
+        window.render_frame(cx);
+        let definition = window
+            .find("settings-mcp-tool-definition-filesystem::list_directory")
+            .label()
+            .expect("definition is exposed")
+            .to_string();
+        assert!(definition.contains("destructive_hint"), "{definition}");
+        assert!(definition.contains("input_schema"), "{definition}");
+        window.click(
+            "settings-mcp-tool-copy-definition-filesystem::list_directory",
+            cx,
+        );
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&copied.expect("definition is copied"))
+                .unwrap(),
+            shown
+        );
+
+        // The tool changes during the click, before the window draws the new row.
+        // `window.click` would draw it first, so the events are sent by hand.
+        window.hover("settings-mcp-tool-allow-filesystem::list_directory", cx);
+        let position = window
+            .find("settings-mcp-tool-allow-filesystem::list_directory")
+            .bounds()
+            .center();
+        window.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        let servers = view.read(cx).state().mcp_servers.clone();
+        let mut tools = view.read(cx).state().mcp_tools.clone();
+        for tool in &mut tools {
+            tool.title = Some("Changed".into());
+        }
+        view.update(cx, |root, cx| {
+            root.apply_core_event(CoreEvent::McpServersUpdated { servers, tools }, window, cx);
+        });
+        window.dispatch_event(
+            gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SetToolAlwaysAllow {
+                server_id, tool_name, allowed: true, shown_definition: Some(sent),
+            }) if server_id == "filesystem" && tool_name == "list_directory" && *sent == shown
+        ));
+        // The engine decides, so nothing is shown as allowed before it says so.
+        assert!(
+            view.read(cx)
+                .state()
+                .mcp_tool_permissions("filesystem")
+                .iter()
+                .all(|tool| !tool.always_allowed)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_show_the_grants_in_force_and_revocations_that_are_not_saved(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, mcp_permissions_state());
+    let read_file = "filesystem::read_file";
+    let status = "settings-mcp-tool-status-filesystem::read_file";
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let apply = |event, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |root, cx| root.apply_core_event(event, window, cx));
+            window.render_frame(cx);
+        };
+        let is_allowed = |cx: &gpui_kit::App| {
+            view.read(cx).state().mcp_tool_permissions("filesystem")[1].always_allowed
+        };
+        // The grant was given in another window.
+        apply(always_allow_changed(&[read_file], &[]), window, cx);
+        assert!(is_allowed(cx));
+        assert!(window.try_find(status).is_none());
+
+        // Turned off in another window, but the disk is full.
+        apply(always_allow_changed(&[], &[read_file]), window, cx);
+        assert!(!is_allowed(cx));
+        assert_eq!(
+            window.find(status).label(),
+            Some("Not saved: may be always allowed again after a restart")
+        );
+
+        // "Ask" is already selected and tries to save it again.
+        window.click("settings-mcp-tool-ask-filesystem::read_file", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SetToolAlwaysAllow { tool_name, allowed: false, .. })
+                if tool_name == "read_file"
+        ));
+        window.click("settings-mcp-revoke-all-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::RevokeServerAlwaysAllow { server_id }) if server_id == "filesystem"
+        ));
+
+        apply(always_allow_changed(&[], &[]), window, cx);
+        assert!(window.try_find(status).is_none());
+        // Nothing to revoke or to save, so "Ask" does nothing.
+        let sent = commands.lock().unwrap().len();
+        window.click("settings-mcp-tool-ask-filesystem::read_file", cx);
+        assert_eq!(commands.lock().unwrap().len(), sent);
+    })
+    .unwrap();
+}

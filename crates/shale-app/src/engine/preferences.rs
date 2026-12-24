@@ -80,7 +80,7 @@ pub(super) async fn load_preferences(state: &Arc<EngineState>) -> bool {
     }
     state.set_cached_preferences(&preferences);
     state.preferences_loaded.store(true, Ordering::SeqCst);
-    state.emit(CoreEvent::PreferencesLoaded { preferences });
+    state.emit_preferences(preferences);
 
     if !unreadable_fields.is_empty() {
         // Log names only: the values can hold private text such as a system prompt.
@@ -226,7 +226,7 @@ pub(super) async fn send_preferences_to_new_window(state: &Arc<EngineState>) {
     }) = read_preferences_or_report(state).await
     {
         state.use_saved_always_allow(&mut preferences);
-        state.emit(CoreEvent::PreferencesLoaded { preferences });
+        state.emit_preferences(preferences);
     }
 }
 
@@ -241,9 +241,7 @@ impl EngineState {
     /// showing a change that was not saved. Before the load there is nothing to show.
     pub(super) fn show_last_known_preferences(&self) {
         if self.preferences_loaded.load(Ordering::SeqCst) {
-            self.emit(CoreEvent::PreferencesLoaded {
-                preferences: self.preferences_with_saved_always_allow(),
-            });
+            self.emit_preferences(self.preferences_with_saved_always_allow());
         }
     }
 }

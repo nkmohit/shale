@@ -31,17 +31,17 @@ use shale_core::{
     GlobalHotkeyState, GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImportSummary,
     IndexedFileEntry, KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState,
     KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
-    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec,
-    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationDuration, NotificationLevel, PresetId,
-    PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
-    SpendScope, SpendStatus, TokenEstimator, TokenMeasurement, TokenUsage, ToolApprovalState,
-    ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, estimate_cost_for_model, estimate_message_tokens,
-    estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
-    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
-    is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolAnnotations,
+    McpToolHint, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId,
+    MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationDuration,
+    NotificationLevel, PresetId, PromptLibrary, PromptTemplate, ProviderConfig, ProviderId,
+    ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit, SearchIndexStatus,
+    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenMeasurement,
+    TokenUsage, ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus,
+    WindowId, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
+    estimate_message_tokens, estimate_message_tokens_without_images, estimate_tokens,
+    estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match,
+    inline_image_data, is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char,
     reserved_output_tokens,
 };
 
@@ -1342,6 +1342,23 @@ pub struct CoreEventEffect {
     pub activity: Option<ActivityEvent>,
 }
 
+/// One tool of an MCP server as listed in Settings, with its approval setting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpToolPermission {
+    pub name: String,
+    /// Title and hints as the server reports them, unverified.
+    pub title: Option<String>,
+    pub hints: Vec<McpToolHint>,
+    /// The [`McpToolSpec::approval_binding`] that the row stands for, or `None`
+    /// while the server does not offer the tool. A grant is given for this value,
+    /// not for whatever the server offers at the time of the click.
+    pub definition: Option<serde_json::Value>,
+    pub always_allowed: bool,
+    /// The tool asks again, but its grant is still on disk, because removing it
+    /// failed. It can come back after a restart.
+    pub is_revocation_unsaved: bool,
+}
+
 impl CoreEventEffect {
     /// Records an active-timeline row index that needs height remeasurement.
     ///
@@ -2620,6 +2637,12 @@ pub struct ShaleUiState {
     /// Tools shown as always allowed. For display only: this copy can be out of
     /// date, so the engine alone decides whether a call may run without asking.
     pub always_allow_tools: HashSet<String>,
+    /// Tools that ask again although their grant could not be removed from disk.
+    pub unsaved_always_allow_revocations: HashSet<String>,
+    /// MCP servers whose tool permissions are unfolded in Settings.
+    pub expanded_mcp_permissions: HashSet<String>,
+    /// Scoped key of the tool whose definition is unfolded in that list.
+    pub expanded_mcp_definition: Option<String>,
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
     /// Tool calls whose argument preview the user expanded past the safety cut.
@@ -2885,6 +2908,9 @@ impl Default for ShaleUiState {
             mcp_enabled_in_composer: true,
             mcp_previously_enabled_servers: HashSet::new(),
             always_allow_tools: HashSet::new(),
+            unsaved_always_allow_revocations: HashSet::new(),
+            expanded_mcp_permissions: HashSet::new(),
+            expanded_mcp_definition: None,
             expanded_reasoning: HashSet::new(),
             expanded_tool_outputs: HashSet::new(),
             expanded_tool_args: HashSet::new(),
@@ -5585,6 +5611,13 @@ impl ShaleUiState {
                 effect.sync_web_search = true;
                 effect.sync_model_params = true;
             }
+            CoreEvent::AlwaysAllowChanged {
+                granted,
+                unsaved_revocations,
+            } => {
+                self.always_allow_tools = granted.into_iter().collect();
+                self.unsaved_always_allow_revocations = unsaved_revocations.into_iter().collect();
+            }
             CoreEvent::PreferenceChangeFailed { change } => {
                 // Every window hears this, and an edit made since then has its own answer.
                 for pending in &mut self.unconfirmed_preferences {
@@ -7102,6 +7135,55 @@ impl ShaleUiState {
             .get(&self.cost_period)
             .cloned()
             .unwrap_or_else(|| self.cost_summary.clone())
+    }
+
+    /// Lists the tools of one MCP server with their approval setting, by name.
+    ///
+    /// Includes tools with a grant that are not offered right now (the server is
+    /// off or disconnected), so that every saved grant can be revoked.
+    #[must_use]
+    pub fn mcp_tool_permissions(&self, server_id: &str) -> Vec<McpToolPermission> {
+        let mut tools: Vec<McpToolPermission> = self
+            .mcp_tools
+            .iter()
+            .filter(|tool| tool.server_id == server_id)
+            .map(|tool| {
+                let key = tool.scoped_key();
+                McpToolPermission {
+                    name: tool.name.clone(),
+                    title: tool.display_title().map(str::to_owned),
+                    hints: tool
+                        .annotations
+                        .as_ref()
+                        .map(McpToolAnnotations::hints)
+                        .unwrap_or_default(),
+                    definition: Some(tool.approval_binding()),
+                    always_allowed: self.always_allow_tools.contains(&key),
+                    is_revocation_unsaved: self.unsaved_always_allow_revocations.contains(&key),
+                }
+            })
+            .collect();
+        for key in self
+            .always_allow_tools
+            .iter()
+            .chain(&self.unsaved_always_allow_revocations)
+        {
+            if let Some((granted_id, tool_name)) = parse_scoped_tool_key(key)
+                && granted_id == server_id
+                && !tools.iter().any(|tool| tool.name == tool_name)
+            {
+                tools.push(McpToolPermission {
+                    name: tool_name.to_owned(),
+                    title: None,
+                    hints: Vec::new(),
+                    definition: None,
+                    always_allowed: self.always_allow_tools.contains(key),
+                    is_revocation_unsaved: self.unsaved_always_allow_revocations.contains(key),
+                });
+            }
+        }
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
     }
 
     /// Returns the calendar-month ("This month") spend summary for the sidebar

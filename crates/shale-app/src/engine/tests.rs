@@ -11,8 +11,8 @@ use super::import_export::{
     write_generated_file,
 };
 use super::mcp::{
-    handle_save_mcp_server, handle_set_tool_always_allow, reconcile_saved_always_allow,
-    saved_grant_fingerprint, settle_saved_always_allow_for_tool,
+    handle_revoke_server_always_allow, handle_save_mcp_server, handle_set_tool_always_allow,
+    reconcile_saved_always_allow, saved_grant_fingerprint, settle_saved_always_allow_for_tool,
 };
 use super::preferences::{
     PREFERENCES_SETTING_KEY, UNREADABLE_PREFERENCES_BACKUP_KEY, load_preferences, read_preferences,
@@ -4233,4 +4233,144 @@ async fn broadcast_channel_is_created_by_the_first_extra_window() {
     .await
     .expect("the second window missed the event");
     handle.shutdown();
+}
+
+/// The last `AlwaysAllowChanged` sent so far as `(granted, unsaved_revocations)`.
+fn last_always_allow(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+) -> Option<(Vec<String>, Vec<String>)> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            CoreEvent::AlwaysAllowChanged {
+                granted,
+                unsaved_revocations,
+            } => Some((granted, unsaved_revocations)),
+            _ => None,
+        })
+        .last()
+}
+
+/// Waits until everything queued on the preferences lane so far has run.
+async fn drain_preferences_lane(state: &Arc<EngineState>) {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = done_tx.send(());
+    });
+    done_rx.await.expect("lane runs");
+}
+
+/// Every window has to hear of a revocation before it is saved, and nothing that
+/// is sent while it waits may show the tool as allowed again.
+#[tokio::test]
+async fn windows_hear_of_a_revocation_before_it_is_saved() {
+    let mut app = UnreliableStorage::new().await;
+    for server_id in ["notes", "other"] {
+        app.set_allowed(server_id, true).await;
+    }
+    let notes = "notes::write_note".to_owned();
+    let other = "other::write_note".to_owned();
+    let both = vec![notes, other.clone()];
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((both.clone(), Vec::new()))
+    );
+
+    let revocations = [
+        AppCommand::SetToolAlwaysAllow {
+            server_id: "notes".into(),
+            tool_name: "write_note".into(),
+            allowed: false,
+            shown_definition: None,
+        },
+        AppCommand::RevokeServerAlwaysAllow {
+            server_id: "notes".into(),
+        },
+    ];
+    for revocation in revocations {
+        app.set_allowed("notes", false).await;
+        app.set_allowed("other", false).await;
+        for server_id in ["notes", "other"] {
+            app.set_allowed(server_id, true).await;
+        }
+        last_always_allow(&mut app.event_rx);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        app.state.enqueue_lane(LaneKey::Preferences, async move {
+            let _ = release_rx.await;
+        });
+
+        dispatch_from_main_window(&app.state, revocation);
+        assert_eq!(
+            last_always_allow(&mut app.event_rx),
+            Some((vec![other.clone()], Vec::new()))
+        );
+        assert_eq!(
+            request_write_note(&app.state),
+            shale_core::ToolApprovalState::Pending
+        );
+        // A window opened now, or any save that reports the old list, agrees.
+        let old_list = app.state.preferences_with_saved_always_allow();
+        assert_eq!(old_list.always_allow_tools, both);
+        app.state.emit_preferences(old_list);
+        app.deliver_events();
+        assert_eq!(app.ui_allows, [other.clone()]);
+
+        release_tx.send(()).expect("release the lane");
+        drain_preferences_lane(&app.state).await;
+        assert_eq!(app.stored_grants(), [other.clone()]);
+        assert_eq!(
+            last_always_allow(&mut app.event_rx),
+            Some((vec![other.clone()], Vec::new()))
+        );
+    }
+    app.state.mcp.shutdown().await;
+}
+
+/// Settings has to tell a grant in force, a revocation that is not saved, and a
+/// grant that could not be saved apart.
+#[tokio::test]
+async fn windows_hear_which_grants_are_in_force_when_writes_fail() {
+    let mut app = UnreliableStorage::new().await;
+    let notes = vec!["notes::write_note".to_owned()];
+    app.set_allowed("notes", true).await;
+    app.fail_writes();
+
+    // Off, but still on disk.
+    handle_revoke_server_always_allow(&app.state, "notes").await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), notes.clone()))
+    );
+    app.assert_next_call_asks().await;
+
+    // A grant that cannot be saved is not in force, and it never was on disk.
+    app.set_allowed("other", true).await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), notes.clone()))
+    );
+    assert!(!app.state.mcp.is_always_allowed("other", "write_note"));
+
+    // Trying again saves the revocation, although no grant is left to remove.
+    app.restore_writes();
+    handle_revoke_server_always_allow(&app.state, "notes").await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), Vec::new()))
+    );
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+/// A preferences save that fails can still drop a grant that other windows show.
+#[tokio::test]
+async fn windows_hear_of_a_grant_dropped_by_a_failed_preferences_save() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.fail_writes();
+    handle_save_preferences(&app.state, AppPreferences::default()).await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), vec!["notes::write_note".to_owned()]))
+    );
+    app.state.mcp.shutdown().await;
 }

@@ -50,6 +50,7 @@ use gpui_kit::{
     Subscription, Task, UniformListScrollHandle, WeakFocusHandle, Window, canvas, div, point,
     prelude::*, px,
 };
+use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::mcp_credentials::{
     credentials_kept_for_other_server, first_unresolved_arg, is_other_server,
     renumber_arg_placeholders, url_path_is_masked, without_saved_query,
@@ -3570,6 +3571,57 @@ impl ShaleRootView {
             self.cancel_edit_mcp_server(window, cx);
         }
         self.emit_command(AppCommand::DeleteMcpServer {
+            server_id: server_id.to_owned(),
+        });
+        cx.notify();
+    }
+
+    /// Asks the engine to always allow one MCP tool, for exactly the definition
+    /// that the user was looking at.
+    ///
+    /// The UI shows the grant only once the engine reports it. The engine refuses
+    /// it if the tool is gone or no longer matches `shown_definition`.
+    pub(crate) fn grant_tool_always_allow(
+        &mut self,
+        server_id: &str,
+        tool_name: &str,
+        shown_definition: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.emit_command(AppCommand::SetToolAlwaysAllow {
+            server_id: server_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            allowed: true,
+            shown_definition: Some(shown_definition),
+        });
+        cx.notify();
+    }
+
+    /// Makes one tool ask before every call again.
+    pub(crate) fn revoke_tool_always_allow(
+        &mut self,
+        server_id: &str,
+        tool_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .always_allow_tools
+            .remove(&scoped_tool_key(server_id, tool_name));
+        self.emit_command(AppCommand::SetToolAlwaysAllow {
+            server_id: server_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            allowed: false,
+            shown_definition: None,
+        });
+        cx.notify();
+    }
+
+    /// Revokes every `Always allow` grant of one MCP server.
+    pub(crate) fn revoke_server_always_allow(&mut self, server_id: &str, cx: &mut Context<Self>) {
+        self.state.always_allow_tools.retain(|key| {
+            parse_scoped_tool_key(key).is_some_and(|(granted_id, _)| granted_id != server_id)
+        });
+        self.emit_command(AppCommand::RevokeServerAlwaysAllow {
             server_id: server_id.to_owned(),
         });
         cx.notify();
