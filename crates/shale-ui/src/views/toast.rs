@@ -8,8 +8,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::*, px,
+    Context, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::NotificationLevel;
 
@@ -49,6 +49,20 @@ pub(crate) fn notification_level_style(
     }
 }
 
+/// Focus handles for the buttons of one toast.
+pub(crate) struct ToastFocusHandles {
+    toast_id: u64,
+    dismiss: FocusHandle,
+    /// Only drawn for a toast that leads somewhere.
+    open: FocusHandle,
+}
+
+impl ToastFocusHandles {
+    fn is_focused(&self, window: &Window) -> bool {
+        self.dismiss.is_focused(window) || self.open.is_focused(window)
+    }
+}
+
 impl ShaleRootView {
     /// Visually hidden live regions that speak status changes without moving focus. They stay
     /// mounted with stable ids, because a region that appears with text is announced again.
@@ -77,37 +91,41 @@ impl ShaleRootView {
         .map(|region| region.absolute().size_0().overflow_hidden())
     }
 
-    /// Returns `true` while a toast's dismiss button has keyboard focus.
+    /// Returns `true` while a button of a toast has keyboard focus.
     pub(crate) fn toast_has_focus(&self, window: &Window) -> bool {
         self.toast_focus_handles
             .iter()
-            .any(|(_, handle)| handle.is_focused(window))
+            .any(|handles| handles.is_focused(window))
     }
 
-    /// Matches the dismiss button focus handles to the current toasts. When a focused toast is
+    /// Matches the button focus handles to the current toasts. When a focused toast is
     /// gone, focus moves to the newest remaining toast, or to the workspace if there is none, so
     /// it is never left on an element that no longer exists.
     pub(crate) fn sync_toast_focus_handles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut lost_focus = false;
         let toasts = &self.state.notifications;
-        self.toast_focus_handles.retain(|(id, handle)| {
-            let keep = toasts.iter().any(|t| t.id == *id);
-            lost_focus |= !keep && handle.is_focused(window);
+        self.toast_focus_handles.retain(|handles| {
+            let keep = toasts.iter().any(|t| t.id == handles.toast_id);
+            lost_focus |= !keep && handles.is_focused(window);
             keep
         });
         for toast in toasts {
             if !self
                 .toast_focus_handles
                 .iter()
-                .any(|(id, _)| *id == toast.id)
+                .any(|handles| handles.toast_id == toast.id)
             {
-                self.toast_focus_handles.push((toast.id, cx.focus_handle()));
+                self.toast_focus_handles.push(ToastFocusHandles {
+                    toast_id: toast.id,
+                    dismiss: cx.focus_handle(),
+                    open: cx.focus_handle(),
+                });
             }
         }
         if lost_focus {
             self.toast_focus_handles
                 .last()
-                .map_or(&self.focus_handle, |(_, handle)| handle)
+                .map_or(&self.focus_handle, |handles| &handles.dismiss)
                 .clone()
                 .focus(window, cx);
         }
@@ -141,11 +159,12 @@ impl ShaleRootView {
             let toast_id = toast.id;
             let count = toast.count;
             let (accent, icon) = notification_level_style(toast.level, p);
-            let focus_handle = self
+            let focus_handles = self
                 .toast_focus_handles
                 .iter()
-                .find(|(id, _)| *id == toast_id)
-                .map(|(_, handle)| handle.clone());
+                .find(|handles| handles.toast_id == toast_id);
+            let focus_handle = focus_handles.map(|handles| handles.dismiss.clone());
+            let open_focus_handle = focus_handles.map(|handles| handles.open.clone());
             let title = toast.title.clone();
             let message = toast.message.clone();
             let opens = toast.opens.zip(toast.open_label());
@@ -271,6 +290,9 @@ impl ShaleRootView {
                                                     )))
                                                     .outline()
                                                     .xsmall()
+                                                    .when_some(open_focus_handle, |el, handle| {
+                                                        el.track_focus(&handle)
+                                                    })
                                                     .label(label)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {

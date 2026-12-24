@@ -28,6 +28,9 @@ use crate::views::{LastActiveWindow, ShaleRootView};
 struct Workspaces {
     views: Vec<(AnyWindowHandle, WeakEntity<ShaleRootView>)>,
     posted: HashSet<ActivitySource>,
+    /// What a clicked notification is about, until a window has the list of conversations. On
+    /// macOS notifications outlive the app, and a click on one starts it.
+    requested: Option<ActivitySource>,
 }
 
 impl Global for Workspaces {}
@@ -105,6 +108,9 @@ pub fn register_system_notification_responses(cx: &mut App) {
         if let Some((window, view)) = target {
             cx.activate(true);
             show_in_window(window, &view, source, cx);
+        } else if cx.windows().is_empty() {
+            // The click started the app, and its first window is still to come.
+            cx.default_global::<Workspaces>().requested = Some(source);
         }
     });
 }
@@ -335,6 +341,20 @@ impl ShaleRootView {
         self.show_activity(source, window, cx);
     }
 
+    /// Opens what a notification from an earlier session is about, once the conversations are
+    /// loaded.
+    pub(crate) fn open_requested_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_requested = cx
+            .try_global::<Workspaces>()
+            .is_some_and(|workspaces| workspaces.requested.is_some());
+        if !is_requested || !self.state.conversations_loaded || self.state.standalone_quick_ask {
+            return;
+        }
+        if let Some(source) = cx.global_mut::<Workspaces>().requested.take() {
+            self.show_activity(source, window, cx);
+        }
+    }
+
     /// Shows `source` in this window, and for a waiting tool scrolls to its approval card. The
     /// decision stays with the buttons on that card.
     fn show_activity(
@@ -349,7 +369,11 @@ impl ShaleRootView {
                 let is_known = self.state.conversations.iter().any(|c| c.id == id);
                 let is_open = self.state.active_conversation_id() == Some(id);
                 if !is_known && !is_open {
-                    // Deleted since the notification was posted.
+                    // Deleted since the notification was posted, unless the app has just started
+                    // and does not know its conversations yet.
+                    if !self.state.conversations_loaded {
+                        cx.default_global::<Workspaces>().requested = Some(source);
+                    }
                     return;
                 }
                 self.set_mode(AppMode::Chat, window, cx);

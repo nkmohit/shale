@@ -3418,8 +3418,15 @@ impl ShaleUiState {
                         session.winner = None;
                     }
                     if was_in_progress {
-                        self.announce_arena_finished();
                         effect.activity = self.track_arena_column_ended();
+                        // The notice about a failed run is announced itself. It is shown unless
+                        // the Arena is on screen.
+                        let has_notice = effect.activity
+                            == Some(ActivityEvent::ArenaEnded { failed: true })
+                            && self.shown_source() != Some(ActivitySource::Arena);
+                        if !has_notice {
+                            self.announce_arena_finished();
+                        }
                     }
                 }
             }

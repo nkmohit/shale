@@ -230,9 +230,9 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
-    /// Focus handles of the visible toasts' dismiss buttons, keyed by toast id so focus stays with
-    /// its toast when the stack reorders.
-    toast_focus_handles: Vec<(u64, FocusHandle)>,
+    /// Focus handles of the toasts' buttons, keyed by toast id so focus stays with its toast when
+    /// the stack reorders.
+    toast_focus_handles: Vec<toast::ToastFocusHandles>,
     /// Lets the toast timer read keyboard focus, which lives on the window.
     window_handle: gpui_kit::AnyWindowHandle,
     notification_history_focus: FocusHandle,
@@ -1294,6 +1294,7 @@ impl ShaleRootView {
         if let Some(activity) = effect.activity {
             self.report_activity(activity, window, cx);
         }
+        self.open_requested_activity(window, cx);
         self.withdraw_settled_notifications(cx);
         self.sync_frame_sampler(window, cx);
         self.ensure_toast_timer(cx);

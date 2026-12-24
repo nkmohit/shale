@@ -3,6 +3,7 @@
 use shale_core::{ConversationId, ConversationSummary, Folder, MessageId};
 
 use super::helpers::*;
+use super::toasts::{advance_ms, region_texts, tab_to};
 use super::*;
 
 const SECRET_ARGUMENT: &str = "/private/payroll.csv";
@@ -175,6 +176,13 @@ impl Chats {
         }
     }
 
+    fn conversations_loaded(&self) -> CoreEvent {
+        CoreEvent::ConversationsLoaded {
+            conversations: self.state().conversations,
+            folders: Vec::new(),
+        }
+    }
+
     fn approval_requested(&self) -> CoreEvent {
         CoreEvent::ToolApprovalRequested {
             conversation_id: self.background.id,
@@ -275,6 +283,13 @@ fn approval_notice_leads_to_the_chat_without_deciding_or_showing_arguments(
     assert!(toasts[0].1.contains("Background"), "{toasts:?}");
     assert!(!toasts[0].1.contains(SECRET_ARGUMENT), "{toasts:?}");
 
+    // The notice stays while the keyboard is on its button.
+    workspace.with_window(cx, |window, cx| {
+        tab_to("toast-open-0", window, cx);
+    });
+    advance_ms(cx, shale_ui::TOAST_ERROR_DURATION_MS * 3);
+    assert_eq!(workspace.toasts(cx).len(), 1);
+
     workspace.click("toast-open-0", cx);
     assert_eq!(workspace.selected(), [chats.background.id]);
     assert!(workspace.toasts(cx).is_empty());
@@ -323,7 +338,16 @@ fn arena_run_that_fails_while_in_chat_marks_the_mode_button_and_shows_one_notice
         cx,
     );
     assert!(workspace.toasts(cx).is_empty(), "the run is not over");
+    gpui_kit::VisualTestContext::from_window(workspace.handle.into(), cx)
+        .simulate_accessibility_activation();
+    cx.run_until_parked();
     broadcast(&[&workspace], &finished(1, MessageStatus::Complete), cx);
+    let (polite, assertive) = region_texts(workspace.handle.into(), &workspace.view, cx);
+    assert_eq!(assertive, "Arena: 1 of 2 models failed: model-a: HTTP 429");
+    assert!(
+        !polite.contains("columns finished"),
+        "the notice already says it: {polite}"
+    );
     assert_eq!(
         workspace.toasts(cx),
         [(
@@ -420,6 +444,11 @@ fn system_notifications_need_the_setting_and_another_app_in_front(cx: &mut TestA
     workspace.with_window(cx, |window, cx| {
         scroll_settings_until_visible(window, "general-system-notifications", cx);
     });
+    let help = workspace.label("system-notifications-help", cx);
+    assert!(
+        help.is_some_and(|text| text.contains("If none appear")),
+        "the setting says where to look when the system blocks notifications"
+    );
     workspace.click("general-system-notifications", cx);
     assert!(workspace.commands.lock().unwrap().iter().any(|command| {
         matches!(command, AppCommand::SavePreferences { preferences }
@@ -449,6 +478,45 @@ fn system_notifications_need_the_setting_and_another_app_in_front(cx: &mut TestA
     assert_eq!(workspace.selected(), [chats.background.id]);
     assert!(!workspace.decided_a_tool());
     assert!(cx.delivered_system_notifications().is_empty());
+}
+
+/// Clicks the system notification about `id`.
+fn click_system_notification(id: ConversationId, cx: &mut TestAppContext) {
+    cx.simulate_system_notification_response(gpui_kit::SystemNotificationResponse {
+        tag: format!("shale/conversation/{id}").into(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn click_on_a_notification_from_an_earlier_session_opens_its_chat(cx: &mut TestAppContext) {
+    let chats = Chats::new();
+
+    // The click starts the app: there is no window yet.
+    cx.update(shale_ui::register_system_notification_responses);
+    click_system_notification(chats.background.id, cx);
+    let workspace = Workspace::open(shale_ui::ShaleUiState::default(), cx);
+    assert!(workspace.selected().is_empty());
+    broadcast(&[&workspace], &chats.conversations_loaded(), cx);
+    assert_eq!(workspace.selected(), [chats.background.id]);
+    broadcast(&[&workspace], &chats.conversations_loaded(), cx);
+    assert_eq!(workspace.selected().len(), 1, "it opens once");
+}
+
+#[gpui_kit::test]
+fn click_on_a_notification_waits_until_the_window_knows_its_chats(cx: &mut TestAppContext) {
+    let chats = Chats::new();
+    let workspace = Workspace::open(shale_ui::ShaleUiState::default(), cx);
+    click_system_notification(chats.background.id, cx);
+    assert!(workspace.selected().is_empty());
+    broadcast(&[&workspace], &chats.conversations_loaded(), cx);
+    assert_eq!(workspace.selected(), [chats.background.id]);
+
+    // A chat deleted since is not opened, now or later.
+    click_system_notification(ConversationId::new(), cx);
+    broadcast(&[&workspace], &chats.conversations_loaded(), cx);
+    assert_eq!(workspace.selected().len(), 1);
 }
 
 #[gpui_kit::test]

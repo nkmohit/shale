@@ -32,6 +32,13 @@ use crate::theme::{
 };
 use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
 
+/// GPUI cannot tell whether the system blocks notifications, so the setting says where to look.
+const SYSTEM_NOTIFICATIONS_HELP: &str = if cfg!(target_os = "macos") {
+    "macOS asks for permission at the first one. If none appear, allow notifications for Shale in System Settings."
+} else {
+    "If none appear, check that your system settings allow notifications for Shale."
+};
+
 impl ShaleRootView {
     pub(crate) fn render_settings(
         &self,
@@ -4867,6 +4874,15 @@ impl ShaleRootView {
                                             .child(
                                                 "While another app is in front, tell me when a reply or Arena run ends or a tool needs approval. Never includes message text.",
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("system-notifications-help")
+                                            .test_support()
+                                            .aria_label(SYSTEM_NOTIFICATIONS_HELP)
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(SYSTEM_NOTIFICATIONS_HELP),
                                     ),
                             )
                             .child(
