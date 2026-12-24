@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use shale_core::{Attachment, CoreEvent, DecodeDoubt, DecodedText, NotificationLevel, WindowId};
+use shale_core::{
+    Attachment, ComposerTarget, CoreEvent, DecodeDoubt, DecodedText, NotificationLevel, WindowId,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::image_metadata::strip_image_metadata;
@@ -10,9 +12,10 @@ use super::*;
 
 pub(super) async fn handle_attach_files(
     state: &Arc<EngineState>,
-    window_id: WindowId,
+    target: ComposerTarget,
     paths: Vec<String>,
 ) {
+    let window_id = target.window_id;
     // Counting a large folder can take a while, so files dropped with it go first.
     let mut folders = Vec::new();
     let mut doubtful_files = Vec::new();
@@ -57,6 +60,7 @@ pub(super) async fn handle_attach_files(
                 let name = attachment.name.clone();
                 state.emit(CoreEvent::ContextAttachmentReady {
                     window_id,
+                    target: Some(target),
                     attachment,
                     source_url: None,
                 });
@@ -386,6 +390,7 @@ pub(super) fn publish_url_context(
     let warning = fetched.warning.take();
     state.emit(CoreEvent::ContextAttachmentReady {
         window_id,
+        target: None,
         attachment: attachment_from_fetched_url(fetched),
         source_url: Some(source_url),
     });

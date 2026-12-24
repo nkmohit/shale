@@ -17,6 +17,7 @@ mod costs;
 mod database_backup;
 mod diagnostics;
 mod dispatch;
+mod drafts;
 mod image_metadata;
 mod images;
 mod import_export;
@@ -94,6 +95,7 @@ use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::compaction::CompactionRegistry;
 use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::drafts::DraftBook;
 use self::knowledge::KnowledgeIndexJobs;
 use self::mcp::SavedAlwaysAllow;
 use self::models::initial_model_catalog_map;
@@ -634,6 +636,7 @@ struct EngineState {
     notice_tx: mpsc::UnboundedSender<Notice>,
     config: EngineConfig,
     shutdown: CancellationToken,
+    drafts: DraftBook,
     /// Lock order invariant: whenever both `streams` and `tree_cache` are acquired,
     /// always lock `streams` before `tree_cache`.
     streams: Mutex<StreamRegistry>,
@@ -794,6 +797,7 @@ impl ShaleEngine {
             knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
             knowledge_folders_emit: tokio::sync::Mutex::new(()),
             search: SearchCoordinator::new(),
+            drafts: DraftBook::default(),
             selection_seqs: Mutex::new(HashMap::new()),
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),

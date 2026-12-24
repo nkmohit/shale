@@ -15,6 +15,7 @@ use crate::artifact::{
     ARTIFACT_PANE_DEFAULT_WIDTH, ARTIFACT_PANE_MAX_WIDTH, ARTIFACT_PANE_MIN_WIDTH,
 };
 use crate::context_budget::SpendScope;
+use crate::draft::{ComposerTarget, UnsentDraft};
 use crate::elicitation::{ElicitationRequest, ElicitationResponse};
 use crate::ids::{
     ArenaSessionId, AttachmentId, ConversationId, ElicitationId, FolderId, McpRequestId, MessageId,
@@ -1529,8 +1530,40 @@ pub enum AppCommand {
         query: String,
         limit: usize,
     },
-    /// Forgets the stored draft of a conversation, once a composer holds its text.
-    ClearComposerDraft { conversation_id: ConversationId },
+    /// Keeps the unsent composer contents a window shows for a chat. `None` stands for the
+    /// composer while no chat is open.
+    ///
+    /// The engine keeps the contents of every window apart, so two windows on the same chat never
+    /// overwrite each other. A draft that is empty in all of them is deleted.
+    SaveComposerDraft {
+        window_id: WindowId,
+        conversation_id: Option<ConversationId>,
+        text: String,
+        /// `None` when they have not changed since this window's previous save, which spares
+        /// copying large files after every pause in typing.
+        attachments: Option<Vec<Attachment>>,
+        /// Whether the contents include what the window's last [`AppCommand::LoadComposerDraft`]
+        /// returned. If not, the engine keeps that part as well.
+        includes_loaded: bool,
+        /// The window no longer shows this chat, so the next one that opens it gets the draft.
+        closing: bool,
+    },
+    /// Asks for the stored draft of a chat the window now shows. The answer is
+    /// [`CoreEvent::ComposerDraftLoaded`]. While the window shows the chat, others that ask get
+    /// an empty draft, so the same text is never in two composers.
+    LoadComposerDraft {
+        window_id: WindowId,
+        conversation_id: Option<ConversationId>,
+        request_seq: u64,
+        /// Also moves the draft written while no chat was open into this new chat.
+        take_new_chat_draft: bool,
+    },
+    /// Adds a file to the draft of a chat that the window no longer shows. The next window that
+    /// opens the chat gets it.
+    AddDraftAttachment {
+        conversation_id: Option<ConversationId>,
+        attachment: Attachment,
+    },
     /// Loads and selects a conversation tree for display.
     SelectConversation { conversation_id: ConversationId },
     /// Creates a new empty conversation.
@@ -1788,11 +1821,12 @@ pub enum AppCommand {
     TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
     /// Ingests local files (text, code, Markdown, PDF, images) off-thread, emitting
     /// [`CoreEvent::ContextAttachmentReady`] or [`CoreEvent::ContextAttachmentFailed`]
-    /// scoped to the originating window. A folder is only inspected and
+    /// scoped to the originating window. The engine returns `target` with each file, so that
+    /// the file reaches the chat it was chosen for. A folder is only inspected and
     /// proposed through [`CoreEvent::KnowledgeFolderProposed`]; it is registered
     /// and indexed only by a later [`AppCommand::AddKnowledgeFolder`].
     AttachFiles {
-        window_id: WindowId,
+        target: ComposerTarget,
         paths: Vec<String>,
     },
     /// Fetches and extracts readable text from a public URL off-thread with SSRF
@@ -2047,11 +2081,22 @@ pub enum CoreEvent {
         request_id: Option<u64>,
         error: String,
     },
-    /// The selected conversation has a stored unsent draft. It stays stored until
-    /// [`AppCommand::ClearComposerDraft`], so a window that does not show it loses nothing.
+    /// Answer to [`AppCommand::LoadComposerDraft`] for the window that asked. Empty when the chat
+    /// has no draft or another window already shows it.
     ComposerDraftLoaded {
+        window_id: WindowId,
+        request_seq: u64,
+        draft: UnsentDraft,
+    },
+    /// A message could not be saved and is not part of the conversation. The engine has put it
+    /// back into the chat's draft, where [`AppCommand::LoadComposerDraft`] finds it.
+    SendRejected { conversation_id: ConversationId },
+    /// An edited message could not be saved. The conversation is unchanged.
+    EditRejected {
         conversation_id: ConversationId,
-        text: String,
+        target_message_id: MessageId,
+        content: String,
+        attachments: Vec<Attachment>,
     },
     /// A conversation that a window asked to open (by selection or promotion) could not
     /// be loaded, so that window must stop waiting for it.
@@ -2456,6 +2501,10 @@ pub enum CoreEvent {
     /// attach the content; otherwise it could be sent from an unrelated conversation.
     ContextAttachmentReady {
         window_id: WindowId,
+        /// The composer a local file was chosen for. `None` for a page, which `source_url`
+        /// matches with the text that asked for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<ComposerTarget>,
         attachment: Attachment,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_url: Option<String>,

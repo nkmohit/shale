@@ -10,6 +10,7 @@ use shale_providers::FinishReason;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::drafts::{SendOutcome, end_send};
 use super::image_metadata::clean_message_images;
 use super::images::fit_new_attachments;
 use super::resume::{RunUsage, TurnProgress};
@@ -20,6 +21,8 @@ use super::unsaved_replies::save_finished_reply;
 use super::*;
 
 pub(super) struct SendMessageParams {
+    /// From [`EngineState::begin_send`]; keeps the message in the chat's draft until it is saved.
+    pub(super) send_id: u64,
     pub(super) conversation_id: ConversationId,
     pub(super) parent_id: Option<MessageId>,
     pub(super) content: String,
@@ -58,6 +61,7 @@ pub(super) struct RegenerateParams {
 
 pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessageParams) {
     let SendMessageParams {
+        send_id,
         conversation_id,
         parent_id,
         content,
@@ -95,13 +99,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             None => match task_state.load_tree_blocking(conversation_id) {
                 Ok(tree) => (tree, false),
                 Err(shale_store::StoreError::NotFound { .. }) => {
-                    let title = if auto_title_enabled {
-                        derive_conversation_title(&content_clone)
-                            .unwrap_or_else(|| "New Chat".into())
-                    } else {
-                        "New Chat".into()
-                    };
-                    let mut conv = Conversation::new(title);
+                    let mut conv = Conversation::new("New Chat");
                     conv.id = conversation_id;
                     store.create_conversation(&conv)?;
                     (ConversationTree::new(conv), true)
@@ -123,21 +121,6 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         fit_new_attachments(&mut user_msg.attachments);
         let user_msg = tree.insert_new_message(user_msg)?;
         let user_id = user_msg.id;
-        store.insert_message(&user_msg)?;
-
-        // Auto-title brand new conversations from the first user prompt.
-        let mut conversations_changed = created_conversation;
-        let existing_title = tree.conversation().title.trim();
-        if auto_title_enabled
-            && (existing_title.is_empty()
-                || existing_title.eq_ignore_ascii_case("new chat")
-                || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
-            && let Some(derived) = derive_conversation_title(&content_clone)
-        {
-            tree.conversation_mut().title = derived.clone();
-            store.set_automatic_title(conversation_id, &derived, user_id)?;
-            conversations_changed = true;
-        }
 
         // Snapshot prompt history BEFORE appending the empty assistant placeholder.
         let history: Vec<Message> = tree.active_path(user_id).into_iter().cloned().collect();
@@ -151,8 +134,32 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             MessageStatus::Streaming,
         );
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
-        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
+        // Last of the steps that can fail, because a failure after this would hand back a message
+        // that is already saved.
+        tree.conversation_mut().updated_at = store.insert_turn(&user_msg, &assistant_msg)?;
+        // Here and not after the task: quitting drops the handler but lets this closure finish.
+        task_state.finish_send(send_id, conversation_id, SendOutcome::Saved);
+
+        // Auto-title brand new conversations from the first user prompt. Only now, so that a chat
+        // never has the title of a message that is not in it. The message is saved, so a failure
+        // here must not reject it.
+        let mut conversations_changed = created_conversation;
+        let existing_title = tree.conversation().title.trim();
+        if auto_title_enabled
+            && (existing_title.is_empty()
+                || existing_title.eq_ignore_ascii_case("new chat")
+                || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
+            && let Some(derived) = derive_conversation_title(&content_clone)
+        {
+            match store.set_automatic_title(conversation_id, &derived, user_id) {
+                Ok(true) => {
+                    tree.conversation_mut().title = derived;
+                    conversations_changed = true;
+                }
+                Ok(false) => {}
+                Err(err) => tracing::warn!(error = %err, "could not store an automatic title"),
+            }
+        }
 
         Ok::<_, shale_store::StoreError>((
             tree,
@@ -174,10 +181,17 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
                 "Send Failed",
                 format!("Could not save message: {err}"),
             );
+            end_send(state, send_id, conversation_id, SendOutcome::Rejected).await;
             return;
         }
         Err(err) => {
             tracing::error!(error = %err, "send_message preparation panicked");
+            state.notify(
+                NotificationLevel::Error,
+                "Send Failed",
+                "Could not save message: unexpected internal error",
+            );
+            end_send(state, send_id, conversation_id, SendOutcome::Rejected).await;
             return;
         }
     };
@@ -245,6 +259,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let store = Arc::clone(&state.store);
     let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
+    let (rejected_content, rejected_attachments) = (new_content.clone(), attachments.clone());
 
     let prep = tokio::task::spawn_blocking(move || {
         let omitted_images = clean_message_images(&mut new_content, &mut attachments);
@@ -258,7 +273,6 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
         })?;
-        store.insert_message(&branched_msg)?;
 
         let history: Vec<Message> = tree.active_path(branched_id).into_iter().cloned().collect();
 
@@ -271,25 +285,30 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             MessageStatus::Streaming,
         );
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
-        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
+        tree.conversation_mut().updated_at = store.insert_turn(&branched_msg, &assistant_msg)?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history, omitted_images))
     })
     .await;
 
-    let (tree, assistant_msg, history, omitted_images) = match prep {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Edit & Branch Failed",
-                format!("{err}"),
-            );
-            return;
-        }
+    let saved = match prep {
+        Ok(Ok(tuple)) => Ok(tuple),
+        Ok(Err(err)) => Err(err.to_string()),
         Err(err) => {
             tracing::error!(error = %err, "edit_and_branch preparation panicked");
+            Err("unexpected internal error".to_owned())
+        }
+    };
+    let (tree, assistant_msg, history, omitted_images) = match saved {
+        Ok(tuple) => tuple,
+        Err(error) => {
+            state.notify(NotificationLevel::Error, "Edit & Branch Failed", error);
+            state.emit(CoreEvent::EditRejected {
+                conversation_id,
+                target_message_id,
+                content: rejected_content,
+                attachments: rejected_attachments,
+            });
             return;
         }
     };

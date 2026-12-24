@@ -154,8 +154,7 @@ impl ShaleRootView {
     ) {
         // Holding the key must not send the server's text when the reply arrives.
         ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.replace_composer_text_undoably(String::new(), window, cx);
         if prompt.arguments.is_empty() {
             self.request_mcp_prompt(prompt, BTreeMap::new());
             self.composer_input.update(cx, |s, cx| s.focus(window, cx));

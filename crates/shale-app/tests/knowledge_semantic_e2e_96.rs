@@ -240,7 +240,10 @@ async fn engine_indexes_and_retrieves_paraphrased_docs_via_mock_http_embeddings_
     // Dropping the folder must not send its text to the endpoint before the user confirms.
     handle
         .send(AppCommand::AttachFiles {
-            window_id: shale_core::WindowId::new(),
+            target: shale_core::ComposerTarget {
+                window_id: shale_core::WindowId::new(),
+                conversation_id: None,
+            },
             paths: vec![docs_dir.to_string_lossy().into_owned()],
         })
         .expect("send AttachFiles");

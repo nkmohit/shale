@@ -64,7 +64,10 @@ async fn attaching_a_pdf_reports_text_it_cannot_decode() {
     let (engine, mut rx) = spawn_engine();
 
     let attach = |path: &Path| AppCommand::AttachFiles {
-        window_id: shale_core::WindowId::new(),
+        target: shale_core::ComposerTarget {
+            window_id: shale_core::WindowId::new(),
+            conversation_id: None,
+        },
         paths: vec![path.to_string_lossy().into_owned()],
     };
     engine.send(attach(&opaque)).expect("send");
@@ -103,7 +106,10 @@ async fn note_about_missing_text_survives_the_size_limit() {
     let (engine, mut rx) = spawn_engine();
     engine
         .send(AppCommand::AttachFiles {
-            window_id: shale_core::WindowId::new(),
+            target: shale_core::ComposerTarget {
+                window_id: shale_core::WindowId::new(),
+                conversation_id: None,
+            },
             paths: vec![path.to_string_lossy().into_owned()],
         })
         .expect("send");

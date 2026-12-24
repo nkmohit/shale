@@ -2,6 +2,7 @@
 
 mod analytics;
 mod arena;
+mod composer_drafts;
 pub(crate) mod conversations;
 mod folders;
 mod mcp;

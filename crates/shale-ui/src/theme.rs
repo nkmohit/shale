@@ -5,13 +5,16 @@
 //! popover shadows, focus rings, and tabular mono telemetry.
 
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
+use gpui_kit::component::input::CursorBlink;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, box_shadow};
 use gpui_kit::{
-    AnyView, App, BoxShadow, Div, FontFeatures, FontId, FontWeight, Hsla, Pixels, Rgba,
-    SharedString, Styled as _, TextSystem, Window, div, font, hsla, prelude::*, px, rgb, rgba,
+    AnyView, App, BoxShadow, Div, FontFeatures, FontId, FontWeight, Global, Hsla, Pixels, Rgba,
+    SharedString, Styled as _, TextSystem, Window, WindowId, div, font, hsla, prelude::*, px, rgb,
+    rgba,
 };
 use serde_json::json;
 use shale_core::usage_by_day::CostKnowledge;
@@ -1394,6 +1397,41 @@ pub fn apply_shale_theme_with_typography(
 
     let derived = DerivedTextColors::derive(DerivedTextInputs::from_theme(cx.theme()));
     cx.set_global(derived);
+}
+
+/// How long the caret of a focused input blinks after the last key press or change of focus.
+const CARET_BLINK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The Shale window that has the keyboard, if any.
+struct ActiveWindow(Option<WindowId>);
+
+impl Global for ActiveWindow {}
+
+/// Stops the caret from blinking while no Shale window is active. In the active window, it stops
+/// after [`CARET_BLINK_TIMEOUT`].
+///
+/// Every blink draws the whole window, also in an inactive one, where no caret is shown. The
+/// composer has the focus most of the time, so an idle Shale would never sleep.
+pub(crate) fn sync_caret_blink(window: &Window, cx: &mut App) {
+    let this_window = window.window_handle().window_id();
+    let active = cx.try_global::<ActiveWindow>().and_then(|active| active.0);
+    let active = if window.is_window_active() {
+        Some(this_window)
+    } else {
+        active.filter(|id| *id != this_window)
+    };
+    cx.set_global(ActiveWindow(active));
+
+    let blink = if active.is_some() {
+        CursorBlink::default().with_idle_timeout(CARET_BLINK_TIMEOUT)
+    } else {
+        CursorBlink::steady()
+    };
+    if cx.theme().cursor_blink != blink {
+        Theme::global_mut(cx).cursor_blink = blink;
+        // The inputs read the copy in the Base layer.
+        gpui_kit::base::Theme::global_mut(cx).cursor_blink = blink;
+    }
 }
 
 /// Parses a Zed theme JSON document and live-applies its first variant to GPUI's [`Theme`].

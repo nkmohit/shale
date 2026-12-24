@@ -1127,7 +1127,20 @@ fn issue_585_template_fields_survive_a_change_of_chat(cx: &mut TestAppContext) {
     enter_line(cx, handle, &view, "/fix it panics");
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        let tree = view.read(cx).state().active_tree.clone().unwrap();
         window.click("sidebar-new-chat", cx);
+        window.render_frame(cx);
+        // The fields belong to the draft of their chat and come back with it.
+        assert!(window.try_find("shale-prompt-var-bar").is_none());
+        view.update(cx, |v, cx| {
+            v.state_mut().pending_conversation_id = Some(tree.conversation().id);
+            let tree = Box::new(tree);
+            v.apply_core_event(
+                shale_core::CoreEvent::ConversationLoaded { tree },
+                window,
+                cx,
+            );
+        });
         window.render_frame(cx);
         assert!(window.try_find("shale-prompt-var-bar").is_some());
     })

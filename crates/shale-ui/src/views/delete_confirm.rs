@@ -237,10 +237,12 @@ impl ShaleRootView {
             self.state.active_tree = None;
             self.state.invalidate_active_path_cache();
             self.cancel_edit_and_branch(window, cx);
+            self.leave_chat_draft(window, cx);
             self.scroller.update(cx, |s, cx| s.reset(0, cx));
         }
         self.state.active_thread_menu_id = None;
         self.emit_command(AppCommand::DeleteConversation { conversation_id });
+        self.show_new_chat_draft_if_idle();
     }
 
     pub(crate) fn render_delete_confirm(

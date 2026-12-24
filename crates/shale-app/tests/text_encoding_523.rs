@@ -41,7 +41,10 @@ async fn run_command(command: AppCommand, mut on_event: impl FnMut(CoreEvent) ->
 /// Attaches each path in turn and returns the decoded text or the error.
 async fn attach_all(paths: &[&Path]) -> Vec<Result<String, String>> {
     let command = AppCommand::AttachFiles {
-        window_id: WindowId::new(),
+        target: shale_core::ComposerTarget {
+            window_id: WindowId::new(),
+            conversation_id: None,
+        },
         paths: paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -162,7 +165,10 @@ async fn guessed_encoding_is_reported_to_the_user() {
 
     // The marked file comes first, so a warning about it would be seen first.
     let attached = first_warning(AppCommand::AttachFiles {
-        window_id: WindowId::new(),
+        target: shale_core::ComposerTarget {
+            window_id: WindowId::new(),
+            conversation_id: None,
+        },
         paths: vec![path_text(&utf16), path_text(&legacy)],
     })
     .await;
@@ -199,7 +205,10 @@ async fn files_attached_together_share_one_warning() {
     let mut warnings = Vec::new();
     run_command(
         AppCommand::AttachFiles {
-            window_id: WindowId::new(),
+            target: shale_core::ComposerTarget {
+                window_id: WindowId::new(),
+                conversation_id: None,
+            },
             paths,
         },
         |event| match event {

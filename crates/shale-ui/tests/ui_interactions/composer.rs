@@ -497,6 +497,13 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
             "dropping a file path must emit AppCommand::AttachFiles, got: {:?}",
             *emitted
         );
+        let target = emitted
+            .iter()
+            .find_map(|cmd| match cmd {
+                AppCommand::AttachFiles { target, .. } => Some(*target),
+                _ => None,
+            })
+            .unwrap();
         drop(emitted);
 
         // 2. Engine responds off-thread with CoreEvent::ContextAttachmentReady -> Image chip appears.
@@ -513,6 +520,7 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
             v.apply_core_event(
                 CoreEvent::ContextAttachmentReady {
                     window_id: v.state().window_id,
+                    target: Some(target),
                     attachment: png_att,
                     source_url: None,
                 },
@@ -1411,7 +1419,7 @@ fn image_pasted_during_an_edit_stays_with_the_edit(cx: &mut TestAppContext) {
 
 /// The draft follows the user to another chat, while an edit ends with the chat it belongs to.
 #[gpui_kit::test]
-fn pasted_image_follows_its_draft_when_the_chat_changes(cx: &mut TestAppContext) {
+fn pasted_image_that_is_not_ready_when_the_chat_changes_is_reported(cx: &mut TestAppContext) {
     for paste_into_edit in [false, true] {
         let (tree, _) = tree_with_image_prompt("describe this");
         let (other_tree, _) = tree_with_image_prompt("other chat");
@@ -1433,14 +1441,9 @@ fn pasted_image_follows_its_draft_when_the_chat_changes(cx: &mut TestAppContext)
         cx.run_until_parked();
 
         cx.update_window(handle.into(), |_, _, cx| {
-            let attached = composer_snapshot(&view, cx).1;
-            if paste_into_edit {
-                assert_eq!(attached, ["draft.png"]);
-                assert_eq!(toast_titles(&view, cx), ["Pasted Image Not Attached"]);
-            } else {
-                assert_eq!(attached, ["draft.png", PASTED_BITMAP]);
-                assert!(toast_titles(&view, cx).is_empty());
-            }
+            // The draft went away with its chat, and the image must not reach the other one.
+            assert!(composer_snapshot(&view, cx).1.is_empty());
+            assert_eq!(toast_titles(&view, cx), ["Pasted Image Not Attached"]);
         })
         .unwrap();
     }
@@ -1471,12 +1474,39 @@ fn conversation_changes_never_leave_edit_text_in_the_composer(cx: &mut TestAppCo
     let (tree, msg_id) = tree_with_image_prompt("describe this");
     let conversation_id = tree.conversation().id;
     let (other_tree, _) = tree_with_image_prompt("other chat");
-    let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree.clone()));
+    let (handle, view, commands) = mount_window(cx, state_with_draft_attachment(tree.clone()));
     let draft = ("follow-up idea".to_owned(), vec!["draft.png".to_owned()]);
+    let nothing = (String::new(), Vec::<String>::new());
+    // The draft the window last returned to the engine because it left the chat.
+    let given_back = || -> (String, Vec<String>) {
+        let drained: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        drained
+            .into_iter()
+            .find_map(|command| match command {
+                AppCommand::SaveComposerDraft {
+                    conversation_id: Some(id),
+                    text,
+                    attachments: Some(attachments),
+                    closing: true,
+                    ..
+                } if id == conversation_id => {
+                    Some((text, attachments.into_iter().map(|a| a.name).collect()))
+                }
+                _ => None,
+            })
+            .expect("the draft is given back")
+    };
+    let write_draft = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        view.update(cx, |v, cx| {
+            v.state_mut().composer_attachments = vec![edit_test_attachment("draft.png")];
+            let composer = v.composer_input().clone();
+            composer.update(cx, |s, cx| s.set_value("follow-up idea", window, cx));
+        });
+    };
 
     cx.update_window(handle.into(), |_, window, cx| {
         let composer = view.read(cx).composer_input().clone();
-        composer.update(cx, |s, cx| s.set_value("follow-up idea", window, cx));
+        write_draft(window, cx);
         let load = |tree: &ConversationTree| CoreEvent::ConversationLoaded {
             tree: Box::new(tree.clone()),
         };
@@ -1488,15 +1518,17 @@ fn conversation_changes_never_leave_edit_text_in_the_composer(cx: &mut TestAppCo
         assert_eq!(view.read(cx).state().editing_message_id, Some(msg_id));
         assert_eq!(composer_snapshot(&view, cx).0, "half-typed edit");
 
-        // Another conversation ends the edit and brings the draft back.
+        // Another conversation ends the edit. The draft, not the edit text, stays with its chat.
         view.update(cx, |v, cx| {
             v.apply_core_event(load(&other_tree), window, cx);
         });
         assert_eq!(view.read(cx).state().editing_message_id, None);
-        assert_eq!(composer_snapshot(&view, cx), draft);
+        assert_eq!(composer_snapshot(&view, cx), nothing);
+        assert_eq!(given_back(), draft);
 
         // So does deleting the conversation being edited.
         view.update(cx, |v, cx| v.apply_core_event(load(&tree), window, cx));
+        write_draft(window, cx);
         window.render_frame(cx);
         window.press(&mod_shortcut("e"), cx);
         assert_eq!(view.read(cx).state().editing_message_id, Some(msg_id));
@@ -1508,22 +1540,25 @@ fn conversation_changes_never_leave_edit_text_in_the_composer(cx: &mut TestAppCo
             );
         });
         assert_eq!(view.read(cx).state().editing_message_id, None);
-        assert_eq!(composer_snapshot(&view, cx), draft);
+        assert_eq!(composer_snapshot(&view, cx), nothing);
+        assert_eq!(given_back(), draft);
 
         // And starting a new chat.
         view.update(cx, |v, cx| v.apply_core_event(load(&tree), window, cx));
+        write_draft(window, cx);
         window.render_frame(cx);
         window.press(&mod_shortcut("e"), cx);
         assert_eq!(view.read(cx).state().editing_message_id, Some(msg_id));
         window.press(&mod_shortcut("n"), cx);
         assert_eq!(view.read(cx).state().editing_message_id, None);
-        assert_eq!(composer_snapshot(&view, cx), draft);
+        assert_eq!(composer_snapshot(&view, cx), nothing);
+        assert_eq!(given_back(), draft);
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
-fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestAppContext) {
+fn deleting_the_edited_chat_from_the_sidebar_empties_the_composer(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -1543,13 +1578,8 @@ fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestApp
 
         assert!(view.read(cx).state().active_tree.is_none());
         assert_eq!(view.read(cx).state().editing_message_id, None);
-        assert_eq!(
-            composer_snapshot(&view, cx),
-            (
-                "follow-up idea".to_owned(),
-                vec!["shale_architecture.md".to_owned()]
-            )
-        );
+        // The draft belonged to the deleted chat, so it must not turn up in the next one.
+        assert_eq!(composer_snapshot(&view, cx), (String::new(), Vec::new()));
     })
     .unwrap();
 }
@@ -2374,7 +2404,7 @@ fn dropped_file_is_attached_only_to_the_window_that_received_it(cx: &mut TestApp
         .unwrap()
         .iter()
         .find_map(|cmd| match cmd {
-            AppCommand::AttachFiles { window_id, .. } => Some(*window_id),
+            AppCommand::AttachFiles { target, .. } => Some(*target),
             _ => None,
         })
         .expect("window B must emit AttachFiles");
@@ -2382,7 +2412,8 @@ fn dropped_file_is_attached_only_to_the_window_that_received_it(cx: &mut TestApp
     // The engine broadcasts every result to both windows.
     let events = [
         CoreEvent::ContextAttachmentReady {
-            window_id: origin,
+            window_id: origin.window_id,
+            target: Some(origin),
             attachment: shale_core::Attachment {
                 id: shale_core::AttachmentId::new(),
                 name: "notes.md".into(),
@@ -2395,7 +2426,7 @@ fn dropped_file_is_attached_only_to_the_window_that_received_it(cx: &mut TestApp
             source_url: None,
         },
         CoreEvent::ContextAttachmentFailed {
-            window_id: origin,
+            window_id: origin.window_id,
             label: "blob.bin".into(),
             error: "unsupported binary file".into(),
             source_url: None,

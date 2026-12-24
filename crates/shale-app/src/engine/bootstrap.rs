@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
+use super::drafts::flush_drafts_for_shutdown;
 use super::knowledge::resume_interrupted_indexing;
 use super::mcp::reconcile_saved_always_allow;
 use super::preferences::{load_preferences, send_preferences_to_new_window};
@@ -24,6 +25,8 @@ pub(super) async fn run_engine_loop(
     startup_max_seq: Option<i64>,
 ) {
     if state.shutdown.is_cancelled() {
+        take_in_last_commands(&state, &mut cmd_rx);
+        flush_drafts_for_shutdown(&state).await;
         shutdown_engine(&state).await;
         return;
     }
@@ -44,22 +47,32 @@ pub(super) async fn run_engine_loop(
     }
 
     state.shutdown.cancel();
-    // Save messages that the user sent right before quitting.
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        if matches!(
-            cmd.command,
-            AppCommand::StartConversation { .. }
-                | AppCommand::SendMessage { .. }
-                | AppCommand::EditAndBranch { .. }
-                | AppCommand::PromoteQuickAsk { .. }
-        ) {
-            dispatch_command(&state, cmd);
-        }
-    }
+    take_in_last_commands(&state, &mut cmd_rx);
     for task in bootstrap_tasks {
         task.abort();
     }
+    // First, because the rest can use up the time the application grants for quitting.
+    flush_drafts_for_shutdown(&state).await;
     shutdown_engine(&state).await;
+}
+
+/// Saves what the user sent or typed right before quitting. Drops all other commands.
+fn take_in_last_commands(
+    state: &Arc<EngineState>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<WindowCommand>,
+) {
+    cmd_rx.close();
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd.command {
+            AppCommand::StartConversation { .. }
+            | AppCommand::SendMessage { .. }
+            | AppCommand::EditAndBranch { .. }
+            | AppCommand::PromoteQuickAsk { .. } => dispatch_command(state, cmd),
+            command @ (AppCommand::SaveComposerDraft { .. }
+            | AppCommand::AddDraftAttachment { .. }) => state.queue_draft_command(command),
+            _ => {}
+        }
+    }
 }
 
 pub(super) async fn shutdown_engine(state: &Arc<EngineState>) {

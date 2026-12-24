@@ -120,7 +120,7 @@ The chat composer and the Arena composer handle these keys themselves. Slash com
 
 | Action | macOS | Windows / Linux | Behavior |
 | --- | --- | --- | --- |
-| Send message | `↵` | `Enter` | Submits the prompt when the send mode is **Enter sends** (the default) |
+| Send message | `↵` | `Enter` | Submits the prompt when the send mode is **Enter sends** (the default). In the chat composer, Undo (`⌘Z` / `Ctrl+Z`) brings the sent text back, without its attachments |
 | Insert newline | `⇧↵` | `Shift+Enter` | Inserts a line break without submitting |
 | Slash commands | `/` | `/` | Opens slash commands and the prompt library at the start of the chat composer |
 
@@ -181,7 +181,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 
 | Action | macOS | Windows / Linux | Context |
 | --- | --- | --- | --- |
-| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar list (threads and folders) |
+| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar list (threads and folders; choosing a chat focuses the composer; from there `F6` moves to the list, or to the Inspector first if that is open) |
 | Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread or toggles focused sidebar folder |
 | Close / open folder | `←` / `→` | `Left` / `Right` | Focused Sidebar row. `Left` on a thread goes to its folder, `Right` on an open folder goes to its first thread |
 | Rename thread or folder | `F2` | `F2` | Focused Sidebar row |

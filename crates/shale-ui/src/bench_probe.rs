@@ -1982,6 +1982,15 @@ mod tests {
             max_wait_frames_per_input: 12,
         };
 
+        // The composer has the focus from the start, and its focus transition asks for frames.
+        for _ in 0..125 {
+            cx.executor().advance_clock(Duration::from_millis(8));
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx);
+            })
+            .expect("window is open");
+        }
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             view.update(cx, |v, cx| {
