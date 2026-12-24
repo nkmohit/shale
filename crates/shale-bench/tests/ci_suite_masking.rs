@@ -246,6 +246,29 @@ fn ci_workflow_enforces_pr_and_headline_budget_gates() {
         pr_job.contains("shale-bench") && pr_job.contains("--fail-on-budget"),
         "pr-budget-gates must enforce shale-bench ci --fail-on-budget"
     );
+    assert!(
+        pr_job.contains("--skip-ui-gates") && !perf_job.contains("--skip-ui-gates"),
+        "the UI ceilings need optimized code, so only perf-and-size-gates may enforce them"
+    );
+    assert!(
+        !pr_job.contains("--release") && pr_job.contains("shared-key: test-ubuntu-latest"),
+        "pr-budget-gates must stay fast: no optimized build and no build cache of its own"
+    );
+    let perf_step = |text: &str| {
+        perf_job
+            .split("      - name: ")
+            .find(|step| step.contains(text))
+            .unwrap_or_else(|| panic!("perf-and-size-gates has no step with {text}"))
+    };
+    assert!(
+        perf_step("shale-bench regression --baseline")
+            .contains("The baseline is main at ${BASELINE_SHA}, not the base commit"),
+        "a comparison with an older main must say so"
+    );
+    assert!(
+        perf_step("name: main-benchmark\n").contains("if: ${{ github.ref == 'refs/heads/main' }}"),
+        "only main may upload the benchmark that pull requests are compared with"
+    );
 
     assert!(
         perf_job.contains("--app-gates") && perf_job.contains("--require-app-gates"),

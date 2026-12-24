@@ -848,6 +848,9 @@ jobs:
             exit 1
           fi
 
+      - name: Build optimized benchmark
+        run: cargo build --release -p shale-bench --locked
+
       - name: Run deterministic CI & headline app benchmark gates
         # Without --app-gates the cold start, idle RSS and idle CPU gates report SKIPPED,
         # which --fail-on-budget accepts. Keep these flags in step with ci.yml.

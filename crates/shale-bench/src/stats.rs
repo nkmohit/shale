@@ -89,6 +89,24 @@ pub fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
     }
 }
 
+/// Returns the smallest value of each position over several passes of the same work.
+///
+/// Returns `None` when there is no pass or the passes have different lengths.
+#[must_use]
+pub fn fastest_per_sample(passes: &[Vec<f64>]) -> Option<Vec<f64>> {
+    let (first, rest) = passes.split_first()?;
+    let mut fastest = first.clone();
+    for pass in rest {
+        if pass.len() != fastest.len() {
+            return None;
+        }
+        for (best, &sample) in fastest.iter_mut().zip(pass) {
+            *best = best.min(sample);
+        }
+    }
+    Some(fastest)
+}
+
 /// Escapes a field value according to RFC 4180 CSV rules.
 #[must_use]
 pub fn csv_escape(field: &str) -> String {
@@ -127,6 +145,14 @@ mod tests {
         assert_eq!(single.count, 1);
         assert!((single.p50 - 42.25).abs() < 1e-9);
         assert!((single.p99 - 42.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fastest_per_sample_drops_noise_but_keeps_work_that_is_always_slow() {
+        let passes = [vec![1.0, 9.0, 50.0], vec![40.0, 8.0, 1.5]];
+        assert_eq!(fastest_per_sample(&passes), Some(vec![1.0, 8.0, 1.5]));
+        assert_eq!(fastest_per_sample(&[vec![1.0], vec![]]), None);
+        assert_eq!(fastest_per_sample(&[]), None);
     }
 
     #[test]

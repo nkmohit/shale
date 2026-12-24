@@ -24,12 +24,13 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
         cfg.budgets.arena_flush_cpu_p95_ms *= 25.0;
         cfg.budgets.knowledge_1k_p50_ms *= 10.0;
         cfg.budgets.knowledge_1k_p95_ms *= 10.0;
-        cfg.budgets.scroll_10k_headless_p50_ms *= 4.0;
-        cfg.budgets.scroll_10k_headless_p95_ms *= 4.0;
-        cfg.budgets.token_to_pixels_p50_ms *= 4.0;
-        cfg.budgets.token_to_pixels_p95_ms *= 4.0;
-        cfg.budgets.keystroke_to_glyph_p50_ms *= 4.0;
-        cfg.budgets.keystroke_to_glyph_p95_ms *= 4.0;
+        // `CiBudgets` has no ceilings for unoptimized builds, so this test sets its own.
+        cfg.budgets.scroll_10k_headless_p50_ms = 1_400.0;
+        cfg.budgets.scroll_10k_headless_p95_ms = 2_000.0;
+        cfg.budgets.token_to_pixels_p50_ms = 800.0;
+        cfg.budgets.token_to_pixels_p95_ms = 1_200.0;
+        cfg.budgets.keystroke_to_glyph_p50_ms = 800.0;
+        cfg.budgets.keystroke_to_glyph_p95_ms = 1_200.0;
     }
 
     let report = run_ci_suite(&cfg).await.expect("run ci suite");
@@ -158,8 +159,33 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     assert!(md.contains("Methodology & Scope Notes"));
     assert!(md.contains("Knowledge Base Hybrid Search"));
     assert!(md.contains("10k Scroll Frame Pacing"));
-    assert!(md.contains("Token Arrival to Pixels"));
-    assert!(md.contains("Keystroke to Glyph"));
+    assert!(md.contains("Stream Delta Apply + CPU Paint Proxy"));
+    assert!(md.contains("Key Input + CPU Paint Proxy"));
+    assert!(md.contains("Every enforced bucket must meet its ceilings"));
+    let bucket_table = md
+        .split("### Latency by Workload Bucket")
+        .nth(1)
+        .expect("bucket table");
+    for bucket in [
+        "common words",
+        "selective",
+        "no hit",
+        "phrase and prefix",
+        "long pasted text",
+        "non-ASCII",
+        "continuous wheel scroll",
+        "jump to top, cold rows and tail",
+        "new reply",
+        "20 KB reply, open code fence",
+        "50 KB reply, open code fence",
+        "empty composer",
+        "4 KB draft",
+    ] {
+        assert!(
+            bucket_table.contains(&format!(" | {bucket} | ")),
+            "{bucket} is missing"
+        );
+    }
     assert!(md.contains("Idle CPU (Background)"));
     assert!(md.contains("Local Knowledge Base Indexing & Hybrid Search Telemetry"));
     assert!(md.contains("docs/sec"));
@@ -485,15 +511,34 @@ async fn fts5_gate_enforces_p95_budget_failure() {
 }
 
 #[test]
+fn skipped_ui_gates_are_reported_but_not_measured() {
+    let cfg = CiRunConfig {
+        skip_ui_gates: true,
+        ..Default::default()
+    };
+    let report = bench_headless_ui_gates(&cfg).expect("skip headless UI gates");
+    assert_eq!(report.gates.len(), 3);
+    assert!(report.buckets.is_empty());
+    for gate in &report.gates {
+        assert_eq!(gate.status, GateStatus::Skipped, "{}", gate.gate_id);
+        assert!(gate.stats.is_none());
+    }
+}
+
+#[test]
 fn headless_ui_gates_measure_scroll_token_and_keystroke_and_enforce_p95() {
     let mut cfg = CiRunConfig {
         ui_scroll_steps: 8,
         ui_token_samples: 8,
         ui_keystroke_samples: 8,
+        ui_scroll_rows: 0,
+        latency_passes: 2,
         ..Default::default()
     };
 
-    let gates = bench_headless_ui_gates(&cfg).expect("run headless UI gates");
+    let gates = bench_headless_ui_gates(&cfg)
+        .expect("run headless UI gates")
+        .gates;
     assert_eq!(gates.len(), 3);
     assert_eq!(gates[0].gate_id, "gate8a_scroll_10k_frame_pacing");
     assert_eq!(gates[1].gate_id, "gate8b_token_to_pixels");
@@ -521,7 +566,10 @@ fn headless_ui_gates_measure_scroll_token_and_keystroke_and_enforce_p95() {
     cfg.budgets.keystroke_to_glyph_p50_ms = 10_000.0;
     cfg.budgets.keystroke_to_glyph_p95_ms = 0.000_1;
 
-    let fail_gates = bench_headless_ui_gates(&cfg).expect("run tight headless UI gates");
+    cfg.latency_passes = 1;
+    let fail_gates = bench_headless_ui_gates(&cfg)
+        .expect("run tight headless UI gates")
+        .gates;
     for gate in &fail_gates {
         assert_eq!(
             gate.status,
@@ -1586,6 +1634,7 @@ time.sleep(10)
         },
         seed: DEFAULT_SEED,
         gates,
+        latency_buckets: Vec::new(),
         arena_detail: ArenaThroughputReport {
             columns: Vec::new(),
             total_tokens_received: 800,

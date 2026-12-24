@@ -32,11 +32,13 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store};
 use uuid::Uuid;
 
+use crate::corpus::{NON_ASCII_SENTENCES, rare_reference, zipf_paragraph};
+
 /// Default 64-bit deterministic seed (`"SHALE_B1"` in ASCII hex).
 pub const DEFAULT_SEED: u64 = 0x5348_414C_455F_4231;
 
 /// Fixed reference epoch (`2026-01-15T09:00:00Z`) so generated timestamps never depend on wall clock.
-const BASE_EPOCH_SECS: i64 = 1_768_467_600;
+pub(crate) const BASE_EPOCH_SECS: i64 = 1_768_467_600;
 
 /// Platform-independent `SplitMix64` deterministic pseudo-random generator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,7 +369,7 @@ const FOLLOWUP_VERBS: &[&str] = &[
     "Analyze p95/p99 contention bottlenecks in",
 ];
 
-const PROSE_PARAGRAPHS: &[&str] = &[
+pub(crate) const PROSE_PARAGRAPHS: &[&str] = &[
     "Under sustained concurrent load, tail latency is dominated by queuing delay and cache-line bouncing rather than raw instruction throughput. Keeping hot metadata structures compact and avoiding per-chunk heap allocations ensures the working set stays resident in L1/L2 cache across context switches.",
     "When decoupling background I/O tasks from an immediate-mode GPU UI thread, streaming deltas must be coalesced into fixed 8 ms frame windows. Emitting at most one state mutation per vsync interval eliminates redundant layout passes while preserving sub-frame responsiveness at 120 Hz.",
     "In SQLite WAL mode, readers snapshot a consistent end-mark in the write-ahead log without blocking concurrent single-writer transactions. Pairing `PRAGMA synchronous = NORMAL` with bounded batch transactions and an FTS5 `porter unicode61` index delivers single-digit millisecond full-text search across 100,000+ documents.",
@@ -376,7 +378,7 @@ const PROSE_PARAGRAPHS: &[&str] = &[
     "Subprocess isolation for local tool execution requires clearing inherited environment variables so provider API credentials never leak into child address spaces. Explicit per-invocation user approval gates ensure untrusted tool arguments cannot execute side effects silently.",
 ];
 
-/// Diverse 50-query benchmark workload exercising single terms, multi-term AND, phrases, and prefixes.
+/// Query rotation of the soak benchmark, exercising single terms, multi-term AND, phrases, and prefixes.
 pub const DEFAULT_FTS5_BENCH_QUERIES: &[&str] = &[
     "sqlite",
     "vulkan",
@@ -431,7 +433,7 @@ pub const DEFAULT_FTS5_BENCH_QUERIES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy)]
-enum CodeLang {
+pub(crate) enum CodeLang {
     Rust,
     Python,
     TypeScript,
@@ -439,7 +441,7 @@ enum CodeLang {
 }
 
 impl CodeLang {
-    const ALL: &[Self] = &[Self::Rust, Self::Python, Self::TypeScript, Self::Sql];
+    pub(crate) const ALL: &[Self] = &[Self::Rust, Self::Python, Self::TypeScript, Self::Sql];
 
     const fn fence_tag(&self) -> &'static str {
         match self {
@@ -698,6 +700,15 @@ fn build_one_conversation(
         }
     }
 
+    // One to five messages share a reference that no other conversation contains.
+    for message in messages.iter_mut().take(1 + conv_index % 5) {
+        let _ = write!(
+            message.content,
+            "\n\nReference: {}",
+            rare_reference(conv_index)
+        );
+    }
+
     let updated_at = timestamp_from_offset_us(tick_us);
     let conversation = Conversation {
         id: conv_id,
@@ -801,6 +812,21 @@ fn make_message(
     }
 }
 
+/// Returns one of the fixed paragraphs, or in 3 of 4 cases one drawn from a vocabulary of 50,000
+/// words, so that the lengths of the FTS5 posting lists differ as in a real chat history.
+fn prose_paragraph(rng: &mut DeterministicRng) -> String {
+    let mut paragraph = if rng.chance_pct(25) {
+        (*rng.pick(PROSE_PARAGRAPHS, &PROSE_PARAGRAPHS[0])).to_owned()
+    } else {
+        zipf_paragraph(rng)
+    };
+    if rng.chance_pct(3) {
+        paragraph.push(' ');
+        paragraph.push_str(rng.pick(NON_ASCII_SENTENCES, &NON_ASCII_SENTENCES[0]));
+    }
+    paragraph
+}
+
 fn generate_user_prompt(rng: &mut DeterministicRng, depth: usize, compact_mode: bool) -> String {
     let fallback_verb = &FOLLOWUP_VERBS[0];
     let verb = *rng.pick(FOLLOWUP_VERBS, fallback_verb);
@@ -811,7 +837,7 @@ fn generate_user_prompt(rng: &mut DeterministicRng, depth: usize, compact_mode: 
     if compact_mode || rng.chance_pct(70) {
         format!("{verb} {topic} using `{symbol}` (turn {depth}, module `{tag}`).")
     } else {
-        let p = *rng.pick(PROSE_PARAGRAPHS, &PROSE_PARAGRAPHS[0]);
+        let p = prose_paragraph(rng);
         format!(
             "{verb} {topic} around `{symbol}` (turn {depth}, subsystem `{tag}`).\n\nContext from profiling:\n{p}"
         )
@@ -827,7 +853,7 @@ fn generate_assistant_reply(
     let &(topic, tag, symbol) = rng.pick(TOPICS, fallback_topic);
 
     if compact_mode {
-        let p = *rng.pick(PROSE_PARAGRAPHS, &PROSE_PARAGRAPHS[0]);
+        let p = prose_paragraph(rng);
         return format!("### {topic} (`{symbol}`)\n\n{p}");
     }
 
@@ -848,8 +874,7 @@ fn generate_assistant_reply(
         _ => rng.next_range(2, 4),
     };
     for i in 0..para_count {
-        let p = *rng.pick(PROSE_PARAGRAPHS, &PROSE_PARAGRAPHS[0]);
-        out.push_str(p);
+        out.push_str(&prose_paragraph(rng));
         if i + 1 < para_count {
             out.push_str("\n\n");
         }
@@ -875,7 +900,7 @@ fn generate_assistant_reply(
 
 /// Generates a syntactically realistic fenced code block in Rust, Python, TypeScript, or SQL
 /// whose inner code body contains `target_lines` (`15..=80`) lines.
-fn generate_fenced_code_block(
+pub(crate) fn generate_fenced_code_block(
     lang: CodeLang,
     target_lines: usize,
     tag: &str,

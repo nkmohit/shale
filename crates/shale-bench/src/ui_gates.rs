@@ -1,4 +1,4 @@
-//! Headless GPUI render/interaction gates (10k scroll, token-to-pixels, keystroke-to-glyph)
+//! Headless GPUI render/interaction gates (10k scroll, stream delta to paint, key input to paint)
 //! and real-binary desktop runtime gates (cold start, idle RSS, idle CPU).
 
 use std::fs::{self, File};
@@ -9,19 +9,25 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use gpui_kit::base::Root;
+use gpui_kit::component::input::Position;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
+use gpui_kit::{
+    AppContext as _, Entity, PlatformInput, ScrollDelta, ScrollEvent, TestAppContext, WindowHandle,
+    point, px, size,
+};
 use serde::{Deserialize, Serialize};
 use shale_core::{CoreEvent, Message, MessageStatus, ProviderKind};
 use shale_ui::{
-    CommandCallback, ShaleRootView, ShaleUiState, benchmark_10k_state, demo_showcase_state,
-    register_keybindings,
+    CommandCallback, ShaleRootView, ShaleUiState, demo_showcase_state, register_keybindings,
 };
 use tempfile::TempDir;
 
-use crate::budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
+use crate::budgets::{
+    CiBudgets, DesktopBudgets, GateMeasurement, GateStatus, LatencyBucket, worst_bucket,
+};
+use crate::corpus::{composer_draft, generate_mixed_thread, open_fence_reply};
 use crate::hardware::{
     HardwareInfo, has_display_server, is_software_rasterizer_env, read_self_pss_kb,
     read_self_rss_kb, sample_process_tree_cpu_secs, sample_process_tree_memory,
@@ -29,7 +35,7 @@ use crate::hardware::{
 };
 use crate::runner::{CiRunConfig, resolve_release_binary_path};
 use crate::seed::open_shale_store;
-use crate::stats::SummaryStats;
+use crate::stats::{SummaryStats, fastest_per_sample};
 
 /// Configuration for [`bench_app_runtime_gates_with_binary`].
 #[derive(Debug, Clone)]
@@ -137,257 +143,566 @@ fn mount_headless_window(
     Ok((handle, view))
 }
 
-/// Runs the three headless GPUI CPU-side render/interaction proxy gates:
-/// - Gate 8a: 10,000-message virtualized scroll frame pacing (`p50` + `p95`)
-/// - Gate 8b: Token arrival to rendered frame commit (`p50` + `p95`)
-/// - Gate 8c: Keystroke to rendered glyph frame commit (`p50` + `p95`)
-pub fn bench_headless_ui_gates(config: &CiRunConfig) -> Result<Vec<GateMeasurement>> {
-    let scroll_gate = bench_scroll_10k_frame_pacing(config)?;
-    let token_gate = bench_token_to_pixels(config)?;
-    let keystroke_gate = bench_keystroke_to_glyph(config)?;
-    Ok(vec![scroll_gate, token_gate, keystroke_gate])
+/// Results of the three headless GPUI gates, with the buckets behind each gate.
+#[derive(Debug, Clone)]
+pub struct UiGateReport {
+    pub gates: Vec<GateMeasurement>,
+    pub buckets: Vec<LatencyBucket>,
 }
 
-fn bench_scroll_10k_frame_pacing(config: &CiRunConfig) -> Result<GateMeasurement> {
-    let mut cx = TestAppContext::single();
-    let state_10k = benchmark_10k_state();
-    let total_msgs = state_10k.active_message_count();
-    let (handle, view) = mount_headless_window(&mut cx, state_10k)?;
-
-    let steps = config.ui_scroll_steps.max(5);
-    let mut samples_ms = Vec::with_capacity(steps);
-
-    cx.update_window(handle.into(), |_, window, cx| {
-        let scroller = view.read(cx).scroller().clone();
-        let count = scroller.read(cx).item_count();
-        let max_ix = count.saturating_sub(1);
-        let mid_ix = count / 2;
-
-        // Warmup frames so font/layout caches settle before sampling.
-        scroller.update(cx, |s, cx| {
-            let _ = s.scroll_to_item(mid_ix, cx);
+/// Runs the three headless GPUI CPU-side render/interaction proxy gates:
+/// - Gate 8a: wheel scrolling through a mixed 10,000-message thread, and jumps as a separate bucket
+/// - Gate 8b: stream delta to the frame that shows its text, by length of the reply
+/// - Gate 8c: key event to the frame that shows its glyph, by length of the draft
+///
+/// Every enforced bucket must meet the ceilings of its gate. The 20 KB and 50 KB replies of
+/// Gate 8b are only reported, and the jumps of Gate 8a have a ceiling for their median alone.
+pub fn bench_headless_ui_gates(config: &CiRunConfig) -> Result<UiGateReport> {
+    if config.skip_ui_gates {
+        return Ok(UiGateReport {
+            gates: skipped_ui_gates(&config.budgets),
+            buckets: Vec::new(),
         });
-        for _ in 0..3 {
-            window.render_frame(cx);
-        }
+    }
+    let mut report = UiGateReport {
+        gates: Vec::with_capacity(3),
+        buckets: Vec::new(),
+    };
+    for bench in [
+        bench_scroll_10k_frame_pacing,
+        bench_stream_delta_to_paint,
+        bench_key_input_to_paint,
+    ] {
+        let (gate, buckets) = bench(config)?;
+        report.gates.push(gate);
+        report.buckets.extend(buckets);
+    }
+    Ok(report)
+}
 
-        // Realistic 10k scroll pacing: sequential scrolling through mid-thread plus top/tail jumps.
-        for step in 0..steps {
-            let target = if step == 0 {
-                0
-            } else if step + 1 == steps {
-                max_ix
-            } else {
-                (mid_ix + step.saturating_mul(3)).min(max_ix)
-            };
-            let t0 = Instant::now();
-            scroller.update(cx, |s, cx| {
-                let _ = s.scroll_to_item(target, cx);
-            });
-            window.render_frame(cx);
-            samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
-        }
-    })
-    .map_err(|err| anyhow!("headless 10k scroll window update failed: {err}"))?;
+fn skipped_ui_gates(budgets: &CiBudgets) -> Vec<GateMeasurement> {
+    [
+        (
+            SCROLL_GATE_ID,
+            SCROLL_GATE_TITLE,
+            "wheel scrolling through a mixed thread",
+            budgets.scroll_10k_headless_p50_ms,
+            budgets.scroll_10k_headless_p95_ms,
+        ),
+        (
+            STREAM_GATE_ID,
+            STREAM_GATE_TITLE,
+            "`StreamDelta` events into replies of several lengths",
+            budgets.token_to_pixels_p50_ms,
+            budgets.token_to_pixels_p95_ms,
+        ),
+        (
+            KEY_GATE_ID,
+            KEY_GATE_TITLE,
+            "key events in the composer",
+            budgets.keystroke_to_glyph_p50_ms,
+            budgets.keystroke_to_glyph_p95_ms,
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(gate_id, title, workload, p50_limit, p95_limit)| GateMeasurement {
+            gate_id: gate_id.to_owned(),
+            title: title.to_owned(),
+            workload: workload.to_owned(),
+            unit: "ms".to_owned(),
+            budget_label: format!("p50 < {p50_limit:.1} ms & p95 < {p95_limit:.1} ms"),
+            budget_limit: p95_limit,
+            stats: None,
+            status: GateStatus::Skipped,
+            notes:
+                "not measured because of `--skip-ui-gates`; the ceilings need an optimized build"
+                    .to_owned(),
+        },
+    )
+    .collect()
+}
 
-    let stats = SummaryStats::from_samples(&samples_ms);
+/// Runs `pass` `passes` times and keeps the shortest time of each sample.
+///
+/// Every pass does the same work in the same order, and other programs on a busy machine can only
+/// make a sample slower. The minimum therefore removes that noise but keeps a frame that is slow
+/// each time. Each pass has its own thread because the UI caches parsed math and laid out diagrams
+/// per thread: on a shared thread only the first pass would start cold.
+fn fastest_of_passes(
+    passes: usize,
+    pass: impl Fn() -> Result<Vec<f64>> + Sync,
+) -> Result<Vec<f64>> {
+    let mut all_passes = Vec::with_capacity(passes.max(1));
+    for _ in 0..passes.max(1) {
+        let samples = thread::scope(|scope| {
+            thread::Builder::new()
+                .name("ui-gate-pass".to_owned())
+                // Unoptimized layout code needs more than the 2 MiB of a spawned thread.
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, &pass)
+                .context("failed to start a UI gate thread")?
+                .join()
+                .map_err(|_| anyhow!("a UI gate pass panicked"))?
+        })?;
+        all_passes.push(samples);
+    }
+    fastest_per_sample(&all_passes).context("UI gate passes recorded different sample counts")
+}
+
+const SCROLL_GATE_ID: &str = "gate8a_scroll_10k_frame_pacing";
+const SCROLL_GATE_TITLE: &str = "10k Scroll Frame Pacing (Headless GPUI)";
+const STREAM_GATE_ID: &str = "gate8b_token_to_pixels";
+const STREAM_GATE_TITLE: &str = "Stream Delta Apply + CPU Paint Proxy (Headless GPUI)";
+const KEY_GATE_ID: &str = "gate8c_keystroke_to_glyph";
+const KEY_GATE_TITLE: &str = "Key Input + CPU Paint Proxy (Headless GPUI)";
+
+/// Pixels per wheel event. It stays below the 400 px that the list lays out outside the viewport,
+/// so every frame continues where the last one ended, as in a fast fling.
+const SCROLL_STEP_PX: f32 = 360.0;
+/// Rows between the cold rows that the jump bucket visits.
+const JUMP_ROW_STRIDE: usize = 331;
+const COLD_JUMPS: usize = 20;
+
+/// Times one full step of the app: `action`, every effect it causes, and all resulting frames.
+///
+/// GPUI's test platform draws a dirty window when an update ends, so no explicit frame is needed.
+/// `run_until_parked` then runs the work that the app does on other threads, such as parsing
+/// Markdown, and draws its result.
+fn time_step(
+    cx: &mut TestAppContext,
+    action: impl FnOnce(&mut TestAppContext) -> Result<()>,
+) -> Result<f64> {
+    let started_at = Instant::now();
+    action(cx)?;
+    cx.run_until_parked();
+    Ok(started_at.elapsed().as_secs_f64() * 1_000.0)
+}
+
+/// Samples of one scroll pass: continuous wheel frames, then jumps.
+fn scroll_pass(config: &CiRunConfig) -> Result<(Vec<f64>, Vec<f64>)> {
+    let tree = generate_mixed_thread(config.seed, SCROLL_THREAD_MESSAGES)?;
+    let mut state = ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let mut cx = TestAppContext::single();
+    let (handle, view) = mount_headless_window(&mut cx, state)?;
+    let window_handle = handle.into();
+    let (scroller, pointer) = cx
+        .update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let thread_pane = window.find("shale-thread-pane").bounds();
+            (view.read(cx).scroller().clone(), thread_pane.center())
+        })
+        .map_err(|err| anyhow!("headless scroll window failed: {err}"))?;
+    cx.run_until_parked();
+
+    let jump = |cx: &mut TestAppContext, row: usize| {
+        time_step(cx, |cx| {
+            let jumped = cx
+                .update_window(window_handle, |_, _, cx| {
+                    scroller.update(cx, |s, cx| s.scroll_to_item(row, cx))
+                })
+                .map_err(|err| anyhow!("headless jump failed: {err}"))?;
+            ensure!(jumped, "the thread has no row {row}");
+            Ok(())
+        })
+    };
+    let top_row =
+        |cx: &mut TestAppContext| cx.read(|cx| scroller.read(cx).logical_scroll_top().item_ix);
+
+    // The thread opens at its tail, so all rows from the top on are still cold.
+    let mut jumps_ms = vec![jump(&mut cx, 0)?];
+
+    let min_frames = config.ui_scroll_steps.max(5);
+    let last_row = SCROLL_THREAD_MESSAGES - 1;
+    let min_rows = config.ui_scroll_rows.min(last_row / 2);
+    // A row is far lower than ten steps on average, so more frames mean that scrolling is stuck.
+    let max_frames = min_frames + min_rows * 10;
+    let mut frames_ms = Vec::with_capacity(min_frames);
+    while frames_ms.len() < min_frames || top_row(&mut cx) < min_rows {
+        ensure!(
+            frames_ms.len() < max_frames,
+            "wheel events moved the thread only to row {} in {max_frames} frames",
+            top_row(&mut cx)
+        );
+        frames_ms.push(time_step(&mut cx, |cx| {
+            cx.update_window(window_handle, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: pointer,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-SCROLL_STEP_PX))),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .map_err(|err| anyhow!("headless wheel event failed: {err}"))
+        })?);
+    }
+    let reached_row = top_row(&mut cx);
+    ensure!(reached_row > 0, "wheel events did not scroll the thread");
+
+    // Rows that no frame above has shown, then the tail.
+    let first_cold_row = reached_row + 100;
+    for step in 0..COLD_JUMPS {
+        let row = first_cold_row + step * JUMP_ROW_STRIDE;
+        if row < last_row {
+            jumps_ms.push(jump(&mut cx, row)?);
+        }
+    }
+    jumps_ms.push(jump(&mut cx, last_row)?);
+    Ok((frames_ms, jumps_ms))
+}
+
+const SCROLL_THREAD_MESSAGES: usize = 10_000;
+
+fn bench_scroll_10k_frame_pacing(
+    config: &CiRunConfig,
+) -> Result<(GateMeasurement, Vec<LatencyBucket>)> {
+    // Both kinds of samples come from the same window, so split them after the passes are merged.
+    // The number of jumps is the same in every pass.
+    let jump_count = std::sync::atomic::AtomicUsize::new(0);
+    let samples = fastest_of_passes(config.latency_passes, || {
+        let (mut frames_ms, jumps_ms) = scroll_pass(config)?;
+        jump_count.store(jumps_ms.len(), std::sync::atomic::Ordering::Relaxed);
+        frames_ms.extend(jumps_ms);
+        Ok(frames_ms)
+    })?;
+    let (frames_ms, jumps_ms) = samples.split_at(samples.len() - jump_count.into_inner());
+
     let p50_limit = config.budgets.scroll_10k_headless_p50_ms;
     let p95_limit = config.budgets.scroll_10k_headless_p95_ms;
-    let status = GateMeasurement::evaluate_p50_and_p95(stats.p50, p50_limit, stats.p95, p95_limit);
-    let profile_note = if cfg!(debug_assertions) {
-        "debug profile; release CI enforces tighter ceilings; "
-    } else {
-        ""
-    };
-
-    Ok(GateMeasurement {
-        gate_id: "gate8a_scroll_10k_frame_pacing".to_owned(),
-        title: "10k Scroll Frame Pacing (Headless GPUI)".to_owned(),
-        workload: format!("{total_msgs} virtualized messages, {steps} scroll steps @ 1440×900"),
-        unit: "ms".to_owned(),
-        budget_label: format!("p50 < {p50_limit:.1} ms & p95 < {p95_limit:.1} ms"),
-        budget_limit: p95_limit,
-        stats: Some(stats),
-        status,
-        notes: format!(
-            "headless GPUI CPU layout+paint proxy ({profile_note}no GPU present; hardware target: 120 Hz / p50 < {:.1} ms, p95 < {:.1} ms)",
-            config.desktop_budgets.scroll_frame_p50_ms, config.desktop_budgets.scroll_frame_p95_ms
+    let pacing = LatencyBucket::new(
+        SCROLL_GATE_ID,
+        "continuous wheel scroll",
+        frames_ms,
+        p50_limit,
+        Some(p95_limit),
+    );
+    // Each jump lays out a cold viewport. Two jumps used to be mixed into the pacing p95, so its
+    // ceiling still applies to them, but to their median: 22 samples give no steady p95.
+    let jumps = LatencyBucket::new(
+        SCROLL_GATE_ID,
+        "jump to top, cold rows and tail",
+        jumps_ms,
+        p95_limit,
+        None,
+    );
+    let gate = latency_gate(
+        &pacing,
+        &[&pacing, &jumps],
+        SCROLL_GATE_TITLE,
+        format!(
+            "{SCROLL_THREAD_MESSAGES} mixed virtualized messages, {} wheel frames of {SCROLL_STEP_PX:.0} px over at least {} rows from a cold start @ 1440×900",
+            pacing.stats.count, config.ui_scroll_rows
         ),
-    })
+        format!(
+            "headless GPUI CPU layout+paint proxy (no GPU present; fastest of {} passes per frame; hardware target: 120 Hz / p50 < {:.1} ms, p95 < {:.1} ms); jumps p50 {:.3} ms, max {:.3} ms",
+            config.latency_passes.max(1),
+            config.desktop_budgets.scroll_frame_p50_ms,
+            config.desktop_budgets.scroll_frame_p95_ms,
+            jumps.stats.p50,
+            jumps.stats.max
+        ),
+    );
+    Ok((gate, vec![pacing, jumps]))
 }
 
-fn bench_token_to_pixels(config: &CiRunConfig) -> Result<GateMeasurement> {
-    let mut cx = TestAppContext::single();
-    let state = demo_showcase_state();
-    let conv_id = state
-        .active_tree
-        .as_ref()
-        .map(|t| t.conversation().id)
-        .ok_or_else(|| anyhow!("demo_showcase_state missing active conversation"))?;
-    let parent_id = state
-        .active_tree
-        .as_ref()
-        .and_then(|t| t.conversation().active_leaf);
-    let (handle, view) = mount_headless_window(&mut cx, state)?;
+/// Bytes already in the reply when each bucket of Gate 8b starts. `0` is an empty reply.
+const STREAM_BUCKETS: [(&str, usize); 3] = [
+    ("new reply", 0),
+    ("20 KB reply, open code fence", 20_000),
+    ("50 KB reply, open code fence", 50_000),
+];
 
-    let sample_count = config.ui_token_samples.max(5);
-    let mut samples_ms = Vec::with_capacity(sample_count);
-    let stream_msg = Message::assistant(
-        conv_id,
-        parent_id,
+fn stream_pass(config: &CiRunConfig, reply_bytes: usize, sample_count: usize) -> Result<Vec<f64>> {
+    let state = demo_showcase_state();
+    let conversation = state
+        .active_tree
+        .as_ref()
+        .map(|tree| tree.conversation())
+        .ok_or_else(|| anyhow!("demo_showcase_state missing active conversation"))?;
+    let conversation_id = conversation.id;
+    let (prefix, deltas): (String, &[&str]) = if reply_bytes == 0 {
+        (
+            String::new(),
+            &[
+                "GPUI ",
+                "coalesces ",
+                "streaming ",
+                "deltas ",
+                "within ",
+                "an ",
+                "8 ms ",
+                "frame ",
+                "window ",
+                "for ",
+                "120 Hz ",
+                "pacing. ",
+            ],
+        )
+    } else {
+        (
+            open_fence_reply(config.seed, reply_bytes),
+            &[
+                "    let ",
+                "total",
+                " = ",
+                "offset",
+                ".wrapping_add(",
+                "1",
+                ");\n",
+                "    if ",
+                "total",
+                " > ",
+                "limit",
+                " { return ",
+                "None",
+                "; }\n",
+            ],
+        )
+    };
+    let message = Message::assistant(
+        conversation_id,
+        conversation.active_leaf,
         ProviderKind::OpenAi,
         "bench-stream-model",
-        "",
+        prefix.clone(),
         MessageStatus::Streaming,
     );
-    let stream_msg_id = stream_msg.id;
-    let tokens = [
-        "GPUI ",
-        "coalesces ",
-        "streaming ",
-        "deltas ",
-        "within ",
-        "an ",
-        "8 ms ",
-        "frame ",
-        "window ",
-        "for ",
-        "120 Hz ",
-        "pacing. ",
-    ];
+    let message_id = message.id;
 
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        view.update(cx, |v, cx| {
-            v.apply_core_event(
-                CoreEvent::MessageAdded {
-                    conversation_id: conv_id,
-                    message: Box::new(stream_msg),
-                },
-                window,
-                cx,
-            );
-        });
-        window.render_frame(cx);
+    let mut cx = TestAppContext::single();
+    let (handle, view) = mount_headless_window(&mut cx, state)?;
+    let apply = |cx: &mut TestAppContext, event: CoreEvent| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.apply_core_event(event, window, cx));
+        })
+        .map_err(|err| anyhow!("headless stream window update failed: {err}"))
+    };
+    apply(
+        &mut cx,
+        CoreEvent::MessageAdded {
+            conversation_id,
+            message: Box::new(message),
+        },
+    )?;
+    // The first parse of the existing text is not part of a delta.
+    cx.run_until_parked();
 
-        // Warmup token frames.
-        for i in 0..5 {
-            let chunk = tokens[i % tokens.len()].to_owned();
-            view.update(cx, |v, cx| {
-                v.apply_core_event(
-                    CoreEvent::StreamDelta {
-                        conversation_id: conv_id,
-                        message_id: stream_msg_id,
-                        text_delta: chunk,
-                        reasoning_delta: None,
-                    },
-                    window,
-                    cx,
-                );
-            });
-            window.render_frame(cx);
+    let warmup = 2;
+    let mut expected = prefix;
+    let mut samples_ms = Vec::with_capacity(sample_count);
+    for step in 0..warmup + sample_count {
+        let delta = deltas[step % deltas.len()];
+        expected.push_str(delta);
+        let event = CoreEvent::StreamDelta {
+            conversation_id,
+            message_id,
+            text_delta: delta.to_owned(),
+            reasoning_delta: None,
+        };
+        let elapsed_ms = time_step(&mut cx, |cx| apply(cx, event))?;
+        if step >= warmup {
+            samples_ms.push(elapsed_ms);
         }
+    }
 
-        // Measured token arrival -> UI state apply -> GPUI frame commit.
-        for i in 0..sample_count {
-            let chunk = tokens[i % tokens.len()].to_owned();
-            let t0 = Instant::now();
-            view.update(cx, |v, cx| {
-                v.apply_core_event(
-                    CoreEvent::StreamDelta {
-                        conversation_id: conv_id,
-                        message_id: stream_msg_id,
-                        text_delta: chunk,
-                        reasoning_delta: None,
-                    },
-                    window,
-                    cx,
-                );
-            });
-            window.render_frame(cx);
-            samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
-        }
-    })
-    .map_err(|err| anyhow!("headless token-to-pixels window update failed: {err}"))?;
-
-    let stats = SummaryStats::from_samples(&samples_ms);
-    let p50_limit = config.budgets.token_to_pixels_p50_ms;
-    let p95_limit = config.budgets.token_to_pixels_p95_ms;
-    let status = GateMeasurement::evaluate_p50_and_p95(stats.p50, p50_limit, stats.p95, p95_limit);
-
-    Ok(GateMeasurement {
-        gate_id: "gate8b_token_to_pixels".to_owned(),
-        title: "Token Arrival to Pixels (Headless GPUI)".to_owned(),
-        workload: format!("{sample_count} `StreamDelta` -> `render_frame` commits @ 1440×900"),
-        unit: "ms".to_owned(),
-        budget_label: format!("p50 < {p50_limit:.1} ms & p95 < {p95_limit:.1} ms"),
-        budget_limit: p95_limit,
-        stats: Some(stats),
-        status,
-        notes: format!(
-            "headless GPUI CPU delta-apply+paint proxy (no GPU present; hardware target: < 1 frame / {:.1} ms at 120 Hz)",
-            config.desktop_budgets.token_to_pixels_p95_ms
-        ),
-    })
+    let received = cx.read(|cx| {
+        view.read(cx)
+            .state()
+            .active_tree
+            .as_ref()
+            .and_then(|tree| tree.get(message_id))
+            .is_some_and(|message| message.content == expected)
+    });
+    ensure!(received, "the streamed reply does not hold every delta");
+    Ok(samples_ms)
 }
 
-fn bench_keystroke_to_glyph(config: &CiRunConfig) -> Result<GateMeasurement> {
+fn bench_stream_delta_to_paint(
+    config: &CiRunConfig,
+) -> Result<(GateMeasurement, Vec<LatencyBucket>)> {
+    let p50_limit = config.budgets.token_to_pixels_p50_ms;
+    let p95_limit = config.budgets.token_to_pixels_p95_ms;
+    let new_reply_samples = config.ui_token_samples.max(5);
+    let long_reply_samples = (config.ui_token_samples / 2).max(5);
+    let buckets = STREAM_BUCKETS
+        .iter()
+        .map(|&(name, reply_bytes)| {
+            // A delta into a long reply takes many times as long, and these buckets are not
+            // enforced, so half the deltas in one pass keep the CI job short.
+            let (passes, sample_count) = if reply_bytes == 0 {
+                (config.latency_passes, new_reply_samples)
+            } else {
+                (1, long_reply_samples)
+            };
+            let samples =
+                fastest_of_passes(passes, || stream_pass(config, reply_bytes, sample_count))?;
+            let bucket =
+                LatencyBucket::new(STREAM_GATE_ID, name, &samples, p50_limit, Some(p95_limit));
+            // The app is far above the ceilings here: each delta costs time in proportion to the
+            // open code block. A new ceiling is a decision for the maintainer, so until then
+            // these buckets are reported and only compared with `main`.
+            Ok(if reply_bytes == 0 {
+                bucket
+            } else {
+                bucket.report_only()
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let gate = worst_bucket_gate(
+        &buckets,
+        STREAM_GATE_TITLE,
+        format!(
+            "{new_reply_samples} `StreamDelta` events into a new reply, and {long_reply_samples} each into 20 KB and 50 KB replies inside an open code fence @ 1440×900"
+        ),
+        format!(
+            "headless GPUI CPU proxy for token arrival to pixels: delta apply, Markdown parse and the frames up to the one that shows the text (no GPU present; without the wait of up to 8 ms in the coalescer; fastest of {} passes per delta into the new reply; long replies are reported, not enforced; hardware target: < 1 frame / {:.1} ms at 120 Hz)",
+            config.latency_passes.max(1),
+            config.desktop_budgets.token_to_pixels_p95_ms
+        ),
+    )?;
+    Ok((gate, buckets))
+}
+
+/// Characters already in the composer when each bucket of Gate 8c starts.
+const DRAFT_BUCKETS: [(&str, usize); 2] = [("empty composer", 0), ("4 KB draft", 4_000)];
+
+/// Typed again and again. In an empty composer the start opens and closes the slash command menu,
+/// and `@` opens the mention menu.
+const TYPED_TEXT: &str =
+    "/plan Explain virtualized SumTree layout with @shale and zero copy streaming in Rust. ";
+
+fn keystroke_pass(config: &CiRunConfig, draft_bytes: usize) -> Result<Vec<f64>> {
+    let draft = if draft_bytes == 0 {
+        String::new()
+    } else {
+        composer_draft(config.seed, draft_bytes)
+    };
     let mut cx = TestAppContext::single();
     let (handle, view) = mount_headless_window(&mut cx, demo_showcase_state())?;
+    let window_handle = handle.into();
+    let composer = cx.read(|cx| view.read(cx).composer_input().clone());
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value(draft.clone(), window, cx);
+            // Setting the text of a multi-line input moves the cursor to its start.
+            let last_line = draft.lines().count().saturating_sub(1);
+            input.set_cursor_position(Position::new(last_line as u32, u32::MAX), window, cx);
+        });
+        // The focused input registers its text handler while it paints.
+        window.render_frame(cx);
+    })
+    .map_err(|err| anyhow!("headless composer window update failed: {err}"))?;
+    cx.run_until_parked();
 
     let sample_count = config.ui_keystroke_samples.max(5);
+    let mut expected = draft;
     let mut samples_ms = Vec::with_capacity(sample_count);
-    let phrase: Vec<char> = "Explain virtualized SumTree layout and zero-copy streaming in Rust."
-        .chars()
-        .collect();
+    for ch in TYPED_TEXT.chars().cycle().take(sample_count) {
+        expected.push(ch);
+        let key = match ch {
+            ' ' => "space".to_owned(),
+            other => other.to_string(),
+        };
+        samples_ms.push(time_step(&mut cx, |cx| {
+            // The same call as for a key press of the user: keymap, actions, text input handler,
+            // `InputEvent::Change` with its menus, and the frame.
+            cx.simulate_keystrokes(window_handle, &key);
+            Ok(())
+        })?);
+    }
 
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let composer = view.read(cx).composer_input().clone();
-        let mut draft = String::new();
+    let typed = cx.read(|cx| composer.read(cx).value().to_string());
+    ensure!(
+        typed == expected,
+        "the composer holds {} bytes after typing, expected {}",
+        typed.len(),
+        expected.len()
+    );
+    Ok(samples_ms)
+}
 
-        // Warmup keystrokes.
-        for &ch in phrase.iter().take(5) {
-            draft.push(ch);
-            composer.update(cx, |s, cx| {
-                s.set_value(&draft, window, cx);
-            });
-            window.render_frame(cx);
-        }
-
-        // Measured keystroke -> composer update + token estimate -> GPUI frame commit.
-        for i in 0..sample_count {
-            let ch = phrase[(i + 5) % phrase.len()];
-            draft.push(ch);
-            let t0 = Instant::now();
-            composer.update(cx, |s, cx| {
-                s.set_value(&draft, window, cx);
-            });
-            window.render_frame(cx);
-            samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
-        }
-    })
-    .map_err(|err| anyhow!("headless keystroke-to-glyph window update failed: {err}"))?;
-
-    let stats = SummaryStats::from_samples(&samples_ms);
+fn bench_key_input_to_paint(config: &CiRunConfig) -> Result<(GateMeasurement, Vec<LatencyBucket>)> {
     let p50_limit = config.budgets.keystroke_to_glyph_p50_ms;
     let p95_limit = config.budgets.keystroke_to_glyph_p95_ms;
-    let status = GateMeasurement::evaluate_p50_and_p95(stats.p50, p50_limit, stats.p95, p95_limit);
+    let buckets = DRAFT_BUCKETS
+        .iter()
+        .map(|&(name, draft_bytes)| {
+            let samples = fastest_of_passes(config.latency_passes, || {
+                keystroke_pass(config, draft_bytes)
+            })?;
+            Ok(LatencyBucket::new(
+                KEY_GATE_ID,
+                name,
+                &samples,
+                p50_limit,
+                Some(p95_limit),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let gate = worst_bucket_gate(
+        &buckets,
+        KEY_GATE_TITLE,
+        format!(
+            "{} key events per bucket @ 1440×900: an empty composer and a 4 KB draft",
+            config.ui_keystroke_samples.max(5)
+        ),
+        format!(
+            "headless GPUI CPU proxy for keystroke to glyph: keymap, actions, text input, composer menus, layout and paint (no GPU present; fastest of {} passes per key; hardware target: p95 < {:.1} ms)",
+            config.latency_passes.max(1),
+            config.desktop_budgets.keystroke_to_glyph_p95_ms
+        ),
+    )?;
+    Ok((gate, buckets))
+}
 
-    Ok(GateMeasurement {
-        gate_id: "gate8c_keystroke_to_glyph".to_owned(),
-        title: "Keystroke to Glyph (Headless GPUI)".to_owned(),
-        workload: format!("{sample_count} composer keystrokes -> `render_frame` @ 1440×900"),
+/// Builds a gate that shows its slowest bucket and passes only if every bucket passes.
+fn worst_bucket_gate(
+    buckets: &[LatencyBucket],
+    title: &str,
+    workload: String,
+    notes: String,
+) -> Result<GateMeasurement> {
+    let worst = worst_bucket(buckets).context("a latency gate needs a bucket")?;
+    let notes = format!("slowest bucket: {}; {notes}", worst.name);
+    Ok(latency_gate(
+        worst,
+        &buckets.iter().collect::<Vec<_>>(),
+        title,
+        workload,
+        notes,
+    ))
+}
+
+fn latency_gate(
+    headline: &LatencyBucket,
+    buckets: &[&LatencyBucket],
+    title: &str,
+    workload: String,
+    notes: String,
+) -> GateMeasurement {
+    let p50_limit = headline.p50_limit_ms;
+    let p95_limit = headline.p95_limit_ms.unwrap_or(f64::INFINITY);
+    let failed = buckets.iter().any(|bucket| bucket.fails_gate());
+    GateMeasurement {
+        gate_id: headline.gate_id.clone(),
+        title: title.to_owned(),
+        workload,
         unit: "ms".to_owned(),
         budget_label: format!("p50 < {p50_limit:.1} ms & p95 < {p95_limit:.1} ms"),
         budget_limit: p95_limit,
-        stats: Some(stats),
-        status,
-        notes: format!(
-            "headless GPUI CPU input+layout+paint proxy (no GPU present; hardware target: p95 < {:.1} ms)",
-            config.desktop_budgets.keystroke_to_glyph_p95_ms
-        ),
-    })
+        stats: Some(headline.stats),
+        status: if failed {
+            GateStatus::Fail
+        } else {
+            GateStatus::Pass
+        },
+        notes,
+    }
 }
 
 /// Runs the real-binary desktop runtime gates when `config.enable_app_gates` is enabled:

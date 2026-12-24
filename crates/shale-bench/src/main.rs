@@ -6,6 +6,8 @@
 //! - `shale-bench soak`        — run long-running memory & SQLite WAL stability soak benchmark
 //! - `shale-bench seed`        — export deterministic 1k/10k/100k SQLite, JSON, & ChatGPT datasets
 //! - `shale-bench mock-server` — run standalone OpenAI-compatible SSE server (`80 tok/s` default)
+//! - `shale-bench latency-samples` — write the median latencies of one short run as JSON
+//! - `shale-bench regression`  — compare those latencies with another build of `shale-bench`
 //! - `shale-bench compare`        — run N cold-launch process-tree RSS/PSS cross-app comparisons
 //! - `shale-bench native-latency` — measure native-window keystroke-to-present & 10k-thread scroll latency
 
@@ -17,22 +19,24 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
-    DEFAULT_SEED, DesktopBudgets, EngineSoakConfig, MIN_CONTINUOUS_SCROLL_FRAMES,
-    MIN_DISCRETE_SCROLL_SAMPLES, MIN_ENGINE_SOAK_WARMUP, MIN_KEYSTROKE_SAMPLES,
-    MIN_THREAD_MESSAGES, MockFaultInjection, MockServerConfig, NativeLatencyHarnessConfig,
-    SCROLL_P50_LIMIT_EXPLANATION, SLOW_RUN_FAILS_EXPLANATION, SeedConfig, SeedPreset, SoakConfig,
+    DEFAULT_MAX_SLOWDOWN_PCT, DEFAULT_REGRESSION_ROUNDS, DEFAULT_SEED, DesktopBudgets,
+    EngineSoakConfig, MIN_CONTINUOUS_SCROLL_FRAMES, MIN_DISCRETE_SCROLL_SAMPLES,
+    MIN_ENGINE_SOAK_WARMUP, MIN_KEYSTROKE_SAMPLES, MIN_THREAD_MESSAGES, MockFaultInjection,
+    MockServerConfig, NativeLatencyHarnessConfig, RegressionConfig, SCROLL_P50_LIMIT_EXPLANATION,
+    SLOW_RUN_FAILS_EXPLANATION, SeedConfig, SeedPreset, SoakConfig,
     compare::apply_target_overrides,
     export_chatgpt_json, export_portable_json, format_ci_csv, format_ci_markdown,
     format_compare_csv, format_compare_markdown, format_engine_soak_json,
     format_engine_soak_markdown, format_native_latency_json, format_native_latency_markdown,
-    format_soak_json, format_soak_markdown,
+    format_regression_report, format_soak_json, format_soak_markdown,
     knowledge_scale::{
         KNOWLEDGE_SCALE_CHUNKS, KNOWLEDGE_SCALE_DIMS, KnowledgeScaleConfig, KnowledgeScaleReport,
         format_knowledge_scale_markdown, run_knowledge_scale,
     },
-    load_and_evaluate_capture_file, run_chat_switch_rss_probe, run_ci_suite, run_comparison,
-    run_engine_soak, run_native_latency_benchmark, run_soak_benchmark, run_standalone_mock_server,
-    run_working_set_probe, seed_sqlite_database,
+    load_and_evaluate_capture_file, measure_latency_samples, run_chat_switch_rss_probe,
+    run_ci_suite, run_comparison, run_engine_soak, run_native_latency_benchmark,
+    run_regression_check, run_soak_benchmark, run_standalone_mock_server, run_working_set_probe,
+    seed_sqlite_database,
 };
 
 #[tokio::main]
@@ -60,6 +64,8 @@ async fn main() -> Result<()> {
         "seed" => cmd_seed(&args[1..]),
         "mock-server" => cmd_mock_server(&args[1..]).await,
         "compare" => cmd_compare(&args[1..]),
+        "latency-samples" => cmd_latency_samples(&args[1..]),
+        "regression" => cmd_regression(&args[1..]),
         "native-latency" => cmd_native_latency(&args[1..]),
         "working-set-probe" => cmd_working_set_probe(&args[1..]),
         "chat-switch-rss-probe" => cmd_chat_switch_rss_probe(&args[1..]),
@@ -191,12 +197,21 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
             "--ui-scroll-steps" => {
                 cfg.ui_scroll_steps = parse_next_usize(args, &mut i, "--ui-scroll-steps")?.max(5);
             }
+            "--ui-scroll-rows" => {
+                cfg.ui_scroll_rows = parse_next_usize(args, &mut i, "--ui-scroll-rows")?;
+            }
+            "--latency-passes" => {
+                cfg.latency_passes = parse_next_usize(args, &mut i, "--latency-passes")?.max(1);
+            }
             "--ui-token-samples" => {
                 cfg.ui_token_samples = parse_next_usize(args, &mut i, "--ui-token-samples")?.max(5);
             }
             "--ui-keystroke-samples" => {
                 cfg.ui_keystroke_samples =
                     parse_next_usize(args, &mut i, "--ui-keystroke-samples")?.max(5);
+            }
+            "--skip-ui-gates" => {
+                cfg.skip_ui_gates = true;
             }
             "--app-gates" => {
                 cfg.enable_app_gates = true;
@@ -258,6 +273,12 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
         cfg.seed
     );
 
+    if cfg!(debug_assertions) && fail_on_budget && !cfg.skip_ui_gates {
+        println!(
+            "The ceilings are for optimized builds, so the UI gates will probably fail in this one. Use `--release` or `--skip-ui-gates`."
+        );
+    }
+
     let report = run_ci_suite(&cfg).await?;
     let markdown = format_ci_markdown(&report);
     let csv = format_ci_csv(&report);
@@ -277,6 +298,21 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
             g.status, g.title, summary_str, g.budget_label
         );
         println!("            {}", g.notes.replace('\n', "\n            "));
+        for bucket in report
+            .latency_buckets
+            .iter()
+            .filter(|bucket| bucket.gate_id == g.gate_id)
+        {
+            println!(
+                "            - [{}] {:<32} n={:<5} p50={:.3} ms | p95={:.3} ms | max={:.3} ms",
+                bucket.status_label(),
+                bucket.name,
+                bucket.stats.count,
+                bucket.stats.p50,
+                bucket.stats.p95,
+                bucket.stats.max
+            );
+        }
     }
     println!();
 
@@ -293,6 +329,88 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
         bail!("one or more CI performance gates exceeded budget (--fail-on-budget)");
     }
 
+    Ok(())
+}
+
+/// Corpus size of `latency-samples` and `regression`, the same as in the fast CI gates.
+const REGRESSION_MESSAGES: usize = 10_000;
+
+fn cmd_latency_samples(args: &[String]) -> Result<()> {
+    let mut messages = REGRESSION_MESSAGES;
+    let mut out_json: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_regression_help();
+                return Ok(());
+            }
+            "--messages" => messages = parse_next_usize(args, &mut i, "--messages")?,
+            "--out-json" => {
+                out_json = Some(PathBuf::from(next_arg(args, &mut i, "--out-json")?));
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench latency-samples`"),
+        }
+        i += 1;
+    }
+    let samples = measure_latency_samples(messages)?;
+    let json = serde_json::to_string_pretty(&samples).context("failed to encode samples")?;
+    match out_json {
+        Some(path) => write_file_creating_parent(&path, json.as_bytes()),
+        None => {
+            println!("{json}");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_regression(args: &[String]) -> Result<()> {
+    let mut baseline: Option<PathBuf> = None;
+    let mut cfg = RegressionConfig {
+        baseline: PathBuf::new(),
+        candidate: std::env::current_exe().context("cannot find this shale-bench binary")?,
+        rounds: DEFAULT_REGRESSION_ROUNDS,
+        messages: REGRESSION_MESSAGES,
+        max_slowdown_pct: DEFAULT_MAX_SLOWDOWN_PCT,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_regression_help();
+                return Ok(());
+            }
+            "--baseline" => {
+                baseline = Some(PathBuf::from(next_arg(args, &mut i, "--baseline")?));
+            }
+            "--candidate" => {
+                cfg.candidate = PathBuf::from(next_arg(args, &mut i, "--candidate")?);
+            }
+            "--rounds" => cfg.rounds = parse_next_usize(args, &mut i, "--rounds")?.max(1),
+            "--messages" => cfg.messages = parse_next_usize(args, &mut i, "--messages")?,
+            "--max-slowdown-pct" => {
+                cfg.max_slowdown_pct = parse_next_f64(args, &mut i, "--max-slowdown-pct")?;
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench regression`"),
+        }
+        i += 1;
+    }
+    cfg.baseline = baseline.context("`shale-bench regression` needs `--baseline <PATH>`")?;
+
+    println!(
+        "Comparing {} with {} in {} alternating rounds...",
+        cfg.candidate.display(),
+        cfg.baseline.display(),
+        cfg.rounds
+    );
+    let report = run_regression_check(&cfg)?;
+    print!("{}", format_regression_report(&report));
+    if report.has_regressions() {
+        bail!(
+            "at least one median latency is more than {:.0}% slower than on the baseline",
+            cfg.max_slowdown_pct
+        );
+    }
     Ok(())
 }
 
@@ -1125,6 +1243,7 @@ SUBCOMMANDS:
     soak            Run long-running memory & SQLite WAL stability soak benchmark
     seed            Generate deterministic 1k / 10k / 100k SQLite, JSON, & ChatGPT datasets
     mock-server     Run standalone OpenAI-compatible mock SSE server (default 80 tok/s)
+    regression      Compare median latencies with another build of shale-bench on this machine
     compare         Run N cold launches & walk full child-process tree RSS/PSS across apps
     native-latency  Measure native-window keystroke-to-present & 10k-thread scroll latency
 
@@ -1178,9 +1297,12 @@ OPTIONS:
     --require-binary        Fail Gate 5 when release binary is absent
     --knowledge-docs <N>       Gate 7 local knowledge document count [default: 1000]
     --knowledge-top-k <K>      Gate 7 top-K cited passages per hybrid query [default: 8]
-    --ui-scroll-steps <N>      Gate 8a headless 10k scroll step samples [default: 30]
-    --ui-token-samples <N>     Gate 8b headless token-to-pixels samples [default: 30]
-    --ui-keystroke-samples <N> Gate 8c headless keystroke-to-glyph samples [default: 30]
+    --ui-scroll-steps <N>      Gate 8a fewest wheel frames [default: 300]
+    --ui-scroll-rows <N>       Gate 8a fewest rows to scroll through [default: 2000]
+    --ui-token-samples <N>     Gate 8b stream deltas into a new reply, half into long ones [default: 200]
+    --ui-keystroke-samples <N> Gate 8c key events per draft length [default: 200]
+    --latency-passes <N>       Repeats of Gates 2 and 8, fastest time per sample [default: 3]
+    --skip-ui-gates            Report Gates 8a-8c as skipped, for unoptimized builds
     --app-gates                Enable Gate 9a/9b/9c real-binary cold-start, idle RSS & idle CPU
     --require-app-gates        Fail Gate 9 if display server or release binary is unavailable
     --app-runs <N>             Gate 9 isolated cold launches [default: 5]
@@ -1192,6 +1314,24 @@ OPTIONS:
     --out-md <PATH>            Write Markdown report (e.g. BENCHMARKS.md)
     --out-csv <PATH>           Write raw CSV gate metrics (e.g. bench_results.csv)
     --fail-on-budget           Exit non-zero if any gate exceeds budget"
+    );
+}
+
+fn print_regression_help() {
+    println!(
+        "USAGE:
+    shale-bench regression --baseline <PATH> [OPTIONS]
+    shale-bench latency-samples [--messages <N>] [--out-json <PATH>]
+
+`regression` runs `latency-samples` of both binaries in turn and exits non-zero if a median is
+reliably slower than on the baseline.
+
+OPTIONS:
+    --baseline <PATH>         shale-bench binary to compare with, for example from main
+    --candidate <PATH>        shale-bench binary to check [default: this binary]
+    --rounds <N>              Runs of each binary [default: 5]
+    --messages <N>            Corpus size of each run [default: 10000]
+    --max-slowdown-pct <PCT>  Allowed slowdown of a median [default: 25]"
     );
 }
 
