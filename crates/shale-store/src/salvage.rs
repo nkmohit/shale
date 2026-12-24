@@ -789,7 +789,8 @@ fn repair_knowledge(dest: &Transaction<'_>, report: &mut SalvageReport) -> Store
             "DELETE FROM knowledge_chunks;
              DELETE FROM knowledge_documents;
              UPDATE knowledge_folders
-             SET doc_count = 0, chunk_count = 0, last_indexed_at = NULL;",
+             SET doc_count = 0, chunk_count = 0, last_indexed_at = NULL,
+                 index_report_json = NULL;",
         )?;
         report.mark_incomplete("knowledge_chunks");
     }
