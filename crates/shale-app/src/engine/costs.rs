@@ -44,7 +44,7 @@ pub(super) async fn handle_update_monthly_budget(
     warning_pct: Option<f64>,
     confirm_over_budget: Option<bool>,
 ) {
-    let mut prefs = state.current_preferences();
+    let mut prefs = state.preferences_with_saved_always_allow();
     prefs.monthly_budget_usd = monthly_budget_usd;
     if let Some(pct) = warning_pct {
         prefs.budget_warning_pct = pct;
