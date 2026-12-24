@@ -41,6 +41,61 @@ fn chat_state() -> shale_ui::ShaleUiState {
     state
 }
 
+/// The branch point stays when another chat is opened. The columns still answer like its chat.
+#[gpui_kit::test]
+fn arena_columns_never_get_the_prompt_of_another_open_chat(cx: &mut TestAppContext) {
+    let mut state = chat_state();
+    let conversation_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let leaf = state
+        .active_tree
+        .as_ref()
+        .and_then(|tree| tree.conversation().active_leaf)
+        .unwrap();
+    assert!(state.set_arena_branch_point(leaf));
+    let mut other = Conversation::new("Other chat");
+    other.model_params = Some(ModelParams {
+        system_prompt: Some("Secret of the other chat.".into()),
+        ..ModelParams::default()
+    });
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let tree = Box::new(ConversationTree::new(other));
+            v.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+            v.set_mode(AppMode::Arena, window, cx);
+        });
+        assert_eq!(
+            view.read(cx).state().model_params.system_prompt.as_deref(),
+            Some("Secret of the other chat.")
+        );
+        window.render_frame(cx);
+        let input = view.read(cx).arena_composer_input().clone();
+        input.update(cx, |s, cx| s.set_value("How large?", window, cx));
+        window.render_frame(cx);
+        take_commands(&commands);
+        window.click("arena-run-btn", cx);
+        let sent = take_commands(&commands);
+        let [
+            AppCommand::RunArenaFromConversation {
+                conversation_id: sent_to,
+                targets,
+                ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("expected one contextual run, got {sent:?}");
+        };
+        assert_eq!(*sent_to, conversation_id);
+        assert!(
+            targets
+                .iter()
+                .all(|t| t.params.system_prompt.as_deref() == Some("Be brief.")),
+            "{targets:?}"
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn arena_from_here_runs_on_the_branch_and_continue_returns_to_it(cx: &mut TestAppContext) {
     let state = chat_state();
