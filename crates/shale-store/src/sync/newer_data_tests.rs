@@ -1,7 +1,11 @@
 //! Data that Shale got after sync was designed: sources of replies, folder instructions,
 //! the "stays local" mark, and preferences that are repaired instead of rejected.
 
-use shale_core::{AppPreferences, Folder, KnowledgeCitation, MessageStatus, ModelParams};
+use shale_core::{
+    AppPreferences, Attachment, AttachmentId, AttachmentKind, Folder, KnowledgeCitation,
+    MCP_ATTACHMENT_PATH, Message, MessageStatus, ModelParams, TextOrigin,
+    origins_that_suspend_grants,
+};
 
 use super::tests::{Rig, assert_converged, chat, reply, settle, sync};
 use super::*;
@@ -38,6 +42,88 @@ fn sources_of_a_reply_stay_on_the_device() {
     let here = a.get_message(answer.id).unwrap();
     assert_eq!(here.content, "answer [1], edited");
     assert_eq!(here.citations, answer.citations);
+}
+
+fn attachment(name: &str, path: Option<&str>) -> Attachment {
+    Attachment {
+        id: AttachmentId::new(),
+        name: name.into(),
+        mime_type: "text/plain".into(),
+        kind: AttachmentKind::File,
+        size_bytes: 2,
+        path: path.map(str::to_owned),
+        data_base64: Some("aGk=".into()),
+    }
+}
+
+/// Without the origin, a tool with "Always allow" runs without a question next to a page.
+#[test]
+fn attachments_from_outside_suspend_grants_on_the_other_device_too() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (conversation, _) = chat(&a, "Pages");
+    let origins = |store: &Store, id| -> Vec<TextOrigin> {
+        let message = store.get_message(id).unwrap();
+        message.attachments.iter().map(Attachment::origin).collect()
+    };
+    let mut message = Message::user(conversation.id, None, "read these");
+    message.attachments = vec![
+        attachment("example.com/page", Some("https://example.com/page")),
+        attachment("server: notes", Some(MCP_ATTACHMENT_PATH)),
+        attachment("mine.txt", Some("/home/me/mine.txt")),
+    ];
+    a.insert_message(&message).unwrap();
+    assert_converged(&[&a, &b]);
+    let expected = [
+        TextOrigin::WebPage,
+        TextOrigin::McpResource,
+        TextOrigin::File,
+    ];
+    assert_eq!(origins(&b, message.id), expected);
+
+    // An edit there does not change it on either device.
+    b.update_message_content(message.id, "edited", None)
+        .unwrap();
+    assert_converged(&[&a, &b]);
+    for store in [&a, &b] {
+        assert_eq!(store.get_message(message.id).unwrap().content, "edited");
+        assert_eq!(origins(store, message.id), expected);
+    }
+}
+
+/// A newer version can mark sources that this one does not know.
+#[test]
+fn an_unknown_or_missing_origin_of_an_attachment_counts_as_outside() {
+    let rig = Rig::new();
+    let store = rig.device("a");
+    let (conversation, _) = chat(&store, "Newer");
+    let receive = |message: &Message| {
+        let key = records::RecordKey::new(records::RecordKind::Message, message.id.to_string());
+        let payload = serde_json::to_value(message).unwrap();
+        store
+            .with_conn(|conn| records::write_local(conn, &key, &payload))
+            .unwrap();
+        store.get_message(message.id).unwrap()
+    };
+    let mut message = Message::user(conversation.id, None, "read this");
+    message.attachments = vec![attachment("mine.txt", None)];
+    assert!(origins_that_suspend_grants(&[receive(&message)]).is_empty());
+
+    message.id = shale_core::MessageId::new();
+    message.attachments = vec![attachment("text", Some("newer-source:"))];
+    let received = receive(&message);
+    assert_eq!(
+        origins_that_suspend_grants(&[received]),
+        [TextOrigin::Other]
+    );
+
+    // What is known here stays if the other device lost it.
+    message.id = shale_core::MessageId::new();
+    message.attachments = vec![attachment("example.com", Some("https://example.com"))];
+    receive(&message);
+    message.attachments[0].path = None;
+    let received = receive(&message);
+    assert_eq!(received.attachments[0].origin(), TextOrigin::WebPage);
 }
 
 #[test]

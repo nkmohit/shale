@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use shale_core::{
     AppPreferences, AssistantPreset, Attachment, Conversation, ConversationId, Folder,
     FolderContext, FolderId, Message, MessageId, MessageStatus, ModelParams, PresetId,
-    PromptTemplate,
+    PromptTemplate, TextOrigin,
 };
 
 use super::PREFERENCES_SETTING_KEY;
@@ -163,28 +163,16 @@ pub(crate) fn payload_hash(payload: &Value) -> StoreResult<String> {
     Ok(sha256_hex(&serde_json::to_vec(payload)?))
 }
 
-/// Removes everything that says where an attachment came from.
-///
-/// A local path means nothing on another device and reveals the user's
-/// directory layout. The name of an attached web page repeats the path of its
-/// address, which can be a secret link. Only `path` tells such a name from an
-/// ordinary one, so it has to be filtered before `path` is removed.
-fn strip_source(attachment: &mut Attachment) {
-    attachment.redact_source();
-    attachment.path = None;
-}
-
 /// The message as other devices may see it: what an export contains, without its
-/// sources, and no path at all. See [`strip_source`]. Sources hold names and excerpts
-/// of the user's documents.
+/// sources, which hold names and excerpts of the user's documents.
+///
+/// `path` of an attachment is then at most the host of a web page or the mark of an MCP
+/// server. It has to be sent, because [`Attachment::origin`] knows only from it that the
+/// text is from outside and suspends "Always allow".
 fn message_payload(message: &Message) -> StoreResult<Value> {
     let mut portable = redact_private_details(message);
-    if !portable.citations.is_empty() || portable.attachments.iter().any(|a| a.path.is_some()) {
-        let portable = portable.to_mut();
-        portable.citations.clear();
-        for attachment in &mut portable.attachments {
-            attachment.path = None;
-        }
+    if !portable.citations.is_empty() {
+        portable.to_mut().citations.clear();
     }
     Ok(serde_json::to_value(&*portable)?)
 }
@@ -593,7 +581,10 @@ fn write_message(conn: &Connection, id: &str, payload: &Value) -> StoreResult<()
     let mut message: Message = parse_payload(payload)?;
     check(message.id.to_string() == id, "message id mismatch")?;
     check(!message.status.is_in_progress(), "message is unfinished")?;
-    match repo::message_by_id(conn, id)? {
+    let existing = repo::message_by_id(conn, id)?;
+    let known = existing.as_ref().map_or(&[][..], |m| &m.attachments);
+    take_over_origins(known, &mut message);
+    match existing {
         Some(existing) => {
             check(
                 existing.conversation_id == message.conversation_id
@@ -601,7 +592,6 @@ fn write_message(conn: &Connection, id: &str, payload: &Value) -> StoreResult<()
                     && existing.role == message.role,
                 "message moved within its conversation",
             )?;
-            keep_web_origins(&existing.attachments, &mut message.attachments);
             keep_local_details(&existing, &mut message);
             repo::update_message_tx(conn, &message)?;
             if existing.usage == message.usage {
@@ -612,7 +602,6 @@ fn write_message(conn: &Connection, id: &str, payload: &Value) -> StoreResult<()
             }
         }
         None => {
-            message.attachments.iter_mut().for_each(strip_source);
             message.citations.clear();
             if let Some(parent) = message.parent_id {
                 repo::validate_parent_in_conversation(
@@ -641,14 +630,23 @@ fn keep_local_details(existing: &Message, incoming: &mut Message) {
     }
 }
 
-/// Keeps what this device knows about the site an attached page came from.
-/// Local paths and full addresses are not written again.
-fn keep_web_origins(existing: &[Attachment], incoming: &mut [Attachment]) {
-    for attachment in incoming {
-        attachment.path = existing
-            .iter()
-            .find(|a| a.id == attachment.id)
-            .and_then(Attachment::redacted_path);
+/// Takes over where received attachments came from. `known` are the attachments that the
+/// message has here, for a mark that is missing in the received ones. A mark that this
+/// version cannot read, for example of a newer one, counts as text from outside.
+fn take_over_origins(known: &[Attachment], incoming: &mut Message) {
+    let mut has_unknown_origin = false;
+    for attachment in &mut incoming.attachments {
+        if attachment.path.is_none() {
+            attachment.path = known
+                .iter()
+                .find(|a| a.id == attachment.id)
+                .and_then(Attachment::redacted_path);
+        }
+        has_unknown_origin |= attachment.path.is_some() && attachment.redacted_path().is_none();
+        attachment.redact_source();
+    }
+    if has_unknown_origin {
+        incoming.add_outside_origin(TextOrigin::Other);
     }
 }
 

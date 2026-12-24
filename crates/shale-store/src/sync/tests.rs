@@ -782,8 +782,10 @@ fn attachments_do_not_reveal_where_they_came_from() {
 
     let log = rig.decrypted_log(&a);
     assert!(log.contains("notes.txt") && log.contains("aGk="));
+    // The host alone says that the text is from the web.
+    assert_eq!(log.matches("\"path\"").count(), 1);
+    assert!(log.contains("\"path\":\"https://files.example.com:8443\""));
     for hidden in [
-        "\"path\"",
         "link-secret",
         "pw-secret",
         "query-secret",
@@ -806,28 +808,25 @@ fn attachments_do_not_reveal_where_they_came_from() {
             "relative/part.md"
         ]
     );
-    assert!(received.iter().all(|a| a.path.is_none()));
+    let expected_paths = [
+        Some("https://files.example.com:8443".to_owned()),
+        None,
+        None,
+        None,
+    ];
+    let paths = |attachments: Vec<Attachment>| -> Vec<Option<String>> {
+        attachments.into_iter().map(|a| a.path).collect()
+    };
+    assert_eq!(paths(received), expected_paths);
 
     // An edit that comes back does not save the old sources again.
     b.update_message_content(message.id, "edited", None)
         .unwrap();
     assert_converged(&[&a, &b]);
-    let paths: Vec<Option<String>> = a
-        .get_message(message.id)
-        .unwrap()
-        .attachments
-        .into_iter()
-        .map(|a| a.path)
-        .collect();
-    assert_eq!(
-        paths,
-        [
-            Some("https://files.example.com:8443".to_owned()),
-            None,
-            None,
-            None
-        ]
-    );
+    for store in [&a, &b] {
+        let stored = store.get_message(message.id).unwrap().attachments;
+        assert_eq!(paths(stored), expected_paths);
+    }
 }
 
 #[test]
@@ -875,14 +874,10 @@ fn tool_calls_do_not_reveal_the_search_server_or_any_source() {
 
     let log = rig.decrypted_log(&a);
     assert_eq!(log.matches("\"web_search\"").count(), messages.len());
-    for hidden in [
-        "\"destination\"",
-        "private-host",
-        "\"path\"",
-        "https://",
-        "link-secret",
-        "somebody",
-    ] {
+    let host_only = "\"path\":\"https://files.example.com\"";
+    assert_eq!(log.matches(host_only).count(), 2);
+    assert_eq!(log.matches("\"path\"").count(), 2);
+    for hidden in ["\"destination\"", "private-host", "link-secret", "somebody"] {
         assert!(!log.contains(hidden), "{hidden} was sent");
     }
 
