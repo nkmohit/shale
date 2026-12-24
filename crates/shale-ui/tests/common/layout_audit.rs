@@ -524,6 +524,8 @@ pub fn audit_composer_toolbar_strict(
     let submit_id = active_composer_submit_id(window);
     let mut left = vec![
         "composer-attach-btn",
+        "composer-dictate-btn",
+        "composer-web-toggle",
         "composer-model-picker",
         "composer-preset-pill",
         "composer-mcp-toggle",

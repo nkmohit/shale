@@ -787,7 +787,14 @@ fn run_screenshots() {
         700,
         zh_state,
         |_, _, _| {},
-        |_, _, _| {},
+        |window, vw, vh| {
+            let surface = "22_empty_zh_cn_1024x700";
+            let mut v = audit_titlebar(window, surface, vw, vh);
+            v.extend(audit_composer_toolbar_strict(
+                window, surface, vw, vh, true, false,
+            ));
+            assert_no_violations(&v);
+        },
     );
     for (locale, tab, filename) in [
         (
@@ -813,7 +820,17 @@ fn run_screenshots() {
             700,
             state,
             |_, _, _| {},
-            |_, _, _| {},
+            |window, vw, vh| {
+                let mut v = audit_titlebar(window, filename, vw, vh);
+                v.extend(check_within_viewport(
+                    window,
+                    filename,
+                    &["shale-settings-view", "settings-nav-General"],
+                    vw,
+                    vh,
+                ));
+                assert_no_violations(&v);
+            },
         );
     }
 
