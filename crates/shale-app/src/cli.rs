@@ -23,6 +23,7 @@ use crate::recovery::{
     HistoryLoss, StartupLock, StartupLockError, finish_interrupted_recovery,
     pending_recovery_notices, recover_damaged_database, refuse_to_hide_kept_original,
 };
+use crate::single_instance::InstanceLock;
 
 /// Application version string reported by `--version`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -280,6 +281,7 @@ pub fn help_text() -> String {
              --restore-db <PATH>  Replace the database with a backup and exit. Quit Shale first.\n\
                                   The previous database is kept next to it\n\
              --quick-ask          Launch the centered 680px Quick-Ask floating window\n\
+             \x20                    (activates Quick Ask if Shale is already running)\n\
              --demo-seed          Seed showcase conversations if the database is empty\n\
              --bench-latency-out <PATH>\n\
                                   Opt-in native keystroke/scroll latency capture JSON\n\
@@ -664,6 +666,14 @@ fn restore_prepared_database(
     if target_db.as_os_str() == ":memory:" {
         anyhow::bail!("cannot restore into `:memory:` database");
     }
+    let _instance = match InstanceLock::try_acquire(target_db) {
+        Ok(None) => anyhow::bail!("Shale is using `{}`; quit Shale first", target_db.display()),
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot lock the database for the restore");
+            None
+        }
+    };
     let lock = lock_database_files(target_db, STARTUP_LOCK_TIMEOUT)?;
     finish_interrupted_recovery(target_db, &lock)?;
 

@@ -17,13 +17,14 @@ use shale_app::startup::{
     UnreadableHistory, prepare_startup_without_history, report_startup_error,
 };
 use shale_app::system_appearance::StartupAppearance;
-use shale_app::{CliConfig, StartupTracer};
+use shale_app::{CliConfig, RunningInstance, StartupTracer};
 use shale_core::SecretStore;
 use shale_store::PreparedDatabase;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{DamagedDatabaseAction, DamagedDatabaseView, DamagedHistory};
 
 use crate::app_lifecycle::ShutdownCoordinator;
+use crate::session::SessionRecorder;
 use crate::startup_error_window::{WindowStartupErrorPresenter, display_available};
 use crate::window_bridge::with_app_id;
 use crate::{PreparedApp, run_event_loop};
@@ -33,10 +34,13 @@ struct PendingStart {
     config: CliConfig,
     /// Released when this window closes, after the database is open.
     prepared: Arc<PreparedDatabase>,
+    instance: Arc<RunningInstance>,
     deferred_secrets: Arc<DeferredSecretStore>,
     diagnostics: Diagnostics,
     /// Set once the application runs, so that `run` can wait for its shutdown.
     shutdown: Rc<RefCell<Option<Arc<ShutdownCoordinator>>>>,
+    /// Set at the same time, so that `run` can keep the saved chat after a crash.
+    session: Rc<RefCell<Option<Arc<SessionRecorder>>>>,
 }
 
 /// Asks the user and runs the application. Quitting instead ends the process with
@@ -47,9 +51,14 @@ pub(crate) fn run(
     deferred_secrets: Arc<DeferredSecretStore>,
     diagnostics: &Diagnostics,
 ) -> ExitCode {
-    let UnreadableHistory { damaged, prepared } = history;
+    let UnreadableHistory {
+        damaged,
+        prepared,
+        instance,
+    } = history;
     let message = damaged.to_string();
     if !display_available() {
+        drop((prepared, instance));
         report_startup_error(
             &message,
             &damaged.path,
@@ -60,21 +69,31 @@ pub(crate) fn run(
     }
     diagnostics.record_startup_error(&message);
     let shutdown = Rc::new(RefCell::new(None));
+    let session = Rc::new(RefCell::new(None));
     let pending = Rc::new(PendingStart {
         config,
         prepared: Arc::new(prepared),
+        instance: Arc::clone(&instance),
         deferred_secrets,
         diagnostics: diagnostics.clone(),
         shutdown: Rc::clone(&shutdown),
+        session: Rc::clone(&session),
     });
     let ui_result = run_event_loop(StartupTracer::disabled(), move |cx| {
         open_question_window(&damaged, pending, cx);
         cx.activate(true);
     });
+    let crashed_session: Option<Arc<SessionRecorder>> = session.borrow_mut().take();
+    if let Some(session) = crashed_session.filter(|_| ui_result.is_err()) {
+        // The open chat may be what crashed, so shutdown must not save it as a good one.
+        session.keep_as_saved();
+    }
     let started = shutdown.borrow_mut().take();
     if let Some(shutdown) = started {
         shutdown.shutdown_and_wait();
     }
+    // Release the database only now that the engine and the WAL are settled.
+    drop(instance);
     if ui_result.is_err() {
         return ExitCode::FAILURE;
     }
@@ -144,9 +163,11 @@ fn start_without_history(
     let secrets: Arc<dyn SecretStore> = Arc::clone(&pending.deferred_secrets) as _;
     // Asked early, so that the answer is usually there when the first window opens.
     let startup_appearance = StartupAppearance::request();
-    let resources = cx
-        .background_executor()
-        .spawn(async move { prepare_startup_without_history(&config, &prepared, secrets) });
+    let instance = Arc::clone(&pending.instance);
+    instance.set_starting();
+    let resources = cx.background_executor().spawn(async move {
+        prepare_startup_without_history(&config, &prepared, instance, secrets)
+    });
     cx.spawn(async move |cx| {
         let started = resources.await.and_then(|resources| {
             PreparedApp::new(
@@ -163,11 +184,13 @@ fn start_without_history(
             Err(err) => {
                 let message = format!("{err:#}");
                 pending.diagnostics.record_startup_error(&message);
+                pending.instance.set_asking_user();
                 view.update(cx, |view, cx| view.show_failure(message, cx));
                 return;
             }
         };
         *pending.shutdown.borrow_mut() = Some(Arc::clone(&app.shutdown));
+        *pending.session.borrow_mut() = Some(Arc::clone(&app.session));
         cx.update(|cx| app.open_windows(cx));
         // The application quits when no window is left, so the main window has to
         // exist before this one closes.

@@ -27,6 +27,7 @@ pub mod os_proxy;
 mod recovery;
 pub mod rss;
 pub mod rss_sampler;
+pub mod single_instance;
 pub mod startup;
 pub mod startup_trace;
 pub mod system_activity;
@@ -64,6 +65,10 @@ pub use hotkey::{
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
 pub use rss_sampler::{RssDemandTracker, RssSnapshot, RssTelemetryControl, rss_bytes_to_mib};
 pub use shale_mcp::ToolOutputBudget;
+pub use single_instance::{
+    ActivationToken, DEFAULT_CLAIM_TIMEOUT, ForwardedLaunch, InstanceLock, LaunchClaim, LaunchKind,
+    LaunchRequest, RunningInstance, claim_or_forward, forward_to_running,
+};
 pub use startup_trace::{
     SHALE_STARTUP_TRACE_ENV, StartupPhaseSample, StartupTracer, startup_trace_enabled_from_env,
     startup_trace_enabled_from_value,

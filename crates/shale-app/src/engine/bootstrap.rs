@@ -425,92 +425,6 @@ pub(super) fn spawn_bootstrap(
         }));
     }
 
-    if !state.config.quick_ask_mode {
-        let mcp_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx.clone();
-        state.enqueue_lane(LaneKey::Mcp, async move {
-            if !wait_for_bootstrap_signal(&mut ready_rx, &mcp_state.shutdown).await {
-                return;
-            }
-            let store = Arc::clone(&mcp_state.store);
-            let load = move || {
-                // A failed migration leaves the servers usable as they were.
-                let migration = store.migrate_inline_mcp_credentials().unwrap_or_else(|err| {
-                    tracing::warn!(error = %err, "MCP credential migration failed");
-                    McpCredentialMigration::default()
-                });
-                store.list_mcp_servers().map(|servers| (servers, migration))
-            };
-            match tokio::task::spawn_blocking(load).await {
-                Ok(Ok((servers, migration))) => {
-                    if !migration.migrated.is_empty() {
-                        tracing::info!(
-                            servers = migration.migrated.len(),
-                            "moved MCP credentials from the database to the OS keychain"
-                        );
-                    }
-                    if !migration.deferred.is_empty() {
-                        mcp_state.notify(
-                            NotificationLevel::Warning,
-                            "MCP Credentials Not Protected",
-                            format!(
-                                "The OS keychain is unavailable, so credentials in the arguments or URL of these MCP servers are still stored unencrypted in the local database: {}. Shale will try again on the next start.",
-                                migration.deferred.join(", ")
-                            ),
-                        );
-                    }
-                    if mcp_state.shutdown.is_cancelled() {
-                        return;
-                    }
-                    for cfg in servers {
-                        if mcp_state.shutdown.is_cancelled() {
-                            return;
-                        }
-                        mcp_state.mcp.upsert_server(cfg).await;
-                    }
-                    if mcp_state.shutdown.is_cancelled() {
-                        return;
-                    }
-                    mcp_state.emit_mcp_snapshot();
-
-                    let connect_state = Arc::clone(&mcp_state);
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = connect_state.shutdown.cancelled() => {}
-                            errors = connect_state.mcp.connect_all_enabled() => {
-                                if connect_state.shutdown.is_cancelled() {
-                                    return;
-                                }
-                                for (server_id, err) in errors {
-                                    tracing::warn!(
-                                        server_id = %server_id,
-                                        error = %err,
-                                        "MCP server failed to connect"
-                                    );
-                                }
-                                reconcile_saved_always_allow(&connect_state).await;
-                                connect_state.emit_mcp_snapshot();
-                            }
-                        }
-                    });
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        error = %err,
-                        "failed to load MCP server configs during bootstrap"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "blocking task panicked while loading MCP servers"
-                    );
-                }
-            }
-        });
-    }
-
     // 5. Emit persisted cost analytics in a tracked background task.
     {
         let cost_state = Arc::clone(state);
@@ -523,16 +437,10 @@ pub(super) fn spawn_bootstrap(
         }));
     }
 
-    // 6. Convert search index rows written before schema version 9. Quick Ask windows are
-    // short-lived and leave this to the next regular launch.
+    // 6. Start what only workspace windows need. Quick Ask windows are short-lived and
+    // leave this to the first workspace window.
     if !state.config.quick_ask_mode {
-        let reindex_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx;
-        tasks.push(tokio::spawn(async move {
-            if wait_for_bootstrap_signal(&mut ready_rx, &reindex_state.shutdown).await {
-                reindex_unspaced_text(&reindex_state).await;
-            }
-        }));
+        tasks.extend(start_workspace_tasks(state, convs_ready_rx));
     }
 
     // 7. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
@@ -590,6 +498,114 @@ pub(super) fn spawn_bootstrap(
     }
 
     tasks
+}
+
+/// Starts the work that an engine in Quick Ask mode leaves out, once `ready_rx` reports
+/// `true`: the persisted MCP servers, and converting search index rows written before
+/// schema version 9. Only the first call has an effect.
+fn start_workspace_tasks(
+    state: &Arc<EngineState>,
+    ready_rx: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if state.workspace_tasks_started.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    start_persisted_mcp_servers(state, ready_rx.clone());
+
+    let reindex_state = Arc::clone(state);
+    let mut ready_rx = ready_rx;
+    Some(tokio::spawn(async move {
+        if wait_for_bootstrap_signal(&mut ready_rx, &reindex_state.shutdown).await {
+            reindex_unspaced_text(&reindex_state).await;
+        }
+    }))
+}
+
+/// Loads, registers, and connects the persisted MCP servers on the MCP lane once
+/// `ready_rx` reports `true`.
+fn start_persisted_mcp_servers(state: &Arc<EngineState>, mut ready_rx: watch::Receiver<bool>) {
+    let mcp_state = Arc::clone(state);
+    state.enqueue_lane(LaneKey::Mcp, async move {
+        if !wait_for_bootstrap_signal(&mut ready_rx, &mcp_state.shutdown).await {
+            return;
+        }
+        let store = Arc::clone(&mcp_state.store);
+        let load = move || {
+            // A failed migration leaves the servers usable as they were.
+            let migration = store.migrate_inline_mcp_credentials().unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "MCP credential migration failed");
+                McpCredentialMigration::default()
+            });
+            store.list_mcp_servers().map(|servers| (servers, migration))
+        };
+        match tokio::task::spawn_blocking(load).await {
+            Ok(Ok((servers, migration))) => {
+                if !migration.migrated.is_empty() {
+                    tracing::info!(
+                        servers = migration.migrated.len(),
+                        "moved MCP credentials from the database to the OS keychain"
+                    );
+                }
+                if !migration.deferred.is_empty() {
+                    mcp_state.notify(
+                        NotificationLevel::Warning,
+                        "MCP Credentials Not Protected",
+                        format!(
+                            "The OS keychain is unavailable, so credentials in the arguments or URL of these MCP servers are still stored unencrypted in the local database: {}. Shale will try again on the next start.",
+                            migration.deferred.join(", ")
+                        ),
+                    );
+                }
+                if mcp_state.shutdown.is_cancelled() {
+                    return;
+                }
+                for cfg in servers {
+                    if mcp_state.shutdown.is_cancelled() {
+                        return;
+                    }
+                    mcp_state.mcp.upsert_server(cfg).await;
+                }
+                if mcp_state.shutdown.is_cancelled() {
+                    return;
+                }
+                mcp_state.emit_mcp_snapshot();
+
+                let connect_state = Arc::clone(&mcp_state);
+                tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = connect_state.shutdown.cancelled() => {}
+                        errors = connect_state.mcp.connect_all_enabled() => {
+                            if connect_state.shutdown.is_cancelled() {
+                                return;
+                            }
+                            for (server_id, err) in errors {
+                                tracing::warn!(
+                                    server_id = %server_id,
+                                    error = %err,
+                                    "MCP server failed to connect"
+                                );
+                            }
+                            reconcile_saved_always_allow(&connect_state).await;
+                            connect_state.emit_mcp_snapshot();
+                        }
+                    }
+                });
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to load MCP server configs during bootstrap"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "blocking task panicked while loading MCP servers"
+                );
+            }
+        }
+    });
 }
 
 /// Runs [`shale_store::Store::reindex_unspaced_text_batch`] until nothing is left, and
@@ -680,6 +696,11 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         }
         send_preferences_to_new_window(&preference_state).await;
     });
+
+    // A workspace window can join an engine that was started for Quick Ask, when a plain
+    // `shale` launch is forwarded here. The task checks for shutdown by itself.
+    let (_, already_ready) = watch::channel(true);
+    let _detached = start_workspace_tasks(state, already_ready);
 
     let s = Arc::clone(state);
     tokio::spawn(async move {

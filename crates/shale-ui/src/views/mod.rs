@@ -1203,6 +1203,21 @@ impl ShaleRootView {
         speaker == Some(self.window_handle.window_id())
     }
 
+    /// Whether this is a standalone Quick Ask window without any text, answer or error.
+    #[must_use]
+    pub fn is_unused_quick_ask_window(&self, cx: &App) -> bool {
+        let quick_ask = &self.state.quick_ask;
+        self.state.standalone_quick_ask
+            && !quick_ask.is_streaming
+            && quick_ask.response.is_empty()
+            && quick_ask.error.is_none()
+            && quick_ask.pending_over_budget_confirm.is_none()
+            && self
+                .quick_ask_input
+                .as_ref()
+                .is_none_or(|input| input.read(cx).value().trim().is_empty())
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine and synchronizes all widgets.
     pub fn apply_core_event(
         &mut self,

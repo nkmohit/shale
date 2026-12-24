@@ -18,6 +18,8 @@ mod session;
 mod startup_error_window;
 #[cfg(unix)]
 mod termination_signals;
+#[cfg(target_os = "linux")]
+mod wayland_activation;
 mod window_bridge;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -32,16 +34,19 @@ use shale_app::cli::{
 };
 use shale_app::diagnostics::{self, Diagnostics};
 use shale_app::engine::InitialConversation;
-use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, report_startup_error};
+use shale_app::startup::{
+    StartupFailed, StartupResources, claim_startup_database, prepare_startup, report_startup_error,
+};
 use shale_app::system_activity::hold_system_activity_while;
 use shale_app::system_appearance::StartupAppearance;
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
-    APP_ID, APP_NAME, CliAction, CliConfig, CoreEventReceiver, DeferredHotkeyDaemon, EngineConfig,
-    HotkeyEvent, HotkeyRequest, HotkeyRequestSender, LazyEventBroadcaster, QuickAskShortcutConfig,
-    RefusedCommands, RssSnapshot, ShaleEngine, StartupTracer, backup_summary, execute_backup_db,
-    execute_restore_db, help_text, parse_args, persisted_quick_ask_shortcut,
-    persisted_startup_preferences, restore_summary, version_text,
+    APP_ID, APP_NAME, CliAction, CliConfig, CoreEventReceiver, DEFAULT_CLAIM_TIMEOUT,
+    DeferredHotkeyDaemon, EngineConfig, ForwardedLaunch, HotkeyEvent, HotkeyRequest,
+    HotkeyRequestSender, LaunchRequest, LazyEventBroadcaster, QuickAskShortcutConfig,
+    RefusedCommands, RssSnapshot, RunningInstance, ShaleEngine, StartupTracer, backup_summary,
+    execute_backup_db, execute_restore_db, forward_to_running, help_text, parse_args,
+    persisted_quick_ask_shortcut, persisted_startup_preferences, restore_summary, version_text,
 };
 use shale_core::{AppCommand, AppPreferences, ConversationId, SecretStore, WindowId};
 use shale_store::Store;
@@ -50,7 +55,7 @@ use shale_ui::{
     CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, apply_shale_dark,
     register_keybindings,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[cfg(unix)]
 use crate::app_lifecycle::quit_on_termination_signal;
@@ -61,13 +66,16 @@ use crate::hotkey_router::HotkeyWindowRouter;
 use crate::session::SessionRecorder;
 use crate::startup_error_window::WindowStartupErrorPresenter;
 use crate::window_bridge::{
-    PrimaryWindowBridgeConfig, RssWindowCoordinator, SecondaryWindowBridgeConfig,
-    spawn_hotkey_request_loop, spawn_primary_window_bridge, spawn_rss_fanout_task,
-    spawn_secondary_window_loop,
+    LAUNCH_CAN_RAISE_WINDOWS, PrimaryWindowBridgeConfig, RssWindowCoordinator,
+    SecondaryWindowBridgeConfig, spawn_hotkey_request_loop, spawn_primary_window_bridge,
+    spawn_rss_fanout_task, spawn_secondary_window_loop,
 };
 
 /// New windows that can wait to be opened while the UI thread is busy.
 const NEW_WINDOW_CAPACITY: usize = 32;
+
+/// Launches of other processes that can wait while the UI thread is busy.
+const LAUNCH_CAPACITY: usize = 8;
 
 fn main() -> ExitCode {
     let startup_trace = StartupTracer::from_env();
@@ -112,14 +120,32 @@ fn main() -> ExitCode {
         CliAction::Run(cfg) => cfg,
     };
 
+    // Before `diagnostics::init`: a shortcut bound to `shale --quick-ask` can start this
+    // often, and each start would otherwise write to the running instance's log.
+    let launch = LaunchRequest::from_environment(config.quick_ask);
+    let db_path = config.resolved_db_path();
+    let handed_over = forward_to_running(&db_path, &launch, DEFAULT_CLAIM_TIMEOUT);
+    if matches!(handed_over, Ok(true)) {
+        return finish_forwarded_launch(&config);
+    }
+
     let diagnostics = diagnostics::init();
+    if let Err(err) = handed_over {
+        report_startup_error(
+            &format!("{err:#}"),
+            &db_path,
+            &diagnostics,
+            &WindowStartupErrorPresenter,
+        );
+        return ExitCode::FAILURE;
+    }
 
     // Before any HTTP client exists: apps started from Finder, the Dock, or the
     // Start menu get no proxy variables, only the OS network settings.
     shale_app::os_proxy::install();
 
     startup_trace.mark("cli_and_tracing");
-    run_app(config, &diagnostics, startup_trace)
+    run_app(config, &launch, &diagnostics, startup_trace)
 }
 
 /// Prints the result of a command that runs without a window.
@@ -137,7 +163,35 @@ fn report_command(name: &str, result: anyhow::Result<String>) -> ExitCode {
     }
 }
 
-fn run_app(config: CliConfig, diagnostics: &Diagnostics, startup_trace: StartupTracer) -> ExitCode {
+/// Ends this process after the running instance has shown a window for it.
+fn finish_forwarded_launch(config: &CliConfig) -> ExitCode {
+    if config.demo_seed {
+        attach_parent_console();
+        eprintln!("shale: --demo-seed was ignored because Shale is already running");
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_app(
+    config: CliConfig,
+    launch: &LaunchRequest,
+    diagnostics: &Diagnostics,
+    startup_trace: StartupTracer,
+) -> ExitCode {
+    // Decide who owns the database before touching SQLite, the keychain, or the global
+    // hotkey, so that two processes never recover or migrate it at the same time.
+    let claimed = match claim_startup_database(
+        &config,
+        launch,
+        DEFAULT_CLAIM_TIMEOUT,
+        diagnostics,
+        &WindowStartupErrorPresenter,
+    ) {
+        Ok(claimed) => claimed,
+        Err(StartupFailed::Forwarded) => return finish_forwarded_launch(&config),
+        Err(_) => return ExitCode::FAILURE,
+    };
+
     // Launch OS keychain availability probe off the UI/startup thread so a
     // locked keychain prompt or slow Secret Service daemon never stalls startup.
     let deferred_secrets = DeferredSecretStore::spawn_probe();
@@ -147,20 +201,21 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics, startup_trace: StartupT
     // Asked early, so that the answer is usually there when the first window opens.
     let startup_appearance = StartupAppearance::request();
 
-    let resources =
-        match prepare_startup(&config, secrets, diagnostics, &WindowStartupErrorPresenter) {
-            Ok(resources) => resources,
-            Err(StartupFailed::Presented) => return ExitCode::FAILURE,
-            // Starting without the user's history needs their consent first.
-            Err(StartupFailed::HistoryUnreadable(history)) => {
-                return damaged_database_window::run(
-                    *history,
-                    config,
-                    deferred_secrets,
-                    diagnostics,
-                );
-            }
-        };
+    let resources = match prepare_startup(
+        &config,
+        claimed,
+        secrets,
+        diagnostics,
+        &WindowStartupErrorPresenter,
+    ) {
+        Ok(resources) => resources,
+        Err(StartupFailed::Forwarded) => return finish_forwarded_launch(&config),
+        Err(StartupFailed::Presented) => return ExitCode::FAILURE,
+        // Starting without the user's history needs their consent first.
+        Err(StartupFailed::HistoryUnreadable(history)) => {
+            return damaged_database_window::run(*history, config, deferred_secrets, diagnostics);
+        }
+    };
     startup_trace.mark("store_open_and_runtime");
     let db_path = resources.database.path.clone();
     let app = match PreparedApp::new(
@@ -182,6 +237,7 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics, startup_trace: StartupT
         }
     };
     let shutdown = Arc::clone(&app.shutdown);
+    let instance = Arc::clone(&app.instance);
     let crashed_session = Arc::clone(&app.session);
     startup_trace.mark("engine_spawn");
     let ui_result = run_event_loop(startup_trace, move |cx| app.open_windows(cx));
@@ -195,6 +251,9 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics, startup_trace: StartupT
     // drain. This covers what is left where `run` does return: a hotkey thread
     // that outlived the hook's budget, or an exit that skipped the hook.
     shutdown.shutdown_and_wait();
+
+    // Release the database only now that the engine and the WAL are settled.
+    drop(instance);
 
     if ui_result.is_err() {
         return ExitCode::FAILURE;
@@ -257,6 +316,9 @@ struct PreparedApp {
     primary_event_rx: CoreEventReceiver,
     notice_rx: Option<mpsc::Receiver<shale_core::Notice>>,
     new_window_rx: mpsc::Receiver<Option<ConversationId>>,
+    /// Keeps other launches away from the database while the windows are open.
+    instance: Arc<RunningInstance>,
+    launch_rx: mpsc::Receiver<ForwardedLaunch>,
     on_command: CommandCallback,
     on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
     refused_commands: watch::Receiver<RefusedCommands>,
@@ -290,6 +352,7 @@ impl PreparedApp {
             database,
             opened,
             runtime,
+            instance,
         } = resources;
         let store = opened.store;
         let startup_notices = opened.notices;
@@ -343,6 +406,7 @@ impl PreparedApp {
             initial_conversation,
             chat_restore_mark: Some(session.chat_restore_mark()),
             hotkey_requests: Some(hotkey_requests),
+            instance_lock: instance.lock(),
             ..EngineConfig::default()
         };
         let (mut engine_handle, primary_event_rx) =
@@ -410,6 +474,9 @@ impl PreparedApp {
         let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
         shutdown.save_on_shutdown(Arc::clone(&session));
 
+        let (launch_tx, launch_rx) = mpsc::channel(LAUNCH_CAPACITY);
+        instance.serve(launch_tx, shutdown.ui_stop_token());
+
         Ok(Self {
             session,
             initial_conversation,
@@ -427,6 +494,8 @@ impl PreparedApp {
             primary_event_rx,
             notice_rx,
             new_window_rx,
+            instance,
+            launch_rx,
             on_command,
             on_window_command,
             refused_commands,
@@ -454,6 +523,7 @@ impl PreparedApp {
         shale_ui::register_app_menus(cx);
 
         let hotkey_router = HotkeyWindowRouter::default();
+        let (primary_opened_tx, primary_opened_rx) = oneshot::channel();
 
         install_quit_hooks(cx, &self.shutdown, &hotkey_router);
         #[cfg(unix)]
@@ -478,6 +548,7 @@ impl PreparedApp {
                 refused_commands: self.refused_commands.clone(),
                 on_new_window: Arc::clone(&self.on_new_window),
                 event_rx: self.primary_event_rx,
+                primary_opened_tx,
                 notice_rx: self.notice_rx,
                 hotkey_rx: self.hotkey_rx,
                 hotkey_router: hotkey_router.clone(),
@@ -512,6 +583,10 @@ impl PreparedApp {
             SecondaryWindowBridgeConfig {
                 event_broadcaster: self.event_broadcaster,
                 new_window_rx: self.new_window_rx,
+                launch_rx: self.launch_rx,
+                primary_opened_rx,
+                launch_can_raise_windows: LAUNCH_CAN_RAISE_WINDOWS,
+                restore_first_workspace: self.quick_ask,
                 on_window_command: self.on_window_command,
                 refused_commands: self.refused_commands,
                 on_new_window: self.on_new_window,
