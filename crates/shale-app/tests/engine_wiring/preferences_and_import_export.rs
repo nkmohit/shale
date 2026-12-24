@@ -1326,7 +1326,11 @@ mcpServers:
     std::fs::remove_file(&path).unwrap();
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let path = entry.unwrap().path();
-        if !path.is_file() {
+        // The lock file is always empty, and Windows refuses to read it while the engine runs.
+        let is_lock = path
+            .extension()
+            .is_some_and(|extension| extension == "lock");
+        if is_lock || !path.is_file() {
             continue;
         }
         let bytes = std::fs::read(&path).unwrap();
