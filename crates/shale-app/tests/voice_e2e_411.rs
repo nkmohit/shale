@@ -181,6 +181,10 @@ struct Harness {
     handle: EngineHandle,
     events: shale_app::CoreEventReceiver,
     audio: Arc<FakeAudio>,
+    /// Whether the engine has read the keys of the providers and of web search. It does so in the
+    /// background as it starts.
+    has_read_provider_keys: bool,
+    has_read_search_keys: bool,
 }
 
 impl Harness {
@@ -227,6 +231,8 @@ impl Harness {
             handle,
             events,
             audio,
+            has_read_provider_keys: false,
+            has_read_search_keys: false,
         };
         harness
             .next(|event| matches!(event, CoreEvent::PreferencesLoaded { .. }).then_some(()))
@@ -252,6 +258,9 @@ impl Harness {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let event = self.events.recv().await.expect("event channel open");
+                self.has_read_provider_keys |= matches!(event, CoreEvent::ProvidersUpdated { .. });
+                self.has_read_search_keys |=
+                    matches!(event, CoreEvent::WebSearchKeysUpdated { .. });
                 if let Some(value) = pick(event) {
                     return value;
                 }
@@ -799,6 +808,11 @@ async fn a_local_only_preset_chosen_during_a_keychain_question_stops_the_upload(
         let audio = FakeAudio::new(vec![321; 16_000]);
         let mut harness =
             Harness::start_with(audio, voice_at(HOSTED_ENDPOINT), store, secrets).await;
+
+        // The first reads must not be taken for the question.
+        while !(harness.has_read_provider_keys && harness.has_read_search_keys) {
+            harness.next(|_| Some(())).await;
+        }
 
         let session_id = harness.start_dictation();
         assert_eq!(
