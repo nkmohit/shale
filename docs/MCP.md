@@ -139,7 +139,7 @@ Shale never opens the browser on its own: a server can only make the button appe
 
 Shale first sends `server/discover` with its preferred modern version in `_meta`:
 
-- **Modern server** (it returns its supported versions, or a recognized modern error): Shale picks the newest shared version and adds the version, client info and empty client capabilities to `_meta` on every request. There is no handshake.
+- **Modern server** (it returns its supported versions, or a recognized modern error): Shale picks the newest shared version and adds the version, client info and client capabilities to `_meta` on every request. There is no handshake.
 - **Legacy server** (any other error, or no answer within 3 seconds): Shale falls back to the `initialize` handshake below. A stdio server that exits on the unknown request is restarted once and sent `initialize` first. A modern server that was only slow to start is recognized when it refuses `initialize`.
 - **No shared version**: the connection fails with `server only supports protocol X`.
 
@@ -147,16 +147,18 @@ The result is remembered while the app runs, so a legacy server is probed only o
 
 The legacy handshake is:
 
-1. Client sends `initialize` (`protocolVersion: "2025-11-25"`) and empty client capabilities (no unsolicited roots/sampling/elicitation).
+1. Client sends `initialize` (`protocolVersion: "2025-11-25"`) and its client capabilities.
 2. Server responds with negotiated version and capabilities. If it instead refuses the version with an error, Shale tries once more with the newest shared version that the error lists in `data.supported`, or with `2025-03-26` if it lists none. Other errors are not retried.
 3. Client sends `notifications/initialized`.
-4. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+4. Server-to-client `ping` requests receive an immediate empty result; `elicitation/create` is shown to the user (see [Requests for User Input](#requests-for-user-input-elicitation)); unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+
+In both eras the client capabilities are `{"elicitation": {"form": {}, "url": {}}}`. Roots and sampling are deprecated in the protocol and not offered.
 
 In both eras, if the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and refreshes whenever the server emits `notifications/tools/list_changed`. Legacy servers send that notification unprompted. Modern servers send it only to subscribers, so if one advertises `listChanged` for tools, prompts or resources, Shale keeps a `subscriptions/listen` request open. When the subscription ends, Shale opens a new one after 1 second (up to 60 seconds after repeated failures) and reads the lists again, because changes may have been missed. If it cannot be opened, the limits under "Unreachable server" apply, and the next successful request opens it again. Disconnecting closes it.
 
 If the server advertises `capabilities.prompts` or `capabilities.resources`, Shale lists `prompts/list`, `resources/list`, and `resources/templates/list` in the background with the same pagination and byte caps, and refreshes each one on its `list_changed` notification. A slow or failing list never blocks the connection. A failed list shows as `list error` next to the server, with the reason in **Settings → MCP Servers**.
 
-A modern server may answer `tools/call` with `input_required`. Shale resends the approved call, up to 3 times, if the server only wants its own `requestState` back. Requests for user input are not supported and are reported as a tool error.
+A modern server may answer `tools/call` with `input_required`. Shale resends the approved call, up to 3 times, if the server only wants its own `requestState` back. If it asks for input, Shale shows the questions first (see [Requests for User Input](#requests-for-user-input-elicitation)).
 
 ---
 
@@ -218,8 +220,31 @@ flowchart LR
 - **Single-use transitions**: Only `Pending → Approved` and `Pending → Denied` are valid decisions. Duplicate, unknown, or already-decided `ToolCallId`s are rejected. Stopping a call that has already been dispatched does not deny it; the record becomes `Cancelled`.
 - **Unknown tool & size validation**: Tool names not present in the server's `tools/list` catalog and serialized argument payloads exceeding `256 KiB` (or JSON nesting depth `> 32`) are rejected before execution.
 - **Clean denial & cancellation**: Clicking **Deny** on the approval card—or cancelling the stream (`⌘.` / `Ctrl+.`) while an approval is pending—never contacts the MCP server and returns `"User denied this tool call: <reason>"` (`is_error: true`) so the conversation stays coherent. Stopping generation after `tools/call` has started sends `notifications/cancelled` (`reason: "user cancelled"`) and records `"cancelled after start; may have side effects"` (`Cancelled`, not `Denied`).
-- **Timeouts & output bounds**: Each `tools/call` defaults to a `60 s` timeout (clamped up to `600 s` max, sending `notifications/cancelled` on expiry). Tool outputs are capped at `512 KiB` on a clean UTF-8 character boundary with a `"[truncated]"` marker, and tool loops are bounded to prevent runaway turns. The copy sent back to the model has a smaller budget: about a quarter of the model's context window in total, at most about 50,000 tokens (`128 KiB` when the window is unknown). When a new round exceeds it, the largest older outputs are shortened first, with some room to spare so that the next requests keep a stable prefix for provider prompt caching. Older outputs are omitted, oldest first, only when too many would have to share the budget. Tool messages of imported chats, which are sent as quoted text, share this budget, counted with their framing and escaping; those that do not fit are replaced by one notice. Stored and displayed outputs are not affected.
+- **Timeouts & output bounds**: Each `tools/call` defaults to a `60 s` timeout (clamped up to `600 s` max, paused while a server waits for your input, sending `notifications/cancelled` on expiry). Tool outputs are capped at `512 KiB` on a clean UTF-8 character boundary with a `"[truncated]"` marker, and tool loops are bounded to prevent runaway turns. The copy sent back to the model has a smaller budget: about a quarter of the model's context window in total, at most about 50,000 tokens (`128 KiB` when the window is unknown). When a new round exceeds it, the largest older outputs are shortened first, with some room to spare so that the next requests keep a stable prefix for provider prompt caching. Older outputs are omitted, oldest first, only when too many would have to share the budget. Tool messages of imported chats, which are sent as quoted text, share this budget, counted with their framing and escaping; those that do not fit are replaced by one notice. Stored and displayed outputs are not affected.
 - **Cross-provider tool names**: Because providers restrict tool identifiers to `^[a-zA-Z0-9_-]{1,64}$`, Shale deterministically maps each tool to `{server_slug}__{tool}` (sanitized and length-bounded with a reverse lookup map back to `(server_id, real_tool_name)`).
+
+---
+
+## Requests for User Input (Elicitation)
+
+While an approved tool call runs, its server can ask you something: a confirmation, a missing parameter, or a sign-in on its website. Shale shows a card above the composer that names the server (by the name you gave it), the tool, and the conversation.
+
+| Request | Card | Your options |
+| --- | --- | --- |
+| Form (`mode: "form"`) | The server's message and its fields: text, number, checkbox, single choice, or multiple choice. No fields means a plain confirmation. | **Submit** / **Accept**, **Decline**, **Cancel** |
+| Link (`mode: "url"`) | The domain and the complete address, with a warning for Punycode domains, unencrypted pages, numeric addresses, and addresses on your own computer or network. | **Open in browser**, **Decline**, **Cancel** |
+
+- **Nobody answers for you.** A card takes no answer in the first half second after it appears, and only from a press that both began and ended on it. A double click or a held key therefore never answers the next question. The card you are reading stays until it is answered or withdrawn, even if another question arrives.
+- **What matters stays in view.** The server's name, the domain, the complete address and every warning stay outside the part that scrolls. **Open in browser** works only while all of them fit on screen. If the window is too small, the card says so.
+- **Links never open by themselves.** Shale does not fetch or preview them. Only `http://` and `https://` links without embedded user names or passwords are accepted. A link to your own computer or your own network gets a warning.
+- **No secrets in forms.** Forms that ask you to type a password, API key, token, code, or card details are refused before you see them, as the protocol requires servers to use a link for those. Shale tells you when it refuses one. The check looks at names, descriptions, patterns and defaults and can miss some wording, so forms with typed fields also show a warning.
+- **Nothing is filled in from Shale.** Only defaults sent by the server itself appear in a form. Shale does not store your answers or write them to its log, but the server may repeat them in its tool result, which is stored in the chat and sent to the model. After you answered a form, Shale also keeps the server's own output and the text of its errors out of the log.
+- **Only during a tool call.** Requests at any other time are refused. A card disappears when its tool call ends, when you stop generation, delete the chat, or turn off or remove the server, or when the server withdraws the request. If several calls run on one server at once, a request over stdio, or on the HTTP `GET` stream, does not say which of them it belongs to. Its card then stays until all calls that were running when it arrived have ended, even if you stop only one of them. A request without an answer is cancelled 10 minutes after it was first shown.
+- **Timeouts wait for you.** The tool call timeout is paused while a card is open.
+- **Limits.** A server can have 3 questions open and ask up to 10 times per minute. Shale declines the rest with an error. A form can have up to 32 fields.
+- **Keyboard.** `F6` / `Shift+F6` move the focus to the card. While it is there, `Cmd+Enter` / `Ctrl+Enter` submits the form. From a card, the shortcut never sends the message in the composer, approves a tool call, or opens a link. If the last card ends while the focus is on it, the shortcuts to send, approve and deny do nothing for half a second, and a key that you still hold does nothing at all. They work again when you press them anew after that, or as soon as you move the focus.
+
+Shale handles the three ways the protocol defines to ask: `elicitation/create` requests during a call, the `-32042` error that lists pages to visit first (`2025-11-25`), and `resultType: "input_required"` results (`2026-07-28`). For the last two, Shale calls the tool again with the same arguments once you are done, at most 10 times. The call you approved is repeated unchanged, so it does not ask for approval again.
 
 ---
 

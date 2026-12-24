@@ -132,7 +132,11 @@ pub(crate) fn no_common_version(offered: &[String]) -> McpError {
 
 /// Adds the `_meta` fields every modern request must carry, keeping existing
 /// params and `_meta` entries.
-pub(crate) fn with_request_meta(params: Option<Value>, version: &str) -> Value {
+pub(crate) fn with_request_meta(
+    params: Option<Value>,
+    version: &str,
+    capabilities: &Value,
+) -> Value {
     let mut params = match params {
         Some(Value::Object(map)) => map,
         _ => Map::new(),
@@ -143,8 +147,7 @@ pub(crate) fn with_request_meta(params: Option<Value>, version: &str) -> Value {
     }
     meta[META_PROTOCOL_VERSION] = json!(version);
     meta[META_CLIENT_INFO] = client_info();
-    // Shale offers no sampling, roots, elicitation or extensions.
-    meta[META_CLIENT_CAPABILITIES] = json!({});
+    meta[META_CLIENT_CAPABILITIES] = capabilities.clone();
     Value::Object(params)
 }
 
@@ -318,10 +321,14 @@ mod tests {
         let params = with_request_meta(
             Some(json!({"name": "t", "_meta": {"progressToken": 4}})),
             "2026-07-28",
+            &json!({"elicitation": {"form": {}}}),
         );
         assert_eq!(params["name"], json!("t"));
         assert_eq!(params["_meta"]["progressToken"], json!(4));
-        assert_eq!(params["_meta"][META_CLIENT_CAPABILITIES], json!({}));
+        assert_eq!(
+            params["_meta"][META_CLIENT_CAPABILITIES],
+            json!({"elicitation": {"form": {}}})
+        );
         assert_eq!(declared_version(Some(&params)), Some("2026-07-28"));
         assert_eq!(declared_version(Some(&json!({}))), None);
     }

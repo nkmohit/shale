@@ -160,6 +160,8 @@ impl ShaleRootView {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    // A question must not hide the chat it is about.
+                    .when(self.has_elicitation_card(), |this| this.min_h(px(48.)))
                     .w_full()
                     .overflow_hidden()
                     .child(scroller)
@@ -181,6 +183,7 @@ impl ShaleRootView {
                         this.child(self.render_in_chat_find_bar(window, cx))
                     }),
             )
+            .children(self.render_elicitation_card(cx))
             .child(self.render_composer(window, cx))
             .into_any_element()
     }

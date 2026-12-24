@@ -8,9 +8,10 @@ use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::mcp_credentials::arg_credentials;
 use shale_core::{
-    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpServerConfig,
-    McpTransport, Message, MessageId, NotificationLevel, TokenMeasurement, ToolApprovalState,
-    ToolCallId, ToolCallOutput, ToolCallRecord, estimate_tool_schema_tokens,
+    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, ElicitationId,
+    ElicitationResponse, McpServerConfig, McpTransport, Message, MessageId, NotificationLevel,
+    TokenMeasurement, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
+    estimate_tool_schema_tokens,
 };
 use shale_mcp::{ApprovalError, BrowserLauncher, DEFAULT_CALL_TIMEOUT};
 use shale_providers::{ChatRequest, sha256_hex};
@@ -192,6 +193,24 @@ pub(super) fn dispatch_deny_tool_call(
                 format!("Could not deny tool call: {err}"),
             );
         }
+    }
+}
+
+/// Passes the user's answer on to the waiting MCP server.
+pub(super) fn dispatch_respond_to_elicitation(
+    state: &Arc<EngineState>,
+    elicitation_id: ElicitationId,
+    response: ElicitationResponse,
+) {
+    if let Err(err) = state.mcp.elicitations().respond(elicitation_id, response) {
+        state.notify(
+            NotificationLevel::Warning,
+            "MCP Request",
+            format!("Your answer was not sent: {err}"),
+        );
+        // The UI removes the card as soon as it is answered. Bring it back if
+        // the request is still waiting.
+        state.emit_elicitations();
     }
 }
 
@@ -1227,6 +1246,12 @@ impl EngineState {
         });
         self.emit(CoreEvent::McpCatalogUpdated {
             catalog: self.mcp.catalog(),
+        });
+    }
+
+    pub(super) fn emit_elicitations(&self) {
+        self.emit(CoreEvent::McpElicitationsUpdated {
+            requests: self.mcp.elicitations().pending(),
         });
     }
 

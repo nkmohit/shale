@@ -211,7 +211,13 @@ async fn stdio_input_required_results_are_never_shown_as_tool_output() {
     );
 
     let out = call(&manager, "needs_input", json!({}), LONG).await;
-    assert!(out.is_error && out.content.contains("more input"));
+    // The mock sends a question without a message.
+    assert!(
+        out.is_error
+            && out
+                .content
+                .contains("refused the server's request for input")
+    );
     assert_eq!(count(&fx, "tools/call needs_input"), 1);
 
     let out = call(&manager, "loops_forever", json!({}), LONG).await;
@@ -220,6 +226,17 @@ async fn stdio_input_required_results_are_never_shown_as_tool_output() {
     // The server behaved correctly, so this must not count as a failure.
     assert_eq!(manager.consecutive_failures("srv"), 0);
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_client_that_cannot_ask_offers_no_elicitation() {
+    let fx = StdioFixture::new();
+    let config = fx.config("srv", &["--era", "modern"]);
+    let client = McpClient::connect(&config, ClientOptions::default())
+        .await
+        .unwrap();
+    assert!(fx.log_contains("capabilities {}"));
+    client.close().await;
 }
 
 #[tokio::test]

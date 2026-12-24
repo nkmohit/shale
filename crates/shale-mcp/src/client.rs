@@ -6,6 +6,8 @@
 //! a legacy server, and the client falls back to `initialize`. The result is
 //! kept for the lifetime of the client and rechecked if it stops working.
 
+mod input;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -17,17 +19,19 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use shale_core::mcp_credentials::{placeholder_arg_index, url_path_is_masked};
 use shale_core::{
-    MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpListFailure, McpPromptSpec,
-    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolAnnotations, McpToolSpec,
-    McpTransport, ToolCallOutput, USER_CANCELLED_REASON,
+    ConversationId, MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpListFailure,
+    McpPromptSpec, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolAnnotations,
+    McpToolSpec, McpTransport, ToolCallOutput, USER_CANCELLED_REASON,
 };
 use tokio::sync::{Notify, watch};
 
+use self::input::{CallOutcome, InputState};
 use crate::context::{
     CatalogEntry, McpParts, McpPromptMessage, McpResourceContent, parse_completion_values,
     parse_prompt, parse_prompt_messages, parse_resource, parse_resource_contents,
     parse_resource_template,
 };
+use crate::elicitation::ElicitationBroker;
 use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::http_stream::BackgroundRetries;
@@ -80,9 +84,6 @@ pub const DEFAULT_LIST_CHANGED_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Default wait for an answer to the `server/discover` probe. Some legacy
 /// servers ignore unknown requests, so this delays their first connection.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-/// How often one approved call is resent because the server returned an
-/// `input_required` result that asks for nothing but its own state back.
-const MAX_STATE_ROUND_TRIPS: usize = 3;
 
 fn is_valid_tool_name(name: &str) -> bool {
     !name.is_empty()
@@ -253,13 +254,20 @@ impl Default for ClientOptions {
     }
 }
 
+/// The tool call a request belongs to, used to attribute server prompts.
+#[derive(Debug, Clone)]
+pub(crate) struct CallContext {
+    pub(crate) tool_name: String,
+    pub(crate) conversation_id: Option<ConversationId>,
+}
+
 /// Transport health classification returned alongside a tool call output.
 #[derive(Debug, Clone)]
 pub(crate) enum CallHealth {
     Healthy,
     /// The server could not be reached or could not start a session. It says
     /// nothing about how a running server behaves, so it never disconnects it.
-    Unavailable(String),
+    Unavailable,
     TransientFailure(String),
     FatalFailure(String),
 }
@@ -303,7 +311,7 @@ impl CallHealth {
             }
             | McpError::NotConnected(_)
             | McpError::SessionExpired
-            | McpError::SessionUnavailable(_) => Self::Unavailable(reason),
+            | McpError::SessionUnavailable(_) => Self::Unavailable,
             _ => Self::TransientFailure(reason),
         }
     }
@@ -372,6 +380,7 @@ pub struct McpClient {
     options: ClientOptions,
     state: Mutex<ClientState>,
     progress_notifiers: Mutex<HashMap<u64, Arc<Notify>>>,
+    input: InputState,
     /// Number of times the session was replaced.
     session_generation: AtomicU64,
     subscription: Mutex<SubscriptionSlot>,
@@ -409,17 +418,34 @@ impl fmt::Debug for McpClient {
 
 impl McpClient {
     /// Connects to the server described by `config` and completes the handshake.
+    ///
+    /// The client cannot ask the user anything, so it does not offer
+    /// elicitation. See [`Self::connect_interactive`].
     pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
-        Self::connect_with_hint(config, options, None, false).await
+        Self::connect_with_hint(config, options, None, None, false).await
     }
 
-    /// Like [`Self::connect`], taking bearer tokens for an HTTP server from
-    /// `auth`. `known_legacy` skips the probe for a server that was legacy last
-    /// time; a wrong hint only costs one failed request.
-    pub(crate) async fn connect_with_hint(
+    /// Like [`Self::connect`], but offers elicitation to the server and sends
+    /// its requests for user input to `broker`, and takes bearer tokens for an
+    /// HTTP server from `auth`.
+    ///
+    /// `known_legacy` skips the probe for a server that was legacy last time; a
+    /// wrong hint only costs one failed request.
+    pub(crate) async fn connect_interactive(
         config: &McpServerConfig,
         options: ClientOptions,
         auth: Option<Arc<OAuthSession>>,
+        broker: ElicitationBroker,
+        known_legacy: bool,
+    ) -> McpResult<Arc<Self>> {
+        Self::connect_with_hint(config, options, auth, Some(broker), known_legacy).await
+    }
+
+    async fn connect_with_hint(
+        config: &McpServerConfig,
+        options: ClientOptions,
+        auth: Option<Arc<OAuthSession>>,
+        broker: Option<ElicitationBroker>,
         known_legacy: bool,
     ) -> McpResult<Arc<Self>> {
         reject_missing_credentials(&config.transport)?;
@@ -442,16 +468,28 @@ impl McpClient {
             };
             Ok((transport, events_rx))
         };
+        // A restarted server gets fresh bookkeeping: its predecessor's requests
+        // are gone.
+        let input = || InputState::new(config.name.clone(), broker.clone());
         let (transport, events) = open().await?;
         let id = config.id.clone();
-        match Self::establish(id.clone(), transport, events, options, known_legacy).await {
+        match Self::establish(
+            id.clone(),
+            transport,
+            events,
+            options,
+            input(),
+            known_legacy,
+        )
+        .await
+        {
             Err(failure) if failure.exited_after_probe => {
                 tracing::debug!(
                     server = %id,
                     "mcp server exited after the version probe; restarting it with `initialize`"
                 );
                 let (transport, events) = open().await?;
-                Self::establish(id, transport, events, options, true).await
+                Self::establish(id, transport, events, options, input(), true).await
             }
             other => other,
         }
@@ -465,7 +503,8 @@ impl McpClient {
         events: TransportEventReceiver,
         options: ClientOptions,
     ) -> McpResult<Arc<Self>> {
-        Self::establish(server_id, transport, events, options, false)
+        let input = InputState::new(server_id.clone(), None);
+        Self::establish(server_id, transport, events, options, input, false)
             .await
             .map_err(|failure| failure.error)
     }
@@ -475,8 +514,12 @@ impl McpClient {
         transport: Arc<dyn Transport>,
         events: TransportEventReceiver,
         options: ClientOptions,
+        input: InputState,
         known_legacy: bool,
     ) -> Result<Arc<Self>, SetupFailure> {
+        if input.can_ask() {
+            events.answer_requests();
+        }
         let (changes, _) = watch::channel(0);
         let (catalog_requests, catalog_rx) = watch::channel(CatalogRequests::default());
         let client = Arc::new(Self {
@@ -488,6 +531,7 @@ impl McpClient {
             options,
             state: Mutex::new(ClientState::default()),
             progress_notifiers: Mutex::new(HashMap::new()),
+            input,
             session_generation: AtomicU64::new(0),
             subscription: Mutex::new(SubscriptionSlot::default()),
             tools_generation: AtomicU64::new(0),
@@ -688,7 +732,9 @@ impl McpClient {
                 Arc::clone(&self.next_id),
                 version,
                 lists,
+                self.input.capabilities(),
                 Arc::clone(&self.unreachable_call),
+                self.input.log_policy(),
             ));
         }
     }
@@ -720,7 +766,8 @@ impl McpClient {
             Err(err) if refuses_initialize(&err) => err,
             other => return other,
         };
-        tracing::debug!(server = %self.server_id, error = %refusal, "mcp server refused `initialize`");
+        let error = self.input.loggable(&refusal);
+        tracing::debug!(server = %self.server_id, %error, "mcp server refused `initialize`");
         if let Some(mut supported) = refused_version(&refusal) {
             supported.retain(|version| version != PROTOCOL_VERSION);
             if !supported.is_empty() {
@@ -743,9 +790,9 @@ impl McpClient {
 
     /// Sends `server/discover` and classifies the answer.
     async fn probe(&self, version: &str, timeout: Duration) -> McpResult<Probe> {
-        let params = with_request_meta(None, version);
+        let params = with_request_meta(None, version, &self.input.capabilities());
         let answer = self
-            .request_once("server/discover", Some(params), timeout, false, false)
+            .request_once("server/discover", Some(params), timeout, false, None)
             .await;
         match answer {
             Ok(result) => {
@@ -774,7 +821,7 @@ impl McpClient {
                 };
                 tracing::debug!(
                     server = %self.server_id,
-                    error = %err,
+                    error = %self.input.loggable(&err),
                     conclusive,
                     "mcp server did not answer the version probe; falling back to `initialize`"
                 );
@@ -828,7 +875,7 @@ impl McpClient {
     async fn initialize(&self, version: &str) -> McpResult<()> {
         let params = json!({
             "protocolVersion": version,
-            "capabilities": {},
+            "capabilities": self.input.capabilities(),
             "clientInfo": protocol::client_info(),
         });
         let result = self
@@ -837,7 +884,7 @@ impl McpClient {
                 Some(params),
                 self.options.initialize_timeout,
                 false,
-                false,
+                None,
             )
             .await?;
         let version = result
@@ -886,9 +933,10 @@ impl McpClient {
     /// user-cancel notification. A lost response sends reason
     /// `"response lost"`.
     ///
-    /// When `track_progress` is `true`, a `_meta.progressToken` matching the
-    /// JSON-RPC request id is attached and each matching `notifications/progress`
-    /// resets the inactivity deadline up to [`MAX_PROGRESS_EXTENDED_TIMEOUT`].
+    /// When `call` is set, the request is a tool call: a `_meta.progressToken`
+    /// matching the JSON-RPC request id is attached and each matching
+    /// `notifications/progress` resets the inactivity deadline up to [`MAX_PROGRESS_EXTENDED_TIMEOUT`].
+    /// The deadline does not run while the server waits for the user.
     ///
     /// This is the one way for a server's error to enter the client, so its text
     /// is scrubbed here. Errors are logged, shown, stored, exported and sent to
@@ -899,9 +947,9 @@ impl McpClient {
         params: Option<Value>,
         timeout: Duration,
         cancellable: bool,
-        track_progress: bool,
+        call: Option<&CallContext>,
     ) -> McpResult<Value> {
-        self.request_unscrubbed(method, params, timeout, cancellable, track_progress)
+        self.request_unscrubbed(method, params, timeout, cancellable, call)
             .await
             .map_err(|err| err.scrubbed(|text| self.transport.scrub(text)))
     }
@@ -912,7 +960,7 @@ impl McpClient {
         mut params: Option<Value>,
         timeout: Duration,
         cancellable: bool,
-        track_progress: bool,
+        call: Option<&CallContext>,
     ) -> McpResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut cancel_on_drop = cancellable.then(|| CancelNotifyOnDrop {
@@ -922,7 +970,7 @@ impl McpClient {
             armed: true,
         });
 
-        let outcome = if track_progress {
+        let outcome = if let Some(call) = call {
             if let Some(Value::Object(ref mut map)) = params {
                 match map.get_mut("_meta") {
                     Some(Value::Object(meta)) => {
@@ -939,7 +987,10 @@ impl McpClient {
                 notifiers: &self.progress_notifiers,
                 id,
             };
-            let hard_deadline =
+            let active_call = self.input.begin_call(id, call);
+            let mut waiting_for_user = active_call.waiting_for_user();
+            let mut waiting_since: Option<tokio::time::Instant> = None;
+            let mut hard_deadline =
                 tokio::time::Instant::now() + MAX_PROGRESS_EXTENDED_TIMEOUT.max(timeout);
             let mut req_fut = self.transport.request(id, method, params);
             let mut deadline = Box::pin(tokio::time::sleep(timeout));
@@ -947,7 +998,24 @@ impl McpClient {
             loop {
                 tokio::select! {
                     result = &mut req_fut => break Ok(result),
-                    () = &mut deadline => break Err(()),
+                    () = &mut deadline, if waiting_since.is_none() => break Err(()),
+                    Ok(()) = waiting_for_user.changed() => {
+                        let now = tokio::time::Instant::now();
+                        let waiting = *waiting_for_user.borrow_and_update() > 0;
+                        match (waiting, waiting_since) {
+                            (true, None) => waiting_since = Some(now),
+                            (false, Some(since)) => {
+                                // The user's time is not the server's: give the
+                                // call a fresh window and move the cap along.
+                                waiting_since = None;
+                                hard_deadline += now - since;
+                                let next = (now + timeout).min(hard_deadline);
+                                at_cap = next >= hard_deadline;
+                                deadline.as_mut().reset(next);
+                            }
+                            _ => {}
+                        }
+                    }
                     () = progress_notify.notified(), if !at_cap => {
                         let next = (tokio::time::Instant::now() + timeout).min(hard_deadline);
                         if next >= hard_deadline {
@@ -1013,26 +1081,16 @@ impl McpClient {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
-        track_progress: bool,
+        call: Option<&CallContext>,
     ) -> McpResult<Value> {
         let Some(version) = self.modern_version() else {
-            return self
-                .request_once(method, params, timeout, true, track_progress)
-                .await;
+            return self.request_once(method, params, timeout, true, call).await;
         };
         // Over HTTP, dropping the request closes its response stream, which is
         // how a modern request is cancelled. Only stdio needs a notification.
         let cancellable = self.transport.binding() == TransportBinding::Stdio;
-        let params = with_request_meta(params, &version);
-        let send = || {
-            self.request_once(
-                method,
-                Some(params.clone()),
-                timeout,
-                cancellable,
-                track_progress,
-            )
-        };
+        let params = with_request_meta(params, &version, &self.input.capabilities());
+        let send = || self.request_once(method, Some(params.clone()), timeout, cancellable, call);
         let result = match send().await {
             // A modern stream cannot be resumed, so the specification wants the
             // request to be issued again with a new id. A tool call is not: the
@@ -1063,9 +1121,9 @@ impl McpClient {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
-        track_progress: bool,
+        call: Option<&CallContext>,
     ) -> McpResult<Value> {
-        self.request_with_generation(method, params, timeout, track_progress)
+        self.request_with_generation(method, params, timeout, call)
             .await
             .map(|(result, _)| result)
     }
@@ -1077,11 +1135,11 @@ impl McpClient {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
-        track_progress: bool,
+        call: Option<&CallContext>,
     ) -> McpResult<(Value, u64)> {
         let generation = self.session_generation.load(Ordering::Acquire);
         let sent = self
-            .request_in_era(method, params.clone(), timeout, track_progress)
+            .request_in_era(method, params.clone(), timeout, call)
             .await;
         match sent {
             Ok(result) => return Ok((result, generation)),
@@ -1090,7 +1148,8 @@ impl McpClient {
             }
             Err(err) if self.era_changed(&err, generation).await => {
                 if let Err(failure) = self.reinitialize(generation, false).await {
-                    tracing::debug!(server = %self.server_id, error = %failure, "mcp renegotiation failed");
+                    let error = self.input.loggable(&failure);
+                    tracing::debug!(server = %self.server_id, %error, "mcp renegotiation failed");
                     return Err(err);
                 }
                 if method == "tools/call" {
@@ -1100,10 +1159,7 @@ impl McpClient {
             Err(err) => return Err(err),
         }
         let generation = self.session_generation.load(Ordering::Acquire);
-        match self
-            .request_in_era(method, params, timeout, track_progress)
-            .await
-        {
+        match self.request_in_era(method, params, timeout, call).await {
             Err(McpError::VersionRejected { supported }) => Err(no_common_version(&supported)),
             other => other.map(|result| (result, generation)),
         }
@@ -1261,7 +1317,7 @@ impl McpClient {
         } else {
             "ping"
         };
-        self.request(method, None, self.options.list_timeout, false)
+        self.request(method, None, self.options.list_timeout, None)
             .await?;
         // There is no list that could be out of date.
         self.tools_generation.store(
@@ -1300,7 +1356,7 @@ impl McpClient {
                     "tools/list",
                     Some(params.unwrap_or_else(|| json!({}))),
                     self.options.list_timeout,
-                    false,
+                    None,
                 )
                 .await?;
             listed_generation = listed_generation.min(generation);
@@ -1536,7 +1592,7 @@ impl McpClient {
         let mut params = json!({});
         for _ in 0..MAX_LIST_PAGES {
             let (result, generation) = self
-                .request_with_generation(method, Some(params), self.options.list_timeout, false)
+                .request_with_generation(method, Some(params), self.options.list_timeout, None)
                 .await?;
             oldest_generation.fetch_min(generation, Ordering::AcqRel);
             let page = result
@@ -1667,7 +1723,7 @@ impl McpClient {
     ) -> McpResult<McpParts<McpPromptMessage>> {
         let params = json!({"name": name, "arguments": arguments});
         let result = self
-            .request("prompts/get", Some(params), timeout, false)
+            .request("prompts/get", Some(params), timeout, None)
             .await;
         self.note_answer(&result);
         parse_prompt_messages(&result?)
@@ -1681,7 +1737,7 @@ impl McpClient {
         timeout: Duration,
     ) -> McpResult<McpParts<McpResourceContent>> {
         let result = self
-            .request("resources/read", Some(json!({"uri": uri})), timeout, false)
+            .request("resources/read", Some(json!({"uri": uri})), timeout, None)
             .await;
         self.note_answer(&result);
         parse_resource_contents(&result?)
@@ -1727,7 +1783,7 @@ impl McpClient {
                 "completion/complete",
                 Some(params),
                 self.options.list_timeout,
-                false,
+                None,
             )
             .await?;
         Ok(parse_completion_values(&result))
@@ -1743,7 +1799,7 @@ impl McpClient {
     /// result that does not conform to it is marked as an error.
     pub(crate) async fn call_tool_checked(
         &self,
-        name: &str,
+        call: &CallContext,
         arguments: Value,
         timeout: Duration,
         output_schema: Option<&Value>,
@@ -1753,14 +1809,24 @@ impl McpClient {
         } else {
             arguments
         };
-        let params = json!({"name": name, "arguments": arguments});
-        match self
-            .call_until_complete(name, params, timeout, output_schema)
-            .await
-        {
-            Ok(output) => {
+        let params = json!({"name": call.tool_name, "arguments": arguments});
+        let result = match self.call_with_input(params, timeout, call).await {
+            CallOutcome::Finished(result) => result,
+            // The server is fine; the call just cannot go on.
+            CallOutcome::Stopped(reason) => {
+                if !self.input.is_disconnected() {
+                    self.note_reachable();
+                }
+                return (error_output(reason), CallHealth::Healthy);
+            }
+        };
+        match result {
+            Ok(result) => {
                 self.note_reachable();
-                (output, CallHealth::Healthy)
+                (
+                    self.checked_output(&call.tool_name, &result, output_schema),
+                    CallHealth::Healthy,
+                )
             }
             Err(McpError::Rpc { code, message })
                 if code == HEADER_MISMATCH && self.modern_version().is_some() =>
@@ -1770,7 +1836,8 @@ impl McpClient {
                 // the old definition.
                 self.note_reachable();
                 if let Err(err) = self.refresh_tools().await {
-                    tracing::warn!(server = %self.server_id, error = %err, "tool refresh failed");
+                    let error = self.input.loggable(&err);
+                    tracing::warn!(server = %self.server_id, error = %error, "tool refresh failed");
                 }
                 (
                     error_output(format!(
@@ -1780,7 +1847,9 @@ impl McpClient {
                     CallHealth::Healthy,
                 )
             }
-            Err(McpError::Rpc { message, .. }) => {
+            Err(
+                McpError::Rpc { message, .. } | McpError::UrlElicitationRequired { message, .. },
+            ) => {
                 self.note_reachable();
                 (error_output(message), CallHealth::Healthy)
             }
@@ -1804,7 +1873,7 @@ impl McpClient {
             ),
             Err(err) => {
                 let health = CallHealth::of_error(&err);
-                if matches!(health, CallHealth::Unavailable(_)) && self.stopped_reason().is_none() {
+                if matches!(health, CallHealth::Unavailable) && self.stopped_reason().is_none() {
                     self.unreachable_call.notify_one();
                 }
                 (error_output(format!("tool call failed: {err}")), health)
@@ -1845,47 +1914,10 @@ impl McpClient {
         output
     }
 
-    /// Sends `tools/call`, resending it while a modern server asks only for its
-    /// own state back.
-    ///
-    /// Such a result means the call has not completed, so the resend continues
-    /// the call the user approved instead of starting another one. Requests for
-    /// user input are refused because Shale declares no such capability.
-    async fn call_until_complete(
-        &self,
-        name: &str,
-        mut params: Value,
-        timeout: Duration,
-        output_schema: Option<&Value>,
-    ) -> McpResult<ToolCallOutput> {
-        for _ in 0..=MAX_STATE_ROUND_TRIPS {
-            let result = self
-                .request("tools/call", Some(params.clone()), timeout, true)
-                .await?;
-            if self.modern_version().is_none() || result_type(&result)? == ResultType::Complete {
-                return Ok(self.checked_output(name, &result, output_schema));
-            }
-            let wants_input = result
-                .get("inputRequests")
-                .and_then(Value::as_object)
-                .is_some_and(|requests| !requests.is_empty());
-            match result.get("requestState") {
-                Some(state) if !wants_input => params["requestState"] = state.clone(),
-                _ => {
-                    return Ok(error_output(
-                        "tool call failed: the tool needs more input from the user, which Shale \
-                         does not support",
-                    ));
-                }
-            }
-        }
-        Ok(error_output(
-            "tool call failed: the server kept asking to repeat the call without completing it",
-        ))
-    }
-
     /// Shuts the transport down and marks the client closed.
     pub async fn close(&self) {
+        // Before the shutdown, which can take a while.
+        self.input.disconnect();
         let subscription = {
             let mut slot = lock(&self.subscription);
             slot.closed = true;
@@ -1899,6 +1931,7 @@ impl McpClient {
     }
 
     fn mark_closed(&self, reason: &str) {
+        self.input.disconnect();
         {
             let mut state = lock(&self.state);
             if state.closed.is_none() {
@@ -1980,7 +2013,21 @@ async fn event_loop(
                         client.mark_closed(&reason);
                         return;
                     }
+                    TransportEvent::Request { id, params, origin, .. } => {
+                        client.answer_elicitation(id, params.as_ref(), origin);
+                    }
                     TransportEvent::Notification { method, params } => match method.as_str() {
+                        "notifications/cancelled" => {
+                            // Ends a question of the server, or its tool-list
+                            // subscription. Ids that match neither are ignored.
+                            client.input.cancel_server_request(params.as_ref());
+                            if let Some(subscription) = &lock(&client.subscription).active {
+                                subscription.cancelled_by_server(params.as_ref());
+                            }
+                        }
+                        "notifications/elicitation/complete" => {
+                            client.input.complete_url(params.as_ref());
+                        }
                         TOOLS_LIST_CHANGED_METHOD => {
                             tools_dirty = true;
                             if refresh_fut.is_none() && debounce_sleep.is_none() {
@@ -2004,11 +2051,6 @@ async fn event_loop(
                                 }
                             }
                         }
-                        "notifications/cancelled" => {
-                            if let Some(subscription) = &lock(&client.subscription).active {
-                                subscription.cancelled_by_server(params.as_ref());
-                            }
-                        }
                         "notifications/progress" => {
                             if let Some(token) = params
                                 .as_ref()
@@ -2023,7 +2065,17 @@ async fn event_loop(
                             }
                         }
                         "notifications/message" => {
-                            if tracing::enabled!(tracing::Level::DEBUG) {
+                            // Without the text once the server knows what the user
+                            // entered in a form, because it may repeat that.
+                            let level = params
+                                .as_ref()
+                                .and_then(|p| p.get("level"))
+                                .and_then(Value::as_str)
+                                .filter(|level| level.len() <= 16)
+                                .unwrap_or("unknown");
+                            if client.input.withholds_server_text() {
+                                tracing::debug!(server = %client.server_id, level, "mcp server log");
+                            } else if tracing::enabled!(tracing::Level::DEBUG) {
                                 let preview = params.map_or_else(String::new, |params| {
                                     scrubbed_json_preview(
                                         &params,
@@ -2095,14 +2147,16 @@ async fn event_loop(
                     Ok(()) if client.tools_are_stale() => Some(McpError::SessionExpired),
                     Ok(()) => None,
                     Err(err) => {
-                        let error = client.transport.scrub(&err.to_string());
-                        tracing::warn!(server = %client.server_id, %error, "tool refresh failed");
+                        let error = client.transport.scrub(&client.input.loggable(&err));
+                        tracing::warn!(server = %client.server_id, error = %error, "tool refresh failed");
                         Some(err)
                     }
                 };
                 match failure {
                     // The server works, it only refused this request.
-                    Some(McpError::Rpc { .. }) => client.note_reachable(),
+                    Some(McpError::Rpc { .. } | McpError::UrlElicitationRequired { .. }) => {
+                        client.note_reachable();
+                    }
                     Some(err) => {
                         tools_dirty = true;
                         debounce_sleep = client
@@ -2165,7 +2219,7 @@ async fn catalog_loop(
         let all_listed = prompts.is_ok() && resources.is_ok();
         for (list, result) in [("prompts", prompts), ("resources", resources)] {
             if let Err(err) = result {
-                tracing::warn!(server = %client.server_id, list, error = %err, "mcp list refresh failed");
+                tracing::warn!(server = %client.server_id, list, error = %client.input.loggable(&err), "mcp list refresh failed");
             }
         }
         // A list from a session that was replaced meanwhile is fetched again, but only once
@@ -2187,6 +2241,17 @@ mod tests {
     use crate::transport::TransportEventSender;
     use async_trait::async_trait;
     use shale_core::mcp_credentials::arg_credentials;
+
+    fn call_of(tool_name: &str) -> CallContext {
+        CallContext {
+            tool_name: tool_name.to_owned(),
+            conversation_id: None,
+        }
+    }
+
+    fn long_job() -> CallContext {
+        call_of("long_job")
+    }
 
     struct ProgressMockTransport {
         events_tx: TransportEventSender,
@@ -2269,7 +2334,7 @@ mod tests {
         // notification resets the 320ms inactivity deadline with generous
         // scheduling headroom so it succeeds deterministically on busy CI runners.
         let (out, health) = client
-            .call_tool_checked("long_job", json!({}), Duration::from_millis(320), None)
+            .call_tool_checked(&long_job(), json!({}), Duration::from_millis(320), None)
             .await;
         assert!(!out.is_error, "expected success, got: {}", out.content);
         assert_eq!(out.content, "completed with progress");
@@ -2298,7 +2363,7 @@ mod tests {
         .expect("connect");
 
         let (out, health) = client
-            .call_tool_checked("long_job", json!({}), Duration::from_millis(120), None)
+            .call_tool_checked(&long_job(), json!({}), Duration::from_millis(120), None)
             .await;
         assert!(out.is_error);
         assert!(out.content.contains("timed out"));
@@ -2380,7 +2445,7 @@ mod tests {
 
         for tool in ["rpc", "lost", "json", "is_error", "long"] {
             let (output, health) = client
-                .call_tool_checked(tool, json!({}), Duration::from_secs(5), None)
+                .call_tool_checked(&call_of(tool), json!({}), Duration::from_secs(5), None)
                 .await;
             assert!(output.is_error, "{tool}");
             let text = format!("{output:?} {health:?}");
@@ -2392,7 +2457,7 @@ mod tests {
 
         // A successful result is the data that was asked for.
         let (output, _) = client
-            .call_tool_checked("ok", json!({}), Duration::from_secs(5), None)
+            .call_tool_checked(&call_of("ok"), json!({}), Duration::from_secs(5), None)
             .await;
         assert!(!output.is_error);
         assert!(output.content.contains(DSN));
@@ -2467,8 +2532,12 @@ mod tests {
     }
 
     async fn call_job(client: &McpClient) -> ToolCallOutput {
+        let call = CallContext {
+            tool_name: "job".to_owned(),
+            conversation_id: None,
+        };
         client
-            .call_tool_checked("job", json!({}), Duration::from_secs(5), None)
+            .call_tool_checked(&call, json!({}), Duration::from_secs(5), None)
             .await
             .0
     }

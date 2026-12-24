@@ -288,7 +288,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         section: ShortcutSection::Navigation,
         label: "Next / Previous Workspace Region",
-        notes: "Moves focus between the sidebar, thread, composer, and Inspector",
+        notes: "Moves focus between the sidebar, thread, MCP request, composer, and Inspector",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[

@@ -1,8 +1,11 @@
 //! Typed errors for the MCP client.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use thiserror::Error;
 
-use crate::jsonrpc::RpcErrorObject;
+use crate::jsonrpc::{RpcErrorObject, codes};
 use crate::protocol::{
     UNSUPPORTED_PROTOCOL_VERSION, listed_versions, names_known_version, refuses_version,
 };
@@ -23,6 +26,14 @@ pub enum McpError {
 
     #[error("json-rpc error ({code}): {message}")]
     Rpc { code: i64, message: String },
+
+    /// The server needs the user to complete URL elicitations first
+    /// (`-32042`). `data` is the untrusted `error.data` member.
+    #[error("json-rpc error (-32042): {message}")]
+    UrlElicitationRequired {
+        message: String,
+        data: Option<serde_json::Value>,
+    },
 
     #[error("mcp protocol error: {0}")]
     Protocol(String),
@@ -117,6 +128,14 @@ impl From<reqwest::Error> for McpError {
 
 impl From<RpcErrorObject> for McpError {
     fn from(error: RpcErrorObject) -> Self {
+        // First, because the message and data are free text that may well name a
+        // protocol version.
+        if error.code == codes::URL_ELICITATION_REQUIRED {
+            return Self::UrlElicitationRequired {
+                message: error.message,
+                data: error.data,
+            };
+        }
         // The list is what makes the error actionable, so an error that merely
         // reuses the code stays an ordinary RPC error.
         let listed = listed_versions(error.data.as_ref());
@@ -179,6 +198,7 @@ impl FailureKind {
             | McpError::VersionRejected { .. }
             | McpError::InitializeVersionRefused { .. }
             | McpError::Rpc { .. }
+            | McpError::UrlElicitationRequired { .. }
             | McpError::Protocol(_)
             | McpError::Json(_)
             | McpError::ResponseTooLarge(_)
@@ -236,6 +256,11 @@ impl McpError {
                 message: scrub(&message),
                 supported: supported.iter().map(|text| scrub(text)).collect(),
             },
+            // `data` holds the links the server asks for and is not logged or stored.
+            Self::UrlElicitationRequired { message, data } => Self::UrlElicitationRequired {
+                message: scrub(&message),
+                data,
+            },
             Self::EraChanged(text) => Self::EraChanged(scrub(&text)),
             Self::SessionUnavailable(text) => Self::SessionUnavailable(scrub(&text)),
             Self::InsufficientScope(text) => Self::InsufficientScope(scrub(&text)),
@@ -266,6 +291,23 @@ impl McpError {
         match self {
             Self::InitializeVersionRefused { code, message, .. } => Self::Rpc { code, message },
             other => other,
+        }
+    }
+
+    /// Names the kind of error without any text from the server, which may
+    /// repeat what the user entered in a form.
+    pub(crate) fn kind_for_log(&self) -> String {
+        match self {
+            Self::HttpStatus { status, .. } => format!("HTTP status {status}"),
+            Self::Rpc { code, .. } | Self::InitializeVersionRefused { code, .. } => {
+                format!("JSON-RPC error {code}")
+            }
+            Self::Timeout(_) => "timed out".to_owned(),
+            Self::Closed(_) | Self::NotConnected(_) => "connection closed".to_owned(),
+            Self::Unauthorized => "not authorized".to_owned(),
+            Self::SessionExpired | Self::SessionUnavailable(_) => "session expired".to_owned(),
+            Self::Http(_) | Self::Io(_) | Self::ResponseLost(_) => "connection failed".to_owned(),
+            _ => "unexpected answer".to_owned(),
         }
     }
 
@@ -303,6 +345,34 @@ impl McpError {
 /// Result alias for `shale-mcp`.
 pub type McpResult<T> = Result<T, McpError>;
 
+/// Decides how much of a server's errors the log may show. Clones share the
+/// decision, so that every task of one connection follows it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ErrorLogPolicy {
+    withhold_server_text: Arc<AtomicBool>,
+}
+
+impl ErrorLogPolicy {
+    /// From now on the server's own text stays out of the log.
+    pub(crate) fn withhold_server_text(&self) {
+        self.withhold_server_text.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the server's own text stays out of the log.
+    pub(crate) fn withholds_server_text(&self) -> bool {
+        self.withhold_server_text.load(Ordering::Relaxed)
+    }
+
+    /// Describes `err` for the log.
+    pub(crate) fn loggable(&self, err: &McpError) -> String {
+        if self.withhold_server_text.load(Ordering::Relaxed) {
+            err.kind_for_log()
+        } else {
+            err.to_string()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +404,50 @@ mod tests {
     }
 
     #[test]
+    fn log_text_never_contains_server_text() {
+        let answer = || "hunter2".to_owned();
+        for err in [
+            McpError::HttpStatus {
+                status: 422,
+                body: answer(),
+            },
+            McpError::Rpc {
+                code: -32602,
+                message: answer(),
+            },
+            McpError::UrlElicitationRequired {
+                message: answer(),
+                data: None,
+            },
+            McpError::Protocol(answer()),
+            McpError::Closed(answer()),
+            McpError::EraChanged(answer()),
+            McpError::SessionUnavailable(answer()),
+        ] {
+            assert!(!err.kind_for_log().contains("hunter2"), "{err:?}");
+        }
+        let refused = McpError::HttpStatus {
+            status: 422,
+            body: answer(),
+        };
+        assert_eq!(refused.kind_for_log(), "HTTP status 422");
+    }
+
+    #[test]
+    fn a_page_to_visit_is_recognized_before_a_version_refusal() {
+        // The free text would otherwise read as a refused protocol version.
+        let err = McpError::from(RpcErrorObject {
+            code: codes::URL_ELICITATION_REQUIRED,
+            message: "Unsupported protocol version".to_owned(),
+            data: Some(serde_json::json!({"supported": ["2025-11-25"]})),
+        });
+        assert!(
+            matches!(err, McpError::UrlElicitationRequired { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn every_error_is_final_or_temporary() {
         use FailureKind::{Final, Temporary};
         let text = || "x".to_owned();
@@ -362,6 +476,13 @@ mod tests {
                 McpError::Rpc {
                     code: -32603,
                     message: text(),
+                },
+                Final,
+            ),
+            (
+                McpError::UrlElicitationRequired {
+                    message: text(),
+                    data: None,
                 },
                 Final,
             ),
