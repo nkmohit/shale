@@ -228,7 +228,7 @@ pub(super) fn test_engine_state_with_notices() -> (
         cost_cache: Mutex::new(None),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
-    (state, event_rx)
+    (state, event_rx, notice_rx)
 }
 
 #[test]
