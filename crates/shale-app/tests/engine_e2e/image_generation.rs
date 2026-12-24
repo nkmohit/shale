@@ -67,10 +67,13 @@ async fn generated_images_are_stored_priced_shown_in_arena_and_saved() {
         },
     );
     wait_bootstrap(&mut rx).await;
+    // Another spelling of 127.0.0.1. It is not plainly local, so it counts as hosted. Only a hosted
+    // API is priced by model name: a server on this computer has no known price until the user
+    // sets one.
     configure_openai_compat_provider(
         &handle,
         &mut rx,
-        mock.base_url_v1(),
+        mock.base_url_v1().replace("127.0.0.1", "2130706433"),
         ProviderKind::OpenAiCompatible,
     )
     .await;
