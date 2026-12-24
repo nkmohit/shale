@@ -182,6 +182,176 @@ fn custom_controls_expose_focus_handles_for_keyboard_accessibility(cx: &mut Test
                 "expected cost-period chip `{id}` to track a focus handle"
             );
         }
+
+        // Tab reaches every Settings section, and Enter / Space open it.
+        for (tab, key) in SettingsTab::ALL
+            .iter()
+            .zip(["enter", "space"].into_iter().cycle())
+        {
+            let id: &'static str = match tab {
+                SettingsTab::General => "settings-nav-General",
+                SettingsTab::Providers => "settings-nav-Providers",
+                SettingsTab::Mcp => "settings-nav-MCP Servers",
+                SettingsTab::Appearance => "settings-nav-Appearance",
+                SettingsTab::Presets => "settings-nav-Presets",
+                SettingsTab::Prompts => "settings-nav-Prompts",
+                SettingsTab::Keybindings => "settings-nav-Keybindings",
+                SettingsTab::UsageCost => "settings-nav-Usage & Cost",
+                SettingsTab::Data => "settings-nav-Data",
+            };
+            tab_to(id, window, cx);
+            window.press(key, cx);
+            assert_eq!(view.read(cx).state().settings_tab, *tab);
+        }
+
+        // Arrow keys move through the sections and wrap at both ends.
+        window.press("down", cx);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::General);
+        assert_eq!(window.find("settings-nav-General").focused(), Some(true));
+        window.press("up", cx);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Data);
+        window.press("up", cx);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::UsageCost);
+
+        // Provider quick-add cards activate from the keyboard.
+        tab_to("settings-nav-Providers", window, cx);
+        window.press("enter", cx);
+        let providers_before = view.read(cx).state().providers.len();
+        tab_to("provider-preset-groq", window, cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().providers.len(), providers_before + 1);
+
+        // Arena column model chips open the picker for their own column.
+        view.update(cx, |v, cx| {
+            if let Some(session) = v.state_mut().arena_session.as_mut() {
+                for column in &mut session.columns {
+                    column.status = MessageStatus::Complete;
+                }
+            }
+            v.set_mode(AppMode::Arena, window, cx);
+        });
+        assert!(view.read(cx).state().arena_session.is_some());
+        tab_to("arena-col-model-1", window, cx);
+        window.press("enter", cx);
+        assert_eq!(
+            view.read(cx).state().model_picker_target,
+            Some(shale_ui::state::ModelPickerTarget::ArenaSlot(1))
+        );
+
+        // Selecting a model returns focus to the chip.
+        window.press("down", cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().model_picker_target.is_none());
+        assert_eq!(window.find("arena-col-model-1").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn reasoning_effort_segments_work_from_the_keyboard(cx: &mut TestAppContext) {
+    use shale_core::ReasoningEffort;
+
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    state.model_params.reasoning_effort = None;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        tab_to("effort-Med", window, cx);
+        window.press("space", cx);
+        let effort = |cx: &gpui_kit::App| view.read(cx).state().model_params.reasoning_effort;
+        assert_eq!(effort(cx), Some(ReasoningEffort::Medium));
+
+        window.press("right", cx);
+        assert_eq!(effort(cx), Some(ReasoningEffort::High));
+        assert_eq!(window.find("effort-High").focused(), Some(true));
+        window.press("right", cx);
+        assert_eq!(effort(cx), None);
+        window.press("left", cx);
+        assert_eq!(effort(cx), Some(ReasoningEffort::High));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn artifact_selector_and_rows_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut tree = ConversationTree::new(Conversation::new("Two artifacts"));
+    let conv_id = tree.conversation().id;
+    let user = tree
+        .insert_message(Message::user(conv_id, None, "Write two files"))
+        .expect("insert user message");
+    let assistant = tree.insert_message(Message::assistant(
+        conv_id,
+        Some(user),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        "```rust:a.rs\nfn a() {\n    let x = 1;\n}\n```\n\n```rust:b.rs\nfn b() {\n    let y = 2;\n}\n```",
+        MessageStatus::Complete,
+    ))
+    .expect("insert assistant message");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_artifact_by_id("file:a.rs".to_owned(), None, None, window, cx);
+        });
+        window.render_frame(cx);
+        tab_to("artifact-pane-selector", window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().artifact_pane.dropdown_open);
+
+        let other_row = view
+            .read(cx)
+            .state()
+            .branch_artifacts()
+            .iter()
+            .position(|history| history.id == "file:b.rs")
+            .expect("second artifact is listed");
+        let row_id = ["artifact-dropdown-item-0", "artifact-dropdown-item-1"][other_row];
+        tab_to(row_id, window, cx);
+        window.press("enter", cx);
+        let pane = &view.read(cx).state().artifact_pane;
+        assert!(!pane.dropdown_open);
+        assert_eq!(pane.selected_artifact_id.as_deref(), Some("file:b.rs"));
+        assert_eq!(window.find("artifact-pane-selector").focused(), Some(true));
+
+        // Esc in the open list closes only the list and returns to the selector.
+        window.press("enter", cx);
+        assert!(view.read(cx).state().artifact_pane.dropdown_open);
+        tab_to(row_id, window, cx);
+        window.press("escape", cx);
+        let pane = &view.read(cx).state().artifact_pane;
+        assert!(pane.open && !pane.dropdown_open);
+        assert_eq!(window.find("artifact-pane-selector").focused(), Some(true));
+
+        // The view mode buttons and the pill under the message are reachable too.
+        tab_to_implicit("artifact-mode-code", window, cx);
+        view.update(cx, |v, cx| v.close_artifact_pane(cx));
+        let pill_id = format!("artifact-pill-{}-0", assistant.as_uuid());
+        tab_to_implicit(gpui_kit::SharedString::from(pill_id), window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().artifact_pane.open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn attachment_preview_close_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-att-0", cx);
+        assert!(view.read(cx).state().preview_attachment_id.is_some());
+
+        tab_to("composer-att-preview-close", window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().preview_attachment_id.is_none());
+        assert_eq!(window.find("composer-att-0").focused(), Some(true));
+        assert_eq!(window.find("remove-att-0").focused(), Some(false));
     })
     .unwrap();
 }
@@ -899,6 +1069,104 @@ fn issue_351_theme_mono_and_prose_fonts_stay_resolved_across_switches_and_diffs(
             gpui_kit::base::Theme::global(cx).tokens.typography.sans,
             cx.theme().font_family
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn empty_state_and_quick_ask_controls_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.active_tree = None;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let preset_id = view.read(cx).state().presets[1].id;
+        let chip_id = ("empty-preset", preset_id.as_uuid().as_u128() as usize);
+        tab_to_implicit(chip_id, window, cx);
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().active_preset_id, Some(preset_id));
+
+        tab_to_implicit("empty-card-import", window, cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Data);
+
+        view.update(cx, |v, cx| v.open_quick_ask(window, cx));
+        tab_to_implicit("quick-ask-model-chip", window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().quick_ask.model_picker_open);
+        let options = view.read(cx).state().quick_ask_model_options();
+        let current = view.read(cx).state().quick_ask.model_id.clone();
+        let other = options
+            .iter()
+            .position(|option| option.model_id != current)
+            .expect("another model is listed");
+        tab_to_implicit(
+            gpui_kit::SharedString::from(format!("quick-ask-model-option-{other}")),
+            window,
+            cx,
+        );
+        window.press("enter", cx);
+        let quick_ask = &view.read(cx).state().quick_ask;
+        assert!(!quick_ask.model_picker_open);
+        assert_eq!(quick_ask.model_id, options[other].model_id);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_and_settings_choices_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    // Tall enough to show the whole Inspector.
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(1440.), px(1800.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        tab_to_implicit("composer-att-0", window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().preview_attachment_id.is_some());
+
+        let editor_open = view.read(cx).state().inspector_system_prompt_open;
+        tab_to_implicit("inspector-system-prompt-toggle", window, cx);
+        window.press("enter", cx);
+        assert_ne!(
+            view.read(cx).state().inspector_system_prompt_open,
+            editor_open
+        );
+
+        tab_to_implicit(("branch-map-node", 0usize), window, cx);
+        window.press("enter", cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(command, AppCommand::SelectBranchNode { .. }))
+        );
+
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::General;
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        tab_to_implicit("send-mode-mod-enter", window, cx);
+        window.press("space", cx);
+        assert_eq!(
+            view.read(cx).state().send_mode,
+            shale_core::SendMode::ModEnterSends
+        );
+        tab_to_implicit("font-size-16", window, cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().ui_font_size_px(), 16.0);
+
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::Appearance;
+            cx.notify();
+        });
+        tab_to_implicit("theme-tile-light", window, cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().active_theme_name, "Shale Light");
     })
     .unwrap();
 }

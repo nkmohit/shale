@@ -458,7 +458,7 @@ impl ShaleRootView {
         // Each column tracks focus so that it knows when one of its controls is focused. The column
         // itself is not a tab stop.
         let column_focus: Vec<FocusHandle> = (0..col_count)
-            .map(|idx| keyed_focus_handle(("focus-arena-column", idx), window, cx))
+            .map(|idx| keyed_focus_handle(("focus-arena-column", idx), window, cx).tab_stop(false))
             .collect();
         self.reveal_keyboard_focused_arena_column(&column_focus, &layout, window, cx);
 
@@ -736,6 +736,8 @@ impl ShaleRootView {
                     .unwrap_or_else(|| "—".into());
                 let cost_str = col.cost_usd.map(format_usd).unwrap_or_else(|| "—".into());
 
+                let model_chip_focus =
+                    keyed_focus_handle(("focus-arena-col-model", idx), window, cx);
                 let col_el = v_flex()
                     .id(SharedString::from(format!("arena-col-{idx}")))
                     .test_support()
@@ -778,12 +780,18 @@ impl ShaleRootView {
                                         idx + 1,
                                         col_model_label
                                     ))
+                                    .track_focus(&model_chip_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .shale_focus_ring(p)
                                     .when(!is_arena_streaming, |el| {
                                         el.cursor_pointer().hover(|s| s.bg(p.sidebar_hover))
                                     })
                                     .min_h(px(26.))
-                                    .py(px(3.))
-                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .px(px(5.))
                                     .rounded(px(5.))
                                     .gap(px(6.))
                                     .items_center()
@@ -1447,6 +1455,8 @@ impl ShaleRootView {
                         |c| c.display_name.clone(),
                     );
 
+                let model_chip_focus =
+                    keyed_focus_handle(("focus-arena-col-model", idx), window, cx);
                 if let Some(nav) = column_nav.take() {
                     let is_visible = is_arena_column_in_view(
                         idx,
@@ -1545,10 +1555,16 @@ impl ShaleRootView {
                                         "Choose model for slot {}: {model_label}",
                                         idx + 1
                                     ))
+                                    .track_focus(&model_chip_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .shale_focus_ring(p)
                                     .cursor_pointer()
                                     .min_h(px(26.))
-                                    .py(px(3.))
-                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .px(px(5.))
                                     .rounded(px(5.))
                                     .hover(|s| s.bg(p.sidebar_hover))
                                     .gap(px(6.))

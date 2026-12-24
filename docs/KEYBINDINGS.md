@@ -18,12 +18,12 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 
 | Action | macOS | Windows / Linux | GPUI Action (`shale::*`) | Notes |
 | --- | --- | --- | --- | --- |
-| Command Palette | `⌘K` | `Ctrl+K` | `OpenCommandPalette` | Searches actions, conversations, models, presets, and themes |
+| Command Palette | `⌘K` | `Ctrl+K` | `OpenCommandPalette` | Searches actions, every Settings section, conversations, models, presets, and themes |
 | Quick Ask | `⌘⇧Space` | `Ctrl+Shift+Space` | `ToggleQuickAsk` | Opens or closes the floating Quick Ask overlay (or launch it standalone with `shale --quick-ask`) |
 | New Chat | `⌘N` | `Ctrl+N` | `NewChat` | Creates a chat and focuses the composer |
 | New Workspace Window | `⌘⇧N` | `Ctrl+Shift+N` | `NewWindow` | Opens an independent window that shares the same engine |
 | 4-Model Arena | `⌘⇧A` | `Ctrl+Shift+A` | `ToggleArenaMode` | Switches between Chat and Arena. With Quick Ask open, opens its prompt in Arena |
-| Settings | `⌘,` | `Ctrl+,` | `OpenSettings` | Opens the Settings workspace |
+| Settings | `⌘,` | `Ctrl+,` | `OpenSettings` | Opens the Settings workspace on the last section used. Move between sections with `Tab` and `↑` / `↓`, or open one from the Command Palette |
 | Find in Chat | `⌘F` | `Ctrl+F` | `FocusSearch` | Opens the find bar when the chat has messages. Focuses the sidebar filter when the sidebar has focus or the chat is empty |
 | Search All Conversations | — | — | `OpenGlobalSearch` | No shortcut. Open it from the sidebar search button or the Command Palette |
 | Toggle Sidebar | `⌘B` | `Ctrl+B` | `ToggleSidebar` | Shows or collapses the conversation sidebar |
@@ -125,10 +125,10 @@ Change the send mode in **Settings → General** or with **Toggle Send-Key Mode*
 
 **MCP tool approvals:** Pending MCP tool calls pause execution and display an inline approval card with the server name, tool name, and pretty-printed JSON arguments. Click **Approve** (`AppCommand::ApproveToolCall`) or **Deny** (`AppCommand::DenyToolCall`) on the card, or press `⌘↵` / `Ctrl+Enter` to approve and `⌘⌫` / `Ctrl+Backspace` to deny. The keys answer the call only while the composer is empty (no text, no attachments, no URL still being fetched, no open template fields, and no send waiting for the over-budget confirmation) and focus is in the composer or outside text inputs. With a draft in the focused composer, they edit or send the draft as usual. With a draft and focus elsewhere, they do not answer the call or send the draft. A key that is held down answers one call at most: release both `⌘` / `Ctrl` and the key before you answer the next one. The card shows the key hints only while the keys answer the call.
 
-Other text inputs in Chat, such as the find bar and the sidebar filter, keep both keys, and neither key approves or denies the call from there. `⌘⌫` / `Ctrl+Backspace` deletes text. `⌘↵` / `Ctrl+Enter` does what the field uses it for, such as jumping to the next match in the find bar. It sends the composer's draft from there only when no call is waiting. While an overlay is open, the keys do not act on the approval card, but `⌘↵` / `Ctrl+Enter` can still decide the call:
+Other text inputs in Chat, such as the find bar and the sidebar filter, keep both keys, and neither key approves or denies the call from there. `⌘⌫` / `Ctrl+Backspace` deletes text. `⌘↵` / `Ctrl+Enter` does what the field uses it for, such as jumping to the next match in the find bar. It sends the composer's draft from there only when no call is waiting. While an overlay is open, the keys do not act on the approval card, but `⌘↵` / `Ctrl+Enter` can still decide the call from the Command Palette:
 
 - With the Command Palette, Global Search, or the model picker open over Chat, it runs the selected entry, like `Enter`, and does not send the composer's prompt. In the Command Palette, if you moved to **Approve Tool Call**, **Deny Tool Call**, or **Stop Generation**, that entry decides the call.
-- With the cheat sheet open, the key goes to whatever still has focus. In the composer, it sends the prompt, which ends the waiting turn and denies the call.
+- With the cheat sheet open, the key does nothing. The sheet has the focus, so the composer does not get the key.
 - In Quick Ask, it opens the exchange in a full chat and leaves the call waiting.
 
 **Approve Tool Call** and **Deny Tool Call** in the Command Palette name the tool and its server. They act only on the call that was waiting when you opened the palette. If another call has taken its place, they disappear until you open the palette again. They work with a draft in the composer too. If you scrolled the selected entry out of view, the first `Enter` only brings it back.
@@ -181,7 +181,10 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar thread list |
 | Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread |
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
-| Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |
+| Move between controls | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` | Whole window. While the Command Palette, model picker, Global Search, Keyboard Cheat-Sheet, or Quick Ask is open, focus stays inside it and `F6` / `Shift+F6` do nothing |
+| Activate focused control | `↵` / `Space` | `Enter` / `Space` | Buttons, chips, cards, and Global Search filters |
+| Change section or segment | `↑` `↓` `←` `→` | `Up` `Down` `Left` `Right` | Focused Settings navigation item or Inspector reasoning-effort segment |
+| Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, model picker, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch. Closing an overlay or the artifact list returns focus to the control that opened it. If `Enter` closed the overlay and is still held, it does nothing more until you release it |
 
 **Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it. Opening a Global Search hit on an inactive branch also switches to that branch (`AppCommand::RevealMessage`).
 

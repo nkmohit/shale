@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Pixels, SharedString, Styled as _, Window, div, prelude::*, px,
+    App, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement as _, Pixels, SharedString, Styled as _, Window, div, prelude::*,
+    px,
 };
 use shale_core::{
     AppCommand, ProviderId, ProviderKind, Role, SearchHit, ShaleThemeTokens, ThemeAppearance,
@@ -31,10 +33,12 @@ use crate::state::{
     search_hit_has_code,
 };
 use crate::theme::{
-    ShalePalette, builtin_all_themes, kbd_chip, popover_shadow, provider_dot, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, builtin_all_themes, kbd_chip, popover_shadow,
+    provider_dot, tabular_mono_features,
 };
 use crate::views::approval_keys::ApprovalKeyGuard;
-use crate::views::{ShaleRootView, approval_args};
+use crate::views::settings::settings_tab_icon;
+use crate::views::{ShaleRootView, approval_args, keyed_focus_handle};
 
 #[derive(Clone)]
 pub(crate) struct PaletteEntry {
@@ -206,14 +210,6 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         subtitle: Some("Switch between Enter sends and Cmd/Ctrl+Enter sends"),
         gpui_action: None,
         action: PaletteAction::ToggleSendMode,
-    },
-    PaletteCommand {
-        group: "ACTIONS",
-        icon: IconName::Settings,
-        label: "Usage & Cost Analytics",
-        subtitle: Some("Per-model token breakdown & spend"),
-        gpui_action: None,
-        action: PaletteAction::OpenSettings(SettingsTab::UsageCost),
     },
     PaletteCommand {
         group: "ACTIONS",
@@ -516,6 +512,21 @@ fn palette_group_rank(group: &str) -> u8 {
         "PRESETS" => 4,
         "THEMES" => 5,
         _ => 6,
+    }
+}
+
+/// Palette subtitle describing what a Settings section contains.
+const fn settings_tab_palette_subtitle(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::General => "Send key, font size, density, and updates",
+        SettingsTab::Providers => "API keys, endpoints, and local runtimes",
+        SettingsTab::Mcp => "Tool servers and config import",
+        SettingsTab::Appearance => "Themes, typography, and accessibility",
+        SettingsTab::Presets => "Assistant personas and hotkey slots",
+        SettingsTab::Prompts => "Prompt library and slash commands",
+        SettingsTab::Keybindings => "Shortcut reference and global hotkey",
+        SettingsTab::UsageCost => "Usage & Cost Analytics: per-model token breakdown & spend",
+        SettingsTab::Data => "Import, export, and backups",
     }
 }
 
@@ -842,6 +853,27 @@ impl ShaleRootView {
                             .gpui_action
                             .is_some_and(|build| needs_explicit_choice(build().as_ref())),
                         action: command.action.clone(),
+                    },
+                ));
+            }
+        }
+
+        for &tab in SettingsTab::ALL {
+            let label = format!("Settings: {}", tab.label());
+            let subtitle = settings_tab_palette_subtitle(tab);
+            if let Some(score) =
+                palette_match_score("ACTIONS", &label, Some(subtitle), &[tab.label()], &query)
+            {
+                matched.push((
+                    score,
+                    PaletteEntry {
+                        group: "ACTIONS",
+                        icon: settings_tab_icon(tab),
+                        label,
+                        subtitle: Some(subtitle.into()),
+                        shortcut: None,
+                        needs_explicit_choice: false,
+                        action: PaletteAction::OpenSettings(tab),
                     },
                 ));
             }
@@ -1229,7 +1261,7 @@ impl ShaleRootView {
                 s.scroll_to_item(row_ix, cx);
             });
         }
-        self.focus_handle.focus(window, cx);
+        self.restore_dialog_overlay_origin(window, cx);
         cx.notify();
     }
 
@@ -1447,7 +1479,9 @@ impl ShaleRootView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.close_command_palette(window, cx);
-                    this.focus_handle.focus(window, cx);
+                    this.restore_dialog_overlay_origin(window, cx);
+                    // Otherwise whatever is behind the backdrop takes the restored focus.
+                    window.prevent_default();
                     cx.notify();
                 }),
             )
@@ -1546,7 +1580,8 @@ impl ShaleRootView {
                                     .whitespace_nowrap()
                                     .child("Shale Command Palette"),
                             ),
-                    ),
+                    )
+                    .focus_trap("palette-modal-card", &self.dialog_overlay_focus),
             )
     }
 
@@ -1801,7 +1836,9 @@ impl ShaleRootView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.close_model_picker(window, cx);
-                    this.focus_handle.focus(window, cx);
+                    this.restore_dialog_overlay_origin(window, cx);
+                    // Otherwise whatever is behind the backdrop takes the restored focus.
+                    window.prevent_default();
                     cx.notify();
                 }),
             )
@@ -1928,13 +1965,14 @@ impl ShaleRootView {
                                     .whitespace_nowrap()
                                     .child("Grouped by provider"),
                             ),
-                    ),
+                    )
+                    .focus_trap("model-picker-popover", &self.dialog_overlay_focus),
             )
     }
 
     pub(crate) fn render_global_search(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
@@ -1950,10 +1988,25 @@ impl ShaleRootView {
             self.state.global_search_selected.min(hits.len() - 1)
         };
 
+        let all_focus = keyed_focus_handle("focus-search-filter-all", window, cx);
+        let user_focus = keyed_focus_handle("focus-search-filter-user", window, cx);
+        let assistant_focus = keyed_focus_handle("focus-search-filter-assistant", window, cx);
+        let code_focus = keyed_focus_handle("focus-search-filter-has-code", window, cx);
+        // A pointer press toggles a filter without taking focus from the search input, so typing
+        // and Enter (open the selected hit) keep working. Tab still reaches every pill.
+        let keep_input_focus = |_: &MouseDownEvent, window: &mut Window, _: &mut App| {
+            window.prevent_default();
+        };
+
         let all_active = role_filter.is_none() && !has_code_only;
         let all_pill = div()
             .id("search-filter-all")
             .test_support()
+            .track_focus(&all_focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .on_mouse_down(MouseButton::Left, keep_input_focus)
+            .shale_focus_ring(p)
             .aria_label("Filter All")
             .cursor_pointer()
             .h(px(24.))
@@ -1985,51 +2038,64 @@ impl ShaleRootView {
             }))
             .child("All");
 
-        let role_pill =
-            |id: &'static str, label: &'static str, target: Role, cx: &mut Context<Self>| {
-                let active = role_filter == Some(target);
-                div()
-                    .id(id)
-                    .test_support()
-                    .aria_label(format!("Filter {label}"))
-                    .cursor_pointer()
-                    .h(px(24.))
-                    .px(px(9.))
-                    .rounded_full()
-                    .border_1()
-                    .whitespace_nowrap()
-                    .flex_shrink_0()
-                    .when(active, |this| {
-                        this.bg(p.primary.opacity(0.14))
-                            .border_color(p.primary.opacity(0.45))
-                            .text_color(p.primary)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!active, |this| {
-                        this.bg(p.elevated)
-                            .border_color(p.border_subtle)
-                            .text_color(p.muted_foreground)
-                            .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
-                    })
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.5))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.global_search_role_filter =
-                            if this.state.global_search_role_filter == Some(target) {
-                                None
-                            } else {
-                                Some(target)
-                            };
-                        this.state.global_search_selected = 0;
-                        cx.notify();
-                    }))
-                    .child(label)
-            };
+        let role_pill = |id: &'static str,
+                         label: &'static str,
+                         target: Role,
+                         focus: &FocusHandle,
+                         cx: &mut Context<Self>| {
+            let active = role_filter == Some(target);
+            div()
+                .id(id)
+                .test_support()
+                .track_focus(focus)
+                .tab_index(0)
+                .tab_stop(true)
+                .on_mouse_down(MouseButton::Left, keep_input_focus)
+                .shale_focus_ring(p)
+                .aria_label(format!("Filter {label}"))
+                .cursor_pointer()
+                .h(px(24.))
+                .px(px(9.))
+                .rounded_full()
+                .border_1()
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .when(active, |this| {
+                    this.bg(p.primary.opacity(0.14))
+                        .border_color(p.primary.opacity(0.45))
+                        .text_color(p.primary)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |this| {
+                    this.bg(p.elevated)
+                        .border_color(p.border_subtle)
+                        .text_color(p.muted_foreground)
+                        .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
+                })
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.global_search_role_filter =
+                        if this.state.global_search_role_filter == Some(target) {
+                            None
+                        } else {
+                            Some(target)
+                        };
+                    this.state.global_search_selected = 0;
+                    cx.notify();
+                }))
+                .child(label)
+        };
 
         let code_pill = h_flex()
             .id("search-filter-has-code")
             .test_support()
+            .track_focus(&code_focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .on_mouse_down(MouseButton::Left, keep_input_focus)
+            .shale_focus_ring(p)
             .aria_label("Filter Has Code")
             .cursor_pointer()
             .h(px(24.))
@@ -2216,7 +2282,9 @@ impl ShaleRootView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.state.global_search_open = false;
-                    this.focus_handle.focus(window, cx);
+                    this.restore_dialog_overlay_origin(window, cx);
+                    // Otherwise whatever is behind the backdrop takes the restored focus.
+                    window.prevent_default();
                     cx.notify();
                 }),
             )
@@ -2278,11 +2346,18 @@ impl ShaleRootView {
                             .items_center()
                             .flex_wrap()
                             .child(all_pill)
-                            .child(role_pill("search-filter-user", "User", Role::User, cx))
+                            .child(role_pill(
+                                "search-filter-user",
+                                "User",
+                                Role::User,
+                                &user_focus,
+                                cx,
+                            ))
                             .child(role_pill(
                                 "search-filter-assistant",
                                 "Assistant",
                                 Role::Assistant,
+                                &assistant_focus,
                                 cx,
                             ))
                             .child(code_pill),
@@ -2356,7 +2431,8 @@ impl ShaleRootView {
                                     .whitespace_nowrap()
                                     .child("Full-text search"),
                             ),
-                    ),
+                    )
+                    .focus_trap("global-search-card", &self.dialog_overlay_focus),
             )
     }
 
@@ -2417,9 +2493,9 @@ impl ShaleRootView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.state.keyboard_cheatsheet_open = false;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
+                    this.close_keyboard_cheatsheet(window, cx);
+                    // Otherwise whatever is behind the backdrop takes the restored focus.
+                    window.prevent_default();
                 }),
             )
             .child(
@@ -2550,7 +2626,8 @@ impl ShaleRootView {
                                 shortcut_label(&ToggleKeyboardCheatSheet)
                                     .map(|keys| kbd_chip(keys, cx)),
                             ),
-                    ),
+                    )
+                    .focus_trap("cheatsheet-modal-card", &self.dialog_overlay_focus),
             )
     }
 
@@ -2573,42 +2650,48 @@ impl ShaleRootView {
                 // where the handlers of the shortcuts leave their key to the draft. The check above
                 // made sure that the first pending call is the one that the entry named.
                 if action.as_any().is::<ApprovePendingTool>() {
-                    self.focus_handle.focus(window, cx);
+                    self.restore_dialog_overlay_origin(window, cx);
                     self.approve_first_pending_tool_call(cx);
                     return;
                 }
                 if action.as_any().is::<DenyPendingTool>() {
-                    self.focus_handle.focus(window, cx);
+                    self.restore_dialog_overlay_origin(window, cx);
                     self.deny_first_pending_tool_call(cx);
                     return;
                 }
-                // Raw paste only acts on a focused composer. Everything else starts from the root,
-                // and the action runs after this so that it can move focus itself.
+                // Raw paste only acts on a focused composer, so the focus stays there.
                 if action.as_any().is::<PasteRaw>() {
                     self.composer_input
                         .update(cx, |input, cx| input.focus(window, cx));
+                    window.dispatch_action(action, cx);
+                    self.dialog_overlay_origin = None;
                 } else {
+                    // GPUI notes the focus now, so the action starts from the root, but it runs
+                    // after the focus went back. An action that moves the focus therefore wins.
                     self.focus_handle.focus(window, cx);
+                    window.dispatch_action(action, cx);
+                    self.restore_dialog_overlay_origin(window, cx);
                 }
-                window.dispatch_action(action, cx);
                 cx.notify();
                 return;
             }
             PaletteAction::CyclePaneFocus { forward } => {
-                if let Some(previous) = self.palette_previous_focus.take() {
+                if let Some((_, previous)) = self.dialog_overlay_origin.take() {
                     previous.focus(window, cx);
                 }
                 self.cycle_pane_focus(forward, window, cx);
                 return;
             }
-            PaletteAction::NewChat => self.create_new_chat(window, cx),
+            PaletteAction::NewChat => {
+                // Focuses the composer, which is where a new chat continues.
+                self.create_new_chat(window, cx);
+                self.dialog_overlay_origin = None;
+                return;
+            }
             PaletteAction::OpenArena => self.set_mode(AppMode::Arena, window, cx),
             PaletteAction::OpenQuickAsk => self.open_quick_ask(window, cx),
             PaletteAction::OpenGlobalSearch => self.open_global_search(window, cx),
-            PaletteAction::OpenKeyboardCheatSheet => {
-                self.close_quick_ask_state(cx);
-                self.state.keyboard_cheatsheet_open = true;
-            }
+            PaletteAction::OpenKeyboardCheatSheet => self.open_keyboard_cheatsheet(window, cx),
             PaletteAction::OpenSettings(tab) => {
                 self.state.settings_tab = tab;
                 self.set_mode(AppMode::Settings, window, cx);
@@ -2686,8 +2769,10 @@ impl ShaleRootView {
                 }
             }
         }
-        if !self.state.global_search_open && !self.state.quick_ask_open {
-            self.focus_handle.focus(window, cx);
+        // An overlay opened by the action keeps the origin and returns to it when it closes.
+        // Opening Quick Ask consumes the origin, and restoring then focuses its input.
+        if !self.is_dialog_overlay_open() {
+            self.restore_dialog_overlay_origin(window, cx);
         }
         cx.notify();
     }

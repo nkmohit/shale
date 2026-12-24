@@ -1423,6 +1423,8 @@ impl ShaleRootView {
                         })
                         .track_focus(&chip_focus)
                         .cursor_pointer()
+                        .tab_index(0)
+                        .shale_focus_ring(p)
                         .h(px(24.))
                         .pl(px(8.))
                         // The remove button is as tall as the chip and sits flush with its right
@@ -1448,7 +1450,6 @@ impl ShaleRootView {
                         .items_center()
                         .whitespace_nowrap()
                         .flex_shrink_0()
-                        .focus_visible(|s| s.border_color(p.primary))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.state.preview_attachment_id == Some(att_id) {
                                 this.close_attachment_preview();
@@ -1493,6 +1494,8 @@ impl ShaleRootView {
                                     .h(MIN_POINTER_TARGET)
                                     .flex()
                                     .items_center()
+                                    .tab_index(0)
+                                    .shale_focus_ring_shadow_only(p)
                                     .px(px(4.))
                                     .rounded(px(3.))
                                     .text_size(px(10.5))
