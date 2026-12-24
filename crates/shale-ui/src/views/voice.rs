@@ -23,7 +23,9 @@ use shale_core::{
 };
 
 use crate::state::{AppMode, DictationPhase, DictationSession, ReadAloudSession, SettingsTab};
-use crate::theme::{ShaleFocusRingExt as _, ShalePalette, platform_shortcut, text_tooltip};
+use crate::theme::{
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, platform_shortcut, text_tooltip,
+};
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Microphone glyph. The default icon bundle does not include one.
@@ -346,7 +348,7 @@ impl ShaleRootView {
             .tab_index(0)
             .cursor_pointer()
             .tab_stop(true)
-            .size(px(24.))
+            .size(UiFontScale::from_app(cx).px(24.))
             .rounded_md()
             .border_1()
             .border_color(if phase.is_some() {

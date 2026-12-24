@@ -1395,3 +1395,24 @@ fn zoom_keeps_every_overlay_control_in_view(cx: &mut TestAppContext) {
         problems.len()
     );
 }
+
+/// The buttons for dictation and web search stand beside "Attach", which follows the zoom.
+#[gpui_kit::test]
+fn microphone_and_web_buttons_follow_the_zoom(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, crowded_chat_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        for zoom in [0.85, 1.0, 1.4] {
+            view.update(cx, |v, cx| v.set_ui_font_scale(zoom, cx));
+            window.render_frame(cx);
+            let height = |id: &'static str| f32::from(window.find(id).bounds().size.height);
+            for id in ["composer-dictate-btn", "composer-web-toggle"] {
+                let (button, attach) = (height(id), height("composer-attach-btn"));
+                assert!(
+                    (button - attach).abs() < 1.0,
+                    "{id} at {zoom}: {button} {attach}"
+                );
+            }
+        }
+    })
+    .unwrap();
+}

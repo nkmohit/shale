@@ -20,7 +20,7 @@ use crate::views::composer::BANNER_TEXT_MIN_WIDTH;
 
 /// Extra bottom inset for toasts while a setup notice makes the composer card taller, so a
 /// missing-key toast never covers the notice's own actions.
-pub(crate) const PROVIDER_NOTICE_TOAST_INSET: f32 = 40.0;
+pub(crate) const PROVIDER_NOTICE_TOAST_INSET: f32 = 44.0;
 
 /// Gap left above a provider card when Settings scrolls it into view.
 const PROVIDER_CARD_REVEAL_MARGIN: Pixels = px(24.);

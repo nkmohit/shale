@@ -25,7 +25,7 @@ use shale_core::{
 
 use shale_core::tree::MAX_IMAGE_PIXELS;
 
-use crate::theme::ShalePalette;
+use crate::theme::{ShalePalette, UiFontScale};
 use crate::views::ShaleRootView;
 
 /// Images kept decoded at once. More than can be on screen in a four-column Arena
@@ -219,9 +219,10 @@ impl ShaleRootView {
             return None;
         }
         let p = ShalePalette::from_app(cx);
+        let ui = UiFontScale::from_app(cx);
         let note = move |text: &'static str| {
             div()
-                .text_size(px(12.))
+                .text_size(ui.px(12.))
                 .text_color(p.muted_foreground)
                 .child(text)
                 .into_any_element()

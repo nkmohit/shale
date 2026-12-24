@@ -14,7 +14,9 @@ use gpui_kit::{
 use shale_core::NotificationLevel;
 
 use crate::state::{AppMode, ModelPickerTarget};
-use crate::theme::{ShalePalette, TEXT_TINT_MAX_OPACITY, popover_shadow, tabular_mono_features};
+use crate::theme::{
+    ShalePalette, TEXT_TINT_MAX_OPACITY, UiFontScale, popover_shadow, tabular_mono_features,
+};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::provider_setup::PROVIDER_NOTICE_TOAST_INSET;
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView};
@@ -160,6 +162,12 @@ impl ShaleRootView {
             } else {
                 0.0
             };
+        // The controls below grow with the zoom, except where nothing has to stay visible.
+        let bottom_offset = if self.state.quick_ask_open || self.state.mode == AppMode::Settings {
+            bottom_offset
+        } else {
+            bottom_offset * UiFontScale::from_app(cx).factor().max(1.0)
+        };
 
         let mut stack = v_flex()
             .id("shale-toast-stack")

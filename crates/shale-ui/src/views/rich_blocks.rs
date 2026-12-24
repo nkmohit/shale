@@ -869,7 +869,13 @@ fn render_math_display_card(
     let card_id: SharedString = format!("math-card-r{row_ix}-b{block_idx}").into();
     let copy_id: SharedString = format!("copy-latex-r{row_ix}-b{block_idx}").into();
     let unterminated_source = (typeset && progress == BlockProgress::Unterminated).then(|| {
-        render_unterminated_source(&format!("math-r{row_ix}-b{block_idx}"), trimmed, p, &mono)
+        render_unterminated_source(
+            &format!("math-r{row_ix}-b{block_idx}"),
+            trimmed,
+            p,
+            ui,
+            &mono,
+        )
     });
 
     let body = if let Some(pm) = parsed {
@@ -987,6 +993,7 @@ fn render_unterminated_source(
     id_suffix: &str,
     source: &str,
     p: ShalePalette,
+    ui: UiFontScale,
     mono: &SharedString,
 ) -> impl IntoElement + use<> {
     let source = SharedString::from(source.to_owned());
@@ -1000,8 +1007,8 @@ fn render_unterminated_source(
         .border_t_1()
         .border_color(p.border_subtle)
         .font_family(mono.clone())
-        .text_size(px(12.))
-        .line_height(px(18.))
+        .text_size(ui.px(12.))
+        .line_height(ui.px(18.))
         .text_color(p.muted_foreground)
         .child(source)
 }
@@ -1091,7 +1098,7 @@ fn render_math_node(
             .into_any_element(),
         MathNode::Tag(tag) => div()
             .pl(px(16.))
-            .text_size(px(base_px - 1.5))
+            .text_size(ui.px(base_px - 1.5))
             .text_color(p.muted_foreground)
             .whitespace_nowrap()
             .child(tag.clone())
@@ -1111,11 +1118,11 @@ fn render_math_node(
             // rest of the row, which is centered vertically.
             let label_slot = |label: &Option<Box<MathNode>>| {
                 h_flex()
-                    .h(px(script_px + 3.0))
+                    .h(ui.px(script_px + 3.0))
                     .items_center()
                     .justify_center()
-                    .text_size(px(script_px))
-                    .line_height(px(script_px + 3.0))
+                    .text_size(ui.px(script_px))
+                    .line_height(ui.px(script_px + 3.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.muted_foreground)
                     .whitespace_nowrap()
@@ -1568,8 +1575,9 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
 
     let diagram_body = render_mermaid_canvas(graph, metrics, id_suffix, p, &mono);
     let mono_hint = mono.clone();
-    let unterminated_source = (progress == BlockProgress::Unterminated)
-        .then(|| render_unterminated_source(&format!("mermaid-{id_suffix}"), trimmed, p, &mono));
+    let unterminated_source = (progress == BlockProgress::Unterminated).then(|| {
+        render_unterminated_source(&format!("mermaid-{id_suffix}"), trimmed, p, ui, &mono)
+    });
 
     v_flex()
         .id(card_id)

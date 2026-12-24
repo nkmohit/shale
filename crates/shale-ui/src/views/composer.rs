@@ -2023,8 +2023,8 @@ impl ShaleRootView {
                         }))
                         .child(match thumbnail {
                             Some(picture) => div()
-                                .w(px(64.))
-                                .h(px(40.))
+                                .w(ui.px(64.))
+                                .h(ui.px(40.))
                                 .overflow_hidden()
                                 .rounded(px(3.))
                                 .child(render_picture(

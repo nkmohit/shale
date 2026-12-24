@@ -20,7 +20,7 @@ use image::metadata::Orientation;
 use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, Limits};
 use shale_core::{MAX_IMAGE_PIXELS, MAX_TOOL_IMAGES_PER_CALL, ToolCallId, ToolImage};
 
-use crate::theme::ShalePalette;
+use crate::theme::{ShalePalette, UiFontScale};
 use crate::views::ShaleRootView;
 
 /// Decoded pixels kept for images that are no longer on screen (128 MB of RGBA).
@@ -293,7 +293,7 @@ pub(crate) fn render_tool_image(
                 text.clone(),
                 div()
                     .px(px(10.))
-                    .text_size(px(11.5))
+                    .text_size(UiFontScale::from_app(cx).px(11.5))
                     .text_color(p.muted_foreground)
                     .child(text)
                     .into_any_element(),
