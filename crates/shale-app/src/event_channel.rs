@@ -170,7 +170,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::McpElicitationsUpdated { .. }
         | CoreEvent::SearchFailed { .. }
         | CoreEvent::ToolRefusalsUpdated { .. }
-        | CoreEvent::PreferencesNotSaved { .. }
+        | CoreEvent::PreferencesNotSaved
         | CoreEvent::PreferenceChangeFailed { .. }
         | CoreEvent::AlwaysAllowChanged { .. }
         | CoreEvent::KnowledgeFolderProposed { .. }

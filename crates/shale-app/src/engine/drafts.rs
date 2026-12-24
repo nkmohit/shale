@@ -38,6 +38,10 @@ pub(super) enum SendOutcome {
     KeptByWindow,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the queue holds only a few changes, and only for a moment"
+)]
 enum DraftChange {
     /// [`AppCommand::SaveComposerDraft`], [`AppCommand::LoadComposerDraft`] or
     /// [`AppCommand::AddDraftAttachment`].
