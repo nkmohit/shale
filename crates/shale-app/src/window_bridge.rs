@@ -199,7 +199,15 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             .with_new_window_callback(win_new_win)
                     });
                     win_hotkeys.register(&view, window, cx);
-                    track_window(&win_session, &view, opened_with, session_stop, window, cx);
+                    track_window(
+                        &win_session,
+                        &view,
+                        opened_with,
+                        None,
+                        session_stop,
+                        window,
+                        cx,
+                    );
                     view
                 })
             });
@@ -419,6 +427,14 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     } = cfg;
 
     let mut initial_state = ShaleUiState::default();
+    if session.skipped_last_chat() {
+        initial_state.push_notification(
+            NotificationLevel::Warning,
+            "Last Chat Not Reopened",
+            "Shale closed unexpectedly while it was opening your last chat, so it started \
+             with an empty one. Your chats are still in the sidebar.",
+        );
+    }
     let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
     if !quick_ask {
@@ -449,7 +465,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         );
     }
 
-    let options = primary_window_options(quick_ask, session.window_placement().as_ref(), cx);
+    let last_placement = session.window_placement();
+    let options = primary_window_options(quick_ask, last_placement.as_ref(), cx);
     let opened_with = normal_bounds(&options);
     let session_stop = shutdown.ui_stop_token();
     let primary_hotkeys = hotkey_router.clone();
@@ -464,7 +481,15 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         });
         primary_hotkeys.register(&view, window, cx);
         if !quick_ask {
-            track_window(&session, &view, opened_with, session_stop, window, cx);
+            track_window(
+                &session,
+                &view,
+                opened_with,
+                last_placement,
+                session_stop,
+                window,
+                cx,
+            );
         }
         if let Some(ready_path) = bench_ready_file {
             window.on_next_frame(move |_window, _cx| {

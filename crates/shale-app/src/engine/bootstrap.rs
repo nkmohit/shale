@@ -185,6 +185,19 @@ pub(super) fn spawn_bootstrap(
                     {
                         return;
                     }
+                    if let Some(mark) = tree_state.config.chat_restore_mark.clone() {
+                        // The mark must be stored before a window can draw the chat.
+                        let superseded_state = Arc::clone(&tree_state);
+                        let marking = tokio::task::spawn_blocking(move || {
+                            mark.set();
+                            if superseded_state.current_selection_seq() != initial_selection_seq {
+                                mark.clear();
+                            }
+                        });
+                        if let Err(err) = marking.await {
+                            tracing::error!(error = %err, "marking the startup chat panicked");
+                        }
+                    }
                     handle_select_conversation(&tree_state, initial_conv_id, initial_selection_seq)
                         .await;
                 });

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use shale_app::cli::{database_location_notices, shared_folder_warning};
 use shale_app::diagnostics::{self, Diagnostics};
+use shale_app::engine::InitialConversation;
 #[cfg(unix)]
 use shale_app::startup::report_startup_error;
 use shale_app::startup::{StartupResources, prepare_startup};
@@ -130,12 +131,18 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
     let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
 
     let session = SessionRecorder::load(&store);
-    let initial_conversation = session.initial_conversation();
+    // Quick Ask opens no chat, so it leaves the mark of an interrupted start alone.
+    let initial_conversation = if config.quick_ask {
+        InitialConversation::NewChat
+    } else {
+        session.initial_conversation()
+    };
 
     let engine_cfg = EngineConfig {
         rss_poll_interval: Duration::from_secs(1),
         quick_ask_mode: config.quick_ask,
         initial_conversation,
+        chat_restore_mark: Some(session.chat_restore_mark()),
         hotkey_requests: Some(hotkey_requests),
         ..EngineConfig::default()
     };
@@ -189,6 +196,7 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
     let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
     shutdown.save_on_shutdown(Arc::clone(&session));
     let app_shutdown = Arc::clone(&shutdown);
+    let crashed_session = Arc::clone(&session);
 
     // A panic on the UI thread cannot be recovered, but where it unwinds this far
     // (Linux) the engine still gets to flush active streams and checkpoint SQLite.
@@ -261,6 +269,10 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
             });
     });
     let ui_result = catch_unwind(run_ui);
+    if ui_result.is_err() {
+        // The open chat may be what crashed, so shutdown must not save it as a good one.
+        crashed_session.keep_as_saved();
+    }
 
     // `run` returns only on Linux and after a normal Windows quit; macOS and a
     // Windows session end call `exit()` first, so the quit hook above does the

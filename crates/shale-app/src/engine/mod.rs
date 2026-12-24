@@ -9,6 +9,7 @@ mod arena;
 mod assistant_stream;
 mod attachments;
 mod bootstrap;
+mod chat_restore;
 mod compaction;
 mod conversations;
 mod costs;
@@ -35,6 +36,7 @@ mod panic_tests;
 #[cfg(test)]
 mod tests;
 
+pub use chat_restore::ChatRestoreMark;
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
 pub use settings::{persisted_quick_ask_shortcut, persisted_restore_last_conversation};
 
@@ -167,6 +169,9 @@ pub struct EngineConfig {
     pub quick_ask_mode: bool,
     /// Chat to load at startup. Quick Ask mode loads none.
     pub initial_conversation: InitialConversation,
+    /// Set in the store before the startup chat is loaded. Whoever shows the chat
+    /// clears it. `None` when nobody does (headless or tests).
+    pub chat_restore_mark: Option<Arc<ChatRestoreMark>>,
     /// Optional explicit byte budget for tool outputs sent back to the model.
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
@@ -197,6 +202,7 @@ impl Default for EngineConfig {
             export_dir_override: None,
             quick_ask_mode: false,
             initial_conversation: InitialConversation::First,
+            chat_restore_mark: None,
             tool_output_budget: None,
             web_search_endpoint_override: None,
             force_native_web_search_support: false,

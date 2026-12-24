@@ -8,7 +8,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use shale_app::engine::InitialConversation;
+use shale_app::engine::{ChatRestoreMark, InitialConversation};
 use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, Conversation, ConversationId, CoreEvent, McpServerConfig, McpTransport, Message,
@@ -685,6 +685,7 @@ async fn startup_chats(
         Arc::new(MemorySecretStore::new()),
         EngineConfig {
             initial_conversation: initial,
+            chat_restore_mark: Some(ChatRestoreMark::new(store)),
             ..test_engine_config(false)
         },
     );
@@ -729,6 +730,9 @@ async fn startup_loads_the_saved_chat_and_tolerates_a_deleted_one() {
         let (loaded, _) =
             startup_chats(&store, InitialConversation::Saved(conversation.id), None).await;
         assert_eq!(loaded, vec![conversation.id]);
+        let next_launch = ChatRestoreMark::new(&store);
+        assert!(next_launch.left_by_last_launch(), "nothing drew the chat");
+        next_launch.clear();
     }
 
     let deleted = InitialConversation::Saved(ConversationId::new());
@@ -738,6 +742,10 @@ async fn startup_loads_the_saved_chat_and_tolerates_a_deleted_one() {
 
     let (loaded, _) = startup_chats(&store, InitialConversation::NewChat, None).await;
     assert_eq!(loaded, Vec::new());
+    assert!(
+        !ChatRestoreMark::new(&store).left_by_last_launch(),
+        "no chat was opened, so none is marked"
+    );
 
     // A chat asked for at the start wins over the saved one.
     let requested = conversations[2].id;

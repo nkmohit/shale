@@ -157,7 +157,7 @@ impl ShutdownCoordinator {
 
     fn save_session(&self) {
         if let Some(session) = self.session.get() {
-            session.save();
+            session.save_at_quit();
         }
     }
 

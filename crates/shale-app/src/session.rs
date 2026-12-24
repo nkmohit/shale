@@ -3,8 +3,9 @@
 //! Shale reopens one window. With several windows open, the one that was active
 //! last is the one remembered. The standalone Quick Ask window never is.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -12,9 +13,11 @@ use gpui_kit::{
     App, Bounds, DisplayId, Entity, Pixels, PlatformDisplay, Window, WindowBounds, WindowId, point,
     px, size,
 };
-use shale_app::engine::{InitialConversation, persisted_restore_last_conversation};
+use shale_app::engine::{
+    ChatRestoreMark, InitialConversation, persisted_restore_last_conversation,
+};
 use shale_core::session::{
-    LastChat, Screen, ScreenRect, SessionState, WindowMode, WindowPlacement,
+    LastChat, ReopenedWindow, Screen, ScreenRect, SessionState, WindowMode, WindowPlacement,
 };
 use shale_store::Store;
 use shale_ui::{ShaleRootView, ShaleUiState};
@@ -42,6 +45,9 @@ pub(crate) struct SessionRecorder {
     recorded: Mutex<Recorded>,
     /// Held while writing, so that a slow save never lands after a newer one.
     writing: Mutex<()>,
+    chat_restore_mark: Arc<ChatRestoreMark>,
+    skipped_last_chat: AtomicBool,
+    keep_as_saved: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -66,6 +72,9 @@ impl SessionRecorder {
                 session,
             }),
             writing: Mutex::new(()),
+            chat_restore_mark: ChatRestoreMark::new(store),
+            skipped_last_chat: AtomicBool::new(false),
+            keep_as_saved: AtomicBool::new(false),
         })
     }
 
@@ -73,16 +82,33 @@ impl SessionRecorder {
         lock(&self.recorded).session.window.clone()
     }
 
-    /// Chat to open at launch, following the user's preference.
+    pub(crate) fn chat_restore_mark(&self) -> Arc<ChatRestoreMark> {
+        Arc::clone(&self.chat_restore_mark)
+    }
+
+    /// Whether [`Self::initial_conversation`] left out a chat that may crash Shale.
+    pub(crate) fn skipped_last_chat(&self) -> bool {
+        self.skipped_last_chat.load(Ordering::Relaxed)
+    }
+
+    /// Chat to open at launch, following the user's preference. Opens none if the last
+    /// launch ended while it was opening one.
     pub(crate) fn initial_conversation(&self) -> InitialConversation {
         let restore = self
             .store
             .upgrade()
             .is_none_or(|store| persisted_restore_last_conversation(&store));
+        let interrupted = self.chat_restore_mark.left_by_last_launch();
         if !restore {
             return InitialConversation::NewChat;
         }
-        match lock(&self.recorded).session.last_chat {
+        let mut recorded = lock(&self.recorded);
+        if interrupted {
+            self.skipped_last_chat.store(true, Ordering::Relaxed);
+            // Forget the chat, or it would be opened at the launch after this one.
+            recorded.session.last_chat = LastChat::NewChat;
+        }
+        match recorded.session.last_chat {
             LastChat::Unknown => InitialConversation::First,
             LastChat::NewChat => InitialConversation::NewChat,
             LastChat::Open(id) => InitialConversation::Saved(id),
@@ -106,6 +132,28 @@ impl SessionRecorder {
         if let Some(chat) = chat {
             recorded.session.last_chat = chat;
         }
+    }
+
+    /// Notes that the chat of this launch, or the empty one in its place, was drawn.
+    /// Blocks on SQLite.
+    fn chat_was_drawn(&self) {
+        // First store that a skipped chat is no longer the last one.
+        self.save();
+        self.chat_restore_mark.clear();
+    }
+
+    /// Leaves everything as stored when Shale shuts down after its UI has crashed.
+    pub(crate) fn keep_as_saved(&self) {
+        self.keep_as_saved.store(true, Ordering::Relaxed);
+    }
+
+    /// Writes what is still unsaved as Shale quits. Blocks on SQLite.
+    pub(crate) fn save_at_quit(&self) {
+        if self.keep_as_saved.load(Ordering::Relaxed) {
+            return;
+        }
+        self.save();
+        self.chat_restore_mark.clear_at_quit();
     }
 
     /// Writes the session if it changed since the last write. Blocks on SQLite.
@@ -163,6 +211,16 @@ fn screen_id(display: &dyn PlatformDisplay) -> Option<String> {
     display.uuid().ok().map(|uuid| uuid.to_string())
 }
 
+/// The usable area of a screen, or `None` if `compositor` reports it in another unit
+/// than window sizes.
+///
+/// On Wayland, GPUI divides the size of the panel by the scale rounded up to a whole
+/// number and ignores rotation. A 1920x1080 screen at 150% has room for 1280x720, but
+/// is reported as 960x540.
+fn usable_area(visible_bounds: Bounds<Pixels>, compositor: &str) -> Option<ScreenRect> {
+    (compositor != "Wayland").then(|| to_screen_rect(visible_bounds))
+}
+
 /// Returns where to open a window saved as `placement`, or `None` when the
 /// default place should be used.
 pub(crate) fn restored_window_bounds(
@@ -175,7 +233,7 @@ pub(crate) fn restored_window_bounds(
         .iter()
         .map(|display| Screen {
             id: screen_id(display.as_ref()),
-            usable: to_screen_rect(display.visible_bounds()),
+            usable: usable_area(display.visible_bounds(), cx.compositor_name()),
         })
         .collect();
     let primary_id = cx.primary_display().map(|display| display.id());
@@ -193,7 +251,9 @@ pub(crate) fn restored_window_bounds(
         WindowMode::Normal => WindowBounds::Windowed(bounds),
         // macOS toggles between zoomed and normal, so zooming a window that
         // already fills the screen could shrink it.
-        WindowMode::Maximized if cfg!(target_os = "macos") && rect == screens[index].usable => {
+        WindowMode::Maximized
+            if cfg!(target_os = "macos") && screens[index].usable == Some(rect) =>
+        {
             WindowBounds::Windowed(bounds)
         }
         WindowMode::Maximized => WindowBounds::Maximized(bounds),
@@ -230,14 +290,60 @@ fn current_placement(window: &Window, normal_bounds: ScreenRect, cx: &App) -> Wi
     }
 }
 
+/// What is known about the bounds of a tracked window.
+struct TrackedBounds {
+    /// Updated only after a pause: an animated zoom passes through sizes that are
+    /// not reported as maximized, but that the user never chose.
+    normal: Cell<ScreenRect>,
+    /// `None` for a window that was not restored.
+    reopened: RefCell<Option<ReopenedWindow>>,
+}
+
+impl TrackedBounds {
+    /// Returns the placement of `window` to remember.
+    fn placement(&self, window: &Window, cx: &App) -> WindowPlacement {
+        let current = current_placement(window, self.normal.get(), cx);
+        match &*self.reopened.borrow() {
+            Some(reopened) => reopened.chosen_by_user(current),
+            None => current,
+        }
+    }
+
+    /// Like [`Self::placement`], for a window that did not change for a while.
+    fn settled_placement(&self, window: &Window, cx: &App) -> WindowPlacement {
+        let current = current_placement(window, self.normal.get(), cx);
+        self.normal.set(current.normal_bounds);
+        if let Some(reopened) = &mut *self.reopened.borrow_mut() {
+            reopened.settle(&current);
+        }
+        self.placement(window, cx)
+    }
+}
+
+/// Clears the mark of the startup chat once `window` has drawn what it shows now.
+fn clear_restore_mark_when_drawn(recorder: &Arc<SessionRecorder>, window: &Window) {
+    let recorder = Arc::clone(recorder);
+    // The first callback runs just before the frame with the chat is drawn, the second
+    // one after it.
+    window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |_, cx| {
+            cx.background_executor()
+                .spawn(async move { recorder.chat_was_drawn() })
+                .detach();
+        });
+    });
+}
+
 /// Records the place and chat of a window from now on.
 ///
-/// `opened_with` are the normal bounds the window was opened with. Call this from
-/// the window's build closure, like `HotkeyWindowRouter::register`.
+/// `opened_with` are the normal bounds the window was opened with, and `restored` is
+/// the saved placement they were made from. Call this from the window's build closure,
+/// like `HotkeyWindowRouter::register`.
 pub(crate) fn track_window(
     recorder: &Arc<SessionRecorder>,
     view: &Entity<ShaleRootView>,
     opened_with: Bounds<Pixels>,
+    restored: Option<WindowPlacement>,
     ui_stop: CancellationToken,
     window: &mut Window,
     cx: &mut App,
@@ -250,16 +356,23 @@ pub(crate) fn track_window(
     // Only the write waits for a pause. One queued wakeup covers any number of
     // changes, and the channel closes together with the window.
     let (changed_tx, mut changed_rx) = mpsc::channel::<()>(1);
-    // Updated only after a pause: an animated zoom passes through sizes that are
-    // not reported as maximized, but that the user never chose.
-    let normal_bounds = Rc::new(Cell::new(to_screen_rect(opened_with)));
+    let opened = to_screen_rect(opened_with);
+    let opened_on = window
+        .display(cx)
+        .and_then(|display| screen_id(display.as_ref()));
+    let tracked_bounds = Rc::new(TrackedBounds {
+        normal: Cell::new(opened),
+        reopened: RefCell::new(
+            restored.and_then(|saved| ReopenedWindow::new(saved, opened, opened_on)),
+        ),
+    });
 
     view.update(cx, |_, cx| {
         let bounds_recorder = Arc::clone(recorder);
         let bounds_changed = changed_tx.clone();
-        let bounds_normal = Rc::clone(&normal_bounds);
+        let observed_bounds = Rc::clone(&tracked_bounds);
         cx.observe_window_bounds(window, move |_, window, cx| {
-            let placement = current_placement(window, bounds_normal.get(), cx);
+            let placement = observed_bounds.placement(window, cx);
             bounds_recorder.record(window_id, Some(placement), None);
             let _ = bounds_changed.try_send(());
         })
@@ -267,11 +380,11 @@ pub(crate) fn track_window(
 
         let active_recorder = Arc::clone(recorder);
         let active_changed = changed_tx.clone();
-        let active_normal = Rc::clone(&normal_bounds);
+        let active_bounds = Rc::clone(&tracked_bounds);
         cx.observe_window_activation(window, move |view, window, cx| {
             if window.is_window_active() {
                 active_recorder.mark_last_used(window_id);
-                let placement = current_placement(window, active_normal.get(), cx);
+                let placement = active_bounds.placement(window, cx);
                 active_recorder.record(window_id, Some(placement), shown_chat(view.state()));
                 let _ = active_changed.try_send(());
             }
@@ -287,6 +400,11 @@ pub(crate) fn track_window(
         if chat.is_some() && last_chat.replace(chat) != chat {
             chat_recorder.record(window_id, None, chat);
             let _ = changed_tx.try_send(());
+            if chat_recorder.chat_restore_mark.is_set() {
+                let _ = handle.update(cx, |_, window, _| {
+                    clear_restore_mark_when_drawn(&chat_recorder, window);
+                });
+            }
         }
     })
     .detach();
@@ -313,8 +431,7 @@ pub(crate) fn track_window(
             }
 
             let settled = handle.update(cx, |_, window, cx| {
-                let placement = current_placement(window, normal_bounds.get(), cx);
-                normal_bounds.set(placement.normal_bounds);
+                let placement = tracked_bounds.settled_placement(window, cx);
                 recorder.record(window_id, Some(placement), None);
             });
             let save_recorder = Arc::clone(&recorder);
@@ -365,6 +482,15 @@ mod tests {
         bounds: ScreenRect,
         cx: &mut TestAppContext,
     ) -> OpenWindow {
+        open_restored_window(recorder, bounds, None, cx)
+    }
+
+    fn open_restored_window(
+        recorder: &Arc<SessionRecorder>,
+        bounds: ScreenRect,
+        restored: Option<WindowPlacement>,
+        cx: &mut TestAppContext,
+    ) -> OpenWindow {
         let bounds = Bounds::new(
             point(px(bounds.x), px(bounds.y)),
             size(px(bounds.width), px(bounds.height)),
@@ -384,6 +510,7 @@ mod tests {
                     &recorder,
                     &view,
                     bounds,
+                    restored,
                     CancellationToken::new(),
                     window,
                     cx,
@@ -537,6 +664,130 @@ mod tests {
                 WindowBounds::centered(None, size(px(1000.), px(700.)), cx)
             );
         });
+    }
+
+    #[gpui::test]
+    fn a_window_that_shale_shrank_keeps_its_saved_size(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = memory_store();
+        let saved = SessionState {
+            window: Some(WindowPlacement {
+                mode: WindowMode::Normal,
+                normal_bounds: rect(100.0, 90.0, 2400.0, 1300.0),
+                screen_id: Some("unplugged monitor".to_owned()),
+            }),
+            last_chat: LastChat::NewChat,
+        };
+        store
+            .set_setting_json(SESSION_SETTING_KEY, &saved)
+            .expect("save the session");
+        let recorder = SessionRecorder::load(&store);
+        let window = open_restored_window(
+            &recorder,
+            rect(0.0, 0.0, 1400.0, 800.0),
+            recorder.window_placement(),
+            cx,
+        );
+        activate(&window, cx);
+        show_chat(&window, ConversationId::new(), cx);
+        pause(cx);
+        let session = saved_session(&store).expect("session is saved");
+        assert_ne!(session.last_chat, saved.last_chat, "a save took place");
+        assert_eq!(session.window, saved.window);
+
+        cx.simulate_window_resize(window.0, size(px(1200.), px(720.)));
+        pause(cx);
+        assert_eq!(
+            saved_session(&store)
+                .and_then(|session| session.window)
+                .map(|window| window.normal_bounds),
+            Some(rect(0.0, 0.0, 1200.0, 720.0))
+        );
+    }
+
+    #[test]
+    fn wayland_screen_sizes_are_not_trusted() {
+        let reported = Bounds::new(point(px(0.), px(0.)), size(px(960.), px(540.)));
+        assert_eq!(usable_area(reported, "Wayland"), None);
+        // macOS and Windows have no compositor name.
+        for compositor in ["", "X11"] {
+            assert_eq!(
+                usable_area(reported, compositor),
+                Some(rect(0.0, 0.0, 960.0, 540.0))
+            );
+        }
+    }
+
+    fn store_with_last_chat() -> (Arc<Store>, ConversationId) {
+        let store = memory_store();
+        let id = ConversationId::new();
+        let session = SessionState {
+            last_chat: LastChat::Open(id),
+            ..SessionState::default()
+        };
+        store
+            .set_setting_json(SESSION_SETTING_KEY, &session)
+            .expect("save the session");
+        (store, id)
+    }
+
+    #[test]
+    fn a_chat_that_ended_the_last_launch_is_not_opened_again() {
+        let (store, id) = store_with_last_chat();
+        let crashed = SessionRecorder::load(&store);
+        assert_eq!(
+            crashed.initial_conversation(),
+            InitialConversation::Saved(id)
+        );
+        assert!(!crashed.skipped_last_chat());
+        crashed.chat_restore_mark().set();
+        // Where a UI panic unwinds, shutdown still runs.
+        crashed.keep_as_saved();
+        crashed.save_at_quit();
+
+        let next = SessionRecorder::load(&store);
+        assert_eq!(next.initial_conversation(), InitialConversation::NewChat);
+        assert!(next.skipped_last_chat());
+        next.save_at_quit();
+
+        let after = SessionRecorder::load(&store);
+        assert_eq!(after.initial_conversation(), InitialConversation::NewChat);
+        assert!(!after.skipped_last_chat(), "said only once");
+    }
+
+    #[test]
+    fn quitting_before_the_chat_was_drawn_is_not_a_crash() {
+        let (store, id) = store_with_last_chat();
+        let recorder = SessionRecorder::load(&store);
+        recorder.chat_restore_mark().set();
+        recorder.save_at_quit();
+        // The engine may still be starting while Shale quits.
+        recorder.chat_restore_mark().set();
+
+        let next = SessionRecorder::load(&store);
+        assert_eq!(next.initial_conversation(), InitialConversation::Saved(id));
+    }
+
+    #[gpui::test]
+    fn drawing_the_chat_clears_its_mark(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (store, id) = store_with_last_chat();
+        let recorder = SessionRecorder::load(&store);
+        let mark = recorder.chat_restore_mark();
+        let window = open_tracked_window(&recorder, rect(0.0, 0.0, 1000.0, 700.0), cx);
+        mark.set();
+        show_chat(&window, id, cx);
+        let next_frame = |cx: &mut TestAppContext| {
+            cx.update_window(window.0, |_, window, cx| window.simulate_next_frame(cx))
+                .expect("window is open");
+            cx.run_until_parked();
+        };
+
+        next_frame(cx);
+        assert!(mark.is_set(), "cleared before the chat was drawn");
+        next_frame(cx);
+        assert!(!mark.is_set());
+        assert!(!ChatRestoreMark::new(&store).left_by_last_launch());
     }
 
     #[test]
