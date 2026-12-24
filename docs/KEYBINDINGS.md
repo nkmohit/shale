@@ -96,6 +96,13 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 
 <!-- END GENERATED SHORTCUTS -->
 
+The source in the Artifact Pane has two more keys:
+
+| Action | macOS | Windows / Linux | Notes |
+| --- | --- | --- | --- |
+| Copy selected artifact lines | `⌘C` | `Ctrl+C` | Copies the lines selected in the Artifact Pane source, each in full. Needs keyboard focus there: click a line or press `Tab` |
+| Scroll artifact code sideways | `←` `→` `Home` `End` | `←` `→` `Home` `End` | Works while the Artifact Pane source has keyboard focus |
+
 **Recent Notifications** has no shortcut. Open it from the Command Palette. It lists the last 50 notifications of this session, including errors whose toasts are gone. Scroll with `↑` / `↓`, `Page Up` / `Page Down`, `Home` / `End`.
 
 > **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data** (`⌘,` / `Ctrl+,`), or run **Export Conversation** in the Command Palette. An existing file is replaced only if you choose it with **Browse…** and confirm. (On Linux the desktop shows this dialog and asks for the confirmation. A desktop whose dialog never asks replaces the file you choose.) If another file has taken its place or it has changed since then, Shale asks again. For a typed path or the default name, if the name is taken, the export is saved as `name (2).md`. Individual named themes can also be switched from the Command Palette or **Settings → Appearance**.

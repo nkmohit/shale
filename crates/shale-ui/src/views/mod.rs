@@ -213,6 +213,16 @@ pub(crate) struct SidebarListSyncKey {
     pub(crate) renaming_folder_id: Option<FolderId>,
 }
 
+/// Tracks which artifact revision the Artifact Pane code scroll positions belong to,
+/// so switching artifacts or revisions resets the code viewer back to line 1 without
+/// disturbing scroll position during live streaming updates to the same revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ArtifactCodeScrollKey {
+    pub(crate) artifact_id: Option<String>,
+    pub(crate) message_id: Option<MessageId>,
+    pub(crate) version: usize,
+}
+
 /// What sending a composer line that may be `/command text` should do.
 enum SlashSubmission {
     /// The line names no template: send it as typed.
@@ -318,6 +328,12 @@ pub struct ShaleRootView {
     pub(crate) branch_map_scroll: UniformListScrollHandle,
     /// Leaf (and row density) the branch map was last scrolled to; see `sync_branch_map_scroll`.
     pub(crate) branch_map_scroll_anchor: Cell<Option<(MessageId, bool)>>,
+    pub(crate) artifact_code_focus: FocusHandle,
+    pub(crate) artifact_code_scroll_handle: UniformListScrollHandle,
+    /// Scroll state of the Code view for text and Markdown, whose lines wrap.
+    pub(crate) artifact_text_list_state: ListState,
+    pub(crate) artifact_code_scroll_key: ArtifactCodeScrollKey,
+    pub(crate) artifact_code_layout_cache: RefCell<artifact_pane::ArtifactCodeLayoutCache>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     pub(crate) arena_track_scroll_handle: ScrollHandle,
@@ -932,6 +948,12 @@ impl ShaleRootView {
         focus_handle.focus(window, cx);
 
         let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(240.));
+        let artifact_code_focus = cx.focus_handle().tab_stop(true);
+        let artifact_code_scroll_handle = UniformListScrollHandle::new();
+        // Wrapped rows differ in height, so the scrollbar is right only once all are measured.
+        // That happens when a file is opened or the pane width changes, not on every frame.
+        let artifact_text_list_state =
+            ListState::new(0, ListAlignment::Top, px(240.)).measure_all();
         let mut view = Self {
             state,
             on_command,
@@ -960,6 +982,11 @@ impl ShaleRootView {
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             branch_map_scroll: UniformListScrollHandle::new(),
             branch_map_scroll_anchor: Cell::new(None),
+            artifact_code_focus,
+            artifact_code_scroll_handle,
+            artifact_text_list_state,
+            artifact_code_scroll_key: ArtifactCodeScrollKey::default(),
+            artifact_code_layout_cache: RefCell::default(),
             scroller,
             arena_scroll_handles,
             arena_track_scroll_handle,
@@ -1095,6 +1122,9 @@ impl ShaleRootView {
         }
         if let Ok(mut cache) = self.tool_output_preview_cache.try_borrow_mut() {
             cache.clear();
+        }
+        if let Ok(mut cache) = self.artifact_code_layout_cache.try_borrow_mut() {
+            *cache = Default::default();
         }
         rich_blocks::clear_rich_block_caches();
         artifact_pane::clear_highlight_cache();
@@ -7046,6 +7076,18 @@ impl ShaleRootView {
     #[must_use]
     pub fn sidebar_list_state(&self) -> &ListState {
         &self.sidebar_list_state
+    }
+
+    /// Returns the virtualized Artifact Pane code-view [`UniformListScrollHandle`].
+    #[must_use]
+    pub fn artifact_code_scroll_handle(&self) -> &UniformListScrollHandle {
+        &self.artifact_code_scroll_handle
+    }
+
+    /// Returns the Artifact Pane [`ListState`] for text and Markdown sources, whose lines wrap.
+    #[must_use]
+    pub fn artifact_text_list_state(&self) -> &ListState {
+        &self.artifact_text_list_state
     }
 
     /// Returns the Sidebar `+ Folder` [`InputState`] entity.
