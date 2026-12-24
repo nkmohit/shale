@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::mcp::upsert_tool_call_record;
 use super::scheduler::BackgroundTaskKey;
 use super::stream_recovery::recover_panicked_stream;
+use super::terminal_snapshots::TerminalSnapshots;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::unsaved_replies::UnsavedReply;
 use super::*;
@@ -67,23 +68,16 @@ pub(super) struct ActiveStream {
     persisted_reasoning_len: usize,
 }
 
-/// Recently finished stream message kept briefly to overlay stale `load_tree` snapshots.
-pub(super) struct TerminalStreamSnapshot {
-    seq: u64,
-    message: Message,
-}
-
 /// Synchronized state for active conversation streams, recent terminal snapshots, and deletions.
 pub(super) struct StreamRegistry {
     pub(super) active: HashMap<ConversationId, ActiveStream>,
-    pub(super) last_terminal: HashMap<ConversationId, TerminalStreamSnapshot>,
+    pub(super) last_terminal: TerminalSnapshots,
     pub(super) deleted_conversations: HashSet<ConversationId>,
     /// How often each conversation was deleted, see [`EngineState::deletion_count`].
     deletion_counts: HashMap<ConversationId, u64>,
     /// Replies of deleted conversations whose stream did not stop in time. Their late events
     /// must not reach the conversation, not even after it was imported again.
     abandoned_replies: HashSet<MessageId>,
-    next_terminal_seq: u64,
     next_run: u64,
     /// Finished replies that could not be written to SQLite yet.
     pub(super) unsaved: HashMap<MessageId, UnsavedReply>,
@@ -99,11 +93,10 @@ impl StreamRegistry {
     pub(super) fn new() -> Self {
         Self {
             active: HashMap::new(),
-            last_terminal: HashMap::new(),
+            last_terminal: TerminalSnapshots::default(),
             deleted_conversations: HashSet::new(),
             deletion_counts: HashMap::new(),
             abandoned_replies: HashSet::new(),
-            next_terminal_seq: 0,
             next_run: 0,
             unsaved: HashMap::new(),
             unsaved_retry_running: false,
@@ -136,22 +129,6 @@ impl StreamRegistry {
             msg.status = term.message.status.clone();
         }
         self.overlay_unsaved(conversation_id, tree);
-    }
-
-    fn record_terminal(&mut self, conversation_id: ConversationId, message: Message) {
-        self.next_terminal_seq = self.next_terminal_seq.saturating_add(1);
-        let seq = self.next_terminal_seq;
-        self.last_terminal
-            .insert(conversation_id, TerminalStreamSnapshot { seq, message });
-        if self.last_terminal.len() > MAX_TERMINAL_SNAPSHOTS
-            && let Some(oldest_key) = self
-                .last_terminal
-                .iter()
-                .min_by_key(|(_, snap)| snap.seq)
-                .map(|(cid, _)| *cid)
-        {
-            self.last_terminal.remove(&oldest_key);
-        }
     }
 }
 
@@ -250,7 +227,7 @@ impl EngineState {
         self.streams
             .lock()
             .ok()
-            .map_or(0, |reg| reg.next_terminal_seq)
+            .map_or(0, |reg| reg.last_terminal.latest_seq())
     }
 
     pub(super) fn has_active_stream(&self, conversation_id: ConversationId) -> bool {
@@ -871,7 +848,8 @@ impl EngineState {
         {
             reg.active.remove(&conversation_id);
         }
-        reg.record_terminal(conversation_id, terminal_snapshot.clone());
+        reg.last_terminal
+            .record(conversation_id, terminal_snapshot.clone());
         self.emit(event);
         if reg.unsaved.contains_key(&message_id) {
             self.emit(CoreEvent::ReplySaveStateChanged {

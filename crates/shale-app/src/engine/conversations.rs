@@ -27,6 +27,7 @@ pub(super) async fn handle_select_conversation(
         return;
     }
 
+    state.mark_conversation_shown(selection.window_id, conversation_id);
     let pre_load_terminal_seq = state.current_terminal_seq();
     if let Some(tree) = state.cached_tree_clone(conversation_id) {
         let cited = cited_messages(&tree);
@@ -124,6 +125,7 @@ pub(super) async fn handle_clear_composer_draft(
 /// Returns whether the conversation was created. The window is told either way.
 pub(super) async fn handle_create_conversation(
     state: &Arc<EngineState>,
+    window_id: Option<WindowId>,
     conv: Conversation,
     request_id: Option<u64>,
 ) -> bool {
@@ -134,6 +136,7 @@ pub(super) async fn handle_create_conversation(
     match tokio::task::spawn_blocking(move || store.create_conversation(&conv_clone)).await {
         Ok(Ok(())) => {
             let tree = ConversationTree::new(conv);
+            state.mark_conversation_shown(window_id, conv_id);
             state.cache_tree_if_fresh(tree.clone(), epoch);
             state.emit(CoreEvent::ConversationCreated {
                 request_id,
@@ -692,6 +695,7 @@ fn copied_title_source(
 
 pub(super) async fn handle_fork_conversation(
     state: &Arc<EngineState>,
+    window_id: Option<WindowId>,
     conversation_id: ConversationId,
     pivot_message_id: MessageId,
     new_title: Option<String>,
@@ -756,6 +760,7 @@ pub(super) async fn handle_fork_conversation(
             if let Some(source) = source_for_cache {
                 state.cache_loaded_tree_if_fresh(source, source_stamp);
             }
+            state.mark_conversation_shown(window_id, forked_id);
             state.cache_tree_if_fresh(forked.clone(), epoch);
             state.copy_unsaved_knowledge_exclusions(conversation_id, forked_id);
             state.emit_knowledge_overrides_updated().await;

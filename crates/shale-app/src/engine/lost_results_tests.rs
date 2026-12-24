@@ -296,6 +296,30 @@ async fn quitting_saves_a_kept_reply_703() {
     assert_whole_reply(stored.get(reply_id));
 }
 
+/// The save ends between the read of the old row and the look at the kept replies.
+#[tokio::test]
+async fn a_chat_read_while_a_kept_reply_is_saved_has_the_whole_reply() {
+    let mut fixture = Fixture::new();
+    fixture.script_provider(vec![complete_reply()]).await;
+    fixture.refuse_finished_replies();
+    let conversation_id = fixture.send(false).await;
+    let reply_id = fixture.wait_for_save_state(false).await;
+    fixture.accept_finished_replies();
+
+    let state = Arc::clone(&fixture.state);
+    *fixture.state.after_tree_load_hook.lock().unwrap() = Some(Box::new(move || {
+        state
+            .save_unsaved_reply_blocking(reply_id)
+            .expect("storage works again");
+    }));
+    let tree = fixture
+        .state
+        .load_tree_blocking(conversation_id)
+        .expect("load");
+    assert_whole_reply(tree.get(reply_id));
+    assert!(fixture.state.streams.lock().unwrap().unsaved.is_empty());
+}
+
 /// Checkpoints of a continued reply only append, so the row must hold the whole first part.
 #[tokio::test]
 async fn continuing_a_kept_reply_stores_it_as_a_whole_first() {

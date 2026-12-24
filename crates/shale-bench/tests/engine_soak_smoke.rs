@@ -33,7 +33,13 @@ async fn engine_soak_keeps_registries_and_tasks_bounded() {
 
     // Capped registries must have been filled, or staying below the cap proves nothing.
     let last = report.trajectory.last().expect("final sample");
-    assert_eq!(last.registries.terminal_snapshots, MAX_TERMINAL_SNAPSHOTS);
+    // Finished replies expire after a while, so a slow run ends with fewer than its maximum.
+    let most_snapshots = report
+        .trajectory
+        .iter()
+        .map(|sample| sample.registries.terminal_snapshots)
+        .max();
+    assert_eq!(most_snapshots, Some(MAX_TERMINAL_SNAPSHOTS));
     assert_eq!(last.registries.cached_trees, MAX_CACHED_TREES);
     // Warmup writes to every pooled conversation once, two per cycle.
     assert_eq!(last.registries.tree_versions, MIN_ENGINE_SOAK_WARMUP * 2);

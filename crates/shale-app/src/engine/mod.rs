@@ -33,6 +33,7 @@ mod secret_upgrade;
 mod settings;
 mod stream_recovery;
 mod streaming;
+mod terminal_snapshots;
 mod themes;
 mod titles;
 mod tree_cache;
@@ -45,6 +46,8 @@ mod web_tools;
 
 #[cfg(test)]
 mod lost_results_tests;
+#[cfg(test)]
+mod memory_bounds_tests;
 #[cfg(test)]
 mod panic_tests;
 #[cfg(test)]
@@ -161,6 +164,14 @@ const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum number of recently finished stream snapshots retained for load-tree overlay.
 pub const MAX_TERMINAL_SNAPSHOTS: usize = 64;
 
+/// Byte budget of those snapshots. Tool output makes a single reply several MiB large.
+/// The newest snapshot is kept even if it exceeds the budget alone.
+const MAX_TERMINAL_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+/// How long a finished stream snapshot is kept. A tree read that began before the reply
+/// was saved needs it, and such a read takes far less time than this.
+const TERMINAL_SNAPSHOT_TTL: Duration = Duration::from_secs(60);
+
 /// Maximum number of conversation trees retained in the in-memory LRU cache.
 pub const MAX_CACHED_TREES: usize = 8;
 
@@ -169,6 +180,7 @@ pub const MAX_CACHED_TREES: usize = 8;
 /// Small/medium conversations retain up to [`MAX_CACHED_TREES`] entries for instant
 /// re-selection, while large multi-hundred-message or 10k-message conversations evict
 /// cold trees promptly instead of pinning tens or hundreds of MiB alongside `active_tree`.
+/// Trees that are shown or still being written stay regardless.
 const MAX_CACHED_TREE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Key in `app_settings` storing the active assistant preset id.
@@ -804,6 +816,11 @@ impl ShaleEngine {
         rt.spawn(async move {
             run_search_worker(search_state).await;
         });
+
+        // Releases finished replies once no pending tree read can need them.
+        rt.spawn(terminal_snapshots::run_terminal_snapshot_expiry(
+            Arc::clone(&state),
+        ));
 
         // Main command loop + startup bootstrap.
         let loop_state = Arc::clone(&state);

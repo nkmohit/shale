@@ -382,7 +382,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             let cid = conv.id;
             let s = Arc::clone(state);
             state.enqueue_conversation_task(cid, async move {
-                handle_create_conversation(&s, conv, request_id).await;
+                handle_create_conversation(&s, window_id, conv, request_id).await;
             });
         }
         AppCommand::StartConversation {
@@ -410,7 +410,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             state.enqueue_conversation_task(conversation_id, async move {
                 // After a failure the window gives the text back to the user, so a second try
                 // here could save a message that the user then sends again.
-                if !handle_create_conversation(&s, conv, request_id).await {
+                if !handle_create_conversation(&s, window_id, conv, request_id).await {
                     return;
                 }
                 for (folder_id, enabled) in knowledge_overrides {
@@ -545,7 +545,14 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         } => {
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
-                handle_fork_conversation(&s, conversation_id, pivot_message_id, new_title).await;
+                handle_fork_conversation(
+                    &s,
+                    window_id,
+                    conversation_id,
+                    pivot_message_id,
+                    new_title,
+                )
+                .await;
             });
         }
         AppCommand::ApproveToolCall {
@@ -1039,6 +1046,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         }
         AppCommand::WindowClosed { window_id } => {
             state.forget_window_searches(window_id);
+            state.forget_shown_conversation(selection.window_id);
         }
         AppCommand::CompactBranch {
             conversation_id,
