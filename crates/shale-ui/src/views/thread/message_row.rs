@@ -37,9 +37,11 @@ use crate::views::{
     ShaleRootView, approval_args, attachments, keyed_focus_handle, tool_images, tool_output_preview,
 };
 
-use super::find_bar::{build_in_chat_highlight_styles, render_highlighted_message_body};
+use super::find_bar::{
+    HighlightedBodyProps, build_in_chat_highlight_styles, render_highlighted_message_body,
+};
 use super::markdown::{format_tokens_per_sec, friendly_model_name, render_sparkline};
-use super::tool_cards::{render_tool_call_card, suspended_grant_note};
+use super::tool_cards::{ToolCallCardProps, render_tool_call_card, suspended_grant_note};
 use super::{estimate_thread_card_inner_width, render_ended_early_notice};
 
 /// Element id range reserved per message row for its citations.
@@ -202,7 +204,18 @@ pub(super) fn render_message_row(
         })
         .collect();
     let attachments_el = attachment_strip.map(|strip| {
-        attachments::render_attachment_strip(view, msg_id, ix, strip, &mono, p, window, cx)
+        attachments::render_attachment_strip(
+            view,
+            attachments::AttachmentStripProps {
+                message_id: msg_id,
+                row_ix: ix,
+                strip,
+                mono: &mono,
+                p,
+            },
+            window,
+            cx,
+        )
     });
     let images_block = view.update(cx, |this, cx| {
         this.render_generated_images(ImageOwner::Message(msg_id), cx)
@@ -628,33 +641,37 @@ pub(super) fn render_message_row(
                 SharedString::from(root.state.message_content_shared(msg_id, &msg.content))
             };
             crate::views::rich_blocks::render_rich_message_body(
-                msg_id,
-                ix,
-                shared_content,
-                is_assistant,
-                is_streaming,
-                reduced_motion,
-                Some(view.downgrade()),
-                prose_size_px,
-                line_height,
-                Some(available_card_width),
-                p,
+                crate::views::rich_blocks::RichMessageBodyProps {
+                    msg_id,
+                    row_ix: ix,
+                    content: shared_content,
+                    is_assistant,
+                    is_streaming,
+                    reduced_motion,
+                    workspace: Some(view.downgrade()),
+                    prose_size_px,
+                    line_height,
+                    available_width: Some(available_card_width),
+                    p,
+                },
                 cx,
             )
         } else {
             render_highlighted_message_body(
-                msg_id,
-                ix,
-                &msg.content,
-                &content_find_matches,
-                active_find_ix,
-                is_assistant,
-                is_streaming,
-                reduced_motion,
-                prose_size_px,
-                line_height,
-                Some(available_card_width),
-                p,
+                HighlightedBodyProps {
+                    msg_id,
+                    row_ix: ix,
+                    content: &msg.content,
+                    matches: &content_find_matches,
+                    active_match_ix: active_find_ix,
+                    is_assistant,
+                    is_streaming,
+                    reduced_motion,
+                    prose_size_px,
+                    line_height,
+                    available_width: Some(available_card_width),
+                    p,
+                },
                 cx,
             )
         };
@@ -1799,13 +1816,15 @@ pub(super) fn render_message_row(
     {
         tool_cards = tool_cards.child(render_tool_call_card(
             view,
-            conv_id,
-            msg_id,
-            ix,
-            tc_idx,
-            card,
-            images,
-            output_focuses[tc_idx].as_ref(),
+            ToolCallCardProps {
+                conv_id,
+                msg_id,
+                row_ix: ix,
+                tc_idx,
+                card,
+                images,
+                out_toggle_focus: output_focuses[tc_idx].as_ref(),
+            },
             cx,
         ));
     }

@@ -15,6 +15,28 @@ use crate::theme::{ShaleFocusRingExt as _, ShalePalette};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
+/// What the version menu of the artifact pane shows.
+pub(super) struct ArtifactDropdownProps<'a> {
+    pub(super) branch_artifacts: &'a [ArtifactHistory],
+    pub(super) active_id: Option<&'a str>,
+    pub(super) selector_focus: &'a FocusHandle,
+    pub(super) p: ShalePalette,
+    pub(super) mono: SharedString,
+}
+
+/// What the toolbar of the artifact pane shows.
+pub(super) struct ArtifactToolbarProps<'a> {
+    pub(super) rev: &'a ArtifactRevision,
+    pub(super) clamped_idx: usize,
+    pub(super) view_mode: ArtifactViewMode,
+    pub(super) can_diff: bool,
+    pub(super) hunk_count: usize,
+    pub(super) active_hunk_idx: usize,
+    pub(super) selected_range: Option<(usize, usize)>,
+    pub(super) p: ShalePalette,
+    pub(super) mono: SharedString,
+}
+
 impl ShaleRootView {
     pub(super) fn render_artifact_header(
         &self,
@@ -185,17 +207,20 @@ impl ShaleRootView {
         header
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_artifact_dropdown(
         &self,
-        branch_artifacts: &[ArtifactHistory],
-        active_id: Option<&str>,
-        selector_focus: &FocusHandle,
-        p: ShalePalette,
-        mono: SharedString,
+        props: ArtifactDropdownProps<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let ArtifactDropdownProps {
+            branch_artifacts,
+            active_id,
+            selector_focus,
+            p,
+            mono,
+        } = props;
+
         let mut list = v_flex()
             .id("artifact-pane-dropdown")
             .role(AccessRole::ListBox)
@@ -303,21 +328,23 @@ impl ShaleRootView {
         list
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_artifact_toolbar(
         &self,
-        _history: &ArtifactHistory,
-        rev: &ArtifactRevision,
-        clamped_idx: usize,
-        view_mode: ArtifactViewMode,
-        can_diff: bool,
-        hunk_count: usize,
-        active_hunk_idx: usize,
-        selected_range: Option<(usize, usize)>,
-        p: ShalePalette,
-        mono: SharedString,
+        props: ArtifactToolbarProps<'_>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let ArtifactToolbarProps {
+            rev,
+            clamped_idx,
+            view_mode,
+            can_diff,
+            hunk_count,
+            active_hunk_idx,
+            selected_range,
+            p,
+            mono,
+        } = props;
+
         let mut bar = v_flex()
             .w_full()
             .min_w_0()

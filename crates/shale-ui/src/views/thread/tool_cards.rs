@@ -30,19 +30,33 @@ const SHORTCUTS_OFF_NOTE: &str = "Shortcuts off: unsent draft";
 /// Room for [`SHORTCUTS_OFF_NOTE`] at its 11px text size.
 const SHORTCUTS_OFF_NOTE_MIN_WIDTH: f32 = 170.;
 
-#[allow(clippy::too_many_arguments)]
+/// One tool call and its place in the thread.
+pub(super) struct ToolCallCardProps<'a> {
+    pub(super) conv_id: ConversationId,
+    pub(super) msg_id: MessageId,
+    pub(super) row_ix: usize,
+    pub(super) tc_idx: usize,
+    pub(super) card: ToolCardData,
+    pub(super) images: ToolCardImages,
+    /// Set exactly when the call has an output.
+    pub(super) out_toggle_focus: Option<&'a FocusHandle>,
+}
+
 pub(super) fn render_tool_call_card(
     view: &Entity<ShaleRootView>,
-    conv_id: ConversationId,
-    msg_id: MessageId,
-    row_ix: usize,
-    tc_idx: usize,
-    card: ToolCardData,
-    images: ToolCardImages,
-    // Set exactly when the call has an output.
-    out_toggle_focus: Option<&FocusHandle>,
+    props: ToolCallCardProps<'_>,
     cx: &App,
 ) -> impl IntoElement {
+    let ToolCallCardProps {
+        conv_id,
+        msg_id,
+        row_ix,
+        tc_idx,
+        card,
+        images,
+        out_toggle_focus,
+    } = props;
+
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     let ui = UiFontScale::from_app(cx);

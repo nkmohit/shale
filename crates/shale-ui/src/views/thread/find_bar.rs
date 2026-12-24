@@ -308,25 +308,44 @@ pub(crate) fn find_view_markdown(block: &MarkdownBlock, markdown: &str) -> Strin
     }
 }
 
+/// A message body with matches of In-Chat Find, and how to draw it.
+pub(super) struct HighlightedBodyProps<'a> {
+    pub(super) msg_id: MessageId,
+    pub(super) row_ix: usize,
+    pub(super) content: &'a str,
+    pub(super) matches: &'a [(usize, Range<usize>)],
+    pub(super) active_match_ix: usize,
+    pub(super) is_assistant: bool,
+    pub(super) is_streaming: bool,
+    pub(super) reduced_motion: bool,
+    pub(super) prose_size_px: f32,
+    pub(super) line_height: f32,
+    pub(super) available_width: Option<f32>,
+    pub(super) p: ShalePalette,
+}
+
 /// Renders a message body with visible `StyledText::with_highlights` spans on every
 /// block containing In-Chat Find matches, while keeping non-matching blocks on the
 /// standard rich Markdown/Math/Mermaid renderer.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_highlighted_message_body(
-    msg_id: MessageId,
-    row_ix: usize,
-    content: &str,
-    matches: &[(usize, Range<usize>)],
-    active_match_ix: usize,
-    is_assistant: bool,
-    is_streaming: bool,
-    reduced_motion: bool,
-    prose_size_px: f32,
-    line_height: f32,
-    available_width: Option<f32>,
-    p: ShalePalette,
+    props: HighlightedBodyProps<'_>,
     cx: &App,
 ) -> gpui_kit::AnyElement {
+    let HighlightedBodyProps {
+        msg_id,
+        row_ix,
+        content,
+        matches,
+        active_match_ix,
+        is_assistant,
+        is_streaming,
+        reduced_motion,
+        prose_size_px,
+        line_height,
+        available_width,
+        p,
+    } = props;
+
     let mono = cx.theme().mono_font_family.clone();
     let ui = UiFontScale::from_app(cx);
     let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height, ui);
@@ -522,17 +541,19 @@ pub(super) fn render_highlighted_message_body(
                 let block_matches = slice_block_matches(matches, start, end);
                 if block_matches.is_empty() {
                     children.push(crate::views::rich_blocks::render_rich_message_body(
-                        msg_id,
-                        row_ix,
-                        SharedString::from(raw.to_owned()),
-                        is_assistant,
-                        is_streaming,
-                        reduced_motion,
-                        None,
-                        prose_size_px,
-                        line_height,
-                        available_width,
-                        p,
+                        crate::views::rich_blocks::RichMessageBodyProps {
+                            msg_id,
+                            row_ix,
+                            content: SharedString::from(raw.to_owned()),
+                            is_assistant,
+                            is_streaming,
+                            reduced_motion,
+                            workspace: None,
+                            prose_size_px,
+                            line_height,
+                            available_width,
+                            p,
+                        },
                         cx,
                     ));
                 } else {
