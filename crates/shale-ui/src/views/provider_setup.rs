@@ -248,7 +248,7 @@ fn notice_strip(
                         .min_w_0()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.warning)
+                        .text_color(p.warning_on_tint)
                         .child(message),
                 ),
         )
