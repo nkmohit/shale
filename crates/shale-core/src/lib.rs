@@ -25,6 +25,7 @@ pub mod text;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
+pub mod usage_by_day;
 
 pub use analytics::{
     CostPeriod, CostSummary, ModelCostBreakdown, SearchHit, UsageRecord, UsageSource,

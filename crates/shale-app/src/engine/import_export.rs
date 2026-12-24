@@ -3,9 +3,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use chrono::Utc;
+use shale_core::usage_by_day::{usage_csv, usage_csv_file_name};
 use shale_core::{
-    ConversationId, CoreEvent, ExportFormat, ImportSummary, McpServerConfig, McpTransport,
-    NotificationLevel,
+    ConversationId, CoreEvent, CostPeriod, ExportFormat, ImportSummary, McpServerConfig,
+    McpTransport, NotificationLevel,
 };
 use shale_providers::{
     ExternalConfigImport, MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config,
@@ -17,6 +19,7 @@ use shale_store::{
     write_private_file_atomic, write_private_file_unique,
 };
 
+use super::costs::{local_day_of, local_offset_at};
 use super::mcp::prune_saved_always_allow_for_server;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
@@ -649,5 +652,57 @@ pub(super) fn dispatch_export_artifact(
             filename = %filename,
             "deduplicated in-flight ExportArtifact request"
         );
+    }
+}
+
+/// Writes the daily usage of `period` as CSV. The file lists where the money went, so it is
+/// written with owner-only permissions like every other export.
+pub(super) fn dispatch_export_usage_csv(state: &Arc<EngineState>, period: CostPeriod) {
+    let s = Arc::clone(state);
+    let export_dir_override = state.config.export_dir_override.clone();
+    let task_key = super::scheduler::BackgroundTaskKey::ExportUsageCsv(period);
+    if !state.try_spawn_background_task(task_key, move |_cancel| async move {
+        let store = Arc::clone(&s.store);
+        let res = tokio::task::spawn_blocking(move || {
+            let now = Utc::now();
+            let rows = store.daily_usage(period.since(now), local_offset_at)?;
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            let name = usage_csv_file_name(period, local_day_of(now));
+            let target = default_export_dir(export_dir_override.as_deref()).join(name);
+            let written =
+                write_generated_file(&target, "shale-usage", usage_csv(&rows).as_bytes())?;
+            Ok::<_, shale_store::StoreError>(Some((target, written)))
+        })
+        .await;
+        match res {
+            Ok(Ok(Some((requested, written)))) => s.notify(
+                NotificationLevel::Success,
+                "Usage Exported",
+                format!(
+                    "Saved usage to {}{}",
+                    written.display(),
+                    kept_existing_note(&requested, &written)
+                ),
+            ),
+            Ok(Ok(None)) => s.notify(
+                NotificationLevel::Info,
+                "No Usage to Export",
+                "There is no recorded usage in this period.",
+            ),
+            Ok(Err(err)) => s.notify(
+                NotificationLevel::Error,
+                "Usage Export Failed",
+                format!("Could not save the CSV file: {err}"),
+            ),
+            Err(err) => s.notify(
+                NotificationLevel::Error,
+                "Usage Export Failed",
+                format!("The export task failed: {err}"),
+            ),
+        }
+    }) {
+        tracing::debug!(?period, "deduplicated in-flight ExportUsageCsv request");
     }
 }

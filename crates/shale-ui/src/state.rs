@@ -11,6 +11,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
+use shale_core::usage_by_day::{UsageByDay, UsageChart, UsageTotals};
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -1894,6 +1895,12 @@ pub struct ShaleUiState {
     pub cost_summaries: HashMap<CostPeriod, CostSummary>,
     pub monthly_cost_summary: CostSummary,
     pub cost_period: CostPeriod,
+    /// Spend over time per period, made once per update so that drawing it is cheap.
+    pub usage_charts: HashMap<CostPeriod, Arc<UsageChart>>,
+    /// Whether the chart's figures are also listed as text.
+    pub usage_table_open: bool,
+    /// Providers whose model rows are hidden in the Usage & Cost table.
+    pub collapsed_usage_providers: HashSet<ProviderKind>,
     pub monthly_budget_usd: f64,
     pub budget_warning_pct: f64,
     /// Seconds a chat request may wait for response headers before it fails.
@@ -2059,6 +2066,9 @@ impl Default for ShaleUiState {
             cost_summaries: HashMap::new(),
             monthly_cost_summary: CostSummary::default(),
             cost_period: CostPeriod::Last30Days,
+            usage_charts: HashMap::new(),
+            usage_table_open: false,
+            collapsed_usage_providers: HashSet::new(),
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
             response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
@@ -3686,6 +3696,11 @@ impl ShaleUiState {
                 if let Some(monthly) = monthly_summary {
                     self.monthly_cost_summary = monthly.clone();
                     self.cost_summaries.insert(CostPeriod::ThisMonth, monthly);
+                    if period != CostPeriod::ThisMonth {
+                        // Its days are not part of this update and would disagree with the
+                        // new total. Selecting the period asks for them again.
+                        self.usage_charts.remove(&CostPeriod::ThisMonth);
+                    }
                 } else if period == CostPeriod::ThisMonth {
                     self.monthly_cost_summary = summary.clone();
                 }
@@ -3693,6 +3708,9 @@ impl ShaleUiState {
                 if period == self.cost_period {
                     self.cost_summary = summary;
                 }
+            }
+            CoreEvent::UsageByDayUpdated { period, usage } => {
+                self.usage_charts.insert(period, Arc::new(usage.chart()));
             }
             CoreEvent::ThemesImported { themes } => {
                 for theme in themes {
@@ -6337,6 +6355,31 @@ pub fn format_message_timestamp_local(ts: DateTime<Utc>) -> String {
     format_message_timestamp_in(ts, &Local)
 }
 
+/// Spreads the demo spend over the last 30 days, so the chart adds up to the demo total.
+fn demo_usage_by_day(summary: &CostSummary) -> UsageByDay {
+    const DAYS: u64 = 30;
+    let today = Utc::now().date_naive();
+    let mut by_day = UsageByDay::from_rows(&[], Some(today - Duration::days(29)), today);
+    for model in &summary.by_model {
+        let count = model.request_count;
+        let usage = TokenUsage {
+            input_tokens: model.usage.input_tokens / count,
+            output_tokens: model.usage.output_tokens / count,
+            ..TokenUsage::default()
+        };
+        for request in 0..count {
+            // Squares spread unevenly over the days, as real usage does.
+            let days_ago = (request * request + count) % DAYS;
+            by_day.add(
+                today - Duration::days(days_ago as i64),
+                model.provider_kind,
+                &UsageTotals::of_requests(1, usage, Some(model.cost_usd / count as f64)),
+            );
+        }
+    }
+    by_day
+}
+
 /// Builds a rich, realistic showcase state for demo previews and offscreen visual tests.
 ///
 /// Includes 12 threads (2 pinned, `"Shale / Rust"` folder), an active branched thread
@@ -6790,6 +6833,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             cost_usd: 0.0,
         },
     ]);
+    let usage_chart = demo_usage_by_day(&cost_summary).chart();
 
     // MCP Servers & Tools
     let mcp_servers = vec![
@@ -6988,6 +7032,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         arena_session,
         quick_ask,
         monthly_cost_summary: cost_summary.clone(),
+        usage_charts: HashMap::from([(CostPeriod::Last30Days, Arc::new(usage_chart))]),
         cost_summaries: HashMap::from([(CostPeriod::Last30Days, cost_summary.clone())]),
         cost_summary,
         search_query: "virtualized".into(),

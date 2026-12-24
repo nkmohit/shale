@@ -23,6 +23,7 @@ use crate::provider::{
 };
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
+use crate::usage_by_day::UsageByDay;
 
 /// Supported conversation export file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -696,6 +697,9 @@ pub enum AppCommand {
     ///
     /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
+    /// Exports usage per day, provider, and model for `period` to a CSV file in the default
+    /// export folder. Never replaces an existing file.
+    ExportUsageCsv { period: CostPeriod },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
     /// Auto-detects and imports any supported 8-format chat archive.
@@ -996,6 +1000,12 @@ pub enum CoreEvent {
         /// meter so it stays independent of the Settings period chip.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         monthly_summary: Option<CostSummary>,
+    },
+    /// Usage per local calendar day and provider for `period`. Follows the
+    /// [`CoreEvent::CostSummaryUpdated`] that was made from the same ledger entries.
+    UsageByDayUpdated {
+        period: CostPeriod,
+        usage: UsageByDay,
     },
     /// Successfully parsed Zed themes ready to apply in the UI.
     ThemesImported { themes: Vec<ShaleThemeTokens> },

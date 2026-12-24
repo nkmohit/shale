@@ -210,6 +210,7 @@ pub(super) enum BackgroundTaskKey {
     ImportAuto,
     ExportConversation(ConversationId),
     ExportArtifact(u64),
+    ExportUsageCsv(CostPeriod),
     RefreshModels {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,

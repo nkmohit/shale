@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, TimeZone as _, Utc};
+use shale_core::usage_by_day::{UsageByDay, UsageTotals};
 use shale_core::{
     CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderId, ProviderKind,
     SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord, estimate_cost_for_model_at,
@@ -36,6 +37,20 @@ impl Default for BudgetAlertState {
 pub(super) struct CostSummaryCache {
     as_of: DateTime<Utc>,
     pub(super) summaries: HashMap<CostPeriod, CostSummary>,
+    /// Daily usage of the period shown in Settings, made from the same rows as its summary.
+    by_day: (CostPeriod, UsageByDay),
+}
+
+/// UTC offset of the user's time zone at `instant`.
+pub(super) fn local_offset_at(instant: DateTime<Utc>) -> FixedOffset {
+    Local.offset_from_utc_datetime(&instant.naive_utc())
+}
+
+/// Calendar day on which `instant` falls for the user.
+pub(super) fn local_day_of(instant: DateTime<Utc>) -> NaiveDate {
+    instant
+        .with_timezone(&local_offset_at(instant))
+        .date_naive()
 }
 
 impl CostSummaryCache {
@@ -192,7 +207,11 @@ impl EngineState {
             if cancel_flag.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let summary = store.compute_cost_summary_for_period(period, now)?;
+            // The summary is the sum of the daily rows, so the totals and the chart always agree.
+            let since = period.since(now);
+            let rows = store.daily_usage(since, local_offset_at)?;
+            let summary = CostSummary::from_daily_rows(&rows);
+            let by_day = UsageByDay::from_rows(&rows, since.map(local_day_of), local_day_of(now));
             if cancel_flag.load(Ordering::Acquire) {
                 return Ok(None);
             }
@@ -201,7 +220,7 @@ impl EngineState {
             } else {
                 store.compute_cost_summary_for_period(CostPeriod::ThisMonth, now)?
             };
-            Ok::<_, shale_store::StoreError>(Some((summary, monthly_summary)))
+            Ok::<_, shale_store::StoreError>(Some((summary, monthly_summary, by_day)))
         })
         .await;
 
@@ -211,7 +230,7 @@ impl EngineState {
             return;
         }
         match res {
-            Ok(Ok(Some((summary, monthly_summary)))) => {
+            Ok(Ok(Some((summary, monthly_summary, by_day)))) => {
                 if let Ok(mut guard) = self.cost_cache.lock() {
                     let mut summaries = HashMap::new();
                     summaries.insert(CostPeriod::ThisMonth, monthly_summary.clone());
@@ -219,6 +238,7 @@ impl EngineState {
                     *guard = Some(CostSummaryCache {
                         as_of: now,
                         summaries,
+                        by_day: (period, by_day.clone()),
                     });
                 }
                 let superseded = self
@@ -232,6 +252,10 @@ impl EngineState {
                         period,
                         summary,
                         monthly_summary: Some(monthly_summary),
+                    });
+                    self.emit(CoreEvent::UsageByDayUpdated {
+                        period,
+                        usage: by_day,
                     });
                     self.evaluate_monthly_spend_guardrail(monthly_spend);
                 }
@@ -359,18 +383,37 @@ impl EngineState {
                     summary.add_entry(provider_kind, model_id, usage, resolved_cost);
                 }
             }
+            // While another period is still being computed, its own refresh delivers its days.
+            let (day_period, by_day) = &mut cache.by_day;
+            if day_period
+                .since(as_of)
+                .is_none_or(|start| requested_at >= start)
+            {
+                by_day.add(
+                    local_day_of(requested_at),
+                    provider_kind,
+                    &UsageTotals::of_requests(1, usage, resolved_cost),
+                );
+            }
+            let by_day = (*day_period == active_period).then(|| by_day.clone());
             let summary = cache.summaries.get(&active_period)?.clone();
             let monthly_summary = cache.summaries.get(&CostPeriod::ThisMonth)?.clone();
-            Some((summary, monthly_summary))
+            Some((summary, monthly_summary, by_day))
         });
 
-        if let Some((summary, monthly_summary)) = cached_event {
+        if let Some((summary, monthly_summary, by_day)) = cached_event {
             let monthly_spend = monthly_summary.total_cost_usd;
             self.emit(CoreEvent::CostSummaryUpdated {
                 period: active_period,
                 summary,
                 monthly_summary: Some(monthly_summary),
             });
+            if let Some(usage) = by_day {
+                self.emit(CoreEvent::UsageByDayUpdated {
+                    period: active_period,
+                    usage,
+                });
+            }
             self.evaluate_monthly_spend_guardrail(monthly_spend);
         } else {
             self.emit_cost_summary_for_period(active_period).await;

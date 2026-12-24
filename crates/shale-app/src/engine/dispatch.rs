@@ -17,8 +17,8 @@ use super::conversations::{
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
-    dispatch_export_artifact, handle_export_conversation, handle_import_auto,
-    handle_import_chatgpt, handle_import_external_config,
+    dispatch_export_artifact, dispatch_export_usage_csv, handle_export_conversation,
+    handle_import_auto, handle_import_chatgpt, handle_import_external_config,
 };
 use super::knowledge::{
     handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
@@ -453,6 +453,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);
         }
+        AppCommand::ExportUsageCsv { period } => dispatch_export_usage_csv(state, period),
         AppCommand::ImportChatGpt { source_path } => {
             let s = Arc::clone(state);
             if !state.try_spawn_background_task(

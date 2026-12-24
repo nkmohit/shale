@@ -13,6 +13,7 @@ use gpui_kit::{
     Styled as _, TextSystem, Window, div, font, hsla, prelude::*, px, rgb, rgba,
 };
 use serde_json::json;
+use shale_core::usage_by_day::CostKnowledge;
 use shale_core::{
     CoreResult, ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance,
     builtin_community_themes, contrasting_accent_foreground, import_zed_theme_json,
@@ -1393,6 +1394,17 @@ pub fn format_usd(cost: f64) -> String {
         format!("${cost:.4}")
     } else {
         format!("${cost:.2}")
+    }
+}
+
+/// Formats a sum of request costs. Requests without a known price never look free: the result is
+/// `Unknown` if none has a price, and `≥ $4.82` if some have none.
+#[must_use]
+pub fn format_cost(cost_usd: f64, request_count: u64, unpriced_requests: u64) -> String {
+    match CostKnowledge::of(request_count, unpriced_requests) {
+        CostKnowledge::Known => format_usd(cost_usd),
+        CostKnowledge::AtLeast => format!("≥ {}", format_usd(cost_usd)),
+        CostKnowledge::Unknown => "Unknown".into(),
     }
 }
 

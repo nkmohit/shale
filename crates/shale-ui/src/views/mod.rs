@@ -15,6 +15,7 @@ pub mod thread;
 pub mod titlebar;
 mod toast;
 pub mod tool_output_preview;
+mod usage_chart;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};

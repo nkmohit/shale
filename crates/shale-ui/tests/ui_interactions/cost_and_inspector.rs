@@ -379,3 +379,116 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
     })
     .unwrap();
 }
+
+/// Issue #657: days, provider subtotals, unknown cost, the text form, and the CSV button.
+#[gpui_kit::test]
+fn usage_by_day_shows_chart_table_subtotals_and_unknown_cost(cx: &mut TestAppContext) {
+    use shale_core::usage_by_day::{DailyUsageRow, UsageByDay, UsageTotals};
+
+    let row = |date: &str, provider_kind, model_id: &str, cost_usd| DailyUsageRow {
+        date: date.parse().unwrap(),
+        provider_kind,
+        model_id: model_id.into(),
+        totals: UsageTotals::of_requests(
+            2,
+            TokenUsage {
+                input_tokens: 500,
+                ..TokenUsage::default()
+            },
+            cost_usd,
+        ),
+    };
+    let rows = [
+        row("2026-12-22", ProviderKind::OpenAi, "gpt-5.4", Some(2.5)),
+        row("2026-12-23", ProviderKind::Anthropic, "unlisted", None),
+        row("2026-12-24", ProviderKind::OpenAi, "gpt-4o", Some(1.0)),
+    ];
+    let usage = UsageByDay::from_rows(&rows, None, "2026-12-24".parse().unwrap());
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::UsageCost;
+    state.apply_core_event(CoreEvent::CostSummaryUpdated {
+        period: CostPeriod::Last30Days,
+        summary: CostSummary::from_daily_rows(&rows),
+        monthly_summary: None,
+    });
+    state.apply_core_event(CoreEvent::UsageByDayUpdated {
+        period: CostPeriod::Last30Days,
+        usage: usage.clone(),
+    });
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        macro_rules! label {
+            ($id:expr) => {
+                window.find($id).label().expect($id).to_owned()
+            };
+        }
+        let total = label!("cost-total-value");
+        assert!(total.contains("≥ $3.50"), "{total}");
+        // Four of the six requests have a price.
+        assert!(label!("cost-avg-value").contains("$0.88"));
+        let chart = label!("usage-chart");
+        assert!(chart.contains("at least $3.50"), "{chart}");
+        assert!(chart.contains("Highest: Tue, Dec 22, 2026"), "{chart}");
+        assert!(window.try_find("usage-unknown-cost-note").is_some());
+
+        let openai = label!("usage-provider-OpenAI");
+        assert!(openai.contains("$3.50, 4 requests, 2 models"), "{openai}");
+        let anthropic = label!("usage-provider-Anthropic");
+        assert!(anthropic.contains("Unknown"), "{anthropic}");
+
+        assert!(window.try_find("usage-table").is_none());
+        window.click("usage-table-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            label!("usage-row-2026-12-23"),
+            "Wed, Dec 23, 2026: unknown cost, 2 requests, 500 tokens. Anthropic unknown cost."
+        );
+        window.click("usage-export-csv", cx);
+        window.click("usage-table-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("usage-table").is_none());
+
+        // Provider rows hide and show their models.
+        assert!(window.try_find("usage-model-OpenAI-gpt-4o").is_some());
+        view.update(cx, |v, cx| {
+            v.state_mut()
+                .collapsed_usage_providers
+                .insert(ProviderKind::OpenAi);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("usage-model-OpenAI-gpt-4o").is_none());
+        assert!(window.try_find("usage-model-Anthropic-unlisted").is_some());
+
+        // An update of the month without its days drops the old chart of the month.
+        view.update(cx, |v, cx| {
+            for event in [
+                CoreEvent::UsageByDayUpdated {
+                    period: CostPeriod::ThisMonth,
+                    usage: usage.clone(),
+                },
+                CoreEvent::CostSummaryUpdated {
+                    period: CostPeriod::Last30Days,
+                    summary: CostSummary::from_daily_rows(&rows),
+                    monthly_summary: Some(CostSummary::default()),
+                },
+            ] {
+                v.apply_core_event(event, window, cx);
+            }
+            let charts = &v.state().usage_charts;
+            assert!(!charts.contains_key(&CostPeriod::ThisMonth));
+            assert!(charts.contains_key(&CostPeriod::Last30Days));
+        });
+    })
+    .unwrap();
+
+    assert!(commands.lock().unwrap().iter().any(|command| matches!(
+        command,
+        AppCommand::ExportUsageCsv {
+            period: CostPeriod::Last30Days
+        }
+    )));
+}
