@@ -51,6 +51,7 @@ mod html_export;
 mod images;
 mod layout_and_chrome;
 mod lazy_settings_inputs;
+mod library;
 mod local_models;
 mod mcp_context;
 mod menus;

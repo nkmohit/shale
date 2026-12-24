@@ -67,6 +67,10 @@ pub enum StoreError {
         report: Box<ImportReport>,
     },
 
+    /// The user stopped a library export or import before anything was written or changed.
+    #[error("stopped")]
+    Stopped,
+
     /// A JSON export would be larger than the importer accepts.
     #[error(
         "the JSON export would be {bytes} bytes, but Shale can import at most {limit} bytes; \

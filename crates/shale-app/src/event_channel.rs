@@ -154,6 +154,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::EditRejected { .. }
         | CoreEvent::ConversationSelectionNotSaved { .. }
         | CoreEvent::FolderSaveFinished { .. }
+        | CoreEvent::LibraryTransferUpdated { .. }
         | CoreEvent::MessageAttachmentAdded { .. }
         | CoreEvent::ArenaPromptReturned { .. }
         | CoreEvent::ArenaLeavesDevice { .. }

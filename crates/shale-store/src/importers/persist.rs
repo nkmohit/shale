@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use rusqlite::OptionalExtension;
-use shale_core::{ConversationId, ConversationTree, Message, MessageId, MessageStatus};
+use shale_core::{
+    Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus,
+};
 
 use crate::embedded_document::conversation_warning;
 use crate::error::StoreResult;
@@ -22,14 +24,35 @@ use super::types::{ImportReport, ImportSourceFormat};
 /// What happened to entries that were not simply added, counted so that the user gets
 /// one line for each kind instead of one for each entry.
 #[derive(Default)]
-pub(super) struct PersistNotes {
-    already_stored: u64,
+pub(crate) struct PersistNotes {
+    pub(crate) already_stored: u64,
     cancelled: u64,
     differing: u64,
+    /// Where to put the messages of a chat for a caller that writes them itself, in
+    /// several short transactions. Each one comes after its parent.
+    pub(crate) unwritten: Option<Vec<Message>>,
+    /// Where a stored chat goes once all of `unwritten` is there.
+    pub(crate) merged_position: Option<MergedPosition>,
+}
+
+/// The place a stored chat takes after messages were added to it.
+pub(crate) struct MergedPosition {
+    conversation: Conversation,
+    /// Every message of the file with its parent, sorted by time, under the stored ids.
+    messages: Vec<(Option<MessageId>, MessageId)>,
+    /// Those that were stored before.
+    stored: HashSet<MessageId>,
+}
+
+impl MergedPosition {
+    pub(crate) fn apply(&self, tx: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+        advance_conversation_tx(tx, &self.conversation)?;
+        extend_active_branch_tx(tx, self.conversation.id, &self.messages, &self.stored)
+    }
 }
 
 impl PersistNotes {
-    pub(super) fn add_to(&self, report: &mut ImportReport) {
+    pub(crate) fn add_to(&self, report: &mut ImportReport) {
         let counted = |count: u64, one: &str, many: &str| {
             format!("{count} {}", if count == 1 { one } else { many })
         };
@@ -71,7 +94,7 @@ pub(super) fn shortened(text: &str) -> String {
     short
 }
 
-pub(super) fn persist_tree_tx(
+pub(crate) fn persist_tree_tx(
     tx: &rusqlite::Transaction<'_>,
     format: ImportSourceFormat,
     mut tree: ConversationTree,
@@ -167,13 +190,11 @@ pub(super) fn persist_tree_tx(
     messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
 
     insert_conversation_tx(tx, &conv)?;
-    for msg in &messages {
-        // The file may come from another person or computer, or hold spend that
-        // this ledger kept when the chat was deleted, so it never adds spend.
-        // Exports written by older versions contain local paths and secret URLs.
-        insert_message_without_spend_tx(tx, &redact_private_details(msg))?;
+    write_messages(tx, &messages, notes)?;
+    // They refer to the messages, and a caller that writes those itself has none.
+    if notes.unwritten.is_none() {
+        insert_branch_choices_tx(tx, &tree)?;
     }
-    insert_branch_choices_tx(tx, &tree)?;
 
     for warning in warnings {
         report.push_warning(conversation_warning(format.display_name(), &conv, &warning));
@@ -201,6 +222,45 @@ fn cancel_in_progress_messages(tree: &mut ConversationTree) -> HashSet<MessageId
         }
     }
     in_progress
+}
+
+/// Saves `messages`, which are sorted by time, or leaves that to the caller.
+///
+/// The file may come from another person or computer, or hold spend that the ledger kept
+/// when the chat was deleted, so it never adds spend. Exports written by older versions
+/// contain local paths and secret URLs.
+fn write_messages(
+    tx: &rusqlite::Transaction<'_>,
+    messages: &[&Message],
+    notes: &mut PersistNotes,
+) -> StoreResult<()> {
+    let Some(unwritten) = &mut notes.unwritten else {
+        for msg in messages {
+            insert_message_without_spend_tx(tx, &redact_private_details(msg))?;
+        }
+        return Ok(());
+    };
+    // With a wrong clock, a reply can be older than the message it answers. The database
+    // accepts that only within one transaction.
+    let ids: HashSet<MessageId> = messages.iter().map(|m| m.id).collect();
+    let mut waiting: HashMap<MessageId, Vec<&Message>> = HashMap::new();
+    let mut written: HashSet<MessageId> = HashSet::with_capacity(messages.len());
+    for msg in messages {
+        if let Some(parent) = msg.parent_id
+            && ids.contains(&parent)
+            && !written.contains(&parent)
+        {
+            waiting.entry(parent).or_default().push(msg);
+            continue;
+        }
+        let mut ready = vec![*msg];
+        while let Some(msg) = ready.pop() {
+            unwritten.push(redact_private_details(msg).into_owned());
+            written.insert(msg.id);
+            ready.extend(waiting.remove(&msg.id).into_iter().flatten().rev());
+        }
+    }
+    Ok(())
 }
 
 /// Adds the messages of a Shale export that its already stored conversation lacks.
@@ -306,13 +366,23 @@ fn merge_new_messages_tx(
     new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     let new_messages: Vec<&Message> = new_messages.iter().collect();
     keep_branch_choices_before_insert_tx(tx, new_messages.iter().copied())?;
-    for msg in &new_messages {
-        // As for a new conversation: an import never adds spend, and older exports hold
-        // local paths and secret URLs.
-        insert_message_without_spend_tx(tx, &redact_private_details(msg))?;
+    write_messages(tx, &new_messages, notes)?;
+    // All messages, because an import that was cut off can have stored the first ones already.
+    let mut messages: Vec<&Message> = tree.all_messages().collect();
+    messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let position = MergedPosition {
+        conversation: conv.clone(),
+        messages: messages
+            .iter()
+            .map(|m| (m.parent_id.map(stored_id), stored_id(m.id)))
+            .collect(),
+        stored: stored.values().copied().collect(),
+    };
+    if notes.unwritten.is_none() {
+        position.apply(tx)?;
+    } else {
+        notes.merged_position = Some(position);
     }
-    advance_conversation_tx(tx, &conv)?;
-    extend_active_branch_tx(tx, conv.id, &new_messages)?;
 
     report.messages_merged += new_messages.len() as u64;
     notes.differing += differing;

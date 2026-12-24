@@ -218,6 +218,47 @@ fn validate_and_strip_mcp_http_url(raw: &str) -> StoreResult<(String, Option<Str
     }
 }
 
+/// Splits the value of a variable or header into what is stored in its place and what
+/// goes to the secret store. The marker of a missing value is no secret and stays.
+fn split_secret_value(value: &str) -> (String, String) {
+    if value == REDACTED_PLACEHOLDER {
+        (REDACTED_PLACEHOLDER.to_owned(), String::new())
+    } else {
+        (String::new(), value.to_owned())
+    }
+}
+
+/// Marks the values that are still missing in `previous` and that `next` does not enter,
+/// so that saving a server for another reason does not make it look complete.
+///
+/// `entered` tells whether the secret store gets a value for an account.
+fn keep_missing_markers(
+    server_id: &str,
+    previous: &McpTransport,
+    next: &mut McpTransport,
+    entered: impl Fn(&str) -> bool,
+) {
+    let (previous, next, account): (_, _, fn(&str, &str) -> String) = match (previous, next) {
+        (McpTransport::Stdio { env: previous, .. }, McpTransport::Stdio { env: next, .. }) => {
+            (previous, next, mcp_env_account)
+        }
+        (
+            McpTransport::Http {
+                headers: previous, ..
+            },
+            McpTransport::Http { headers: next, .. },
+        ) => (previous, next, mcp_header_account),
+        _ => return,
+    };
+    for (name, value) in next {
+        if previous.get(name).map(String::as_str) == Some(REDACTED_PLACEHOLDER)
+            && !entered(&scoped_account(account(server_id, name), value))
+        {
+            *value = REDACTED_PLACEHOLDER.to_owned();
+        }
+    }
+}
+
 /// Splits a URL into the part before its query and the query, if it has one.
 fn split_query(url: &str) -> (&str, Option<&str>) {
     match url.split_once('?') {
@@ -374,8 +415,9 @@ fn strip_transport(
             let args = strip_args(server_id, args, previous_args, persistent, &mut out)?;
             let mut blanked = BTreeMap::new();
             for (k, v) in env {
-                out.secrets.push((mcp_env_account(server_id, k), v.clone()));
-                blanked.insert(k.clone(), String::new());
+                let (stored, secret) = split_secret_value(v);
+                out.secrets.push((mcp_env_account(server_id, k), secret));
+                blanked.insert(k.clone(), stored);
             }
             McpTransport::Stdio {
                 command: command.clone(),
@@ -417,9 +459,14 @@ fn strip_transport(
                     .as_ref()
                     .and_then(|(_, headers)| headers.get(k))
                     .map(String::as_str);
-                let text = row_text(v, stored);
+                let (missing, value) = split_secret_value(v);
+                let text = if missing.is_empty() {
+                    row_text(&value, stored)
+                } else {
+                    missing
+                };
                 let account = scoped_account(mcp_header_account(server_id, k), &text);
-                out.secrets.push((account, v.clone()));
+                out.secrets.push((account, value));
                 blanked.insert(k.clone(), text);
             }
             let query = query_secret.map(|value| {
@@ -799,6 +846,9 @@ impl Store {
     /// an empty value, a URL keeps its `[REDACTED]` markers, and an argument keeps
     /// its placeholder, which `shale-mcp` refuses to connect with. Passing the
     /// config back to [`Self::upsert_mcp_server`] leaves that secret alone.
+    ///
+    /// The value of an env or header key is `[REDACTED]` if a library file named the key
+    /// and nobody has entered a value yet.
     pub fn list_mcp_servers(&self) -> StoreResult<Vec<McpServerConfig>> {
         let rows = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -863,10 +913,17 @@ impl Store {
                 .map(|s| s.expose().to_owned())
                 .unwrap_or_default())
         };
+        // Leaves the marker of a value that was never entered.
+        let fill = |value: &mut String, account: String| -> StoreResult<()> {
+            if value != REDACTED_PLACEHOLDER {
+                *value = fetch(account)?;
+            }
+            Ok(())
+        };
         match &mut transport {
             McpTransport::Stdio { args, env, .. } => {
                 for (k, v) in env.iter_mut() {
-                    *v = fetch(mcp_env_account(&id, k))?;
+                    fill(v, mcp_env_account(&id, k))?;
                 }
                 for (index, arg) in args.iter_mut().enumerate() {
                     if let Some(credential) = marker_id(arg) {
@@ -881,7 +938,8 @@ impl Store {
             }
             McpTransport::Http { url, headers } => {
                 for (k, v) in headers.iter_mut() {
-                    *v = fetch(scoped_account(mcp_header_account(&id, k), v))?;
+                    let account = scoped_account(mcp_header_account(&id, k), v);
+                    fill(v, account)?;
                 }
                 let (stored_base, stored_query) = split_query(url);
                 let mut base = stored_base.to_owned();
@@ -1109,7 +1167,7 @@ impl Store {
             // Without a previous row, as for every import, a placeholder is an
             // error: it must not resolve to a credential of another server.
             let StrippedTransport {
-                transport,
+                mut transport,
                 secrets,
                 moved,
             } = strip_transport(
@@ -1118,6 +1176,13 @@ impl Store {
                 previous,
                 self.secrets().is_persistent(),
             )?;
+            if let Some(previous) = previous {
+                keep_missing_markers(&server.id, previous, &mut transport, |account| {
+                    secrets
+                        .iter()
+                        .any(|(entered, value)| entered == account && !value.is_empty())
+                });
+            }
             let previous_accounts =
                 previous.map_or_else(Vec::new, |t| transport_accounts(&server.id, t));
             let mut ops = Vec::with_capacity(secrets.len() + previous_accounts.len());

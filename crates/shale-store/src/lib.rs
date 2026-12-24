@@ -21,6 +21,7 @@ pub mod import_chatgpt;
 pub mod importers;
 pub mod integrity;
 pub mod knowledge;
+mod library;
 pub mod maintenance;
 pub mod migrations;
 pub mod pdf;
@@ -74,6 +75,10 @@ pub use knowledge::{
     encode_semantic_vector, extract_pdf_text, format_cited_context, format_external_prompt,
     format_external_resource, normalize_f32_vector, preview_knowledge_folder, quantize_embedding,
     read_pdf_text, resolve_knowledge_root,
+};
+pub use library::{
+    LIBRARY_FORMAT, LIBRARY_VERSION, LibraryExportOutcome, LibraryImportOutcome,
+    LibraryImportPreview,
 };
 pub use maintenance::{CompactionOutcome, MaintenanceReport, RemainingData, StorageMaintenance};
 pub use relocate::{

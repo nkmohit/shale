@@ -449,4 +449,6 @@ fn huge_imported_token_counts_do_not_break_cost_summaries() {
         assert_eq!(summary.total_usage.output_tokens, 14);
         assert!(summary.total_cost_usd.is_finite());
     }
+    let reply = store.get_message(second_reply).unwrap();
+    assert_eq!(reply.usage.unwrap().output_tokens, 7);
 }

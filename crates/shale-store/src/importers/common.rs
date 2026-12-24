@@ -99,8 +99,8 @@ pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> StoreResult<()
         .map_err(StoreError::Import)
 }
 
-/// Scans raw JSON without allocating. Returns the amount of structure that counts towards
-/// `max_structure`, or the reason if the JSON exceeds `limits`.
+/// Scans raw JSON without allocating and returns the weight of its structure, or the
+/// reason if it exceeds `limits`.
 pub(super) fn check_json_limits(bytes: &[u8], limits: &JsonLimits) -> Result<usize, String> {
     let max_depth = limits.max_depth;
     let mut in_string = false;

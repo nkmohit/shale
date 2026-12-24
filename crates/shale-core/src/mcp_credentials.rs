@@ -254,13 +254,19 @@ pub fn credentials_kept_for_other_server(
     }
 }
 
-/// Names whose value is left blank in `next`, which keeps the saved one.
+/// Names whose value is left blank in `next`, which keeps the saved one. A value that nobody
+/// has entered yet is not saved.
 fn blank_saved_names(
     saved: &BTreeMap<String, String>,
     next: &BTreeMap<String, String>,
 ) -> Vec<String> {
     next.iter()
-        .filter(|(name, value)| value.is_empty() && saved.contains_key(*name))
+        .filter(|(name, value)| {
+            value.is_empty()
+                && saved
+                    .get(*name)
+                    .is_some_and(|saved| saved != REDACTED_PLACEHOLDER)
+        })
         .map(|(name, _)| name.clone())
         .collect()
 }

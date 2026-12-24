@@ -23,6 +23,7 @@ mod html_export;
 mod inspector;
 mod knowledge;
 mod lazy_inputs;
+mod library;
 mod local_models;
 mod mcp_context;
 pub(crate) mod model_markdown;
@@ -67,7 +68,7 @@ use gpui_kit::{
     Styled as _, Subscription, Task, UniformListScrollHandle, WeakFocusHandle, Window, canvas, div,
     point, prelude::*, px,
 };
-use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
+use shale_core::mcp::{REDACTED_PLACEHOLDER, parse_scoped_tool_key, scoped_tool_key};
 use shale_core::mcp_credentials::{
     credentials_kept_for_other_server, first_unresolved_arg, is_other_server,
     renumber_arg_placeholders, url_path_is_masked, without_saved_query,
@@ -449,6 +450,7 @@ pub struct ShaleRootView {
     /// They are asked one by one, because GPUI's own prompt, used where the system has none,
     /// drops the previous question when another one opens.
     export_questions: std::collections::VecDeque<ExportQuestion>,
+    library_panel: library::LibraryPanel,
     pub(crate) editing_preset_id: Option<PresetId>,
     pub(crate) preset_editor_inputs: Option<PresetEditorInputs>,
     pub(crate) preset_editor_hotkey_slot: Option<u8>,
@@ -1156,6 +1158,7 @@ impl ShaleRootView {
             last_export_click: None,
             last_save_request: 0,
             export_questions: std::collections::VecDeque::new(),
+            library_panel: library::LibraryPanel::default(),
             editing_preset_id: None,
             preset_editor_inputs: None,
             preset_editor_hotkey_slot: None,
@@ -1427,6 +1430,12 @@ impl ShaleRootView {
                 if self.export_questions.len() == 1 {
                     self.ask_before_replacing_export(window, cx);
                 }
+            }
+            return;
+        }
+        if let CoreEvent::LibraryTransferUpdated { window_id, update } = event {
+            if window_id == self.state.window_id {
+                self.apply_library_update(*update, cx);
             }
             return;
         }
@@ -2982,7 +2991,11 @@ impl ShaleRootView {
             // The store keeps a secret by the name that is in the form when saving.
             let key = row.key_input.read(cx).value().trim().to_owned();
             let renamed = row.saved_key.as_ref().is_some_and(|saved| *saved != key);
-            let blank = if !renamed && saved_secrets.is_some_and(|saved| saved.contains_key(&key)) {
+            // A server from a library file names secrets that nobody has entered yet.
+            let is_saved = saved_secrets
+                .and_then(|saved| saved.get(&key))
+                .is_some_and(|value| value != REDACTED_PLACEHOLDER);
+            let blank = if !renamed && is_saved {
                 McpBlankValue::KeepsSaved
             } else if row.saved_key.is_some() {
                 McpBlankValue::NotCarriedOver
@@ -4213,6 +4226,7 @@ impl ShaleRootView {
                 };
             }
         }
+        self.sync_mcp_secret_value_placeholders(window, cx);
         cx.notify();
     }
 
@@ -6438,7 +6452,7 @@ impl ShaleRootView {
                 pricing,
             };
             let conversation_id =
-                self.emit_promotion(prompt, source, Some(answer), unsent_draft.clone());
+                self.emit_promotion(prompt, source, Some(answer), unsent_draft.clone(), false);
             self.promoting_quick_ask = Some((conversation_id, kept));
             if let Some(text) = unsent_draft {
                 self.keep_quick_ask_draft(conversation_id, None, text);
@@ -6510,7 +6524,8 @@ impl ShaleRootView {
             latency: quick_ask.latency,
             pricing: quick_ask.pricing,
         });
-        self.standalone_save = Some(self.emit_promotion(prompt, source, answer, unsent_draft));
+        self.standalone_save =
+            Some(self.emit_promotion(prompt, source, answer, unsent_draft, false));
         cx.notify();
     }
 
@@ -6526,6 +6541,7 @@ impl ShaleRootView {
         usage: Option<shale_core::TokenUsage>,
         latency: Option<shale_core::ResponseLatency>,
         pricing: Option<shale_core::ReplyPricing>,
+        is_from_outside: bool,
     ) -> ConversationId {
         let answer = PromotedAnswer {
             text: response,
@@ -6534,7 +6550,7 @@ impl ShaleRootView {
             latency,
             pricing,
         };
-        self.emit_promotion(prompt, source, Some(answer), None)
+        self.emit_promotion(prompt, source, Some(answer), None, is_from_outside)
     }
 
     /// Emits the promotion itself. Without an `answer` the engine asks the prompt.
@@ -6544,8 +6560,14 @@ impl ShaleRootView {
         source: AnswerSource,
         answer: Option<PromotedAnswer>,
         unsent_draft: Option<String>,
+        is_from_outside: bool,
     ) -> ConversationId {
-        let conversation_id = ConversationId::new();
+        // The ID is what marks the text of a chat as imported.
+        let conversation_id = if is_from_outside {
+            ConversationId::new_foreign()
+        } else {
+            ConversationId::new()
+        };
         if !self.state.standalone_quick_ask {
             self.discard_dictation_when_leaving_chat(Some(conversation_id));
             self.state.highlighted_message_id = None;
@@ -9039,7 +9061,8 @@ impl ShaleRootView {
             let response = col.content.clone();
             let col = col.clone();
             let source = self.state.arena_answer_source(&col);
-            self.emit_promote_to_chat(prompt, response, source, None, None, None);
+            let is_imported = session_id.is_foreign();
+            self.emit_promote_to_chat(prompt, response, source, None, None, None, is_imported);
             self.set_mode(AppMode::Chat, window, cx);
             return;
         };

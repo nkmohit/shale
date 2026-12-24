@@ -786,6 +786,18 @@ impl McpManager {
             .collect()
     }
 
+    /// The name of a server and why it cannot be started, if parts of it are missing.
+    #[must_use]
+    pub fn missing_parts_reason(&self, server_id: &str) -> Option<(String, String)> {
+        let servers = self.inner.servers();
+        // Not through `servers()`, which also replaces a query that is known.
+        let config = &servers.iter().find(|s| s.config.id == server_id)?.config;
+        Some((
+            config.name.clone(),
+            config.transport.missing_parts_reason()?,
+        ))
+    }
+
     /// Returns `true` if this server is registered with exactly this definition,
     /// credentials included. Lets callers skip a disruptive [`Self::upsert_server`]
     /// without reading credentials back out of the manager.

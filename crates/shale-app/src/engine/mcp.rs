@@ -1239,6 +1239,17 @@ pub(super) async fn handle_set_mcp_server_enabled(
     server_id: String,
     enabled: bool,
 ) {
+    // A server from a library file can lack arguments, a part of its address or values.
+    if enabled && let Some((name, reason)) = state.mcp.missing_parts_reason(&server_id) {
+        // The window shows the server as turned on already.
+        state.emit_mcp_snapshot();
+        state.notify(
+            NotificationLevel::Warning,
+            "MCP Server Not Complete",
+            format!("\"{name}\" was not turned on. {reason}"),
+        );
+        return;
+    }
     let store = Arc::clone(&state.store);
     let sid = server_id.clone();
     match tokio::task::spawn_blocking(move || store.set_mcp_server_enabled(&sid, enabled)).await {

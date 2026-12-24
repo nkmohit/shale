@@ -230,6 +230,8 @@ pub(super) enum BackgroundTaskKey {
     ImportAuto,
     ExportConversation(ConversationId),
     CountHtmlExportRedactions(ConversationId, HtmlExportOptions),
+    /// Export, preview and import of the library, which exclude each other.
+    LibraryTransfer,
     ExportArtifact(u64),
     SaveImage(shale_core::AttachmentId),
     /// Keyed by run as well: a stopped run may still be winding down when the next one starts.
@@ -451,6 +453,16 @@ impl EngineState {
         self.active_background_task_count
             .store(reg.tasks.len(), Ordering::SeqCst);
         true
+    }
+
+    /// Asks a running task to stop, and keeps its key taken until it has ended. The task itself
+    /// decides when that is possible.
+    pub(super) fn stop_background_task(&self, key: BackgroundTaskKey) {
+        if let Ok(reg) = self.background_tasks.lock()
+            && let Some(task) = reg.tasks.get(&key)
+        {
+            task.cancel.cancel();
+        }
     }
 
     /// Cancels the task running under `key` and frees the key right away, so that a new task can

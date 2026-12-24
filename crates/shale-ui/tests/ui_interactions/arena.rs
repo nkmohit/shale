@@ -1749,3 +1749,31 @@ fn arena_column_stopped_by_safety_filter_shows_notice_and_is_not_a_candidate(
     })
     .unwrap();
 }
+
+/// The ID of the new chat is what marks its text as imported.
+#[gpui_kit::test]
+fn a_chat_from_an_imported_arena_run_counts_as_imported(cx: &mut TestAppContext) {
+    for is_imported in [false, true] {
+        let mut state = demo_showcase_state();
+        let session = state.arena_session.as_mut().unwrap();
+        session.context = None;
+        if is_imported {
+            session.id = session.id.to_foreign();
+        }
+        let (handle, view, commands) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.set_mode(AppMode::Arena, window, cx));
+            window.render_frame(cx);
+            window.click("arena-continue-chat-0", cx);
+        })
+        .unwrap();
+        let commands = commands.lock().unwrap();
+        let id = commands.iter().find_map(|command| match command {
+            AppCommand::PromoteQuickAsk {
+                conversation_id, ..
+            } => *conversation_id,
+            _ => None,
+        });
+        assert_eq!(id.unwrap().is_foreign(), is_imported);
+    }
+}
