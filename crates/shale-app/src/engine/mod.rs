@@ -22,6 +22,7 @@ mod image_metadata;
 mod images;
 mod import_export;
 mod knowledge;
+mod local_models;
 mod local_runtime;
 mod mcp;
 mod mcp_context;
@@ -866,6 +867,7 @@ struct EngineState {
     /// The same for the last `WebSearchKeysUpdated`.
     session_only_web_search_keys_shown: AtomicBool,
     http_client_pool: Arc<HttpClientPool>,
+    local_model_pulls: Mutex<local_models::LocalModelPulls>,
     saved_always_allow: Mutex<SavedAlwaysAllow>,
     /// What the user withdrew `Always allow` from, either one tool key or the id of
     /// an edited or deleted server, with the number of withdrawals whose turn on
@@ -1029,6 +1031,7 @@ impl ShaleEngine {
             session_only_keys_shown: AtomicBool::new(false),
             session_only_web_search_keys_shown: AtomicBool::new(false),
             http_client_pool: Arc::new(HttpClientPool::new()),
+            local_model_pulls: Mutex::default(),
             saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
             pending_always_allow_revocations: Mutex::new(HashMap::new()),
             image_sizes: Mutex::new(HashMap::new()),

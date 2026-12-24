@@ -140,9 +140,10 @@ impl LoadedModel {
 /// (`gpt-oss:120b-cloud`, `glm-5:cloud`).
 #[must_use]
 pub fn is_ollama_cloud_model(model_id: &str) -> bool {
-    model_id
-        .rsplit_once(':')
-        .is_some_and(|(_, tag)| tag == "cloud" || tag.ends_with("-cloud"))
+    model_id.rsplit_once(':').is_some_and(|(_, tag)| {
+        let tag = tag.to_ascii_lowercase();
+        tag == "cloud" || tag.ends_with("-cloud")
+    })
 }
 
 /// Whether `base_url` is Ollama's hosted service.
@@ -256,6 +257,7 @@ mod tests {
         for (base_url, model) in [
             (own, "gpt-oss:120b-cloud"),
             (own, "glm-5:cloud"),
+            (own, "gpt-oss:Cloud"),
             ("https://ollama.com", "gpt-oss:120b"),
             ("https://api.ollama.com/v1", "gpt-oss:120b"),
         ] {

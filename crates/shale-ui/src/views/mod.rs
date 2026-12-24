@@ -21,6 +21,7 @@ mod html_export;
 mod inspector;
 mod knowledge;
 mod lazy_inputs;
+mod local_models;
 mod mcp_context;
 pub(crate) mod model_markdown;
 pub mod overlays;
@@ -1347,7 +1348,7 @@ impl ShaleRootView {
         let draft_context = self.before_core_event(&event, window, cx);
         let mut effect = self.state.apply_core_event(event);
         if was_confirming_delete && self.state.pending_delete.is_none() {
-            // The thread is gone, and with it the focused dialog and the button that opened it.
+            // The item is gone, and with it the focused dialog and the button that opened it.
             // Without a rendered focus target the workspace shortcuts would stop working.
             self.delete_confirm_previous_focus = None;
             self.focus_handle.focus(window, cx);
