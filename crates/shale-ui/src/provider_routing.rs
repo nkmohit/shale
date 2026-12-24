@@ -6,11 +6,38 @@
 //! [`ProviderId::UNRESOLVED`], which is refused everywhere until the user decides.
 
 use shale_core::{
-    AssistantPreset, EndpointClass, PresetInstance, ProviderChoiceError, ProviderConfig,
-    ProviderId, ProviderKind, only_card_of_kind,
+    AppPreferences, AssistantPreset, EndpointClass, PresetInstance, ProviderChoiceError,
+    ProviderConfig, ProviderId, ProviderKind, only_card_of_kind,
 };
 
 use crate::state::ShaleUiState;
+
+/// Every way in which the selection of a window can get a provider card.
+///
+/// An ID that was set once and names no card any more, because the card was removed or never
+/// decided, must not lead to another card on its own. Only an action that shows the user the
+/// provider may do that. All writes go through [`ShaleUiState::fill_in_card`], and
+/// `every_way_to_fill_in_a_card_respects_a_removed_provider` has to say for each variant what
+/// happens after a removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardSource {
+    /// The saved selection was loaded. It is checked right afterwards.
+    StoredPreferences,
+    /// The user picked a model.
+    PickedModel,
+    /// The user applied a preset.
+    AppliedPreset,
+    /// The user selected the provider in the editor of the active preset, or applied the preset
+    /// before the stored providers had arrived.
+    AnsweredInPreset,
+    /// The server that the user picked a model from now has a card at the saved address.
+    ScannedServer,
+    /// The ID names an existing card that does not fit what the user is shown, or none was ever
+    /// saved. Earlier versions did both.
+    MismatchedId,
+    /// The card is gone, but another one of Ollama or LM Studio at a local address fits.
+    LocalRuntime,
+}
 
 /// Returns whether a preset that names only the kind may use `config`. A preset for a local
 /// kind promises that prompts stay on this computer or the local network.
@@ -119,19 +146,72 @@ impl ShaleUiState {
             }
     }
 
-    /// Stores the provider that a preset just chose.
-    pub(crate) fn set_chosen_provider_id(&mut self, provider_id: Option<ProviderId>) {
+    /// The one place that gives the selection a card.
+    pub(crate) fn fill_in_card(&mut self, provider_id: Option<ProviderId>, source: CardSource) {
         self.active_provider_id = provider_id;
-        self.active_provider_id_is_exact = true;
-        self.active_model_was_picked = false;
-        self.active_provider_id_was_repaired = false;
+        match source {
+            CardSource::StoredPreferences => self.active_provider_id_was_repaired = false,
+            CardSource::PickedModel | CardSource::ScannedServer | CardSource::AppliedPreset => {
+                self.active_provider_id_is_exact = true;
+                self.active_model_was_picked = source != CardSource::AppliedPreset;
+                self.active_provider_id_was_repaired = false;
+                self.preset_with_open_answer = None;
+            }
+            CardSource::AnsweredInPreset | CardSource::MismatchedId | CardSource::LocalRuntime => {
+                self.active_provider_id_was_repaired = true;
+            }
+        }
+    }
+
+    /// Stores the provider that `preset` just chose, where `kind` is its default provider.
+    pub(crate) fn set_provider_of_applied_preset(
+        &mut self,
+        preset: &AssistantPreset,
+        kind: ProviderKind,
+    ) {
+        let provider_id = self.instance_for_preset(preset, kind);
+        self.fill_in_card(Some(provider_id), CardSource::AppliedPreset);
+        if !self.providers_loaded {
+            self.preset_with_open_answer = Some(preset.id);
+        }
+    }
+
+    /// Restores the provider of a saved selection. Call this before the rest of the selection
+    /// is replaced.
+    pub(crate) fn restore_provider_id(&mut self, preferences: &AppPreferences) {
+        // The engine also sends back what this window has just saved.
+        let is_unchanged = preferences.active_provider_id == self.active_provider_id
+            && preferences.active_provider == self.active_provider
+            && preferences.active_model_id == self.active_model_id
+            && !preferences.active_model_was_picked;
+        if !is_unchanged {
+            self.preset_with_open_answer = None;
+        }
+        self.active_provider_id_is_exact = preferences.active_provider_id_is_exact;
+        self.active_model_was_picked = preferences.active_model_was_picked;
+        self.fill_in_card(
+            preferences.active_provider_id,
+            CardSource::StoredPreferences,
+        );
+    }
+
+    /// Notes that the user selected another provider for the active preset, which answers the
+    /// question for an undecided selection. Call this before `edited` replaces the preset.
+    pub(crate) fn note_edited_preset(&mut self, edited: &AssistantPreset) {
+        let is_answer = self.active_preset().is_some_and(|previous| {
+            previous.id == edited.id
+                && edited.default_instance.is_some()
+                && edited.default_instance != previous.default_instance
+        });
+        if is_answer {
+            self.preset_with_open_answer = Some(edited.id);
+        }
     }
 
     /// Stores the provider of a model that the user just picked by hand. It counts more than
     /// what the active preset recorded, also after a restart.
     pub(crate) fn set_picked_provider_id(&mut self, provider_id: Option<ProviderId>) {
-        self.set_chosen_provider_id(provider_id);
-        self.active_model_was_picked = true;
+        self.fill_in_card(provider_id, CardSource::PickedModel);
     }
 
     /// Drops what was derived from the active preset before another one, applied in a
@@ -210,12 +290,15 @@ impl ShaleUiState {
     /// Runs whenever preferences, providers or presets arrive, in any order, and decides
     /// once providers and presets are both known. It covers selections saved by versions
     /// that kept the previous instance after a preset switch, instances that were removed,
-    /// and instances whose address changed since the preset was applied. It also completes
-    /// an undecided selection of a preset once a fitting provider exists. A model that the user
-    /// picked by hand is never moved to another provider.
+    /// and instances whose address changed since the preset was applied.
+    ///
+    /// An ID that names no card stays undecided until the user acts, even if only one provider
+    /// is left: that one can be hosted while the removed one ran on this computer. The one
+    /// exception is a preset for Ollama or LM Studio with a fitting card at a local address.
+    /// A model that the user picked by hand is never moved to another provider.
     ///
     /// Returns `true` when the preferences must be saved so that a restart does not trust
-    /// the ID of an earlier version again.
+    /// the ID of an earlier version again, or does not repeat an answered question.
     #[must_use]
     pub(crate) fn repair_active_provider_id(&mut self) -> bool {
         if !self.providers_loaded || !self.presets_loaded {
@@ -227,28 +310,53 @@ impl ShaleUiState {
         let is_doubtful = is_from_older_version
             && !has_recorded_preset
             && self.ambiguous_unrecorded_preset().is_some();
-        let is_missing = self
+        let names_no_card = self
             .active_provider_id
             .is_some_and(|id| !self.providers.iter().any(|c| c.id == id));
-        let repaired = match preset {
-            _ if is_doubtful => Some(ProviderId::UNRESOLVED),
-            Some(preset) if !self.active_id_fits(preset) => {
-                Some(self.instance_for_preset(preset, self.active_provider))
-            }
-            // Chosen by hand and then removed: nothing may take over without a word.
-            None if is_missing => Some(ProviderId::UNRESOLVED),
-            _ => None,
+        let is_answered = self.active_preset_id.is_some()
+            && self.preset_with_open_answer == self.active_preset_id;
+        let kind = self.active_provider;
+        let repaired = if is_doubtful {
+            Some((ProviderId::UNRESOLVED, CardSource::MismatchedId))
+        } else if names_no_card {
+            Some(match preset {
+                Some(preset) if is_answered => (
+                    self.instance_for_preset(preset, kind),
+                    CardSource::AnsweredInPreset,
+                ),
+                Some(preset) if kind.is_local() => {
+                    let id = self.instance_for_preset(preset, kind);
+                    let is_local = self
+                        .providers
+                        .iter()
+                        .any(|c| c.id == id && c.endpoint_class() == EndpointClass::Local);
+                    let id = if is_local { id } else { ProviderId::UNRESOLVED };
+                    (id, CardSource::LocalRuntime)
+                }
+                _ => (ProviderId::UNRESOLVED, CardSource::MismatchedId),
+            })
+        } else {
+            preset
+                .filter(|p| !self.active_id_fits(p))
+                .map(|p| (self.instance_for_preset(p, kind), CardSource::MismatchedId))
         };
+        if is_answered {
+            self.preset_with_open_answer = None;
+        }
         // Before the stored preferences arrive, this is not yet what an earlier version saved.
         if self.preferences_hydrated {
             self.active_provider_id_is_exact = true;
         }
-        let Some(provider_id) = repaired else {
+        let Some((provider_id, source)) = repaired else {
             return false;
         };
-        self.active_provider_id = Some(provider_id);
-        self.active_provider_id_was_repaired = true;
-        self.preferences_hydrated && is_from_older_version && provider_id == ProviderId::UNRESOLVED
+        self.fill_in_card(Some(provider_id), source);
+        let must_be_saved = if provider_id == ProviderId::UNRESOLVED {
+            is_from_older_version
+        } else {
+            source == CardSource::AnsweredInPreset
+        };
+        self.preferences_hydrated && must_be_saved
     }
 
     /// [`Self::undecided_provider_message`] for Quick Ask. A model picked there has nothing to
@@ -299,6 +407,20 @@ impl ShaleUiState {
                 self.active_model_id
             ));
         };
+        // The preset could be used, so what is missing is the provider it was used with.
+        let usable = self.instance_for_preset(preset, kind);
+        if let Some(card) = self.providers.iter().find(|c| c.id == usable) {
+            let place = match card.endpoint_class() {
+                EndpointClass::Local => "on this computer or your local network",
+                EndpointClass::Hosted => "a hosted service",
+            };
+            return Some(format!(
+                "Nothing was sent. The {name} provider in use was removed or changed, and Shale \
+                 does not switch to another one on its own. Choose a model from the model picker, \
+                 or apply the preset \"{}\" again to use {} ({place}).",
+                preset.name, card.display_name
+            ));
+        }
         let subject = format!("The preset \"{}\"", preset.name);
         let choose_in_preset = "In Settings → Presets, choose Edit, select the provider and save. \
                                 Or choose a model from the model picker.";
@@ -1060,5 +1182,279 @@ mod tests {
         assert_eq!(state.quick_ask.provider, ProviderKind::OpenAi);
         load(&mut state, &openai);
         assert_eq!(state.quick_ask.provider_id, Some(claude.id));
+    }
+
+    /// The built-in OpenAI provider and a server on this computer imported as "OpenAI".
+    fn hosted_and_local_openai() -> (ProviderConfig, ProviderConfig) {
+        (
+            ProviderConfig::for_kind(ProviderKind::OpenAi),
+            provider(ProviderKind::OpenAi, "http://localhost:9000/v1"),
+        )
+    }
+
+    /// A preset of a built-in kind, saved before presets recorded their provider.
+    fn unrecorded_preset_of(kind: ProviderKind) -> AssistantPreset {
+        AssistantPreset {
+            id: shale_core::PresetId::new(),
+            default_provider: Some(kind),
+            ..unrecorded_preset()
+        }
+    }
+
+    fn update_preset(state: &mut ShaleUiState, preset: &AssistantPreset) -> bool {
+        let effect = state.apply_core_event(CoreEvent::PresetsUpdated {
+            presets: vec![preset.clone()],
+            active_preset_id: Some(preset.id),
+        });
+        effect.persist_preferences
+    }
+
+    /// Checks that a removed provider is not replaced by `left`, now or after a restart, until
+    /// the user applies the preset again.
+    fn assert_asks_after_removal(
+        state: &mut ShaleUiState,
+        preset: &AssistantPreset,
+        left: &ProviderConfig,
+    ) {
+        for _ in 0..2 {
+            load_providers(state, &[left]);
+            assert_nothing_is_sent(state);
+        }
+        let mut reopened = reopen(state, preset, &[left]);
+        for state in [state, &mut reopened] {
+            assert_nothing_is_sent(state);
+            let message = state
+                .undecided_provider_message(state.active_provider_id)
+                .expect("refused");
+            assert!(message.contains("in use was removed"), "{message}");
+            assert!(message.contains("apply the preset"), "{message}");
+            assert!(message.contains("a hosted service"), "{message}");
+            assert!(!message.contains("Set one up"), "{message}");
+
+            state.apply_preset(preset);
+            assert_eq!(state.active_request_provider_id(), Ok(Some(left.id)));
+        }
+    }
+
+    #[test]
+    fn shipped_preset_kept_on_a_removed_local_server_asks() {
+        let (hosted, local) = hosted_and_local_openai();
+        let preset = builtin_presets()
+            .into_iter()
+            .find(|p| p.default_provider == Some(ProviderKind::OpenAi))
+            .expect("shipped OpenAI preset");
+        let mut state = state_with(&[&hosted, &local]);
+        state.presets = vec![preset.clone()];
+        select(&mut state, &local, "qwen");
+        state.apply_preset(&preset);
+        assert_eq!(state.active_request_provider_id(), Ok(Some(local.id)));
+
+        // Removed, and the app was closed before anything else was saved.
+        assert_nothing_is_sent(&reopen(&state, &preset, &[&hosted]));
+        assert_asks_after_removal(&mut state, &preset, &hosted);
+    }
+
+    #[test]
+    fn older_preset_whose_provider_was_removed_before_the_update_asks() {
+        let (hosted, local) = hosted_and_local_openai();
+        let preset = unrecorded_preset_of(ProviderKind::OpenAi);
+        // The row of the earlier version, and then the one that this version saved.
+        for (saved_id, is_exact) in [(local.id, false), (ProviderId::UNRESOLVED, true)] {
+            assert_eq!(
+                restart(Some(saved_id), is_exact, &preset, &[&hosted]),
+                Some(ProviderId::UNRESOLVED)
+            );
+        }
+        let mut state = state_with(&[&hosted]);
+        update_preset(&mut state, &preset);
+        let effect = state.apply_core_event(CoreEvent::PreferencesLoaded {
+            preferences: AppPreferences {
+                active_provider: ProviderKind::OpenAi,
+                active_provider_id: Some(local.id),
+                active_model_id: "qwen".into(),
+                ..AppPreferences::default()
+            },
+        });
+        assert!(effect.persist_preferences);
+        assert_asks_after_removal(&mut state, &preset, &hosted);
+    }
+
+    #[test]
+    fn removing_one_of_two_providers_does_not_answer_the_question() {
+        let (hosted, local) = hosted_and_local_openai();
+        let preset = unrecorded_preset_of(ProviderKind::OpenAi);
+        let mut state = state_with(&[&hosted, &local]);
+        state.presets = vec![preset.clone()];
+        select(&mut state, &local, "qwen");
+        state.apply_preset(&preset);
+        assert_nothing_is_sent(&state);
+        assert_nothing_is_sent(&reopen(&state, &preset, &[&hosted]));
+        assert_asks_after_removal(&mut state, &preset, &hosted);
+    }
+
+    /// The provider of a preset was removed and a hosted one is left. Each way to fill in a card
+    /// has a row here. The `match` makes a new [`CardSource`] fail to compile until it has one.
+    #[test]
+    fn every_way_to_fill_in_a_card_respects_a_removed_provider() {
+        let (hosted, local) = hosted_and_local_openai();
+        let claude = ProviderConfig::for_kind(ProviderKind::Anthropic);
+        let hosted_ollama = provider(ProviderKind::Ollama, "https://ollama.example.com");
+        let other_ollama = provider(ProviderKind::Ollama, "http://192.168.1.20:11434");
+        let preset = unrecorded_preset_of(ProviderKind::OpenAi);
+        let answered = AssistantPreset {
+            default_instance: Some(PresetInstance::of(&hosted)),
+            ..preset.clone()
+        };
+        let removed_ollama = |preset: &AssistantPreset, left: &[&ProviderConfig]| {
+            let mut state = state_with(&[&ProviderConfig::for_kind(ProviderKind::Ollama)]);
+            state.presets = vec![preset.clone()];
+            state.apply_preset(preset);
+            assert!(state.active_request_provider_id().is_ok());
+            load_providers(&mut state, left);
+            state
+        };
+        for source in [
+            CardSource::StoredPreferences,
+            CardSource::PickedModel,
+            CardSource::AppliedPreset,
+            CardSource::AnsweredInPreset,
+            CardSource::ScannedServer,
+            CardSource::MismatchedId,
+            CardSource::LocalRuntime,
+        ] {
+            let mut state = state_with(&[&hosted, &local, &claude]);
+            state.presets = vec![preset.clone()];
+            state.preferences_hydrated = true;
+            select(&mut state, &local, "qwen");
+            state.active_model_was_picked = false;
+            update_preset(&mut state, &preset);
+            assert_eq!(state.active_request_provider_id(), Ok(Some(local.id)));
+            let mut left = vec![&hosted, &claude];
+            load_providers(&mut state, &left);
+            assert_nothing_is_sent(&state);
+
+            // What the path does, and the only card it may lead to.
+            let mut active_preset = preset.clone();
+            let expected = match source {
+                CardSource::StoredPreferences => {
+                    let preferences = state.to_preferences();
+                    let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+                    None
+                }
+                CardSource::PickedModel => {
+                    select(&mut state, &hosted, "qwen");
+                    Some(hosted.id)
+                }
+                CardSource::AppliedPreset => {
+                    state.apply_preset(&preset);
+                    Some(hosted.id)
+                }
+                CardSource::AnsweredInPreset => {
+                    active_preset = answered.clone();
+                    // The answer has to be saved, or a restart would ask again.
+                    assert!(update_preset(&mut state, &answered));
+                    Some(hosted.id)
+                }
+                CardSource::ScannedServer => {
+                    // Only a card at the address of the server fits, and there is none.
+                    state.active_scanned_url = Some("http://localhost:9000/v1".into());
+                    load_providers(&mut state, &left);
+                    None
+                }
+                CardSource::MismatchedId => {
+                    assert!(!update_preset(&mut state, &preset));
+                    None
+                }
+                CardSource::LocalRuntime => {
+                    left = vec![&hosted_ollama];
+                    active_preset = unrecorded_preset_of(ProviderKind::Ollama);
+                    for preset in [&local_private(), &active_preset] {
+                        assert_nothing_is_sent(&removed_ollama(preset, &[&hosted_ollama]));
+                        let moved = removed_ollama(preset, &[&other_ollama]);
+                        for state in [&moved, &reopen(&moved, preset, &[&other_ollama])] {
+                            let id = state.active_request_provider_id();
+                            assert_eq!(id, Ok(Some(other_ollama.id)));
+                        }
+                    }
+                    state = removed_ollama(&active_preset, &left);
+                    None
+                }
+            };
+            for state in [&state, &reopen(&state, &active_preset, &left)] {
+                match expected {
+                    Some(id) => {
+                        assert_eq!(
+                            state.active_request_provider_id(),
+                            Ok(Some(id)),
+                            "{source:?}"
+                        );
+                    }
+                    None => assert_nothing_is_sent(state),
+                }
+            }
+        }
+    }
+
+    /// Keeps the table above complete: a write elsewhere would not show up in [`CardSource`].
+    #[test]
+    fn only_this_file_writes_the_active_provider() {
+        let sources = [
+            include_str!("state.rs"),
+            include_str!("provider_choice.rs"),
+            include_str!("views/mod.rs"),
+            include_str!("views/settings.rs"),
+            include_str!("views/overlays.rs"),
+            include_str!("views/quick_ask.rs"),
+        ];
+        for source in sources {
+            let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+            assert!(!code.contains("active_provider_id = "));
+        }
+        let own = include_str!("provider_routing.rs");
+        let code = own.split("#[cfg(test)]").next().unwrap_or_default();
+        // `fill_in_card`, and the reset to `UNRESOLVED` before another preset takes over.
+        assert_eq!(code.matches("self.active_provider_id = ").count(), 2);
+    }
+
+    #[test]
+    fn preset_edited_earlier_is_no_answer_to_a_later_removal() {
+        let (hosted, local) = hosted_and_local_openai();
+        let on_local = AssistantPreset {
+            id: shale_core::PresetId::new(),
+            ..preset_saved_on(&local)
+        };
+        let on_hosted = AssistantPreset {
+            default_instance: Some(PresetInstance::of(&hosted)),
+            ..on_local.clone()
+        };
+        let mut state = state_with(&[&hosted, &local]);
+        state.presets = vec![on_local.clone()];
+        state.apply_preset(&on_local);
+        // The chat stays on the local server when its preset is moved to the hosted one.
+        update_preset(&mut state, &on_hosted);
+        assert_eq!(state.active_request_provider_id(), Ok(Some(local.id)));
+        assert_asks_after_removal(&mut state, &on_hosted, &hosted);
+    }
+
+    #[test]
+    fn preset_applied_before_the_providers_arrive_is_completed() {
+        let (hosted, local) = hosted_and_local_openai();
+        let recorded = AssistantPreset {
+            id: shale_core::PresetId::new(),
+            ..preset_saved_on(&local)
+        };
+        let mut state = ShaleUiState::default();
+        state.presets = vec![recorded.clone()];
+        state.presets_loaded = true;
+        state.apply_preset(&recorded);
+        // The engine sends back what the window saved.
+        let preferences = state.to_preferences();
+        let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+        load_providers(&mut state, &[&hosted, &local]);
+        assert_eq!(state.active_request_provider_id(), Ok(Some(local.id)));
+
+        // The answer is used up. It does not cover a removal later on.
+        load_providers(&mut state, &[&hosted]);
+        assert_nothing_is_sent(&state);
     }
 }

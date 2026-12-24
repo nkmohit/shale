@@ -380,3 +380,64 @@ fn preset_editor_offers_each_provider_when_a_built_in_kind_has_two(cx: &mut Test
         [PresetInstance::of(&gateway), PresetInstance::of(&claude)]
     );
 }
+
+/// The provider of the active preset was removed. Selecting another one in the editor answers the
+/// question, while the last one left never takes over by itself.
+#[gpui_kit::test]
+fn editing_the_active_preset_answers_the_question_after_a_removal(cx: &mut TestAppContext) {
+    let hosted = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    let local = ProviderConfig {
+        base_url: "http://localhost:9000/v1".into(),
+        ..ProviderConfig::for_kind(ProviderKind::OpenAi)
+    };
+    let preset = AssistantPreset {
+        id: shale_core::PresetId::new(),
+        default_provider: Some(local.kind),
+        default_instance: Some(PresetInstance::of(&local)),
+        default_model: Some("qwen".into()),
+        ..shale_core::builtin_presets().remove(0)
+    };
+    let providers = |providers: Vec<ProviderConfig>| CoreEvent::ProvidersUpdated {
+        providers,
+        configured_keys: Vec::new(),
+        configured_provider_ids: Vec::new(),
+    };
+    let presets = |preset: &AssistantPreset| CoreEvent::PresetsUpdated {
+        presets: vec![preset.clone()],
+        active_preset_id: Some(preset.id),
+    };
+    let mut state = demo_showcase_state();
+    let _ = state.apply_core_event(providers(vec![hosted.clone(), local]));
+    let _ = state.apply_core_event(presets(&preset));
+    state.apply_preset(&preset);
+    let _ = state.apply_core_event(providers(vec![hosted.clone()]));
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Presets;
+    assert!(state.active_request_provider_id().is_err());
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for button in [
+            "settings-edit-preset-0".to_owned(),
+            format!("settings-preset-provider-{}", hosted.kind.display_name()),
+            "settings-save-preset-btn".to_owned(),
+        ] {
+            let button = gpui_kit::SharedString::from(button);
+            scroll_settings_until_visible(window, button.clone(), cx);
+            window.click(button, cx);
+            window.render_frame(cx);
+        }
+        let saved = commands.lock().unwrap().iter().find_map(|c| match c {
+            AppCommand::SavePreset { preset } => Some(preset.clone()),
+            _ => None,
+        });
+        let saved = saved.expect("saved preset");
+        view.update(cx, |v, cx| v.apply_core_event(presets(&saved), window, cx));
+        assert_eq!(
+            view.read(cx).state().active_request_provider_id(),
+            Ok(Some(hosted.id))
+        );
+    })
+    .unwrap();
+}

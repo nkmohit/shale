@@ -2524,6 +2524,7 @@ impl ShaleRootView {
             hotkey_slot: self.preset_editor_hotkey_slot,
         };
 
+        self.state.note_edited_preset(&preset);
         if let Some(existing) = self.state.presets.iter_mut().find(|p| p.id == preset_id) {
             *existing = preset.clone();
         } else {

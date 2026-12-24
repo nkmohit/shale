@@ -1920,6 +1920,9 @@ pub struct ShaleUiState {
     /// `true` while `active_provider_id` was filled in by `repair_active_provider_id`
     /// and not by the user, a preset or the stored preferences.
     pub(crate) active_provider_id_was_repaired: bool,
+    /// The preset with which the user has just named a provider, until
+    /// `repair_active_provider_id` can use that answer.
+    pub(crate) preset_with_open_answer: Option<PresetId>,
     /// Address of the scanned server behind a selection without a card, see
     /// [`AppPreferences::active_scanned_url`].
     pub active_scanned_url: Option<String>,
@@ -2110,6 +2113,7 @@ impl Default for ShaleUiState {
             active_provider_id_is_exact: false,
             active_model_was_picked: false,
             active_provider_id_was_repaired: false,
+            preset_with_open_answer: None,
             active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
@@ -2946,7 +2950,7 @@ impl ShaleUiState {
             self.active_scanned_url = None;
         }
         if let Some(provider) = preset.default_provider {
-            self.set_chosen_provider_id(Some(self.instance_for_preset(preset, provider)));
+            self.set_provider_of_applied_preset(preset, provider);
             self.active_provider = provider;
             // A model picked in Quick Ask before the switch may be hosted, so it must not
             // outlive a switch to a preset that names a provider.
@@ -3636,6 +3640,14 @@ impl ShaleUiState {
                 presets,
                 active_preset_id,
             } => {
+                // The first list only replaces the built-in presets. After that, a change comes
+                // from the preset editor of another window.
+                if self.presets_loaded
+                    && let Some(edited) =
+                        presets.iter().find(|p| Some(p.id) == self.active_preset_id)
+                {
+                    self.note_edited_preset(edited);
+                }
                 self.presets = presets;
                 self.presets_loaded = true;
                 if self.active_preset_id != active_preset_id {
@@ -3651,6 +3663,7 @@ impl ShaleUiState {
             }
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
+                self.restore_provider_id(&preferences);
                 self.send_mode = preferences.send_mode;
                 self.active_theme_name = preferences.active_theme_name.clone();
                 self.is_dark = preferences.is_dark;
@@ -3685,10 +3698,6 @@ impl ShaleUiState {
                     .into_iter()
                     .filter(|k| parse_scoped_tool_key(k).is_some())
                     .collect();
-                self.active_provider_id = preferences.active_provider_id;
-                self.active_provider_id_is_exact = preferences.active_provider_id_is_exact;
-                self.active_model_was_picked = preferences.active_model_was_picked;
-                self.active_provider_id_was_repaired = false;
                 self.active_scanned_url = preferences.active_scanned_url;
                 self.active_provider = preferences.active_provider;
                 self.active_model_id = preferences.active_model_id;

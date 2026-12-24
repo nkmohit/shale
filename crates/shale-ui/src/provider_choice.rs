@@ -10,6 +10,7 @@ use shale_core::{
     ProviderConfig, ProviderId, ProviderKind, only_card_of_kind, resolve_provider_card,
 };
 
+use crate::provider_routing::CardSource;
 use crate::state::ShaleUiState;
 
 /// Returns whether two endpoint URLs reach the same server.
@@ -202,7 +203,7 @@ impl ShaleUiState {
         });
         if let (Some(card), None) = (cards.next(), cards.next()) {
             let id = card.id;
-            self.set_picked_provider_id(Some(id));
+            self.fill_in_card(Some(id), CardSource::ScannedServer);
             self.active_scanned_url = None;
         }
     }
