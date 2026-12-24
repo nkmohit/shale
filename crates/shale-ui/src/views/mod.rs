@@ -2543,18 +2543,14 @@ impl ShaleRootView {
             max_tokens,
             reasoning_effort: self.preset_editor_reasoning_effort,
             system_prompt: None,
-            // The form does not show this. A copy of "Local Private" keeps it until it gets a
-            // provider that is always hosted.
+            // The form does not show this. A copy of "Local Private" keeps it.
             local_only: self
                 .state
                 .presets
                 .iter()
-                .any(|p| p.id == preset_id && p.default_params.local_only)
-                && self
-                    .preset_editor_provider
-                    .is_none_or(|p| p.is_local() || p == ProviderKind::OpenAiCompatible),
+                .any(|p| p.id == preset_id && p.default_params.local_only),
         };
-        let preset = AssistantPreset {
+        let mut preset = AssistantPreset {
             id: preset_id,
             name: name.clone(),
             description: if desc.is_empty() {
@@ -2570,6 +2566,8 @@ impl ShaleRootView {
             enabled_mcp_servers: self.preset_editor_mcp_servers.clone(),
             hotkey_slot: self.preset_editor_hotkey_slot,
         };
+        // The new provider can end the promise.
+        preset.default_params.local_only &= preset.stays_local();
 
         if let Some(existing) = self.state.presets.iter_mut().find(|p| p.id == preset_id) {
             *existing = preset.clone();

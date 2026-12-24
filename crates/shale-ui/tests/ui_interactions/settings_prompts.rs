@@ -606,6 +606,46 @@ fn issue_47_preset_editor_respects_auto_blank_fields_and_all_providers(cx: &mut 
     );
 }
 
+/// Issue #464: a copy of "Local Private" stays local when it is saved, until the user picks a
+/// provider that is always hosted.
+#[gpui_kit::test]
+fn the_preset_editor_keeps_the_local_mark_of_a_copy_until_it_gets_a_hosted_provider(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Presets;
+    let mut copy = state
+        .presets
+        .iter()
+        .find(|p| p.id == shale_core::LOCAL_PRIVATE_PRESET_ID)
+        .cloned()
+        .unwrap();
+    copy.id = shale_core::PresetId::new();
+    copy.default_params.local_only = true;
+    let copy_id = copy.id;
+    // First in the list, so that its buttons are in view.
+    state.presets.insert(0, copy);
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        for (provider, stays_local) in [("Ollama", true), ("OpenAI", false)] {
+            window.render_frame(cx);
+            window.click("settings-edit-preset-0", cx);
+            window.render_frame(cx);
+            window.click(format!("settings-preset-provider-{provider}"), cx);
+            window.render_frame(cx);
+            window.click("settings-save-preset-btn", cx);
+            window.render_frame(cx);
+            let saved = &view.read(cx).state().presets[0];
+            assert_eq!(saved.id, copy_id);
+            assert_eq!(saved.default_provider.unwrap().display_name(), provider);
+            assert_eq!(saved.default_params.local_only, stays_local, "{provider}");
+        }
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn issue_353_settings_prompts_actions_stay_in_bounds_at_900x600(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();

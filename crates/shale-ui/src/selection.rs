@@ -414,7 +414,12 @@ impl ShaleUiState {
     /// Returns what answers a Quick Ask question that is sent to the card `provider_id` now.
     pub(crate) fn quick_ask_source(&self, provider_id: Option<ProviderId>) -> AnswerSource {
         let mut params = self.model_params.clone();
-        params.local_only &= self.quick_ask_uses_chat_model();
+        if params.local_only && !self.quick_ask_uses_chat_model() {
+            // The model was picked for Quick Ask and may be hosted. The prompt belongs to a chat
+            // that must stay local.
+            params.local_only = false;
+            params.system_prompt = None;
+        }
         AnswerSource {
             preset_id: self.active_preset_id,
             model: ModelBinding {
@@ -1237,6 +1242,44 @@ mod tests {
         state.apply_preset(&reviewer);
         state.select_model(ProviderKind::OpenAi, "gpt-other");
         assert_eq!(state.active_preset_label(), "Reviewer (changed)");
+    }
+
+    #[test]
+    fn local_private_edited_to_a_hosted_provider_can_send() {
+        let mut state = state_with_local_private_default();
+        let mut edited = local_private();
+        edited.default_provider = Some(ProviderKind::OpenAi);
+        edited.default_model = Some("gpt".into());
+        state.presets = vec![edited.clone()];
+        state.apply_preset(&edited);
+        assert!(!state.model_params.local_only);
+        let openai = state
+            .providers
+            .iter()
+            .find(|c| c.kind == ProviderKind::OpenAi)
+            .map(|c| c.id);
+        assert!(openai.is_some());
+        assert_eq!(state.active_request_provider_id(), Ok(openai));
+    }
+
+    #[test]
+    fn quick_ask_with_its_own_model_does_not_send_the_prompt_of_a_private_chat() {
+        let mut state = state_with_local_private_default();
+        state.set_system_prompt(Some("private".into()));
+        let source = state.quick_ask_source(None);
+        assert!(source.params.local_only);
+        assert_eq!(source.params.system_prompt.as_deref(), Some("private"));
+
+        state.select_quick_ask_model(None, ProviderKind::OpenAi, "gpt");
+        let source = state.quick_ask_source(None);
+        assert!(!source.params.local_only);
+        assert_eq!(source.params.system_prompt, None);
+
+        // Without the promise, the prompt goes along as before.
+        state.select_model(ProviderKind::Ollama, "picked-by-hand");
+        assert!(!state.model_params.local_only);
+        let source = state.quick_ask_source(None);
+        assert_eq!(source.params.system_prompt.as_deref(), Some("private"));
     }
 
     #[test]
