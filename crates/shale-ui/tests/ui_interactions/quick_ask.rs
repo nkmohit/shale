@@ -98,6 +98,52 @@ fn quick_ask_arena_handoff_and_empty_enter_promote_transition_cleanly(cx: &mut T
     )));
 }
 
+/// "Open in Arena" clears `quick_ask_open`, but the standalone window still shows its card.
+#[gpui_kit::test]
+fn standalone_quick_ask_still_opens_the_full_chat_after_open_in_arena(cx: &mut TestAppContext) {
+    for use_button in [false, true] {
+        let mut state = demo_showcase_state();
+        state.standalone_quick_ask = true;
+        state.quick_ask_open = true;
+        state.quick_ask.prompt = "First question".into();
+        state.quick_ask.response.clear();
+        let (handle, view, commands) = mount_window(cx, state);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("quick-ask-arena", cx);
+            window.render_frame(cx);
+            let input = view.read(cx).quick_ask_input().clone();
+            input.update(cx, |input, cx| {
+                input.set_value("Second question", window, cx);
+                input.focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            if use_button {
+                window.click("quick-ask-promote", cx);
+            } else {
+                window.press("secondary-enter", cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let sent: Vec<String> = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|command| match command {
+                AppCommand::StartConversation { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, ["Second question"], "button: {use_button}");
+    }
+}
+
 #[gpui_kit::test]
 fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
     cx: &mut TestAppContext,

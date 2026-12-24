@@ -4056,8 +4056,10 @@ impl ShaleRootView {
     /// Promotes Quick Ask into Chat mode (and triggers generation when no clean matching answer exists) (#29).
     pub(crate) fn promote_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Cmd/Ctrl-Enter arrives twice, as `SendPrompt` and as the input's `PressEnter`. The
-        // second call must not send the question again in another conversation.
-        if !self.state.quick_ask_open {
+        // second call must not send the question again in another conversation. The standalone
+        // window shows its card also while `quick_ask_open` is false, for example after "Open
+        // in Arena". It gets no second call, because the first one removes the window.
+        if !self.state.quick_ask_open && !self.state.standalone_quick_ask {
             return;
         }
         let typed = self.quick_ask_input.read(cx).value().to_string();
@@ -4127,7 +4129,6 @@ impl ShaleRootView {
         }
 
         if self.state.standalone_quick_ask {
-            self.state.quick_ask_open = false;
             window.remove_window();
         } else {
             self.set_mode(AppMode::Chat, window, cx);

@@ -122,6 +122,15 @@ impl MaintenanceReport {
     }
 }
 
+/// Why a compaction that is due has not run yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactionDelay {
+    /// Something was written within the quiet period.
+    WaitingForQuiet,
+    /// A user write or quitting took priority.
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum CompactionSchedule {
     /// Check, and compact if needed, once this instant has passed.
@@ -151,6 +160,9 @@ pub struct StorageMaintenance {
     quiet_since: Option<Instant>,
     /// Set once the log says what is left, so that it is not repeated every pass.
     reported_leftovers: bool,
+    /// Why the log last said that the compaction is delayed, so that the same
+    /// reason is not repeated every pass.
+    reported_compaction_delay: Option<CompactionDelay>,
     max_compaction_bytes: u64,
     available_space: fn(&Path) -> std::io::Result<u64>,
 }
@@ -172,6 +184,7 @@ impl StorageMaintenance {
             compaction_quiet_period: Duration::ZERO,
             quiet_since: None,
             reported_leftovers: false,
+            reported_compaction_delay: None,
             max_compaction_bytes: MAX_COMPACTION_BYTES,
             available_space: |path| fs4::available_space(path),
         }
@@ -235,10 +248,12 @@ impl StorageMaintenance {
             if auto_vacuum_mode(&conn)? == AUTO_VACUUM_INCREMENTAL {
                 self.compaction = CompactionSchedule::Finished;
             } else if quiet_since.elapsed() < self.compaction_quiet_period {
+                self.report_compaction_delay(CompactionDelay::WaitingForQuiet);
                 self.compaction = CompactionSchedule::NotBefore(Instant::now());
             } else if !self.compaction_quiet_period.is_zero() && wal_bytes(path)? > 0 {
                 // Something was written since the start of this pass, for example
                 // by an import that the purge had to wait for.
+                self.report_compaction_delay(CompactionDelay::WaitingForQuiet);
                 self.quiet_since = None;
                 self.compaction = CompactionSchedule::NotBefore(Instant::now());
             } else if database_bytes(&conn)? > self.max_compaction_bytes {
@@ -252,8 +267,14 @@ impl StorageMaintenance {
             } else {
                 memory_map.pause()?;
                 report.compaction = self.compact(&store, path, &mut conn, cancel)?;
-                if report.compaction == CompactionOutcome::Completed {
-                    self.compaction = CompactionSchedule::Finished;
+                match report.compaction {
+                    CompactionOutcome::Completed => {
+                        self.compaction = CompactionSchedule::Finished;
+                    }
+                    CompactionOutcome::Interrupted => {
+                        self.report_compaction_delay(CompactionDelay::Cancelled);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -302,6 +323,22 @@ impl StorageMaintenance {
             self.reported_leftovers = has_leftovers;
         }
         Ok(report)
+    }
+
+    /// Logs why the one-time compaction has not run, once until the reason changes.
+    fn report_compaction_delay(&mut self, delay: CompactionDelay) {
+        if self.reported_compaction_delay.replace(delay) == Some(delay) {
+            return;
+        }
+        let reason = match delay {
+            CompactionDelay::WaitingForQuiet => "it waits until nothing is being written",
+            CompactionDelay::Cancelled => "it gave way to a write or to quitting",
+        };
+        tracing::info!(
+            reason,
+            "database compaction postponed; text deleted with earlier versions can remain in \
+             the file until it has run"
+        );
     }
 
     /// Rewrites a database that predates incremental auto-vacuum.
@@ -712,6 +749,11 @@ mod tests {
         let waiting = WaitingWriter::register(store.waiting_writers());
         let report = maintenance.run(&weak, &cancel).expect("interrupted pass");
         assert_eq!(report.compaction, CompactionOutcome::Interrupted);
+        assert_eq!(
+            maintenance.reported_compaction_delay,
+            Some(CompactionDelay::Cancelled),
+            "the log must say that the compaction was cancelled"
+        );
         assert_eq!(auto_vacuum_on_disk(&store), 0, "database must be unchanged");
         crate::integrity::quick_check_store(&store).expect("database stays healthy");
         drop(waiting);
@@ -826,6 +868,11 @@ mod tests {
 
         let report = maintenance.run(&weak, &cancel).expect("first pass");
         assert_eq!(report.compaction, CompactionOutcome::NotNeeded);
+        assert_eq!(
+            maintenance.reported_compaction_delay,
+            Some(CompactionDelay::WaitingForQuiet),
+            "the log must say that the compaction waits"
+        );
         assert_eq!(auto_vacuum_on_disk(&store), 0);
 
         let before_write = Instant::now();

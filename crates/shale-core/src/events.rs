@@ -657,8 +657,10 @@ pub enum AppCommand {
     },
     /// Creates a conversation and sends its first message.
     ///
-    /// This is one command, so that quitting while the conversation is still
-    /// being created cannot lose the message.
+    /// This is one command, so that the message does not wait in the window until
+    /// the conversation exists. It is saved in a second step after the conversation.
+    /// When quitting, that step starts only within the engine's drain time (2
+    /// seconds), so a database that stays busy for longer still loses the message.
     StartConversation {
         /// Allocated by the initiating window, which waits for the
         /// `ConversationLoaded` event with this ID.
