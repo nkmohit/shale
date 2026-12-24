@@ -520,6 +520,23 @@ fn click_on_a_notification_waits_until_the_window_knows_its_chats(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn click_on_a_notification_opens_its_chat_in_the_window_that_comes_to_the_front(
+    cx: &mut TestAppContext,
+) {
+    let chats = Chats::new();
+    let behind = Workspace::open(chats.state(), cx);
+    // Just opened, so it has no list of chats yet.
+    let front = Workspace::open(shale_ui::ShaleUiState::default(), cx);
+    front.activate(cx);
+    click_system_notification(chats.background.id, cx);
+
+    // The window behind gets the event first.
+    broadcast(&[&behind, &front], &chats.conversations_loaded(), cx);
+    assert!(behind.selected().is_empty());
+    assert_eq!(front.selected(), [chats.background.id]);
+}
+
+#[gpui_kit::test]
 fn system_notification_is_withdrawn_when_the_user_returns_to_its_chat(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_app_identity("dev.shale.test", "Shale"));
     let chats = Chats::new();

@@ -13,7 +13,8 @@ use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, Context, ElementId, Entity, Global, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, SystemNotification, WeakEntity, Window, div,
+    StatefulInteractiveElement as _, Styled as _, SystemNotification, WeakEntity, Window, WindowId,
+    div,
 };
 use shale_core::AppCommand;
 
@@ -30,7 +31,13 @@ struct Workspaces {
     posted: HashSet<ActivitySource>,
     /// What a clicked notification is about, until a window has the list of conversations. On
     /// macOS notifications outlive the app, and a click on one starts it.
-    requested: Option<ActivitySource>,
+    requested: Option<RequestedActivity>,
+}
+
+struct RequestedActivity {
+    source: ActivitySource,
+    /// The window that the click brought to the front. `None` if there was no window yet.
+    window: Option<WindowId>,
 }
 
 impl Global for Workspaces {}
@@ -110,7 +117,10 @@ pub fn register_system_notification_responses(cx: &mut App) {
             show_in_window(window, &view, source, cx);
         } else if cx.windows().is_empty() {
             // The click started the app, and its first window is still to come.
-            cx.default_global::<Workspaces>().requested = Some(source);
+            cx.default_global::<Workspaces>().requested = Some(RequestedActivity {
+                source,
+                window: None,
+            });
         }
     });
 }
@@ -344,14 +354,25 @@ impl ShaleRootView {
     /// Opens what a notification from an earlier session is about, once the conversations are
     /// loaded.
     pub(crate) fn open_requested_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_requested = cx
-            .try_global::<Workspaces>()
-            .is_some_and(|workspaces| workspaces.requested.is_some());
-        if !is_requested || !self.state.conversations_loaded || self.state.standalone_quick_ask {
+        if !self.state.conversations_loaded || self.state.standalone_quick_ask {
             return;
         }
-        if let Some(source) = cx.global_mut::<Workspaces>().requested.take() {
-            self.show_activity(source, window, cx);
+        let Some(requested) = cx
+            .try_global::<Workspaces>()
+            .and_then(|workspaces| workspaces.requested.as_ref())
+        else {
+            return;
+        };
+        // Another window may only take over if the one that the user sees was closed.
+        let this_window = window.window_handle().window_id();
+        let belongs_to_other_window = requested.window.is_some_and(|wanted| {
+            wanted != this_window && cx.windows().iter().any(|open| open.window_id() == wanted)
+        });
+        if belongs_to_other_window {
+            return;
+        }
+        if let Some(requested) = cx.global_mut::<Workspaces>().requested.take() {
+            self.show_activity(requested.source, window, cx);
         }
     }
 
@@ -372,7 +393,10 @@ impl ShaleRootView {
                     // Deleted since the notification was posted, unless the app has just started
                     // and does not know its conversations yet.
                     if !self.state.conversations_loaded {
-                        cx.default_global::<Workspaces>().requested = Some(source);
+                        cx.default_global::<Workspaces>().requested = Some(RequestedActivity {
+                            source,
+                            window: Some(window.window_handle().window_id()),
+                        });
                     }
                     return;
                 }
