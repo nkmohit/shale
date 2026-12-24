@@ -421,6 +421,21 @@ pub fn persisted_quick_ask_shortcut(store: &Store) -> String {
     preferences.global_quick_ask_shortcut
 }
 
+/// Reads the saved preferences so that the first frame already shows the right theme. The
+/// engine loads them again and reports any problem to the user.
+#[must_use]
+pub fn persisted_startup_preferences(store: &Store) -> AppPreferences {
+    let mut preferences = match store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY) {
+        Ok(saved) => saved.unwrap_or_else(AppPreferences::for_new_profile),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to load the saved theme for the first frame");
+            AppPreferences::default()
+        }
+    };
+    preferences.sanitize();
+    preferences
+}
+
 /// Saves `shortcut` as the Quick Ask preference and tells every window.
 async fn save_accepted_quick_ask_shortcut(state: &Arc<EngineState>, shortcut: String) {
     let store = Arc::clone(&state.store);

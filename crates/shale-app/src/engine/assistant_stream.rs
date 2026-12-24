@@ -144,7 +144,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         Arc::clone(&persist_lock),
     );
 
+    // Covers the whole turn with its tool rounds, and ends however the task ends.
+    let running = state.running_work.begin();
     tokio::spawn(async move {
+        let _running = running;
         let _stream_guard = ActiveStreamGuard {
             state: Arc::clone(&state),
             conversation_id,

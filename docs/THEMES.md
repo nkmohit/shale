@@ -4,6 +4,17 @@ Shale ships with **eight built-in themes**: two flagship flat, hairline-bordered
 
 ---
 
+## Match System
+
+**Settings → Appearance → Match System** uses one light and one dark theme and switches between them when the system does, in every open window and without a restart. The command palette has it as **Theme: Match System**.
+
+- New profiles start with it on, with **Shale Light** and **Shale Dark**. A profile that saved its settings before this option existed keeps its theme until you turn the option on.
+- While it is on, click a light or a dark theme to use it for that appearance.
+- The theme button in the title bar, `⌘⇧T` / `Ctrl+Shift+T`, a theme picked in the command palette, and an imported Zed theme choose one theme and turn the option off.
+- On Linux the appearance comes from the desktop portal (`org.freedesktop.appearance` `color-scheme`). Without a portal or a preference it counts as light.
+
+---
+
 ## Design Token Model
 
 Theme definitions live in `shale_core::theme::ShaleThemeTokens` and are applied atomically to `gpui-kit` via `shale_ui::theme::apply_shale_theme` (`Theme::change` followed by a single `Theme::update`):

@@ -37,6 +37,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Both are the versions that gpui-kit already links.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Stay on the ashpd line (and runtime feature) that gpui-kit uses, so that no
 # second zbus 5 stack is linked.

@@ -31,7 +31,7 @@ mod turns;
 mod tests;
 
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
-pub use settings::persisted_quick_ask_shortcut;
+pub use settings::{persisted_quick_ask_shortcut, persisted_startup_preferences};
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -53,6 +53,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hotkey::HotkeyRequestSender;
 use crate::rss::sample_process_rss_bytes;
+use crate::system_activity::RunningWork;
 
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
@@ -239,6 +240,7 @@ pub struct EngineHandle {
     rss_bytes: Arc<AtomicU64>,
     active_arena_count: Arc<AtomicUsize>,
     active_background_task_count: Arc<AtomicUsize>,
+    running_work: RunningWork,
     shutdown_token: CancellationToken,
     engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
     runtime: Option<Runtime>,
@@ -301,6 +303,12 @@ impl EngineHandle {
     #[must_use]
     pub fn active_background_task_count(&self) -> usize {
         self.active_background_task_count.load(Ordering::SeqCst)
+    }
+
+    /// Tells whether replies, Arena columns, tool calls or other model requests are running.
+    #[must_use]
+    pub fn running_work(&self) -> &RunningWork {
+        &self.running_work
     }
 
     fn drain_and_shutdown_runtime(
@@ -424,6 +432,7 @@ struct EngineState {
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
     rss_bytes: Arc<AtomicU64>,
+    running_work: RunningWork,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -465,6 +474,7 @@ impl ShaleEngine {
         let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
         let active_arena_count = Arc::new(AtomicUsize::new(0));
         let active_background_task_count = Arc::new(AtomicUsize::new(0));
+        let running_work = RunningWork::default();
 
         let startup_max_seq = match store.max_message_seq() {
             Ok(seq) => Some(seq),
@@ -508,6 +518,7 @@ impl ShaleEngine {
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
             rss_bytes: Arc::clone(&rss_bytes),
+            running_work: running_work.clone(),
         });
 
         // Background RSS sampler task (runs off UI thread).
@@ -545,6 +556,7 @@ impl ShaleEngine {
             rss_bytes,
             active_arena_count,
             active_background_task_count,
+            running_work,
             shutdown_token: shutdown,
             engine_loop_handle: Some(engine_loop_handle),
             runtime: None,

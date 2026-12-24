@@ -117,7 +117,9 @@ pub(super) async fn handle_run_arena(
         let col_cancel = cancel.child_token();
         let prompt_clone = prompt.clone();
 
+        let running = state.running_work.begin();
         tokio::spawn(async move {
+            let _running = running;
             run_arena_column(s, session_id, col_idx, prompt_clone, target, col_cancel).await;
         });
     }

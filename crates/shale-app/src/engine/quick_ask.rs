@@ -97,7 +97,9 @@ pub(super) fn dispatch_run_quick_ask(
         params,
     };
     let s = Arc::clone(state);
+    let running = state.running_work.begin();
     tokio::spawn(async move {
+        let _running = running;
         run_quick_ask_stream(s, req, cancel).await;
     });
 }

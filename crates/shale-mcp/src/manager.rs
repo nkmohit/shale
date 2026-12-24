@@ -861,6 +861,18 @@ impl McpManager {
         tool_call_id: ToolCallId,
         timeout: Duration,
     ) -> Result<ToolCallRecord, ApprovalError> {
+        self.await_and_execute_with(tool_call_id, timeout, || {})
+            .await
+    }
+
+    /// Like [`Self::await_and_execute`], and calls `on_approved` when the wait for the user's
+    /// approval is over and the tool is about to run.
+    pub async fn await_and_execute_with(
+        &self,
+        tool_call_id: ToolCallId,
+        timeout: Duration,
+        on_approved: impl FnOnce(),
+    ) -> Result<ToolCallRecord, ApprovalError> {
         let gate = &self.inner.gate;
         let receiver = gate.take_receiver(tool_call_id)?;
         let mut guard = DiscardOnDrop {
@@ -870,7 +882,7 @@ impl McpManager {
             started: false,
         };
         match receiver.await {
-            Ok(Decision::Approved) => {}
+            Ok(Decision::Approved) => on_approved(),
             Ok(Decision::Denied(_)) | Err(_) => {
                 let record = gate
                     .finish_denied(tool_call_id, "cancelled")

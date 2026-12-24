@@ -199,7 +199,7 @@ pub(super) fn spawn_bootstrap(
             .await
             {
                 Ok(Ok(opt_prefs)) => {
-                    let mut prefs = opt_prefs.unwrap_or_default();
+                    let mut prefs = opt_prefs.unwrap_or_else(AppPreferences::for_new_profile);
                     prefs.sanitize();
                     if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
                         saved.clone_from(&prefs.always_allow_tools);
@@ -558,8 +558,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             let folders = store.list_folders().unwrap_or_default();
             let preferences = store
                 .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-                .ok()
-                .flatten()
+                .map(|saved| saved.unwrap_or_else(AppPreferences::for_new_profile))
                 .unwrap_or_default();
             let presets = store.list_presets().unwrap_or_default();
             let active_preset_id = store

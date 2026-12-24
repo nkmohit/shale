@@ -20,10 +20,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
+use shale_app::system_activity::hold_system_activity_while;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig,
     HotkeyRequestSender, ShaleEngine, help_text, parse_args, persisted_quick_ask_shortcut,
-    seed_demo_data, version_text,
+    persisted_startup_preferences, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
@@ -126,6 +127,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     // The UI owns the only global hotkey daemon; the engine reaches it through
     // this channel, drained by `spawn_hotkey_request_loop`.
     let quick_ask_shortcut = persisted_quick_ask_shortcut(&store);
+    let startup_preferences = persisted_startup_preferences(&store);
     let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
 
     let engine_cfg = EngineConfig {
@@ -136,6 +138,9 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     };
     let (engine_handle, primary_event_rx) =
         ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+    runtime.spawn(hold_system_activity_while(
+        engine_handle.running_work().subscribe(),
+    ));
     // Reload credentials if the keychain probe answers after its timeout.
     engine_handle.follow_secret_store(&deferred_secrets);
 
@@ -228,6 +233,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 PrimaryWindowBridgeConfig {
                     quick_ask,
                     recovery_notice,
+                    startup_preferences,
                     bench_ready_file,
                     on_command,
                     on_new_window,

@@ -1557,13 +1557,13 @@ impl ShaleRootView {
             let mut row = h_flex().w_full().gap(px(12.)).items_stretch();
             for tokens in chunk {
                 let tile_id = theme_tile_id(&tokens.name);
-                let selected = active_name == tokens.name;
+                let selected = self.is_theme_chosen(&tokens.name, &active_name);
                 let tokens_clone = tokens.clone();
                 let tile_label = format!("Theme {}", tokens.name);
                 row = row.child(
                     theme_preview_tile(tile_id, tokens, selected, p)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_named_theme(tokens_clone.clone(), cx);
+                            this.choose_theme(tokens_clone.clone(), cx);
                         }))
                         .test_support()
                         .aria_label(tile_label),
@@ -1580,7 +1580,7 @@ impl ShaleRootView {
         let mut custom_row = h_flex().gap(px(10.)).flex_wrap();
         for theme in custom_themes {
             let name = theme.name.clone();
-            let selected = active_name == name;
+            let selected = self.is_theme_chosen(&name, &active_name);
             let theme_clone = theme;
             custom_row = custom_row.child(
                 div()
@@ -1601,7 +1601,7 @@ impl ShaleRootView {
                     .text_color(p.foreground)
                     .whitespace_nowrap()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_named_theme(theme_clone.clone(), cx);
+                        this.choose_theme(theme_clone.clone(), cx);
                     }))
                     .child(name),
             );
@@ -2027,6 +2027,7 @@ impl ShaleRootView {
                 "Built-in dark, light, and WCAG AAA high-contrast palettes, typography controls, and live Zed theme JSON import.",
                 p,
             ))
+            .child(self.render_match_system_card(p, cx))
             .child(
                 v_flex()
                     .w_full()
@@ -2096,6 +2097,7 @@ impl ShaleRootView {
                                                 this.state.is_dark =
                                                     first.appearance == ThemeAppearance::Dark;
                                                 this.state.active_theme_name = first.name.clone();
+                                                this.state.theme_follows_system = false;
                                                 crate::theme::apply_ui_font_scale(
                                                     this.state.ui_font_scale,
                                                     cx,

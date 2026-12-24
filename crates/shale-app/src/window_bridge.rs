@@ -12,7 +12,9 @@ use shale_app::cli::{
     secret_store_status_event,
 };
 use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
-use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
+use shale_core::{
+    AppCommand, AppPreferences, ConversationId, CoreEvent, NotificationLevel, WindowId,
+};
 use shale_store::Store;
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
@@ -51,6 +53,8 @@ pub(crate) struct SecondaryWindowBridgeConfig {
 pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) quick_ask: bool,
     pub(crate) recovery_notice: Option<DbRecoveryNotice>,
+    /// Preferences the first frame takes its theme from.
+    pub(crate) startup_preferences: AppPreferences,
     pub(crate) bench_ready_file: Option<PathBuf>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
@@ -359,6 +363,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let PrimaryWindowBridgeConfig {
         quick_ask,
         recovery_notice,
+        startup_preferences,
         bench_ready_file,
         on_command,
         on_new_window,
@@ -377,6 +382,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
     initial_state.accept_initial_conversation = !quick_ask;
+    initial_state.load_theme_choice(&startup_preferences);
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
 
     if let Some(notice) = recovery_notice {

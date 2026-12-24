@@ -7,10 +7,13 @@ mod composer;
 mod empty_state;
 mod inspector;
 pub mod overlays;
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+mod primary_selection;
 mod quick_ask;
 pub mod rich_blocks;
 mod settings;
 mod sidebar;
+mod system_theme;
 pub mod thread;
 pub mod titlebar;
 mod toast;
@@ -61,6 +64,7 @@ use crate::state::{
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
     apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
+    system_appearance_is_dark,
 };
 
 /// Callback invoked when the user requests opening a new independent workspace window
@@ -242,11 +246,14 @@ impl ShaleRootView {
     /// Creates a root view wired to initial [`ShaleUiState`] and an [`AppCommand`] callback.
     #[must_use]
     pub fn with_state(
-        state: ShaleUiState,
+        mut state: ShaleUiState,
         on_command: CommandCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        state.system_is_dark = system_appearance_is_dark(window.appearance());
+        state.sync_theme_with_system();
+
         if let Some(matched) = builtin_all_themes()
             .into_iter()
             .find(|t| t.name == state.active_theme_name)
@@ -939,6 +946,12 @@ impl ShaleRootView {
             cx.notify();
         }));
 
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            this.set_system_appearance(window.appearance(), cx);
+        }));
+        #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+        subscriptions.push(primary_selection::publish_after_keystrokes(window, cx));
+
         focus_handle.focus(window, cx);
 
         let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(240.));
@@ -1500,7 +1513,9 @@ impl ShaleRootView {
     }
 
     /// Live-applies any built-in or community/imported [`ShaleThemeTokens`] with active typography.
+    /// This is a direct choice of one theme, so Shale stops following the system.
     pub fn apply_named_theme(&mut self, tokens: ShaleThemeTokens, cx: &mut Context<Self>) {
+        self.state.theme_follows_system = false;
         self.state.is_dark = tokens.appearance == ThemeAppearance::Dark;
         self.state.active_theme_name = tokens.name.clone();
         apply_shale_theme_with_typography(
@@ -5628,6 +5643,17 @@ impl Focusable for ShaleRootView {
     }
 }
 
+/// Mouse handling for the PRIMARY selection, on systems that have one.
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+fn primary_selection_listeners(cx: &Context<ShaleRootView>) -> Option<gpui_kit::AnyElement> {
+    Some(primary_selection::mouse_listeners(cx).into_any_element())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", test)))]
+fn primary_selection_listeners(_: &Context<ShaleRootView>) -> Option<gpui_kit::AnyElement> {
+    None
+}
+
 impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_arena_scroll_from_drift();
@@ -5666,6 +5692,7 @@ impl Render for ShaleRootView {
                     }
                 }))
                 .child(self.render_quick_ask_card(window, cx))
+                .children(primary_selection_listeners(cx))
                 .into_any_element();
         }
 
@@ -6055,6 +6082,8 @@ impl Render for ShaleRootView {
                         this.child(self.render_inspector(window, cx))
                     }),
             );
+
+        root = root.children(primary_selection_listeners(cx));
 
         if self.state.quick_ask_open {
             root = root.child(

@@ -52,6 +52,7 @@ pub(crate) enum PaletteAction {
     RegenerateTitle,
     ToggleContextBudget,
     ApplyTheme(ShaleThemeTokens),
+    MatchSystemTheme,
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),
     SelectPreset(shale_core::PresetId),
@@ -465,6 +466,26 @@ impl ShaleRootView {
 
         // All built-in themes + any user-imported Zed themes
         if !is_empty_query || matched.len() < limit {
+            let subtitle = "Follow the light or dark setting of this computer";
+            if let Some(score) = palette_match_score(
+                "THEMES",
+                "Theme: Match System",
+                Some(subtitle),
+                &["automatic", "appearance"],
+                &query,
+            ) {
+                matched.push((
+                    score,
+                    PaletteEntry {
+                        group: "THEMES",
+                        icon: IconName::Palette,
+                        label: "Theme: Match System".into(),
+                        subtitle: Some(subtitle.into()),
+                        shortcut: None,
+                        action: PaletteAction::MatchSystemTheme,
+                    },
+                ));
+            }
             for theme in builtin_all_themes() {
                 if is_empty_query && matched.len() >= limit {
                     break;
@@ -1972,6 +1993,7 @@ impl ShaleRootView {
             PaletteAction::RegenerateTitle => self.regenerate_active_title(cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
+            PaletteAction::MatchSystemTheme => self.set_theme_follows_system(true, cx),
             PaletteAction::SelectConversation(conversation_id) => {
                 self.close_quick_ask_state(cx);
                 self.active_prompt_vars = None;

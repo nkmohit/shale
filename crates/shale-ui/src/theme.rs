@@ -10,7 +10,7 @@ use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, box_shadow};
 use gpui_kit::{
     AnyView, App, BoxShadow, Div, FontFeatures, FontId, FontWeight, Hsla, Rgba, SharedString,
-    Styled as _, TextSystem, Window, div, font, hsla, prelude::*, px, rgb, rgba,
+    Styled as _, TextSystem, Window, WindowAppearance, div, font, hsla, prelude::*, px, rgb, rgba,
 };
 use serde_json::json;
 use shale_core::{
@@ -60,6 +60,15 @@ pub fn is_high_contrast_theme_name(theme_name: &str) -> bool {
         theme_name,
         "Shale High-Contrast Dark" | "Shale High-Contrast Light"
     )
+}
+
+/// Returns `true` if the system asks for dark windows.
+#[must_use]
+pub fn system_appearance_is_dark(appearance: WindowAppearance) -> bool {
+    match appearance {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => true,
+        WindowAppearance::Light | WindowAppearance::VibrantLight => false,
+    }
 }
 
 /// Converts a core [`RgbaColor`] to GPUI [`Hsla`].

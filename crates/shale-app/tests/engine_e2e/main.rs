@@ -31,6 +31,8 @@ mod cancellation;
 mod chat_and_branching;
 mod helpers;
 mod multi_window;
+mod new_profile_theme;
+mod running_work;
 mod tool_cancellation;
 mod tool_guards;
 mod tool_limits_and_cost;

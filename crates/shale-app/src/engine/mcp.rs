@@ -313,6 +313,9 @@ pub(super) async fn execute_round_tool_calls(
                     break;
                 }
 
+                // Waiting for an answer is not work. The guard goes away when the tool starts
+                // or the wait ends in another way.
+                let waiting = (!auto_approved).then(|| state.running_work.wait_for_user());
                 let completed = tokio::select! {
                     _ = ctx.cancel.cancelled() => {
                         // Dropping `await_and_execute` already ran. If
@@ -328,7 +331,11 @@ pub(super) async fn execute_round_tool_calls(
                             generation_stopped_record(&assistant_msg.tool_calls[idx])
                         }
                     }
-                    res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
+                    res = state.mcp.await_and_execute_with(
+                        tc_id,
+                        DEFAULT_CALL_TIMEOUT,
+                        move || drop(waiting),
+                    ) => {
                         match res {
                             Ok(finished) => finished,
                             Err(err) => {
@@ -571,7 +578,7 @@ pub(super) async fn handle_set_tool_always_allow(
     match tokio::task::spawn_blocking(move || {
         let mut prefs = store
             .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
-            .unwrap_or_default();
+            .unwrap_or_else(AppPreferences::for_new_profile);
         prefs.sanitize();
         if allowed {
             if !prefs.always_allow_tools.contains(&key_clone) {

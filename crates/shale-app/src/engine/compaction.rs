@@ -104,6 +104,7 @@ pub(super) async fn handle_compact_branch(
         return;
     }
 
+    let _running = state.running_work.begin();
     state.flush_dirty_active_streams().await;
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);

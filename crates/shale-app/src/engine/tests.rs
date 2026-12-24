@@ -215,6 +215,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
         rss_bytes: Arc::new(AtomicU64::new(0)),
+        running_work: RunningWork::default(),
     });
     (state, event_rx)
 }

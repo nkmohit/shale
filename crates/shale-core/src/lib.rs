@@ -55,10 +55,11 @@ pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
-    DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
-    IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
-    KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationLevel, SearchIndexStatus, SendMode, UpdateCheckStatus,
+    DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME, DiscoveredRuntimeSummary, ExportFormat,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
+    KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit,
+    MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel,
+    SearchIndexStatus, SendMode, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
@@ -1034,6 +1035,24 @@ mod tests {
         let roundtrip: AppPreferences =
             serde_json::from_str(&roundtrip_json).expect("deserialize roundtrip");
         assert_eq!(prefs, roundtrip);
+    }
+
+    #[test]
+    fn only_new_profiles_follow_the_system_theme() {
+        // What a release without the setting stored after the user picked a theme.
+        let mut existing: AppPreferences =
+            serde_json::from_str(r#"{"active_theme_name":"Gruvbox Dark","is_dark":true}"#)
+                .expect("deserialize preferences without the setting");
+        existing.sanitize();
+        assert!(!existing.theme_follows_system);
+        assert_eq!(existing.active_theme_name, "Gruvbox Dark");
+
+        let mut fresh = AppPreferences::for_new_profile();
+        fresh.system_light_theme = " ".into();
+        fresh.sanitize();
+        assert!(fresh.theme_follows_system);
+        assert_eq!(fresh.system_light_theme, "Shale Light");
+        assert_eq!(fresh.system_dark_theme, "Shale Dark");
     }
 
     #[test]
