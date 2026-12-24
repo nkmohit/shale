@@ -14,6 +14,7 @@ use crate::context_budget::SpendScope;
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
+use crate::local_models::{InstalledLocalModel, LocalModelPullOutcome, LocalModelPullProgress};
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
 };
@@ -719,6 +720,21 @@ pub enum AppCommand {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
     },
+    /// Lists the models installed on a local runtime, with size and whether they are loaded.
+    ListLocalModels { provider_id: ProviderId },
+    /// Downloads a model to a local runtime. Only one download runs per provider.
+    PullLocalModel {
+        provider_id: ProviderId,
+        model: String,
+    },
+    /// Stops the provider's download, or stops following it if only the runtime's own app
+    /// can stop it (LM Studio).
+    StopLocalModelPull { provider_id: ProviderId },
+    /// Deletes an installed model from a local runtime. The UI asks the user first.
+    DeleteLocalModel {
+        provider_id: ProviderId,
+        model: String,
+    },
     /// Persists updated provider configuration metadata (never contains API keys).
     SaveProviderConfig { config: ProviderConfig },
     /// Deletes a configured provider entry by ID (leaves OS keychain untouched).
@@ -995,6 +1011,28 @@ pub enum CoreEvent {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
         models: Vec<ModelInfo>,
+    },
+    /// Models installed on a local runtime.
+    LocalModelsListed {
+        provider_id: ProviderId,
+        models: Vec<InstalledLocalModel>,
+    },
+    /// The models installed on a local runtime could not be listed.
+    LocalModelsListFailed {
+        provider_id: ProviderId,
+        error: String,
+    },
+    /// A model download moved on. Sent a few times per second at most.
+    LocalModelPullProgressed {
+        provider_id: ProviderId,
+        model: String,
+        progress: LocalModelPullProgress,
+    },
+    /// A model download completed, was stopped, or failed.
+    LocalModelPullEnded {
+        provider_id: ProviderId,
+        model: String,
+        outcome: LocalModelPullOutcome,
     },
     /// Configured providers and which providers have a saved keychain or env credential.
     ProvidersUpdated {

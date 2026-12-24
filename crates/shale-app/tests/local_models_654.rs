@@ -1,0 +1,327 @@
+//! End-to-end engine tests for issue #654: listing, downloading and deleting models on a
+//! local Ollama server, driven by [`AppCommand`]s against a mock server.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
+use shale_core::{
+    AppCommand, CoreEvent, LocalModelPullOutcome, LocalModelPullStage, ProviderConfig, ProviderId,
+    ProviderKind,
+};
+use shale_store::{MemorySecretStore, Store};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Mock Ollama. `tiny` installs after about a second, any other download never ends.
+#[derive(Default)]
+struct MockOllama {
+    installed: Mutex<Vec<String>>,
+    requests: Mutex<Vec<String>>,
+    /// The client closed the connection of an endless download.
+    download_dropped: AtomicBool,
+}
+
+impl MockOllama {
+    async fn start() -> (String, Arc<Self>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let mock = Arc::new(Self::default());
+        let server = Arc::clone(&mock);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let server = Arc::clone(&server);
+                tokio::spawn(async move { server.answer(stream).await });
+            }
+        });
+        (base, mock)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().expect("requests").clone()
+    }
+
+    async fn answer(&self, mut stream: TcpStream) {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        let (line, body) = loop {
+            let text = String::from_utf8_lossy(&request).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let expected = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if body.len() >= expected {
+                    let line = head.lines().next().unwrap_or_default().to_owned();
+                    break (line, body.to_owned());
+                }
+            }
+            match stream.read(&mut buf).await {
+                Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+        };
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(line.trim_end_matches(" HTTP/1.1").to_owned());
+        let model = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|json| Some(json.get("model")?.as_str()?.to_owned()))
+            .unwrap_or_default();
+
+        if line.starts_with("POST /api/pull") {
+            self.download(stream, &model).await;
+            return;
+        }
+        let reply = if line.starts_with("GET /api/tags") {
+            let installed = self.installed.lock().expect("installed").clone();
+            let models: Vec<_> = installed
+                .iter()
+                .map(|name| serde_json::json!({ "name": name, "size": 1000 }))
+                .collect();
+            serde_json::json!({ "models": models }).to_string()
+        } else if line.starts_with("GET /api/ps") {
+            r#"{"models":[]}"#.to_owned()
+        } else {
+            // Any other request, such as a lookup of model details, gets an empty answer.
+            if line.starts_with("DELETE /api/delete") {
+                self.installed
+                    .lock()
+                    .expect("installed")
+                    .retain(|name| *name != model);
+            }
+            "{}".to_owned()
+        };
+        let _ = stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            )
+            .await;
+    }
+
+    async fn download(&self, mut stream: TcpStream, model: &str) {
+        let head =
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"pulling manifest\"}\n";
+        if stream.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        for step in 1_u64.. {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let (completed, total) = if model == "tiny" {
+                (step, 100)
+            } else {
+                (step, 1_000_000)
+            };
+            let line = format!(
+                "{{\"status\":\"pulling a\",\"digest\":\"sha256:a\",\"total\":{total},\"completed\":{completed}}}\n"
+            );
+            if stream.write_all(line.as_bytes()).await.is_err() {
+                self.download_dropped.store(true, Ordering::SeqCst);
+                return;
+            }
+            if completed == total {
+                break;
+            }
+        }
+        self.installed
+            .lock()
+            .expect("installed")
+            .push(model.to_owned());
+        let _ = stream.write_all(b"{\"status\":\"success\"}\n").await;
+    }
+}
+
+async fn next_event<T>(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    mut pick: impl FnMut(CoreEvent) -> Option<T>,
+) -> T {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if let Some(found) = pick(rx.recv().await.expect("engine is running")) {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("event in time")
+}
+
+/// Points the Ollama provider at `base_url` and returns its ID.
+async fn use_ollama_at(
+    handle: &EngineHandle,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    base_url: &str,
+) -> ProviderId {
+    let mut config = ProviderConfig::for_kind(ProviderKind::Ollama);
+    config.base_url = base_url.to_owned();
+    handle
+        .send(AppCommand::SaveProviderConfig { config })
+        .expect("send");
+    next_event(rx, |event| match event {
+        CoreEvent::ProvidersUpdated { providers, .. } => providers
+            .iter()
+            .find(|config| config.base_url == base_url)
+            .map(|config| config.id),
+        _ => None,
+    })
+    .await
+}
+
+fn start_engine() -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
+    let secrets = Arc::new(MemorySecretStore::new());
+    ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::new(Store::open_in_memory(secrets.clone()).expect("store")),
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_is_downloaded_offered_and_deleted() {
+    let (base, mock) = MockOllama::start().await;
+    let (handle, mut rx) = start_engine();
+    let provider_id = use_ollama_at(&handle, &mut rx, &base).await;
+    assert_eq!(mock.requests(), Vec::<String>::new(), "nothing by itself");
+
+    let started = tokio::time::Instant::now();
+    handle
+        .send(AppCommand::PullLocalModel {
+            provider_id,
+            model: "tiny".into(),
+        })
+        .expect("send");
+    let mut progress_events = 0;
+    let outcome = next_event(&mut rx, |event| match event {
+        CoreEvent::LocalModelPullProgressed { .. } => {
+            progress_events += 1;
+            None
+        }
+        CoreEvent::LocalModelPullEnded { outcome, .. } => Some(outcome),
+        _ => None,
+    })
+    .await;
+    assert_eq!(outcome, LocalModelPullOutcome::Completed);
+    // The server sent 100 reports. At most four per second may reach the windows.
+    let most = started.elapsed().as_millis() / 250 + 1;
+    assert!(
+        progress_events > 1 && progress_events <= most,
+        "{progress_events} progress events, at most {most} expected"
+    );
+
+    // The model picker is updated without a restart, then the list in Settings.
+    let offered = next_event(&mut rx, |event| match event {
+        CoreEvent::ModelsUpdated {
+            provider_id: Some(id),
+            models,
+            ..
+        } if id == provider_id => Some(models),
+        _ => None,
+    })
+    .await;
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].id, "tiny");
+    let listed = |event| match event {
+        CoreEvent::LocalModelsListed { models, .. } => Some(models),
+        _ => None,
+    };
+    let models = next_event(&mut rx, listed).await;
+    assert_eq!(models[0].name, "tiny");
+    assert_eq!(models[0].size_bytes, Some(1000));
+
+    handle
+        .send(AppCommand::DeleteLocalModel {
+            provider_id,
+            model: "tiny".into(),
+        })
+        .expect("send");
+    assert_eq!(next_event(&mut rx, listed).await, Vec::new());
+    assert!(mock.requests().contains(&"DELETE /api/delete".to_owned()));
+    handle.shutdown_and_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_download_closes_its_connection() {
+    let (base, mock) = MockOllama::start().await;
+    let (handle, mut rx) = start_engine();
+    let provider_id = use_ollama_at(&handle, &mut rx, &base).await;
+    handle
+        .send(AppCommand::PullLocalModel {
+            provider_id,
+            model: "endless".into(),
+        })
+        .expect("send");
+    next_event(&mut rx, |event| match event {
+        CoreEvent::LocalModelPullProgressed { progress, .. } => {
+            (progress.stage == LocalModelPullStage::Downloading).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    handle
+        .send(AppCommand::StopLocalModelPull { provider_id })
+        .expect("send");
+    let outcome = next_event(&mut rx, |event| match event {
+        CoreEvent::LocalModelPullEnded { outcome, .. } => Some(outcome),
+        _ => None,
+    })
+    .await;
+    assert_eq!(outcome, LocalModelPullOutcome::Stopped);
+    tokio::time::timeout(TIMEOUT, async {
+        while !mock.download_dropped.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server sees the closed connection");
+    assert_eq!(mock.requests(), ["POST /api/pull"], "it does not resume");
+    handle.shutdown_and_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_server_is_refused() {
+    let (handle, mut rx) = start_engine();
+    let provider_id = use_ollama_at(&handle, &mut rx, "https://ollama.com").await;
+    handle
+        .send(AppCommand::ListLocalModels { provider_id })
+        .expect("send");
+    let error = next_event(&mut rx, |event| match event {
+        CoreEvent::LocalModelsListFailed { error, .. } => Some(error),
+        _ => None,
+    })
+    .await;
+    assert!(error.contains("your local network"), "{error}");
+
+    handle
+        .send(AppCommand::PullLocalModel {
+            provider_id,
+            model: "tiny".into(),
+        })
+        .expect("send");
+    let outcome = next_event(&mut rx, |event| match event {
+        CoreEvent::LocalModelPullEnded { outcome, .. } => Some(outcome),
+        _ => None,
+    })
+    .await;
+    assert!(
+        matches!(&outcome, LocalModelPullOutcome::Failed { error } if error.contains("your local network")),
+        "{outcome:?}"
+    );
+    handle.shutdown_and_wait().await;
+}

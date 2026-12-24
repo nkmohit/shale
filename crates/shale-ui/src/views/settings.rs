@@ -788,6 +788,11 @@ impl ShaleRootView {
                                     }))
                             }),
                     );
+                let card = if kind.is_local() {
+                    card.child(self.render_local_models(cfg, &id_slug, window, cx))
+                } else {
+                    card
+                };
                 row = row.child(card);
             }
             if !single_col && chunk.len() == 1 {

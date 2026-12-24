@@ -6,6 +6,7 @@ mod artifact_pane;
 mod composer;
 mod empty_state;
 mod inspector;
+mod local_models;
 pub mod overlays;
 mod quick_ask;
 pub mod rich_blocks;

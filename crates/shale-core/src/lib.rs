@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod filename;
 pub mod ids;
+pub mod local_models;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
@@ -66,6 +67,9 @@ pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
     ToolCallId, WindowId,
+};
+pub use local_models::{
+    InstalledLocalModel, LocalModelPullOutcome, LocalModelPullProgress, LocalModelPullStage,
 };
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,

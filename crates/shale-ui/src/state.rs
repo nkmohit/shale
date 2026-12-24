@@ -31,6 +31,8 @@ use shale_core::{
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
+use crate::local_models::{LocalModelsPanel, is_same_local_server};
+
 pub use shale_core::SendMode;
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
@@ -1899,6 +1901,8 @@ pub struct ShaleUiState {
     pub configured_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
+    /// Model management on the Ollama and LM Studio cards in Settings.
+    pub local_models: HashMap<ProviderId, LocalModelsPanel>,
     pub last_import_summary: Option<ImportSummary>,
     pub last_external_config_import: Option<(String, usize, usize)>,
     pub presets: Vec<AssistantPreset>,
@@ -2074,6 +2078,7 @@ impl Default for ShaleUiState {
             configured_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
+            local_models: HashMap::new(),
             last_import_summary: None,
             last_external_config_import: None,
             presets,
@@ -2971,6 +2976,24 @@ impl ShaleUiState {
         self.pending_over_budget_confirm = false;
     }
 
+    /// Replaces what discovery once found on a local server with its newest model list, so
+    /// that the model picker loses deleted models and the card counts new ones.
+    fn update_discovered_models(&mut self, provider_id: ProviderId, models: &[ModelInfo]) {
+        let Some(config) = self.providers.iter().find(|c| c.id == provider_id) else {
+            return;
+        };
+        if !config.kind.is_local() {
+            return;
+        }
+        for runtime in &mut self.discovered_runtimes {
+            if runtime.kind == config.kind
+                && is_same_local_server(&runtime.base_url, &config.base_url)
+            {
+                runtime.models = models.to_vec();
+            }
+        }
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
         let mut effect = CoreEventEffect::default();
@@ -3496,6 +3519,7 @@ impl ShaleUiState {
             } => {
                 let model_count = models.len();
                 if let Some(pid) = provider_id {
+                    self.update_discovered_models(pid, &models);
                     self.models_by_provider_id.insert(pid, models.clone());
                 }
                 if provider_id.is_some() && provider == ProviderKind::OpenAiCompatible {
@@ -3518,6 +3542,37 @@ impl ShaleUiState {
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
             }
+            CoreEvent::LocalModelsListed {
+                provider_id,
+                models,
+            } => self
+                .local_models
+                .entry(provider_id)
+                .or_default()
+                .set_installed(models),
+            CoreEvent::LocalModelsListFailed { provider_id, error } => self
+                .local_models
+                .entry(provider_id)
+                .or_default()
+                .set_list_error(error),
+            CoreEvent::LocalModelPullProgressed {
+                provider_id,
+                model,
+                progress,
+            } => self
+                .local_models
+                .entry(provider_id)
+                .or_default()
+                .set_download(model, progress),
+            CoreEvent::LocalModelPullEnded {
+                provider_id,
+                model,
+                outcome,
+            } => self
+                .local_models
+                .entry(provider_id)
+                .or_default()
+                .end_download(model, outcome),
             CoreEvent::ProvidersUpdated {
                 providers,
                 configured_keys,

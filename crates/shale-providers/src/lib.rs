@@ -18,6 +18,7 @@ pub mod gemini;
 mod html_text;
 mod http;
 pub mod local_detect;
+pub mod local_models;
 pub mod openai;
 pub mod presets;
 mod proxy_dns;
@@ -66,6 +67,7 @@ pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
 };
+pub use local_models::{LocalModelClient, LocalModelError};
 pub use openai::OpenAiProvider;
 pub use presets::{
     DiscoveredLocalRuntime, LocalProbeKind, LocalRuntimeTarget, MAX_LOCAL_DISCOVERY_BODY_BYTES,

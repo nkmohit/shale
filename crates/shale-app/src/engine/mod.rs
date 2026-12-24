@@ -16,6 +16,7 @@ mod dispatch;
 mod image_metadata;
 mod import_export;
 mod knowledge;
+mod local_models;
 mod mcp;
 mod models;
 mod providers;

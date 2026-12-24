@@ -19,6 +19,9 @@ pub(super) enum LaneKey {
     Conversation(ConversationId),
     Folders,
     Providers,
+    /// Listing and deleting the models of one local runtime, so that an older list can
+    /// never arrive after a newer one.
+    LocalModels(ProviderId),
     Secrets,
     Presets,
     Preferences,
@@ -214,6 +217,8 @@ pub(super) enum BackgroundTaskKey {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
     },
+    /// One model download per local runtime.
+    PullLocalModel(ProviderId),
     CostSummary,
 }
 
@@ -412,6 +417,15 @@ impl EngineState {
         self.active_background_task_count
             .store(reg.tasks.len(), Ordering::SeqCst);
         true
+    }
+
+    /// Asks a running background task to stop. Does nothing if it is not running.
+    pub(super) fn cancel_background_task(&self, key: BackgroundTaskKey) {
+        if let Ok(reg) = self.background_tasks.lock()
+            && let Some(entry) = reg.tasks.get(&key)
+        {
+            entry.cancel.cancel();
+        }
     }
 
     pub(super) fn finish_background_task(&self, key: BackgroundTaskKey, generation: u64) {

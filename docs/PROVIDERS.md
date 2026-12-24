@@ -178,6 +178,23 @@ ollama serve
 - **Context window note**: Ollama defaults to a smaller context window (often 2k–4k tokens) unless configured via a Modelfile (`PARAMETER num_ctx 32768`) or server setting (`OLLAMA_CONTEXT_LENGTH`). For long multi-turn conversations, raise `OLLAMA_CONTEXT_LENGTH` before launching `ollama serve`.
 - **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to a local Ollama model. Web search, `@url`, and MCP servers can still go online.
 
+### Managing Installed Models (Ollama and LM Studio)
+
+Click **Manage models** on the Ollama or LM Studio card in **Settings → Providers** to see the installed models with their size and whether they are in use, and to download another one. Shale uses only the interfaces that both servers document:
+
+| | Ollama | LM Studio (0.4.0 or newer) |
+| --- | --- | --- |
+| List | `GET /api/tags`, `GET /api/ps` | `GET /api/v1/models` |
+| Download | `POST /api/pull` | `POST /api/v1/models/download` and its `status` endpoint |
+| Model name | From [ollama.com/library](https://ollama.com/library), such as `qwen3:8b`, or `hf.co/...` | From [lmstudio.ai/models](https://lmstudio.ai/models), such as `ibm/granite-4-micro`, or a Hugging Face link |
+| Stop a download | Yes. Downloading the same model again goes on from there. | Only in LM Studio. **Stop showing** hides the progress, and the download continues. |
+| Delete | `DELETE /api/delete`, after a question that names the model, its size, and whether it is in use | Only in LM Studio |
+
+- Neither server reports the free disk space, and both report the size only once a download has started.
+- A download starts only when you click **Download**, one at a time per server. It goes on by itself after a lost connection, but not after Shale was closed.
+- Requests go only to the server in the card's base URL, and only if it is on your computer or local network.
+- Ollama's cloud models (`...:cloud`) run on Ollama's servers, so Shale does not add them.
+
 ### LM Studio (`:1234`)
 
 1. Load a model in LM Studio and enable **Local Server** on port `1234` (default).
