@@ -342,7 +342,7 @@ pub(super) async fn handle_delete_preset(state: &Arc<EngineState>, preset_id: Pr
     .await
     {
         Ok(Ok(_)) => {
-            state.clear_cached_preset(preset_id);
+            state.note_deleted_preset();
             state.emit_presets_updated().await;
         }
         Ok(Err(err)) => {
