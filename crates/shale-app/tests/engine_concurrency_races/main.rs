@@ -15,8 +15,8 @@ use shale_bench::{
 };
 
 use shale_core::{
-    AppCommand, Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore,
+    AppCommand, Conversation, ConversationId, CoreEvent, Message, MessageId, MessageStatus,
+    ModelParams, NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore, WindowId,
 };
 
 use shale_store::{MemorySecretStore, Store};

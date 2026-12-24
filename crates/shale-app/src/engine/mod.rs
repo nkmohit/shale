@@ -37,12 +37,12 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
-    NotificationLevel, ProviderId, ProviderKind, SecretStore,
+    NotificationLevel, ProviderId, ProviderKind, SecretStore, WindowId,
 };
 use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -232,9 +232,56 @@ pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
     }
 }
 
+/// An [`AppCommand`] tagged with the window that issued it.
+struct WindowCommand {
+    /// `None` for the primary window (and single-window callers such as tests).
+    window_id: Option<WindowId>,
+    command: AppCommand,
+}
+
+/// Identifies one selection within one window, so that a pending load can tell
+/// whether the same window has since moved on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectionToken {
+    window_id: Option<WindowId>,
+    seq: u64,
+}
+
+/// Cloneable, non-blocking sender of [`AppCommand`]s to [`ShaleEngine`].
+#[derive(Clone)]
+pub struct CommandSender {
+    cmd_tx: mpsc::UnboundedSender<WindowCommand>,
+}
+
+impl CommandSender {
+    /// Enqueues a command issued by the primary window. Never blocks.
+    pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
+        self.send_scoped(None, cmd)
+    }
+
+    /// Enqueues a command issued by the secondary window `window_id`. Never blocks.
+    pub fn send_from_window(
+        &self,
+        window_id: WindowId,
+        cmd: AppCommand,
+    ) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
+        self.send_scoped(Some(window_id), cmd)
+    }
+
+    fn send_scoped(
+        &self,
+        window_id: Option<WindowId>,
+        command: AppCommand,
+    ) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
+        self.cmd_tx
+            .send(WindowCommand { window_id, command })
+            .map_err(|err| Box::new(mpsc::error::SendError(err.0.command)))
+    }
+}
+
 /// Handle held by the UI (or tests) to dispatch [`AppCommand`]s to [`ShaleEngine`].
 pub struct EngineHandle {
-    cmd_tx: mpsc::UnboundedSender<AppCommand>,
+    commands: CommandSender,
     event_broadcast_tx: broadcast::Sender<CoreEvent>,
     rss_bytes: Arc<AtomicU64>,
     active_arena_count: Arc<AtomicUsize>,
@@ -247,15 +294,15 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    /// Enqueues a command for off-thread execution. Never blocks.
+    /// Enqueues a primary-window command for off-thread execution. Never blocks.
     pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
-        self.cmd_tx.send(cmd).map_err(Box::new)
+        self.commands.send(cmd)
     }
 
     /// Clones the underlying unbounded command sender (for GPUI view callbacks).
     #[must_use]
-    pub fn command_sender(&self) -> mpsc::UnboundedSender<AppCommand> {
-        self.cmd_tx.clone()
+    pub fn command_sender(&self) -> CommandSender {
+        self.commands.clone()
     }
 
     /// Subscribes an additional consumer (such as a secondary GPUI window) to the
@@ -409,7 +456,8 @@ struct EngineState {
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
     search: SearchCoordinator,
-    selection_seq: AtomicU64,
+    /// Latest selection sequence of each window (`None` is the primary window).
+    selection_seqs: Mutex<HashMap<Option<WindowId>, u64>>,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
     active_arena_count: Arc<AtomicUsize>,
     active_quick_ask: Mutex<Option<QuickAskRun>>,
@@ -493,7 +541,7 @@ impl ShaleEngine {
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
             search: SearchCoordinator::new(),
-            selection_seq: AtomicU64::new(0),
+            selection_seqs: Mutex::new(HashMap::new()),
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),
             active_quick_ask: Mutex::new(None),
@@ -540,7 +588,7 @@ impl ShaleEngine {
         });
 
         let handle = EngineHandle {
-            cmd_tx,
+            commands: CommandSender { cmd_tx },
             event_broadcast_tx,
             rss_bytes,
             active_arena_count,
@@ -587,12 +635,33 @@ impl EngineState {
         );
     }
 
-    fn next_selection_seq(&self) -> u64 {
-        self.selection_seq.fetch_add(1, Ordering::SeqCst) + 1
+    /// Starts a new selection in `window_id`, superseding only that window's earlier ones.
+    fn begin_selection(&self, window_id: Option<WindowId>) -> SelectionToken {
+        let mut seqs = self
+            .selection_seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let seq = seqs.entry(window_id).or_insert(0);
+        *seq += 1;
+        SelectionToken {
+            window_id,
+            seq: *seq,
+        }
     }
 
-    fn current_selection_seq(&self) -> u64 {
-        self.selection_seq.load(Ordering::SeqCst)
+    fn current_selection(&self, window_id: Option<WindowId>) -> SelectionToken {
+        let seqs = self
+            .selection_seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        SelectionToken {
+            window_id,
+            seq: seqs.get(&window_id).copied().unwrap_or(0),
+        }
+    }
+
+    fn is_current_selection(&self, selection: SelectionToken) -> bool {
+        self.current_selection(selection.window_id) == selection
     }
 
     fn enqueue_lane<F>(&self, key: LaneKey, fut: F)

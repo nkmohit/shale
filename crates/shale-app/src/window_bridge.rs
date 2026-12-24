@@ -30,9 +30,17 @@ const MAX_EVENTS_PER_TICK: usize = 64;
 
 /// Returns `false` for window-scoped [`CoreEvent`] variants that belong to a
 /// different window, avoiding unnecessary cross-window wakes and updates.
-fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId) -> bool {
+fn should_deliver_event_to_window(
+    event: &CoreEvent,
+    target_window_id: WindowId,
+    is_primary: bool,
+) -> bool {
     match event {
         CoreEvent::SearchResults { window_id, .. } => *window_id == target_window_id,
+        // The engine knows the primary window as `None`.
+        CoreEvent::ConversationLoadFailed { window_id, .. } => {
+            window_id.map_or(is_primary, |id| id == target_window_id)
+        }
         _ => true,
     }
 }
@@ -40,7 +48,8 @@ fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId)
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
     pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
-    pub(crate) on_command: CommandCallback,
+    /// Sends a command to the engine on behalf of the given secondary window.
+    pub(crate) on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
@@ -118,7 +127,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
     let SecondaryWindowBridgeConfig {
         event_broadcaster,
         mut new_window_rx,
-        on_command,
+        on_window_command,
         on_new_window,
         rss_atomic,
         deferred_secrets,
@@ -138,6 +147,13 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             };
 
             let mut win_rx = event_broadcaster.subscribe();
+            let mut win_state = ShaleUiState::default();
+            let win_id = win_state.window_id;
+            // Tag everything this window sends (including its own lag resyncs) so its
+            // selections never supersede another window's in-flight load.
+            let send_window_command = Arc::clone(&on_window_command);
+            let on_command: CommandCallback =
+                Arc::new(move |cmd: AppCommand| send_window_command(win_id, cmd));
             let win_cmd = Arc::clone(&on_command);
             let win_new_win = Arc::clone(&on_new_window);
             let win_rss = Arc::clone(&rss_atomic);
@@ -145,8 +161,6 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_hotkeys = hotkey_router.clone();
             let win_stop = ui_stop.clone();
 
-            let mut win_state = ShaleUiState::default();
-            let win_id = win_state.window_id;
             win_state.multi_window_scoped = true;
             win_state.pending_conversation_id = target_conv;
             win_state.perf.rss_mb = rss_bytes_to_mb(win_rss.load(Ordering::Relaxed));
@@ -253,7 +267,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
                     let mut batch = Vec::with_capacity(8);
                     if let Some(ev) = first_event {
-                        if should_deliver_event_to_window(&ev, win_id) {
+                        if should_deliver_event_to_window(&ev, win_id, false) {
                             batch.push(ev);
                         }
                         let mut drained = 1usize;
@@ -261,7 +275,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             match win_rx.try_recv() {
                                 Ok(ev) => {
                                     drained += 1;
-                                    if should_deliver_event_to_window(&ev, win_id) {
+                                    if should_deliver_event_to_window(&ev, win_id, false) {
                                         batch.push(ev);
                                     }
                                 }
@@ -283,10 +297,20 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                                         adjust_event_for_secret_status(ev, secret_status.as_ref());
                                     v.apply_core_event(ev, window, cx);
                                 }
-                            });
+                                // After another lag, the resync below chooses again.
+                                if lagged_skipped == 0 {
+                                    v.state_mut().take_deferred_resync()
+                                } else {
+                                    None
+                                }
+                            })
                         });
-                        if updated.is_err() {
-                            break;
+                        match updated {
+                            Ok(Some(conversation_id)) => {
+                                (resync_cmd)(AppCommand::SelectConversation { conversation_id });
+                            }
+                            Ok(None) => {}
+                            Err(_) => break,
                         }
                     }
 
@@ -296,10 +320,10 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             "secondary window CoreEvent broadcast receiver lagged; resyncing workspace state"
                         );
                         (resync_cmd)(AppCommand::SyncWindowState);
-                        let active_conv = win_handle.update(cx, |_, _, cx| {
-                            win_view.read(cx).state().active_conversation_id()
+                        let resync_conv = win_handle.update(cx, |_, _, cx| {
+                            win_view.update(cx, |v, _| v.state_mut().begin_lag_resync())
                         });
-                        match active_conv {
+                        match resync_conv {
                             Ok(Some(conv_id)) => {
                                 (resync_cmd)(AppCommand::SelectConversation {
                                     conversation_id: conv_id,
@@ -604,7 +628,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             };
 
             let mut batch = Vec::with_capacity(8);
-            if should_deliver_event_to_window(&first_event, primary_window_id) {
+            if should_deliver_event_to_window(&first_event, primary_window_id, true) {
                 batch.push(first_event);
             }
             let mut drained = 1usize;
@@ -612,7 +636,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 match event_rx.try_recv() {
                     Ok(ev) => {
                         drained += 1;
-                        if should_deliver_event_to_window(&ev, primary_window_id) {
+                        if should_deliver_event_to_window(&ev, primary_window_id, true) {
                             batch.push(ev);
                         }
                     }
@@ -643,6 +667,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
+    use shale_core::{Conversation, ConversationTree, SecretStore};
+    use shale_store::secrets::MemorySecretStore;
 
     use super::*;
 
@@ -671,12 +697,124 @@ mod tests {
             message: "Shared event".into(),
         };
 
-        assert!(should_deliver_event_to_window(&ev_a, win_a));
-        assert!(!should_deliver_event_to_window(&ev_a, win_b));
-        assert!(should_deliver_event_to_window(&ev_b, win_b));
-        assert!(!should_deliver_event_to_window(&ev_b, win_a));
-        assert!(should_deliver_event_to_window(&shared, win_a));
-        assert!(should_deliver_event_to_window(&shared, win_b));
+        assert!(should_deliver_event_to_window(&ev_a, win_a, false));
+        assert!(!should_deliver_event_to_window(&ev_a, win_b, false));
+        assert!(should_deliver_event_to_window(&ev_b, win_b, false));
+        assert!(!should_deliver_event_to_window(&ev_b, win_a, false));
+        assert!(should_deliver_event_to_window(&shared, win_a, false));
+        assert!(should_deliver_event_to_window(&shared, win_b, false));
+    }
+
+    #[test]
+    fn failed_load_reaches_only_the_window_that_asked() {
+        let (window, other) = (WindowId::new(), WindowId::new());
+        let failed = |window_id| CoreEvent::ConversationLoadFailed {
+            window_id,
+            conversation_id: ConversationId::new(),
+        };
+
+        let secondary = failed(Some(window));
+        assert!(should_deliver_event_to_window(&secondary, window, false));
+        assert!(!should_deliver_event_to_window(&secondary, other, false));
+        assert!(!should_deliver_event_to_window(&secondary, other, true));
+
+        let primary = failed(None);
+        assert!(should_deliver_event_to_window(&primary, window, true));
+        assert!(!should_deliver_event_to_window(&primary, window, false));
+    }
+
+    /// Issue #482: a window that lags while it waits for a chat that cannot be opened must
+    /// reload the chat on screen, both at once and after every later lag.
+    #[gpui::test]
+    fn lagging_secondary_window_recovers_from_selecting_a_deleted_chat(cx: &mut TestAppContext) {
+        let (events, _) = broadcast::channel(2);
+        let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let ui_stop = CancellationToken::new();
+        let _stop_on_exit = ui_stop.clone().drop_guard();
+        let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
+            Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
+        });
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            spawn_secondary_window_loop(
+                cx,
+                SecondaryWindowBridgeConfig {
+                    event_broadcaster: events.clone(),
+                    new_window_rx,
+                    on_window_command: Arc::new(move |_, command| {
+                        let _ = command_tx.send(command);
+                    }),
+                    on_new_window: Arc::new(|_| {}),
+                    rss_atomic: Arc::new(AtomicU64::new(0)),
+                    deferred_secrets: secrets,
+                    hotkey_router: HotkeyWindowRouter::default(),
+                    ui_stop,
+                },
+            );
+        });
+        let mut selected = || {
+            std::iter::from_fn(|| command_rx.try_recv().ok())
+                .filter_map(|command| match command {
+                    AppCommand::SelectConversation { conversation_id } => Some(conversation_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let lose_events = |cx: &mut TestAppContext| {
+            for _ in 0..8 {
+                let _ = events.send(CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Info".into(),
+                    message: "Filler".into(),
+                });
+            }
+            cx.run_until_parked();
+        };
+
+        let open_chat = Conversation::new("Open");
+        let open_id = open_chat.id;
+        new_window_tx.send(Some(open_id)).expect("window loop runs");
+        cx.run_until_parked();
+        let _ = events.send(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::new(open_chat)),
+        });
+        cx.run_until_parked();
+        assert_eq!(selected(), [open_id]);
+
+        let deleted_id = ConversationId::new();
+        let window = cx.windows()[0].downcast::<gpui_kit::base::Root>();
+        let view = window
+            .expect("root view")
+            .read_with(cx, |root, _| {
+                root.view().clone().downcast::<ShaleRootView>()
+            })
+            .expect("window is open")
+            .expect("Shale view");
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.state_mut().pending_conversation_id = Some(deleted_id);
+            });
+        });
+
+        lose_events(cx);
+        assert_eq!(selected(), [deleted_id], "the user's click comes first");
+
+        // The engine's answer to a selection of a deleted chat.
+        let _ = events.send(CoreEvent::ConversationDeleted {
+            conversation_id: deleted_id,
+        });
+        cx.run_until_parked();
+        assert_eq!(selected(), [open_id], "the skipped chat is reloaded");
+
+        lose_events(cx);
+        assert_eq!(selected(), [open_id], "later lags reload the open chat");
+        cx.update(|cx| {
+            assert_eq!(
+                view.read(cx).state().active_conversation_id(),
+                Some(open_id)
+            );
+        });
     }
 
     #[gpui::test]

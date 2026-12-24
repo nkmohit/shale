@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel,
-    PresetId, ProviderId, ProviderKind, SearchIndexStatus,
+    AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, PresetId,
+    ProviderId, ProviderKind, SearchIndexStatus,
 };
 use shale_providers::detect_local_servers;
 use tokio::sync::{mpsc, watch};
@@ -15,7 +15,7 @@ use super::*;
 
 pub(super) async fn run_engine_loop(
     state: Arc<EngineState>,
-    mut cmd_rx: mpsc::UnboundedReceiver<AppCommand>,
+    mut cmd_rx: mpsc::UnboundedReceiver<WindowCommand>,
     startup_max_seq: Option<i64>,
 ) {
     if state.shutdown.is_cancelled() {
@@ -99,7 +99,9 @@ pub(super) fn spawn_bootstrap(
     let mut tasks = Vec::new();
     let (convs_ready_tx, convs_ready_rx) = watch::channel(false);
     let (initial_models_ready_tx, initial_models_ready_rx) = watch::channel(false);
-    let initial_selection_seq = state.current_selection_seq();
+    // The initial tree is for the primary window, so only that window's own
+    // selection may pre-empt it.
+    let initial_selection = state.current_selection(None);
 
     // 1. Recover interrupted rows from any prior crash (bounded to `startup_max_seq` so
     // early live turns inserted after startup are never clobbered), emit ConversationsLoaded
@@ -168,17 +170,16 @@ pub(super) fn spawn_bootstrap(
             }
 
             if let Some(first_conv_id) = first_conv_id
-                && conv_state.current_selection_seq() == initial_selection_seq
+                && conv_state.is_current_selection(initial_selection)
             {
                 let tree_state = Arc::clone(&conv_state);
                 conv_state.enqueue_conversation_task(first_conv_id, async move {
                     if tree_state.shutdown.is_cancelled()
-                        || tree_state.current_selection_seq() != initial_selection_seq
+                        || !tree_state.is_current_selection(initial_selection)
                     {
                         return;
                     }
-                    handle_select_conversation(&tree_state, first_conv_id, initial_selection_seq)
-                        .await;
+                    handle_select_conversation(&tree_state, first_conv_id, initial_selection).await;
                 });
             }
         }));
