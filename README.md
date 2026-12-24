@@ -194,6 +194,8 @@ Deep dive: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Installing the Linux Release Archive
 
+There are also `.deb`, `.rpm`, Flatpak and AppImage files for `x86_64` and `aarch64`. See [Installing Shale on Linux](docs/INSTALL_LINUX.md) for all of them, for what Shale needs from your system, and for the limits of the Flatpak.
+
 Extract the archive and run its installer as your normal user, not with `sudo`. It installs for that user only:
 
 ```bash
@@ -258,6 +260,7 @@ SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots cargo test -p shale-ui --test render
 - [`docs/KNOWLEDGE.md`](docs/KNOWLEDGE.md) — Local Folder Knowledge Base RAG, built-in lexical BM25 + feature-hashed fallback, optional `/v1/embeddings` semantic retrieval, and `[1]` citations
 - [`docs/MIGRATION.md`](docs/MIGRATION.md) — Switching from ChatGPT, Claude, Cherry Studio, Chatbox, Open WebUI, Claude Desktop, Cursor, VS Code, Zed, and Continue
 - [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — Configuring 29 presets (21 cloud + 8 local), startup detection of Ollama and LM Studio, and on-demand discovery of 8 local runtimes
+- [`docs/INSTALL_LINUX.md`](docs/INSTALL_LINUX.md) — Linux packages, what they need from the system, and the limits of the Flatpak
 - [`docs/VOICE.md`](docs/VOICE.md) — Dictation, read-aloud, transcription and speech endpoints, and microphone permissions
 - [`docs/MCP.md`](docs/MCP.md) — Configuring stdio and Streamable HTTP MCP servers and tool approval security
 - [`docs/WEB_SEARCH.md`](docs/WEB_SEARCH.md) — Built-in web search and page fetch tools, search backends, and provider-native search

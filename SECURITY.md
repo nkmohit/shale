@@ -47,7 +47,7 @@ Shale is designed as a **local-first** AI desktop client with strict credential 
   - a configured remote LLM provider, a remote Streamable HTTP MCP server, or an optional non-loopback `/v1/embeddings` endpoint for semantic RAG. Local (`stdio`) MCP servers can also use the network themselves;
   - **web search** (off by default): `web_search` sends a query that the model writes from the chat to the selected search service (your SearXNG instance, Brave, Tavily, or Kagi). With **Provider search** on, Anthropic runs the searches on its own servers without asking you;
   - **page fetching**: `web_fetch` (offered while web search is on) and `@url` connect from your computer (through your proxy, if one is set) to the public site in the address and to any public site it redirects to;
-  - an optional transcription or speech endpoint that you set in **Settings → General → Voice** (see [`docs/VOICE.md`](docs/VOICE.md)). A recording is sent only after you finish a dictation, and message text only when you choose **Read aloud** with a speech endpoint turned on;
+  - **voice** (off by default): an optional transcription or speech endpoint that you set in **Settings → General → Voice** (see [`docs/VOICE.md`](docs/VOICE.md)). A recording is sent only after you finish a dictation, and message text only when you choose **Read aloud** with a speech endpoint turned on;
   - a manual update check, which contacts GitHub.
 
   `web_search` and `web_fetch` also work with local models. Local models (Ollama, LM Studio, llama.cpp, etc.) therefore run offline only while web search is off and no other feature above is in use. The default lexical RAG engine always runs offline. See [`docs/WEB_SEARCH.md`](docs/WEB_SEARCH.md).
@@ -65,7 +65,7 @@ All ten parsers that process untrusted bytes (provider SSE streams, Markdown blo
 Every tagged release is published by `.github/workflows/release.yml` with:
 
 - **A signed checksum manifest:** `SHA256SUMS.txt` with a detached minisign signature, `SHA256SUMS.txt.minisig`. The public key is committed at `crates/shale-providers/release-signing.pub` and compiled into Shale, and the update checker rejects a manifest that is missing, unsigned, tampered with, or signed for another release. The checker does not download the release itself, so [check the file you download](#checking-a-download-yourself).
-- **Build provenance:** a keyless GitHub attestation for every asset. Verify it with `gh attestation verify <asset> --repo nkmohit/shale`.
+- **Build provenance:** a keyless GitHub attestation for every asset. It is weaker proof than the signature and the hash together: `gh attestation verify <asset> --repo nkmohit/shale` alone only shows that some workflow in this repository, on any branch, attested the file. Name the workflow and the tag too: `gh attestation verify <asset> --repo nkmohit/shale --signer-workflow nkmohit/shale/.github/workflows/release.yml --source-ref refs/tags/<tag>`. It does not replace [the check below](#checking-a-download-yourself).
 - **An SBOM:** `shale-<version>-sbom.cdx.json` (CycloneDX) lists the Cargo dependencies for all targets and the WiX Toolset version that built the MSI.
 
 A tag cannot be released until the maintainer has configured the signing key. See [Release Signing](CONTRIBUTING.md#release-signing).

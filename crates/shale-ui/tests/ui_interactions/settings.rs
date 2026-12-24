@@ -1571,6 +1571,38 @@ fn several_exports_at_once_each_get_their_question_426(cx: &mut TestAppContext) 
     assert_eq!(windows[1].sent(cx).1, []);
 }
 
+/// In the Flatpak, the dialog returns a path of the document portal. Its folders mean nothing to
+/// the user, and a numbered file next to it would never reach the host.
+#[gpui_kit::test]
+fn portal_destination_shows_only_its_name_and_offers_no_second_file_414(cx: &mut TestAppContext) {
+    let window = ExportWindow::open(cx);
+    let own_id = window.id(cx);
+    let path = "/run/user/1000/doc/1a2b3c/notes.md";
+
+    window.pick(cx, path);
+    let shown = cx.update(|cx| {
+        let input = window.view.read(cx).export_path_input().clone();
+        input.read(cx).value().to_string()
+    });
+    assert_eq!(shown, "notes.md");
+    window.click(cx, "export-md-btn");
+    assert_eq!(
+        window.sent(cx).1,
+        [(path.to_owned(), SavePermission::CreateOnly)]
+    );
+
+    window.receive(cx, existing_file_question(own_id, path, file_identity(1)));
+    let (_, detail) = cx.pending_prompt().expect("a question is open");
+    assert!(!detail.contains("/run/"), "{detail}");
+    assert!(!detail.contains("Keep Both"), "{detail}");
+    cx.simulate_prompt_answer("Replace");
+    cx.run_until_parked();
+    assert_eq!(
+        window.sent(cx).1,
+        [(path.to_owned(), SavePermission::Replace(file_identity(1)))]
+    );
+}
+
 /// On macOS, GPUI puts the keyboard focus on the last button that is not Cancel, so Space presses
 /// it. The first button would get the Return key. Neither may be Replace.
 #[gpui_kit::test]

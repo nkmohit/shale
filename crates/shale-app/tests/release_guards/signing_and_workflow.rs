@@ -393,9 +393,13 @@ fn signing_steps_call_the_guard_before_the_unsigned_path() {
 /// Dictation needs both halves: the purpose string, without which macOS kills the
 /// app on first microphone access, and the hardened-runtime entitlement.
 #[test]
-fn macos_bundle_declares_microphone_use() {
+fn macos_bundle_declares_microphone_and_folder_use() {
     let info = include_str!("../../../../packaging/macos/Info.plist");
     assert!(info.contains("<key>NSMicrophoneUsageDescription</key>"));
+    // macOS shows these when Shale first opens a file in one of the protected folders.
+    for folder in ["Desktop", "Documents", "Downloads"] {
+        assert!(info.contains(&format!("<key>NS{folder}FolderUsageDescription</key>")));
+    }
 
     let entitlements = include_str!("../../../../packaging/macos/Shale.entitlements");
     assert!(entitlements.contains("<key>com.apple.security.device.audio-input</key>"));

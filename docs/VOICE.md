@@ -1,5 +1,7 @@
 # Voice: Dictation and Read-Aloud
 
+> Voice is not available in the Flatpak. See [Limits of the Flatpak](INSTALL_LINUX.md#limits-of-the-flatpak).
+
 Shale can turn speech into draft text and read messages aloud. Both are off the UI thread, and nothing is recorded or uploaded until you ask for it.
 
 ---

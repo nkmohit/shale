@@ -28,6 +28,8 @@
 #     Compares ${GITHUB_REF_NAME#v} to the cargo metadata workspace version.
 #   msi-version <semver>
 #     Prints the 4-part Windows Installer (MSI) version for <semver>.
+#   verify-artifacts <version> <directory>
+#     Fails unless <directory> holds a non-empty file for every release artifact.
 #   verify-windows-exe <path-to-exe> [windows|console]
 #     Fails unless the PE has that subsystem (default windows), the Shale icon,
 #     and a FileVersion equal to the cargo metadata workspace version. A
@@ -38,7 +40,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 usage() {
-  echo "usage: release_guards.sh <macos-plan|windows-plan|checksums-plan|print-workspace-version|compare-versions|assert-tag-version|msi-version|verify-windows-exe>" >&2
+  echo "usage: release_guards.sh <macos-plan|windows-plan|checksums-plan|print-workspace-version|compare-versions|assert-tag-version|msi-version|verify-artifacts|verify-windows-exe>" >&2
   exit 2
 }
 
@@ -258,6 +260,41 @@ msi_version() {
   ) | tr -d '\r'
 }
 
+# Every file that a release must publish, one per line. SHA256SUMS.txt covers
+# whatever the build jobs uploaded, so a missing file would otherwise go unnoticed.
+expected_artifacts() {
+  local version="$1"
+  local arch extension
+  for arch in aarch64 x86_64; do
+    for extension in app.tar.gz dmg; do
+      printf 'shale-%s-%s-apple-darwin.%s\n' "${version}" "${arch}" "${extension}"
+    done
+    for extension in tar.gz AppImage AppImage.zsync deb rpm flatpak; do
+      printf 'shale-%s-%s-unknown-linux-gnu.%s\n' "${version}" "${arch}" "${extension}"
+    done
+    printf 'shale-%s-%s-pc-windows-msvc.zip\n' "${version}" "${arch}"
+    printf 'shale-%s-%s.msi\n' "${version}" "${arch}"
+  done
+  printf 'shale-%s-sbom.cdx.json\n' "${version}"
+}
+
+verify_artifacts() {
+  local version="$1"
+  local directory="$2"
+  local incomplete=0
+  local name
+  while IFS= read -r name; do
+    if [[ ! -s "${directory}/${name}" ]]; then
+      echo "::error::Release artifact ${name} is missing or empty." >&2
+      incomplete=1
+    fi
+  done < <(expected_artifacts "${version}")
+  if (( incomplete )); then
+    exit 1
+  fi
+  echo "Every release artifact for ${version} is present."
+}
+
 verify_windows_exe() {
   local exe="$1"
   local subsystem="$2"
@@ -302,6 +339,13 @@ main() {
         exit 2
       fi
       msi_version "$2"
+      ;;
+    verify-artifacts)
+      if [[ $# -ne 3 ]]; then
+        echo "usage: release_guards.sh verify-artifacts <version> <directory>" >&2
+        exit 2
+      fi
+      verify_artifacts "$2" "$3"
       ;;
     verify-windows-exe)
       if [[ $# -lt 2 || $# -gt 3 ]]; then

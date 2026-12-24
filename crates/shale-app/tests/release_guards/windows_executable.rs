@@ -277,7 +277,7 @@ fn release_workflow_verifies_the_executable_between_build_and_signing() {
             .unwrap_or_else(|| panic!("build-windows is missing {needle:?}"))
     };
     let verify = position(
-        "release_guards.sh verify-windows-exe target/x86_64-pc-windows-msvc/release/shale.exe",
+        r#"release_guards.sh verify-windows-exe "target/${RUST_TARGET}/release/shale.exe""#,
     );
     assert!(position("name: Build release binary") < verify);
     assert!(verify < position("name: Sign shale.exe"));

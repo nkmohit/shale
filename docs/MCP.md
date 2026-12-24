@@ -50,6 +50,8 @@ Each server is represented by `shale_core::mcp::McpServerConfig`:
 
 ### Stdio Transport (`"type": "stdio"`)
 
+> In the Flatpak, stdio servers that need programs from your system, such as `npx`, `uvx` or `docker`, do not work. See [Limits of the Flatpak](INSTALL_LINUX.md#limits-of-the-flatpak).
+
 Runs a local MCP server as a child process speaking newline-delimited JSON-RPC 2.0 over `stdin`/`stdout`.
 
 | Property | Behavior |
