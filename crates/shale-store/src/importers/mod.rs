@@ -15,6 +15,11 @@
 //! message count bounds, validate timestamps and roles, deduplicate existing
 //! conversations (a newer Shale JSON export adds its new messages to them), and persist atomically inside SQLite WAL transactions with
 //! automatic FTS5 full-text indexing.
+//!
+//! ChatGPT files and directories are the exception: they routinely exceed the
+//! byte bound, so they are delegated to the streaming importer in
+//! [`crate::import_chatgpt`], which bounds and commits each conversation
+//! separately instead of buffering the whole archive.
 
 mod chatbox;
 mod cherry;
@@ -31,14 +36,18 @@ mod types;
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::ConversationTree;
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
-use crate::import_chatgpt::import_chatgpt_in_tx;
+use crate::import_chatgpt::{
+    StreamEvent, already_stored_warning, collect_input_files, import_chatgpt_in_tx,
+    skip_bom_and_whitespace, stream_export_files,
+};
 
 use chatbox::parse_chatbox;
 use cherry::parse_cherry_studio;
@@ -49,6 +58,7 @@ use markdown::parse_markdown;
 pub(crate) use markdown::update_fence_state;
 use materialize::materialize_conversation;
 use openwebui::parse_open_webui;
+pub(crate) use persist::quoted_title;
 use persist::{PersistNotes, persist_tree_tx};
 use shale::parse_shale_json;
 
@@ -66,6 +76,9 @@ impl Store {
     /// Auto-detects the source format (unless overridden in `options`), validates
     /// size/depth/message-count bounds, parses the export, and persists all
     /// conversations atomically in a SQLite WAL transaction with FTS5 indexing.
+    ///
+    /// ChatGPT paths are streamed and committed per conversation instead; see
+    /// [`Store::import_auto_path_with_progress_cancellable`].
     pub fn import_auto<'a>(
         &self,
         input: impl Into<ImportInput<'a>>,
@@ -91,13 +104,33 @@ impl Store {
     ) -> StoreResult<ImportReport> {
         import_auto(self, ImportInput::path(path.as_ref()), options)
     }
+
+    /// Like [`Store::import_auto_path`], reporting running totals through
+    /// `progress` and stopping when `cancel` is set.
+    ///
+    /// ChatGPT files and directories commit one conversation at a time. They
+    /// report progress every few conversations. An error after some of them were
+    /// processed is [`StoreError::ImportInterrupted`], which says how much was kept.
+    /// When cancelled they
+    /// return `Ok` with [`ImportReport::cancelled`] set, and every conversation
+    /// committed so far is kept. Other formats are parsed as a whole: `cancel`
+    /// is only checked before parsing starts, and `progress` is not called.
+    pub fn import_auto_path_with_progress_cancellable(
+        &self,
+        path: impl AsRef<Path>,
+        options: ImportOptions,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(&ImportReport),
+    ) -> StoreResult<ImportReport> {
+        import_path(self, path.as_ref(), options, cancel, &mut progress)
+    }
 }
 
 /// Auto-detects the export format and imports conversations into `store`.
 pub fn import_auto<'a>(
     store: &Store,
     input: impl Into<ImportInput<'a>>,
-    mut options: ImportOptions,
+    options: ImportOptions,
 ) -> StoreResult<ImportReport> {
     let max_bytes = options.effective_max_bytes();
     let max_depth = options.effective_max_depth();
@@ -105,49 +138,7 @@ pub fn import_auto<'a>(
 
     match input.into() {
         ImportInput::Path(path) => {
-            let meta = std::fs::metadata(path)?;
-            if meta.is_dir() {
-                return import_directory(store, path, &options, max_bytes, max_depth, max_messages);
-            }
-            if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-            {
-                return Err(StoreError::Import(
-                    "zip archives are not read directly; extract the archive and import the JSON, \
-                     Markdown, or JSONL file"
-                        .to_owned(),
-                ));
-            }
-            let max_bytes = if meta.len() > max_bytes as u64 {
-                // Only an oversized file needs the sniff that may raise its limit. The
-                // extra bytes let the sniffer see that the content continues.
-                let mut start = Vec::new();
-                File::open(path)?
-                    .take(2 * FORMAT_SNIFF_PREFIX_BYTES as u64)
-                    .read_to_end(&mut start)?;
-                byte_limit_for(&start, &options)
-            } else {
-                max_bytes
-            };
-            let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-            if meta.len() > max_bytes_u64 {
-                return Err(StoreError::Import(format!(
-                    "input file size ({} bytes) exceeds maximum allowed limit of {max_bytes} bytes",
-                    meta.len()
-                )));
-            }
-            if options.default_title.is_none()
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            {
-                let trimmed = stem.trim();
-                if !trimmed.is_empty() {
-                    options.default_title = Some(trimmed.to_owned());
-                }
-            }
-            let file = File::open(path)?;
-            let bytes = read_input_bounded(file, max_bytes, &options)?;
-            import_bytes(store, Cow::Owned(bytes), &options, max_depth, max_messages)
+            import_path(store, path, options, &AtomicBool::new(false), &mut |_| {})
         }
         ImportInput::Bytes(bytes) => {
             let max_bytes = if bytes.len() > max_bytes {
@@ -192,6 +183,175 @@ pub fn import_auto_file(
     options: ImportOptions,
 ) -> StoreResult<ImportReport> {
     import_auto(store, ImportInput::path(path.as_ref()), options)
+}
+
+fn import_path(
+    store: &Store,
+    path: &Path,
+    mut options: ImportOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&ImportReport),
+) -> StoreResult<ImportReport> {
+    let max_bytes = options.effective_max_bytes();
+    let max_depth = options.effective_max_depth();
+    let max_messages = options.effective_max_messages();
+
+    let meta = std::fs::metadata(path)?;
+    if meta.is_dir() {
+        if options.allows_chatgpt_streaming() {
+            let files = collect_input_files(path)?;
+            let format = match options.format_override {
+                Some(format) => format,
+                None => sniff_first_non_blank_file(&files)?,
+            };
+            ensure_directory_format(format)?;
+            return stream_chatgpt_files(store, &files, options.optimize_fts, cancel, progress);
+        }
+        return import_directory(store, path, &options, max_bytes, max_depth, max_messages);
+    }
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        return Err(StoreError::Import(
+            "zip archives are not read directly; extract the archive and import the JSON, \
+             Markdown, or JSONL file"
+                .to_owned(),
+        ));
+    }
+    // The size limit protects the whole-file parsers below, so classify the file
+    // first and let ChatGPT exports of any size take the streaming importer.
+    if meta.is_file() && options.allows_chatgpt_streaming() {
+        let sniffed = match options.format_override {
+            Some(format) => Ok(Some(format)),
+            None => sniff_file_format(path),
+        };
+        match sniffed {
+            Ok(Some(ImportSourceFormat::ChatGpt)) => {
+                let files = [path.to_path_buf()];
+                return stream_chatgpt_files(store, &files, options.optimize_fts, cancel, progress);
+            }
+            Ok(Some(format)) => {
+                if cancel.load(Ordering::Acquire) {
+                    let mut report = ImportReport::new(format);
+                    report.cancelled = true;
+                    return Ok(report);
+                }
+                options.format_override = Some(format);
+            }
+            Ok(None) => return Err(StoreError::Import("import input is empty".to_owned())),
+            // `import_bytes` detects a small file again and can name the real reason,
+            // such as JSON that is nested too deeply.
+            Err(err) if meta.len() > max_bytes as u64 => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    let max_bytes = if meta.len() > max_bytes as u64 {
+        // Only an oversized file needs the look at its start that may raise its limit.
+        // The extra bytes let the sniffer see that the content continues.
+        let mut start = Vec::new();
+        File::open(path)?
+            .take(2 * FORMAT_SNIFF_PREFIX_BYTES as u64)
+            .read_to_end(&mut start)?;
+        byte_limit_for(&start, &options)
+    } else {
+        max_bytes
+    };
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > max_bytes_u64 {
+        return Err(StoreError::Import(format!(
+            "input file size ({} bytes) exceeds maximum allowed limit of {max_bytes} bytes",
+            meta.len()
+        )));
+    }
+    if options.default_title.is_none()
+        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+    {
+        let trimmed = stem.trim();
+        if !trimmed.is_empty() {
+            options.default_title = Some(trimmed.to_owned());
+        }
+    }
+    let file = File::open(path)?;
+    let bytes = read_input_bounded(file, max_bytes, &options)?;
+    import_bytes(store, Cow::Owned(bytes), &options, max_depth, max_messages)
+}
+
+/// Detects the format of `path` from a bounded prefix, or returns `None` when the
+/// file holds nothing but whitespace.
+fn sniff_file_format(path: &Path) -> StoreResult<Option<ImportSourceFormat>> {
+    let mut reader = BufReader::new(File::open(path)?);
+    if skip_bom_and_whitespace(&mut reader)?.is_none() {
+        return Ok(None);
+    }
+    // One byte past the sniff window tells `detect_import_format` that the
+    // content is truncated, so it does not demand a complete JSON document.
+    let mut prefix = Vec::with_capacity(FORMAT_SNIFF_PREFIX_BYTES + 1);
+    reader
+        .take(FORMAT_SNIFF_PREFIX_BYTES as u64 + 1)
+        .read_to_end(&mut prefix)?;
+    detect_import_format(&prefix).map(Some)
+}
+
+fn sniff_first_non_blank_file(files: &[PathBuf]) -> StoreResult<ImportSourceFormat> {
+    for file in files {
+        if let Some(format) = sniff_file_format(file)? {
+            return Ok(format);
+        }
+    }
+    Err(StoreError::Import(
+        "all files in directory are empty".to_owned(),
+    ))
+}
+
+fn ensure_directory_format(format: ImportSourceFormat) -> StoreResult<()> {
+    if format != ImportSourceFormat::ChatGpt {
+        return Err(StoreError::Import(format!(
+            "directory shard import is only supported for ChatGPT exports (detected {format})"
+        )));
+    }
+    Ok(())
+}
+
+/// Runs the streaming ChatGPT importer and translates its totals and skip
+/// reasons into the universal [`ImportReport`].
+fn stream_chatgpt_files(
+    store: &Store,
+    files: &[PathBuf],
+    optimize_fts: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&ImportReport),
+) -> StoreResult<ImportReport> {
+    let mut report = ImportReport::new(ImportSourceFormat::ChatGpt);
+    let result = stream_export_files(store, files, cancel, false, &mut |event| match event {
+        StreamEvent::Progress(totals) => {
+            report.set_chatgpt_totals(totals);
+            progress(&report);
+        }
+        StreamEvent::SkippedInvalid(reason) => report.push_warning(reason),
+    });
+    let (totals, error) = match result {
+        Ok(totals) => (totals, None),
+        Err(interrupted) => (interrupted.totals, Some(interrupted.source)),
+    };
+    report.set_chatgpt_totals(&totals);
+    if totals.skipped_existing > 0 {
+        report.push_leading_warning(already_stored_warning(totals.skipped_existing));
+    }
+    if let Some(source) = error {
+        if report.conversations_imported == 0 && report.skipped == 0 {
+            return Err(source);
+        }
+        return Err(StoreError::ImportInterrupted {
+            source: Box::new(source),
+            report: Box::new(report),
+        });
+    }
+    if optimize_fts && !totals.cancelled && totals.imported_messages > 0 {
+        optimize_search_index(store);
+    }
+    Ok(report)
 }
 
 /// Size limit for input that starts with `start` and exceeds the general limit.
@@ -318,11 +478,7 @@ fn import_directory(
         None => detect_import_format(first_non_empty)?,
     };
 
-    if format != ImportSourceFormat::ChatGpt {
-        return Err(StoreError::Import(format!(
-            "directory shard import is only supported for ChatGPT exports (detected {format})"
-        )));
-    }
+    ensure_directory_format(format)?;
 
     let report = store.with_tx(|tx| {
         let mut combined = ImportReport::new(ImportSourceFormat::ChatGpt);

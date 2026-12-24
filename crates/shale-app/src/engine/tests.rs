@@ -2607,6 +2607,47 @@ async fn import_exported_tree(state: &Arc<EngineState>, tree: &ConversationTree)
     handle_import_auto(state, path.to_string_lossy().into_owned(), cancel).await;
 }
 
+/// A second run skips the chats that are saved, so what the first run left out must be
+/// reported even when it fails.
+#[tokio::test]
+async fn interrupted_chatgpt_import_reports_what_was_kept_and_left_out() {
+    let (state, mut event_rx) = test_engine_state();
+    let conversation = serde_json::json!({
+        "conversation_id": "kept",
+        "mapping": { "node": { "parent": null, "children": [], "message": {
+            "author": { "role": "user" },
+            "content": { "content_type": "text", "parts": ["Hello"] }
+        }}}
+    });
+    let dir = tempfile::tempdir().expect("temp import dir");
+    let path = dir.path().join("conversations.json");
+    // Puts the damage behind the part of the file that is read to detect the format.
+    let padding = " ".repeat(shale_store::FORMAT_SNIFF_PREFIX_BYTES);
+    std::fs::write(&path, format!("[{conversation}, 7,{padding}{{\"cut")).expect("write export");
+    let cancel = BackgroundTaskCancel::new(&state.shutdown);
+    handle_import_auto(&state, path.to_string_lossy().into_owned(), cancel).await;
+
+    let (mut summary, mut error) = (None, None);
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            CoreEvent::ImportCompleted { summary: partial } => summary = Some(partial),
+            CoreEvent::Notification { title, message, .. } if title == "Import Failed" => {
+                error = Some(message);
+            }
+            _ => {}
+        }
+    }
+    let summary = summary.expect("the partial result is shown");
+    assert_eq!((summary.conversations_imported, summary.skipped), (1, 1));
+    assert!(summary.warnings[0].starts_with("the import stopped early: "));
+    assert_eq!(
+        summary.warnings[1],
+        "skipped malformed ChatGPT conversation entry"
+    );
+    let error = error.expect("the failure is shown");
+    assert!(error.contains("1 conversation imported before the error was kept"));
+}
+
 /// An imported copy of a deleted chat has the same IDs, so whatever the deleted chat left
 /// running must stay locked out once the deletion mark is gone (#563).
 #[tokio::test]
