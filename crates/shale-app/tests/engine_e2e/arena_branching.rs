@@ -161,7 +161,7 @@ fn seed_conversation(store: &Store, turns: usize) -> ConversationTree {
 struct Harness {
     store: Arc<Store>,
     handle: shale_app::EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: shale_app::CoreEventReceiver,
 }
 
 impl Harness {

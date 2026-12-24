@@ -5,7 +5,7 @@ use shale_core::{ConversationTree, KnowledgeCitation, KnowledgeFileStatus, Messa
 /// once `expected` replies have been reported.
 async fn open_cited_conversation(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut shale_app::CoreEventReceiver,
     conversation_id: ConversationId,
     expected: usize,
 ) -> (ConversationTree, Vec<(MessageId, Vec<KnowledgeCitation>)>) {

@@ -58,7 +58,7 @@ struct DictationRun {
     stop_recording: CancellationToken,
     /// Gets a message only when the user finishes the dictation. Without one
     /// nothing is uploaded, whatever else ended the recording.
-    finish_requests: mpsc::UnboundedSender<()>,
+    finish_requests: mpsc::Sender<()>,
     /// Whether the active preset is local only. Set by each request to finish,
     /// and turned on when such a preset is chosen after it.
     local_network_only: watch::Sender<bool>,
@@ -71,7 +71,8 @@ impl DictationRun {
         // Order matters: the session looks for a request once recording has stopped,
         // and reads the restriction once it has a request.
         self.local_network_only.send_replace(local_network_only);
-        let _ = self.finish_requests.send(());
+        // If it is full, a request waits already.
+        let _ = self.finish_requests.try_send(());
         self.stop_recording.cancel();
     }
 
@@ -238,7 +239,7 @@ pub(super) fn dispatch_start_dictation(
     local_network_only: bool,
 ) {
     let stop_recording = state.shutdown.child_token();
-    let (finish_sender, mut finish_requests) = mpsc::unbounded_channel();
+    let (finish_sender, mut finish_requests) = mpsc::channel(1);
     let (restriction_sender, restriction) = watch::channel(local_network_only);
     let discard = state.shutdown.child_token();
     let started = state.with_voice_runs(|runs| {
@@ -340,7 +341,7 @@ async fn run_dictation(
     session_id: VoiceSessionId,
     restriction: &watch::Receiver<bool>,
     stop_recording: CancellationToken,
-    finish_requests: &mut mpsc::UnboundedReceiver<()>,
+    finish_requests: &mut mpsc::Receiver<()>,
     discard: &CancellationToken,
 ) -> Result<String, VoiceFailure> {
     // A bad endpoint is reported before the microphone opens, not after the user

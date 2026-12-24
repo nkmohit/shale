@@ -8,7 +8,9 @@ use std::future::Future;
 
 use shale_core::{ConversationId, CoreEvent, NoticeScope, NotificationLevel, WindowId};
 
-use super::EngineState;
+use tokio::sync::mpsc;
+
+use super::{EngineState, NOTICE_CAPACITY};
 
 tokio::task_local! {
     /// What the current task works on, for notices that do not say it themselves.
@@ -66,8 +68,18 @@ impl EngineState {
         {
             notice.scope = scope;
         }
-        // Fails only when nobody listens any more, as in tests that dropped the engine handle.
-        let _ = self.notice_tx.send(notice);
+        // A window shows only the newest few of these, so they give way to failures.
+        if matches!(
+            notice.level,
+            NotificationLevel::Info | NotificationLevel::Success
+        ) && self.notice_tx.capacity() <= NOTICE_CAPACITY / 2
+        {
+            return;
+        }
+        // Also fails when nobody listens any more, as in tests that dropped the engine handle.
+        if let Err(mpsc::error::TrySendError::Full(notice)) = self.notice_tx.try_send(notice) {
+            tracing::warn!(title = %notice.title, "notice queue is full; dropped a notice");
+        }
     }
 }
 

@@ -22,7 +22,6 @@ use shale_core::{
     VoiceConfig, VoiceSessionId, builtin_presets,
 };
 use shale_store::{MemorySecretStore, Store};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Records what the engine asked for instead of touching a device.
@@ -180,7 +179,7 @@ async fn spawn_audio_server() -> (String, Requests) {
 
 struct Harness {
     handle: EngineHandle,
-    events: mpsc::UnboundedReceiver<CoreEvent>,
+    events: shale_app::CoreEventReceiver,
     audio: Arc<FakeAudio>,
 }
 

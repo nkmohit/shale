@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use shale_app::engine::{ChatRestoreMark, InitialConversation};
-use shale_app::{EngineConfig, ShaleEngine};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, Conversation, ConversationId, CoreEvent, McpServerConfig, McpTransport, Message,
     MessageStatus, ModelParams, ProviderConfig, ProviderKind, Role, SecretKey, SecretStore,
@@ -17,7 +17,7 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 type ReleaseGate = Arc<(Mutex<bool>, Condvar)>;
 
@@ -91,11 +91,7 @@ fn test_engine_config(quick_ask_mode: bool) -> EngineConfig {
     }
 }
 
-async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    timeout: Duration,
-    mut pred: F,
-) -> T
+async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {

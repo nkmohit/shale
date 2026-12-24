@@ -16,7 +16,7 @@ use shale_store::{MemorySecretStore, Store};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -26,7 +26,7 @@ const FILES: usize = 40;
 const ANSWERED: usize = 35;
 
 async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut shale_app::CoreEventReceiver,
     timeout: Duration,
     mut pred: F,
 ) -> T
@@ -137,7 +137,7 @@ struct Fixture {
     _dir: TempDir,
     store: Arc<Store>,
     handle: EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: shale_app::CoreEventReceiver,
     gate: Arc<Semaphore>,
     server: JoinHandle<()>,
     folder_id: String,

@@ -9,7 +9,7 @@ const PROMPT: Duration = Duration::from_secs(1);
 
 struct Fixture {
     handle: EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: shale_app::CoreEventReceiver,
     store: Arc<Store>,
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
     server: tokio::task::JoinHandle<()>,

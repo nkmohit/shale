@@ -376,7 +376,8 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_promote_quick_ask(
                     &s,
                     PromoteQuickAskRequest {
-                        window_id,
+                        // `None` for the primary window, unlike the command's own field.
+                        window_id: selection.window_id,
                         conversation_id: conv_id,
                         prompt,
                         response,

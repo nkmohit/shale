@@ -173,7 +173,7 @@ fn name_conversation(notice: &Notice, state: &shale_ui::ShaleUiState) -> Notice 
 /// Shows the engine's notices until shutdown, which begins when the last window closes.
 pub(crate) async fn run_notice_loop(
     router: NoticeRouter,
-    mut notices: mpsc::UnboundedReceiver<Notice>,
+    mut notices: mpsc::Receiver<Notice>,
     ui_stop: CancellationToken,
     cx: &mut AsyncApp,
 ) {

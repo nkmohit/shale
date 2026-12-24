@@ -958,7 +958,7 @@ async fn remove_and_turn_off_stop_an_index_and_a_stopped_one_waits_for_the_user(
     });
 
     async fn wait_for_folders(
-        rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+        rx: &mut shale_app::CoreEventReceiver,
         is_expected: impl Fn(&[KnowledgeFolderSummary]) -> bool,
     ) {
         recv_until(rx, Duration::from_secs(10), |ev| match ev {

@@ -14,7 +14,6 @@ use shale_core::{
 };
 use shale_store::{MemorySecretStore, Store, export_conversation_json};
 use tempfile::{TempDir, tempdir};
-use tokio::sync::mpsc::UnboundedReceiver;
 
 struct Fixture {
     dir: TempDir,
@@ -40,7 +39,7 @@ impl Fixture {
         }
     }
 
-    fn engine(&self) -> (EngineHandle, UnboundedReceiver<CoreEvent>) {
+    fn engine(&self) -> (EngineHandle, shale_app::CoreEventReceiver) {
         ShaleEngine::spawn_on(
             &tokio::runtime::Handle::current(),
             Arc::new(open(self.dir.path())),
@@ -93,7 +92,7 @@ impl Fixture {
     async fn load(
         &self,
         engine: &EngineHandle,
-        events: &mut UnboundedReceiver<CoreEvent>,
+        events: &mut shale_app::CoreEventReceiver,
         window_id: WindowId,
     ) -> UnsentDraft {
         engine
@@ -117,7 +116,7 @@ fn open(dir: &Path) -> Store {
 }
 
 async fn wait_for<T>(
-    events: &mut UnboundedReceiver<CoreEvent>,
+    events: &mut shale_app::CoreEventReceiver,
     mut pick: impl FnMut(CoreEvent) -> Option<T>,
 ) -> T {
     let search = async {

@@ -328,6 +328,35 @@ fn deferred_hotkey_daemon_spawn_default_available_on_non_macos() {
 
     let _ctor: fn() -> (
         Arc<DeferredHotkeyDaemon>,
-        tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>,
+        tokio::sync::mpsc::Receiver<HotkeyEvent>,
     ) = DeferredHotkeyDaemon::spawn_default;
+}
+
+/// Issue #292: holding the shortcut while the UI is busy must not use up the queue, so
+/// that a failed registration is still reported.
+#[test]
+fn repeated_presses_leave_room_for_a_failure() {
+    let (sink, mut rx) = HotkeyEventSink::channel();
+    let shortcut = GlobalShortcut::default_quick_ask();
+    for _ in 0..1_000 {
+        assert!(sink.emit(HotkeyEvent::Triggered {
+            id: QUICK_ASK_SHORTCUT_ID.to_owned(),
+            action: HotkeyAction::ToggleQuickAsk,
+            shortcut,
+            backend: BackendKind::Mock,
+            timestamp_ms: None,
+        }));
+    }
+    let failure = HotkeyEvent::PortalUnavailable {
+        backend: BackendKind::Mock,
+        reason: "gone".to_owned(),
+        fallback_instructions: String::new(),
+    };
+    assert!(sink.emit(failure.clone()));
+    let waiting: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(waiting.len() <= 64, "{} events wait", waiting.len());
+    assert_eq!(waiting.last(), Some(&failure));
+
+    drop(rx);
+    assert!(!sink.emit(failure), "the receiver is gone");
 }

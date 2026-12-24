@@ -6,7 +6,7 @@ use super::*;
 use shale_app::EngineHandle;
 use shale_core::{AssistantPreset, ConversationId, PresetId, ToolCallRecord, builtin_presets};
 
-type Events = mpsc::UnboundedReceiver<CoreEvent>;
+type Events = shale_app::CoreEventReceiver;
 
 fn start_engine() -> (EngineHandle, Events, Arc<Store>) {
     let secrets = Arc::new(MemorySecretStore::new());

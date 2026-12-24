@@ -35,12 +35,12 @@ use shale_app::engine::InitialConversation;
 use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, report_startup_error};
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
-    APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent,
-    HotkeyRequest, HotkeyRequestSender, LazyEventBroadcaster, RssSnapshot, ShaleEngine,
-    StartupTracer, backup_summary, execute_backup_db, execute_restore_db, help_text, parse_args,
-    persisted_quick_ask_shortcut, restore_summary, version_text,
+    APP_ID, APP_NAME, CliAction, CliConfig, CoreEventReceiver, DeferredHotkeyDaemon, EngineConfig,
+    HotkeyEvent, HotkeyRequest, HotkeyRequestSender, LazyEventBroadcaster, RefusedCommands,
+    RssSnapshot, ShaleEngine, StartupTracer, backup_summary, execute_backup_db, execute_restore_db,
+    help_text, parse_args, persisted_quick_ask_shortcut, restore_summary, version_text,
 };
-use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore, WindowId};
+use shale_core::{AppCommand, ConversationId, SecretStore, WindowId};
 use shale_store::Store;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{
@@ -62,6 +62,9 @@ use crate::window_bridge::{
     spawn_hotkey_request_loop, spawn_primary_window_bridge, spawn_rss_fanout_task,
     spawn_secondary_window_loop,
 };
+
+/// New windows that can wait to be opened while the UI thread is busy.
+const NEW_WINDOW_CAPACITY: usize = 32;
 
 fn main() -> ExitCode {
     let startup_trace = StartupTracer::from_env();
@@ -237,17 +240,18 @@ struct PreparedApp {
     bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
     startup_trace: StartupTracer,
     event_broadcaster: LazyEventBroadcaster,
-    primary_event_rx: mpsc::UnboundedReceiver<CoreEvent>,
-    notice_rx: Option<mpsc::UnboundedReceiver<shale_core::Notice>>,
-    new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
+    primary_event_rx: CoreEventReceiver,
+    notice_rx: Option<mpsc::Receiver<shale_core::Notice>>,
+    new_window_rx: mpsc::Receiver<Option<ConversationId>>,
     on_command: CommandCallback,
     on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
+    refused_commands: watch::Receiver<RefusedCommands>,
     on_new_window: NewWindowCallback,
     rss_atomic: Arc<AtomicU64>,
     rss_coordinator: Arc<RssWindowCoordinator>,
     rss_update_rx: watch::Receiver<RssSnapshot>,
-    hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
-    hotkey_request_rx: mpsc::UnboundedReceiver<HotkeyRequest>,
+    hotkey_rx: mpsc::Receiver<HotkeyEvent>,
+    hotkey_request_rx: mpsc::Receiver<HotkeyRequest>,
     request_hotkey: Arc<DeferredHotkeyDaemon>,
     #[cfg(unix)]
     termination_signal: termination_signals::TerminationSignalReceiver,
@@ -330,22 +334,25 @@ impl PreparedApp {
         let notice_rx = engine_handle.take_notices();
         let event_broadcaster = engine_handle.event_broadcaster();
         let command_sender = engine_handle.command_sender();
+        let refused_commands = engine_handle.refused_commands();
         let primary_sender = command_sender.clone();
         let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
+            // The engine reports a refused command to the user and to the window itself.
             if let Err(err) = primary_sender.send(cmd) {
-                tracing::warn!(error = %err, "engine command channel closed");
+                tracing::warn!(error = %err, "engine did not take a command");
             }
         });
         let on_window_command = Arc::new(move |window_id: WindowId, cmd: AppCommand| {
             if let Err(err) = command_sender.send_from_window(window_id, cmd) {
-                tracing::warn!(error = %err, "engine command channel closed");
+                tracing::warn!(error = %err, "engine did not take a command");
             }
         });
 
-        let (new_window_tx, new_window_rx) = mpsc::unbounded_channel::<Option<ConversationId>>();
+        let (new_window_tx, new_window_rx) =
+            mpsc::channel::<Option<ConversationId>>(NEW_WINDOW_CAPACITY);
         let on_new_window: NewWindowCallback = Arc::new(move |conv_id: Option<ConversationId>| {
-            if let Err(err) = new_window_tx.send(conv_id) {
-                tracing::warn!(error = %err, "new-window channel closed");
+            if let Err(err) = new_window_tx.try_send(conv_id) {
+                tracing::warn!(error = %err, "could not open another window");
             }
         });
 
@@ -398,6 +405,7 @@ impl PreparedApp {
             new_window_rx,
             on_command,
             on_window_command,
+            refused_commands,
             on_new_window,
             rss_atomic,
             rss_coordinator,
@@ -441,6 +449,7 @@ impl PreparedApp {
                 bench_latency: self.bench_latency,
                 startup_trace: self.startup_trace,
                 on_command: self.on_command,
+                refused_commands: self.refused_commands.clone(),
                 on_new_window: Arc::clone(&self.on_new_window),
                 event_rx: self.primary_event_rx,
                 notice_rx: self.notice_rx,
@@ -478,6 +487,7 @@ impl PreparedApp {
                 event_broadcaster: self.event_broadcaster,
                 new_window_rx: self.new_window_rx,
                 on_window_command: self.on_window_command,
+                refused_commands: self.refused_commands,
                 on_new_window: self.on_new_window,
                 rss_atomic: self.rss_atomic,
                 rss_coordinator: self.rss_coordinator,

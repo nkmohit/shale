@@ -249,25 +249,48 @@ pub fn hotkey_event_to_core_event(event: HotkeyEvent) -> Option<CoreEvent> {
     }
 }
 
+/// Hotkey events that can wait while the UI thread is busy.
+const HOTKEY_EVENT_CAPACITY: usize = 64;
+
+/// Slots that presses leave free, so that a failed registration always gets through.
+const HOTKEY_SLOTS_FOR_FAILURES: usize = 32;
+
 /// Non-blocking, thread-safe event sink delivering [`HotkeyEvent`]s without polling.
 #[derive(Clone, Debug)]
 pub struct HotkeyEventSink {
-    tx: mpsc::UnboundedSender<HotkeyEvent>,
+    tx: mpsc::Sender<HotkeyEvent>,
 }
 
 impl HotkeyEventSink {
     /// Creates a connected sink and receiver pair.
     #[must_use]
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn channel() -> (Self, mpsc::Receiver<HotkeyEvent>) {
+        let (tx, rx) = mpsc::channel(HOTKEY_EVENT_CAPACITY);
         (Self { tx }, rx)
     }
 
     /// Emits an event into the receiver queue without blocking.
     ///
-    /// Returns `false` if the receiver has been dropped.
+    /// Presses beyond the ones that already wait are dropped: they would only open the
+    /// same Quick Ask again. Returns `false` if the receiver has been dropped.
     pub fn emit(&self, event: HotkeyEvent) -> bool {
-        self.tx.send(event).is_ok()
+        if self.tx.is_closed() {
+            return false;
+        }
+        if matches!(event, HotkeyEvent::Triggered { .. })
+            && self.tx.capacity() <= HOTKEY_SLOTS_FOR_FAILURES
+        {
+            tracing::debug!("dropped a repeated hotkey press; earlier ones still wait");
+            return true;
+        }
+        match self.tx.try_send(event) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(event)) => {
+                tracing::warn!(?event, "hotkey event queue is full; dropped an event");
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 }
 

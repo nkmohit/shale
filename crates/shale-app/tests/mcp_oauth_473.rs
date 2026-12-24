@@ -19,10 +19,9 @@ use shale_core::{
 };
 use shale_store::secrets::DeferredSecretStore;
 use shale_store::{MemorySecretStore, Store};
-use tokio::sync::mpsc::UnboundedReceiver;
 
 async fn wait_for(
-    rx: &mut UnboundedReceiver<CoreEvent>,
+    rx: &mut shale_app::CoreEventReceiver,
     mut found: impl FnMut(&CoreEvent) -> bool,
 ) {
     tokio::time::timeout(Duration::from_secs(20), async {

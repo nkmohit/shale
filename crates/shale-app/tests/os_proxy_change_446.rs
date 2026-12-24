@@ -10,7 +10,6 @@ use shale_net::{OsProxySettings, install_os_proxy_reader};
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Set in the re-executed test process, which has no proxy variables.
 const CHILD_ENV: &str = "SHALE_TEST_OS_PROXY_CHANGE";
@@ -60,7 +59,7 @@ impl RecordingProxy {
 /// a refresh that is requested while the previous one is still running.
 async fn refresh_models(
     handle: &EngineHandle,
-    events: &mut UnboundedReceiver<CoreEvent>,
+    events: &mut shale_app::CoreEventReceiver,
     config: &ProviderConfig,
 ) {
     handle

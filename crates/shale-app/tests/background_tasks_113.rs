@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
-use shale_app::{EngineConfig, ShaleEngine};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, Conversation, ConversationTree, CoreEvent, CostPeriod, ExportFormat, Message,
     MessageStatus, NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore,
@@ -18,7 +18,7 @@ use shale_store::secrets::checkpoint_store_wal;
 use shale_store::{MAX_IMPORT_BYTES, MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 fn test_engine_config() -> EngineConfig {
     EngineConfig {
@@ -31,7 +31,7 @@ fn test_engine_config() -> EngineConfig {
     }
 }
 
-async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
+async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;
@@ -49,11 +49,7 @@ async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
     .expect("bootstrap did not complete in time");
 }
 
-async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    timeout: Duration,
-    mut pred: F,
-) -> T
+async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -727,7 +723,7 @@ fn write_oversized_chatgpt_export(dir: &std::path::Path, count: usize) -> std::p
 const OVERSIZED_EXPORT_CONVERSATIONS: usize = 400;
 
 /// Waits for the first `ImportAuto` progress notification, failing on any error.
-async fn wait_for_import_progress(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
+async fn wait_for_import_progress(rx: &mut shale_app::CoreEventReceiver) {
     recv_until(rx, Duration::from_secs(60), |ev| match ev {
         CoreEvent::Notification {
             level: NotificationLevel::Info,

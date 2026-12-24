@@ -276,7 +276,7 @@ impl DeferredHotkeyDaemon {
     /// [`Self::start_default_inline`] on the main thread instead.
     #[cfg(not(target_os = "macos"))]
     #[must_use]
-    pub fn spawn_default() -> (Arc<Self>, mpsc::UnboundedReceiver<HotkeyEvent>) {
+    pub fn spawn_default() -> (Arc<Self>, mpsc::Receiver<HotkeyEvent>) {
         Self::spawn_with_factory(select_default_backend)
     }
 
@@ -284,9 +284,7 @@ impl DeferredHotkeyDaemon {
     /// preference) instead of the built-in default.
     #[cfg(not(target_os = "macos"))]
     #[must_use]
-    pub fn spawn_default_with_shortcut(
-        shortcut: &str,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<HotkeyEvent>) {
+    pub fn spawn_default_with_shortcut(shortcut: &str) -> (Arc<Self>, mpsc::Receiver<HotkeyEvent>) {
         Self::spawn_with_factory_and_shortcut(select_default_backend, shortcut)
     }
 
@@ -297,7 +295,7 @@ impl DeferredHotkeyDaemon {
     /// Callers must only supply backends that are safe to initialize and tear
     /// down off the main thread (never main-thread-only macOS Carbon HIToolbox).
     #[must_use]
-    pub fn spawn_with_factory<F>(factory: F) -> (Arc<Self>, mpsc::UnboundedReceiver<HotkeyEvent>)
+    pub fn spawn_with_factory<F>(factory: F) -> (Arc<Self>, mpsc::Receiver<HotkeyEvent>)
     where
         F: FnOnce() -> Box<dyn HotkeyBackend> + Send + 'static,
     {
@@ -310,7 +308,7 @@ impl DeferredHotkeyDaemon {
     pub fn spawn_with_factory_and_shortcut<F>(
         factory: F,
         shortcut: &str,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<HotkeyEvent>)
+    ) -> (Arc<Self>, mpsc::Receiver<HotkeyEvent>)
     where
         F: FnOnce() -> Box<dyn HotkeyBackend> + Send + 'static,
     {
@@ -325,7 +323,7 @@ impl DeferredHotkeyDaemon {
         factory: F,
         shortcut: &str,
         spawner: S,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<HotkeyEvent>)
+    ) -> (Arc<Self>, mpsc::Receiver<HotkeyEvent>)
     where
         F: FnOnce() -> Box<dyn HotkeyBackend> + Send + 'static,
         S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<thread::JoinHandle<()>>,
@@ -384,16 +382,14 @@ impl DeferredHotkeyDaemon {
     /// called (used on macOS so Carbon HIToolbox calls run on the main thread
     /// after the first GPUI frame).
     #[must_use]
-    pub fn pending() -> (Arc<Self>, mpsc::UnboundedReceiver<HotkeyEvent>) {
+    pub fn pending() -> (Arc<Self>, mpsc::Receiver<HotkeyEvent>) {
         Self::pending_with_shortcut(DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT)
     }
 
     /// Like [`Self::pending`], but registers `shortcut` (the user's saved
     /// preference) once started instead of the built-in default.
     #[must_use]
-    pub fn pending_with_shortcut(
-        shortcut: &str,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<HotkeyEvent>) {
+    pub fn pending_with_shortcut(shortcut: &str) -> (Arc<Self>, mpsc::Receiver<HotkeyEvent>) {
         let (sink, rx) = HotkeyEventSink::channel();
         let inner =
             DeferredHotkeyInner::new(DeferredHotkeyState::Pending { sink: Some(sink) }, shortcut);

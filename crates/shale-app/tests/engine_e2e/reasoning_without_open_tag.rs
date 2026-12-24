@@ -147,7 +147,7 @@ impl ShownReply {
 
 struct Session {
     handle: shale_app::EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: shale_app::CoreEventReceiver,
     store: Arc<Store>,
     frames: mpsc::UnboundedSender<String>,
     requests: mpsc::UnboundedReceiver<serde_json::Value>,

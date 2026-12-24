@@ -9,7 +9,7 @@ const MODEL: &str = "gpt-4o";
 
 struct Harness {
     handle: shale_app::EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: shale_app::CoreEventReceiver,
     store: Arc<Store>,
     mock: shale_bench::MockServerHandle,
 }

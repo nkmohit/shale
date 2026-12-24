@@ -8,9 +8,8 @@ use std::time::Duration;
 use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
 use shale_core::{AppCommand, CoreEvent, NotificationLevel};
 use shale_store::{MemorySecretStore, Store};
-use tokio::sync::mpsc;
 
-async fn recv_until<F, T>(rx: &mut mpsc::UnboundedReceiver<CoreEvent>, mut pred: F) -> T
+async fn recv_until<F, T>(rx: &mut shale_app::CoreEventReceiver, mut pred: F) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -43,7 +42,7 @@ fn write_pdf(path: &Path, opaque: &str, plain: &str) {
     std::fs::write(path, pdf).expect("write pdf");
 }
 
-fn spawn_engine() -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
+fn spawn_engine() -> (EngineHandle, shale_app::CoreEventReceiver) {
     let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("store"));
     ShaleEngine::spawn_on(

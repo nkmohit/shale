@@ -21,6 +21,7 @@ pub mod cli;
 pub mod demo;
 pub mod diagnostics;
 pub mod engine;
+pub mod event_channel;
 pub mod hotkey;
 pub mod os_proxy;
 mod recovery;
@@ -43,9 +44,10 @@ pub use demo::seed_demo_data;
 pub use engine::{
     BrowserOpener, CommandSender, DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_RSS_POLL_INTERVAL,
     DEFAULT_STREAM_PERSIST_INTERVAL, EngineConfig, EngineHandle, EngineRegistrySnapshot,
-    LazyEventBroadcaster, MAX_CACHED_TREES, MAX_TERMINAL_SNAPSHOTS, ShaleEngine,
+    LazyEventBroadcaster, MAX_CACHED_TREES, MAX_TERMINAL_SNAPSHOTS, RefusedCommands, ShaleEngine,
     persisted_quick_ask_shortcut, resolve_secret_store, save_preference_changes_after_shutdown,
 };
+pub use event_channel::CoreEventReceiver;
 pub use hotkey::{
     BackendAvailability, BackendKind, ConflictReport, DaemonStartOutcome, DaemonState,
     DeferredHotkeyDaemon, GlobalShortcut, HeadlessBackend, HotkeyAction, HotkeyBackend,

@@ -342,7 +342,7 @@ async fn mcp_secret_isolation_redacted_events_toggle_and_scoped_always_allow_e2e
 /// and the server ids of the last MCP snapshot emitted before it.
 async fn import_config_file(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     path: &std::path::Path,
     config: &serde_json::Value,
 ) -> (NotificationLevel, String, Vec<String>) {
