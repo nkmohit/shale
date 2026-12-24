@@ -4,6 +4,7 @@
 //! the keyboard cheat sheet, the Command Palette badges, and the generated tables in
 //! `docs/KEYBINDINGS.md` are all derived from it.
 
+use gpui_kit::component::input::Copy;
 use gpui_kit::{Action, App, KeyBinding};
 
 gpui_kit::actions!(
@@ -686,6 +687,10 @@ pub fn register_keybindings(cx: &mut App) {
         }
     }
     cx.bind_keys(bindings);
+
+    // Not a Shale action, so it is not in `SHORTCUTS`.
+    let copy = if is_mac { "cmd-c" } else { "ctrl-c" };
+    cx.bind_keys([KeyBinding::new(copy, Copy, Some("Shale > ArtifactCode"))]);
 }
 
 /// Whether an action name or a palette text says that it does something the user must not trigger by
