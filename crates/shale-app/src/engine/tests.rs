@@ -5564,6 +5564,15 @@ async fn text_that_a_full_queue_refuses_is_given_back() {
     let conversation = shale_core::Conversation::new("Existing");
     let chat = conversation.id;
     state.store.create_conversation(&conversation).unwrap();
+    let reply = shale_core::Message::assistant(
+        chat,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "answer",
+        MessageStatus::Complete,
+    );
+    state.store.insert_message(&reply).unwrap();
 
     let (commands, cmd_rx) = CommandSender::channel();
     fill_queue(&commands, &ordinary_command());
@@ -5595,6 +5604,20 @@ async fn text_that_a_full_queue_refuses_is_given_back() {
             settings: shale_core::FolderSettings::default(),
         })
         .expect_err("the queue is full");
+    let rated = shale_core::RatedReply::Message {
+        conversation_id: chat,
+        message_id: reply.id,
+    };
+    let rating = shale_core::ReplyRating {
+        thumb: shale_core::Thumb::Down,
+        note: Some("Wrong year".into()),
+    };
+    commands
+        .send(AppCommand::RateReply {
+            reply: rated,
+            rating: Some(rating.clone()),
+        })
+        .expect_err("the queue is full");
     let engine = tokio::spawn(run_engine_loop(
         Arc::clone(&state),
         cmd_rx,
@@ -5602,15 +5625,19 @@ async fn text_that_a_full_queue_refuses_is_given_back() {
         None,
     ));
     let (mut message, mut edit, mut answer) = (false, false, false);
-    let (mut kept_preset, mut folder) = (false, false);
+    let (mut kept_preset, mut folder, mut note) = (false, false, false);
     tokio::time::timeout(Duration::from_secs(20), async {
-        while !(message && edit && answer && kept_preset && folder) {
+        while !(message && edit && answer && kept_preset && folder && note) {
             match events.recv().await.expect("engine runs") {
                 CoreEvent::SendRejected { conversation_id } => message |= conversation_id == chat,
                 CoreEvent::EditRejected { content, .. } => edit |= content == "A long edit",
                 CoreEvent::QuickAskPromotionFailed {
                     conversation_id, ..
                 } => answer |= conversation_id == chat,
+                CoreEvent::ReplyRated {
+                    reply,
+                    rating: Some(saved),
+                } => note |= reply == rated && saved == rating,
                 CoreEvent::PresetNotSaved { preset: returned } => kept_preset |= returned == preset,
                 CoreEvent::FolderSaveFinished {
                     request_id,

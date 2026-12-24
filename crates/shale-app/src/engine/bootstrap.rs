@@ -169,6 +169,8 @@ fn give_back_refused_text(state: &Arc<EngineState>, refused: WindowCommand) {
             "Shale was too busy.".into(),
         ),
         AppCommand::SavePreset { preset } => state.emit(CoreEvent::PresetNotSaved { preset }),
+        // The note editor is closed already, so the note is saved now.
+        AppCommand::RateReply { .. } => dispatch_command(state, refused),
         AppCommand::SaveFolderSetup {
             window_id,
             request_id,
