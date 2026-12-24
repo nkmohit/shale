@@ -10,7 +10,7 @@ use chrono::Utc;
 
 use rusqlite::{Connection, params};
 
-use shale_core::{Conversation, Message};
+use shale_core::{Conversation, KnowledgeSkipReason, Message};
 
 use shale_store::{
     CitedPassage, EMBEDDING_DIM, MAX_INDEXABLE_FILE_BYTES, MemorySecretStore, Store, StoreError,

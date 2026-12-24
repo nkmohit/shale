@@ -435,6 +435,12 @@ FROM messages
 HAVING MAX(seq) IS NOT NULL;
 "#;
 
+/// Schema version 10: JSON report of the files the last index run of a knowledge
+/// folder left out (`NULL` until the folder is indexed by a build that writes it).
+const V10_KNOWLEDGE_INDEX_REPORT: &str = r#"
+ALTER TABLE knowledge_folders ADD COLUMN index_report_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -481,6 +487,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "fts_unspaced_scripts",
         sql: V9_FTS_UNSPACED_SCRIPTS,
+    },
+    Migration {
+        version: 10,
+        name: "knowledge_index_report",
+        sql: V10_KNOWLEDGE_INDEX_REPORT,
     },
 ];
 

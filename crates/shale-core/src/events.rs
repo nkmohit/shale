@@ -403,6 +403,114 @@ pub struct KnowledgeFolderSummary {
     pub semantic_chunk_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_indexed_at: Option<DateTime<Utc>>,
+    /// What the last completed index run left out (`None` before the first run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_report: Option<KnowledgeIndexReport>,
+}
+
+/// Why an eligible file in a knowledge folder was not indexed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeSkipReason {
+    /// Larger than the per-file size cap.
+    TooLarge,
+    /// Is not UTF-8 text: a binary file, or text in another encoding.
+    Binary,
+    /// Holds no visible text.
+    Empty,
+    /// Could not be opened or read, for example locked, access denied, or on a
+    /// drive that disappeared during the run.
+    Unreadable,
+    /// Was read, but no text could be extracted, for example an image-only PDF.
+    ExtractFailed,
+    /// Its content lives only in cloud storage, and reading it would download it.
+    OnlineOnly,
+    /// An ignore file that is online-only or cannot be read. Its directory is not
+    /// scanned, because files the user excluded could end up in the index.
+    IgnoreFileUnavailable,
+    /// The name is not valid Unicode, so the index cannot store the path.
+    UnsupportedName,
+    /// A directory nested deeper than the scan goes.
+    TooDeep,
+}
+
+impl KnowledgeSkipReason {
+    /// Short explanation shown next to the file path.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TooLarge => "Larger than 2 MiB",
+            Self::Binary => "Binary file or unsupported text encoding",
+            Self::Empty => "No text in the file",
+            Self::Unreadable => "Could not be read (for example locked or access denied)",
+            Self::ExtractFailed => "No text could be extracted",
+            Self::OnlineOnly => "Online-only, not downloaded",
+            Self::IgnoreFileUnavailable => {
+                "Folder not scanned: this ignore file is online-only or could not be read"
+            }
+            Self::UnsupportedName => "Name is not valid Unicode",
+            Self::TooDeep => "Folder is nested too deeply",
+        }
+    }
+
+    /// Whether the obstacle says nothing about the file's content, so passages
+    /// indexed from it earlier are still worth keeping.
+    #[must_use]
+    pub const fn is_temporary(self) -> bool {
+        matches!(
+            self,
+            Self::Unreadable | Self::OnlineOnly | Self::IgnoreFileUnavailable
+        )
+    }
+}
+
+/// One file (or directory, with a trailing `/`) left out of an index run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeSkippedFile {
+    /// Forward-slash-normalized path relative to the knowledge folder root.
+    pub relative_path: String,
+    pub reason: KnowledgeSkipReason,
+    /// Whether passages from an earlier run, of this file or of files in this
+    /// directory, are still in the index and can appear in answers.
+    #[serde(default)]
+    pub earlier_passages_kept: bool,
+}
+
+impl KnowledgeSkippedFile {
+    /// Text shown next to the path: the reason, and whether answers can still
+    /// quote what an earlier run indexed.
+    #[must_use]
+    pub fn status_text(&self) -> String {
+        let reason = self.reason.label();
+        if self.earlier_passages_kept {
+            format!("{reason} · last indexed version still used")
+        } else {
+            reason.to_owned()
+        }
+    }
+}
+
+/// What the last index run of a knowledge folder left out, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeIndexReport {
+    /// Files left out, at most [`KnowledgeIndexReport::MAX_LISTED_FILES`].
+    pub skipped_files: Vec<KnowledgeSkippedFile>,
+    /// Files that could not be indexed, not counting online-only ones.
+    pub failed_count: usize,
+    /// Online-only files that were not downloaded.
+    pub online_only_count: usize,
+    /// Whether files were left out because the folder is over a size limit.
+    pub truncated: bool,
+    /// Eligible files found. A lower bound when `scan_incomplete` is set.
+    pub eligible_files: usize,
+    /// Whether the scan stopped before it had visited the whole folder.
+    pub scan_incomplete: bool,
+}
+
+impl KnowledgeIndexReport {
+    /// Upper bound on listed paths, so a folder full of unusable files cannot
+    /// bloat the database row or the event sent to every window.
+    pub const MAX_LISTED_FILES: usize = 200;
 }
 
 /// Single knowledge passage or web page citation attached to an assistant turn.
@@ -1122,4 +1230,24 @@ pub enum CoreEvent {
         title: String,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipped_file_text_says_when_earlier_passages_are_still_used() {
+        let mut file = KnowledgeSkippedFile {
+            relative_path: "notes.md".into(),
+            reason: KnowledgeSkipReason::OnlineOnly,
+            earlier_passages_kept: false,
+        };
+        assert_eq!(file.status_text(), "Online-only, not downloaded");
+        file.earlier_passages_kept = true;
+        assert_eq!(
+            file.status_text(),
+            "Online-only, not downloaded · last indexed version still used"
+        );
+    }
 }
