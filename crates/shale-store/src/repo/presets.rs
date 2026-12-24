@@ -83,17 +83,27 @@ pub(crate) fn remember_server_limit_tx(conn: &Connection, id: PresetId) -> Store
     if preset.enabled_mcp_servers.is_empty() {
         return Ok(());
     }
-    let mut limits: HashMap<PresetId, Vec<String>> =
-        match get_setting_tx(conn, DELETED_SERVER_LIMITS_KEY)? {
-            Some(raw) => parse_json("server limits of deleted presets", &raw)?,
-            None => HashMap::new(),
-        };
+    let mut limits = deleted_server_limits_tx(conn)?;
     limits.insert(id, preset.enabled_mcp_servers);
-    set_setting_tx(
-        conn,
-        DELETED_SERVER_LIMITS_KEY,
-        &serde_json::to_string(&limits)?,
-    )
+    set_deleted_server_limits_tx(conn, &limits)
+}
+
+/// The servers that deleted presets were bound to.
+pub(crate) fn deleted_server_limits_tx(
+    conn: &Connection,
+) -> StoreResult<HashMap<PresetId, Vec<String>>> {
+    match get_setting_tx(conn, DELETED_SERVER_LIMITS_KEY)? {
+        Some(raw) => parse_json("server limits of deleted presets", &raw),
+        None => Ok(HashMap::new()),
+    }
+}
+
+pub(crate) fn set_deleted_server_limits_tx(
+    conn: &Connection,
+    limits: &HashMap<PresetId, Vec<String>>,
+) -> StoreResult<()> {
+    let limits = serde_json::to_string(limits)?;
+    set_setting_tx(conn, DELETED_SERVER_LIMITS_KEY, &limits)
 }
 
 /// Presets.

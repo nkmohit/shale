@@ -4,6 +4,8 @@
 //! permissions, knowledge folders and every other table stay on the device
 //! because no kind can name them.
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -42,6 +44,9 @@ pub(crate) const SYNCED_PREFERENCES: [&str; 7] = [
 pub(crate) enum RecordKind {
     Folder,
     Preset,
+    /// The MCP servers that a deleted preset was limited to. Chats keep the ID of their
+    /// preset, so they would otherwise get the tools of every server.
+    DeletedPresetServers,
     PromptTemplate,
     Preference,
     Conversation,
@@ -71,6 +76,7 @@ impl RecordKind {
         match self {
             Self::Folder => "folder",
             Self::Preset => "preset",
+            Self::DeletedPresetServers => "deleted_preset_servers",
             Self::PromptTemplate => "prompt_template",
             Self::Preference => "preference",
             Self::Conversation => "conversation",
@@ -157,6 +163,61 @@ impl LocalRecord {
         record.parent_id = message.parent_id.map(|id| id.to_string());
         Ok(record)
     }
+}
+
+/// Stands for "no server" in the limit of a deleted preset, where an empty list would mean
+/// no limit. It is the ID of no server.
+const NO_SERVER: &str = "sync:no-server";
+
+/// The server limits of deleted presets, or `None` if they cannot be read. The engine then
+/// offers no tools to the chats of any deleted preset, so they are neither sent nor replaced.
+fn deleted_server_limits(conn: &Connection) -> StoreResult<Option<HashMap<PresetId, Vec<String>>>> {
+    match repo::deleted_server_limits_tx(conn) {
+        Ok(limits) => Ok(Some(limits)),
+        Err(StoreError::Sqlite(error)) => Err(error.into()),
+        Err(error) => {
+            tracing::warn!(error = %error, "the server limits of deleted presets are not synced");
+            Ok(None)
+        }
+    }
+}
+
+/// IDs of the deleted presets that had a server limit.
+pub(crate) fn limited_deleted_presets(conn: &Connection) -> StoreResult<Vec<String>> {
+    let limits = deleted_server_limits(conn)?.unwrap_or_default();
+    let mut ids: Vec<String> = limits.keys().map(ToString::to_string).collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// The same list for the same servers.
+fn sorted_servers(mut servers: Vec<String>) -> Vec<String> {
+    servers.sort();
+    servers.dedup();
+    servers
+}
+
+/// Adds the limit of a deleted preset. Where one is known already, only the servers in both
+/// stay, so that no device gets more than either allowed. Returns whether that differs from
+/// `payload`.
+fn write_deleted_preset_servers(conn: &Connection, id: &str, payload: &Value) -> StoreResult<bool> {
+    let received = sorted_servers(parse_payload(payload)?);
+    check(!received.is_empty(), "a server limit without servers")?;
+    let id = repo::parse_id::<PresetId>("preset id", id)?;
+    let Some(mut limits) = deleted_server_limits(conn)? else {
+        return Ok(false);
+    };
+    let mut servers = received.clone();
+    if let Some(known) = limits.get(&id).filter(|known| !known.is_empty()) {
+        servers.retain(|server| known.contains(server));
+        if servers.is_empty() {
+            servers.push(NO_SERVER.to_owned());
+        }
+    }
+    let differs = servers != received;
+    limits.insert(id, servers);
+    repo::set_deleted_server_limits_tx(conn, &limits)?;
+    Ok(differs)
 }
 
 pub(crate) fn payload_hash(payload: &Value) -> StoreResult<String> {
@@ -341,6 +402,13 @@ pub(crate) fn read_local(conn: &Connection, key: &RecordKey) -> StoreResult<Opti
             .optional()?
             .map(|raw| preset_payload(&repo::parse_json("preset", &raw)?))
             .transpose()?,
+        RecordKind::DeletedPresetServers => {
+            let id = repo::parse_id::<PresetId>("preset id", id)?;
+            deleted_server_limits(conn)?
+                .and_then(|mut limits| limits.remove(&id))
+                .filter(|servers| !servers.is_empty())
+                .map(|servers| json!(sorted_servers(servers)))
+        }
         RecordKind::PromptTemplate => repo::prompt_template_by_id(conn, id)?
             .map(|template| template_payload(&template))
             .transpose()?,
@@ -474,6 +542,9 @@ pub(crate) fn write_local(
             keep_provider_address(conn, &mut preset)?;
             let order = repo::next_sort(conn, "presets")?;
             repo::upsert_preset_tx(conn, &preset, order)?;
+        }
+        RecordKind::DeletedPresetServers => {
+            return write_deleted_preset_servers(conn, id, payload);
         }
         RecordKind::PromptTemplate => return write_template(conn, id, payload),
         RecordKind::Preference => {

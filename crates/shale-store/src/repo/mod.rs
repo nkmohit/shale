@@ -44,7 +44,10 @@ pub(crate) use messages::{
     insert_message_without_spend_tx, message_by_id, update_message_tx, visit_messages,
 };
 pub use presets::DELETED_SERVER_LIMITS_KEY;
-pub(crate) use presets::{remember_server_limit_tx, upsert_preset_tx};
+pub(crate) use presets::{
+    deleted_server_limits_tx, remember_server_limit_tx, set_deleted_server_limits_tx,
+    upsert_preset_tx,
+};
 pub(crate) use prompts::{
     decode_prompt_template_row, prompt_template_by_id, upsert_prompt_template_tx,
 };

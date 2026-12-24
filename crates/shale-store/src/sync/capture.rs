@@ -12,7 +12,7 @@ use rusqlite::Connection;
 use super::log::{Segment, add_deletion, add_file, current_causes};
 use super::records::{
     CONVERSATION_FIELDS, LocalRecord, RecordKey, RecordKind, SYNCED_PREFERENCES, is_initial_value,
-    read_local,
+    limited_deleted_presets, read_local,
 };
 use super::state::{
     ChangeOp, Shadow, SyncProfile, Version, all_shadows, get_shadow, has_backup_content,
@@ -91,6 +91,9 @@ pub(crate) fn changed_keys(conn: &Connection) -> StoreResult<Vec<RecordKey>> {
     }
     for id in &presets {
         visit(RecordKey::new(RecordKind::Preset, id))?;
+    }
+    for id in limited_deleted_presets(conn)? {
+        visit(RecordKey::new(RecordKind::DeletedPresetServers, id))?;
     }
     for id in SYNCED_PREFERENCES {
         visit(RecordKey::new(RecordKind::Preference, id))?;
