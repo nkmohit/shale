@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -68,6 +68,13 @@ pub const MAX_WALK_DEPTH: usize = 32;
 ///
 /// Applied to files that are actually indexed, so unusable files take no slot.
 pub const MAX_INDEXABLE_FILES: usize = 10_000;
+
+/// Documents buffered in memory before an indexing run commits them.
+const WRITE_BATCH_DOCS: usize = 32;
+
+/// Chunks buffered in memory before an indexing run commits them. Bounds the
+/// batch when a folder holds large files that each split into many chunks.
+const WRITE_BATCH_CHUNKS: usize = 512;
 
 /// Maximum number of candidate files listed during a single folder walk. Well
 /// above [`MAX_INDEXABLE_FILES`] so that the walk can tell how many files are
@@ -264,26 +271,6 @@ impl KnowledgeFolder {
     }
 }
 
-/// How one index run behaves. The default is a run that nobody stops.
-#[derive(Clone, Copy)]
-pub struct IndexControl<'a> {
-    /// Checked for each directory, file and write batch. Once it returns `true`, the run
-    /// ends with [`IndexStats::cancelled`] set.
-    pub is_cancelled: &'a dyn Fn() -> bool,
-    /// Accept that the folder is empty or holds other files than before. Without this,
-    /// such a folder counts as not reachable and its index is kept.
-    pub accept_missing_files: bool,
-}
-
-impl Default for IndexControl<'_> {
-    fn default() -> Self {
-        Self {
-            is_cancelled: &|| false,
-            accept_missing_files: false,
-        }
-    }
-}
-
 /// Summary metrics returned by [`Store::index_knowledge_folder`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -325,12 +312,42 @@ pub struct IndexStats {
     /// Chunks in the index after this run.
     #[serde(default)]
     pub total_chunks: u64,
-    /// Whether the run was stopped before it was complete. The other numbers are then
-    /// not filled in.
-    #[serde(default)]
-    pub cancelled: bool,
     /// Wall-clock duration of the indexing run in milliseconds.
     pub elapsed_ms: u64,
+    /// `true` if the run was cancelled before every file was processed. The
+    /// other counters then describe the part that was committed.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// Cancellation and progress hooks for one indexing run
+/// ([`Store::index_knowledge_folder_with_control`]).
+pub struct IndexControl<'a> {
+    /// Polled per visited directory, per file, and per embedding batch. Once it
+    /// returns `true` the run stops, keeping every batch it already committed.
+    pub is_cancelled: &'a dyn Fn() -> bool,
+    /// Called with `(done, total)` once the folder has been scanned and again
+    /// after each file. May be called thousands of times in a run, so callers
+    /// that forward it elsewhere should throttle.
+    pub on_progress: &'a dyn Fn(usize, usize),
+    /// Called after each batch committed while the run is going, once its files are
+    /// searchable and counted in [`KnowledgeFolder::doc_count`].
+    pub on_commit: &'a dyn Fn(),
+    /// Accept that the folder is empty or holds other files than before. Without this,
+    /// such a folder counts as not reachable and its index is kept.
+    pub accept_missing_files: bool,
+}
+
+impl Default for IndexControl<'_> {
+    /// A run that is never cancelled and reports no progress.
+    fn default() -> Self {
+        Self {
+            is_cancelled: &|| false,
+            on_progress: &|_, _| {},
+            on_commit: &|| {},
+            accept_missing_files: false,
+        }
+    }
 }
 
 /// A single retrieved passage with exact 1-indexed source citation coordinates.
@@ -378,6 +395,21 @@ pub struct LineChunk {
 // Store knowledge folder CRUD
 // ---------------------------------------------------------------------------
 
+/// Canonical path of an existing directory that may become a knowledge folder root.
+///
+/// This touches the file system only, never the database. It can block for minutes
+/// if the path is on a drive or network share that does not answer.
+pub fn resolve_knowledge_root(root_path: impl AsRef<Path>) -> StoreResult<PathBuf> {
+    let canonical = fs::canonicalize(root_path.as_ref())?;
+    if !canonical.is_dir() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "knowledge folder root path is not a directory",
+        )));
+    }
+    Ok(canonical)
+}
+
 impl Store {
     /// Registers a local directory as a knowledge folder.
     ///
@@ -390,13 +422,16 @@ impl Store {
         name: &str,
         root_path: impl AsRef<Path>,
     ) -> StoreResult<KnowledgeFolder> {
-        let canonical = fs::canonicalize(root_path.as_ref())?;
-        if !canonical.is_dir() {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "knowledge folder root path is not a directory",
-            )));
-        }
+        self.register_knowledge_root(name, &resolve_knowledge_root(root_path)?)
+    }
+
+    /// The database half of [`Store::add_knowledge_folder`], for a root that
+    /// [`resolve_knowledge_root`] returned. It does not touch the file system.
+    pub fn register_knowledge_root(
+        &self,
+        name: &str,
+        canonical: &Path,
+    ) -> StoreResult<KnowledgeFolder> {
         let canonical_str = canonical.to_string_lossy();
         let root_str = simplify_windows_path(&canonical_str).into_owned();
         let trimmed_name = name.trim();

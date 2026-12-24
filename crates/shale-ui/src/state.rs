@@ -538,6 +538,26 @@ impl KnowledgeFolder {
     }
 }
 
+/// Files processed so far by a folder index. `total` is `0` while the index is
+/// queued or still scanning the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnowledgeIndexProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+impl KnowledgeIndexProgress {
+    /// Short status shown in place of the folder's file count.
+    #[must_use]
+    pub fn label(self) -> String {
+        if self.total == 0 {
+            "Preparing index".to_owned()
+        } else {
+            format!("Indexing {}/{}", self.done, self.total)
+        }
+    }
+}
+
 impl KnowledgeFolder {
     /// Index size shown on the folder card, with semantic coverage when semantic
     /// embeddings are configured.
@@ -2345,6 +2365,8 @@ pub struct ShaleUiState {
     pub knowledge_folders: Vec<KnowledgeFolder>,
     /// Dropped folders waiting for the user to confirm them, oldest first.
     pub pending_folder_proposals: Vec<shale_core::KnowledgeFolderProposal>,
+    /// Queued and running folder indexes by folder id.
+    pub knowledge_index_progress: HashMap<String, KnowledgeIndexProgress>,
     /// Knowledge folder ids whose list of skipped files is open in Settings.
     pub expanded_knowledge_reports: HashSet<String>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
@@ -2541,6 +2563,7 @@ impl Default for ShaleUiState {
             session_only_web_search_keys: Vec::new(),
             knowledge_folders: Vec::new(),
             pending_folder_proposals: Vec::new(),
+            knowledge_index_progress: HashMap::new(),
             expanded_knowledge_reports: HashSet::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
@@ -4655,6 +4678,29 @@ impl ShaleUiState {
                     Some(pending) => *pending = proposal,
                     None => self.pending_folder_proposals.push(proposal),
                 }
+            }
+            CoreEvent::KnowledgeIndexProgress {
+                folder_id,
+                done,
+                total,
+            } => {
+                self.knowledge_index_progress
+                    .insert(folder_id, KnowledgeIndexProgress { done, total });
+            }
+            CoreEvent::KnowledgeIndexEnded { folder_id } => {
+                self.knowledge_index_progress.remove(&folder_id);
+            }
+            CoreEvent::KnowledgeIndexesRunning { indexes } => {
+                self.knowledge_index_progress = indexes
+                    .into_iter()
+                    .map(|run| {
+                        let progress = KnowledgeIndexProgress {
+                            done: run.done,
+                            total: run.total,
+                        };
+                        (run.folder_id, progress)
+                    })
+                    .collect();
             }
             CoreEvent::KnowledgeFolderIndexed {
                 folder_id,

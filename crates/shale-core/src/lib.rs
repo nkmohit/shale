@@ -65,8 +65,8 @@ pub use events::{
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
     DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
     ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexReport, KnowledgeIndexState,
-    KnowledgePreviewHit, KnowledgeSkipReason, KnowledgeSkippedFile,
+    KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexReport, KnowledgeIndexRun,
+    KnowledgeIndexState, KnowledgePreviewHit, KnowledgeSkipReason, KnowledgeSkippedFile,
     MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel,
     SearchIndexStatus, SendMode, ToolRefusal, UpdateCheckStatus,
 };

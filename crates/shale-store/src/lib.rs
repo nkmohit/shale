@@ -63,7 +63,7 @@ pub use knowledge::{
     KnowledgeSearchResult, LineChunk, MAX_INDEXABLE_FILE_BYTES, broad_root, chunk_document,
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
     extract_pdf_text, format_cited_context, format_external_prompt, format_external_resource,
-    normalize_f32_vector, preview_knowledge_folder, quantize_embedding,
+    normalize_f32_vector, preview_knowledge_folder, quantize_embedding, resolve_knowledge_root,
 };
 pub use relocate::{
     DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,

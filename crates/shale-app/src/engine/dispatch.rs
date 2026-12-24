@@ -25,9 +25,10 @@ use super::import_export::{
     handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
 };
 use super::knowledge::{
-    IndexRunKind, enqueue_knowledge_index, handle_add_knowledge_folder, handle_list_indexed_files,
-    handle_remove_knowledge_folder, handle_search_knowledge_preview,
-    handle_test_knowledge_embeddings, handle_toggle_knowledge_folder,
+    IndexRunKind, dispatch_cancel_knowledge_index, enqueue_add_knowledge_folder,
+    enqueue_knowledge_index, handle_list_indexed_files, handle_remove_knowledge_folder,
+    handle_search_knowledge_preview, handle_test_knowledge_embeddings,
+    handle_toggle_knowledge_folder,
 };
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
@@ -64,7 +65,7 @@ use super::web_tools::handle_set_web_search_key;
 /// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
 ///
 /// Urgent control commands (`StopGeneration`, `StopArena`, `ApproveToolCall`, `DenyToolCall`,
-/// `SearchConversations`) complete synchronously in microseconds; all SQLite,
+/// `CancelKnowledgeIndex`, `SearchConversations`) complete synchronously in microseconds; all SQLite,
 /// keychain, filesystem, and MCP lifecycle commands run off-loop in keyed FIFO lanes.
 pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
     match cmd {
@@ -607,22 +608,20 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             });
         }
         AppCommand::AddKnowledgeFolder { path } => {
-            let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Knowledge, async move {
-                handle_add_knowledge_folder(&s, path).await;
-            });
+            enqueue_add_knowledge_folder(state, path);
         }
         AppCommand::RemoveKnowledgeFolder { folder_id } => {
+            // Stop indexing a folder that is going away before queueing its removal.
             state.cancel_knowledge_index(&folder_id);
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Knowledge, async move {
+            state.enqueue_lane(LaneKey::KnowledgeFolders, async move {
                 handle_remove_knowledge_folder(&s, folder_id).await;
             });
         }
         AppCommand::ToggleKnowledgeFolder { folder_id, enabled } => {
             let index_stopped = !enabled && state.cancel_knowledge_index(&folder_id);
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Knowledge, async move {
+            state.enqueue_lane(LaneKey::KnowledgeFolders, async move {
                 handle_toggle_knowledge_folder(&s, folder_id, enabled, index_stopped).await;
             });
         }
@@ -632,8 +631,11 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::IndexKnowledgeFolderAsIs { folder_id } => {
             enqueue_knowledge_index(state, folder_id, IndexRunKind::AsIs);
         }
+        AppCommand::CancelKnowledgeIndex { folder_id } => {
+            dispatch_cancel_knowledge_index(state, &folder_id);
+        }
         AppCommand::TestKnowledgeEmbeddings { config } => {
-            // Not on the Knowledge lane: a long reindex must not delay the result.
+            // Not in the KnowledgeIndex lane: a long reindex must not delay the result.
             let s = Arc::clone(state);
             tokio::spawn(async move {
                 handle_test_knowledge_embeddings(&s, config).await;

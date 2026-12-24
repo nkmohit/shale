@@ -126,7 +126,7 @@ pub(super) async fn handle_save_preferences(
             if embeddings_changed {
                 // Folder cards show coverage for the configured embedding model.
                 let s = Arc::clone(state);
-                state.enqueue_lane(LaneKey::Knowledge, async move {
+                state.enqueue_lane(LaneKey::KnowledgeFolders, async move {
                     s.emit_knowledge_folders_updated().await;
                 });
             }

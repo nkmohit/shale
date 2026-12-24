@@ -73,6 +73,7 @@ use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::compaction::CompactionRegistry;
 use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::knowledge::KnowledgeIndexJobs;
 use self::mcp::SavedAlwaysAllow;
 use self::models::initial_model_catalog_map;
 use self::providers::{KeySaves, ProviderClientCache};
@@ -453,6 +454,11 @@ struct EngineState {
     compactions: Mutex<CompactionRegistry>,
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
+    /// Queued and running knowledge index jobs, so each can be cancelled.
+    knowledge_index_jobs: Mutex<KnowledgeIndexJobs>,
+    /// Held while the folder list is read and emitted. The two knowledge lanes
+    /// run concurrently, and without it an older list could be emitted last.
+    knowledge_folders_emit: tokio::sync::Mutex<()>,
     search: SearchCoordinator,
     selection_seq: AtomicU64,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
@@ -485,12 +491,6 @@ struct EngineState {
     /// Set once a failing cost summary was reported, until one succeeds again.
     cost_failure_notified: AtomicBool,
     rss_bytes: Arc<AtomicU64>,
-    /// Knowledge folders whose index waits, runs or failed in this session. The database
-    /// only knows about completed runs.
-    knowledge_index_activity: Mutex<HashMap<String, knowledge::KnowledgeIndexActivity>>,
-    /// Held from reading the folder list until it is sent, so that a list read earlier
-    /// never arrives after a newer one.
-    knowledge_folders_emit_lock: tokio::sync::Mutex<()>,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -562,6 +562,8 @@ impl ShaleEngine {
             compactions: Mutex::new(CompactionRegistry::default()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
+            knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
+            knowledge_folders_emit: tokio::sync::Mutex::new(()),
             search: SearchCoordinator::new(),
             selection_seq: AtomicU64::new(0),
             active_arenas: Mutex::new(HashMap::new()),
@@ -584,8 +586,6 @@ impl ShaleEngine {
             cost_cache: Mutex::new(None),
             cost_failure_notified: AtomicBool::new(false),
             rss_bytes: Arc::clone(&rss_bytes),
-            knowledge_index_activity: Mutex::new(HashMap::new()),
-            knowledge_folders_emit_lock: tokio::sync::Mutex::new(()),
         });
 
         // Background RSS sampler task (runs off UI thread).

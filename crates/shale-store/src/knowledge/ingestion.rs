@@ -244,6 +244,7 @@ pub(super) fn walk_indexable_files_with_limits(
     let mut dirs_visited: usize = 0;
 
     while let Some((dir, depth, inherited_rules)) = stack.pop() {
+        // The caller discards the walk of a cancelled run, so its gaps are not recorded.
         if is_cancelled() {
             break;
         }

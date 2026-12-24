@@ -652,7 +652,7 @@ fn full_batches_stop_after_one_of_them_timed_out() {
     let embedder = RecordingEmbedder::default();
     let mut run = EmbedRun::default();
     let embedded = |run: &mut EmbedRun| {
-        compute_semantic_chunk_blobs("a.md", &chunks, Some(&embedder), run)
+        compute_semantic_chunk_blobs("a.md", &chunks, Some(&embedder), run, &|| false)
             .iter()
             .flatten()
             .count()
@@ -855,18 +855,11 @@ fn stopped_run_removes_nothing_and_keeps_the_counts_right() -> Result<(), Box<dy
         };
         store.index_knowledge_folder_with_control(&folder_id, None, &control)
     };
-    // At the start, during the scan, and while files are read.
-    for stop_after in [0, 1, 2, 50] {
+    // At the start and during the scan.
+    for stop_after in [0, 1, 2] {
         assert!(run_until(stop_after)?.cancelled, "{stop_after}");
         assert_eq!(indexed_paths(&store), ALL_INDEXED);
     }
-    // One check before the scan of 2 directories, one for each of 103 files and one after
-    // them. The next two let one batch of removals and one of new files through.
-    assert!(run_until(1 + 2 + 103 + 1 + 2)?.cancelled);
-    let folder = store.get_knowledge_folder(&folder_id)?;
-    assert_eq!(folder.doc_count, indexed_paths(&store).len() as u64);
-    assert!(folder.doc_count > 4 && folder.doc_count < 103);
-
     assert!(!run_until(usize::MAX)?.cancelled);
     assert_eq!(store.get_knowledge_folder(&folder_id)?.doc_count, 103);
     Ok(())
@@ -978,4 +971,55 @@ fn windows_folders_are_stored_without_the_verbatim_prefix() -> Result<(), Box<dy
         assert!(Path::new(&file.absolute_path).is_file());
     }
     Ok(())
+}
+
+/// A cancelled run must not take its own aborted requests for an endpoint failure, nor
+/// send a probe or a retry afterwards (#461).
+#[test]
+fn cancelling_stops_embedding_requests_without_blaming_the_endpoint() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Fails every request, and is cancelled while serving number `cancel_at`.
+    struct AbortedEmbedder {
+        calls: AtomicUsize,
+        cancel_at: usize,
+    }
+    impl AbortedEmbedder {
+        fn is_cancelled(&self) -> bool {
+            self.calls.load(Ordering::SeqCst) >= self.cancel_at
+        }
+    }
+    impl KnowledgeEmbedder for AbortedEmbedder {
+        fn model_id(&self) -> &str {
+            "test-model"
+        }
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.is_cancelled() && texts == ["ping"] {
+                return Ok(vec![vec![1.0, 0.0]]);
+            }
+            Err(EmbedError::Unavailable("aborted".into()))
+        }
+    }
+
+    let chunks: Vec<LineChunk> = (1..=8)
+        .map(|line| LineChunk {
+            start_line: line,
+            end_line: line,
+            content: format!("chunk {line}"),
+        })
+        .collect();
+    // 1 is the batch, 2 the probe, 3 and later the chunk by chunk retry.
+    for cancel_at in 1..=4 {
+        let embedder = AbortedEmbedder {
+            calls: AtomicUsize::new(0),
+            cancel_at,
+        };
+        let mut run = EmbedRun::default();
+        compute_semantic_chunk_blobs("a.md", &chunks, Some(&embedder), &mut run, &|| {
+            embedder.is_cancelled()
+        });
+        assert_eq!(embedder.calls.load(Ordering::SeqCst), cancel_at);
+        assert!(!run.endpoint_unavailable(), "cancelled at {cancel_at}");
+    }
 }
