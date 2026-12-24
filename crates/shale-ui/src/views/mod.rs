@@ -3586,6 +3586,9 @@ impl ShaleRootView {
         self.emit_command(AppCommand::SavePreset { preset });
         if self.state.active_preset_id == Some(preset_id) {
             self.sync_model_param_widgets(window, cx);
+        }
+        // The open chat can have another preset than new chats.
+        if self.state.default_selection().preset_id == Some(preset_id) {
             self.persist_preferences();
         }
         self.reset_preset_editor(window, cx);

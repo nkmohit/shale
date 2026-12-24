@@ -63,6 +63,50 @@ fn saving_the_active_preset_applies_the_new_prompt_and_parameters(cx: &mut TestA
     );
 }
 
+/// New chats start with the edited preset, also if the open chat has another one.
+#[gpui_kit::test]
+fn an_edit_of_the_default_preset_is_saved_while_another_chat_is_open(cx: &mut TestAppContext) {
+    let preset = french_preset();
+    let mut state = presets_page_state(&preset);
+    state.active_tree = None;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let mut chat = Conversation::new("Other preset");
+        chat.preset_id = view.read(cx).state().presets.last().map(|p| p.id);
+        chat.model_binding = Some(shale_core::ModelBinding {
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            endpoint: None,
+            scanned_url: None,
+            chosen_by_user: true,
+        });
+        chat.model_params = Some(ModelParams::default());
+        view.update(cx, |v, cx| {
+            let tree = Box::new(ConversationTree::new(chat.clone()));
+            v.state_mut().accept_initial_conversation = true;
+            v.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+            v.state_mut().mode = AppMode::Settings;
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().active_preset_id, chat.preset_id);
+        commands.lock().unwrap().clear();
+        window.click("settings-edit-preset-0", cx);
+        let prompt = view.read(cx).new_preset_prompt_input().clone();
+        prompt.update(cx, |s, cx| s.set_value("Answer in German", window, cx));
+        window.render_frame(cx);
+        window.click("settings-save-preset-btn", cx);
+    })
+    .unwrap();
+
+    assert!(commands.lock().unwrap().iter().any(|c| matches!(
+        c,
+        AppCommand::SavePreferences { preferences }
+            if preferences.model_params.system_prompt.as_deref() == Some("Answer in German")
+    )));
+}
+
 #[gpui_kit::test]
 fn deleting_the_active_preset_stops_using_its_prompt(cx: &mut TestAppContext) {
     let preset = french_preset();
