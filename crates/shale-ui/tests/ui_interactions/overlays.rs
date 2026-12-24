@@ -2149,6 +2149,14 @@ fn holding_enter_on_edit_and_branch_does_not_send_the_old_message(cx: &mut TestA
         .unwrap();
         key_down(false, cx);
         assert!(sent(), "a new press of {key} must send the edit");
+        // All windows share the guard, so the key must be up before the next round.
+        cx.update_window(handle.into(), |_, window, cx| {
+            let release = KeyUpEvent {
+                keystroke: keystroke.clone(),
+            };
+            window.dispatch_event(release.to_platform_input(), cx);
+        })
+        .unwrap();
     }
 }
 

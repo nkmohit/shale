@@ -7,18 +7,19 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, Subscription, Task,
-    Window,
+    AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, ScrollHandle,
+    Subscription, Task, Window,
 };
 use shale_core::{
     AppCommand, CoreEvent, McpCompletionRef, McpPromptSpec, McpRequestId, McpResourceTemplateSpec,
-    NotificationLevel, PromptTemplate, expand_uri_template, truncate_graphemes,
-    uri_template_variables,
+    NotificationLevel, PromptBuiltinContext, PromptTemplate, expand_uri_template,
+    truncate_graphemes, uri_template_variables,
 };
 
 use super::ShaleRootView;
+use super::approval_keys::ApprovalKeyGuard;
 use crate::state::{PendingMcpRequest, text_below_draft};
 
 /// Pause in typing before suggestions are requested.
@@ -81,6 +82,7 @@ impl FillSource {
 pub(crate) struct FillField {
     pub(crate) name: String,
     pub(crate) required: bool,
+    pub(crate) default_value: Option<String>,
 }
 
 /// Server suggestions for the field at `field`.
@@ -94,7 +96,14 @@ pub(crate) struct FillSuggestions {
 pub(crate) struct ActivePromptVarFill {
     pub(crate) source: FillSource,
     pub(crate) fields: Vec<FillField>,
-    pub(crate) inputs: Vec<Entity<InputState>>,
+    pub(crate) inputs: Vec<Entity<TextareaState>>,
+    /// Built-in values read when the user ran the template. The clipboard is not read again on
+    /// insert, because it may by then hold text copied for one of the fields.
+    pub(crate) builtins: PromptBuiltinContext,
+    /// `/command text` line that opened the strip, put back into the composer on cancel.
+    pub(crate) typed_line: String,
+    /// Scrolls the fields when they do not all fit.
+    pub(crate) fields_scroll: ScrollHandle,
     pub(crate) suggestions: Option<FillSuggestions>,
     /// Newest completion request and its field; older replies are ignored.
     pending_completion: Option<(McpRequestId, usize)>,
@@ -106,12 +115,15 @@ impl ActivePromptVarFill {
     pub(crate) fn new(
         source: FillSource,
         fields: Vec<FillField>,
-        inputs: Vec<Entity<InputState>>,
+        inputs: Vec<Entity<TextareaState>>,
     ) -> Self {
         Self {
             source,
             fields,
             inputs,
+            builtins: PromptBuiltinContext::default(),
+            typed_line: String::new(),
+            fields_scroll: ScrollHandle::new(),
             suggestions: None,
             pending_completion: None,
             completion_debounce: None,
@@ -140,6 +152,8 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Holding the key must not send the server's text when the reply arrives.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         if prompt.arguments.is_empty() {
@@ -154,6 +168,7 @@ impl ShaleRootView {
                 let field = FillField {
                     name: arg.name.clone(),
                     required: arg.required,
+                    default_value: None,
                 };
                 (field, arg.description.clone())
             })
@@ -185,6 +200,7 @@ impl ShaleRootView {
                 let field = FillField {
                     name: var.name,
                     required: var.required,
+                    default_value: None,
                 };
                 (field, String::new())
             })
@@ -209,6 +225,8 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Holding the key must not submit the form that it opened.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
         let mut inputs = Vec::with_capacity(fields.len());
         let mut subscriptions = Vec::with_capacity(fields.len());
         for (idx, (field, description)) in fields.iter().enumerate() {
@@ -217,7 +235,12 @@ impl ShaleRootView {
             } else {
                 description.clone()
             };
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let input = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder(placeholder)
+                    .auto_grow(1, 6)
+                    .soft_wrap(true)
+            });
             subscriptions.push(cx.subscribe_in(
                 &input,
                 window,
@@ -250,6 +273,8 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Holding the key must not send the server's text when the reply arrives.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
         let values = active.values(cx);
         let missing = active
             .fields
