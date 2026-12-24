@@ -137,7 +137,8 @@ async fn stdio_drop_without_shutdown_kills_and_reaps_child() {
         StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
 
     assert!(
-        eventually(Duration::from_secs(2), || {
+        // Starting a shell can take several seconds on a busy Windows machine.
+        eventually(Duration::from_secs(10), || {
             std::fs::read_to_string(&pid_file)
                 .ok()
                 .is_some_and(|s| !s.trim().is_empty())
