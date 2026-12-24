@@ -659,6 +659,11 @@ pub struct ModelParams {
     /// connected but leaves the tool schemas out of the request.
     #[serde(default = "default_tools_enabled")]
     pub tools_enabled: bool,
+    /// The request may only go to this computer or the local network. Set by presets that promise
+    /// this ("Local Private"). It travels with every request and is stored with the chat, so the
+    /// engine refuses a hosted endpoint even after the preset was edited or deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 /// Presets and preferences saved before the toggle existed always sent tools.
@@ -675,6 +680,7 @@ impl Default for ModelParams {
             reasoning_effort: None,
             system_prompt: None,
             tools_enabled: default_tools_enabled(),
+            local_only: false,
         }
     }
 }

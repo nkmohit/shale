@@ -16,6 +16,7 @@ pub mod motion;
 mod plain_text;
 mod provider_choice;
 mod provider_routing;
+mod selection;
 pub mod state;
 pub mod status;
 pub mod theme;
@@ -35,6 +36,7 @@ pub use bench_probe::{
 };
 pub use menus::register_app_menus;
 pub use plain_text::{strip_markdown_plain, try_strip_markdown_plain};
+pub use selection::AnswerSource;
 pub use state::{
     ActivePathNode, AppMode, ArenaBranchPoint, ArenaColumnBadges, ArtifactPaneState,
     ArtifactViewMode, BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback,

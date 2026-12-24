@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::branch_choice::{BranchChoices, before_active_leaf_moves, before_message_is_added};
 use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId, Message,
-    MessageId, PresetId,
+    MessageId, ModelBinding, ModelParams, PresetId,
 };
 
 use crate::db::Store;
@@ -19,12 +19,13 @@ use super::messages::{
 };
 use super::settings::set_setting_tx;
 use super::{
-    expect_one, from_micros, parse_id, parse_opt_id, to_micros, validate_message_in_conversation,
-    validate_parent_in_conversation,
+    enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json, parse_id, parse_opt_id,
+    parse_opt_json, to_micros, validate_message_in_conversation, validate_parent_in_conversation,
 };
 
 pub(super) const CONVERSATION_COLUMNS: &str =
-    "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf";
+    "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf,
+     provider_id, provider_kind, model_id, endpoint_class, scanned_url, model_chosen, params_json";
 
 pub(super) struct ConversationRow {
     id: String,
@@ -35,6 +36,13 @@ pub(super) struct ConversationRow {
     created_at: i64,
     updated_at: i64,
     active_leaf: Option<String>,
+    provider_id: Option<String>,
+    provider_kind: Option<String>,
+    model_id: Option<String>,
+    endpoint_class: Option<String>,
+    scanned_url: Option<String>,
+    model_chosen: bool,
+    params_json: Option<String>,
 }
 
 impl ConversationRow {
@@ -48,16 +56,39 @@ impl ConversationRow {
             created_at: r.get(5)?,
             updated_at: r.get(6)?,
             active_leaf: r.get(7)?,
+            provider_id: r.get(8)?,
+            provider_kind: r.get(9)?,
+            model_id: r.get(10)?,
+            endpoint_class: r.get(11)?,
+            scanned_url: r.get(12)?,
+            model_chosen: r.get(13)?,
+            params_json: r.get(14)?,
         })
     }
 
     pub(super) fn into_conversation(self) -> StoreResult<Conversation> {
+        let model_binding = match (self.provider_kind, self.model_id) {
+            (Some(kind), Some(model_id)) => Some(ModelBinding {
+                provider_id: parse_opt_id("conversation provider", self.provider_id)?,
+                provider: enum_from_string("conversation provider kind", &kind)?,
+                model_id,
+                endpoint: self
+                    .endpoint_class
+                    .map(|class| enum_from_string("conversation endpoint class", &class))
+                    .transpose()?,
+                scanned_url: self.scanned_url,
+                chosen_by_user: self.model_chosen,
+            }),
+            _ => None,
+        };
         Ok(Conversation {
             id: parse_id("conversation id", &self.id)?,
             title: self.title,
             folder_id: parse_opt_id("conversation folder", self.folder_id)?,
             pinned: self.pinned,
             preset_id: parse_opt_id("conversation preset", self.preset_id)?,
+            model_binding,
+            model_params: parse_opt_json("conversation params", self.params_json)?,
             created_at: from_micros("conversation created_at", self.created_at)?,
             updated_at: from_micros("conversation updated_at", self.updated_at)?,
             active_leaf: parse_opt_id("conversation active_leaf", self.active_leaf)?,
@@ -111,9 +142,12 @@ pub(crate) fn imported_conversation_exists_tx(
 }
 
 pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> StoreResult<()> {
+    let model = c.model_binding.as_ref();
     conn.prepare_cached(
-        "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf,
+                                    provider_id, provider_kind, model_id, endpoint_class,
+                                    scanned_url, model_chosen, params_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?
     .execute(params![
         c.id.to_string(),
@@ -124,6 +158,13 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
         to_micros(c.created_at),
         to_micros(c.updated_at),
         c.active_leaf.map(|m| m.to_string()),
+        model.and_then(|m| m.provider_id).map(|p| p.to_string()),
+        model.map(|m| enum_to_string(&m.provider)).transpose()?,
+        model.map(|m| m.model_id.as_str()),
+        model.and_then(|m| m.endpoint.as_ref()).map(enum_to_string).transpose()?,
+        model.and_then(|m| m.scanned_url.as_deref()),
+        model.is_some_and(|m| m.chosen_by_user),
+        opt_to_json(&c.model_params)?,
     ])?;
     Ok(())
 }
@@ -658,6 +699,40 @@ impl Store {
             let n = conn.execute(
                 "UPDATE conversations SET preset_id = ?2 WHERE id = ?1",
                 params![id.to_string(), preset.map(|p| p.to_string())],
+            )?;
+            expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Binds a conversation to the preset, model, and parameters it continues with.
+    pub fn set_conversation_selection(
+        &self,
+        id: ConversationId,
+        preset: Option<PresetId>,
+        model: &ModelBinding,
+        params: &ModelParams,
+    ) -> StoreResult<()> {
+        let provider_kind = enum_to_string(&model.provider)?;
+        let endpoint_class = model.endpoint.as_ref().map(enum_to_string).transpose()?;
+        let params_json = serde_json::to_string(params)?;
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations
+                 SET preset_id = ?2, provider_id = ?3, provider_kind = ?4,
+                     model_id = ?5, endpoint_class = ?6, scanned_url = ?7,
+                     model_chosen = ?8, params_json = ?9
+                 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    preset.map(|p| p.to_string()),
+                    model.provider_id.map(|p| p.to_string()),
+                    provider_kind,
+                    model.model_id,
+                    endpoint_class,
+                    model.scanned_url,
+                    model.chosen_by_user,
+                    params_json,
+                ],
             )?;
             expect_one(n, "conversation", id)
         })

@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use shale_core::{
     Conversation, ConversationId, ConversationTree, CoreEvent, Folder, FolderId, MessageId,
-    MessageStatus, NotificationLevel,
+    MessageStatus, ModelBinding, ModelParams, NotificationLevel, PresetId,
 };
 use shale_store::repo::TitleOrigin;
 
 use super::knowledge::{cited_messages, spawn_citation_check};
+use super::providers::complete_binding;
 use super::titles::{FORK_TITLE_SUFFIX, automatic_title_sources, title_from_remaining_messages};
 use super::*;
 
@@ -125,6 +126,49 @@ pub(super) async fn handle_create_conversation(
                 error: "Could not create conversation: worker task failed.".to_owned(),
             });
             false
+        }
+    }
+}
+
+/// Persists the preset, model, and parameters `conversation_id` continues with.
+pub(super) async fn handle_set_conversation_selection(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    preset_id: Option<PresetId>,
+    model: ModelBinding,
+    params: ModelParams,
+) {
+    let not_saved = CoreEvent::ConversationSelectionNotSaved {
+        conversation_id,
+        preset_id,
+        model: Box::new(model.clone()),
+        params: Box::new(params.clone()),
+    };
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let model = complete_binding(&store, model)?;
+        store.set_conversation_selection(conversation_id, preset_id, &model, &params)?;
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.emit(not_saved);
+            state.notify(
+                NotificationLevel::Error,
+                "Model Selection Not Saved",
+                format!("Could not save this chat's preset and model: {err}"),
+            );
+        }
+        Err(err) => {
+            state.emit(not_saved);
+            tracing::error!(error = %err, "set_conversation_selection panicked");
         }
     }
 }

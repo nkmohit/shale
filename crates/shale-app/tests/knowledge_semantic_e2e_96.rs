@@ -778,6 +778,199 @@ async fn stream_cancel_aborts_hanging_embedding_request_immediately() {
     handle.shutdown();
 }
 
+/// Issue #464: a turn that must stay local never sends its text to a hosted embeddings address.
+/// The built-in lexical search answers instead.
+#[tokio::test]
+async fn local_only_turns_never_use_a_hosted_embeddings_address() {
+    use shale_core::provider::{ModelParams, ProviderConfig, ProviderKind};
+    use shale_core::{EndpointClass, MessageStatus, Role, endpoint_class};
+
+    let dir = TempDir::new().expect("tempdir");
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(
+        docs_dir.join("auth.md"),
+        "OAuth2 login flow and session tokens.\n",
+    )
+    .expect("write doc");
+
+    let (local_url, embed_hits, embed_server) = spawn_mock_embedding_http_server().await;
+    // The same server. This spelling of 127.0.0.1 is not plainly local, so it counts as hosted.
+    let hosted_url = local_url.replace("127.0.0.1", "127.1");
+    assert_eq!(endpoint_class(&local_url), EndpointClass::Local);
+    assert_eq!(endpoint_class(&hosted_url), EndpointClass::Hosted);
+    let (chat_url, chat_server) = spawn_mock_chat_sse_server().await;
+
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(
+        Store::open(dir.path().join("shale.db"), Arc::clone(&secrets)).expect("open store"),
+    );
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    cfg.base_url = chat_url;
+    store.upsert_provider_config(&cfg).expect("upsert provider");
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        },
+    );
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::PreferencesLoaded { .. }).then_some(())
+    })
+    .await;
+    let use_embeddings_at = |endpoint_url: &str| {
+        handle
+            .send(AppCommand::SavePreferences {
+                preferences: AppPreferences {
+                    knowledge_embeddings: KnowledgeEmbeddingConfig {
+                        enabled: true,
+                        endpoint_url: endpoint_url.into(),
+                        model: "mock-embed-v1".into(),
+                    },
+                    ..AppPreferences::default()
+                },
+            })
+            .expect("save preferences");
+    };
+
+    // Indexing is a separate action and still uses the hosted address.
+    use_embeddings_at(&hosted_url);
+    wait_for_preferences_endpoint(&store, &hosted_url).await;
+    handle
+        .send(AppCommand::AddKnowledgeFolder {
+            path: docs_dir.to_string_lossy().into_owned(),
+        })
+        .expect("add folder");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            CoreEvent::KnowledgeFolderIndexed {
+                files_indexed: 1,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    let hits_of_indexing = embed_hits.load(Ordering::SeqCst);
+    assert!(hits_of_indexing > 0);
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: None,
+            folder_id: None,
+            preset_id: None,
+            request_id: None,
+        })
+        .expect("create conversation");
+    let conversation_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    let params = |local_only| ModelParams {
+        local_only,
+        ..ModelParams::default()
+    };
+    let send = |content: &str, parent_id, local_only| AppCommand::SendMessage {
+        conversation_id,
+        parent_id,
+        content: content.into(),
+        attachments: Vec::new(),
+        provider_id: Some(cfg.id),
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "mock-chat".into(),
+        params: params(local_only),
+        use_knowledge: true,
+    };
+    let question = "OAuth2 login flow";
+
+    // Runs a turn until it is complete and returns how many sources it got.
+    let mut run = async |command| {
+        handle.send(command).expect("send command");
+        let mut sources = 0;
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::KnowledgeCitationsLoaded { citations, .. } => {
+                sources = citations.len();
+                None
+            }
+            CoreEvent::StreamFinished {
+                message_id, status, ..
+            } => {
+                assert_eq!(status, MessageStatus::Complete);
+                Some(message_id)
+            }
+            CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+            _ => None,
+        })
+        .await;
+        sources
+    };
+
+    assert_eq!(run(send(question, None, true)).await, 1, "send");
+    let tree = store.load_tree(conversation_id).expect("load tree");
+    let message_id = |role| {
+        tree.all_messages()
+            .find(|m| m.role == role)
+            .expect("message")
+            .id
+    };
+    let assistant_id = message_id(Role::Assistant);
+    for (label, command) in [
+        ("continue", send(question, Some(assistant_id), true)),
+        (
+            "edit",
+            AppCommand::EditAndBranch {
+                conversation_id,
+                target_message_id: message_id(Role::User),
+                new_content: format!("{question} again"),
+                attachments: Vec::new(),
+                provider_id: Some(cfg.id),
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: "mock-chat".into(),
+                params: params(true),
+                use_knowledge: true,
+            },
+        ),
+        (
+            "regenerate",
+            AppCommand::Regenerate {
+                conversation_id,
+                assistant_message_id: assistant_id,
+                provider_id: Some(cfg.id),
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: "mock-chat".into(),
+                params: params(true),
+                use_knowledge: true,
+            },
+        ),
+    ] {
+        assert_eq!(run(command).await, 1, "{label}");
+    }
+    assert_eq!(
+        embed_hits.load(Ordering::SeqCst),
+        hits_of_indexing,
+        "no text of a local-only turn may reach the hosted address"
+    );
+
+    // A turn without the mark uses the hosted address, and a marked one a local address.
+    run(send(question, None, false)).await;
+    assert_eq!(embed_hits.load(Ordering::SeqCst), hits_of_indexing + 1);
+    use_embeddings_at(&local_url);
+    wait_for_preferences_endpoint(&store, &local_url).await;
+    run(send(question, None, true)).await;
+    assert_eq!(embed_hits.load(Ordering::SeqCst), hits_of_indexing + 2);
+
+    embed_server.abort();
+    chat_server.abort();
+    handle.shutdown();
+}
+
 #[tokio::test]
 async fn resolve_knowledge_embedder_attaches_keychain_secret_for_full_embeddings_url() {
     use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};

@@ -161,6 +161,12 @@ const SHIPPED: &[ShippedMigration] = &[
         hash: 0xb5a9_ff3d_20a3_80e7,
         schema: include_str!("fixtures/schema_v20.sql"),
     },
+    ShippedMigration {
+        version: 21,
+        name: "conversation_model_binding",
+        hash: 0x6461_b0ab_5d42_1821,
+        schema: include_str!("fixtures/schema_v21.sql"),
+    },
 ];
 
 /// Synthetic rows that use only version 1 columns, so they fit every schema.

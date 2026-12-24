@@ -33,7 +33,7 @@ pub(super) fn materialize_conversation(
                 report.push_warning("skipped empty Shale JSON conversation");
                 return None;
             }
-            Some(tree)
+            Some(*tree)
         }
         ParsedBody::Linear(raw_msgs) | ParsedBody::DelimitedLinear(raw_msgs) => {
             let visible: Vec<ParsedMessage> = raw_msgs
@@ -123,6 +123,8 @@ pub(super) fn materialize_conversation(
                 folder_id: None,
                 pinned: false,
                 preset_id: None,
+                model_binding: None,
+                model_params: None,
                 created_at: parsed.created_at.unwrap_or(min_time),
                 updated_at: parsed.updated_at.unwrap_or(max_time),
                 active_leaf: prev_id,
@@ -429,6 +431,8 @@ fn materialize_graph_conversation(
         folder_id: None,
         pinned: false,
         preset_id: None,
+        model_binding: None,
+        model_params: None,
         created_at: created_at.unwrap_or_else(|| micros_to_dt(min_time)),
         updated_at: updated_at.unwrap_or_else(|| micros_to_dt(max_time)),
         active_leaf: resolved_active_leaf,

@@ -175,7 +175,8 @@ fn empty_state_onboarding_hero_cards_and_concise_composer_preset(cx: &mut TestAp
         // Concise preset pill avoids ugly mid-word truncation
         assert_eq!(
             window.find("composer-preset-pill").label(),
-            Some("Preset: Systems")
+            // The demo chat has a prompt and a temperature of its own.
+            Some("Preset: Systems (changed)")
         );
 
         // Card 1: Import chats -> Settings -> Data

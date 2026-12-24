@@ -646,6 +646,22 @@ ALTER TABLE messages ADD COLUMN pricing_json TEXT;
 ALTER TABLE usage_ledger ADD COLUMN pricing_json TEXT;
 "#;
 
+/// Schema version 21: what each conversation continues with, so reopening a chat keeps its
+/// provider card, model, parameters and system prompt.
+///
+/// `endpoint_class` and `model_chosen` are not needed to send a message. They record whether the
+/// chat ran on this machine and whether the user picked the model, which cannot be found out
+/// once the card is gone. Existing chats keep `NULL`, because nothing recorded it for them.
+const V21_CONVERSATION_MODEL_BINDING: &str = r#"
+ALTER TABLE conversations ADD COLUMN provider_id TEXT;
+ALTER TABLE conversations ADD COLUMN provider_kind TEXT;
+ALTER TABLE conversations ADD COLUMN model_id TEXT;
+ALTER TABLE conversations ADD COLUMN endpoint_class TEXT;
+ALTER TABLE conversations ADD COLUMN scanned_url TEXT;
+ALTER TABLE conversations ADD COLUMN model_chosen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN params_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -747,6 +763,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 20,
         name: "reply_pricing",
         sql: V20_REPLY_PRICING,
+    },
+    Migration {
+        version: 21,
+        name: "conversation_model_binding",
+        sql: V21_CONVERSATION_MODEL_BINDING,
     },
 ];
 

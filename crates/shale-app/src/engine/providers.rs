@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use shale_core::{
-    CoreEvent, NotificationLevel, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
-    SecretKey, resolve_provider_card,
+    CoreEvent, EndpointClass, ModelBinding, NotificationLevel, ProviderChoiceError, ProviderConfig,
+    ProviderId, ProviderKind, SecretKey, resolve_provider_card,
 };
 use shale_providers::{
     ProxySettings, build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
@@ -148,6 +148,46 @@ pub(super) fn select_provider_config(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Refuses a hosted card for a request that must stay local, see
+/// [`shale_core::ModelParams::local_only`].
+fn require_allowed_endpoint(
+    chosen: (ProviderCacheKey, ProviderConfig),
+    local_only: bool,
+) -> Result<(ProviderCacheKey, ProviderConfig), ProviderChoiceError> {
+    if local_only && chosen.1.endpoint_class() == EndpointClass::Hosted {
+        return Err(ProviderChoiceError::NotLocal(chosen.1.kind));
+    }
+    Ok(chosen)
+}
+
+/// Fills in what the engine knows about a model choice before it is stored with a chat: the card
+/// and the class of its address.
+///
+/// Never stores a guess. A given ID stays as it is, also if its card is gone, so that no other
+/// card takes over. A missing ID becomes the only card that can be meant, or
+/// [`ProviderId::UNRESOLVED`], which makes Shale ask. It stays missing only if there is no card
+/// of a built-in kind, because requests then use the default address.
+pub(super) fn complete_binding(
+    store: &Store,
+    mut binding: ModelBinding,
+) -> Result<ModelBinding, shale_store::StoreError> {
+    if binding.provider_id.is_some() && binding.endpoint.is_some() {
+        return Ok(binding);
+    }
+    let cards = store.list_provider_configs()?;
+    if binding.provider_id.is_none() {
+        binding.provider_id = match select_provider_config(&cards, None, binding.provider) {
+            Ok((ProviderCacheKey::ById(id), _)) => Some(id),
+            Ok((ProviderCacheKey::DefaultKind(_), _)) => None,
+            Err(_) => Some(ProviderId::UNRESOLVED),
+        };
+    }
+    if binding.endpoint.is_none() {
+        binding.endpoint = binding.current_endpoint(&cards);
+    }
+    Ok(binding)
 }
 
 pub(super) fn resolve_preset_for_config(
@@ -549,6 +589,7 @@ impl EngineState {
         &self,
         provider_id: Option<ProviderId>,
         provider_kind: ProviderKind,
+        local_only: bool,
     ) -> Result<Option<ProviderId>, String> {
         loop {
             let generation = {
@@ -557,7 +598,9 @@ impl EngineState {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(configs) = cache.configs.as_ref() {
-                    return match select_provider_config(configs, provider_id, provider_kind) {
+                    let chosen = select_provider_config(configs, provider_id, provider_kind)
+                        .and_then(|chosen| require_allowed_endpoint(chosen, local_only));
+                    return match chosen {
                         Ok((ProviderCacheKey::ById(id), _)) => Ok(Some(id)),
                         Ok((ProviderCacheKey::DefaultKind(_), _)) => Ok(None),
                         Err(err) => Err(err.to_string()),
@@ -576,10 +619,14 @@ impl EngineState {
 
     /// Loads or reuses the card that [`select_provider_config`] picks and its
     /// [`LlmProvider`] client.
+    ///
+    /// `local_only` is checked again here, against the address that the client really uses: the
+    /// card may have been edited since [`Self::choose_provider`].
     pub(super) async fn resolve_provider_client(
         self: &Arc<Self>,
         provider_id: Option<ProviderId>,
         provider_kind: ProviderKind,
+        local_only: bool,
     ) -> Result<(ProviderConfig, Arc<dyn shale_providers::LlmProvider>), String> {
         enum LookupStep {
             Hit(ProviderConfig, Arc<dyn shale_providers::LlmProvider>),
@@ -607,6 +654,7 @@ impl EngineState {
                 if let Some(configs) = cache.configs.as_ref() {
                     let (cache_key, cfg) =
                         select_provider_config(configs, provider_id, provider_kind)
+                            .and_then(|chosen| require_allowed_endpoint(chosen, local_only))
                             .map_err(|e| e.to_string())?;
                     if let Some(entry) = cache.entries.get(&cache_key)
                         && entry.config == cfg

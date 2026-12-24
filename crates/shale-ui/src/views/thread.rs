@@ -1340,7 +1340,7 @@ fn render_message_row(
                                 provider,
                                 model_id: model_id.clone(),
                             };
-                            let Ok(provider_id) = this.request_provider_for(&model, cx) else {
+                            let Ok(provider_id) = this.begin_turn(&model, cx) else {
                                 return;
                             };
                             let command = AppCommand::Regenerate {
@@ -1429,10 +1429,13 @@ fn render_message_row(
                                 else {
                                     return;
                                 };
+                                let is_chat_model = this.state.active_provider == provider
+                                    && this.state.active_model_id == model_id;
                                 let model = ModelSelection {
                                     provider_id: this
                                         .state
-                                        .provider_id_for_model(provider, &model_id),
+                                        .active_provider_id
+                                        .filter(|_| is_chat_model),
                                     provider,
                                     model_id,
                                 };

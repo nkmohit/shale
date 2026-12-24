@@ -245,6 +245,7 @@ impl TestEngine {
                 provider_id: None,
                 provider: ProviderKind::Ollama,
                 model_id: REASONING_MODEL.into(),
+                local_only: false,
             })
             .unwrap();
         recv_until(&mut self.rx, Duration::from_secs(5), |ev| match ev {

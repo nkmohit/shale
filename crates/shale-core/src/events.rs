@@ -38,7 +38,8 @@ use crate::provider::{
 use crate::reply_pricing::{ProviderPrice, ReplyPricing};
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{
-    Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, web_origin,
+    Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, ModelBinding,
+    web_origin,
 };
 use crate::usage_by_day::UsageByDay;
 use crate::vision::ModelVisionSupport;
@@ -1603,10 +1604,16 @@ pub enum AppCommand {
         /// Text the user typed after asking. It is stored with the conversation and comes back
         /// as [`CoreEvent::ComposerDraftLoaded`] when that conversation is selected.
         unsent_draft: Option<String>,
+        /// Card that answered, or [`ProviderId::UNRESOLVED`] if that is unclear.
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: String,
-        /// The asking window's parameters, used when `response` is empty and must be streamed.
-        params: ModelParams,
+        /// Whether the user chose the model, see [`ModelBinding::chosen_by_user`].
+        model_chosen: bool,
+        preset_id: Option<PresetId>,
+        /// Parameters and system prompt of the answer, which the chat continues with.
+        /// `None` means those of the active preset.
+        params: Option<ModelParams>,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
         /// Price of the reply, see [`crate::Message::pricing`].
@@ -1665,29 +1672,13 @@ pub enum AppCommand {
         /// [`CoreEvent::ConversationCreated`] or [`CoreEvent::ConversationCreateFailed`].
         request_id: Option<u64>,
     },
-    /// Creates a conversation and sends its first message.
-    ///
-    /// This is one command, so that the message does not wait in the window until
-    /// the conversation exists. It is saved in a second step after the conversation.
-    /// When quitting, that step starts only within the engine's drain time (2
-    /// seconds), so a database that stays busy for longer still loses the message.
-    StartConversation {
-        /// Per-request correlation token, as in [`Self::CreateConversation`].
-        request_id: Option<u64>,
-        /// Allocated by the initiating window.
+    /// Binds a conversation to a preset, model, and parameters so reopening it
+    /// continues with the same persona and model.
+    SetConversationSelection {
         conversation_id: ConversationId,
-        title: Option<String>,
-        /// See [`Self::SendMessage`].
-        preset_id: ActivePreset,
-        content: String,
-        attachments: Vec<Attachment>,
-        provider_id: Option<ProviderId>,
-        provider: ProviderKind,
-        model_id: String,
+        preset_id: Option<PresetId>,
+        model: ModelBinding,
         params: ModelParams,
-        use_knowledge: bool,
-        /// Knowledge folder choices made in the blank chat, saved before the message is sent.
-        knowledge_overrides: HashMap<String, bool>,
     },
     /// Renames a conversation.
     RenameConversation {
@@ -2084,6 +2075,8 @@ pub enum AppCommand {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: String,
+        /// See [`ModelParams::local_only`].
+        local_only: bool,
     },
     /// Sets what the models of one provider card cost, or removes that price with `None`.
     /// Applies to later replies only, and only while the card points to `base_url`.
@@ -2248,6 +2241,14 @@ pub enum CoreEvent {
     },
     /// Conversation metadata (title, pin state, active leaf, timestamp) changed.
     ConversationUpdated { conversation: Conversation },
+    /// An [`AppCommand::SetConversationSelection`] could not be stored. Carries its values, so
+    /// that the window that sent it stops waiting for the confirmation.
+    ConversationSelectionNotSaved {
+        conversation_id: ConversationId,
+        preset_id: Option<PresetId>,
+        model: Box<ModelBinding>,
+        params: Box<ModelParams>,
+    },
     /// Incremental sidebar upsert for a single conversation summary.
     ///
     /// Emitted instead of resending the entire conversation list via

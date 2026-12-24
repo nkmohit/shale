@@ -46,7 +46,6 @@ impl ShaleRootView {
             "Auto-discover Ollama, LM Studio, vLLM & llama.cpp".into()
         };
 
-        let active_preset_id = self.state.active_preset_id;
         let presets = self.state.presets.clone();
         let center_w = self.estimated_center_width(window);
         let stack_cards = center_w < 620.0;
@@ -189,7 +188,7 @@ impl ShaleRootView {
         let mut preset_row = h_flex().gap_2().flex_wrap().justify_center();
         for preset in presets.into_iter().take(5) {
             let preset_id = preset.id;
-            let is_active = active_preset_id == Some(preset_id);
+            let is_active = self.state.is_preset_active(preset_id);
             let slot_label = preset.hotkey_slot.map(|s| {
                 if cfg!(target_os = "macos") {
                     format!("⌘{s}")

@@ -140,6 +140,18 @@ pub(super) fn dispatch_stop_arena_column(
     }
 }
 
+/// Whether the chat may only be sent to this computer or the local network.
+async fn is_local_only_chat(state: &Arc<EngineState>, conversation_id: ConversationId) -> bool {
+    let store = Arc::clone(&state.store);
+    // If the chat cannot be read, `load_arena_history` reports it and nothing is sent.
+    tokio::task::spawn_blocking(move || store.get_conversation(conversation_id))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|conversation| conversation.model_params)
+        .is_some_and(|params| params.local_only)
+}
+
 /// Loads the messages every column of `session` is asked to answer, ending with its prompt.
 async fn load_arena_history(
     state: &Arc<EngineState>,
@@ -216,12 +228,25 @@ pub(super) async fn handle_run_arena(
         return;
     }
 
+    // The columns get the messages of the chat, so its promise to stay local holds for them.
+    if let Some(context) = context
+        && is_local_only_chat(state, context.conversation_id).await
+    {
+        for target in &mut targets {
+            target.params.local_only = true;
+        }
+    }
+
     // An unclear column holds back only itself: it keeps its ID, is refused again when it starts
     // and shows the reason. If no column has a card, nothing runs and the prompt goes back.
     let mut refused = Vec::new();
     for (index, target) in targets.iter_mut().enumerate() {
         match state
-            .choose_provider(target.provider_id, target.provider_kind)
+            .choose_provider(
+                target.provider_id,
+                target.provider_kind,
+                target.params.local_only,
+            )
             .await
         {
             Ok(id) => target.provider_id = id,
@@ -340,7 +365,11 @@ pub(super) async fn handle_retry_arena_column(
 ) {
     // Checked first, so that a column whose provider is unclear keeps its answer.
     target.provider_id = match state
-        .choose_provider(target.provider_id, target.provider_kind)
+        .choose_provider(
+            target.provider_id,
+            target.provider_kind,
+            target.params.local_only,
+        )
         .await
     {
         Ok(id) => id,
@@ -541,7 +570,11 @@ pub(super) async fn run_arena_column(
     }
 
     let (resolved_cfg, client) = match state
-        .resolve_provider_client(target.provider_id, target.provider_kind)
+        .resolve_provider_client(
+            target.provider_id,
+            target.provider_kind,
+            target.params.local_only,
+        )
         .await
     {
         Ok(pair) => pair,
@@ -619,6 +652,7 @@ pub(super) async fn run_arena_column(
             &resolved_cfg,
             &mut answer,
             &history,
+            target.params.local_only,
             &cancel,
             &AtomicBool::new(false),
         )

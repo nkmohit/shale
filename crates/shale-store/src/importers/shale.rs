@@ -35,7 +35,7 @@ pub(super) fn parse_shale_json(
                     title: Some(tree.conversation().title.clone()),
                     created_at: Some(tree.conversation().created_at),
                     updated_at: Some(tree.conversation().updated_at),
-                    body: ParsedBody::NativeTree(tree),
+                    body: ParsedBody::NativeTree(Box::new(tree)),
                     warnings: Vec::new(),
                 }),
                 Err(err) => {
@@ -63,7 +63,7 @@ pub(super) fn parse_shale_json(
             title: Some(tree.conversation().title.clone()),
             created_at: Some(tree.conversation().created_at),
             updated_at: Some(tree.conversation().updated_at),
-            body: ParsedBody::NativeTree(tree),
+            body: ParsedBody::NativeTree(Box::new(tree)),
             warnings: Vec::new(),
         }])
     }

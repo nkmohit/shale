@@ -124,7 +124,10 @@ pub(super) async fn handle_unload_local_models(
     provider: ProviderKind,
     model_id: Option<String>,
 ) {
-    let result = match state.resolve_provider_client(provider_id, provider).await {
+    let result = match state
+        .resolve_provider_client(provider_id, provider, false)
+        .await
+    {
         Ok((_, client)) => client
             .unload_models(model_id.as_deref())
             .await

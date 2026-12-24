@@ -181,6 +181,7 @@ async fn check_refused_title(reply: serde_json::Value) {
             provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "mock-model".into(),
+            local_only: false,
         })
         .unwrap();
     wait_for_refusal(&mut refused).await;

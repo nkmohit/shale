@@ -104,6 +104,7 @@ use crate::bench_probe::{
     NativeLatencyBenchConfig, NativeLatencyCompleteCallback, NativeLatencyProbe,
 };
 use crate::provider_routing::{NOTHING_CHANGED, NOTHING_SAVED, NOTHING_SENT};
+use crate::selection::AnswerSource;
 use crate::state::{
     AppMode, CommandCallback, ComposerMcpStatus, FrameTimingTracker, InChatFindField,
     InChatFindMatch, McpBlankValue, McpSecretsForm, MentionEntry, ModelPickerOption,
@@ -730,10 +731,10 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 SliderEvent::Release(val) => {
-                    this.change_preference(
-                        shale_core::PreferenceChange::Temperature(Some(val.end())),
-                        cx,
-                    );
+                    this.state.model_params.temperature = Some(val.end());
+                    this.commit_sampling_choice();
+                    this.persist_preferences();
+                    cx.notify();
                 }
             },
         ));
@@ -749,10 +750,10 @@ impl ShaleRootView {
                         cx.notify();
                     }
                     SliderEvent::Release(val) => {
-                        this.change_preference(
-                            shale_core::PreferenceChange::TopP(Some(val.end())),
-                            cx,
-                        );
+                        this.state.model_params.top_p = Some(val.end());
+                        this.commit_sampling_choice();
+                        this.persist_preferences();
+                        cx.notify();
                     }
                 },
             ),
@@ -1346,19 +1347,14 @@ impl ShaleRootView {
             (draft, items.get(self.state.slash_menu_selected).cloned())
         });
         self.refresh_untouched_rename_box(&event, window, cx);
-        // Loaded sessions reach every window, but only the one that asked for it reopens it.
-        let requested_arena_prompt = match &event {
-            CoreEvent::ArenaSessionLoaded {
-                window_id, session, ..
-            } if *window_id == self.state.window_id
-                && self.state.arena_history.pending_reopen == Some(session.id) =>
-            {
-                Some(session.prompt.clone())
-            }
-            _ => None,
-        };
-        let was_hydrated = self.state.preferences_hydrated;
-        let draft_context = self.before_core_event(&event, window, cx);
+        let is_load = matches!(
+            event,
+            CoreEvent::ConversationLoaded { .. } | CoreEvent::ConversationCreated { .. }
+        );
+        if is_load {
+            // Save an unsent system prompt edit before another chat replaces it.
+            self.bind_edited_conversation();
+        }
         let mut effect = self.state.apply_core_event(event);
         if was_confirming_delete && self.state.pending_delete.is_none() {
             // The item is gone, and with it the focused dialog and the button that opened it.
@@ -1377,17 +1373,9 @@ impl ShaleRootView {
                 .position(|item| Some(item) == selected.as_ref())
                 .unwrap_or(0);
         }
-        // The state keeps the request pending when it refuses the session.
-        if let Some(prompt) = requested_arena_prompt
-            && self.state.arena_history.pending_reopen.is_none()
-        {
-            self.reset_arena_scroll();
-            self.restore_arena_prompt(prompt, window, cx);
-        }
-        // Covers every way to end up in another chat, including deletion. A window
-        // without a chat that gets its first one keeps its draft and dictation.
-        if previous_chat.is_some() && self.state.active_conversation_id() != previous_chat {
-            self.cancel_dictation();
+        if is_load {
+            // A chat that this window created starts with what the window shows.
+            self.bind_edited_conversation();
         }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
@@ -1566,6 +1554,12 @@ impl ShaleRootView {
             {
                 sent.conversation_id = Some(conversation_id);
             }
+            // The engine records no model for a picture.
+            let rebinds = pending.is_one_off
+                && !self
+                    .state
+                    .is_image_model(pending.provider, &pending.model_id)
+                && self.state.active_conversation_id() == Some(conversation_id);
             self.emit_command(AppCommand::SendMessage {
                 conversation_id,
                 parent_id,
@@ -1577,6 +1571,9 @@ impl ShaleRootView {
                 params: pending.params,
                 use_knowledge: pending.use_knowledge,
             });
+            if rebinds {
+                self.rebind_after_one_off_turn();
+            }
         }
         if let Some(returned) = effect.returned_prompt {
             self.restore_returned_prompt(returned, window, cx);
@@ -1909,6 +1906,50 @@ impl ShaleRootView {
                 }
             }
         }));
+    }
+
+    /// Records the active preset, model, and parameters on the open conversation.
+    pub(crate) fn bind_active_conversation(&mut self) {
+        if let Some(command) = self.state.bind_active_conversation() {
+            self.emit_command(command);
+        }
+    }
+
+    /// Records the selection on the open conversation only if the user changed it.
+    fn bind_edited_conversation(&mut self) {
+        if let Some(command) = self.state.bind_edited_conversation() {
+            self.emit_command(command);
+        }
+    }
+
+    /// Records a sampling parameter change on the open conversation and the defaults.
+    pub(crate) fn commit_sampling_choice(&mut self) {
+        self.state.commit_sampling_choice();
+        self.bind_active_conversation();
+    }
+
+    fn rebind_after_one_off_turn(&mut self) {
+        if let Some(command) = self.state.rebind_after_one_off_turn() {
+            self.emit_command(command);
+        }
+    }
+
+    /// Returns the card for a new turn with `model` and saves an unsaved system prompt edit on
+    /// the chat.
+    ///
+    /// If the card is unclear or gone, asks the user to choose. The caller must then send
+    /// nothing. The turn never goes to another card.
+    pub(crate) fn begin_turn(
+        &mut self,
+        model: &ModelSelection,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        let provider_id = self.request_provider_for(model, cx)?;
+        // The engine records the turn's model and parameters with the message itself.
+        if let Some(command) = self.state.bind_conversation_for_turn() {
+            self.emit_command(command);
+        }
+        Ok(provider_id)
     }
 
     /// Emits [`AppCommand::SavePreferences`] with the current sanitized workspace preferences.
@@ -2495,6 +2536,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         self.sync_model_param_widgets(window, cx);
+        self.bind_active_conversation();
         self.persist_preferences();
         self.emit_command(AppCommand::SelectPreset { preset_id });
         self.refuse_undecided_provider(cx);
@@ -2569,21 +2611,7 @@ impl ShaleRootView {
             }
         }
         if let Some(sys_input) = &self.inspector_system_prompt_input {
-            // Someone who has just emptied the editor to write a new prompt must not get the
-            // preset's text back under the cursor.
-            if self.state.model_params.system_prompt.is_none()
-                && sys_input.read(cx).value().trim().is_empty()
-                && sys_input.read(cx).focus_handle(cx).is_focused(window)
-            {
-                return;
-            }
-            let sys_prompt = self
-                .state
-                .model_params
-                .system_prompt
-                .clone()
-                .or_else(|| self.state.active_preset().map(|p| p.system_prompt.clone()))
-                .unwrap_or_default();
+            let sys_prompt = self.state.editable_system_prompt();
             if sys_input.read(cx).value() != sys_prompt {
                 sys_input.update(cx, |input, cx| input.set_value(sys_prompt, window, cx));
             }
@@ -3262,6 +3290,7 @@ impl ShaleRootView {
         let mut copy = preset.clone();
         copy.id = PresetId::new();
         copy.name = format!("{} (Copy)", preset.name);
+        copy.default_params.local_only = preset.stays_local();
         copy.hotkey_slot = None;
         self.state.presets.push(copy.clone());
         self.emit_command(AppCommand::SavePreset {
@@ -3415,8 +3444,14 @@ impl ShaleRootView {
             reasoning_effort: self.preset_editor_reasoning_effort,
             system_prompt: None,
             tools_enabled: self.preset_editor_tools_enabled,
+            // The form does not show this. A copy of "Local Private" keeps it.
+            local_only: self
+                .state
+                .presets
+                .iter()
+                .any(|p| p.id == preset_id && p.default_params.local_only),
         };
-        let preset = AssistantPreset {
+        let mut preset = AssistantPreset {
             id: preset_id,
             name: name.clone(),
             description: if desc.is_empty() {
@@ -3433,6 +3468,8 @@ impl ShaleRootView {
             enabled_mcp_servers: self.preset_editor_mcp_servers.clone(),
             hotkey_slot: self.preset_editor_hotkey_slot,
         };
+        // The new provider can end the promise.
+        preset.default_params.local_only &= preset.stays_local();
 
         self.state.note_edited_preset(&preset);
         self.state.submitted_presets.push(preset.clone());
@@ -3498,11 +3535,10 @@ impl ShaleRootView {
             .active_preset()
             .map(|p| p.system_prompt.clone())
             .filter(|s| !s.trim().is_empty());
-        self.change_preference(
-            shale_core::PreferenceChange::SystemPrompt(preset_prompt),
-            cx,
-        );
+        self.state.set_system_prompt(preset_prompt);
         self.sync_model_param_widgets(window, cx);
+        self.bind_active_conversation();
+        self.persist_preferences();
         self.state.push_notification(
             NotificationLevel::Info,
             "System prompt reset",
@@ -3533,7 +3569,7 @@ impl ShaleRootView {
         }
         let base_name = self
             .state
-            .active_preset()
+            .nameable_preset()
             .map(|p| format!("{} (Custom)", p.name))
             .unwrap_or_else(|| "Custom System Preset".into());
         let preset = AssistantPreset {
@@ -3556,8 +3592,9 @@ impl ShaleRootView {
         };
         let pid = preset.id;
         self.state.presets.push(preset.clone());
-        self.state.active_preset_id = Some(pid);
+        self.state.apply_preset(&preset);
         self.emit_command(AppCommand::SavePreset { preset });
+        self.bind_active_conversation();
         self.emit_command(AppCommand::SelectPreset { preset_id: pid });
         self.sync_model_param_widgets(window, cx);
         self.state.push_notification(
@@ -5849,9 +5886,12 @@ impl ShaleRootView {
             self.ask_for_provider(message, cx);
             return Err(ProviderChoiceError::StillLoading);
         }
-        let choice =
-            self.state
-                .request_provider_id(model.provider_id, model.provider, &model.model_id);
+        let choice = self.state.card_for_request(
+            model.provider_id,
+            model.provider,
+            &model.model_id,
+            self.state.model_params.local_only,
+        );
         if let Err(err) = choice {
             self.ask_for_provider(format!("{}: {err}", model.model_id), cx);
         }
@@ -6017,12 +6057,11 @@ impl ShaleRootView {
 
         let request_id = self.state.quick_ask.next_request_id.max(1);
         self.state.quick_ask.next_request_id = request_id.saturating_add(1);
-        let provider = self.state.quick_ask.provider;
-        let model_id = self.state.quick_ask.model_id.clone();
-        let params = self.state.inherited_arena_params();
+        let source = self.state.quick_ask_source(provider_id);
 
         self.standalone_save_failed = false;
         self.state.quick_ask.clear_answer();
+        self.state.quick_ask.answered_by = Some(Box::new(source.clone()));
         self.state.quick_ask.prompt = prompt.clone();
         self.state.quick_ask.answered_prompt = Some(prompt.clone());
         self.state.quick_ask.is_streaming = true;
@@ -6038,9 +6077,9 @@ impl ShaleRootView {
             request_id,
             prompt,
             provider_id,
-            provider,
-            model_id,
-            params,
+            provider: source.model.provider,
+            model_id: source.model.model_id,
+            params: source.params,
         });
         cx.notify();
     }
@@ -6140,18 +6179,34 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
-        let provider_id = match self.state.quick_ask_request_provider_id() {
-            Ok(id) => id,
-            Err(_) if only_saves => None,
-            Err(err) => {
-                if !shows_answer {
-                    self.state.quick_ask.prompt = prompt;
+        // An answer is only saved, with what wrote it. Anything else is sent and needs a card.
+        let answered_by = self
+            .state
+            .quick_ask
+            .answered_by
+            .clone()
+            .filter(|_| only_saves);
+        let source = if let Some(source) = answered_by {
+            *source
+        } else {
+            let provider_id = match self.state.quick_ask_request_provider_id() {
+                Ok(id) => id,
+                // The chat says which card it needs once the user continues it.
+                Err(_) if only_saves => {
+                    let id = self.state.quick_ask.provider_id;
+                    id.or(Some(ProviderId::UNRESOLVED))
                 }
-                self.state.quick_ask.error =
-                    Some(format!("{}: {err}", self.state.quick_ask.model_id));
-                cx.notify();
-                return;
-            }
+                Err(err) => {
+                    if !shows_answer {
+                        self.state.quick_ask.prompt = prompt;
+                    }
+                    self.state.quick_ask.error =
+                        Some(format!("{}: {err}", self.state.quick_ask.model_id));
+                    cx.notify();
+                    return;
+                }
+            };
+            self.state.quick_ask_source(provider_id)
         };
         if !only_saves
             && !bypass_budget_confirm
@@ -6167,7 +6222,7 @@ impl ShaleRootView {
             self.state.quick_ask.prompt = prompt.clone();
         }
         if standalone {
-            self.save_standalone_quick_ask(prompt, unsent_draft, cx);
+            self.save_standalone_quick_ask(prompt, source, unsent_draft, cx);
             return;
         }
         if unsent_draft.is_some() {
@@ -6197,9 +6252,6 @@ impl ShaleRootView {
         } else {
             None
         };
-        let provider = self.state.quick_ask.provider;
-        let model_id = self.state.quick_ask.model_id.clone();
-        let kept = Box::new(self.state.quick_ask.clone());
 
         // Clear stale answer state so reopening Quick Ask never pairs an old answer with a new prompt.
         self.state.quick_ask.clear_answer();
@@ -6233,21 +6285,23 @@ impl ShaleRootView {
                 preset_id: self.state.active_preset_for_command(),
                 content: prompt,
                 attachments: Vec::new(),
-                provider_id,
-                provider,
-                model_id,
-                params: self.state.inherited_arena_params(),
+                provider_id: source.model.provider_id,
+                provider: source.model.provider,
+                model_id: source.model.model_id,
+                model_chosen: source.model.chosen_by_user,
+                is_one_off: false,
+                params: source.params,
                 use_knowledge: false,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
             });
-            self.composer_message_sent(conversation_id, cx);
-            if let Some(text) = unsent_draft {
-                self.keep_quick_ask_draft(conversation_id, Some(request_id), text);
-            }
+            self.emit_command(AppCommand::CreateConversation {
+                title: Some(title),
+                folder_id: None,
+                preset_id: source.preset_id,
+                request_id: Some(request_id),
+            });
         } else {
-            self.emit_promote_to_chat(
-                prompt, response, provider, model_id, usage, latency, pricing,
-            );
+            self.emit_promote_to_chat(prompt, response, source, usage, latency, pricing);
         }
 
         // Cmd/Ctrl+Enter may still be held, and must not send the draft in the chat composer too.
@@ -6298,6 +6352,7 @@ impl ShaleRootView {
     fn save_standalone_quick_ask(
         &mut self,
         prompt: String,
+        source: AnswerSource,
         unsent_draft: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -6312,10 +6367,7 @@ impl ShaleRootView {
             latency: quick_ask.latency,
             pricing: quick_ask.pricing,
         });
-        let provider = quick_ask.provider;
-        let model_id = quick_ask.model_id.clone();
-        self.standalone_save =
-            Some(self.emit_promotion(prompt, provider, model_id, answer, unsent_draft));
+        self.standalone_save = Some(self.emit_promotion(prompt, source, answer, unsent_draft));
         cx.notify();
     }
 
@@ -6323,13 +6375,11 @@ impl ShaleRootView {
     /// sends it to the engine. [`Self::emit_command`] records it as pending so the
     /// multi-window `ConversationLoaded` filter switches this window directly to
     /// the promoted thread while leaving other windows on their own selections.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_promote_to_chat(
         &mut self,
         prompt: String,
         response: String,
-        provider: ProviderKind,
-        model_id: String,
+        source: AnswerSource,
         usage: Option<shale_core::TokenUsage>,
         latency: Option<shale_core::ResponseLatency>,
         pricing: Option<shale_core::ReplyPricing>,
@@ -6341,15 +6391,14 @@ impl ShaleRootView {
             latency,
             pricing,
         };
-        self.emit_promotion(prompt, provider, model_id, Some(answer), None)
+        self.emit_promotion(prompt, source, Some(answer), None)
     }
 
     /// Emits the promotion itself. Without an `answer` the engine asks the prompt.
     fn emit_promotion(
         &mut self,
         prompt: String,
-        provider: ProviderKind,
-        model_id: String,
+        source: AnswerSource,
         answer: Option<PromotedAnswer>,
         unsent_draft: Option<String>,
     ) -> ConversationId {
@@ -6375,9 +6424,12 @@ impl ShaleRootView {
             response,
             response_status,
             unsent_draft,
-            provider,
-            model_id,
-            params: self.state.inherited_arena_params(),
+            provider_id: source.model.provider_id,
+            provider: source.model.provider,
+            model_id: source.model.model_id,
+            model_chosen: source.model.chosen_by_user,
+            preset_id: source.preset_id,
+            params: Some(source.params),
             usage,
             latency,
             pricing,
@@ -6579,6 +6631,7 @@ impl ShaleRootView {
                     option.provider,
                     option.model_id.clone(),
                 );
+                self.bind_active_conversation();
                 self.persist_preferences();
             }
             ModelPickerTarget::ArenaSlot(slot_idx) => {
@@ -6980,8 +7033,18 @@ impl ShaleRootView {
                 self.apply_quick_ask_edit(live);
             }
         }
-        if self.state.inspector_system_prompt_open {
-            self.sync_system_prompt_from_editor(cx);
+        if self.state.inspector_system_prompt_open
+            && let Some(sys_input) = &self.inspector_system_prompt_input
+        {
+            let live_sys = sys_input.read(cx).value();
+            let desired = if live_sys.trim().is_empty() {
+                None
+            } else {
+                Some(live_sys.to_string())
+            };
+            if self.state.model_params.system_prompt != desired {
+                self.state.set_system_prompt(desired);
+            }
         }
         self.watch_composer_attachments(cx);
         // Sync slash menu visibility when composer value changes programmatically (e.g. tests)
@@ -7927,7 +7990,11 @@ impl ShaleRootView {
     /// Switches the window to an empty chat with no conversation behind it yet.
     fn show_blank_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.mode = AppMode::Chat;
+        self.bind_edited_conversation();
         self.state.active_tree = None;
+        // New chats start from the workspace default, not from the chat being left.
+        self.state.restore_workspace_selection();
+        self.sync_model_param_widgets(window, cx);
         self.state.invalidate_active_path_cache();
         self.cancel_edit_and_branch(window, cx);
         self.leave_chat_draft(window, cx);
@@ -8189,6 +8256,7 @@ impl ShaleRootView {
             content = prompt;
             (model.provider_id, model.provider, model.model_id) = image_target;
         }
+        let is_one_off = model != self.state.window_model();
         // Checked before the budget, or the user would confirm it for a message that is refused.
         let Ok(provider_id) = self.request_provider_for(&model, cx) else {
             return;
@@ -8209,6 +8277,9 @@ impl ShaleRootView {
             return;
         }
         self.state.pending_over_budget_confirm = false;
+        if let Some(command) = self.state.bind_conversation_for_turn() {
+            self.emit_command(command);
+        }
         self.state.submitted_chat_prompt = Some(SubmittedPrompt {
             conversation_id: self.state.active_tree.as_ref().map(|t| t.conversation().id),
             editing_message_id: self.state.editing_message_id,
@@ -8286,7 +8357,9 @@ impl ShaleRootView {
                 use_knowledge,
                 preset_id: self.state.active_preset_for_command(),
             });
-            self.composer_message_sent(conv_id, cx);
+            if is_one_off && !makes_image {
+                self.rebind_after_one_off_turn();
+            }
         } else {
             let request_id = self.state.begin_create_conversation();
             let title = if self.state.auto_title_mode != shale_core::AutoTitleMode::Off {
@@ -8316,6 +8389,8 @@ impl ShaleRootView {
                 provider_id: model.provider_id,
                 provider: model.provider,
                 model_id: model.model_id,
+                model_chosen: self.state.active_model_chosen,
+                is_one_off,
                 params: self.state.model_params.clone(),
                 use_knowledge,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
@@ -8414,6 +8489,7 @@ impl ShaleRootView {
             provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
+            local_only: self.state.model_params.local_only,
         };
         self.request_paid_command(
             PaidAction::RegenerateTitle,
@@ -8564,9 +8640,9 @@ impl ShaleRootView {
         let Some(context) = session.context else {
             let prompt = session.prompt.clone();
             let response = col.content.clone();
-            let provider = col.provider_kind;
-            let model_id = col.model_id.clone();
-            self.emit_promote_to_chat(prompt, response, provider, model_id, None, None, None);
+            let col = col.clone();
+            let source = self.state.arena_answer_source(&col);
+            self.emit_promote_to_chat(prompt, response, source, None, None, None);
             self.set_mode(AppMode::Chat, window, cx);
             return;
         };

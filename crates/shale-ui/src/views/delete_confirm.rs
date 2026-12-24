@@ -201,7 +201,23 @@ impl ShaleRootView {
                 self.sync_provider_url_widgets(window, cx);
                 self.emit_command(AppCommand::DeleteProviderConfig { provider_id });
             }
-            DeleteTarget::Preset { preset_id } => self.delete_preset(preset_id, window, cx),
+            DeleteTarget::Preset { preset_id } => {
+                self.state.presets.retain(|pr| pr.id != preset_id);
+                if self.state.active_preset_id == Some(preset_id) {
+                    // An open chat keeps its saved prompt but must not be relabelled as another
+                    // preset.
+                    self.state.active_preset_id = if self.state.active_tree.is_some() {
+                        // Keeps the check of "Local Private".
+                        (preset_id == shale_core::LOCAL_PRIVATE_PRESET_ID).then_some(preset_id)
+                    } else {
+                        self.state.presets.first().map(|pr| pr.id)
+                    };
+                }
+                if self.editing_preset_id == Some(preset_id) {
+                    self.editing_preset_id = None;
+                }
+                self.emit_command(AppCommand::DeletePreset { preset_id });
+            }
             DeleteTarget::PromptTemplate {
                 template_id,
                 command,

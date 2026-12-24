@@ -253,13 +253,14 @@ pub(super) async fn collect_provider_completion(
         timeout,
     } = req;
 
+    let local_only = params.local_only;
     // Both live outside the future so a timeout or a stop does not lose usage already reported.
     let mut resolved_card: Option<ProviderConfig> = None;
     let mut reported: Vec<TokenUsage> = Vec::new();
     let fut = async {
         let (cfg, client) = tokio::time::timeout(
             timeout,
-            state.resolve_provider_client(provider_id, provider),
+            state.resolve_provider_client(provider_id, provider, local_only),
         )
         .await
         .map_err(|_| "the API key could not be read in time".to_owned())??;
@@ -336,6 +337,7 @@ fn is_auto_title_eligible(title: &str, first_user_content: &str) -> bool {
 /// after its first completed assistant turn. Never blocks streaming and never
 /// overwrites titles manually set via [`AppCommand::RenameConversation`]. Returns the
 /// task so that tests can wait for it, or `None` when no refinement is needed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_spawn_background_auto_title(
     state: Arc<EngineState>,
     conversation_id: ConversationId,
@@ -344,6 +346,7 @@ pub(super) fn maybe_spawn_background_auto_title(
     model_id: String,
     (first_user, first_assistant): (&Message, &Message),
     local_runtime: LocalRuntime,
+    local_only: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let mode = state.current_preferences().auto_title_mode;
     if mode == AutoTitleMode::Off || state.is_manually_renamed(conversation_id) {
@@ -412,7 +415,10 @@ pub(super) fn maybe_spawn_background_auto_title(
              Return ONLY the plain title with no quotes, markdown, or trailing punctuation.\n\n\
              User: {user_snippet}\n\nAssistant: {assistant_snippet}"
         );
-        let params = title_request_params(mode, provider);
+        let params = ModelParams {
+            local_only,
+            ..title_request_params(mode, provider)
+        };
 
         let completion = collect_provider_completion(
             &state,
@@ -540,6 +546,7 @@ pub(super) fn dispatch_regenerate_title(
     provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
+    local_only: bool,
 ) {
     let s = Arc::clone(state);
     if !state.try_spawn_background_task(
@@ -549,17 +556,15 @@ pub(super) fn dispatch_regenerate_title(
                 conversation_id,
                 load_title_source(Arc::clone(&s), conversation_id),
             );
-            with_notice_scope(
-                NoticeScope::Conversation(conversation_id),
-                run_title_regeneration(
-                    s,
-                    conversation_id,
-                    provider_id,
-                    provider,
-                    model_id,
-                    source,
-                    cancel.token().clone(),
-                ),
+            run_title_regeneration(
+                s,
+                conversation_id,
+                provider_id,
+                provider,
+                model_id,
+                local_only,
+                source,
+                cancel.token().clone(),
             )
         },
     ) {
@@ -637,19 +642,24 @@ async fn load_title_source(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_title_regeneration(
     state: Arc<EngineState>,
     conversation_id: ConversationId,
     provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
+    local_only: bool,
     source: oneshot::Receiver<Option<TitleSource>>,
     cancel: CancellationToken,
 ) {
     let Ok(Some(source)) = source.await else {
         return;
     };
-    let provider_id = match state.choose_provider(provider_id, provider).await {
+    let provider_id = match state
+        .choose_provider(provider_id, provider, local_only)
+        .await
+    {
         Ok(id) => id,
         Err(reason) => {
             state.ask_for_provider(format!("{model_id}: {reason}"));
@@ -673,7 +683,10 @@ async fn run_title_regeneration(
          Return ONLY the plain title with no quotes, markdown, or trailing punctuation.\n\n\
          User: {user_snippet}\n\nAssistant: {assistant_snippet}"
     );
-    let params = title_request_params(mode, provider);
+    let params = ModelParams {
+        local_only,
+        ..title_request_params(mode, provider)
+    };
 
     let completion = collect_provider_completion(
         &state,

@@ -482,15 +482,14 @@ impl ShaleRootView {
         self._subscriptions.push(cx.subscribe_in(
             &input,
             window,
-            |this, input, event: &InputEvent, window, cx| {
-                let parsed = parse_max_tokens(&input.read(cx).value());
-                let current = this.state.model_params.max_tokens;
-                let limit = match parsed {
-                    Some(limit) => {
-                        if limit != current {
-                            this.max_tokens_before_edit.get_or_insert(current);
-                        }
-                        limit
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    if let Ok(parsed) = state.read(cx).value().trim().parse::<u32>()
+                        && this.state.model_params.max_tokens != Some(parsed)
+                    {
+                        this.state.model_params.max_tokens = Some(parsed);
+                        this.commit_sampling_choice();
+                        this.persist_preferences();
                     }
                     None => this.max_tokens_before_edit.take().unwrap_or(current),
                 };
@@ -524,13 +523,7 @@ impl ShaleRootView {
         if let Some(input) = &self.inspector_system_prompt_input {
             return input.clone();
         }
-        let initial_sys_prompt = self
-            .state
-            .model_params
-            .system_prompt
-            .clone()
-            .or_else(|| self.state.active_preset().map(|p| p.system_prompt.clone()))
-            .unwrap_or_default();
+        let initial_sys_prompt = self.state.editable_system_prompt();
         let input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
                 .placeholder("System prompt instructions for this thread...")
@@ -544,10 +537,15 @@ impl ShaleRootView {
         self._subscriptions.push(cx.subscribe_in(
             &input,
             window,
-            |this, _, event: &InputEvent, _, cx| match event {
-                InputEvent::Change => {
-                    this.sync_system_prompt_from_editor(cx);
+            |this, input_state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let raw = input_state.read(cx).value().to_string();
+                    this.state
+                        .set_system_prompt((!raw.trim().is_empty()).then_some(raw));
                     cx.notify();
+                } else if matches!(event, InputEvent::Blur) {
+                    // Persist once per edit rather than on every keystroke.
+                    this.bind_edited_conversation();
                 }
                 InputEvent::Blur => this.send_preference_changes(),
                 _ => {}

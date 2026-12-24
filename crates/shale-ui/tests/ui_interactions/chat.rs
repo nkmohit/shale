@@ -820,6 +820,8 @@ fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tp
     state.active_tree = Some(tree);
     state.token_rate_samples.clear();
 
+    // The card of a custom endpoint is only known if the chat continues with this model.
+    use_custom_model(&mut state, "gpt-4o");
     let (handle, view, cmds) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -968,6 +970,8 @@ fn truncated_reply_shows_notice_and_continue_only_while_it_is_the_last_message(
     let asst_id = asst.id;
     state.active_tree =
         Some(ConversationTree::from_messages(conv, vec![user, asst]).expect("valid tree"));
+    // The card of a custom endpoint is only known if the chat continues with this model.
+    use_custom_model(&mut state, "gpt-4o");
     let (handle, view, cmds) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -2145,6 +2149,18 @@ type TwoProviderWindow = (
     shale_core::ProviderId,
 );
 
+/// Lets the chat continue with a model of the custom endpoint.
+fn use_custom_model(state: &mut shale_ui::ShaleUiState, model_id: &str) {
+    mark_everything_loaded(state);
+    let card = state
+        .providers
+        .iter()
+        .find(|card| card.kind == ProviderKind::OpenAiCompatible)
+        .map(|card| card.id);
+    assert!(card.is_some());
+    state.select_model_with_provider(card, ProviderKind::OpenAiCompatible, model_id);
+}
+
 /// Mounts a blank window with a ready hosted and local provider, set to `window_kind`. The
 /// models are named "hosted-model" and "local-model". Returns the two provider IDs last.
 fn mount_window_with_two_providers(
@@ -2300,7 +2316,7 @@ fn loading_preferences_does_not_move_a_restored_local_message_to_a_hosted_model(
 
 #[gpui_kit::test]
 fn restored_hosted_message_stays_local_under_the_local_private_preset(cx: &mut TestAppContext) {
-    let (handle, view, commands, hosted_id, _) =
+    let (handle, view, commands, hosted_id, local_id) =
         mount_window_with_two_providers(cx, ProviderKind::Ollama);
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -2313,6 +2329,24 @@ fn restored_hosted_message_stays_local_under_the_local_private_preset(cx: &mut T
         let hosted = (hosted_id, ProviderKind::OpenAi, "hosted-model");
         fail_quick_ask_promotion(&view, &commands, "QUESTION", hosted, window, cx);
         // Another window selects the preset while the restored draft waits here.
+        let preset_model = preset.default_model.clone().expect("model");
+        let preferences = shale_core::AppPreferences {
+            active_provider: ProviderKind::Ollama,
+            active_provider_id: Some(local_id),
+            active_provider_id_is_exact: true,
+            active_model_id: preset_model.clone(),
+            model_params: ModelParams {
+                local_only: true,
+                ..preset.default_params.clone()
+            },
+            ..view.read(cx).state().to_preferences()
+        };
+        apply_event(
+            &view,
+            CoreEvent::PreferencesLoaded { preferences },
+            window,
+            cx,
+        );
         apply_event(
             &view,
             CoreEvent::PresetsUpdated {
@@ -2333,7 +2367,7 @@ fn restored_hosted_message_stays_local_under_the_local_private_preset(cx: &mut T
         let sent = sent_targets(&commands);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].2, ProviderKind::Ollama);
-        assert_eq!(sent[0].3, "local-model");
+        assert_eq!(sent[0].3, preset_model);
     })
     .unwrap();
 }

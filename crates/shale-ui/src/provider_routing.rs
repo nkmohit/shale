@@ -63,6 +63,16 @@ impl ShaleUiState {
         preset: &AssistantPreset,
         kind: ProviderKind,
     ) -> ProviderId {
+        self.instance_for_preset_after(preset, kind, self.active_provider_id)
+    }
+
+    /// [`Self::instance_for_preset`] for a selection that used the instance `current` before.
+    pub(crate) fn instance_for_preset_after(
+        &self,
+        preset: &AssistantPreset,
+        kind: ProviderKind,
+        current: Option<ProviderId>,
+    ) -> ProviderId {
         // Before the stored providers arrive, only the built-in defaults are known.
         if !self.providers_loaded {
             return ProviderId::UNRESOLVED;
@@ -76,13 +86,15 @@ impl ShaleUiState {
             // never decides.
             None if kind == ProviderKind::OpenAiCompatible => None,
             None if preset.is_unchanged_builtin() => {
-                return self.instance_for_builtin_preset(kind);
+                return self.instance_for_builtin_preset(kind, current);
             }
             None => {
                 only_card_of_kind(&self.providers, kind).filter(|c| c.accepts_unnamed_requests())
             }
         };
-        config.map_or(ProviderId::UNRESOLVED, |c| c.id)
+        config
+            .filter(|c| !preset.stays_local() || c.endpoint_class() == EndpointClass::Local)
+            .map_or(ProviderId::UNRESOLVED, |c| c.id)
     }
 
     /// Returns the instance for a preset that ships with Shale.
@@ -90,17 +102,18 @@ impl ShaleUiState {
     /// The active instance is kept if it fits. Otherwise the choice must be clear: the
     /// one instance at the provider's standard address, or the only instance. Local
     /// kinds never resolve to a hosted address.
-    fn instance_for_builtin_preset(&self, kind: ProviderKind) -> ProviderId {
+    fn instance_for_builtin_preset(
+        &self,
+        kind: ProviderKind,
+        current: Option<ProviderId>,
+    ) -> ProviderId {
         let candidates: Vec<ProviderConfig> = self
             .providers
             .iter()
             .filter(|c| fits_preset_kind(c, kind))
             .cloned()
             .collect();
-        if let Some(active) = candidates
-            .iter()
-            .find(|c| Some(c.id) == self.active_provider_id)
-        {
+        if let Some(active) = candidates.iter().find(|c| Some(c.id) == current) {
             return active.id;
         }
         let standard: Vec<ProviderConfig> = candidates
@@ -139,7 +152,8 @@ impl ShaleUiState {
     /// is one that may be private. That leaves the untouched default of a new installation,
     /// where the provider that has a key may stand in.
     pub(crate) fn must_keep_chat_provider(&self) -> bool {
-        self.active_provider_id.is_some()
+        self.model_params.local_only
+            || self.active_provider_id.is_some()
             || self.active_model_was_picked
             || Self::may_be_private(self.active_provider)
             || self.preset_of_selection().is_some()
@@ -168,6 +182,21 @@ impl ShaleUiState {
                 self.provider_id_before_repair.get_or_insert(previous_id);
             }
         }
+    }
+
+    /// Puts back the card of a selection that was parked or belongs to a chat, with its marks.
+    /// Nothing is decided here, so this is no [`CardSource`].
+    pub(crate) fn put_back_card(
+        &mut self,
+        provider_id: Option<ProviderId>,
+        is_exact: bool,
+        was_picked: bool,
+        before_repair: Option<Option<ProviderId>>,
+    ) {
+        self.active_provider_id = provider_id;
+        self.active_provider_id_is_exact = is_exact;
+        self.active_model_was_picked = was_picked;
+        self.provider_id_before_repair = before_repair;
     }
 
     /// Stores the provider that `preset` just chose, where `kind` is its default provider.
@@ -281,7 +310,7 @@ impl ShaleUiState {
     /// Notes an edit of the active preset that this window is about to save. Call this before
     /// `edited` replaces the preset. It counts as an answer once the engine has saved it.
     pub(crate) fn note_edited_preset(&mut self, edited: &AssistantPreset) {
-        if self.answers_question(edited) {
+        if self.with_default_selection(|state| state.answers_question(edited)) {
             self.unsaved_answer = edited.default_instance.clone().map(|i| (edited.id, i));
         }
     }
@@ -1216,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn hosted_ollama_picked_under_local_private_is_refused_and_not_swapped() {
+    fn hosted_ollama_picked_under_local_private_ends_its_promise_and_is_not_swapped() {
         let hosted = provider(ProviderKind::Ollama, "https://ollama.example.com");
         let local = ProviderConfig::for_kind(ProviderKind::Ollama);
         let preset = local_private();
@@ -1226,11 +1255,9 @@ mod tests {
         state.apply_preset(&preset);
         select(&mut state, &hosted, &model);
         for state in [&state, &reopen(&state, &preset, &[&hosted, &local])] {
-            assert_eq!(state.active_provider_id, Some(hosted.id));
-            assert_eq!(
-                state.active_request_provider_id(),
-                Err(ProviderChoiceError::NotLocal(ProviderKind::Ollama))
-            );
+            assert_eq!(state.active_request_provider_id(), Ok(Some(hosted.id)));
+            assert!(!state.model_params.local_only);
+            assert!(state.nameable_preset().is_none());
         }
     }
 
@@ -1508,9 +1535,9 @@ mod tests {
         let mut writes = Vec::new();
         let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         count_writes(&sources, &mut writes);
-        // The reset to `UNRESOLVED` before another preset takes over. `fill_in_card` replaces
-        // the ID in place.
-        assert_eq!(writes, [("provider_routing.rs".to_owned(), 1)]);
+        // The reset to `UNRESOLVED` before another preset takes over, and `put_back_card`.
+        // `fill_in_card` replaces the ID in place.
+        assert_eq!(writes, [("provider_routing.rs".to_owned(), 2)]);
     }
 
     #[test]

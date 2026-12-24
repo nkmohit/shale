@@ -175,6 +175,7 @@ async fn openai_reasoning_model_request_shape_and_stream_options_fallback() {
             reasoning_effort: Some(ReasoningEffort::High),
             system_prompt: None,
             tools_enabled: true,
+            local_only: false,
         },
     );
 
@@ -644,6 +645,7 @@ async fn send_with_default_params(
         reasoning_effort,
         system_prompt: None,
         tools_enabled: true,
+        local_only: false,
     };
     let request = ChatRequest::new(model, vec![sample_user_msg("hi")], params);
     let result = match provider

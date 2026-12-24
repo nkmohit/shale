@@ -2853,6 +2853,7 @@ impl ShaleRootView {
                     }
                     self.state
                         .select_model_with_provider(provider_id, provider, model_id);
+                    self.bind_active_conversation();
                     self.persist_preferences();
                 }
             }

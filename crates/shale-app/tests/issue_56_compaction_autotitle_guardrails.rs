@@ -236,6 +236,7 @@ async fn auto_titling_skips_manually_renamed_conversations_and_falls_back_on_reg
             provider_id: None,
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-20250514".into(),
+            local_only: false,
         })
         .expect("send RegenerateTitle");
     let updated = recv_matching(&mut rx, Duration::from_secs(5), |ev| {

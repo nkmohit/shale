@@ -583,9 +583,13 @@ async fn configured_knowledge_embedder(
 }
 
 /// Resolves the optional embedding client for a chat turn. An invalid
-/// configuration is reported once and triggers automatic lexical fallback.
+/// configuration is only logged, triggering automatic lexical fallback.
+///
+/// A `local_only` turn (see [`ModelParams::local_only`]) also gets no client for a hosted
+/// endpoint, which would receive the text of the message.
 pub(super) async fn resolve_knowledge_embedder(
     state: &Arc<EngineState>,
+    local_only: bool,
 ) -> Option<Arc<OpenAiEmbeddingClient>> {
     configured_knowledge_embedder(state)
         .await
@@ -593,6 +597,11 @@ pub(super) async fn resolve_knowledge_embedder(
             let model = state.current_preferences().knowledge_embeddings.model;
             warn_semantic_fallback(state, &model, &err.to_string());
             None
+        })
+        .filter(|client| {
+            !local_only
+                || shale_core::endpoint_class(client.endpoint_url())
+                    == shale_core::EndpointClass::Local
         })
 }
 
@@ -1673,6 +1682,7 @@ pub(super) async fn retrieve_knowledge_context(
     provider: &ProviderConfig,
     assistant_msg: &mut Message,
     history: &[Message],
+    local_only: bool,
     cancel: &CancellationToken,
     suppress_events: &AtomicBool,
 ) -> Option<KnowledgeContext> {
@@ -1732,8 +1742,9 @@ pub(super) async fn retrieve_knowledge_context(
         }
     };
 
-    let embedder = resolve_knowledge_embedder(state).await;
-    let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) = embedder {
+    let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
+        resolve_knowledge_embedder(state, local_only).await
+    {
         let store_sem = Arc::clone(&state.store);
         let model_id_check = client.model_id().to_owned();
         let semantic_folder_ids = folder_ids.clone();
@@ -2035,6 +2046,7 @@ mod folder_change_tests {
             &ProviderConfig::for_kind(ProviderKind::Ollama),
             reply,
             &[question],
+            false,
             &CancellationToken::new(),
             &AtomicBool::new(false),
         )
