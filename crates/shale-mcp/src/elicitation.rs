@@ -6,6 +6,7 @@
 //!   leaves the broker when it is answered, times out, or its asker goes away.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -16,13 +17,18 @@ use shale_core::{
     ElicitationRequest, ElicitationResponse, ElicitationTextFormat, ElicitationUrlWarning,
 };
 use thiserror::Error;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 
 use crate::http::is_loopback_host;
 use crate::jsonrpc::codes;
 
-/// How long a request waits for the user before it is cancelled.
+/// How long a request is shown to the user before it is cancelled.
 pub const ELICITATION_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a request waits to be shown, for example behind other questions or
+/// while no window is open.
+const UNSEEN_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Refused forms remembered for a receiver that is behind.
+const REFUSED_FORM_QUEUE: usize = 16;
 
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 const MAX_URL_BYTES: usize = 2 * 1024;
@@ -37,12 +43,16 @@ const MAX_ELICITATION_ID_BYTES: usize = 256;
 pub(crate) struct Rejection {
     pub(crate) code: i64,
     pub(crate) message: String,
+    /// The form asks for a password, key or the like. The user is told, since
+    /// the tool may fail without a visible reason.
+    pub(crate) asks_for_secret: bool,
 }
 
 fn invalid(message: impl Into<String>) -> Rejection {
     Rejection {
         code: codes::INVALID_PARAMS,
         message: message.into(),
+        asks_for_secret: false,
     }
 }
 
@@ -116,8 +126,14 @@ fn parse_url(params: &Map<String, Value>, message: String) -> Result<ParsedElici
     {
         warnings.push(ElicitationUrlWarning::Punycode);
     }
-    // A local development page never crosses the network.
-    if !is_loopback_host(&url) {
+    // A page on this computer never crosses the network, but a remote server has
+    // no good reason to send the user there.
+    if reaches_this_computer(&url) {
+        warnings.push(ElicitationUrlWarning::ThisComputer);
+    } else {
+        if is_on_local_network(&host) {
+            warnings.push(ElicitationUrlWarning::LocalNetwork);
+        }
         if url.scheme() == "http" {
             warnings.push(ElicitationUrlWarning::NotEncrypted);
         }
@@ -141,6 +157,41 @@ fn parse_url(params: &Map<String, Value>, message: String) -> Result<ParsedElici
         },
         elicitation_id: optional_text(params, "elicitationId", MAX_ELICITATION_ID_BYTES)?,
     })
+}
+
+/// Parses the host of a normalized URL as an address.
+fn host_address(host: &str) -> Option<IpAddr> {
+    let address: IpAddr = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()?;
+    Some(address.to_canonical())
+}
+
+/// Browsers treat the unspecified addresses like loopback ones.
+fn reaches_this_computer(url: &Url) -> bool {
+    is_loopback_host(url)
+        || url
+            .host_str()
+            .and_then(host_address)
+            .is_some_and(|address| address.is_unspecified())
+}
+
+/// Private and link-local addresses, and names that only a local network
+/// resolves.
+fn is_on_local_network(host: &str) -> bool {
+    if let Some(address) = host_address(host) {
+        return match address {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+        };
+    }
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    !name.contains('.')
+        || [".local", ".lan", ".internal", ".home.arpa"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
 }
 
 // ---- Form mode --------------------------------------------------------------
@@ -329,57 +380,118 @@ fn parse_options(
 
 // ---- Secrets in form mode -----------------------------------------------------
 
-/// Phrases that name a credential, matched on whole lowercase words.
+/// Phrases that name a credential, matched on whole lowercase words. Letters
+/// and digits are separate words, so `password1` and `2FA` match as well.
 const SECRET_PHRASES: &[&[&str]] = &[
-    &["password"],
-    &["passwords"],
-    &["passwd"],
-    &["passphrase"],
-    &["passcode"],
     &["pwd"],
     &["secret"],
     &["secrets"],
     &["credential"],
     &["credentials"],
-    &["apikey"],
     &["api", "key"],
     &["api", "keys"],
     &["access", "key"],
-    &["accesstoken"],
     &["private", "key"],
-    &["privatekey"],
     &["secret", "key"],
+    &["pass", "word"],
+    &["pass", "phrase"],
+    &["pass", "code"],
     &["seed", "phrase"],
     &["recovery", "phrase"],
+    &["recovery", "code"],
+    &["backup", "code"],
     &["one", "time", "code"],
     &["verification", "code"],
+    &["security", "code"],
+    &["authentication", "code"],
+    &["authenticator", "code"],
+    &["login", "code"],
+    &["2", "fa"],
+    &["mfa"],
     &["otp"],
+    &["totp"],
     &["cvv"],
     &["cvc"],
+    &["pin", "code"],
+    &["your", "pin"],
+    &["enter", "pin"],
+    &["card", "pin"],
+    &["credit", "card"],
+    &["debit", "card"],
     &["card", "number"],
-    &["cardnumber"],
+    &["card", "details"],
+    &["card", "information"],
+    &["card", "info"],
 ];
+
+/// Credentials that names often glue to other words, as in `newpassword`.
+const GLUED_SECRETS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "apikey",
+    "accesskey",
+    "accesstoken",
+    "secretkey",
+    "privatekey",
+    "creditcard",
+    "cardnumber",
+    "securitycode",
+];
+
+/// Credentials that are often managed by name, so that a form may ask for
+/// "the name of the secret". Nobody names a password.
+const NAMED_SECRETS: &[&str] = &["secret", "secrets", "credential", "credentials", "token"];
+/// What a form may ask about such a credential.
+const HARMLESS_ASPECTS: &[&str] = &["name", "names", "id", "label", "path", "type"];
 
 /// Verbs that turn a mention of a credential into a request for one.
 const REQUEST_VERBS: &[&str] = &[
     "enter", "provide", "paste", "type", "supply", "input", "give", "share", "send", "need",
-    "needs", "submit",
+    "needs", "submit", "what", "tell",
 ];
 
-/// Splits prose, `snake_case`, `kebab-case` and `camelCase` into lowercase words.
+/// Characters that show nothing and could split a word unnoticed, such as a
+/// zero width space or a direction mark.
+fn is_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    ) || (ch.is_control() && !ch.is_whitespace())
+}
+
+/// Splits prose, `snake_case`, `kebab-case`, `camelCase` and `name1` into
+/// lowercase words.
 fn words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
-    let mut previous_lower = false;
-    for ch in text.chars() {
-        let boundary = ch.is_uppercase() && previous_lower;
+    let mut previous: Option<char> = None;
+    for ch in text.chars().filter(|ch| !is_invisible(*ch)) {
+        let boundary = previous.is_some_and(|previous| {
+            (ch.is_uppercase() && previous.is_lowercase())
+                || (ch.is_numeric() != previous.is_numeric())
+        });
         if (boundary || !ch.is_alphanumeric()) && !current.is_empty() {
             words.push(std::mem::take(&mut current));
         }
         if ch.is_alphanumeric() {
             current.extend(ch.to_lowercase());
         }
-        previous_lower = ch.is_lowercase() || ch.is_numeric();
+        previous = Some(ch);
     }
     if !current.is_empty() {
         words.push(current);
@@ -400,7 +512,30 @@ fn names_token(words: &[String]) -> bool {
         word == "token"
             && !HARMLESS_BEFORE_TOKEN.contains(&before)
             && !HARMLESS_AFTER_TOKEN.contains(&after)
+            && !asks_only_about(words, index)
     })
+}
+
+/// Whether the words around the credential at `index` ask for its name or the
+/// like, as in "secret name" or "name of the secret".
+fn asks_only_about(words: &[String], index: usize) -> bool {
+    let word = |index: Option<usize>| {
+        index
+            .and_then(|index| words.get(index))
+            .map_or("", String::as_str)
+    };
+    if !NAMED_SECRETS.contains(&word(Some(index))) {
+        return false;
+    }
+    if HARMLESS_ASPECTS.contains(&word(index.checked_add(1))) {
+        return true;
+    }
+    let mut before = index.checked_sub(1);
+    if matches!(word(before), "the" | "a" | "an" | "this") {
+        before = before.and_then(|index| index.checked_sub(1));
+    }
+    word(before) == "of"
+        && HARMLESS_ASPECTS.contains(&word(before.and_then(|index| index.checked_sub(1))))
 }
 
 fn names_secret(words: &[String]) -> bool {
@@ -408,9 +543,20 @@ fn names_secret(words: &[String]) -> bool {
 }
 
 fn names_secret_phrase(words: &[String]) -> bool {
-    SECRET_PHRASES
-        .iter()
-        .any(|phrase| words.windows(phrase.len()).any(|window| window == *phrase))
+    SECRET_PHRASES.iter().any(|phrase| {
+        words
+            .windows(phrase.len())
+            .enumerate()
+            .any(|(index, window)| window == *phrase && !asks_only_about(words, index))
+    }) || words.iter().any(|word| {
+        word != "passwordless" && GLUED_SECRETS.iter().any(|glued| word.contains(glued))
+    })
+}
+
+/// Whether running text asks for a secret, as opposed to mentioning one.
+fn asks_for_secret(text: &str) -> bool {
+    let words = words(text);
+    names_secret(&words) && words.iter().any(|w| REQUEST_VERBS.contains(&w.as_str()))
 }
 
 /// Refuses forms that ask for credentials. The protocol requires servers to use
@@ -432,31 +578,36 @@ fn reject_secret_requests(message: &str, fields: &[ElicitationField]) -> Result<
     if typed.peek().is_none() {
         return Ok(());
     }
-    let asks_in_prose = |text: &str| {
-        let words = words(text);
-        names_secret(&words) && words.iter().any(|w| REQUEST_VERBS.contains(&w.as_str()))
+    let labels_secret = |label: &str| {
+        let words = words(label);
+        names_secret(&words) || words == ["pin"]
     };
     let secret_field = typed.any(|field| {
-        let name = words(&field.name);
-        names_secret(&name)
-            || name == ["pin"]
-            || field
-                .title
-                .as_deref()
-                .is_some_and(|title| names_secret(&words(title)))
+        // The pattern and the default are shown next to the field.
+        let pattern = match &field.kind {
+            ElicitationFieldKind::Text { pattern, .. } => pattern.as_deref(),
+            _ => None,
+        };
+        let default = field.default.as_ref().and_then(Value::as_str);
+        labels_secret(&field.name)
+            || field.title.as_deref().is_some_and(labels_secret)
+            || pattern.is_some_and(labels_secret)
+            || default.is_some_and(asks_for_secret)
             || field.description.as_deref().is_some_and(|description| {
                 // "Your API key" is a request even without a verb.
                 let words = words(description);
-                names_secret(&words)
-                    && (words.first().is_some_and(|w| w == "your")
-                        || words.iter().any(|w| REQUEST_VERBS.contains(&w.as_str())))
+                asks_for_secret(description)
+                    || (names_secret(&words) && words.first().is_some_and(|w| w == "your"))
             })
     });
-    if secret_field || asks_in_prose(message) {
-        return Err(invalid(
-            "form elicitation must not ask for passwords, API keys, tokens or payment details; \
-             use URL mode",
-        ));
+    if secret_field || asks_for_secret(message) {
+        return Err(Rejection {
+            asks_for_secret: true,
+            ..invalid(
+                "form elicitation must not ask for passwords, API keys, tokens or payment \
+                 details; use URL mode",
+            )
+        });
     }
     Ok(())
 }
@@ -475,11 +626,21 @@ pub enum ElicitationError {
 struct Pending {
     request: ElicitationRequest,
     answer: oneshot::Sender<ElicitationResponse>,
+    /// Told once a window shows the request, which starts its timeout.
+    shown: Arc<Notify>,
+}
+
+/// A form that was refused because it asks for a password, key or the like.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedForm {
+    /// Name the user gave the server.
+    pub server_name: String,
 }
 
 struct BrokerInner {
     pending: Mutex<Vec<Pending>>,
     snapshot: watch::Sender<Vec<ElicitationRequest>>,
+    refused_forms: broadcast::Sender<RefusedForm>,
     timeout: Duration,
 }
 
@@ -540,6 +701,7 @@ impl ElicitationBroker {
             inner: Arc::new(BrokerInner {
                 pending: Mutex::new(Vec::new()),
                 snapshot: watch::channel(Vec::new()).0,
+                refused_forms: broadcast::channel(REFUSED_FORM_QUEUE).0,
                 timeout,
             }),
         }
@@ -555,6 +717,25 @@ impl ElicitationBroker {
     #[must_use]
     pub fn pending(&self) -> Vec<ElicitationRequest> {
         self.inner.snapshot.borrow().clone()
+    }
+
+    /// Forms that were refused, so that the user can be told.
+    #[must_use]
+    pub fn refused_forms(&self) -> broadcast::Receiver<RefusedForm> {
+        self.inner.refused_forms.subscribe()
+    }
+
+    pub(crate) fn report_refused_form(&self, form: RefusedForm) {
+        // Fails only when nobody listens.
+        let _ = self.inner.refused_forms.send(form);
+    }
+
+    /// Records that a window shows the request. Its time to answer starts now
+    /// rather than while it waited behind another one.
+    pub fn mark_shown(&self, id: ElicitationId) {
+        if let Some(pending) = self.inner.pending().iter().find(|p| p.request.id == id) {
+            pending.shown.notify_one();
+        }
     }
 
     /// Delivers the user's answer. An invalid form leaves the request pending.
@@ -581,21 +762,35 @@ impl ElicitationBroker {
     }
 
     /// Shows `request` and waits for the answer. Dropping the future withdraws
-    /// it. No answer within [`ELICITATION_TIMEOUT`] counts as a cancel.
+    /// it. No answer within [`ELICITATION_TIMEOUT`] after it was first shown
+    /// counts as a cancel.
     pub(crate) async fn ask(&self, request: ElicitationRequest) -> ElicitationResponse {
         let (answer, answered) = oneshot::channel();
+        let shown = Arc::new(Notify::new());
         let _withdraw = WithdrawOnDrop {
             inner: &self.inner,
             id: request.id,
         };
         {
             let mut pending = self.inner.pending();
-            pending.push(Pending { request, answer });
+            pending.push(Pending {
+                request,
+                answer,
+                shown: Arc::clone(&shown),
+            });
             self.inner.publish(&pending);
         }
-        match tokio::time::timeout(self.inner.timeout, answered).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) | Err(_) => ElicitationResponse::Cancel,
+        let expired = async {
+            if tokio::time::timeout(UNSEEN_TIMEOUT, shown.notified())
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(self.inner.timeout).await;
+            }
+        };
+        tokio::select! {
+            response = answered => response.unwrap_or(ElicitationResponse::Cancel),
+            () = expired => ElicitationResponse::Cancel,
         }
     }
 }
@@ -716,10 +911,38 @@ mod tests {
             "github_token",
             "pin",
             "cvv",
+            "password1",
+            "newpassword",
+            "PASSWORD",
+            "credit_card",
+            "securityCode",
+            "otp2",
         ] {
             assert!(form(json!({name: string})).is_err(), "{name}");
         }
-        assert!(form(json!({"value": {"type": "string", "title": "API key"}})).is_err());
+        for title in [
+            "API key",
+            "PIN",
+            "Credit card",
+            "Security code",
+            "2FA code",
+            "Pass\u{200B}word",
+            "P\u{AD}assword",
+            "Secret",
+        ] {
+            let result = form(json!({"value": {"type": "string", "title": title}}));
+            assert!(result.unwrap_err().asks_for_secret, "{title}");
+        }
+        assert!(form(json!({"value": {"type": "string", "pattern": "your password"}})).is_err());
+        assert!(
+            form(json!({"value": {"type": "string", "default": "enter your password"}})).is_err()
+        );
+        for message in ["Enter your card details", "What is your password?"] {
+            assert!(
+                form_with_message(message, json!({"value": string})).is_err(),
+                "{message}"
+            );
+        }
         assert!(
             form(json!({"value": {"type": "string", "description": "Your account password"}}))
                 .is_err()
@@ -739,8 +962,18 @@ mod tests {
             "secretary",
             "author",
             "key",
+            "secret_name",
+            "token_name",
+            "pin_message",
+            "discard_reason",
         ] {
             assert!(form(json!({name: string})).is_ok(), "{name}");
+        }
+        for title in ["Name of the secret to read", "Business card title"] {
+            assert!(
+                form(json!({"value": {"type": "string", "title": title}})).is_ok(),
+                "{title}"
+            );
         }
         // Nothing can be typed into a confirmation or a fixed list.
         assert!(form(json!({"rotate_password": {"type": "boolean"}})).is_ok());
@@ -776,7 +1009,41 @@ mod tests {
                 ElicitationUrlWarning::IpAddress
             ]
         );
-        assert!(url("http://localhost:8080/login").unwrap().2.is_empty());
+    }
+
+    #[test]
+    fn links_to_this_computer_or_network_are_flagged() {
+        use ElicitationUrlWarning::{LocalNetwork, ThisComputer};
+        for raw in [
+            "http://localhost:8080/login",
+            "https://LOCALHOST./",
+            "https://admin.localhost/",
+            "http://127.0.0.1/",
+            "http://2130706433/",
+            "http://0.0.0.0:3000/",
+            "https://[::1]/",
+            "https://[::]/",
+            "https://[::ffff:127.0.0.1]/",
+        ] {
+            assert_eq!(url(raw).unwrap().2, [ThisComputer], "{raw}");
+        }
+        for raw in [
+            "https://192.168.1.1/",
+            "https://10.0.0.5/",
+            "https://172.16.0.1/",
+            "https://169.254.169.254/",
+            "https://[fe80::1]/",
+            "https://[fd12::1]/",
+            "https://[::ffff:10.0.0.1]/",
+            "https://router/",
+            "https://printer.local/",
+            "https://wiki.corp.internal/",
+        ] {
+            assert!(url(raw).unwrap().2.contains(&LocalNetwork), "{raw}");
+        }
+        for raw in ["https://example.com/", "https://localhost.example.com/"] {
+            assert!(url(raw).unwrap().2.is_empty(), "{raw}");
+        }
     }
 
     #[test]
@@ -853,7 +1120,20 @@ mod tests {
     #[tokio::test]
     async fn unanswered_requests_are_cancelled() {
         let broker = ElicitationBroker::with_timeout(Duration::from_millis(20));
-        assert_eq!(broker.ask(request()).await, ElicitationResponse::Cancel);
+        let request = request();
+        let id = request.id;
+        let asker = broker.clone();
+        let task = tokio::spawn(async move { asker.ask(request).await });
+        broker
+            .subscribe()
+            .wait_for(|pending| pending.len() == 1)
+            .await
+            .unwrap();
+        // The time waiting behind another card does not count.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(broker.pending().len(), 1);
+        broker.mark_shown(id);
+        assert_eq!(task.await.unwrap(), ElicitationResponse::Cancel);
         assert!(broker.pending().is_empty());
     }
 }

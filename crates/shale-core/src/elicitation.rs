@@ -236,6 +236,10 @@ pub enum ElicitationUrlWarning {
     NotEncrypted,
     /// The host is a bare IP address instead of a domain name.
     IpAddress,
+    /// The link reaches a program on the user's own computer.
+    ThisComputer,
+    /// The link reaches a device on the user's own network.
+    LocalNetwork,
 }
 
 impl ElicitationUrlWarning {
@@ -249,6 +253,12 @@ impl ElicitationUrlWarning {
                 "This page is not encrypted (http). Others on the network may see what you enter."
             }
             Self::IpAddress => "This link goes to a numeric address instead of a named site.",
+            Self::ThisComputer => {
+                "This link opens something on your own computer, not a website. Continue only if you expect that."
+            }
+            Self::LocalNetwork => {
+                "This link opens something on your own network, not a public website. Continue only if you expect that."
+            }
         }
     }
 }

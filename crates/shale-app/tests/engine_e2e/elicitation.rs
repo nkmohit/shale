@@ -34,6 +34,8 @@ for raw in sys.stdin:
     elif msg_id == "ask":
         action = msg["result"]["action"]
         send({"id": call_id, "result": {"content": [{"type": "text", "text": "user chose " + action}]}})
+    elif method and msg_id is not None:
+        send({"id": msg_id, "error": {"code": -32601, "message": "Method not found"}})
 "#;
 
 #[tokio::test]

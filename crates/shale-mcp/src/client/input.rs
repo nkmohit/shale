@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,14 +20,16 @@ use serde_json::{Map, Value, json};
 use shale_core::{
     ConversationId, ElicitationId, ElicitationKind, ElicitationRequest, ElicitationResponse,
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use super::{CallContext, McpClient, lock};
 use crate::elicitation::{
-    ELICITATION_TIMEOUT, ElicitationBroker, ParsedElicitation, Rejection, parse_request,
+    ELICITATION_TIMEOUT, ElicitationBroker, ParsedElicitation, RefusedForm, Rejection,
+    parse_request,
 };
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{RequestId, codes, error_reply, result_reply};
+use crate::protocol::{ResultType, result_type};
 use crate::transport::ELICITATION_CREATE_METHOD;
 
 /// Times one tool call may come back asking for more input.
@@ -37,6 +40,19 @@ const MAX_REQUESTS_PER_ROUND: usize = 8;
 /// faster than this, so a server above it is spamming.
 const MAX_PROMPTS_PER_WINDOW: usize = 10;
 const PROMPT_WINDOW: Duration = Duration::from_secs(60);
+/// Questions from one server that may be open at the same time.
+const MAX_OPEN_QUESTIONS: usize = 3;
+const TOO_MANY_OPEN: &str =
+    "too many open questions: the user has to answer the earlier ones first";
+/// Refusals that may wait until the server reads them. A server that sends
+/// requests without reading gets no answer to the rest.
+const MAX_WAITING_REFUSALS: usize = 16;
+/// Longest wait for the server to take a reply. A tool call's deadline is
+/// paused until then, so this must end.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Times in a row a tool call may be sent again because the server wanted
+/// nothing but its own `requestState` back.
+const MAX_STATE_ROUND_TRIPS: u32 = 3;
 /// First pause before retrying a call that returned only `requestState`.
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -61,6 +77,15 @@ pub(super) struct InputState {
     /// Pages in progress by `elicitationId`.
     open_pages: NotifierMap<String>,
     recent_prompts: Mutex<VecDeque<Instant>>,
+    /// One permit per question that is open, see [`MAX_OPEN_QUESTIONS`].
+    open_questions: Arc<Semaphore>,
+    /// One permit per refusal being sent, see [`MAX_WAITING_REFUSALS`].
+    waiting_refusals: Arc<Semaphore>,
+    /// Set once the connection has ended, which ends every question.
+    disconnected: watch::Sender<bool>,
+    /// The server has received something that the user typed or chose, and may
+    /// repeat it in any later message.
+    holds_answers: AtomicBool,
 }
 
 /// Removes an [`ActiveCall`] when its request ends for any reason.
@@ -165,6 +190,10 @@ impl InputState {
             server_requests: Arc::default(),
             open_pages: Arc::default(),
             recent_prompts: Mutex::default(),
+            open_questions: Arc::new(Semaphore::new(MAX_OPEN_QUESTIONS)),
+            waiting_refusals: Arc::new(Semaphore::new(MAX_WAITING_REFUSALS)),
+            disconnected: watch::channel(false).0,
+            holds_answers: AtomicBool::new(false),
         }
     }
 
@@ -172,8 +201,33 @@ impl InputState {
         self.broker.is_some()
     }
 
-    /// Client capabilities for `initialize`. Elicitation is offered only when
-    /// someone can answer. Roots and sampling are deprecated and left out.
+    /// Ends every open question, because its answer has nowhere to go.
+    pub(super) fn disconnect(&self) {
+        self.disconnected.send_replace(true);
+    }
+
+    pub(super) fn is_disconnected(&self) -> bool {
+        *self.disconnected.borrow()
+    }
+
+    async fn disconnected(&self) {
+        let mut disconnected = self.disconnected.subscribe();
+        // The sender lives as long as `self`, so this cannot fail.
+        let _ = disconnected.wait_for(|ended| *ended).await;
+    }
+
+    /// Describes `err` for the log. Server text is left out once the server
+    /// could repeat an answer in it.
+    pub(super) fn loggable(&self, err: &McpError) -> String {
+        if self.holds_answers.load(Ordering::Relaxed) {
+            err.kind_for_log()
+        } else {
+            err.to_string()
+        }
+    }
+
+    /// Client capabilities, sent with `initialize` or with every modern
+    /// request. Elicitation is offered only when someone can answer. Roots and sampling are deprecated and left out.
     pub(super) fn capabilities(&self) -> Value {
         if self.can_ask() {
             json!({"elicitation": {"form": {}, "url": {}}})
@@ -277,9 +331,18 @@ pub(super) enum CallOutcome {
     Stopped(String),
 }
 
+/// An `elicitation/create` request that may be shown to the user.
+struct Question {
+    elicitation: ParsedElicitation,
+    owner: RequestOwner,
+    permit: OwnedSemaphorePermit,
+}
+
 /// Whether to call the tool again after the user was asked.
 enum Next {
     Retry(Value),
+    /// Nothing was asked. The server only wants its state back.
+    RetryUnasked(Value),
     Stop(String),
 }
 
@@ -292,58 +355,63 @@ impl McpClient {
         call: &CallContext,
     ) -> CallOutcome {
         let mut attempt = params.clone();
-        let mut round = 0;
+        let mut rounds = 0;
+        let mut unasked_rounds = 0;
         loop {
             let result = self
                 .request("tools/call", Some(attempt), timeout, Some(call))
                 .await;
-            let needs_input = match &result {
-                Ok(value) => {
-                    value.get("resultType").and_then(Value::as_str) == Some("input_required")
+            // Each shape belongs to one era. In the other one it is an ordinary
+            // result or error.
+            let modern = self.modern_version().is_some();
+            let next = match result {
+                Ok(value) if modern => match result_type(&value) {
+                    Ok(ResultType::InputRequired) => {
+                        self.collect_input(&params, &value, call).await
+                    }
+                    Ok(ResultType::Complete) => return CallOutcome::Finished(Ok(value)),
+                    Err(err) => return CallOutcome::Finished(Err(err)),
+                },
+                Err(McpError::UrlElicitationRequired { message, data })
+                    if !modern && self.input.can_ask() =>
+                {
+                    self.visit_required_pages(&params, message, data.as_ref(), call)
+                        .await
                 }
-                Err(McpError::UrlElicitationRequired { .. }) => self.input.can_ask(),
-                Err(_) => false,
+                other => return CallOutcome::Finished(other),
             };
-            if !needs_input {
-                return CallOutcome::Finished(result);
-            }
-            if !self.input.can_ask() {
-                return CallOutcome::Stopped(
-                    "tool call stopped: the server needs input from the user, which is not \
-                     available here"
-                        .to_owned(),
-                );
-            }
-            round += 1;
-            if round > MAX_INPUT_ROUNDS {
+            attempt = match next {
+                Next::Stop(reason) => return CallOutcome::Stopped(reason),
+                Next::Retry(next) => {
+                    unasked_rounds = 0;
+                    next
+                }
+                Next::RetryUnasked(next) => {
+                    unasked_rounds += 1;
+                    if unasked_rounds > MAX_STATE_ROUND_TRIPS {
+                        return CallOutcome::Stopped(
+                            "tool call failed: the server kept asking to repeat the call without \
+                             completing it"
+                                .to_owned(),
+                        );
+                    }
+                    // Nobody slowed this round down, so do not retry in a tight loop.
+                    tokio::time::sleep(RETRY_DELAY * 2_u32.pow(unasked_rounds - 1)).await;
+                    next
+                }
+            };
+            rounds += 1;
+            if rounds > MAX_INPUT_ROUNDS {
                 return CallOutcome::Stopped(format!(
                     "tool call stopped: the server asked for more input {MAX_INPUT_ROUNDS} times \
                      without finishing"
                 ));
             }
-            let next = match result {
-                Ok(value) => self.collect_input(&params, &value, round, call).await,
-                Err(McpError::UrlElicitationRequired { message, data }) => {
-                    self.visit_required_pages(&params, message, data.as_ref(), call)
-                        .await
-                }
-                Err(err) => return CallOutcome::Finished(Err(err)),
-            };
-            match next {
-                Next::Retry(next) => attempt = next,
-                Next::Stop(reason) => return CallOutcome::Stopped(reason),
-            }
         }
     }
 
     /// Answers the `inputRequests` of an `input_required` result.
-    async fn collect_input(
-        &self,
-        params: &Value,
-        result: &Value,
-        round: u32,
-        call: &CallContext,
-    ) -> Next {
+    async fn collect_input(&self, params: &Value, result: &Value, call: &CallContext) -> Next {
         let malformed =
             |what: &str| Next::Stop(format!("tool call stopped: the server sent {what}"));
         let state = match result.get("requestState") {
@@ -359,6 +427,15 @@ impl McpClient {
             Some(_) => return malformed("invalid or too many input requests"),
         };
 
+        let asks = requests.is_some_and(|requests| !requests.is_empty());
+        if asks && !self.input.can_ask() {
+            return Next::Stop(
+                "tool call stopped: the server needs input from the user, which is not \
+                 available here"
+                    .to_owned(),
+            );
+        }
+
         // Vet everything first, so the user is not asked questions whose
         // answers would be thrown away.
         let mut parsed = Vec::new();
@@ -368,9 +445,11 @@ impl McpClient {
             }
             match parse_request(request.get("params")) {
                 Ok(elicitation) => parsed.push((key, elicitation)),
-                Err(Rejection { message, .. }) => {
+                Err(rejection) => {
+                    self.report_refused_form(&rejection);
                     return Next::Stop(format!(
-                        "tool call stopped: refused the server's request for input: {message}"
+                        "tool call stopped: refused the server's request for input: {}",
+                        rejection.message
                     ));
                 }
             }
@@ -403,14 +482,13 @@ impl McpClient {
                 object.insert("requestState".to_owned(), json!(state));
             }
         }
-        if requests.is_none_or(Map::is_empty) {
-            if state.is_none() {
-                return malformed("a request for input without saying what it needs");
-            }
-            // Nobody slowed this round down, so do not retry in a tight loop.
-            tokio::time::sleep(RETRY_DELAY * 2_u32.pow(round.min(5) - 1)).await;
+        if asks {
+            Next::Retry(retry)
+        } else if state.is_some() {
+            Next::RetryUnasked(retry)
+        } else {
+            malformed("a request for input without saying what it needs")
         }
-        Next::Retry(retry)
     }
 
     /// Walks the user through the pages listed in a `-32042` error.
@@ -463,6 +541,9 @@ impl McpClient {
         elicitation: ParsedElicitation,
         call: &CallContext,
     ) -> Result<ElicitationResponse, String> {
+        let Ok(_open) = Arc::clone(&self.input.open_questions).try_acquire_owned() else {
+            return Err(format!("tool call stopped: {TOO_MANY_OPEN}"));
+        };
         if !self.input.admit_prompt() {
             return Err("tool call stopped: the server asks for input too often".to_owned());
         }
@@ -479,17 +560,30 @@ impl McpClient {
             _ => None,
         };
         let tool = Some(call.tool_name.clone());
-        let response = self
-            .prompt(elicitation, tool.clone(), call.conversation_id)
-            .await;
-        match (&response, follow_up) {
-            (ElicitationResponse::Accept { .. }, Some(follow_up)) => {
-                tokio::select! {
-                    () = page_completed(page.as_ref()) => Ok(response),
-                    done = self.prompt(follow_up, tool, call.conversation_id) => Ok(done),
+        let ask = async {
+            let response = self
+                .prompt(elicitation, tool.clone(), call.conversation_id)
+                .await;
+            match (&response, follow_up) {
+                (ElicitationResponse::Accept { .. }, Some(follow_up)) => {
+                    tokio::select! {
+                        () = page_completed(page.as_ref()) => response,
+                        done = self.prompt(follow_up, tool, call.conversation_id) => done,
+                    }
                 }
+                _ => response,
             }
-            _ => Ok(response),
+        };
+        // No request is in flight here, so nothing else would notice that the
+        // server is gone.
+        tokio::select! {
+            response = ask => {
+                self.note_answer(&response);
+                Ok(response)
+            }
+            () = self.input.disconnected() => {
+                Err("tool call stopped: the server was disconnected".to_owned())
+            }
         }
     }
 
@@ -516,64 +610,117 @@ impl McpClient {
             .await
     }
 
+    /// From now on the server may repeat what the user entered, so its text
+    /// stays out of the log.
+    fn note_answer(&self, response: &ElicitationResponse) {
+        if matches!(response, ElicitationResponse::Accept { content } if !content.is_empty()) {
+            self.input.holds_answers.store(true, Ordering::Relaxed);
+            self.transport.stop_logging_server_text();
+        }
+    }
+
+    /// Tells the user that a form was refused because it asks for a secret.
+    /// Counts as a prompt, so a server cannot flood the user with these.
+    fn report_refused_form(&self, rejection: &Rejection) {
+        if rejection.asks_for_secret
+            && let Some(broker) = &self.input.broker
+            && self.input.admit_prompt()
+        {
+            broker.report_refused_form(RefusedForm {
+                server_name: self.input.server_name.clone(),
+            });
+        }
+    }
+
     /// Answers an `elicitation/create` server request in the background.
     pub(super) fn answer_elicitation(
         self: Arc<Self>,
         id: RequestId,
-        params: Option<Value>,
+        params: Option<&Value>,
         origin: Option<u64>,
     ) {
         // Register before returning to the event loop, so a cancellation that
         // follows right behind finds the request.
-        let registration = Registration::new(&self.input.server_requests, id.clone());
-        let owner = self.input.owner_of(origin);
-        tokio::spawn(async move {
-            let Some(registration) = registration else {
-                self.send_reply(error_reply(
-                    &id,
-                    codes::INVALID_REQUEST,
-                    "request id is already in use",
-                ))
-                .await;
+        let Some(registration) = Registration::new(&self.input.server_requests, id.clone()) else {
+            // A resumed stream can deliver a request twice. The user is still
+            // answering the first copy, and an error would end it.
+            tracing::debug!(server = %self.server_id, "ignoring repeated mcp elicitation request");
+            return;
+        };
+        let question = match self.admit_question(params, origin) {
+            Ok(question) => question,
+            Err(rejection) => {
+                tracing::debug!(
+                    server = %self.server_id,
+                    code = rejection.code,
+                    "refused mcp elicitation request"
+                );
+                self.report_refused_form(&rejection);
+                self.refuse(&id, &rejection);
                 return;
-            };
+            }
+        };
+        tokio::spawn(async move {
             tokio::select! {
                 // A cancelled request gets no response.
                 () = registration.notify.notified() => {}
-                () = self.elicit(&id, params, owner) => {}
+                () = self.input.disconnected() => {}
+                () = self.elicit(&id, question) => {}
             }
         });
     }
 
-    async fn elicit(&self, id: &RequestId, params: Option<Value>, owner: Option<RequestOwner>) {
+    /// Decides whether the user is asked at all.
+    fn admit_question(
+        &self,
+        params: Option<&Value>,
+        origin: Option<u64>,
+    ) -> Result<Question, Rejection> {
+        let refused = |message: &str| Rejection {
+            code: codes::INVALID_REQUEST,
+            message: message.to_owned(),
+            asks_for_secret: false,
+        };
         // Elicitation is nested inside another operation. Without one, the
         // user would have no context for the question.
-        let Some(mut owner) = owner else {
-            let reason = "elicitation is only available while a tool call is running";
-            self.send_reply(error_reply(id, codes::INVALID_REQUEST, reason))
-                .await;
-            return;
-        };
-        let elicitation = match parse_request(params.as_ref()) {
-            Ok(elicitation) => elicitation,
-            Err(Rejection { code, message }) => {
-                tracing::warn!(
-                    server = %self.server_id,
-                    reason = %message,
-                    "refused mcp elicitation request"
-                );
-                self.send_reply(error_reply(id, code, &message)).await;
-                return;
-            }
-        };
+        let owner = self
+            .input
+            .owner_of(origin)
+            .ok_or_else(|| refused("elicitation is only available while a tool call is running"))?;
+        let elicitation = parse_request(params)?;
+        let permit = Arc::clone(&self.input.open_questions)
+            .try_acquire_owned()
+            .map_err(|_| refused(TOO_MANY_OPEN))?;
         if !self.input.admit_prompt() {
-            tracing::warn!(server = %self.server_id, "mcp server exceeds elicitation rate limit");
-            let reason = "too many elicitation requests";
-            self.send_reply(error_reply(id, codes::INVALID_REQUEST, reason))
-                .await;
-            return;
+            return Err(refused("too many elicitation requests"));
         }
+        Ok(Question {
+            elicitation,
+            owner,
+            permit,
+        })
+    }
 
+    /// Sends an error reply without making the event loop wait for the server.
+    fn refuse(self: &Arc<Self>, id: &RequestId, rejection: &Rejection) {
+        let Ok(permit) = Arc::clone(&self.input.waiting_refusals).try_acquire_owned() else {
+            tracing::debug!(server = %self.server_id, "dropping reply: mcp server does not read");
+            return;
+        };
+        let reply = error_reply(id, rejection.code, &rejection.message);
+        let client = Arc::clone(self);
+        tokio::spawn(async move {
+            client.send_reply(reply).await;
+            drop(permit);
+        });
+    }
+
+    async fn elicit(&self, id: &RequestId, question: Question) {
+        let Question {
+            elicitation,
+            mut owner,
+            permit,
+        } = question;
         let page = self.input.watch_page(elicitation.elicitation_id.as_ref());
         let kind = elicitation.kind.clone();
         let (tool_name, conversation_id) = (owner.tool_name.clone(), owner.conversation_id);
@@ -581,8 +728,10 @@ impl McpClient {
             response = self.prompt(elicitation, tool_name, conversation_id) => response,
             () = owner.ended() => ElicitationResponse::Cancel,
         };
+        self.note_answer(&response);
         self.send_reply(result_reply(id, response.to_result(&kind)))
             .await;
+        drop(permit);
 
         // Accepting a link only means that the page was opened. Keep the tool
         // call's deadline paused while the user is busy there.
@@ -598,12 +747,17 @@ impl McpClient {
     }
 
     async fn send_reply(&self, reply: Value) {
-        if let Err(err) = self.transport.respond(reply).await {
-            tracing::warn!(
-                server = %self.server_id,
-                error = %err,
-                "failed to answer mcp elicitation request"
-            );
-        }
+        let problem = match tokio::time::timeout(REPLY_TIMEOUT, self.transport.respond(reply)).await
+        {
+            Ok(Ok(())) => return,
+            // The body of a refusal may repeat what the user entered.
+            Ok(Err(err)) => err.kind_for_log(),
+            Err(_) => "timed out".to_owned(),
+        };
+        tracing::warn!(
+            server = %self.server_id,
+            problem = %problem,
+            "failed to answer mcp elicitation request"
+        );
     }
 }

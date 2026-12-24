@@ -19,7 +19,7 @@ use shale_bench::{
 
 use shale_core::{
     AppCommand, ArenaTarget, CoreEvent, CostPeriod, ExportFormat, MessageStatus, ModelParams,
-    NotificationLevel, ProviderConfig, ProviderKind, SecretKey, ToolApprovalState,
+    NotificationLevel, ProviderConfig, ProviderKind, SecretKey, ToolApprovalState, WindowId,
 };
 
 use shale_store::{MemorySecretStore, Store};
