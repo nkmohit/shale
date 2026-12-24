@@ -36,8 +36,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 pub use shale_core::events::ExternalAppKind;
 use shale_core::ids::ProviderId;
+use shale_core::jsonc::strip_jsonc;
 use shale_core::mcp::{McpServerConfig, McpTransport};
 use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
+use shale_net::{authority_has_at, has_control_chars, is_blocked_host, is_loopback_ip};
 use url::Url;
 
 use crate::error::{ProviderError, REDACTED, redact};
@@ -656,30 +658,14 @@ fn slugify(raw: &str) -> String {
     }
 }
 
-fn has_control_chars(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn is_blocked_mcp_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_mcp_ip(IpAddr::V4(v4));
-            }
-            v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_multicast()
-        }
-    }
-}
-
+/// Whether an imported URL may use plain `http://`.
+///
+/// Accepts only the exact name `localhost`, not the `.localhost` subdomains that
+/// [`shale_net::is_loopback_host`] allows for servers the user adds by hand.
 fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => {
-            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
+        Some(url::Host::Ipv4(ip)) => is_loopback_ip(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => is_loopback_ip(IpAddr::V6(ip)),
         Some(url::Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
         None => false,
     }
@@ -714,13 +700,7 @@ fn validate_mcp_url(server_name: &str, raw: &str) -> Result<String, ProviderErro
             )));
         }
     }
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || trimmed
-            .split_once("://")
-            .map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or(r))
-            .is_some_and(|auth| auth.contains('@'))
-    {
+    if !parsed.username().is_empty() || parsed.password().is_some() || authority_has_at(trimmed) {
         return Err(ProviderError::InvalidConfig(format!(
             "MCP server `{server_name}`: URL must not embed credentials; use headers stored in the OS keychain"
         )));
@@ -740,23 +720,7 @@ fn validate_mcp_url(server_name: &str, raw: &str) -> Result<String, ProviderErro
             }
         }
     }
-    let blocked = match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => is_blocked_mcp_ip(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => is_blocked_mcp_ip(IpAddr::V6(ip)),
-        Some(url::Host::Domain(d)) => {
-            let norm = d.trim_end_matches('.').to_ascii_lowercase();
-            matches!(
-                norm.as_str(),
-                "metadata.google.internal"
-                    | "metadata.goog"
-                    | "metadata.aws.internal"
-                    | "instance-data"
-                    | "169.254.169.254"
-            )
-        }
-        None => true,
-    };
-    if blocked {
+    if is_blocked_host(&parsed) {
         return Err(ProviderError::InvalidConfig(format!(
             "MCP server `{server_name}`: URL targets a blocked link-local, unspecified, or metadata address"
         )));
@@ -767,122 +731,6 @@ fn validate_mcp_url(server_name: &str, raw: &str) -> Result<String, ProviderErro
         )));
     }
     Ok(trimmed.to_owned())
-}
-
-// ---------------------------------------------------------------------------
-// JSONC Sanitizer (comments & trailing commas outside string literals)
-// ---------------------------------------------------------------------------
-
-/// Strips UTF-8 BOM, `//` line comments, `/* ... */` block comments, and
-/// trailing commas outside JSON string literals so real-world VS Code, Cursor,
-/// and Zed `settings.json` files parse cleanly.
-fn strip_jsonc(input: &str) -> String {
-    let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let no_comments = strip_jsonc_comments(trimmed);
-    strip_trailing_commas(&no_comments)
-}
-
-fn strip_jsonc_comments(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.push(b);
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() {
-            let next = bytes[i + 1];
-            if next == b'/' {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if next == b'*' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    if bytes[i] == b'\n' {
-                        out.push(b'\n');
-                    }
-                    i += 1;
-                }
-                if i + 1 < bytes.len() {
-                    i += 2;
-                } else {
-                    i = bytes.len();
-                }
-                continue;
-            }
-        }
-        out.push(b);
-        i += 1;
-    }
-
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-fn strip_trailing_commas(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.push(b);
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        if b == b',' {
-            let mut look = i + 1;
-            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
-                look += 1;
-            }
-            if look < bytes.len() && matches!(bytes[look], b'}' | b']') {
-                i += 1;
-                continue;
-            }
-        }
-        out.push(b);
-        i += 1;
-    }
-
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn parse_config_root(
@@ -896,7 +744,9 @@ fn parse_config_root(
         )));
     }
     let normalized = if allow_jsonc {
-        strip_jsonc(raw)
+        strip_jsonc(raw).map_err(|err| {
+            ProviderError::InvalidConfig(format!("{label}: invalid JSONC ({err})"))
+        })?
     } else {
         raw.strip_prefix('\u{feff}').unwrap_or(raw).to_owned()
     };

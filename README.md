@@ -178,6 +178,7 @@ Shale enforces strict crate boundaries so the UI thread never blocks on network,
 ```text
 crates/
 ├── shale-core       # Pure domain models, O(depth) ConversationTree, Markdown/Math/Mermaid/Diff/Prompts/Context-Budget engines, pricing, themes
+├── shale-net        # Shared SSRF blocklist, DNS-pinning resolver, and proxy preflight for provider & MCP HTTP clients
 ├── shale-store      # SQLite WAL + FTS5 persistence, Local Folder Knowledge Base RAG, 8-format Universal Migration Suite, OS keychain SecretStore
 ├── shale-providers  # Streaming HTTP/SSE adapters, 29 provider presets, 8 local runtime auto-discovery, 5 IDE/MCP config importers, 8 ms coalescer
 ├── shale-mcp        # JSON-RPC 2.0 MCP client (stdio & Streamable HTTP), .env_clear() isolation, Pending -> Approved gate

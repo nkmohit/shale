@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/shale-core",
+    "crates/shale-net",
     "crates/shale-store",
     "crates/shale-providers",
     "crates/shale-mcp",
@@ -30,6 +31,7 @@ redundant_clone = "warn"
 [workspace.dependencies]
 # Internal workspace crates
 shale-core = { path = "crates/shale-core" }
+shale-net = { path = "crates/shale-net" }
 shale-store = { path = "crates/shale-store" }
 shale-providers = { path = "crates/shale-providers" }
 shale-mcp = { path = "crates/shale-mcp" }
@@ -46,6 +48,8 @@ async-trait = "0.1"
 
 # HTTP, SSE streaming & mock server
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
+# URI types only. `shale-net` parses proxy settings with the parser reqwest uses.
+http = "1"
 bytes = "1"
 url = "2"
 encoding_rs = "0.8"

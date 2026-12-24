@@ -7422,11 +7422,22 @@ dependencies = [
  "serde",
  "serde_json",
  "shale-core",
+ "shale-net",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "shale-net"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "reqwest",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -7447,6 +7458,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shale-core",
+ "shale-net",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

@@ -37,6 +37,7 @@ const WORKSPACE_BINARIES: &[&str] = &[
     "shale-bench",
     "shale-core",
     "shale-mcp",
+    "shale-net",
     "shale-providers",
     "shale-store",
 ];
@@ -44,6 +45,7 @@ const WORKSPACE_BINARIES: &[&str] = &[
 const MASKED_AFTER_BENCH: &[&str] = &[
     "shale-core",
     "shale-mcp",
+    "shale-net",
     "shale-providers",
     "shale-store",
     "shale-ui-lib",

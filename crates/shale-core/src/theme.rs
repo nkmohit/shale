@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::error::{CoreError, CoreResult};
+use crate::jsonc::strip_jsonc;
 
 /// Light or dark visual appearance of a theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -606,7 +607,7 @@ pub fn builtin_themes() -> Vec<ShaleThemeTokens> {
 /// inherit sensible defaults from [`ShaleThemeTokens::shale_dark`] or
 /// [`ShaleThemeTokens::shale_light`] according to each theme's `appearance`.
 pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
-    let cleaned = strip_jsonc(json)?;
+    let cleaned = strip_jsonc(json).map_err(|err| CoreError::InvalidThemeJson(err.to_string()))?;
     let root: Value = serde_json::from_str(&cleaned)
         .map_err(|e| CoreError::InvalidThemeJson(format!("failed to parse JSON: {e}")))?;
 
@@ -792,136 +793,6 @@ pub fn contrasting_accent_foreground(accent: RgbaColor, background: RgbaColor) -
     } else {
         preferred
     }
-}
-
-/// Strips JSONC `//` line comments, `/* ... */` block comments, and trailing
-/// commas before `}` or `]` while leaving string literals untouched.
-fn strip_jsonc(input: &str) -> CoreResult<String> {
-    let without_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let without_comments = strip_jsonc_comments(without_bom)?;
-    Ok(strip_trailing_commas(&without_comments))
-}
-
-fn strip_jsonc_comments(input: &str) -> CoreResult<String> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut copy_from = 0usize;
-    let mut i = 0usize;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-        if in_string {
-            if b == b'\\' {
-                i = (i + 2).min(len);
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-
-        if b == b'/' && i + 1 < len {
-            let next = bytes[i + 1];
-            if next == b'/' {
-                out.push_str(&input[copy_from..i]);
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                copy_from = i;
-                continue;
-            }
-            if next == b'*' {
-                out.push_str(&input[copy_from..i]);
-                i += 2;
-                let mut closed = false;
-                let mut saw_newline = false;
-                while i + 1 < len {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                        saw_newline = true;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return Err(CoreError::InvalidThemeJson(
-                        "unterminated /* block comment in theme JSON".into(),
-                    ));
-                }
-                if !saw_newline {
-                    out.push(' ');
-                }
-                copy_from = i;
-                continue;
-            }
-        }
-
-        i += 1;
-    }
-
-    out.push_str(&input[copy_from..]);
-    Ok(out)
-}
-
-fn strip_trailing_commas(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut copy_from = 0usize;
-    let mut i = 0usize;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-        if in_string {
-            if b == b'\\' {
-                i = (i + 2).min(len);
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-
-        if b == b',' {
-            let mut lookahead = i + 1;
-            while lookahead < len && matches!(bytes[lookahead], b' ' | b'\t' | b'\r' | b'\n') {
-                lookahead += 1;
-            }
-            if lookahead < len && matches!(bytes[lookahead], b'}' | b']') {
-                out.push_str(&input[copy_from..i]);
-                copy_from = i + 1;
-            }
-        }
-
-        i += 1;
-    }
-
-    out.push_str(&input[copy_from..]);
-    out
 }
 
 /// Parses a Zed theme color string, recognizing CSS `"transparent"` as `#00000000`.
