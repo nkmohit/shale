@@ -24,6 +24,9 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store};
 use tokio_util::sync::CancellationToken;
 
+/// Keychain account of the provider whose key the voice endpoint uses.
+const VOICE_ACCOUNT: &str = "provider:voice-test";
+
 /// Records what the engine asked for instead of touching a device.
 #[derive(Debug)]
 struct FakeAudio {
@@ -181,10 +184,6 @@ struct Harness {
     handle: EngineHandle,
     events: shale_app::CoreEventReceiver,
     audio: Arc<FakeAudio>,
-    /// Whether the engine has read the keys of the providers and of web search. It does so in the
-    /// background as it starts.
-    has_read_provider_keys: bool,
-    has_read_search_keys: bool,
 }
 
 impl Harness {
@@ -208,10 +207,10 @@ impl Harness {
         if !voice.transcription_endpoint_url.is_empty() {
             let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
             provider.base_url = format!("{}/", voice.transcription_endpoint_url);
-            provider.keychain_account = "provider:voice-test".into();
+            provider.keychain_account = VOICE_ACCOUNT.into();
             store.upsert_provider_config(&provider).expect("provider");
             secrets
-                .set("provider:voice-test", &SecretKey::new("voice-test-key"))
+                .set(VOICE_ACCOUNT, &SecretKey::new("voice-test-key"))
                 .expect("secret");
         }
 
@@ -231,8 +230,6 @@ impl Harness {
             handle,
             events,
             audio,
-            has_read_provider_keys: false,
-            has_read_search_keys: false,
         };
         harness
             .next(|event| matches!(event, CoreEvent::PreferencesLoaded { .. }).then_some(()))
@@ -258,9 +255,6 @@ impl Harness {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let event = self.events.recv().await.expect("event channel open");
-                self.has_read_provider_keys |= matches!(event, CoreEvent::ProvidersUpdated { .. });
-                self.has_read_search_keys |=
-                    matches!(event, CoreEvent::WebSearchKeysUpdated { .. });
                 if let Some(value) = pick(event) {
                     return value;
                 }
@@ -768,7 +762,10 @@ fn fail_settings_writes(database: &Path, fail: bool) {
     connection.execute_batch(sql).expect("change triggers");
 }
 
-/// Waits before it returns a secret, like a keychain that asks the user first.
+/// Waits before it returns the voice key, like a keychain that asks the user first.
+///
+/// The engine also checks at startup which keys exist. Those checks can still run when
+/// the dictation ends, so they never wait and never count as `asking`.
 #[derive(Default)]
 struct AskingSecretStore {
     secrets: MemorySecretStore,
@@ -780,11 +777,17 @@ struct AskingSecretStore {
 impl SecretStore for AskingSecretStore {
     fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
         let answer = self.answer.lock().expect("lock").clone();
-        if let Some(answer) = answer {
+        if account == VOICE_ACCOUNT
+            && let Some(answer) = answer
+        {
             self.asking.store(true, Ordering::SeqCst);
             wait_for(&answer);
         }
         self.secrets.get(account)
+    }
+
+    fn has(&self, account: &str) -> CoreResult<bool> {
+        self.secrets.has(account)
     }
 
     fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
@@ -809,17 +812,14 @@ async fn a_local_only_preset_chosen_during_a_keychain_question_stops_the_upload(
         let mut harness =
             Harness::start_with(audio, voice_at(HOSTED_ENDPOINT), store, secrets).await;
 
-        // The first reads must not be taken for the question.
-        while !(harness.has_read_provider_keys && harness.has_read_search_keys) {
-            harness.next(|_| Some(())).await;
-        }
-
         let session_id = harness.start_dictation();
         assert_eq!(
             harness.dictation_status(session_id).await,
             DictationStatus::Recording
         );
         let answer = CancellationToken::new();
+        // Without an answer, a failed check would leave the test hanging.
+        let _answer_on_failure = answer.clone().drop_guard();
         *asking.answer.lock().expect("lock") = Some(answer.clone());
         asking.asking.store(false, Ordering::SeqCst);
         harness.stop_dictation(session_id, false);
@@ -837,6 +837,9 @@ async fn a_local_only_preset_chosen_during_a_keychain_question_stops_the_upload(
                 } => (!save_fails && active_preset_id == Some(preset_id)).then_some(()),
                 CoreEvent::Notification { title, .. } => {
                     (save_fails && title == "Preset Error").then_some(())
+                }
+                CoreEvent::DictationUpdated { status, .. } => {
+                    panic!("the dictation did not wait for the keychain: {status:?}")
                 }
                 _ => None,
             })
