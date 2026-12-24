@@ -288,12 +288,14 @@ pub(super) async fn handle_import_chatgpt(
                 ),
             );
             if !state.shutdown.is_cancelled() {
+                state.clear_deletion_marks_of_stored_conversations().await;
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
             }
         }
         Ok(Ok(report)) => {
             state.clear_tree_cache();
+            state.clear_deletion_marks_of_stored_conversations().await;
             if !state.shutdown.is_cancelled() && !cancel.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
@@ -305,6 +307,8 @@ pub(super) async fn handle_import_chatgpt(
             );
         }
         Ok(Err(err)) => {
+            // Batches saved before the failure stay stored.
+            state.clear_deletion_marks_of_stored_conversations().await;
             if !cancel.is_cancelled() {
                 state.notify(
                     NotificationLevel::Error,
@@ -363,14 +367,21 @@ pub(super) async fn handle_import_auto(
     match res {
         Ok(Ok(Some(report))) => {
             state.clear_tree_cache();
-            let summary_text = report.summary();
+            state.clear_deletion_marks_of_stored_conversations().await;
+            let mut summary_text = report.summary();
             let summary = ImportSummary {
                 format: report.format.display_name().to_owned(),
                 conversations_imported: report.conversations_imported,
                 messages_imported: report.messages_imported,
+                merged_conversations: report.merged_conversations,
+                messages_merged: report.messages_merged,
                 skipped: report.skipped,
                 warnings: report.warnings,
             };
+            if let Some(details) = summary.details() {
+                summary_text.push('\n');
+                summary_text.push_str(&details);
+            }
             state.emit_conversations_loaded().await;
             state.emit_cost_summary().await;
             state.emit(CoreEvent::ImportCompleted { summary });
@@ -378,6 +389,11 @@ pub(super) async fn handle_import_auto(
         }
         Ok(Ok(None)) => {}
         Ok(Err(err)) => {
+            // Large imports are saved in batches, so earlier ones can be stored already.
+            state.clear_tree_cache();
+            state.clear_deletion_marks_of_stored_conversations().await;
+            state.emit_conversations_loaded().await;
+            state.emit_cost_summary().await;
             state.notify(NotificationLevel::Error, "Import Failed", format!("{err}"));
         }
         Err(err) => tracing::error!(error = %err, "import_auto task panicked"),

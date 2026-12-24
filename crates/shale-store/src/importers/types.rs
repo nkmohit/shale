@@ -6,9 +6,32 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use shale_core::ConversationId;
 
 /// Hard upper bound on total input bytes read during a single import (128 MiB).
 pub const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Upper bound on the size of a single-conversation Shale JSON export (1 GiB).
+///
+/// Shale's own exports embed attachments as base64, so a few full-size images
+/// exceed [`MAX_IMPORT_BYTES`]. [`crate::export_conversation_json`] enforces the
+/// same limit, so every file it produces can be imported.
+pub const MAX_SHALE_JSON_IMPORT_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Upper bound on the structure of a Shale JSON export: one per value, and four per
+/// list or object.
+///
+/// Large exports are large because of text. A file made of tiny lists instead takes
+/// up to a hundred times its size in memory, so the byte limit alone does not
+/// protect against it. This many values need at most about 1.5 GiB, while a plain
+/// message counts around 40, so [`MAX_IMPORT_MESSAGES`] of them still fit.
+pub(super) const MAX_SHALE_JSON_STRUCTURE: usize = 10_000_000;
+
+/// Upper bound on one string in a Shale JSON export (64 MiB).
+///
+/// Saving a message copies its text several times and indexes it in one step. The
+/// longest strings that Shale writes are 20 MiB images, about 27 MiB as base64.
+pub(super) const MAX_SHALE_JSON_STRING_BYTES: usize = 64 * 1024 * 1024;
 
 /// Hard upper bound on total messages imported in a single import run (200,000).
 pub const MAX_IMPORT_MESSAGES: usize = 200_000;
@@ -73,12 +96,16 @@ pub struct ImportOptions {
     /// Explicit format override; when `None`, [`super::detect_import_format`] is used.
     pub format_override: Option<ImportSourceFormat>,
     /// When `true` (default), conversations whose deterministic ID already exists
-    /// in the store are skipped rather than duplicated.
+    /// in the store are skipped rather than duplicated. For Shale JSON, messages
+    /// missing from the stored conversation are added to it.
     pub skip_existing: bool,
     /// Optional fallback title for single-conversation formats (Markdown, raw JSONL)
     /// when the content itself carries no title.
     pub default_title: Option<String>,
     /// Maximum input bytes accepted; always clamped to [`MAX_IMPORT_BYTES`].
+    ///
+    /// A single-conversation Shale JSON export may be up to
+    /// [`MAX_SHALE_JSON_IMPORT_BYTES`] unless this is set below [`MAX_IMPORT_BYTES`].
     pub max_bytes: usize,
     /// Maximum JSON nesting depth accepted; always clamped to [`MAX_IMPORT_JSON_DEPTH`].
     pub max_json_depth: usize,
@@ -107,6 +134,16 @@ impl ImportOptions {
         self.max_bytes.min(MAX_IMPORT_BYTES)
     }
 
+    /// Size limit for a single-conversation Shale JSON export. Callers that
+    /// tightened `max_bytes` keep their own limit.
+    pub(super) fn effective_max_shale_json_bytes(&self) -> usize {
+        if self.max_bytes < MAX_IMPORT_BYTES {
+            self.max_bytes
+        } else {
+            MAX_SHALE_JSON_IMPORT_BYTES
+        }
+    }
+
     pub(super) fn effective_max_depth(&self) -> usize {
         self.max_json_depth.min(MAX_IMPORT_JSON_DEPTH)
     }
@@ -125,6 +162,12 @@ pub struct ImportReport {
     pub conversations_imported: u64,
     /// Number of messages newly persisted across all imported conversations.
     pub messages_imported: u64,
+    /// Existing conversations that gained messages from a newer Shale JSON export.
+    #[serde(default)]
+    pub merged_conversations: Vec<ConversationId>,
+    /// Number of messages added to [`Self::merged_conversations`].
+    #[serde(default)]
+    pub messages_merged: u64,
     /// Number of conversations or records skipped (existing duplicates, empty, or malformed).
     pub skipped: u64,
     /// Non-fatal warnings recorded while parsing or normalizing the archive.
@@ -137,6 +180,8 @@ impl ImportReport {
             format,
             conversations_imported: 0,
             messages_imported: 0,
+            merged_conversations: Vec::new(),
+            messages_merged: 0,
             skipped: 0,
             warnings: Vec::new(),
         }
@@ -151,10 +196,16 @@ impl ImportReport {
         }
     }
 
+    /// Adds a remark about the whole import in front of the warnings about single
+    /// entries, because only the first few are shown.
+    pub(super) fn push_leading_warning(&mut self, msg: String) {
+        self.warnings.insert(0, msg);
+    }
+
     /// Human-readable one-line summary of the import run.
     #[must_use]
     pub fn summary(&self) -> String {
-        format!(
+        let mut summary = format!(
             "Imported {} conversation{} ({} message{}) from {}, skipped {}",
             self.conversations_imported,
             if self.conversations_imported == 1 {
@@ -166,7 +217,17 @@ impl ImportReport {
             if self.messages_imported == 1 { "" } else { "s" },
             self.format,
             self.skipped
-        )
+        );
+        if self.messages_merged > 0 {
+            let conversations = self.merged_conversations.len();
+            summary.push_str(&format!(
+                ", merged {} new message{} into {conversations} existing conversation{}",
+                self.messages_merged,
+                if self.messages_merged == 1 { "" } else { "s" },
+                if conversations == 1 { "" } else { "s" },
+            ));
+        }
+        summary
     }
 }
 

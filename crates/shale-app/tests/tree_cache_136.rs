@@ -692,6 +692,80 @@ async fn tree_cache_invalidation_on_delete_folder_delete_and_import() {
     assert_eq!(loaded_twice.len(), 2);
     assert_eq!(store.load_tree_call_count(), loads_before + 1);
 
+    // A newer export of the same conversation adds its new turn, names the
+    // conversation in the summary, and must not leave the old tree in the cache.
+    let mut follow_up = Message::user(
+        imported_id,
+        import_tree.conversation().active_leaf,
+        "Asked on another machine",
+    );
+    follow_up.created_at += chrono::Duration::seconds(5);
+    import_tree.conversation_mut().updated_at = follow_up.created_at;
+    import_tree
+        .insert_message(follow_up)
+        .expect("insert follow-up");
+    let newer = export_conversation_json(&import_tree).expect("export newer json");
+    std::fs::write(&import_path, newer).expect("write newer import file");
+    handle
+        .send(AppCommand::ImportAuto {
+            source_path: import_path.to_string_lossy().into_owned(),
+        })
+        .expect("import newer export");
+    let summary = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ImportCompleted { summary } => Some(summary),
+        _ => None,
+    })
+    .await;
+    assert_eq!(summary.conversations_imported, 0);
+    assert_eq!(summary.messages_merged, 1);
+    assert_eq!(summary.merged_conversations, [imported_id]);
+
+    handle
+        .send(AppCommand::SelectConversation {
+            conversation_id: imported_id,
+        })
+        .expect("select merged");
+    let merged = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == imported_id => {
+            Some(*tree)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(merged.current_active_path().len(), 3);
+
+    // An import can fail after some of its batches were saved, so a failure must drop
+    // cached trees and refresh the sidebar as well.
+    let loads_before = store.load_tree_call_count();
+    std::fs::write(&import_path, "{ broken").expect("write broken import file");
+    handle
+        .send(AppCommand::ImportAuto {
+            source_path: import_path.to_string_lossy().into_owned(),
+        })
+        .expect("import broken file");
+    let mut sidebar_refreshed = false;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationsLoaded { .. } => {
+            sidebar_refreshed = true;
+            None
+        }
+        CoreEvent::Notification { title, .. } if title == "Import Failed" => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(sidebar_refreshed);
+    handle
+        .send(AppCommand::SelectConversation {
+            conversation_id: imported_id,
+        })
+        .expect("select after failed import");
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == imported_id => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(store.load_tree_call_count(), loads_before + 1);
+
     handle.shutdown();
 }
 

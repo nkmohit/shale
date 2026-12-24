@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize, Serializer};
 use shale_core::{Attachment, Conversation, ConversationTree, Message, MessageStatus, Role};
 
 use crate::error::{StoreError, StoreResult};
-use crate::importers::update_fence_state;
+use crate::importers::{
+    MAX_SHALE_JSON_IMPORT_BYTES, shale_json_import_obstacle, update_fence_state,
+};
 
 /// Format marker written into JSON exports.
 pub const EXPORT_FORMAT: &str = "shale.conversation";
@@ -175,6 +177,10 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 ///
 /// The output round-trips through [`parse_conversation_json`], except that local
 /// attachment paths are left out and attachment URLs are reduced to their host.
+///
+/// A conversation too large to import again is refused with
+/// [`StoreError::ExportTooLarge`] or [`StoreError::ExportNotImportable`], so an
+/// export never turns out to be unusable when it is needed.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
@@ -185,7 +191,19 @@ pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> 
             .map(PortableMessage)
             .collect(),
     };
-    Ok(serde_json::to_string_pretty(&export)?)
+    let json = serde_json::to_string_pretty(&export)?;
+    ensure_importable_size(json.len(), MAX_SHALE_JSON_IMPORT_BYTES)?;
+    if let Some(reason) = shale_json_import_obstacle(&json, tree.len()) {
+        return Err(StoreError::ExportNotImportable { reason });
+    }
+    Ok(json)
+}
+
+fn ensure_importable_size(bytes: usize, limit: usize) -> StoreResult<()> {
+    if bytes > limit {
+        return Err(StoreError::ExportTooLarge { bytes, limit });
+    }
+    Ok(())
 }
 
 /// Rebuilds a [`ConversationTree`] from [`export_conversation_json`] output.
@@ -560,7 +578,10 @@ fn write_message(
                 sanitize_markdown_heading(e)
             ));
         }
-        _ => {}
+        MessageStatus::Pending | MessageStatus::Streaming => {
+            trailers.push("_(generation in progress at export time)_".to_owned());
+        }
+        MessageStatus::Complete => {}
     }
     if let Some(usage) = msg.usage {
         trailers.push(format!(
@@ -609,6 +630,18 @@ mod tests {
         let parsed = parse_conversation_json(&valid)?;
         assert_eq!(parsed.conversation().title, "Version Test");
         Ok(())
+    }
+
+    #[test]
+    fn export_size_guard_allows_the_import_limit_and_refuses_one_byte_more() {
+        assert!(ensure_importable_size(64, 64).is_ok());
+        assert!(matches!(
+            ensure_importable_size(65, 64),
+            Err(StoreError::ExportTooLarge {
+                bytes: 65,
+                limit: 64
+            })
+        ));
     }
 
     #[test]

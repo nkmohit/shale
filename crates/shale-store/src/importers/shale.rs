@@ -6,6 +6,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::export::parse_conversation_json;
 
 use super::common::{ParsedBody, ParsedConversation};
+use super::persist::quoted_title;
 use super::types::ImportReport;
 
 pub(super) fn parse_shale_json(
@@ -17,7 +18,7 @@ pub(super) fn parse_shale_json(
         let arr: Vec<Value> = serde_json::from_str(trimmed)
             .map_err(|e| StoreError::Import(format!("invalid Shale JSON array: {e}")))?;
         let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
+        for (index, item) in arr.into_iter().enumerate() {
             let item_str = serde_json::to_string(&item)?;
             match parse_conversation_json(&item_str) {
                 Ok(tree) => out.push(ParsedConversation {
@@ -29,7 +30,15 @@ pub(super) fn parse_shale_json(
                 }),
                 Err(err) => {
                     report.skipped += 1;
-                    report.push_warning(format!("skipped invalid Shale JSON entry: {err}"));
+                    let title = item
+                        .pointer("/conversation/title")
+                        .and_then(Value::as_str)
+                        .map(|title| format!(" ({})", quoted_title(title)))
+                        .unwrap_or_default();
+                    report.push_warning(format!(
+                        "skipped entry {} of the file{title}: {err}",
+                        index + 1
+                    ));
                 }
             }
         }

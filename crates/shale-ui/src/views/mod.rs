@@ -1202,6 +1202,9 @@ impl ShaleRootView {
         if effect.sync_model_params {
             self.sync_model_param_widgets(window, cx);
         }
+        if let Some(conversation_id) = effect.reload_conversation {
+            self.emit_command(AppCommand::SelectConversation { conversation_id });
+        }
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
         {

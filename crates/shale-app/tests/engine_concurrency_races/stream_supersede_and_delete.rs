@@ -515,3 +515,131 @@ async fn delete_conversation_mid_stream_drains_and_suppresses_post_delete_events
     handle.shutdown();
     server_task.abort();
 }
+
+/// One app window: its UI state and its own subscription to the engine's events.
+struct TestWindow {
+    state: ShaleUiState,
+    events: tokio::sync::broadcast::Receiver<CoreEvent>,
+}
+
+impl TestWindow {
+    fn new(handle: &EngineHandle) -> Self {
+        let mut state = ShaleUiState::default();
+        state.multi_window_scoped = true;
+        Self {
+            state,
+            events: handle.subscribe(),
+        }
+    }
+
+    async fn wait_until(&mut self, what: &str, done: impl Fn(&ShaleUiState) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done(&self.state) {
+                let event = self.events.recv().await.expect("engine event");
+                self.state.apply_core_event(event);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"));
+    }
+
+    async fn open(&mut self, handle: &EngineHandle, conversation_id: ConversationId) {
+        self.state.pending_conversation_id = Some(conversation_id);
+        handle
+            .send(AppCommand::SelectConversation { conversation_id })
+            .expect("send SelectConversation");
+        self.wait_until("chat opens", |s| {
+            s.pending_conversation_id.is_none()
+                && s.active_conversation_id() == Some(conversation_id)
+        })
+        .await;
+    }
+}
+
+/// #563: delete a chat, import it again and open it, all without a restart.
+#[tokio::test]
+async fn deleted_chat_opens_in_every_window_after_it_is_imported_again() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store =
+        Arc::new(Store::open_in_memory(Arc::clone(&secrets) as _).expect("in-memory store"));
+    let mut tree = shale_core::ConversationTree::new(Conversation::new("Deleted by mistake"));
+    let conversation_id = tree.conversation().id;
+    let prompt = tree
+        .insert_message(Message::user(conversation_id, None, "Question"))
+        .expect("insert user");
+    let reply = tree
+        .insert_message(Message::assistant(
+            conversation_id,
+            Some(prompt),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Partial answ",
+            MessageStatus::Complete,
+        ))
+        .expect("insert assistant");
+    store.save_tree(&tree).expect("save tree");
+
+    // The file was exported while the reply was still being generated.
+    tree.get_mut(reply).expect("reply").status = MessageStatus::Streaming;
+    let dir = tempfile::tempdir().expect("temp import dir");
+    let path = dir.path().join("chat.json");
+    let json = shale_store::export_conversation_json(&tree).expect("export");
+    std::fs::write(&path, json).expect("write export");
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        test_engine_config(Duration::from_millis(50)),
+    );
+    let mut windows = [TestWindow::new(&handle), TestWindow::new(&handle)];
+    wait_bootstrap(&mut rx).await;
+    for window in &mut windows {
+        window.open(&handle, conversation_id).await;
+    }
+
+    let is_listed = move |s: &ShaleUiState| s.conversations.iter().any(|c| c.id == conversation_id);
+    // Twice, because the second deletion must work like the first.
+    for _ in 0..2 {
+        handle
+            .send(AppCommand::DeleteConversation { conversation_id })
+            .expect("send DeleteConversation");
+        for window in &mut windows {
+            window
+                .wait_until("chat disappears", |s| {
+                    s.active_tree.is_none() && !is_listed(s)
+                })
+                .await;
+        }
+
+        // An import is ignored while the previous one is still finishing.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while handle.active_background_task_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background tasks finish");
+        handle
+            .send(AppCommand::ImportAuto {
+                source_path: path.to_string_lossy().into_owned(),
+            })
+            .expect("send ImportAuto");
+        for window in &mut windows {
+            window.wait_until("chat is listed again", is_listed).await;
+            assert!(window.state.active_tree.is_none());
+        }
+        for window in &mut windows {
+            window.open(&handle, conversation_id).await;
+            let opened = window.state.active_tree.as_ref().expect("open chat");
+            assert_eq!(opened.current_active_path().len(), 2);
+            assert_eq!(
+                opened.get(reply).expect("reply").status,
+                MessageStatus::Cancelled
+            );
+            assert!(!window.state.is_streaming(), "composer must offer Send");
+        }
+    }
+
+    handle.shutdown();
+}
