@@ -1383,8 +1383,18 @@ mod tests {
         let map = |conn: &rusqlite::Connection| {
             conn.execute_batch("PRAGMA mmap_size = 1048576;").unwrap();
         };
-        store.with_conn(|conn| Ok(map(conn))).unwrap();
-        store.with_read_conn(|conn| Ok(map(conn))).unwrap();
+        store
+            .with_conn(|conn| {
+                map(conn);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .with_read_conn(|conn| {
+                map(conn);
+                Ok(())
+            })
+            .unwrap();
         let sizes = || -> Vec<i64> {
             [
                 store.with_conn(|conn| memory_map_size(conn)).unwrap(),
