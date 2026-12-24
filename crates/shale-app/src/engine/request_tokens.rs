@@ -55,7 +55,8 @@ impl EngineState {
     /// Both describe the same round of the tool loop, after tool outputs were shortened, so
     /// the ratio only holds the error of the estimate. A request with images is not reported:
     /// their cost is an upper bound for some models, and that error must not change how text
-    /// is counted.
+    /// is counted. Neither is one with the provider's own web search, because the provider adds
+    /// the search results to its count.
     pub(super) fn emit_request_measurement(
         &self,
         reply: &Message,
@@ -68,7 +69,7 @@ impl EngineState {
             .iter()
             .flat_map(|message| &message.attachments)
             .any(|attachment| attachment.kind == AttachmentKind::Image);
-        if usage.input_tokens == 0 || has_images {
+        if usage.input_tokens == 0 || has_images || request.native_web_search {
             return;
         }
         let history_tokens = request.messages.iter().fold(0usize, |total, message| {
@@ -143,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn only_requests_without_images_are_measured() {
+    fn only_requests_of_plain_text_are_measured() {
         let (state, mut events) = test_engine_state();
         let conversation_id = ConversationId::new();
         let mut question = Message::user(conversation_id, None, "What is wrong here?");
@@ -174,6 +175,15 @@ mod tests {
             CoreEvent::TokensMeasured(TokenMeasurement::Request { message_id, .. })
                 if message_id == reply.id
         ));
+
+        let with_search = ChatRequest::new(
+            "a-model",
+            vec![question.clone()],
+            shale_core::ModelParams::default(),
+        )
+        .with_native_web_search(true);
+        state.emit_request_measurement(&reply, &with_search, ProviderKind::OpenRouter, &usage);
+        assert!(events.try_recv().is_err());
 
         question.attachments.push(Attachment {
             id: AttachmentId::new(),
