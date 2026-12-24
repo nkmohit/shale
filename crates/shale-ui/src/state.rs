@@ -6551,6 +6551,7 @@ impl ShaleUiState {
                 self.active_preset_id = active_preset_id;
                 effect.persist_preferences = self.repair_active_provider_id();
                 self.sync_quick_ask_model();
+                self.sync_default_arena_slots();
                 effect.sync_model_params = true;
             }
             CoreEvent::PresetNotSaved { preset } => {
@@ -9248,6 +9249,7 @@ impl ShaleUiState {
             self.quick_ask.model_id = model_id;
         }
         self.clear_stale_quick_ask_missing_key_error();
+        self.clear_quick_ask_loading_message();
     }
 
     /// Explicitly selects a model inside Quick Ask and closes its inline picker. Changes no

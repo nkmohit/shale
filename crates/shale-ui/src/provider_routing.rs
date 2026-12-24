@@ -16,6 +16,7 @@ use crate::state::ShaleUiState;
 pub(crate) const NOTHING_SENT: &str = "Nothing was sent.";
 pub(crate) const NOTHING_CHANGED: &str = "Nothing was changed.";
 pub(crate) const NOTHING_SAVED: &str = "Nothing was saved.";
+const STILL_LOADING: &str = "Shale is still loading your providers and presets.";
 
 /// Every way in which the selection of a window can get a provider card.
 ///
@@ -227,10 +228,25 @@ impl ShaleUiState {
                 reason.trim_end_matches('.')
             ),
             None => format!(
-                "{consequence} Shale is still loading your providers and presets. Try again in a \
-                 moment."
+                "{consequence} {STILL_LOADING} Try again in a moment. If your system asks for \
+                 access to your keychain, answer that first."
             ),
         })
+    }
+
+    /// Drops the text of [`Self::loading_message`] from Quick Ask once it is no longer true.
+    pub(crate) fn clear_quick_ask_loading_message(&mut self) {
+        let is_outdated = self.is_everything_loaded()
+            && self.quick_ask.error.as_ref().is_some_and(|error| {
+                [NOTHING_SENT, NOTHING_CHANGED].iter().any(|consequence| {
+                    error
+                        .strip_prefix(consequence)
+                        .is_some_and(|rest| rest.trim_start().starts_with(STILL_LOADING))
+                })
+            });
+        if is_outdated {
+            self.quick_ask.error = None;
+        }
     }
 
     /// Restores the provider of a saved selection. Call this before the rest of the selection

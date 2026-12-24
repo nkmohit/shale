@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel,
-    PresetId, ProviderId, ProviderKind, SearchIndexStatus, StoredData,
+    ProviderId, ProviderKind, SearchIndexStatus, StoredData,
 };
 use shale_providers::detect_local_servers;
 use shale_store::repo::McpCredentialMigration;
@@ -852,10 +852,25 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             let restore_prepared = store.path().is_some_and(shale_store::is_restore_prepared);
             let conversations = store.list_conversations().unwrap_or_default();
             let folders = store.list_folders().unwrap_or_default();
-            (conversations, folders, restore_prepared)
+            let preferences = store
+                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let themes = super::themes::read_imported_themes(&store).unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "failed to load imported themes for a new window");
+                Vec::new()
+            });
+            (
+                conversations,
+                folders,
+                preferences,
+                themes,
+                restore_prepared,
+            )
         })
         .await;
-        if let Ok((conversations, folders, restore_prepared)) = snapshot {
+        if let Ok((conversations, folders, mut preferences, themes, restore_prepared)) = snapshot {
             if s.shutdown.is_cancelled() {
                 return;
             }
@@ -867,6 +882,13 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
                 conversations,
                 folders,
             });
+            // Themes go first: the preferences may name an imported theme as active.
+            if !themes.is_empty() {
+                s.emit(CoreEvent::ThemesImported { themes });
+            }
+            s.emit(CoreEvent::PreferencesLoaded { preferences });
+            // An unreadable list must not count as loaded, so this reports it instead.
+            s.emit_presets_updated().await;
         }
         if s.shutdown.is_cancelled() {
             return;
