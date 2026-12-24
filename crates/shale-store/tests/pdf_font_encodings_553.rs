@@ -527,6 +527,91 @@ fn text_in_nested_forms_and_annotations_belongs_to_the_page() {
 }
 
 #[test]
+fn forms_left_behind_by_an_edit_are_not_read() {
+    let with_own_font = "/Subtype /Form /Resources << /Font << /F1 3 0 R >> >>";
+    let form = |text: &str| format!("BT /F1 9 Tf ({text}) Tj ET");
+    let edited = |kids: &str| {
+        Pdf::new()
+            .object(
+                1,
+                "<< /Type /Page /Contents 2 0 R /Annots [10 0 R 11 0 R] /Resources << \
+                 /Font << /F1 3 0 R >> /XObject << /Body 15 0 R >> >> >>",
+            )
+            .object(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            .stream(2, "", "/Body Do BT /F1 9 Tf (Form) Tj ET")
+            .object(10, "<< /Subtype /Widget /AP << /N 12 0 R >> >>")
+            .object(
+                11,
+                "<< /Subtype /Widget /AS 16 0 R /AP << /N << /On 13 0 R /Off 14 0 R >> >> >>",
+            )
+            .object(16, "/On")
+            .stream(12, with_own_font, form("Salary 50000"))
+            .stream(13, with_own_font, form("ticked"))
+            .stream(14, with_own_font, form("empty box"))
+            .stream(15, with_own_font, form("old page body"))
+            // The edit adds new forms and names them in new versions of the objects.
+            .object(10, "<< /Subtype /Widget /AP << /N 22 0 R >> >>")
+            .stream(22, with_own_font, form("Salary 65000"))
+            .object(
+                1,
+                "<< /Type /Page /Contents 2 0 R /Annots [10 0 R 11 0 R] /Resources << \
+                 /Font << /F1 3 0 R >> /XObject << /Body 25 0 R >> >> >>",
+            )
+            .stream(25, with_own_font, form("new page body"))
+            .object(90, "<< /Type /Catalog /Pages 91 0 R >>")
+            .object(91, &format!("<< /Type /Pages /Kids [{kids}] >>"))
+            .finish()
+    };
+    let pdf = read_pdf_text(&edited("1 0 R")).expect("readable PDF");
+    assert_eq!(pdf.text, "Form\nticked\nSalary 65000\nnew page body");
+    assert!(!pdf.is_incomplete);
+
+    // With a page missing from the file, any form may be part of that page.
+    let pdf = read_pdf_text(&edited("1 0 R 8 0 R")).expect("readable PDF");
+    assert!(pdf.text.contains("Salary 50000"));
+}
+
+#[test]
+fn names_and_numbers_in_their_own_objects_are_read() {
+    // Values of objects start with the line break after `obj`.
+    let build = |flags: u32| {
+        Pdf::new()
+            .page("/F1 3 0 R", b"BT /F1 9 Tf (Caf\xE9) Tj 20 0 Td (s) Tj ET")
+            .object(
+                3,
+                &format!(
+                    "<< /Type /Font /Subtype 6 0 R /Encoding 7 0 R /FirstChar 8 0 R \
+                     /Widths [9 0 R] /FontDescriptor << /Flags {flags} >> >>"
+                ),
+            )
+            .object(6, "/TrueType")
+            .object(7, "% a comment\n/WinAnsiEncoding")
+            .object(8, "233")
+            .object(9, "500")
+            .finish()
+    };
+    for flags in [4, 32] {
+        let pdf = read_pdf_text(&build(flags)).expect("named encoding");
+        assert!(pdf.text.starts_with("Caf\u{e9}"), "{}", pdf.text);
+        assert_eq!(pdf.undecodable_chars, 0);
+    }
+
+    // The base of an encoding dictionary can be indirect as well.
+    let base = Pdf::new()
+        .page("/F1 3 0 R", b"BT /F1 9 Tf (\x01\x8E) Tj ET")
+        .object(
+            3,
+            "<< /Type /Font /Subtype /TrueType /Encoding 7 0 R \
+             /FontDescriptor << /Flags 4 >> >>",
+        )
+        .object(7, "<< /BaseEncoding 8 0 R /Differences [9 0 R /Eacute] >>")
+        .object(8, "/MacRomanEncoding")
+        .object(9, "1")
+        .finish();
+    assert_eq!(extract_pdf_text(&base).as_deref(), Some("\u{c9}\u{e9}"));
+}
+
+#[test]
 fn object_streams_do_not_use_up_the_allowance_for_page_content() {
     const MIB: usize = 1024 * 1024;
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";

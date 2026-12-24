@@ -2,6 +2,7 @@
 //! fonts whose dictionary names no encoding (Adobe Technical Note 5176).
 
 use super::encodings::{BaseEncoding, glyph_name_text};
+use super::reader::Reader;
 
 /// Strings 150 to 228 of the CFF standard strings. Strings 1 to 149 are the
 /// glyphs of `StandardEncoding` in code order, and the rest are expert glyphs.
@@ -18,14 +19,17 @@ const STANDARD_STRING_COUNT: usize = 391;
 
 /// Text for each of the 256 codes, or `None` if the encoding cannot be read.
 /// `font` may be cut off after its header tables.
-pub(super) fn built_in_glyphs(font: &[u8]) -> Option<Vec<Box<str>>> {
-    let header_len = usize::from(*font.get(2)?);
+///
+/// The tables can list a glyph many times and make each lookup long, so all of
+/// them are read through the [`Reader`] and paid for.
+pub(super) fn built_in_glyphs(font: &Reader<'_, '_>) -> Option<Vec<Box<str>>> {
+    let header_len = usize::from(font.byte(2)?);
     let (_, after_names) = index_item(font, header_len, 0)?;
     let (top_dict, strings) = index_item(font, after_names, 0)?;
-    let top_dict = top_dict?;
+    let top_dict = font.over(top_dict?);
     let standard = BaseEncoding::Standard.table();
 
-    let encoding = match top_dict_offset(top_dict, 16) {
+    let encoding = match top_dict_offset(&top_dict, 16) {
         None | Some(0) => {
             return Some(
                 standard
@@ -38,8 +42,15 @@ pub(super) fn built_in_glyphs(font: &[u8]) -> Option<Vec<Box<str>>> {
         Some(1) => return None,
         Some(offset) => offset,
     };
-    let charset = top_dict_offset(top_dict, 15).unwrap_or(0);
+    let charset = top_dict_offset(&top_dict, 15).unwrap_or(0);
 
+    let standard_strings: Vec<char> = standard
+        .iter()
+        .flatten()
+        .skip(CONTROL_CODES)
+        .copied()
+        .collect();
+    let latin_strings: Vec<char> = LATIN_STRINGS.chars().collect();
     let text = |glyph: usize| -> Option<Box<str>> {
         let string = charset_string(font, charset, glyph)?;
         if string >= STANDARD_STRING_COUNT {
@@ -48,31 +59,26 @@ pub(super) fn built_in_glyphs(font: &[u8]) -> Option<Vec<Box<str>>> {
         }
         let ch = match string {
             0 => return None,
-            1..=149 => standard.iter().flatten().nth(string - 1 + CONTROL_CODES)?,
-            _ => {
-                return LATIN_STRINGS
-                    .chars()
-                    .nth(string - 150)
-                    .map(|ch| ch.to_string().into());
-            }
+            1..=149 => standard_strings.get(string - 1)?,
+            _ => latin_strings.get(string - 150)?,
         };
         Some(ch.to_string().into())
     };
 
     let mut glyphs = vec![Box::<str>::default(); 256];
-    let format = *font.get(encoding)?;
-    let count = usize::from(*font.get(encoding + 1)?);
+    let format = font.byte(encoding)?;
+    let count = usize::from(font.byte(encoding + 1)?);
     // Glyph 0 is `.notdef` and is not listed.
     let mut glyph = 1usize;
     match format & 0x7F {
         0 => {
-            for &code in font.get(encoding + 2..encoding + 2 + count)? {
+            for &code in font.range(encoding + 2..encoding + 2 + count)? {
                 glyphs[usize::from(code)] = text(glyph).unwrap_or_default();
                 glyph += 1;
             }
         }
         1 => {
-            let ranges = font.get(encoding + 2..encoding + 2 + count * 2)?;
+            let ranges = font.range(encoding + 2..encoding + 2 + count * 2)?;
             for &[first, more] in ranges.as_chunks::<2>().0 {
                 for slot in glyphs
                     .iter_mut()
@@ -95,15 +101,19 @@ const CONTROL_CODES: usize = 5;
 
 /// Finds item `wanted` of the INDEX at `start`. Returns it, if there is one, and
 /// the position after the INDEX.
-fn index_item(font: &[u8], start: usize, wanted: usize) -> Option<(Option<&[u8]>, usize)> {
+fn index_item<'a>(
+    font: &Reader<'a, '_>,
+    start: usize,
+    wanted: usize,
+) -> Option<(Option<&'a [u8]>, usize)> {
     let count = usize::from(u16::from_be_bytes([
-        *font.get(start)?,
-        *font.get(start + 1)?,
+        font.byte(start)?,
+        font.byte(start + 1)?,
     ]));
     if count == 0 {
         return Some((None, start + 2));
     }
-    let offset_size = usize::from(*font.get(start + 2)?);
+    let offset_size = usize::from(font.byte(start + 2)?);
     if !(1..=4).contains(&offset_size) {
         return None;
     }
@@ -112,14 +122,14 @@ fn index_item(font: &[u8], start: usize, wanted: usize) -> Option<(Option<&[u8]>
     let base = offsets + (count + 1) * offset_size - 1;
     let offset = |item: usize| -> Option<usize> {
         let at = offsets + item * offset_size;
-        let bytes = font.get(at..at + offset_size)?;
+        let bytes = font.range(at..at + offset_size)?;
         let value = bytes
             .iter()
             .fold(0usize, |value, &b| (value << 8) | usize::from(b));
         base.checked_add(value)
     };
     let item = if wanted < count {
-        font.get(offset(wanted)?..offset(wanted + 1)?)
+        font.range(offset(wanted)?..offset(wanted + 1)?)
     } else {
         None
     };
@@ -127,12 +137,12 @@ fn index_item(font: &[u8], start: usize, wanted: usize) -> Option<(Option<&[u8]>
 }
 
 /// Reads the integer operand of a one-byte Top DICT operator.
-fn top_dict_offset(dict: &[u8], operator: u8) -> Option<usize> {
+fn top_dict_offset(dict: &Reader<'_, '_>, operator: u8) -> Option<usize> {
     let mut operand: Option<i32> = None;
     let mut i = 0usize;
-    while let Some(&b) = dict.get(i) {
+    while let Some(b) = dict.byte(i) {
         i += 1;
-        let byte = |at: usize| dict.get(at).copied().map(i32::from);
+        let byte = |at: usize| dict.byte(at).map(i32::from);
         match b {
             0..=21 => {
                 if b == 12 {
@@ -147,7 +157,7 @@ fn top_dict_offset(dict: &[u8], operator: u8) -> Option<usize> {
                 i += 2;
             }
             29 => {
-                let bytes = dict.get(i..i + 4)?;
+                let bytes = dict.range(i..i + 4)?;
                 operand = Some(i32::from_be_bytes(bytes.try_into().ok()?));
                 i += 4;
             }
@@ -175,11 +185,11 @@ fn top_dict_offset(dict: &[u8], operator: u8) -> Option<usize> {
 }
 
 /// String identifier naming `glyph` (at least 1) in the charset at `offset`.
-fn charset_string(font: &[u8], offset: usize, glyph: usize) -> Option<usize> {
+fn charset_string(font: &Reader<'_, '_>, offset: usize, glyph: usize) -> Option<usize> {
     let read_u16 = |at: usize| -> Option<usize> {
         Some(usize::from(u16::from_be_bytes([
-            *font.get(at)?,
-            *font.get(at + 1)?,
+            font.byte(at)?,
+            font.byte(at + 1)?,
         ])))
     };
     match offset {
@@ -188,7 +198,7 @@ fn charset_string(font: &[u8], offset: usize, glyph: usize) -> Option<usize> {
         1 | 2 => return None,
         _ => {}
     }
-    let format = *font.get(offset)?;
+    let format = font.byte(offset)?;
     if format == 0 {
         return read_u16(offset + 1 + (glyph - 1) * 2);
     }
@@ -203,7 +213,7 @@ fn charset_string(font: &[u8], offset: usize, glyph: usize) -> Option<usize> {
     loop {
         let first = read_u16(at)?;
         let more = if count_size == 1 {
-            usize::from(*font.get(at + 2)?)
+            usize::from(font.byte(at + 2)?)
         } else {
             read_u16(at + 2)?
         };
@@ -217,7 +227,12 @@ fn charset_string(font: &[u8], offset: usize, glyph: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::reader::WorkMeter;
     use super::*;
+
+    fn read(font: &[u8]) -> Option<Vec<Box<str>>> {
+        built_in_glyphs(&Reader::new(font, &WorkMeter::new(1 << 20)))
+    }
 
     fn index(items: &[&[u8]]) -> Vec<u8> {
         let mut out = (items.len() as u16).to_be_bytes().to_vec();
@@ -268,7 +283,7 @@ mod tests {
 
     #[test]
     fn custom_encoding_is_read_through_the_charset() {
-        let glyphs = built_in_glyphs(&font()).expect("encoding");
+        let glyphs = read(&font()).expect("encoding");
         assert_eq!(&*glyphs[1], "A");
         assert_eq!(&*glyphs[2], "\u{E1}");
         assert_eq!(&*glyphs[9], "\u{416}");
@@ -279,13 +294,13 @@ mod tests {
     fn truncated_and_corrupted_fonts_do_not_panic() {
         let font = font();
         for len in 0..font.len() {
-            let _ = built_in_glyphs(&font[..len]);
+            let _ = read(&font[..len]);
         }
         for at in 0..font.len() {
             for value in [0, 1, 0x7F, 0xFF] {
                 let mut bad = font.clone();
                 bad[at] = value;
-                let _ = built_in_glyphs(&bad);
+                let _ = read(&bad);
             }
         }
     }

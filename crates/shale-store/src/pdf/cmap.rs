@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 
-use super::{encodings::push_font_char, encodings::usable_char, parse_pdf_literal_raw};
-use super::{hex_nibble, is_pdf_delimiter, is_pdf_whitespace, read_pdf_name};
+use super::encodings::{push_font_char, usable_char};
+use super::is_pdf_delimiter;
+use super::reader::Reader;
 
 /// Maximum codespace ranges kept from one CMap.
 const MAX_CODESPACE_RANGES: usize = 16;
@@ -67,15 +68,14 @@ enum Token<'a> {
 
 impl ToUnicodeMap {
     /// Parses a CMap, taking each stored mapping from `entries_left`.
-    pub(super) fn parse(bytes: &[u8], entries_left: &mut usize) -> Self {
+    pub(super) fn parse(mut reader: Reader<'_, '_>, entries_left: &mut usize) -> Self {
         let mut map = Self::default();
         let mut section = Section::None;
         let mut operands: Vec<Vec<u8>> = Vec::new();
         // Next code to map while inside the array form of a `bfrange` target.
         let mut array_codes: Option<(u32, u32)> = None;
-        let mut pos = 0usize;
 
-        while let Some(token) = next_token(bytes, &mut pos) {
+        while let Some(token) = next_token(&mut reader) {
             if *entries_left == 0 {
                 break;
             }
@@ -245,48 +245,38 @@ fn target_text(bytes: &[u8]) -> Option<Box<str>> {
         .map(Into::into)
 }
 
-fn next_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<Token<'a>> {
-    super::skip_pdf_ws_and_comments(bytes, pos);
-    let start = *pos;
-    let &b = bytes.get(start)?;
+fn next_token<'a>(reader: &mut Reader<'a, '_>) -> Option<Token<'a>> {
+    reader.skip_blank();
+    let b = reader.peek()?;
     Some(match b {
-        b'<' if bytes.get(start + 1) == Some(&b'<') => {
-            *pos += 2;
+        b'<' if reader.is_double(b'<') => {
+            reader.advance(2);
             Token::Other
         }
-        b'<' => {
-            let (raw, next) = read_code_string(bytes, start);
-            *pos = next;
-            Token::Hex(raw)
-        }
+        // One byte more than any valid operand shows that it is too long.
+        b'<' => Token::Hex(reader.read_hex(MAX_TARGET_BYTES + 1)),
         b'[' => {
-            *pos += 1;
+            reader.advance(1);
             Token::ArrayStart
         }
         b']' => {
-            *pos += 1;
+            reader.advance(1);
             Token::ArrayEnd
         }
         b'(' => {
-            *pos = parse_pdf_literal_raw(bytes, start).1;
+            reader.skip_literal();
             Token::Other
         }
         b'/' => {
-            *pos = read_pdf_name(bytes, start).1;
+            reader.read_name();
             Token::Other
         }
         _ if is_pdf_delimiter(b) => {
-            *pos += 1;
+            reader.advance(1);
             Token::Other
         }
         _ => {
-            while bytes
-                .get(*pos)
-                .is_some_and(|&b| !is_pdf_whitespace(b) && !is_pdf_delimiter(b))
-            {
-                *pos += 1;
-            }
-            let word = &bytes[start..*pos];
+            let word = reader.read_token();
             if b.is_ascii_digit() {
                 Token::Other
             } else {
@@ -296,34 +286,17 @@ fn next_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<Token<'a>> {
     })
 }
 
-/// Reads a hex string, keeping at most one byte more than any valid operand.
-fn read_code_string(bytes: &[u8], start: usize) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
-    let mut high: Option<u8> = None;
-    let mut i = start + 1;
-    while let Some(&b) = bytes.get(i) {
-        i += 1;
-        if b == b'>' {
-            break;
-        }
-        let Some(nibble) = hex_nibble(b) else {
-            continue;
-        };
-        match high.take() {
-            Some(hi) if out.len() <= MAX_TARGET_BYTES => out.push((hi << 4) | nibble),
-            Some(_) => {}
-            None => high = Some(nibble),
-        }
-    }
-    if let Some(hi) = high {
-        out.push(hi << 4);
-    }
-    (out, i)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::reader::WorkMeter;
     use super::*;
+
+    fn parse(bytes: &[u8], entries_left: &mut usize) -> ToUnicodeMap {
+        let work = WorkMeter::for_pass_over(bytes.len());
+        let map = ToUnicodeMap::parse(Reader::new(bytes, &work), entries_left);
+        assert!(!work.is_used_up());
+        map
+    }
 
     fn lookup(map: &ToUnicodeMap, code: u32) -> Option<String> {
         let mut out = String::new();
@@ -333,7 +306,7 @@ mod tests {
     #[test]
     fn parses_chars_ranges_and_target_arrays() {
         let mut left = 100;
-        let map = ToUnicodeMap::parse(
+        let map = parse(
             b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
               /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
               1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
@@ -355,7 +328,7 @@ mod tests {
 
     #[test]
     fn mixed_width_codespaces_split_codes_per_byte() {
-        let map = ToUnicodeMap::parse(
+        let map = parse(
             b"begincodespacerange <00> <80> <8140> <9FFC> endcodespacerange",
             &mut 10,
         );
@@ -368,7 +341,7 @@ mod tests {
     fn hostile_input_is_bounded_and_unusable_targets_are_rejected() {
         // A range over every code costs one entry and cannot overflow.
         let mut left = 10;
-        let map = ToUnicodeMap::parse(
+        let map = parse(
             b"beginbfrange <00000000> <FFFFFFFF> <0041> endbfrange",
             &mut left,
         );
@@ -379,17 +352,17 @@ mod tests {
         // Entry allowance, oversized targets, reversed ranges, and nested arrays.
         let mut left = 3;
         let many = "beginbfchar ".to_owned() + &"<01> <0041> ".repeat(1000);
-        ToUnicodeMap::parse(many.as_bytes(), &mut left);
+        parse(many.as_bytes(), &mut left);
         assert_eq!(left, 0);
         let long = format!("beginbfchar <01> <{}> endbfchar", "0041".repeat(500));
-        assert!(ToUnicodeMap::parse(long.as_bytes(), &mut 10).is_empty());
+        assert!(parse(long.as_bytes(), &mut 10).is_empty());
         let odd = b"beginbfrange <09> <01> <0041> <01> <02> [[[[<0041>]]]] endbfrange";
-        ToUnicodeMap::parse(odd, &mut 10);
+        parse(odd, &mut 10);
 
         // NUL, U+FFFD, private use, and lone surrogates are not text.
         for target in ["0000", "FFFD", "E001", "D800"] {
             let cmap = format!("beginbfchar <01> <{target}> endbfchar");
-            let map = ToUnicodeMap::parse(cmap.as_bytes(), &mut 10);
+            let map = parse(cmap.as_bytes(), &mut 10);
             assert_eq!(lookup(&map, 1), None, "{target}");
         }
     }

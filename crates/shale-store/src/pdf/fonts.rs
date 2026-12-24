@@ -6,14 +6,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::cmap::ToUnicodeMap;
-use super::document::{
-    Document, entry, entry_name, parse_name, parse_unsigned, read_stream_body, unescape_name,
-};
+use super::document::{Document, entry, read_stream_body, unescape_name};
 use super::encodings::{BaseEncoding, glyph_name_text, push_font_char, usable_char};
+use super::reader::{Reader, WorkMeter};
 use super::type1c;
-use super::{
-    StreamFilter, decode_pdf_string_bytes, find_subslice, inflate_prefix, parse_pdf_number,
-};
+use super::{StreamFilter, decode_pdf_string_bytes, find_subslice, inflate_prefix};
 
 /// Maximum distinct fonts decoded per document. Later ones count as undecodable.
 const MAX_FONTS: usize = 2048;
@@ -112,6 +109,7 @@ pub(super) struct FontResolver<'a> {
     fonts: Vec<Font>,
     /// Both caches are keyed by the address of the parsed value, which is
     /// unique and stable because all values borrow from the same buffers.
+    /// A font is listed under its dictionary and under the references to it.
     font_by_value: HashMap<usize, FontId>,
     map_by_resources: HashMap<usize, Rc<FontMap<'a>>>,
     cmap_entries_left: usize,
@@ -149,33 +147,47 @@ impl<'a> FontResolver<'a> {
         name: &[u8],
         inflate_budget: &mut usize,
     ) -> FontId {
-        let Some(value) = resources
+        let Some(listed) = resources
             .map(|resources| self.font_map(resources))
             .and_then(|map| map.get(unescape_name(name).as_ref()).copied())
-            .and_then(|value| self.doc.resolve(value))
         else {
             return self.unknown_font();
         };
-        let key = value.as_ptr() as usize;
-        if let Some(&id) = self.font_by_value.get(&key) {
+        // Content can select the same font a million times, so nothing but this
+        // lookup may happen each time.
+        let listed_key = listed.as_ptr() as usize;
+        if let Some(&id) = self.font_by_value.get(&listed_key) {
             return id;
         }
-        if self.fonts.len() >= MAX_FONTS {
-            return UNDECODABLE;
-        }
-        let font = self
-            .load_font(value, inflate_budget)
-            .unwrap_or(Font::Undecodable { code_len: 1 });
-        let id = FontId(self.fonts.len());
-        self.fonts.push(font);
+        let Some(value) = self.doc.resolve(listed) else {
+            let id = self.unknown_font();
+            self.font_by_value.insert(listed_key, id);
+            return id;
+        };
+        let key = value.as_ptr() as usize;
+        let id = match self.font_by_value.get(&key) {
+            Some(&id) => id,
+            None if self.fonts.len() >= MAX_FONTS => UNDECODABLE,
+            None => {
+                let font = self
+                    .load_font(value, inflate_budget)
+                    // A font that was read only in part would give wrong text.
+                    .filter(|_| !self.doc.is_out_of_work())
+                    .unwrap_or(Font::Undecodable { code_len: 1 });
+                self.fonts.push(font);
+                FontId(self.fonts.len() - 1)
+            }
+        };
         self.font_by_value.insert(key, id);
+        self.font_by_value.insert(listed_key, id);
         id
     }
 
     /// Appends the text of one string operand to `out`, up to `max_len` bytes.
     ///
     /// Undecodable codes are counted and leave a single space, so the words on
-    /// either side do not run together.
+    /// either side do not run together. A short code can stand for many characters,
+    /// so the output is paid for from `work`.
     pub(super) fn decode(
         &self,
         id: FontId,
@@ -183,6 +195,7 @@ impl<'a> FontResolver<'a> {
         out: &mut String,
         max_len: usize,
         stats: &mut DecodeStats,
+        work: &WorkMeter,
     ) -> Advance {
         let mut advance = Advance::default();
         let start = out.len();
@@ -288,6 +301,7 @@ impl<'a> FontResolver<'a> {
             }
         }
 
+        work.charge(raw.len() + (out.len() - start));
         let shown = out[start..]
             .chars()
             .filter(|ch| !ch.is_whitespace())
@@ -317,19 +331,16 @@ impl<'a> FontResolver<'a> {
 
     fn load_font(&mut self, value: &'a [u8], inflate_budget: &mut usize) -> Option<Font> {
         let dict = self.doc.dict(value);
-        let subtype = entry(&dict, b"Subtype")
-            .and_then(|value| self.doc.resolve(value))
-            .and_then(parse_name)?;
-        let encoding = entry(&dict, b"Encoding").and_then(|value| self.doc.resolve(value));
-        let encoding_name = encoding.and_then(parse_name);
+        let subtype = self.doc.name_entry(&dict, b"Subtype")?;
+        let encoding = entry(&dict, b"Encoding");
+        let encoding_name = encoding.and_then(|value| self.doc.name(value));
         let to_unicode = entry(&dict, b"ToUnicode");
 
         if subtype == b"Type0" {
             // Some producers write the name of an identity CMap here instead of a
             // stream, meaning that the codes are already Unicode.
             let codes_are_unicode = to_unicode
-                .and_then(|value| self.doc.resolve(value))
-                .and_then(parse_name)
+                .and_then(|value| self.doc.name(value))
                 .is_some_and(|name| name.starts_with(b"Identity"));
             if codes_are_unicode {
                 return Some(Font::Utf16);
@@ -366,8 +377,12 @@ impl<'a> FontResolver<'a> {
         })
     }
 
-    fn number(&self, value: &'a [u8]) -> Option<f64> {
-        parse_pdf_number(self.doc.resolve(value)?).filter(|number| number.is_finite())
+    /// Reads a character code. Larger numbers are refused, because counting up
+    /// from them could overflow.
+    fn char_code(&self, value: &'a [u8]) -> Option<u32> {
+        u32::try_from(self.doc.unsigned(value)?)
+            .ok()
+            .filter(|&code| code <= MAX_CHAR_CODE)
     }
 
     fn take_width_entries(&mut self, wanted: usize) -> usize {
@@ -378,19 +393,18 @@ impl<'a> FontResolver<'a> {
 
     fn simple_widths(&mut self, dict: &[(&'a [u8], &'a [u8])], subtype: &[u8]) -> Option<Widths> {
         let items = self.doc.array(entry(dict, b"Widths")?)?;
-        let first = self.doc.resolve(entry(dict, b"FirstChar")?)?;
-        let first = parse_char_code(first)?;
+        let first = self.char_code(entry(dict, b"FirstChar")?)?;
         // Type 3 glyphs have their own coordinate system; others use 1/1000 em.
         let scale = if subtype == b"Type3" {
             let matrix = self.doc.array(entry(dict, b"FontMatrix")?)?;
-            self.number(matrix.first()?)?
+            self.doc.number(matrix.first()?)?
         } else {
             0.001
         };
         let count = self.take_width_entries(items.len().min(256));
         let ranges = (first..)
             .zip(&items[..count])
-            .map(|(code, item)| (code, code, self.number(item).unwrap_or(0.0) * scale))
+            .map(|(code, item)| (code, code, self.doc.number(item).unwrap_or(0.0) * scale))
             .collect();
         Some(Widths {
             ranges,
@@ -403,7 +417,7 @@ impl<'a> FontResolver<'a> {
         let descendants = self.doc.array(entry(dict, b"DescendantFonts")?)?;
         let descendant = self.doc.dict(descendants.first()?);
         let default = entry(&descendant, b"DW")
-            .and_then(|value| self.number(value))
+            .and_then(|value| self.doc.number(value))
             .unwrap_or(1000.0)
             * 0.001;
         let items = entry(&descendant, b"W")
@@ -414,23 +428,23 @@ impl<'a> FontResolver<'a> {
         let mut ranges = Vec::new();
         let mut rest = items.as_slice();
         while let [first, second, tail @ ..] = rest {
-            let Some(first) = parse_char_code(first) else {
+            let Some(first) = self.char_code(first) else {
                 break;
             };
             if let Some(list) = self.doc.array(second) {
                 let count = self.take_width_entries(list.len());
-                ranges.extend(
-                    (first..)
-                        .zip(&list[..count])
-                        .map(|(code, item)| (code, code, self.number(item).unwrap_or(0.0) * 0.001)),
-                );
+                ranges.extend((first..).zip(&list[..count]).map(|(code, item)| {
+                    (code, code, self.doc.number(item).unwrap_or(0.0) * 0.001)
+                }));
                 rest = tail;
             } else if let ([width, tail @ ..], Some(last)) = (
                 tail,
-                parse_unsigned(second).and_then(|n| u32::try_from(n).ok()),
+                self.doc
+                    .unsigned(second)
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if self.take_width_entries(1) == 1 {
-                    ranges.push((first, last, self.number(width).unwrap_or(0.0) * 0.001));
+                    ranges.push((first, last, self.doc.number(width).unwrap_or(0.0) * 0.001));
                 }
                 rest = tail;
             } else {
@@ -443,11 +457,14 @@ impl<'a> FontResolver<'a> {
 
     fn load_cmap(&mut self, value: &'a [u8], inflate_budget: &mut usize) -> Option<ToUnicodeMap> {
         let record = self.doc.stream(self.doc.stream_index(value)?)?;
-        let body = read_stream_body(record, MAX_CMAP_BYTES, inflate_budget).ok()?;
-        if !self.doc.charge_work(body.len()) {
+        // Many fonts can name the same stream, and a long one can unpack to little,
+        // so the packed size is paid for as well.
+        let work = self.doc.work();
+        if !work.charge(record.body.len()) {
             return None;
         }
-        let map = ToUnicodeMap::parse(&body, &mut self.cmap_entries_left);
+        let body = read_stream_body(record, MAX_CMAP_BYTES, inflate_budget).ok()?;
+        let map = ToUnicodeMap::parse(Reader::new(&body, work), &mut self.cmap_entries_left);
         (!map.is_empty()).then_some(map)
     }
 
@@ -463,8 +480,8 @@ impl<'a> FontResolver<'a> {
             .map(|value| self.doc.dict(value))
             .unwrap_or_default();
         let named = encoding
-            .and_then(parse_name)
-            .or_else(|| entry_name(&encoding_dict, b"BaseEncoding"))
+            .and_then(|value| self.doc.name(value))
+            .or_else(|| self.doc.name_entry(&encoding_dict, b"BaseEncoding"))
             .and_then(BaseEncoding::from_name);
         let mut glyphs = match named {
             Some(base) => encoding_glyphs(base),
@@ -476,7 +493,7 @@ impl<'a> FontResolver<'a> {
             .unwrap_or_default();
         let mut code = 0usize;
         for item in differences {
-            if let Some(name) = parse_name(item) {
+            if let Some(name) = self.doc.name(item) {
                 if let Some(slot) = glyphs.get_mut(code) {
                     // An unknown name still replaces the base glyph: what is
                     // drawn is no longer the base character.
@@ -491,7 +508,7 @@ impl<'a> FontResolver<'a> {
                         .into();
                 }
                 code = code.saturating_add(1);
-            } else if let Some(next) = parse_unsigned(item) {
+            } else if let Some(next) = self.doc.unsigned(item) {
                 code = next;
             }
         }
@@ -514,6 +531,7 @@ impl<'a> FontResolver<'a> {
             StreamFilter::FlateDecode => Some(Cow::Owned(inflate_prefix(
                 record.body,
                 MAX_FONT_HEADER_BYTES,
+                self.doc.work(),
             ))),
             StreamFilter::Unsupported => None,
         }
@@ -527,7 +545,7 @@ impl<'a> FontResolver<'a> {
         let Some(descriptor) = entry(dict, b"FontDescriptor").map(|value| self.doc.dict(value))
         else {
             // One of the standard 14 fonts. All but these two use StandardEncoding.
-            let name = entry_name(dict, b"BaseFont").unwrap_or_default();
+            let name = self.doc.name_entry(dict, b"BaseFont").unwrap_or_default();
             let is_pictorial = [&b"Symbol"[..], b"ZapfDingbats"]
                 .iter()
                 .any(|pictorial| find_subslice(name, pictorial).is_some());
@@ -540,20 +558,20 @@ impl<'a> FontResolver<'a> {
 
         // TeX and Ghostscript output names no encoding and relies on the embedded
         // font program.
+        let work = self.doc.work();
         if let Some(glyphs) = self
             .font_program_header(&descriptor, b"FontFile")
-            .and_then(|header| type1_glyphs(&header))
+            .and_then(|header| type1_glyphs(Reader::new(&header, work)))
             .or_else(|| {
                 let header = self.font_program_header(&descriptor, b"FontFile3")?;
-                type1c::built_in_glyphs(&header)
+                type1c::built_in_glyphs(&Reader::new(&header, work))
             })
         {
             return glyphs;
         }
 
         let flags = entry(&descriptor, b"Flags")
-            .and_then(|value| self.doc.resolve(value))
-            .and_then(parse_unsigned)
+            .and_then(|value| self.doc.unsigned(value))
             .unwrap_or(FLAG_SYMBOLIC);
         if flags & FLAG_NONSYMBOLIC != 0 && flags & FLAG_SYMBOLIC == 0 {
             encoding_glyphs(BaseEncoding::Standard)
@@ -561,14 +579,6 @@ impl<'a> FontResolver<'a> {
             unknown()
         }
     }
-}
-
-/// Reads a character code. Larger numbers are refused, because counting up from
-/// them could overflow.
-fn parse_char_code(value: &[u8]) -> Option<u32> {
-    u32::try_from(parse_unsigned(value)?)
-        .ok()
-        .filter(|&code| code <= MAX_CHAR_CODE)
 }
 
 /// Text of a glyph that pdfTeX named after its own code, such as `/a84` for `T`.
@@ -605,27 +615,29 @@ fn encoding_glyphs(base: BaseEncoding) -> Vec<Box<str>> {
 
 /// Reads the `/Encoding` of a Type 1 font program header, which is either
 /// `StandardEncoding def` or a series of `dup <code> /<name> put`.
-fn type1_glyphs(program: &[u8]) -> Option<Vec<Box<str>>> {
-    let start = find_subslice(program, b"/Encoding")? + b"/Encoding".len();
-    let mut words = program[start..]
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|word| !word.is_empty());
-    let first = words.next()?;
-    if first == b"StandardEncoding" {
+fn type1_glyphs(mut program: Reader<'_, '_>) -> Option<Vec<Box<str>>> {
+    let start = program.find(0, b"/Encoding")? + b"/Encoding".len();
+    program.set_pos(start);
+    if next_word(&mut program)? == b"StandardEncoding" {
         return Some(encoding_glyphs(BaseEncoding::Standard));
     }
 
     let mut glyphs = vec![Box::<str>::default(); 256];
     let mut found = false;
-    while let Some(word) = words.next() {
+    while let Some(word) = next_word(&mut program) {
         match word {
             b"dup" => {
                 // The space before the name is optional: `dup 65/A put`.
-                let code_word = words.next()?;
-                let code = parse_unsigned(code_word)?;
-                let name = match code_word.iter().position(|&b| b == b'/') {
-                    Some(slash) => parse_name(&code_word[slash..])?,
-                    None => words.next().and_then(parse_name)?,
+                let code_word = next_word(&mut program)?;
+                let mut code_word = program.over(code_word);
+                let code = code_word.read_unsigned()?;
+                code_word.take_while(|b| b != b'/');
+                let name = match code_word.read_name() {
+                    Some(name) => name,
+                    None => {
+                        let word = next_word(&mut program)?;
+                        program.over(word).read_name()?
+                    }
                 };
                 if let Some(text) = glyph_name_text(name)
                     && let Some(slot) = glyphs.get_mut(code)
@@ -641,9 +653,20 @@ fn type1_glyphs(program: &[u8]) -> Option<Vec<Box<str>>> {
     found.then_some(glyphs)
 }
 
+/// Reads up to the next white space in a font program.
+fn next_word<'a>(program: &mut Reader<'a, '_>) -> Option<&'a [u8]> {
+    program.take_while(|b| b.is_ascii_whitespace());
+    let word = program.take_while(|b| !b.is_ascii_whitespace());
+    (!word.is_empty()).then_some(word)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_type1(program: &[u8]) -> Option<Vec<Box<str>>> {
+        type1_glyphs(Reader::new(program, &WorkMeter::new(1 << 20)))
+    }
 
     #[test]
     fn type1_header_encoding_is_read() {
@@ -651,14 +674,14 @@ mod tests {
             0 1 255 {1 index exch /.notdef put} for\n\
             dup 11 /ff put\ndup 65/A put\nreadonly def\n\
             dup 66 /B put currentfile eexec";
-        let glyphs = type1_glyphs(header).expect("encoding");
+        let glyphs = read_type1(header).expect("encoding");
         assert_eq!(&*glyphs[11], "\u{FB00}");
         assert_eq!(&*glyphs[65], "A");
         assert_eq!(&*glyphs[66], "", "entries after the array are not encoding");
 
-        let standard = type1_glyphs(b"/Encoding StandardEncoding def").expect("standard");
+        let standard = read_type1(b"/Encoding StandardEncoding def").expect("standard");
         assert_eq!(&*standard[0x27], "\u{2019}");
-        assert!(type1_glyphs(b"/Encoding 256 array dup").is_none());
-        assert!(type1_glyphs(b"no encoding here").is_none());
+        assert!(read_type1(b"/Encoding 256 array dup").is_none());
+        assert!(read_type1(b"no encoding here").is_none());
     }
 }

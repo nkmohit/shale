@@ -3,23 +3,23 @@
 //! stream to the resource dictionary that names its fonts.
 //!
 //! Values stay as raw byte slices and are parsed on demand. All parsing is
-//! iterative, nesting is capped, and the total number of bytes examined is
-//! limited by a per-document work allowance, so crafted files that share or
-//! overlap large dictionaries cannot cause quadratic work.
+//! iterative, nesting is capped, and every byte examined is paid for through a
+//! [`Reader`], so crafted files that share or overlap large values cannot cause
+//! quadratic work.
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::reader::{Reader, WorkMeter};
 use super::{
     InflateError, StreamDictInfo, StreamFilter, decompress_flate_bounded, find_endstream_keyword,
-    find_next_stream_keyword, find_subslice, is_pdf_delimiter, is_pdf_whitespace, read_pdf_name,
-    skip_pdf_ws_and_comments,
+    find_next_stream_keyword, is_pdf_delimiter, is_pdf_whitespace, parse_pdf_number,
 };
 
-/// Total bytes of dictionaries, arrays, and CMaps one document may make us parse.
-const MAX_PARSE_WORK_BYTES: usize = 64 * 1024 * 1024;
+/// Allowance for looking at objects, fonts, and CMaps of one document. A real
+/// document looks at each of their bytes a few times.
+pub(super) const MAX_PARSE_WORK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum indirect objects indexed per document.
 const MAX_INDEXED_OBJECTS: usize = 256 * 1024;
@@ -61,13 +61,17 @@ pub(super) struct StreamRecord<'a> {
 /// Splits a file into its streams and the object bytes around them.
 ///
 /// Returns the streams in file order and the bytes after the last one.
-pub(super) fn scan_streams(bytes: &[u8]) -> (Vec<StreamRecord<'_>>, &[u8]) {
+pub(super) fn scan_streams<'a>(
+    bytes: &'a [u8],
+    layout_work: &WorkMeter,
+) -> (Vec<StreamRecord<'a>>, &'a [u8]) {
+    let file = Reader::new(bytes, layout_work);
     let mut records = Vec::new();
     let mut pos = 0usize;
-    while let Some((kw_start, body_start)) = find_next_stream_keyword(bytes, pos) {
-        let dict = super::extract_preceding_dict(bytes, kw_start, pos).unwrap_or_default();
-        let info = super::parse_stream_dict(dict);
-        let Some((body_end, next_pos)) = find_endstream_keyword(bytes, body_start, info.length)
+    while let Some((kw_start, body_start)) = find_next_stream_keyword(&file, pos) {
+        let dict = super::extract_preceding_dict(&file, kw_start, pos).unwrap_or_default();
+        let info = super::parse_stream_dict(file.over(dict));
+        let Some((body_end, next_pos)) = find_endstream_keyword(&file, body_start, info.length)
         else {
             break;
         };
@@ -75,7 +79,7 @@ pub(super) fn scan_streams(bytes: &[u8]) -> (Vec<StreamRecord<'_>>, &[u8]) {
             dict,
             body: &bytes[body_start..body_end],
             info,
-            role: stream_role(dict, info),
+            role: stream_role(file.over(dict), info),
             gap: &bytes[pos..kw_start],
         });
         pos = next_pos;
@@ -83,13 +87,14 @@ pub(super) fn scan_streams(bytes: &[u8]) -> (Vec<StreamRecord<'_>>, &[u8]) {
     (records, &bytes[pos..])
 }
 
-fn stream_role(dict: &[u8], info: StreamDictInfo) -> StreamRole {
+fn stream_role(mut dict: Reader<'_, '_>, info: StreamDictInfo) -> StreamRole {
     if info.is_image {
         return StreamRole::NeverText;
     }
-    let mut pos = 0usize;
-    let entries = read_dict_entries(dict, &mut pos);
-    match entry_name(&entries, b"Type") {
+    let entries = read_dict_entries(&mut dict);
+    // Objects are not indexed yet, so only direct names can be read here.
+    let name = |key: &[u8]| entry(&entries, key).and_then(|value| dict.over(value).read_name());
+    match name(b"Type") {
         Some(b"ObjStm") => return StreamRole::ObjectStream,
         Some(b"XRef") => return StreamRole::CrossReference,
         Some(b"Metadata" | b"CMap") => return StreamRole::NeverText,
@@ -97,7 +102,7 @@ fn stream_role(dict: &[u8], info: StreamDictInfo) -> StreamRole {
     }
     let is_font_program = entry(&entries, b"Length1").is_some()
         || matches!(
-            entry_name(&entries, b"Subtype"),
+            name(b"Subtype"),
             Some(b"Type1C" | b"CIDFontType0C" | b"OpenType")
         );
     if is_font_program {
@@ -131,16 +136,20 @@ pub(super) struct Document<'a> {
     has_fonts: bool,
     has_unread_objects: bool,
     encrypted: bool,
-    work_left: Cell<usize>,
+    /// Pays for all parsing of objects, fonts, and CMaps.
+    work: &'a WorkMeter,
 }
 
 impl<'a> Document<'a> {
     /// Indexes all objects. `object_streams` holds the decoded body of each
     /// `ObjStm` record, or `None` where a record is not one or is unreadable.
+    /// `layout_work` pays for finding objects, and `work` for reading them.
     pub(super) fn index(
         records: &'a [StreamRecord<'a>],
         tail: &'a [u8],
         object_streams: &'a [Option<Cow<'a, [u8]>>],
+        layout_work: &WorkMeter,
+        work: &'a WorkMeter,
     ) -> Self {
         let mut doc = Self {
             records,
@@ -153,12 +162,12 @@ impl<'a> Document<'a> {
             has_fonts: false,
             has_unread_objects: false,
             encrypted: false,
-            work_left: Cell::new(MAX_PARSE_WORK_BYTES),
+            work,
         };
 
         // File order matters: an incremental update appends the newer definition.
         for (idx, record) in records.iter().enumerate() {
-            let number = doc.index_gap(record.gap);
+            let number = doc.index_gap(record.gap, layout_work);
             if let Some(number) = number {
                 doc.stream_by_object.insert(number, idx);
             }
@@ -174,7 +183,7 @@ impl<'a> Document<'a> {
                 StreamRole::MaybeText | StreamRole::NeverText => {}
             }
         }
-        doc.index_gap(tail);
+        doc.index_gap(tail, layout_work);
         doc.assign_owners();
         doc
     }
@@ -187,7 +196,7 @@ impl<'a> Document<'a> {
     ///
     /// Only when it does not is it reasonable to read strings as plain text.
     pub(super) fn defines_fonts(&self) -> bool {
-        self.has_fonts || self.has_unread_objects || self.work_left.get() == 0
+        self.has_fonts || self.has_unread_objects || self.is_out_of_work()
     }
 
     /// Whether a stream without an owner is known not to be content of a page.
@@ -211,19 +220,32 @@ impl<'a> Document<'a> {
             .is_some_and(|number| self.stream_by_object.get(&number) != Some(&stream_idx))
     }
 
-    /// Reserves `bytes` of parsing work, or returns `false` when none is left.
-    pub(super) fn charge_work(&self, bytes: usize) -> bool {
-        let left = self.work_left.get();
-        self.work_left.set(left.saturating_sub(bytes.max(1)));
-        left > 0
+    pub(super) fn work(&self) -> &'a WorkMeter {
+        self.work
     }
 
-    /// Follows references until a direct value is reached.
+    /// Whether objects may look empty because the work allowance is used up.
+    pub(super) fn is_out_of_work(&self) -> bool {
+        self.work.is_used_up()
+    }
+
+    /// Follows references until a direct value is reached, and returns the bytes
+    /// from its first character on.
+    ///
+    /// Objects start right after `obj` or at an offset that the file chooses, so
+    /// there can be any amount of white space in front of the value.
     pub(super) fn resolve(&self, mut value: &'a [u8]) -> Option<&'a [u8]> {
         for _ in 0..MAX_REFERENCE_HOPS {
-            match parse_reference(value) {
+            let mut reader = Reader::new(value, self.work);
+            reader.skip_blank();
+            let start = reader.pos();
+            let target = reader.read_reference();
+            if self.is_out_of_work() {
+                return None;
+            }
+            match target {
                 Some(number) => value = self.objects.get(&number).copied()?,
-                None => return Some(value),
+                None => return value.get(start..),
             }
         }
         None
@@ -231,33 +253,49 @@ impl<'a> Document<'a> {
 
     /// Reads the entries of a dictionary value, following a reference to it.
     pub(super) fn dict(&self, value: &'a [u8]) -> Vec<(&'a [u8], &'a [u8])> {
-        let Some(value) = self.resolve(value) else {
-            return Vec::new();
-        };
-        if !self.charge_work(1) {
-            return Vec::new();
-        }
-        let mut pos = 0usize;
-        let entries = read_dict_entries(value, &mut pos);
-        self.charge_work(pos);
-        entries
+        self.resolve(value)
+            .map(|value| read_dict_entries(&mut Reader::new(value, self.work)))
+            .unwrap_or_default()
     }
 
     /// Reads the items of an array value, following a reference to it.
     pub(super) fn array(&self, value: &'a [u8]) -> Option<Vec<&'a [u8]>> {
-        let value = self.resolve(value)?;
-        if !self.charge_work(1) {
-            return None;
-        }
-        let mut pos = 0usize;
-        let items = read_array_items(value, &mut pos);
-        self.charge_work(pos);
-        items
+        read_array_items(&mut Reader::new(self.resolve(value)?, self.work))
+    }
+
+    /// Reads a name value, following a reference to it.
+    pub(super) fn name(&self, value: &'a [u8]) -> Option<&'a [u8]> {
+        Reader::new(self.resolve(value)?, self.work).read_name()
+    }
+
+    /// Reads a non-negative integer value, following a reference to it.
+    pub(super) fn unsigned(&self, value: &'a [u8]) -> Option<usize> {
+        Reader::new(self.resolve(value)?, self.work).read_unsigned()
+    }
+
+    /// Reads a number value, following a reference to it.
+    pub(super) fn number(&self, value: &'a [u8]) -> Option<f64> {
+        let token = Reader::new(self.resolve(value)?, self.work).read_token();
+        parse_pdf_number(token).filter(|number| number.is_finite())
+    }
+
+    /// Reads the name under `key` in entries returned by [`Document::dict`].
+    pub(super) fn name_entry(
+        &self,
+        entries: &[(&'a [u8], &'a [u8])],
+        key: &[u8],
+    ) -> Option<&'a [u8]> {
+        entry(entries, key).and_then(|value| self.name(value))
+    }
+
+    /// Object number that `value` refers to, if it is a reference.
+    fn reference(&self, value: &[u8]) -> Option<u32> {
+        Reader::new(value, self.work).read_reference()
     }
 
     /// Index of the stream that `value` refers to.
     pub(super) fn stream_index(&self, value: &[u8]) -> Option<usize> {
-        self.stream_by_object.get(&parse_reference(value)?).copied()
+        self.stream_by_object.get(&self.reference(value)?).copied()
     }
 
     /// Raw stream body and filter.
@@ -275,21 +313,21 @@ impl<'a> Document<'a> {
     }
 
     /// Indexes `N G obj` definitions and trailers, returning the last object number.
-    fn index_gap(&mut self, gap: &'a [u8]) -> Option<u32> {
+    fn index_gap(&mut self, gap: &'a [u8], layout_work: &WorkMeter) -> Option<u32> {
+        let reader = Reader::new(gap, layout_work);
         let mut last = None;
         let mut cursor = 0usize;
-        while let Some(rel) = find_subslice(&gap[cursor..], b"obj") {
-            let kw_start = cursor + rel;
+        while let Some(kw_start) = reader.find(cursor, b"obj") {
             cursor = kw_start + b"obj".len();
-            if let Some(number) = object_number_before(gap, kw_start) {
+            if let Some(number) = object_number_before(&reader, kw_start) {
                 self.insert_object(number, &gap[cursor..]);
                 last = Some(number);
             }
         }
 
         cursor = 0;
-        while let Some(rel) = find_subslice(&gap[cursor..], b"trailer") {
-            cursor += rel + b"trailer".len();
+        while let Some(kw_start) = reader.find(cursor, b"trailer") {
+            cursor = kw_start + b"trailer".len();
             self.read_trailer(&gap[cursor..]);
         }
         last
@@ -307,19 +345,14 @@ impl<'a> Document<'a> {
     /// Indexes the objects packed in a decoded `ObjStm` body (PDF 1.7 §7.5.7).
     fn index_object_stream(&mut self, dict: &'a [u8], body: &'a [u8]) {
         let entries = self.dict(dict);
-        let integer = |key| {
-            entry(&entries, key)
-                .and_then(|value| self.resolve(value))
-                .and_then(parse_unsigned)
-        };
+        let integer = |key: &[u8]| entry(&entries, key).and_then(|value| self.unsigned(value));
         let (Some(count), Some(first)) = (integer(b"N"), integer(b"First")) else {
             self.has_unread_objects = true;
             return;
         };
-        let mut pos = 0usize;
+        let mut header = Reader::new(body, self.work);
         for _ in 0..count.min(MAX_INDEXED_OBJECTS) {
-            let (Some(number), Some(offset)) =
-                (read_unsigned(body, &mut pos), read_unsigned(body, &mut pos))
+            let (Some(number), Some(offset)) = (header.read_unsigned(), header.read_unsigned())
             else {
                 break;
             };
@@ -344,7 +377,7 @@ impl<'a> Document<'a> {
             pages = self
                 .objects
                 .iter()
-                .filter(|&(_, &value)| entry_name(&self.dict(value), b"Type") == Some(b"Page"))
+                .filter(|&(_, &value)| self.name_entry(&self.dict(value), b"Type") == Some(b"Page"))
                 .map(|(&number, _)| number)
                 .collect();
         }
@@ -420,7 +453,7 @@ impl<'a> Document<'a> {
             || self.objects.values().any(|&value| {
                 let entries = self.dict(value);
                 entry(&entries, b"BaseFont").is_some()
-                    || entry_name(&entries, b"Type") == Some(b"Font")
+                    || self.name_entry(&entries, b"Type") == Some(b"Font")
             });
         self.owners = owners;
         self.has_fonts = has_fonts;
@@ -428,7 +461,7 @@ impl<'a> Document<'a> {
         self.knows_page_content = !pages.is_empty()
             && !self.has_unread_objects
             && !has_missing_pages
-            && self.work_left.get() > 0;
+            && !self.is_out_of_work();
     }
 
     /// Lists the page objects of the current revision in reading order, and says
@@ -438,7 +471,7 @@ impl<'a> Document<'a> {
         let mut has_missing_pages = false;
         let mut pending = Vec::from_iter(
             self.root
-                .and_then(|root| entry(&self.dict(root), b"Pages").and_then(parse_reference)),
+                .and_then(|root| self.reference(entry(&self.dict(root), b"Pages")?)),
         );
         // Every object is visited at most once, which ends cycles and bounds the walk.
         let mut visited: HashSet<u32> = pending.iter().copied().collect();
@@ -453,15 +486,18 @@ impl<'a> Document<'a> {
                 continue;
             }
             let Some(kids) = entry(&entries, b"Kids") else {
-                if entry_name(&entries, b"Type") != Some(b"Pages") {
+                if self.name_entry(&entries, b"Type") != Some(b"Pages") {
                     pages.push(number);
                 }
                 continue;
             };
-            let kids = self.array(kids).unwrap_or_default();
+            let Some(kids) = self.array(kids) else {
+                has_missing_pages = true;
+                continue;
+            };
             has_missing_pages |= kids.len() >= MAX_CONTAINER_ITEMS;
             for kid in kids.into_iter().rev() {
-                match parse_reference(kid) {
+                match self.reference(kid) {
                     Some(kid) if visited.insert(kid) => pending.push(kid),
                     Some(_) => {}
                     None => has_missing_pages = true,
@@ -486,19 +522,13 @@ impl<'a> Document<'a> {
             };
             if let Some(idx) = self.stream_index(normal) {
                 streams.push(idx);
-            } else if let Some(state) = entry_name(&entries, b"AS") {
+            } else if let Some(state) = self.name_entry(&entries, b"AS") {
                 // One stream per state, such as a ticked and an empty box.
                 let states = self.dict(normal);
                 streams.extend(entry(&states, state).and_then(|value| self.stream_index(value)));
             }
         }
         streams
-    }
-
-    pub(super) fn is_form(&self, stream_idx: usize) -> bool {
-        self.records
-            .get(stream_idx)
-            .is_some_and(|record| entry_name(&self.dict(record.dict), b"Subtype") == Some(b"Form"))
     }
 
     /// Resources that a stream names in its own dictionary.
@@ -516,7 +546,7 @@ impl<'a> Document<'a> {
         cache: &mut HashMap<u32, Option<&'a [u8]>>,
     ) -> Option<&'a [u8]> {
         let mut visited = Vec::new();
-        let mut next = parse_reference(parent);
+        let mut next = self.reference(parent);
         let mut found = None;
         while let Some(number) = next {
             if let Some(&cached) = cache.get(&number) {
@@ -536,7 +566,7 @@ impl<'a> Document<'a> {
             if found.is_some() {
                 break;
             }
-            next = entry(&entries, b"Parent").and_then(parse_reference);
+            next = entry(&entries, b"Parent").and_then(|value| self.reference(value));
         }
         for number in visited {
             cache.insert(number, found);
@@ -570,19 +600,6 @@ pub(super) fn entry<'a>(entries: &[(&'a [u8], &'a [u8])], key: &[u8]) -> Option<
         .map(|&(_, value)| value)
 }
 
-/// Like [`entry`], for a value that is a direct name.
-pub(super) fn entry_name<'a>(entries: &[(&'a [u8], &'a [u8])], key: &[u8]) -> Option<&'a [u8]> {
-    entry(entries, key).and_then(parse_name)
-}
-
-pub(super) fn parse_name(value: &[u8]) -> Option<&[u8]> {
-    value.starts_with(b"/").then(|| read_pdf_name(value, 0).0)
-}
-
-pub(super) fn parse_unsigned(value: &[u8]) -> Option<usize> {
-    read_unsigned(value, &mut 0)
-}
-
 /// Replaces `#XX` escapes in a name (PDF 1.7 §7.3.5).
 pub(super) fn unescape_name(name: &[u8]) -> Cow<'_, [u8]> {
     if !name.contains(&b'#') {
@@ -612,53 +629,21 @@ pub(super) fn unescape_name(name: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-fn read_unsigned(bytes: &[u8], pos: &mut usize) -> Option<usize> {
-    skip_pdf_ws_and_comments(bytes, pos);
-    let start = *pos;
-    while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-        *pos += 1;
-    }
-    std::str::from_utf8(bytes.get(start..*pos)?)
-        .ok()?
-        .parse()
-        .ok()
-}
-
-/// Reads `N G R`, returning the object number and leaving `pos` after the `R`.
-fn read_reference(bytes: &[u8], pos: &mut usize) -> Option<u32> {
-    let mut i = *pos;
-    let number = u32::try_from(read_unsigned(bytes, &mut i)?).ok()?;
-    read_unsigned(bytes, &mut i)?;
-    skip_pdf_ws_and_comments(bytes, &mut i);
-    let ends_token = bytes
-        .get(i + 1)
-        .is_none_or(|&b| is_pdf_whitespace(b) || is_pdf_delimiter(b));
-    if bytes.get(i) != Some(&b'R') || !ends_token {
-        return None;
-    }
-    *pos = i + 1;
-    Some(number)
-}
-
-fn parse_reference(value: &[u8]) -> Option<u32> {
-    read_reference(value, &mut 0)
-}
-
 /// Parses the `N G ` that must precede an `obj` keyword, reading backwards.
-fn object_number_before(bytes: &[u8], kw_start: usize) -> Option<u32> {
-    fn back_over(bytes: &[u8], end: usize, max: usize, accept: fn(u8) -> bool) -> usize {
+fn object_number_before(reader: &Reader<'_, '_>, kw_start: usize) -> Option<u32> {
+    let back_over = |end: usize, max: usize, accept: fn(u8) -> bool| {
         let mut start = end;
-        while start > 0 && end - start < max && accept(bytes[start - 1]) {
+        while start > 0 && end - start < max && reader.byte(start - 1).is_some_and(accept) {
             start -= 1;
         }
         start
-    }
+    };
     let is_digit = |b: u8| b.is_ascii_digit();
 
-    let generation_end = back_over(bytes, kw_start, 16, is_pdf_whitespace);
-    let generation_start = back_over(bytes, generation_end, 5, is_digit);
-    let number_end = back_over(bytes, generation_start, 16, is_pdf_whitespace);
-    let number_start = back_over(bytes, number_end, 10, is_digit);
+    let generation_end = back_over(kw_start, 16, is_pdf_whitespace);
+    let generation_start = back_over(generation_end, 5, is_digit);
+    let number_end = back_over(generation_start, 16, is_pdf_whitespace);
+    let number_start = back_over(number_end, 10, is_digit);
     if generation_end == kw_start
         || generation_start == generation_end
         || number_end == generation_start
@@ -666,30 +651,26 @@ fn object_number_before(bytes: &[u8], kw_start: usize) -> Option<u32> {
     {
         return None;
     }
-    std::str::from_utf8(&bytes[number_start..number_end])
+    std::str::from_utf8(reader.range(number_start..number_end)?)
         .ok()?
         .parse()
         .ok()
 }
 
 /// Reads top-level dictionary entries, stopping quietly at the first malformed one.
-///
-/// `pos` ends at the last byte examined, so callers can account for the work.
-fn read_dict_entries<'a>(bytes: &'a [u8], pos: &mut usize) -> Vec<(&'a [u8], &'a [u8])> {
+fn read_dict_entries<'a>(reader: &mut Reader<'a, '_>) -> Vec<(&'a [u8], &'a [u8])> {
     let mut entries = Vec::new();
-    skip_pdf_ws_and_comments(bytes, pos);
-    if bytes.get(*pos..*pos + 2) != Some(b"<<") {
+    reader.skip_blank();
+    if !reader.is_double(b'<') {
         return entries;
     }
-    *pos += 2;
+    reader.advance(2);
     while entries.len() < MAX_CONTAINER_ITEMS {
-        skip_pdf_ws_and_comments(bytes, pos);
-        if bytes.get(*pos) != Some(&b'/') {
+        reader.skip_blank();
+        let Some(key) = reader.read_name() else {
             break;
-        }
-        let (key, after_key) = read_pdf_name(bytes, *pos);
-        *pos = after_key;
-        let Some(value) = read_value(bytes, pos) else {
+        };
+        let Some(value) = read_value(reader) else {
             break;
         };
         entries.push((key, value));
@@ -697,19 +678,19 @@ fn read_dict_entries<'a>(bytes: &'a [u8], pos: &mut usize) -> Vec<(&'a [u8], &'a
     entries
 }
 
-fn read_array_items<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<Vec<&'a [u8]>> {
-    skip_pdf_ws_and_comments(bytes, pos);
-    if bytes.get(*pos) != Some(&b'[') {
+fn read_array_items<'a>(reader: &mut Reader<'a, '_>) -> Option<Vec<&'a [u8]>> {
+    reader.skip_blank();
+    if reader.peek() != Some(b'[') {
         return None;
     }
-    *pos += 1;
+    reader.advance(1);
     let mut items = Vec::new();
     while items.len() < MAX_CONTAINER_ITEMS {
-        skip_pdf_ws_and_comments(bytes, pos);
-        if matches!(bytes.get(*pos), None | Some(b']')) {
+        reader.skip_blank();
+        if matches!(reader.peek(), None | Some(b']')) {
             break;
         }
-        let Some(item) = read_value(bytes, pos) else {
+        let Some(item) = read_value(reader) else {
             break;
         };
         items.push(item);
@@ -717,64 +698,63 @@ fn read_array_items<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<Vec<&'a [u8]
     Some(items)
 }
 
-fn read_value<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
-    skip_pdf_ws_and_comments(bytes, pos);
-    let start = *pos;
-    skip_value(bytes, pos).then(|| &bytes[start..*pos])
+fn read_value<'a>(reader: &mut Reader<'a, '_>) -> Option<&'a [u8]> {
+    reader.skip_blank();
+    let start = reader.pos();
+    skip_value(reader).then(|| reader.since(start))
 }
 
-/// Advances over one complete value. Returns `false` if it is malformed,
-/// unterminated, or nested deeper than [`MAX_VALUE_NESTING`].
-pub(super) fn skip_value(bytes: &[u8], pos: &mut usize) -> bool {
+/// Moves over one complete value. Returns `false` if it is malformed,
+/// unterminated, or nested deeper than [`MAX_VALUE_NESTING`], and also if the work
+/// allowance ends before the value does.
+pub(super) fn skip_value(reader: &mut Reader<'_, '_>) -> bool {
     // `true` marks an open dictionary, `false` an open array.
     let mut open: Vec<bool> = Vec::new();
     loop {
-        skip_pdf_ws_and_comments(bytes, pos);
-        let Some(&b) = bytes.get(*pos) else {
+        reader.skip_blank();
+        let Some(b) = reader.peek() else {
             return false;
         };
-        let is_double = bytes.get(*pos + 1) == Some(&b);
+        let is_double = matches!(b, b'<' | b'>') && reader.is_double(b);
         match b {
             b'<' if is_double => {
                 open.push(true);
-                *pos += 2;
+                reader.advance(2);
             }
             b'[' => {
                 open.push(false);
-                *pos += 1;
+                reader.advance(1);
             }
             b'>' if is_double && open.last() == Some(&true) => {
                 open.pop();
-                *pos += 2;
+                reader.advance(2);
             }
             b']' if open.last() == Some(&false) => {
                 open.pop();
-                *pos += 1;
+                reader.advance(1);
             }
-            b'/' => *pos = read_pdf_name(bytes, *pos).1,
+            b'/' => {
+                reader.read_name();
+            }
             b'(' => {
-                if !skip_literal(bytes, pos) {
+                if !reader.skip_literal() {
                     return false;
                 }
             }
-            b'<' => match bytes[*pos..].iter().position(|&b| b == b'>') {
-                Some(rel) => *pos += rel + 1,
-                None => {
-                    *pos = bytes.len();
+            b'<' => {
+                if !reader.skip_hex() {
                     return false;
                 }
-            },
+            }
             _ if is_pdf_delimiter(b) => return false,
             _ => {
-                if !b.is_ascii_digit() || read_reference(bytes, pos).is_none() {
-                    while bytes
-                        .get(*pos)
-                        .is_some_and(|&b| !is_pdf_whitespace(b) && !is_pdf_delimiter(b))
-                    {
-                        *pos += 1;
-                    }
+                if !b.is_ascii_digit() || reader.read_reference().is_none() {
+                    reader.read_token();
                 }
             }
+        }
+        if reader.is_out_of_work() {
+            return false;
         }
         if open.is_empty() {
             return true;
@@ -783,24 +763,4 @@ pub(super) fn skip_value(bytes: &[u8], pos: &mut usize) -> bool {
             return false;
         }
     }
-}
-
-fn skip_literal(bytes: &[u8], pos: &mut usize) -> bool {
-    let mut depth = 0usize;
-    while let Some(&b) = bytes.get(*pos) {
-        *pos += 1;
-        match b {
-            b'\\' => *pos += 1,
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    *pos = bytes.len();
-    false
 }

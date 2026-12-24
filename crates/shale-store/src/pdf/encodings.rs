@@ -158,8 +158,10 @@ pub(super) fn push_font_char(ch: char, out: &mut String) {
         SYMBOL_BULLET => out.push('\u{2022}'),
         WINGDINGS_SQUARE => out.push('\u{25AA}'),
         '\u{2F00}'..='\u{2FD5}' => {
-            let offset = (u32::from(ch) - 0x2F00) as usize;
-            out.push(KANGXI_IDEOGRAPHS.chars().nth(offset).unwrap_or(ch));
+            // Every ideograph in the list takes three bytes.
+            let start = (u32::from(ch) - 0x2F00) as usize * 3;
+            let ideograph = KANGXI_IDEOGRAPHS.get(start..start + 3);
+            out.push(ideograph.and_then(|s| s.chars().next()).unwrap_or(ch));
         }
         _ => out.push(ch),
     }
@@ -203,6 +205,7 @@ mod tests {
         }
         assert_eq!(MAC_ROMAN_HIGH.chars().count(), 128);
         assert_eq!(KANGXI_IDEOGRAPHS.chars().count(), 214);
+        assert!(KANGXI_IDEOGRAPHS.chars().all(|ch| ch.len_utf8() == 3));
     }
 
     #[test]
