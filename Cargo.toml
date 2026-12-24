@@ -59,7 +59,7 @@ webpki-roots = "1"
 bytes = "1"
 url = "2"
 # HTML named-entity table only; same version that gpui-kit already pulls in via html5ever
-markup5ever = "0.12"
+markup5ever = "0.40"
 axum = "0.8"
 
 # Persistence & OS secret storage
