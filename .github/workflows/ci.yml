@@ -73,7 +73,11 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        env:
+          # `-D warnings` covers rustc and Clippy only. This also fails the step on
+          # Cargo's own lints, such as `unused_dependencies`.
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Validate Linux desktop and AppStream metadata
         run: |

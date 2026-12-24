@@ -55,6 +55,10 @@ fn main() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this test writes its screenshots to a folder"
+)]
 fn run_screenshots() {
     use layout_audit::*;
 

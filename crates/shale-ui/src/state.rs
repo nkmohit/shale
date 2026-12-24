@@ -2652,6 +2652,9 @@ struct IndexedFileMatchKeys {
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
+    /// The user's home directory. `shale-app` sets it, because this crate must not read the
+    /// environment. Save dialogs start in its Downloads folder.
+    pub home_dir: Option<std::path::PathBuf>,
     pub mode: AppMode,
     pub settings_tab: SettingsTab,
     pub sidebar_collapsed: bool,
@@ -3105,6 +3108,7 @@ impl Default for ShaleUiState {
         let presets = builtin_presets();
         let active_preset_id = presets.first().map(|p| p.id);
         let mut state = Self {
+            home_dir: None,
             mode: AppMode::Chat,
             settings_tab: SettingsTab::Providers,
             sidebar_collapsed: false,

@@ -26,6 +26,8 @@ The Cargo workspace is partitioned into eight crates with explicit dependency bo
 3. **Single GPUI graph**: Workspace crates depend on `gpui-kit` (re-exporting `gpui = "=0.3.0"`) rather than `gpui` directly, ensuring one unified `gpui` crate in `Cargo.lock`.
 4. **Typed errors in libraries**: Library crates expose `thiserror` error enums; `anyhow` is restricted to binaries (`shale-app`, `shale-bench`) and tests.
 
+Clippy and `crates/shale-app/tests/workspace_boundaries.rs` enforce these rules; see [`CONTRIBUTING.md`](../CONTRIBUTING.md#architectural-invariants).
+
 ---
 
 ## CLI Interface (`shale-app/src/cli.rs`)

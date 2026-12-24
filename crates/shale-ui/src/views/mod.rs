@@ -5610,7 +5610,10 @@ impl ShaleRootView {
             return;
         };
         // Only builds a path. If the folder does not exist, the OS dialog picks its own start.
-        let directory = home_dir_from_env()
+        let directory = self
+            .state
+            .home_dir
+            .as_ref()
             .map(|home| home.join("Downloads"))
             .unwrap_or_default();
         let suggested_name = if cfg!(target_os = "macos") {
@@ -10426,19 +10429,6 @@ struct ExportClick {
     at: std::time::Instant,
     /// The text that the click left in the path field.
     text_after: String,
-}
-
-/// Returns the user's home directory from the environment, without any filesystem I/O.
-fn home_dir_from_env() -> Option<std::path::PathBuf> {
-    // On Windows, `HOME` may name the private home of an MSYS or Git shell.
-    let (first, second) = if cfg!(windows) {
-        ("USERPROFILE", "HOME")
-    } else {
-        ("HOME", "USERPROFILE")
-    };
-    std::env::var_os(first)
-        .or_else(|| std::env::var_os(second))
-        .map(std::path::PathBuf::from)
 }
 
 /// Returns the transport-specific placeholder for the MCP command/endpoint input.

@@ -22,7 +22,8 @@ authors = ["Shale Contributors"]
 rust-version = "1.100.0"
 
 [workspace.lints.cargo]
-unused_dependencies = "allow"
+# CI turns this warning into an error (`CARGO_BUILD_WARNINGS=deny`).
+unused_dependencies = "warn"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"

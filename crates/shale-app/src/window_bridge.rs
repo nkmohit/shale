@@ -59,6 +59,19 @@ const MAX_EVENTS_PER_TICK: usize = 64;
 pub(crate) const LAUNCH_CAN_RAISE_WINDOWS: bool =
     !cfg!(any(target_os = "linux", target_os = "freebsd"));
 
+/// Returns the user's home directory from the environment, without any filesystem I/O.
+fn home_dir_from_env() -> Option<PathBuf> {
+    // On Windows, `HOME` may name the private home of an MSYS or Git shell.
+    let (first, second) = if cfg!(windows) {
+        ("USERPROFILE", "HOME")
+    } else {
+        ("HOME", "USERPROFILE")
+    };
+    std::env::var_os(first)
+        .or_else(|| std::env::var_os(second))
+        .map(PathBuf::from)
+}
+
 /// Returns `false` for window-scoped [`CoreEvent`] variants that belong to a
 /// different window, avoiding unnecessary cross-window wakes and updates.
 fn should_deliver_event_to_window(
@@ -509,6 +522,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_session = Arc::clone(&session);
             let session_stop = ui_stop.clone();
 
+            win_state.home_dir = home_dir_from_env();
             win_state.multi_window_scoped = true;
             win_state.inherit_global_theme = true;
             win_state.notices_shown_by_app = true;
@@ -821,6 +835,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         notify_last_chat_skipped(&mut initial_state);
     }
     let primary_window_id = initial_state.window_id;
+    initial_state.home_dir = home_dir_from_env();
     initial_state.multi_window_scoped = true;
     initial_state.notices_shown_by_app = true;
     initial_state.perf.rss_mb = rss_bytes_to_mib(rss_atomic.load(Ordering::Relaxed));

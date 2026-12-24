@@ -9,6 +9,7 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+#[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
 fn read_repo(rel: &str) -> String {
     let path = repo_root().join(rel);
     fs::read_to_string(&path)
