@@ -409,6 +409,49 @@ fn an_address_under_sources_asks_like_any_link(cx: &mut TestAppContext) {
     assert_eq!(cx.opened_url().as_deref(), Some(address));
 }
 
+/// Enter answers when it goes down. While it is still down it must not press the link again.
+#[gpui_kit::test]
+fn holding_enter_on_an_answer_does_not_use_the_link_again(cx: &mut TestAppContext) {
+    let url = "https://docs.rs/once";
+    let window = show_source(cx, url);
+    let enter = Keystroke::parse("enter").unwrap();
+    let mut presses = 0;
+    loop {
+        press(cx, window, "tab");
+        let is_on_link = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let link = source_link(window);
+                window.find(link).focused() == Some(true)
+            })
+            .unwrap();
+        if is_on_link {
+            break;
+        }
+        presses += 1;
+        assert!(presses < 200, "the keyboard reaches the link");
+    }
+    press(cx, window, "enter");
+    VisualTestContext::from_window(window.into(), cx).simulate_event(KeyUpEvent {
+        keystroke: enter.clone(),
+    });
+    assert!(is_asking(cx, window));
+    press(cx, window, "tab tab");
+    for is_held in [false, true, true] {
+        let mut window_cx = VisualTestContext::from_window(window.into(), cx);
+        window_cx.simulate_event(KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held,
+            prefer_character_input: false,
+        });
+        assert!(!is_asking(cx, window));
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+    }
+    let mut window_cx = VisualTestContext::from_window(window.into(), cx);
+    window_cx.simulate_event(KeyUpEvent { keystroke: enter });
+    assert!(!is_asking(cx, window), "the held key asked again");
+}
+
 #[gpui_kit::test]
 fn a_source_with_another_scheme_is_refused(cx: &mut TestAppContext) {
     let window = show_source(cx, "file:///etc/passwd");
