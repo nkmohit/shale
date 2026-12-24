@@ -195,7 +195,7 @@ fn prompt_reply_keeps_the_focus_and_selection_of_the_user(cx: &mut TestAppContex
     cx.update_window(handle.into(), |_, window, cx| {
         let composer = view.read(cx).composer_input().clone();
         composer.update(cx, |s, cx| s.set_selected_range(1..3, cx));
-        let other = view.read(cx).inspector_system_prompt_input().clone();
+        let other = view.read(cx).sidebar_search_input().clone();
         other.update(cx, |s, cx| s.focus(window, cx));
         view.update(cx, |v, cx| {
             v.apply_core_event(
@@ -301,7 +301,7 @@ fn prompt_reply_waits_until_a_composition_has_ended(cx: &mut TestAppContext) {
 fn prompt_reply_arrives_when_the_focus_leaves_a_composition(cx: &mut TestAppContext) {
     let (handle, view, request_id) = compose_while_waiting(cx);
     cx.update_window(handle.into(), |_, window, cx| {
-        let other = view.read(cx).inspector_system_prompt_input().clone();
+        let other = view.read(cx).sidebar_search_input().clone();
         other.update(cx, |s, cx| s.focus(window, cx));
         view.update(cx, |v, cx| {
             v.apply_core_event(prompt_reply(request_id, "hello"), window, cx);

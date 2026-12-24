@@ -627,6 +627,12 @@ fn fold_into_single_file(path: &Path) -> StoreResult<Option<Connection>> {
 
 /// Reverts everything that [`install_new_file`] does before the exchange.
 fn undo_keep(target_db: &Path, kept: &Path) -> StoreResult<()> {
+    // A `-wal` belongs to one state of the main file. Beside a main file that another program
+    // has changed since, SQLite would replay it and undo those changes.
+    let main_unchanged = match (exists(target_db)?, exists(kept)?) {
+        (true, true) => same_contents(target_db, kept)?,
+        (target_exists, kept_exists) => target_exists == kept_exists,
+    };
     let mut kept_files = Vec::new();
     let mut unchanged = true;
     for suffix in DATA_FILE_SUFFIXES {
@@ -636,7 +642,7 @@ fn undo_keep(target_db: &Path, kept: &Path) -> StoreResult<()> {
             continue;
         }
         // The main file never leaves its place, so only a sidecar can be missing.
-        if !suffix.is_empty() && !exists(&file)? {
+        if !suffix.is_empty() && main_unchanged && !exists(&file)? {
             link_or_copy(&kept_file, &file)?;
         }
         unchanged &= exists(&file)? && same_contents(&file, &kept_file)?;

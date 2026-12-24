@@ -2959,8 +2959,9 @@ fn deleting_the_message_being_edited_holds_the_edit_and_restores_the_draft(
 
 #[gpui_kit::test]
 fn an_open_rename_box_does_not_keep_a_title_that_was_replaced(cx: &mut TestAppContext) {
-    let state = demo_showcase_state();
+    let mut state = demo_showcase_state();
     let summary = state.conversations[0].clone();
+    state.renaming_conversation_id = Some(summary.id);
     let (handle, view, _commands) = mount_window(cx, state);
     cx.update_window(handle.into(), |_, window, cx| {
         let input = view.read(cx).rename_input().clone();
