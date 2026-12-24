@@ -1325,6 +1325,16 @@ impl ShaleRootView {
         if let Some(conversation_id) = effect.reload_conversation {
             self.emit_command(AppCommand::SelectConversation { conversation_id });
         }
+        // Before the queued message below, so its turn uses these folders.
+        if let Some((conversation_id, overrides)) = effect.persist_knowledge_overrides {
+            for (folder_id, enabled) in overrides {
+                self.emit_command(AppCommand::SetConversationKnowledgeFolder {
+                    conversation_id,
+                    folder_id,
+                    enabled: Some(enabled),
+                });
+            }
+        }
         if let Some(PendingSendDispatch {
             conversation_id,
             parent_id,
@@ -1911,6 +1921,19 @@ impl ShaleRootView {
     pub(crate) fn toggle_knowledge_rag(&mut self, cx: &mut Context<Self>) {
         self.state.knowledge_rag_enabled = !self.state.knowledge_rag_enabled;
         self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Turns a knowledge folder on or off for the open conversation only.
+    pub(crate) fn set_knowledge_folder_active(
+        &mut self,
+        folder_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(command) = self.state.set_knowledge_folder_active(folder_id, enabled) {
+            self.emit_command(command);
+        }
         cx.notify();
     }
 
@@ -3731,11 +3754,26 @@ impl ShaleRootView {
             if trimmed.len() < 2 {
                 self.state.knowledge_preview_hits.clear();
             } else if filter_changed || category_changed {
-                self.emit_command(AppCommand::SearchKnowledgePreview {
-                    query: trimmed.to_owned(),
-                    folder_ids: Vec::new(),
-                    limit: 8,
-                });
+                // An empty list means the default folders, so name them only when
+                // this conversation has its own selection.
+                let has_overrides = self.state.current_knowledge_overrides().is_some();
+                let folder_ids: Vec<String> = if has_overrides {
+                    self.state
+                        .active_knowledge_folders()
+                        .map(|f| f.id.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if has_overrides && folder_ids.is_empty() {
+                    self.state.knowledge_preview_hits.clear();
+                } else {
+                    self.emit_command(AppCommand::SearchKnowledgePreview {
+                        query: trimmed.to_owned(),
+                        folder_ids,
+                        limit: 8,
+                    });
+                }
             }
         } else if trigger.category == Some(MentionCategory::File)
             && (category_changed || self.state.indexed_files.is_empty())
@@ -3812,20 +3850,17 @@ impl ShaleRootView {
             }
             MentionEntry::AttachKnowledgeFolder { folder_id, .. } => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
-                self.state.knowledge_rag_enabled = true;
-                if let Some(folder) = self
-                    .state
-                    .knowledge_folders
-                    .iter_mut()
-                    .find(|f| f.id == folder_id)
-                {
-                    folder.enabled = true;
+                self.set_knowledge_folder_active(&folder_id, true, cx);
+                // Knowledge RAG is one setting for every chat, so choosing a folder
+                // for this chat must not switch it back on.
+                if !self.state.knowledge_rag_enabled {
+                    self.state.push_notification(
+                        NotificationLevel::Warning,
+                        "Knowledge RAG Is Off",
+                        "This folder is not searched until you turn on Knowledge RAG, which applies to every chat.",
+                    );
+                    self.ensure_toast_timer(cx);
                 }
-                self.emit_command(AppCommand::ToggleKnowledgeFolder {
-                    folder_id,
-                    enabled: true,
-                });
-                cx.notify();
             }
             MentionEntry::AddLocalFolder => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
@@ -4483,6 +4518,7 @@ impl ShaleRootView {
                 model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge: false,
+                knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
             });
             self.emit_command(AppCommand::CreateConversation {
                 title: Some(title),
@@ -5867,6 +5903,7 @@ impl ShaleRootView {
         self.state.invalidate_active_path_cache();
         self.cancel_edit_and_branch(window, cx);
         self.state.highlighted_message_id = None;
+        self.state.draft_knowledge_overrides.clear();
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
     }
 
@@ -5912,6 +5949,9 @@ impl ShaleRootView {
             model_id: failed.model_id,
         });
         self.state.composer_attachments = failed.attachments;
+        if self.state.draft_knowledge_overrides.is_empty() {
+            self.state.draft_knowledge_overrides = failed.knowledge_overrides;
+        }
         self.replace_composer_text(failed.content, window, cx);
     }
 
@@ -6086,8 +6126,7 @@ impl ShaleRootView {
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
 
-        let use_knowledge = self.state.knowledge_rag_enabled
-            && self.state.knowledge_folders.iter().any(|f| f.enabled);
+        let use_knowledge = self.state.uses_knowledge();
 
         // The edit is consumed by this send, so hand the composer back to the draft it replaced.
         let editing_target = self.state.editing_message_id;
@@ -6155,6 +6194,7 @@ impl ShaleRootView {
                 model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
+                knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
             });
             self.emit_command(AppCommand::CreateConversation {
                 title,

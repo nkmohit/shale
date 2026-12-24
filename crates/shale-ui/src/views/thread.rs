@@ -1016,8 +1016,7 @@ fn render_message_row(
                     .tooltip("Regenerate response")
                     .on_click(move |_, window, cx| {
                         view_regen.update(cx, |this, cx| {
-                            let use_knowledge = this.state.knowledge_rag_enabled
-                                && this.state.knowledge_folders.iter().any(|f| f.enabled);
+                            let use_knowledge = this.state.uses_knowledge();
                             let command = AppCommand::Regenerate {
                                 conversation_id: conv_id,
                                 assistant_message_id: msg_id,
@@ -1069,8 +1068,7 @@ fn render_message_row(
                         .tooltip("Continue generating from where it stopped")
                         .on_click(move |_, window, cx| {
                             view_continue.update(cx, |this, cx| {
-                                let use_knowledge = this.state.knowledge_rag_enabled
-                                    && this.state.knowledge_folders.iter().any(|f| f.enabled);
+                                let use_knowledge = this.state.uses_knowledge();
                                 let provider_id = this
                                     .state
                                     .active_tree

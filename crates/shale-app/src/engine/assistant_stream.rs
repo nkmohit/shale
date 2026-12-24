@@ -309,8 +309,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         let knowledge_citations = if use_knowledge {
             inject_knowledge_context(
                 &state,
-                conversation_id,
-                message_id,
+                &resolved_cfg,
+                &assistant_msg,
                 &history,
                 &mut params,
                 &cancel,

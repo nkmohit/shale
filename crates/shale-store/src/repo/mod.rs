@@ -2,7 +2,7 @@
 
 mod analytics;
 mod arena;
-mod conversations;
+pub(crate) mod conversations;
 mod folders;
 mod mcp;
 mod messages;
@@ -33,7 +33,7 @@ pub(crate) use messages::{insert_message_tx, insert_message_without_spend_tx};
 pub(crate) use presets::upsert_preset_tx;
 pub(crate) use prompts::upsert_prompt_template_tx;
 pub(crate) use providers::upsert_provider_config_tx;
-pub(crate) use row_check::{ROW_CHECKS, RowCheck};
+pub(crate) use row_check::{KEYED_ROW_CHECKS, ROW_CHECKS, RowCheck};
 pub(crate) use settings::{get_setting_tx, set_setting_tx};
 
 // ---------------------------------------------------------------------------
@@ -68,7 +68,7 @@ pub(crate) fn enum_from_string<T: DeserializeOwned>(
         .map_err(|e| StoreError::corrupt(ctx, e))
 }
 
-pub(super) fn parse_id<T: FromStr<Err = uuid::Error>>(
+pub(crate) fn parse_id<T: FromStr<Err = uuid::Error>>(
     ctx: &'static str,
     s: &str,
 ) -> StoreResult<T> {

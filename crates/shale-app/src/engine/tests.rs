@@ -272,6 +272,9 @@ fn test_engine_state_with_store(
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
         cost_failure_notified: AtomicBool::new(false),
+        knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
+        unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
+        knowledge_folders_being_removed: Mutex::new(HashSet::new()),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
@@ -3123,4 +3126,40 @@ async fn live_totals_price_and_place_requests_by_their_own_date() {
         live(CostPeriod::AllTime),
         state.store.compute_cost_summary().unwrap()
     );
+}
+
+#[tokio::test]
+async fn folder_turned_off_but_not_saved_stays_out_of_retrieval_and_forks() {
+    let (state, mut rx) = test_engine_state();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = state
+        .store
+        .add_knowledge_folder("docs", dir.path())
+        .unwrap();
+    let conversation = Conversation::new("Chat");
+    let fork = Conversation::new("Fork");
+    for c in [&conversation, &fork] {
+        state.store.create_conversation(c).unwrap();
+    }
+    let selected = |id| state.selected_knowledge_folder_ids_blocking(id).unwrap();
+    assert_eq!(selected(conversation.id), std::slice::from_ref(&folder.id));
+
+    state.track_unsaved_knowledge_exclusion(conversation.id, folder.id.clone(), Some(false), false);
+    assert!(selected(conversation.id).is_empty());
+    assert_eq!(selected(fork.id), std::slice::from_ref(&folder.id));
+    state.copy_unsaved_knowledge_exclusions(conversation.id, fork.id);
+    assert!(selected(fork.id).is_empty());
+
+    // The UI is told about the exclusion, so it shows what retrieval does.
+    state.emit_knowledge_overrides_updated().await;
+    let Some(CoreEvent::ConversationKnowledgeOverridesUpdated { overrides }) = rx.recv().await
+    else {
+        panic!("expected the override snapshot");
+    };
+    assert_eq!(overrides.len(), 2);
+    assert!(overrides.iter().all(|o| !o.enabled));
+
+    // A later choice that is saved replaces the exclusion.
+    state.track_unsaved_knowledge_exclusion(conversation.id, folder.id.clone(), None, true);
+    assert_eq!(selected(conversation.id), [folder.id]);
 }

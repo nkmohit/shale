@@ -61,14 +61,15 @@ pub use diff::{
 };
 pub use error::{CoreError, CoreResult};
 pub use events::{
-    AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
-    DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
-    ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexReport, KnowledgeIndexRun,
-    KnowledgeIndexState, KnowledgePreviewHit, KnowledgeSkipReason, KnowledgeSkippedFile,
-    MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel,
-    SearchIndexStatus, SendMode, ToolRefusal, UpdateCheckStatus,
+    AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationKnowledgeOverride,
+    ConversationSummary, CoreEvent, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT,
+    DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS, DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
+    KnowledgeEmbeddingConfig, KnowledgeFolderProposal, KnowledgeFolderSummary,
+    KnowledgeIndexReport, KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit,
+    KnowledgeSkipReason, KnowledgeSkippedFile, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
+    MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, SearchIndexStatus, SendMode, ToolRefusal,
+    UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use hidden_text::{is_invisible_char, strip_invisible_chars};

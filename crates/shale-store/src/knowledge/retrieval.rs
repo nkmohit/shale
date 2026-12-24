@@ -84,6 +84,11 @@ pub(super) struct CandidateChunk {
     pub(super) is_semantic: bool,
 }
 
+/// Folder filter used when the caller names no folders: only folders enabled by
+/// default. An explicit folder list is already the caller's final selection, so
+/// it is not narrowed again; a conversation can use a folder that is off by default.
+const DEFAULT_FOLDERS_FILTER: &str = " AND kf.enabled = 1";
+
 pub(super) fn run_fts_candidates(
     conn: &rusqlite::Connection,
     fts_expr: &str,
@@ -97,15 +102,14 @@ pub(super) fn run_fts_candidates(
          FROM knowledge_chunks_fts
          JOIN knowledge_chunks kc ON kc.seq = knowledge_chunks_fts.rowid
          JOIN knowledge_folders kf ON kf.id = kc.folder_id
-         WHERE knowledge_chunks_fts MATCH ?1
-           AND kf.enabled = 1",
+         WHERE knowledge_chunks_fts MATCH ?1",
     );
 
     let mut bind_values: Vec<SqlValue> = Vec::new();
     bind_values.push(SqlValue::Text(fts_expr.to_owned()));
 
     if let Some(ids) = folder_ids {
-        sql.push_str(" AND kc.folder_id IN (");
+        sql.push_str(" AND kf.id IN (");
         for (idx, id) in ids.iter().enumerate() {
             if idx > 0 {
                 sql.push_str(", ");
@@ -116,6 +120,8 @@ pub(super) fn run_fts_candidates(
             bind_values.push(SqlValue::Text(id.clone()));
         }
         sql.push(')');
+    } else {
+        sql.push_str(DEFAULT_FOLDERS_FILTER);
     }
 
     let limit_param = bind_values.len() + 1;
@@ -222,12 +228,11 @@ pub(super) fn run_cjk_substring_candidates(
                 ({score_expr}) AS match_hits
          FROM knowledge_chunks kc
          JOIN knowledge_folders kf ON kf.id = kc.folder_id
-         WHERE kf.enabled = 1
-           AND ({where_expr})"
+         WHERE ({where_expr})"
     );
 
     if let Some(ids) = folder_ids {
-        sql.push_str(" AND kc.folder_id IN (");
+        sql.push_str(" AND kf.id IN (");
         for (idx, id) in ids.iter().enumerate() {
             if idx > 0 {
                 sql.push_str(", ");
@@ -238,6 +243,8 @@ pub(super) fn run_cjk_substring_candidates(
             bind_values.push(SqlValue::Text(id.clone()));
         }
         sql.push(')');
+    } else {
+        sql.push_str(DEFAULT_FOLDERS_FILTER);
     }
 
     let limit_param = bind_values.len() + 1;
@@ -294,12 +301,11 @@ pub(super) fn count_eligible_chunks(
     conn: &rusqlite::Connection,
     folder_ids: Option<&[String]>,
 ) -> StoreResult<i64> {
-    let mut sql = String::from(
-        "SELECT COALESCE(SUM(chunk_count), 0) FROM knowledge_folders WHERE enabled = 1",
-    );
+    let mut sql =
+        String::from("SELECT COALESCE(SUM(chunk_count), 0) FROM knowledge_folders kf WHERE 1 = 1");
     let mut bind_values: Vec<SqlValue> = Vec::new();
     if let Some(ids) = folder_ids {
-        sql.push_str(" AND id IN (");
+        sql.push_str(" AND kf.id IN (");
         for (idx, id) in ids.iter().enumerate() {
             if idx > 0 {
                 sql.push_str(", ");
@@ -310,6 +316,8 @@ pub(super) fn count_eligible_chunks(
             bind_values.push(SqlValue::Text(id.clone()));
         }
         sql.push(')');
+    } else {
+        sql.push_str(DEFAULT_FOLDERS_FILTER);
     }
     let total: i64 = conn.query_row(&sql, params_from_iter(bind_values), |r| r.get(0))?;
     Ok(total)
@@ -325,8 +333,7 @@ pub(super) fn count_eligible_semantic_chunks(
         "SELECT COUNT(*)
          FROM knowledge_chunks kc
          JOIN knowledge_folders kf ON kf.id = kc.folder_id
-         WHERE kf.enabled = 1
-           AND kc.semantic_model = ?1
+         WHERE kc.semantic_model = ?1
            AND kc.semantic_vector_blob IS NOT NULL",
     );
     let mut bind_values: Vec<SqlValue> = Vec::new();
@@ -340,7 +347,7 @@ pub(super) fn count_eligible_semantic_chunks(
         ));
     }
     if let Some(ids) = folder_ids {
-        sql.push_str(" AND kc.folder_id IN (");
+        sql.push_str(" AND kf.id IN (");
         for (idx, id) in ids.iter().enumerate() {
             if idx > 0 {
                 sql.push_str(", ");
@@ -351,6 +358,8 @@ pub(super) fn count_eligible_semantic_chunks(
             bind_values.push(SqlValue::Text(id.clone()));
         }
         sql.push(')');
+    } else {
+        sql.push_str(DEFAULT_FOLDERS_FILTER);
     }
     let total: i64 = conn.query_row(&sql, params_from_iter(bind_values), |r| r.get(0))?;
     Ok(total)
@@ -368,14 +377,13 @@ pub(super) fn scan_semantic_vector_candidates(
         "SELECT kc.seq, kc.semantic_vector_blob
          FROM knowledge_chunks kc
          JOIN knowledge_folders kf ON kf.id = kc.folder_id
-         WHERE kf.enabled = 1
-           AND kc.semantic_model = ?1
+         WHERE kc.semantic_model = ?1
            AND kc.semantic_vector_blob IS NOT NULL",
     );
     let mut bind_values: Vec<SqlValue> = Vec::new();
     bind_values.push(SqlValue::Text(model_id.to_owned()));
     if let Some(ids) = folder_ids {
-        sql.push_str(" AND kc.folder_id IN (");
+        sql.push_str(" AND kf.id IN (");
         for (idx, id) in ids.iter().enumerate() {
             if idx > 0 {
                 sql.push_str(", ");
@@ -386,6 +394,8 @@ pub(super) fn scan_semantic_vector_candidates(
             bind_values.push(SqlValue::Text(id.clone()));
         }
         sql.push(')');
+    } else {
+        sql.push_str(DEFAULT_FOLDERS_FILTER);
     }
     let limit_param = bind_values.len() + 1;
     sql.push_str(" LIMIT ?");
@@ -437,11 +447,11 @@ pub(super) fn scan_vector_candidates(
         "SELECT kc.seq, kc.vector_blob
          FROM knowledge_chunks kc
          JOIN knowledge_folders kf ON kf.id = kc.folder_id
-         WHERE kf.enabled = 1",
+         WHERE 1 = 1",
     );
     let mut bind_values: Vec<SqlValue> = Vec::new();
     if let Some(ids) = folder_ids {
-        sql.push_str(" AND kc.folder_id IN (");
+        sql.push_str(" AND kf.id IN (");
         for (idx, id) in ids.iter().enumerate() {
             if idx > 0 {
                 sql.push_str(", ");
@@ -452,6 +462,8 @@ pub(super) fn scan_vector_candidates(
             bind_values.push(SqlValue::Text(id.clone()));
         }
         sql.push(')');
+    } else {
+        sql.push_str(DEFAULT_FOLDERS_FILTER);
     }
     let limit_param = bind_values.len() + 1;
     sql.push_str(" LIMIT ?");
