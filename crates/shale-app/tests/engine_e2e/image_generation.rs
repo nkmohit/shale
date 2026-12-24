@@ -189,19 +189,22 @@ async fn generated_images_are_stored_priced_shown_in_arena_and_saved() {
     assert_eq!(read("boat.png"), first_bytes);
     assert_eq!(read("boat (2).png"), [0, 0, 0]);
 
-    // Deleting the conversation takes its image cost out again.
+    // Deleting the conversation keeps its image cost in the total: the money was spent, and
+    // deleting chats must not reset a budget (#776).
+    let spent = store.compute_cost_summary().unwrap();
+    assert!((spent.total_cost_usd - 0.125).abs() < 1e-9, "{spent:?}");
     handle
         .send(AppCommand::DeleteConversation { conversation_id })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::CostSummaryUpdated { summary, .. }
-            if (summary.total_cost_usd - 0.04).abs() < 1e-9 =>
-        {
-            Some(())
-        }
+        CoreEvent::ConversationDeleted {
+            conversation_id: deleted,
+        } if deleted == conversation_id => Some(()),
         _ => None,
     })
     .await;
+    assert!(store.load_tree(conversation_id).is_err());
+    assert_eq!(store.compute_cost_summary().unwrap(), spent);
 
     // Titles and Quick Ask never send their prompts to an image model: the only
     // requests were the two chat turns and the Arena column.
