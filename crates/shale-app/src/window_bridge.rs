@@ -8,8 +8,8 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
 use shale_app::cli::{
-    StartupNotice, adjust_event_for_secret_status, integrity_check_notification,
-    secret_store_status_event,
+    DatabaseLocationNotice, StartupNotice, adjust_event_for_secret_status,
+    integrity_check_notification, secret_store_status_event,
 };
 use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
@@ -51,6 +51,9 @@ pub(crate) struct SecondaryWindowBridgeConfig {
 pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) quick_ask: bool,
     pub(crate) startup_notices: Vec<StartupNotice>,
+    pub(crate) location_notices: Vec<DatabaseLocationNotice>,
+    /// Shown once when other users can write to the database folder.
+    pub(crate) folder_warning: Option<String>,
     pub(crate) bench_ready_file: Option<PathBuf>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
@@ -359,6 +362,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let PrimaryWindowBridgeConfig {
         quick_ask,
         startup_notices,
+        location_notices,
+        folder_warning,
         bench_ready_file,
         on_command,
         on_new_window,
@@ -385,6 +390,21 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             NotificationLevel::Warning,
             "Database Recovered",
             notice.message,
+        );
+    }
+    for notice in location_notices {
+        initial_state.push_startup_notice(
+            notice.acknowledge_id.as_deref(),
+            notice.level,
+            notice.title,
+            notice.message,
+        );
+    }
+    if let Some(message) = folder_warning {
+        initial_state.push_notification(
+            NotificationLevel::Warning,
+            "Database Folder Is Shared",
+            message,
         );
     }
 

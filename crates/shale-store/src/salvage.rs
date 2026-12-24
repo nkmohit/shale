@@ -20,8 +20,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, Row, Statement, Transaction, params, params_from_iter};
 
 use crate::db::{
-    SEED_PRESETS_FLAG, SEED_PROMPT_TEMPLATES_FLAG, SEED_PROVIDERS_FLAG, SQLITE_SIDECAR_SUFFIXES,
-    Store, reject_symlink_or_non_file, sidecar_path,
+    LOCAL_PRIVATE_TEXT_FLAG, SEED_PRESETS_FLAG, SEED_PROMPT_TEMPLATES_FLAG, SEED_PROVIDERS_FLAG,
+    SQLITE_SIDECAR_SUFFIXES, Store, reject_symlink_or_non_file, sidecar_path,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::{checkpoint_store_wal, quick_check_store};
@@ -263,6 +263,11 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
     for (table, _) in SEEDED_TABLES {
         dest.execute(&format!("DELETE FROM {table}"), [])?;
     }
+    // Set for the new database's own presets, not for the ones copied below.
+    dest.execute(
+        "DELETE FROM app_settings WHERE key = ?1",
+        [LOCAL_PRIVATE_TEXT_FLAG],
+    )?;
 
     let mut tables_without_rows = Vec::new();
     let mut messages_predate_v6 = false;

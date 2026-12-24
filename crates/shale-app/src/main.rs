@@ -11,28 +11,33 @@ extern crate gpui_kit as gpui;
 mod app_lifecycle;
 mod damaged_database_window;
 mod hotkey_router;
+mod startup_error_window;
 #[cfg(unix)]
 mod termination_signals;
 mod window_bridge;
-mod windows_console;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use shale_app::cli::{DamagedDatabaseError, OpenedStore, StartupNotice, open_store_with_recovery};
+use shale_app::cli::{
+    DatabaseLocationNotice, StartupNotice, database_location_notices, shared_folder_warning,
+};
+use shale_app::diagnostics::{self, Diagnostics};
+use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, report_startup_error};
+use shale_app::windows_console::attach_parent_console;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent,
     HotkeyRequest, HotkeyRequestSender, ShaleEngine, help_text, parse_args,
-    persisted_quick_ask_shortcut, seed_demo_data, version_text,
+    persisted_quick_ask_shortcut, version_text,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore};
 use shale_store::Store;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
-use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::{broadcast, mpsc};
 
 #[cfg(unix)]
@@ -41,11 +46,11 @@ use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path, install_quit_hooks,
 };
 use crate::hotkey_router::HotkeyWindowRouter;
+use crate::startup_error_window::WindowStartupErrorPresenter;
 use crate::window_bridge::{
     PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_hotkey_request_loop,
     spawn_primary_window_bridge, spawn_secondary_window_loop,
 };
-use crate::windows_console::attach_parent_console;
 
 fn main() -> ExitCode {
     let cli_action = match parse_args(std::env::args().skip(1)) {
@@ -71,55 +76,45 @@ fn main() -> ExitCode {
         CliAction::Run(cfg) => cfg,
     };
 
-    init_logging();
-
-    if let Err(err) = run_app(config) {
-        attach_parent_console();
-        eprintln!("shale failed to start: {err}");
-        return ExitCode::FAILURE;
-    }
-
-    ExitCode::SUCCESS
+    let diagnostics = diagnostics::init();
+    run_app(config, &diagnostics)
 }
 
-/// Sends log lines to stdout, filtered by `RUST_LOG` or at `info` by default.
-fn init_logging() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        // By default a failed write is reported with `eprintln!`, which panics
-        // when stderr is gone too. Closing the terminal that launched Shale
-        // breaks both, so any log line would then abort the clean shutdown.
-        .log_internal_errors(false)
-        .init();
-}
-
-fn run_app(config: CliConfig) -> anyhow::Result<()> {
+fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
     // Launch OS keychain availability probe off the UI/startup thread so a
     // locked keychain prompt or slow Secret Service daemon never stalls startup.
     let deferred_secrets = DeferredSecretStore::spawn_probe();
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
 
-    let db_path = config.resolved_db_path();
-    let opened = match open_store_with_recovery(&db_path, secrets) {
-        Ok(opened) => opened,
-        Err(err) => {
+    let resources =
+        match prepare_startup(&config, secrets, diagnostics, &WindowStartupErrorPresenter) {
+            Ok(resources) => resources,
+            Err(StartupFailed::Presented) => return ExitCode::FAILURE,
             // Starting without the user's history needs their consent first.
-            let damaged = err.downcast::<DamagedDatabaseError>()?;
-            return damaged_database_window::run(damaged, config, db_path, deferred_secrets);
+            Err(StartupFailed::HistoryUnreadable(history)) => {
+                return damaged_database_window::run(
+                    *history,
+                    config,
+                    deferred_secrets,
+                    diagnostics,
+                );
+            }
+        };
+    let db_path = resources.database.path.clone();
+    let app = match PreparedApp::new(&config, resources, deferred_secrets) {
+        Ok(app) => app,
+        Err(err) => {
+            report_startup_error(
+                &format!("{err:#}"),
+                &db_path,
+                diagnostics,
+                &WindowStartupErrorPresenter,
+            );
+            return ExitCode::FAILURE;
         }
     };
-    let app = PreparedApp::new(&config, db_path, opened, deferred_secrets)?;
     let shutdown = Arc::clone(&app.shutdown);
-
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            init_ui(cx);
-            app.open_windows(cx);
-        });
+    let ui_result = run_event_loop(move |cx| app.open_windows(cx));
 
     // `run` returns only on Linux and after a normal Windows quit; macOS and a
     // Windows session end call `exit()` first, so the quit hook above does the
@@ -127,7 +122,27 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     // that outlived the hook's budget, or an exit that skipped the hook.
     shutdown.shutdown_and_wait();
 
-    Ok(())
+    if ui_result.is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Runs the GPUI event loop, starting with `open_windows`.
+///
+/// A panic on the UI thread cannot be recovered, but where it unwinds this far
+/// (Linux) the engine still gets to flush active streams and checkpoint SQLite.
+/// Platform callbacks on macOS and Windows abort instead, after the panic hook
+/// has written the crash report.
+fn run_event_loop(open_windows: impl FnOnce(&mut gpui::App) + 'static) -> std::thread::Result<()> {
+    catch_unwind(AssertUnwindSafe(move || {
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                init_ui(cx);
+                open_windows(cx);
+            });
+    }))
 }
 
 /// Sets up what every window needs, including the damaged database question.
@@ -146,6 +161,8 @@ fn init_ui(cx: &mut gpui::App) {
 struct PreparedApp {
     quick_ask: bool,
     startup_notices: Vec<StartupNotice>,
+    location_notices: Vec<DatabaseLocationNotice>,
+    folder_warning: Option<String>,
     bench_ready_file: Option<PathBuf>,
     event_broadcaster: broadcast::Sender<CoreEvent>,
     primary_event_rx: mpsc::UnboundedReceiver<CoreEvent>,
@@ -169,33 +186,30 @@ impl PreparedApp {
     /// Starts the engine on the opened store. Must run on the main thread.
     fn new(
         config: &CliConfig,
-        db_path: PathBuf,
-        opened: OpenedStore,
+        resources: StartupResources,
         deferred_secrets: Arc<DeferredSecretStore>,
     ) -> anyhow::Result<Self> {
         let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
+        let StartupResources {
+            database,
+            opened,
+            runtime,
+        } = resources;
         let store = opened.store;
         let startup_notices = opened.notices;
-
-        if config.demo_seed {
-            let seeded = seed_demo_data(&store)?;
-            if seeded > 0 {
-                tracing::info!(seeded, "seeded demo conversations into local database");
-            }
-        }
+        let location_notices = database_location_notices(&store, &database);
+        let folder_warning = shared_folder_warning(&database.path);
 
         // From here on SIGTERM, SIGINT and SIGHUP drain the engine instead of
         // killing the process. A signal that arrives before the event loop starts
         // is kept and handled on its first turn. Failing to set this up is fatal,
         // since a half-installed handler would swallow the signal.
         #[cfg(unix)]
-        let termination_signal = termination_signals::watch()?;
-
-        let runtime = RuntimeBuilder::new_multi_thread()
-            .worker_threads(4)
-            .thread_name("shale-engine")
-            .enable_all()
-            .build()?;
+        let termination_signal = termination_signals::watch().map_err(|err| {
+            anyhow::anyhow!(
+                "could not prepare for a clean shutdown: {err}. Try starting Shale again"
+            )
+        })?;
 
         // The UI owns the only global hotkey daemon; the engine reaches it through
         // this channel, drained by `spawn_hotkey_request_loop`.
@@ -232,7 +246,7 @@ impl PreparedApp {
         let quick_ask = config.quick_ask;
         let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
         let integrity_store = Arc::downgrade(&store);
-        let integrity_db_path = db_path;
+        let integrity_db_path = database.path;
 
         // Defer OS global hotkey initialization and Quick Ask registration off the
         // synchronous cold-start path (following `DeferredSecretStore::spawn_probe()`):
@@ -260,6 +274,8 @@ impl PreparedApp {
         Ok(Self {
             quick_ask,
             startup_notices,
+            location_notices,
+            folder_warning,
             bench_ready_file,
             event_broadcaster,
             primary_event_rx,
@@ -318,6 +334,8 @@ impl PreparedApp {
             PrimaryWindowBridgeConfig {
                 quick_ask: self.quick_ask,
                 startup_notices: self.startup_notices,
+                location_notices: self.location_notices,
+                folder_warning: self.folder_warning,
                 bench_ready_file: self.bench_ready_file,
                 on_command: self.on_command,
                 on_new_window: self.on_new_window,

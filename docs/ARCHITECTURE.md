@@ -33,13 +33,49 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 
 | Flag | Syntax | Behavior |
 | --- | --- | --- |
-| Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` via `default_db_path()`. |
+| Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` on most systems via `default_db_path()` (see [Database Location](#database-location)). |
 | Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window. |
 | Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
 
-On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To capture logs from a release build, redirect stderr, for example `shale.exe 2> shale.log`. Debug builds keep the console.
+### Diagnostics and Fatal Startup Errors (`shale-app/src/diagnostics/`, `shale-app/src/startup.rs`)
+
+Launches from Finder, the Start menu, or a `.desktop` file have no visible terminal output, so Shale also writes to `<data_local_dir>/shale/logs/` (`%LOCALAPPDATA%` on Windows). If that folder is not writable it uses `<cache_dir>/shale/logs/`, and `SHALE_LOG_DIR` overrides both.
+
+- `shale.log` receives `INFO` and above from Shale's own crates and rotates at 2 MiB (two older files are kept). The console log goes to stdout instead: it covers every crate, follows `RUST_LOG` (default `info`), and is not redacted. `RUST_LOG` does not affect the file.
+- `crash-<UTC time>-<pid>-<n>.log` is written for each panic (at most 5 per process and 10 in total) with the thread, source location, and backtrace.
+- Text fields are withheld unless `diagnostics/log_file.rs` lists them, errors are reduced to their leading description, and panic messages formatted at runtime are dropped, because any of these can quote conversation text or a credential.
+
+All build profiles use `panic = "unwind"`. A panic in an engine task ends only that task: the engine shows a notification naming the crash report, an interrupted response keeps its text and ends with `CoreEvent::StreamError`, and `Store` rolls back an open transaction. A panic on the UI thread still ends the app, after the crash report is written.
+
+When the database, demo data, or Tokio runtime cannot be set up, `prepare_startup` writes the error to stderr and `shale.log` and passes it to a `StartupErrorPresenter`, which opens a small window with an **Open data folder** button. The process then exits with status 1.
+
+On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To read the logs of a release build, open `shale.log` in the folder described above. Debug builds keep the console.
+
+### Database Location
+
+| Platform | Default path |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\shale\shale.db` |
+| Windows, roaming, mandatory or temporary profile | `%APPDATA%\shale\shale.db` |
+| macOS | `~/Library/Application Support/shale/shale.db` |
+| Linux | `$XDG_DATA_HOME/shale/shale.db`, or `~/.local/share/shale/shale.db` |
+
+Windows can delete `%LOCALAPPDATA%` at sign-out when the profile is roaming, mandatory or temporary, so the only copy of the history must not be there. `shale-store/src/profile.rs` asks Windows for the profile type (`GetProfileType`) at every start. If the type changes, the database moves to the default for the new type.
+
+**Moving an existing database.** Earlier Windows builds always used `%APPDATA%\shale\shale.db`. On startup without `--db`, `shale-store/src/relocate.rs` looks at the default location and at the other one:
+
+- **Only the other one has a database:** Shale checkpoints it, closes it, and renames it to the default location. If it is on another volume or a network share, Shale copies it, compares the copy, and keeps the original as `shale.db.before-move`. That file is never updated and can be deleted by hand. If a computer later has no database at all, Shale copies this file back and says so.
+- **Both have one:** Shale uses the default location, leaves the other untouched, and shows a notice with its path at every start until the notice is dismissed. If the one at the default location has no chats, Shale renames it to `shale.db.set-aside.<id>` and moves the other one in.
+- **The other location cannot be read,** for example because a server is offline: Shale opens a default database that has chats, and shows a notice if it has never been able to check the other location. If there are no chats at the default location, Shale does not start and does not create a database. It explains the problem and offers to try again.
+- **The move fails,** for example because an older Shale has the file open: Shale uses the database where it is and tries again at the next launch.
+
+Shale never deletes a database in this process. A lock on `shale.db.move-lock` makes a second start wait until the first has opened the database.
+
+**Going back to an older version.** Versions that only know `%APPDATA%` would open a new, empty database there. Start them with the current file instead: `shale.exe --db "%LOCALAPPDATA%\shale\shale.db"`. This works only if the newer version has not upgraded the database schema, because older versions refuse a newer schema. Make a copy of the file before you update if you may want to go back. Chats that an older version wrote to `%APPDATA%` stay in that file. After the next update Shale shows its path, and `--db` with that path opens it.
+
+SQLite's WAL mode is unsafe on network filesystems, so Shale warns when the database is on a UNC path. Mapped network drives are not detected.
 
 ---
 
@@ -149,7 +185,7 @@ All user data—conversations, full branch histories, folders, presets, provider
 
 When `Store::open` finds on-disk corruption at startup (`crates/shale-app/src/recovery.rs`, `crates/shale-store/src/salvage.rs`), Shale keeps as much data as it can and never deletes the damaged files:
 
-- `Store::open` does not checkpoint until it has succeeded, so a failed open neither writes WAL frames into the damaged file nor deletes the `-wal`.
+- `Store::open` does not checkpoint until it has succeeded, so a failed open neither writes WAL frames into the damaged file nor deletes the `-wal`. The one-time move of the default Windows database is an exception: it folds the `-wal` into the file before anything can notice damage.
 - `salvage_database` works on a copy. It reads every table in rowid order without indexes, so a damaged index loses nothing. A rowid out of order does not end the scan, because one damaged rowid makes all later rows look that way. After damage it reads from the other end, tries the remaining rowids in halves with a limit on failed tries, and looks up every rowid that the indexes or the search table still name (`crates/shale-store/src/salvage/reader.rs`). A damaged table page therefore loses only its own rows. Rows on intact pages that can no longer be reached because a page above them is damaged are lost too. I/O errors and lack of memory stop the recovery. Rows that no longer decode are left out.
 - The report counts missing conversations and messages. The expected number comes from the unique index and from the message count that each conversation stores, which also finds rows that SQLite skipped without an error. If neither is complete, the report says that more may be missing.
 - A database with a newer schema version is not recovered, because this version would drop what it does not know. After copying, the recovery repairs references and rebuilds sidebar summaries and both FTS5 indexes. A damaged knowledge index is cleared, and its folders stay registered for re-indexing.

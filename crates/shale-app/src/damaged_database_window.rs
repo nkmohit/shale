@@ -1,8 +1,9 @@
 //! Window that asks what to do when not all of the chat history of a damaged
-//! database could be recovered, and continues into the normal application if the user agrees.
+//! database could be recovered, and continues into the normal application if the
+//! user agrees.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,20 +12,28 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, WindowBounds, WindowOptions, px, size,
 };
 use shale_app::CliConfig;
-use shale_app::cli::{DamagedDatabaseError, open_store_accepting_history_loss};
+use shale_app::cli::DamagedDatabaseError;
+use shale_app::diagnostics::Diagnostics;
+use shale_app::startup::{
+    UnreadableHistory, prepare_startup_without_history, report_startup_error,
+};
 use shale_core::SecretStore;
+use shale_store::PreparedDatabase;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{DamagedDatabaseAction, DamagedDatabaseView, DamagedHistory};
 
 use crate::app_lifecycle::ShutdownCoordinator;
+use crate::startup_error_window::{WindowStartupErrorPresenter, display_available};
 use crate::window_bridge::with_app_id;
-use crate::{PreparedApp, init_ui};
+use crate::{PreparedApp, run_event_loop};
 
 /// Everything needed to start the application after the user agreed.
 struct PendingStart {
     config: CliConfig,
-    db_path: PathBuf,
+    /// Released when this window closes, after the database is open.
+    prepared: Arc<PreparedDatabase>,
     deferred_secrets: Arc<DeferredSecretStore>,
+    diagnostics: Diagnostics,
     /// Set once the application runs, so that `run` can wait for its shutdown.
     shutdown: Rc<RefCell<Option<Arc<ShutdownCoordinator>>>>,
 }
@@ -32,33 +41,43 @@ struct PendingStart {
 /// Asks the user and runs the application. Quitting instead ends the process with
 /// a failure status, because the requested database was not opened.
 pub(crate) fn run(
-    damaged: DamagedDatabaseError,
+    history: UnreadableHistory,
     config: CliConfig,
-    db_path: PathBuf,
     deferred_secrets: Arc<DeferredSecretStore>,
-) -> anyhow::Result<()> {
+    diagnostics: &Diagnostics,
+) -> ExitCode {
+    let UnreadableHistory { damaged, prepared } = history;
+    let message = damaged.to_string();
     if !display_available() {
-        return Err(damaged.into());
+        report_startup_error(
+            &message,
+            &damaged.path,
+            diagnostics,
+            &WindowStartupErrorPresenter,
+        );
+        return ExitCode::FAILURE;
     }
+    diagnostics.record_startup_error(&message);
     let shutdown = Rc::new(RefCell::new(None));
     let pending = Rc::new(PendingStart {
         config,
-        db_path,
+        prepared: Arc::new(prepared),
         deferred_secrets,
+        diagnostics: diagnostics.clone(),
         shutdown: Rc::clone(&shutdown),
     });
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            init_ui(cx);
-            open_question_window(&damaged, pending, cx);
-            cx.activate(true);
-        });
+    let ui_result = run_event_loop(move |cx| {
+        open_question_window(&damaged, pending, cx);
+        cx.activate(true);
+    });
     let started = shutdown.borrow_mut().take();
     if let Some(shutdown) = started {
         shutdown.shutdown_and_wait();
     }
-    Ok(())
+    if ui_result.is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 pub(crate) fn window_options(cx: &App) -> WindowOptions {
@@ -119,25 +138,26 @@ fn start_without_history(
     question_window: AnyWindowHandle,
     cx: &mut App,
 ) {
-    let db_path = pending.db_path.clone();
+    let config = pending.config.clone();
+    let prepared = Arc::clone(&pending.prepared);
     let secrets: Arc<dyn SecretStore> = Arc::clone(&pending.deferred_secrets) as _;
-    let open_store = cx
+    let resources = cx
         .background_executor()
-        .spawn(async move { open_store_accepting_history_loss(&db_path, secrets) });
+        .spawn(async move { prepare_startup_without_history(&config, &prepared, secrets) });
     cx.spawn(async move |cx| {
-        let started = open_store.await.and_then(|opened| {
+        let started = resources.await.and_then(|resources| {
             PreparedApp::new(
                 &pending.config,
-                pending.db_path.clone(),
-                opened,
+                resources,
                 Arc::clone(&pending.deferred_secrets),
             )
         });
         let app = match started {
             Ok(app) => app,
             Err(err) => {
-                tracing::error!(error = %err, "could not start with a new database");
-                view.update(cx, |view, cx| view.show_failure(err.to_string(), cx));
+                let message = format!("{err:#}");
+                pending.diagnostics.record_startup_error(&message);
+                view.update(cx, |view, cx| view.show_failure(message, cx));
                 return;
             }
         };
@@ -158,16 +178,4 @@ fn start_without_history(
 /// Exits immediately. Nothing needs cleanup: no store or engine is running.
 fn exit_with_failure() -> ! {
     std::process::exit(1)
-}
-
-/// Without a display server GPUI runs headless on Linux, where the question would
-/// be invisible and the process would wait forever.
-fn display_available() -> bool {
-    if cfg!(target_os = "linux") {
-        ["WAYLAND_DISPLAY", "DISPLAY"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-    } else {
-        true
-    }
 }

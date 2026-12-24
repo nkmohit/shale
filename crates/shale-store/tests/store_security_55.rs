@@ -90,8 +90,7 @@ fn store_open_enforces_unix_0700_dir_and_0600_db_and_sidecars() {
         }
     }
 
-    // Widen permissions to simulate an older installation, then reopen and verify tightening.
-    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Widen file permissions to simulate an older installation, then reopen and verify tightening.
     std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let mut wal_os = db_path.as_os_str().to_os_string();
     wal_os.push("-wal");
@@ -100,14 +99,6 @@ fn store_open_enforces_unix_0700_dir_and_0600_db_and_sidecars() {
     std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
     let _reopened = Store::open(&db_path, secrets).unwrap();
-    assert_eq!(
-        std::fs::symlink_metadata(&data_dir)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
     assert_eq!(
         std::fs::symlink_metadata(&db_path)
             .unwrap()
@@ -126,6 +117,103 @@ fn store_open_enforces_unix_0700_dir_and_0600_db_and_sidecars() {
             0o600
         );
     }
+}
+
+/// Permission bits of `path`, including setuid, setgid and sticky.
+#[cfg(unix)]
+fn unix_mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+#[cfg(unix)]
+#[test]
+fn store_open_keeps_mode_of_existing_custom_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    // An ordinary directory such as $HOME, and a setgid group-shared one.
+    for (name, requested_mode) in [("project", 0o755), ("team", 0o2775)] {
+        let custom_dir = tmp.path().join(name);
+        std::fs::create_dir(&custom_dir).unwrap();
+        std::fs::set_permissions(&custom_dir, std::fs::Permissions::from_mode(requested_mode))
+            .unwrap();
+        // Read the mode back: the OS may drop setgid when the test user is not
+        // a member of the directory's group.
+        let mode_before = unix_mode(&custom_dir);
+        assert_eq!(mode_before & 0o777, requested_mode & 0o777);
+
+        let db_path = custom_dir.join("work.db");
+        // Open twice so both a new and an existing database are covered.
+        for _ in 0..2 {
+            let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+            store
+                .create_conversation(&Conversation::new("Custom directory"))
+                .unwrap();
+
+            assert_eq!(unix_mode(&custom_dir), mode_before, "{name} mode changed");
+            for file in ["work.db", "work.db-wal", "work.db-shm"] {
+                assert_eq!(unix_mode(&custom_dir.join(file)), 0o600, "{name}/{file}");
+            }
+        }
+    }
+}
+
+/// The default location comes from `HOME` / `XDG_DATA_HOME`. Changing those in
+/// this process would race with other tests, so the test runs itself again in a
+/// child process whose home is a temporary directory.
+#[cfg(unix)]
+#[test]
+fn store_open_tightens_existing_default_data_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD_HOME_ENV: &str = "SHALE_TEST_DEFAULT_DATA_DIR_HOME";
+
+    let Some(home) = std::env::var_os(CHILD_HOME_ENV) else {
+        let tmp = tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store_open_tightens_existing_default_data_directory",
+                "--nocapture",
+            ])
+            .env(CHILD_HOME_ENV, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Proves that the child ran the checks below instead of matching no test.
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child did not run the test"
+        );
+        return;
+    };
+
+    let db_path = shale_store::db::default_db_path().unwrap();
+    // Never touch a real profile if the platform ignores the variables above.
+    assert!(
+        db_path.starts_with(&home),
+        "default path is outside the temporary home"
+    );
+    let data_dir = db_path.parent().unwrap();
+    std::fs::create_dir_all(data_dir).unwrap();
+    std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+    assert_eq!(unix_mode(data_dir), 0o700);
+    assert_eq!(unix_mode(&db_path), 0o600);
 }
 
 #[cfg(unix)]

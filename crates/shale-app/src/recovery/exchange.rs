@@ -203,10 +203,9 @@ impl Exchange {
     fn move_files(&self, report: &str) -> io::Result<()> {
         write_new_synced_file(&self.report_path(), report.as_bytes())?;
         for suffix in &self.suffixes {
-            rename_without_replacing(
-                &append_path_suffix(&self.db_path, suffix),
-                &self.kept_file(suffix),
-            )?;
+            let damaged = append_path_suffix(&self.db_path, suffix);
+            restrict_to_owner(&damaged);
+            rename_without_replacing(&damaged, &self.kept_file(suffix))?;
         }
         // The damaged files must have their new names on disk before their old
         // name is used again.
@@ -523,9 +522,36 @@ pub(super) fn is_present(path: &Path) -> io::Result<bool> {
             io::ErrorKind::InvalidInput,
             format!("`{}` is not a regular file", path.display()),
         )),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         Err(err) => Err(err),
     }
+}
+
+/// Makes a damaged database file readable only by the user before it is set
+/// aside, because `Store::open` never sees it again. A failure is only logged:
+/// it must not stop the recovery.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "could not make the damaged database file readable only by its owner"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Renames a file, but fails if `to` exists. The startup lock keeps other Shale
