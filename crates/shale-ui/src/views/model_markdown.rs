@@ -31,6 +31,10 @@ use crate::theme::text_tooltip;
 /// Longest destination shown in a tooltip, a title or the refusal, in characters.
 const MAX_SHORT_URL_CHARS: usize = 300;
 
+/// Longest host name or mail address in the title of the question, in characters. A longer one would
+/// push the address out of view in a small window with large text.
+const MAX_TITLE_TARGET_CHARS: usize = 40;
+
 /// Longest address that the question shows in full, in characters. Laying out text takes time on
 /// the UI thread, and common servers and browsers reject longer addresses anyway.
 const MAX_ASKED_URL_CHARS: usize = 8_192;
@@ -213,19 +217,34 @@ fn has_user_info(url: &Url) -> bool {
 }
 
 impl LinkQuestion {
+    /// Names the target. A long one is cut at its start, because the end of a host name tells who
+    /// owns it. The address below the title always shows the whole host.
     fn title(&self) -> String {
-        format!("Open a link to {}?", self.target)
+        let length = self.target.chars().count();
+        if length <= MAX_TITLE_TARGET_CHARS {
+            return format!("Open a link to {}?", self.target);
+        }
+        let end: String = self
+            .target
+            .chars()
+            .skip(length - MAX_TITLE_TARGET_CHARS)
+            .collect();
+        format!("Open a link to …{end}?")
     }
 
-    /// The line above the address.
+    fn is_address_cut(&self) -> bool {
+        self.url.as_str().chars().nth(MAX_ASKED_URL_CHARS).is_some()
+    }
+
+    /// The line next to the address: above it if it is cut, else below it.
     fn introduction(&self) -> String {
-        if self.url.as_str().chars().nth(MAX_ASKED_URL_CHARS).is_some() {
+        if self.is_address_cut() {
             format!(
                 "Check that this is where you want to go. The address is too long to show in \
                  full. These are only its first {MAX_ASKED_URL_CHARS} characters:"
             )
         } else {
-            "Check that this is where you want to go. The full address is:".to_owned()
+            "This is the full address. Check that it is where you want to go.".to_owned()
         }
     }
 
@@ -332,19 +351,23 @@ fn ask(question: LinkQuestion, window: &mut Window, cx: &mut App) {
                 if event.click_count > 1 && event.position.y >= TITLE_BAR_HEIGHT {
                     cx.stop_propagation();
                 }
-            })
-            .child(Label::new(question.introduction()))
-            .child(
-                v_flex()
-                    .id("link-address")
-                    .test_support()
-                    .w_full()
-                    .p_2()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().muted)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .child(Label::new(question.address())),
-            );
+            });
+        let introduction = Label::new(question.introduction());
+        let address = v_flex()
+            .id("link-address")
+            .test_support()
+            .w_full()
+            .p_2()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().muted)
+            .font_family(cx.theme().mono_font_family.clone())
+            .child(Label::new(question.address()));
+        // The address comes first, so that it is in view in a small window with large text.
+        body = if question.is_address_cut() {
+            body.child(introduction).child(address)
+        } else {
+            body.child(address).child(introduction)
+        };
         if let Some(note) = question.note() {
             body = body.child(Label::new(note));
         }
@@ -487,6 +510,16 @@ mod tests {
     }
 
     #[test]
+    fn the_title_keeps_the_end_of_a_long_host() {
+        let host = format!("{}evil.example", "github.com.".repeat(8));
+        let question = question(&format!("https://{host}/"), &HashSet::new());
+        let title = question.title();
+        assert!(title.starts_with("Open a link to …"), "{title}");
+        assert!(title.ends_with(".evil.example?"), "{title}");
+        assert!(question.address().contains(&host));
+    }
+
+    #[test]
     fn an_approval_covers_exactly_its_origin() {
         let approved = approve("https://evil.example/login");
         for url in [
@@ -582,7 +615,7 @@ mod tests {
             let question = question(&url, &HashSet::new());
             let introduction = question.introduction();
             assert_eq!(question.address() == url, is_full);
-            assert_eq!(introduction.contains("The full address is"), is_full);
+            assert_eq!(introduction.contains("This is the full address"), is_full);
             assert_eq!(introduction.contains("only its first 8192"), !is_full);
         }
     }
@@ -642,12 +675,14 @@ mod tests {
         // The error window opens the folder with the user's own data, which is not an address.
         const ERROR_WINDOW: &str = "shale-app/src/startup_error_window.rs";
         // GPUI and gpui-kit functions that hand something to the system.
-        const OPENERS: [&str; 5] = [
+        const OPENERS: [&str; 7] = [
             "open_url",
             "open_with_system",
             ".href(",
             ".link(",
+            ".link_with_",
             "PopupMenuItem::link",
+            "reveal_path",
         ];
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut has_seen_this_file = false;
