@@ -125,7 +125,7 @@ const MAX_FAILURE_TEXT_BYTES: usize = 300;
 fn health_for_error(err: &McpError) -> CallHealth {
     match err {
         // The server answered; it just rejected the request.
-        McpError::Rpc { .. } => CallHealth::Healthy,
+        McpError::Rpc { .. } | McpError::UrlElicitationRequired { .. } => CallHealth::Healthy,
         _ => CallHealth::of_error(err),
     }
 }
@@ -1533,5 +1533,23 @@ impl McpManager {
             .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
         guard.armed = false;
         Ok(finished)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_to_visit_is_an_answer_of_a_healthy_server() {
+        let page = McpError::UrlElicitationRequired {
+            message: "Sign in first".to_owned(),
+            data: None,
+        };
+        assert!(matches!(health_for_error(&page), CallHealth::Healthy));
+        assert!(matches!(
+            health_for_error(&McpError::Timeout(Duration::from_secs(1))),
+            CallHealth::TransientFailure(_)
+        ));
     }
 }
