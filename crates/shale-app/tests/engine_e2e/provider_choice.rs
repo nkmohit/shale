@@ -642,6 +642,108 @@ async fn a_turn_on_an_edited_local_address_keeps_the_chat_local() {
     server.shutdown().await;
 }
 
+/// "Continue" on a local address marks the chat as local too, and leaves its model as it is.
+#[tokio::test]
+async fn a_reply_continued_on_a_local_address_keeps_the_chat_local() {
+    use shale_core::EndpointClass;
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let server = spawn_mock_server(MockServerConfig::ephemeral(400.0, 1, 4))
+        .await
+        .expect("spawn mock server");
+    let (hosted, local_url) = card_with_two_addresses(&server);
+    let local = ProviderConfig {
+        base_url: local_url,
+        ..hosted.clone()
+    };
+    store.upsert_provider_config(&local).unwrap();
+    let binding = shale_core::ModelBinding {
+        provider_id: Some(hosted.id),
+        provider: KIND,
+        model_id: "another-model".into(),
+        endpoint: Some(EndpointClass::Hosted),
+        scanned_url: None,
+        chosen_by_user: false,
+    };
+    let mut conversation = Conversation::new("Mine");
+    conversation.model_binding = Some(binding.clone());
+    conversation.model_params = Some(ModelParams::default());
+    let conversation_id = conversation.id;
+    let mut tree = shale_core::ConversationTree::new(conversation);
+    let user_id = tree
+        .insert_message(Message::user(conversation_id, None, "hello"))
+        .unwrap();
+    let assistant_id = tree
+        .insert_message(Message::assistant(
+            conversation_id,
+            Some(user_id),
+            KIND,
+            "mock-model",
+            "Half a sen",
+            MessageStatus::EndedEarly(shale_core::StopReason::OutputLimit),
+        ))
+        .unwrap();
+    store.save_tree(&tree).unwrap();
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::ContinueReply {
+            conversation_id,
+            assistant_message_id: assistant_id,
+            provider_id: Some(local.id),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let mut reported = None;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationUpdated { conversation } => {
+            reported = conversation.model_binding;
+            None
+        }
+        CoreEvent::StreamFinished { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    let marked = shale_core::ModelBinding {
+        endpoint: Some(EndpointClass::Local),
+        ..binding
+    };
+    assert_eq!(reported, Some(marked.clone()));
+    let stored = store.get_conversation(conversation_id).unwrap();
+    assert_eq!(stored.model_binding, Some(marked));
+    assert_eq!(server.requests_served(), 1);
+
+    save_card(&handle, &mut rx, &hosted).await;
+    let (_, send, _) = all_requests(
+        conversation_id,
+        user_id,
+        assistant_id,
+        Some(hosted.id),
+        false,
+    )
+    .remove(0);
+    handle.send(send).unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, message, .. } if title == "Choose a Provider" => {
+            assert!(message.contains("This chat ran on this computer"));
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(server.requests_served(), 1);
+    handle.shutdown();
+    server.shutdown().await;
+}
+
 /// The automatic title goes to the address that answered, also if the card was edited while the
 /// answer was still streaming.
 #[tokio::test]
