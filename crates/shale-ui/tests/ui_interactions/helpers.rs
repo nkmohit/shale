@@ -152,10 +152,11 @@ pub(super) fn scroll_settings_until_visible(
         let snap = window.find(elem_id.clone());
         let pane = window.find("settings-content-pane").bounds();
         // An element cut off at the edge counts as visible, but a click goes to its center.
-        if snap.visible() && pane.contains(&snap.bounds().center()) {
+        let center = snap.bounds().center();
+        if snap.visible() && pane.contains(&center) {
             return;
         }
-        let dy = if snap.bounds().bottom() > pane.bottom() {
+        let dy = if center.y >= pane.bottom() {
             px(-180.)
         } else {
             px(180.)

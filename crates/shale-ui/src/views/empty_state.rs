@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 
 use crate::state::{AppMode, SettingsTab, short_preset_label};
-use crate::theme::{ShalePalette, platform_shortcut, shale_strata_mark, text_tooltip};
+use crate::theme::{ShalePalette, UiFontScale, platform_shortcut, shale_strata_mark, text_tooltip};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
@@ -28,6 +28,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let ui = UiFontScale::from_app(cx);
         let ollama_detected = self.state.local_ollama_detected;
         let online_local_count = self
             .state
@@ -137,9 +138,9 @@ impl ShaleRootView {
                                 .id(gpui_kit::SharedString::from(format!("{id}-desc")))
                                 .test_support()
                                 .a11y_static_text(desc.clone())
-                                .text_size(px(12.))
+                                .text_size(ui.px(12.))
                                 .text_color(p.muted_foreground)
-                                .line_height(px(16.))
+                                .line_height(ui.px(16.))
                                 .child(desc),
                         ),
                 )
@@ -268,7 +269,9 @@ impl ShaleRootView {
                 .into_any_element()
         };
 
+        let (composer, floating) = self.render_composer(window, cx);
         v_flex()
+            .on_children_prepainted(self.fit_composer_to_column())
             .id("shale-empty-state")
             .role(AccessRole::Region)
             .test_support()
@@ -337,7 +340,7 @@ impl ShaleRootView {
                                                             ))
                                                             .title(
                                                                 EmptyTitle::new()
-                                                                    .text_size(px(15.))
+                                                                    .text_size(ui.px(15.))
                                                                     .font_weight(
                                                                         FontWeight::SEMIBOLD,
                                                                     )
@@ -376,9 +379,10 @@ impl ShaleRootView {
                                     )
                                     .child(div().flex_1().min_h(px(16.))),
                             ),
-                    ),
+                    )
+                    .children(floating),
             )
             .children(self.render_elicitation_card(cx))
-            .child(self.render_composer(window, cx))
+            .child(composer)
     }
 }

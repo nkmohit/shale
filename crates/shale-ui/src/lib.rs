@@ -58,15 +58,17 @@ pub use state::{
 };
 pub use status::{AnnouncementQueue, MAX_NOTIFICATION_LOG_ENTRIES, NotificationLogEntry};
 pub use theme::{
-    SYSTEM_UI_FONT_FAMILY, ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, TintedRowColors,
+    BASE_UI_FONT_SIZE_PX, MAX_UI_FONT_SCALE, MIN_UI_FONT_SCALE, SYSTEM_UI_FONT_FAMILY,
+    ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, TintedRowColors, UiFontScale,
     apply_shale_dark, apply_shale_light, apply_shale_theme, apply_shale_theme_with_scale,
     apply_shale_theme_with_typography, apply_typography_settings, apply_ui_font_scale,
-    apply_zed_theme_json, builtin_all_themes, builtin_theme_by_name, focus_ring_inset_shadow,
-    focus_ring_shadow, focus_ring_shadow_for, hsla_contrast_ratio_over, hsla_to_core_rgba,
-    is_high_contrast_theme_name, is_shale_theme_applied, kbd_chip, mono_telemetry, popover_shadow,
-    provider_dot, provider_dot_color, resolve_mono_font_family, resolve_sans_font_family,
-    set_always_visible_focus_rings_global, set_high_contrast_theme_global, shale_dark_tokens,
-    shale_light_tokens, shale_strata_mark, tabular_mono_features,
+    apply_zed_theme_json, builtin_all_themes, builtin_theme_by_name, clamp_ui_font_scale,
+    focus_ring_inset_shadow, focus_ring_shadow, focus_ring_shadow_for, hsla_contrast_ratio_over,
+    hsla_to_core_rgba, is_high_contrast_theme_name, is_shale_theme_applied, kbd_chip,
+    mono_telemetry, popover_shadow, provider_dot, provider_dot_color, resolve_mono_font_family,
+    resolve_sans_font_family, scaled_ui_px, set_always_visible_focus_rings_global,
+    set_high_contrast_theme_global, shale_dark_tokens, shale_light_tokens, shale_strata_mark,
+    tabular_mono_features,
 };
 pub use views::activity::register_system_notification_responses;
 pub use views::composer_drafts::flush_composer_drafts;
@@ -76,5 +78,5 @@ pub use views::quick_ask::STANDALONE_QUICK_ASK_MIN_SIZE;
 pub use views::startup_error::{StartupErrorAction, StartupErrorView};
 pub use views::{
     KeyRepeatProbe, McpFormTransport, NewWindowCallback, RssVisibilityCallback, ShaleRootView,
-    save_open_rating_notes, set_key_repeat_probe,
+    SidebarMetrics, save_open_rating_notes, set_key_repeat_probe,
 };

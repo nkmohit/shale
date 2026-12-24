@@ -39,7 +39,7 @@ mod rating;
 mod redraw_tests;
 pub mod rich_blocks;
 mod settings;
-mod sidebar;
+pub mod sidebar;
 pub mod startup_error;
 mod system_theme;
 pub mod thread;
@@ -51,8 +51,11 @@ mod usage_chart;
 mod voice;
 mod web_search;
 
+pub use sidebar::SidebarMetrics;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -121,8 +124,8 @@ use crate::state::{
 };
 use crate::status::AnnouncedAction;
 use crate::theme::{
-    ShalePalette, apply_shale_theme_with_typography, apply_typography_settings, builtin_all_themes,
-    is_high_contrast_theme_name, is_shale_theme_applied, platform_shortcut,
+    ShalePalette, UiFontScale, apply_shale_theme_with_typography, apply_typography_settings,
+    builtin_all_themes, is_high_contrast_theme_name, is_shale_theme_applied, platform_shortcut,
     system_appearance_is_dark,
 };
 use crate::views::a11y::AccessRole;
@@ -231,6 +234,7 @@ pub(crate) struct SidebarListSyncKey {
     pub(crate) row_count: usize,
     pub(crate) search_query: String,
     pub(crate) compact_density: bool,
+    pub(crate) ui_font_scale_milli: u32,
     pub(crate) active_thread_menu_id: Option<ConversationId>,
     pub(crate) renaming_conversation_id: Option<ConversationId>,
     pub(crate) renaming_folder_id: Option<FolderId>,
@@ -366,6 +370,8 @@ pub struct ShaleRootView {
     pub(crate) artifact_code_scroll_key: ArtifactCodeScrollKey,
     pub(crate) artifact_code_layout_cache: RefCell<artifact_pane::ArtifactCodeLayoutCache>,
     pub(crate) scroller: Entity<MessageScrollerState>,
+    /// Zoom at which the rows of [`Self::scroller`] were last measured.
+    pub(crate) measured_message_zoom: UiFontScale,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     pub(crate) settings_scroll_handle: ScrollHandle,
     /// Provider card that Settings should scroll to once it has been laid out.
@@ -504,6 +510,8 @@ pub struct ShaleRootView {
     /// Focus handle of the attachment chip that opened the current preview, so closing the preview
     /// from the keyboard can return focus to it.
     attachment_preview_opener: Option<FocusHandle>,
+    /// Rows of the composer's text field that fit into the chat column.
+    composer_fit: Rc<composer::ComposerFitState>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -640,7 +648,7 @@ impl ShaleRootView {
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Ask anything")
-                .auto_grow(1, 8)
+                .auto_grow(1, composer::COMPOSER_FIELD_MAX_ROWS)
                 .soft_wrap(true)
                 .submit_on_enter(enter_sends)
         });
@@ -1107,6 +1115,7 @@ impl ShaleRootView {
             artifact_code_scroll_key: ArtifactCodeScrollKey::default(),
             artifact_code_layout_cache: RefCell::default(),
             scroller,
+            measured_message_zoom: UiFontScale::from_app(cx),
             arena_scroll_handles,
             settings_scroll_handle: ScrollHandle::new(),
             pending_provider_reveal: None,
@@ -1196,6 +1205,7 @@ impl ShaleRootView {
             attachment_cache: RefCell::default(),
             other_branch_versions: None,
             attachment_preview_opener: None,
+            composer_fit: Rc::default(),
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_idle_frames: 0,
@@ -1798,7 +1808,8 @@ impl ShaleRootView {
             && self.state.show_perf_chip
             && window.is_window_active()
             && window.is_visible()
-            && f32::from(window.viewport_size().width) >= titlebar::ULTRA_COMPACT_TITLEBAR_WIDTH
+            && f32::from(window.viewport_size().width) / self.state.ui_font_scale.max(1.0)
+                >= titlebar::ULTRA_COMPACT_TITLEBAR_WIDTH
     }
 
     /// Synchronizes cached live-RSS visibility state and notifies the host callback only on transitions.
@@ -4924,7 +4935,7 @@ impl ShaleRootView {
             let input = cx.new(|cx| {
                 let mut s = TextareaState::new(window, cx)
                     .placeholder(placeholder)
-                    .auto_grow(1, 6)
+                    .auto_grow(1, composer::PROMPT_VAR_FIELD_MAX_ROWS)
                     .soft_wrap(true);
                 if !initial_value.is_empty() {
                     s = s.default_value(initial_value);
@@ -4942,8 +4953,6 @@ impl ShaleRootView {
         if let Some(input) = inputs.get(first_to_fill) {
             input.update(cx, |s, cx| s.focus(window, cx));
         }
-        let fields_scroll = ScrollHandle::new();
-        fields_scroll.scroll_to_item(first_to_fill);
 
         self.replace_composer_text_undoably(String::new(), window, cx);
         // Holding the key must not insert the fields before the user could check them.
@@ -4959,7 +4968,6 @@ impl ShaleRootView {
         let mut form = ActivePromptVarFill::new(FillSource::Template(template), fields, inputs);
         form.builtins = builtins;
         form.typed_line = typed_line;
-        form.fields_scroll = fields_scroll;
         self.active_prompt_vars = Some(form);
         cx.notify();
     }
@@ -5004,7 +5012,6 @@ impl ShaleRootView {
         };
         if let Some(target) = active.inputs.get(next) {
             target.update(cx, |s, cx| s.focus(window, cx));
-            active.fields_scroll.scroll_to_item(next);
         }
         cx.notify();
     }
@@ -9698,7 +9705,10 @@ impl Render for ShaleRootView {
         }
 
         let center = match self.state.mode {
-            AppMode::Chat => self.render_thread(window, cx).into_any_element(),
+            AppMode::Chat => {
+                self.sync_message_list_zoom(cx);
+                self.render_thread(window, cx).into_any_element()
+            }
             AppMode::Arena => self.render_arena(window, cx).into_any_element(),
             AppMode::Settings => self.render_settings(window, cx).into_any_element(),
         };

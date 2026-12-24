@@ -16,7 +16,7 @@ use shale_core::{
 };
 
 use crate::state::DeleteTarget;
-use crate::theme::{ShaleFocusRingExt as _, ShalePalette, text_tooltip};
+use crate::theme::{ShaleFocusRingExt as _, ShalePalette, UiFontScale, text_tooltip};
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Explains what the composer toggle does, including who pays and who approves.
@@ -61,6 +61,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let p = ShalePalette::from_app(cx);
+        let ui = UiFontScale::from_app(cx);
         let enabled = self.state.web_search.enabled;
         let label = if enabled {
             "Web search enabled"
@@ -82,7 +83,7 @@ impl ShaleRootView {
             .tab_index(0)
             .tab_stop(true)
             .cursor_pointer()
-            .size(px(24.))
+            .size(ui.px(24.))
             .rounded_md()
             .border_1()
             .border_color(if enabled {

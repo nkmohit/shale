@@ -36,9 +36,9 @@ use crate::state::{
     sanitized_export_filename,
 };
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, builtin_all_themes, core_rgba_to_hsla, format_cost,
-    format_count, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
-    provider_dot_color, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, builtin_all_themes, core_rgba_to_hsla,
+    format_cost, format_count, format_number, format_usd, kbd_chip, platform_shortcut,
+    provider_dot, provider_dot_color, scaled_ui_px, tabular_mono_features,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _, Orientation};
 use crate::views::model_markdown::open_fixed_page;
@@ -88,6 +88,11 @@ const SYSTEM_NOTIFICATIONS_HELP: &str = if cfg!(target_os = "macos") {
     "If none appear, check that your system settings allow notifications for Shale."
 };
 
+/// Returns the width of the Settings navigation column at `100%` zoom.
+fn settings_nav_width(compact_nav: bool) -> f32 {
+    if compact_nav { 164.0 } else { 196.0 }
+}
+
 impl ShaleRootView {
     fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         if self.state.settings_tab != tab {
@@ -106,13 +111,14 @@ impl ShaleRootView {
         let active_tab = self.state.settings_tab;
         let vw: f32 = window.viewport_size().width.into();
         let compact_nav = vw < 1100.0;
+        let ui = UiFontScale::from_app(cx);
 
         let mut nav = v_flex()
             .id("settings-nav")
             .role(AccessRole::TabList)
             .aria_label("Settings sections")
             .aria_orientation(Orientation::Vertical)
-            .w(px(if compact_nav { 164. } else { 196. }))
+            .w(ui.px(settings_nav_width(compact_nav)))
             .h_full()
             .flex_shrink_0()
             .bg(p.surface)
@@ -125,7 +131,7 @@ impl ShaleRootView {
                     .px(px(10.))
                     .pt(px(6.))
                     .pb(px(10.))
-                    .text_size(px(11.))
+                    .text_size(ui.px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.tertiary)
                     .whitespace_nowrap()
@@ -157,7 +163,7 @@ impl ShaleRootView {
                     .tab_stop(true)
                     .relative()
                     .cursor_pointer()
-                    .h(px(30.))
+                    .h(ui.px(30.))
                     .px(px(9.))
                     .rounded(px(6.))
                     .border_1()
@@ -192,9 +198,9 @@ impl ShaleRootView {
                             div()
                                 .absolute()
                                 .left_0()
-                                .top(px(6.))
+                                .top(ui.px(6.))
                                 .w(px(3.))
-                                .h(px(18.))
+                                .h(ui.px(18.))
                                 .rounded_full()
                                 .bg(p.primary),
                         )
@@ -210,7 +216,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(ui.px(13.))
                             .whitespace_nowrap()
                             .truncate()
                             .child(tab.label()),
@@ -291,7 +297,8 @@ impl ShaleRootView {
             crate::motion::SIDEBAR_EXPANDED_WIDTH
         };
         let compact_nav = vw < 1100.0;
-        let nav_w = if compact_nav { 164.0 } else { 196.0 };
+        let nav_w: f32 =
+            scaled_ui_px(settings_nav_width(compact_nav), self.state.ui_font_scale).into();
         let pad_w = if compact_nav { 40.0 } else { 64.0 };
         (vw - sidebar_w - nav_w - pad_w).clamp(240.0, 880.0)
     }
@@ -1354,6 +1361,7 @@ impl ShaleRootView {
                     id("definition").into(),
                     aria,
                     p,
+                    UiFontScale::from_app(cx),
                     mono.clone(),
                 )
             });
@@ -1467,6 +1475,7 @@ impl ShaleRootView {
                     title.as_deref().map(approval_args::visible_label),
                     &hints,
                     p,
+                    UiFontScale::from_app(cx),
                 ))
             })
             .children(definition_box)
@@ -2692,16 +2701,27 @@ impl ShaleRootView {
                     .justify_between()
                     .gap(px(12.))
                     .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.foreground)
-                            .child(format!(
-                                "UI Zoom ({} / {} / {})",
-                                platform_shortcut("⌘=", "Ctrl+="),
-                                platform_shortcut("⌘-", "Ctrl+-"),
-                                platform_shortcut("⌘0", "Ctrl+0"),
-                            )),
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.foreground)
+                                    .child(format!(
+                                        "UI Zoom ({} / {} / {})",
+                                        platform_shortcut("⌘=", "Ctrl+="),
+                                        platform_shortcut("⌘-", "Ctrl+-"),
+                                        platform_shortcut("⌘0", "Ctrl+0"),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.muted_foreground)
+                                    .child("Scales the title bar, sidebar, Settings navigation, messages, tool calls, composer, and buttons (85%–140%). Diagrams keep their drawn size."),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -5618,7 +5638,7 @@ impl ShaleRootView {
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
                                             .child(format!(
-                                                "Scale prose & code size live ({} / {} / {}).",
+                                                "Same zoom as UI Zoom in Appearance: title bar, sidebar, Settings navigation, messages, composer, and buttons ({} / {} / {}).",
                                                 platform_shortcut("⌘+", "Ctrl++"),
                                                 platform_shortcut("⌘-", "Ctrl+-"),
                                                 platform_shortcut("⌘0", "Ctrl+0"),
