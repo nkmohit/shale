@@ -208,9 +208,16 @@ fn run_screenshots() {
             v.extend(check_within_viewport(
                 window,
                 "06_settings_cost_dark",
-                &["shale-settings-view", "settings-usage-cost"],
+                &["shale-settings-view", "settings-nav-Usage & Cost"],
                 vw,
                 vh,
+            ));
+            // The page scrolls up and down, so only its width has to fit.
+            v.extend(check_horizontal_within_viewport(
+                window,
+                "06_settings_cost_dark",
+                &["settings-usage-cost"],
+                vw,
             ));
             assert_no_violations(&v);
         },
