@@ -124,15 +124,14 @@ pub fn parse_proc_statm_rss(contents: &str, page_size: u64) -> Option<u64> {
 #[cfg(any(target_os = "macos", test))]
 #[repr(C)]
 #[derive(Default)]
-#[allow(dead_code)]
 struct MachTaskBasicInfo {
-    virtual_size: u64,
+    _virtual_size: u64,
     resident_size: u64,
-    resident_size_max: u64,
-    user_time: [i32; 2],
-    system_time: [i32; 2],
-    policy: i32,
-    suspend_count: i32,
+    _resident_size_max: u64,
+    _user_time: [i32; 2],
+    _system_time: [i32; 2],
+    _policy: i32,
+    _suspend_count: i32,
 }
 
 #[cfg(target_os = "macos")]
@@ -175,18 +174,17 @@ fn sample_macos_rss_bytes() -> Option<u64> {
 #[cfg(any(target_os = "windows", test))]
 #[repr(C)]
 #[derive(Default)]
-#[allow(dead_code)]
 struct ProcessMemoryCounters {
     cb: u32,
-    page_fault_count: u32,
-    peak_working_set_size: usize,
+    _page_fault_count: u32,
+    _peak_working_set_size: usize,
     working_set_size: usize,
-    quota_peak_paged_pool_usage: usize,
-    quota_paged_pool_usage: usize,
-    quota_peak_non_paged_pool_usage: usize,
-    quota_non_paged_pool_usage: usize,
-    pagefile_usage: usize,
-    peak_pagefile_usage: usize,
+    _quota_peak_paged_pool_usage: usize,
+    _quota_paged_pool_usage: usize,
+    _quota_peak_non_paged_pool_usage: usize,
+    _quota_non_paged_pool_usage: usize,
+    _pagefile_usage: usize,
+    _peak_pagefile_usage: usize,
 }
 
 #[cfg(target_os = "windows")]
@@ -209,8 +207,9 @@ fn sample_windows_rss_bytes() -> Option<u64> {
 
     // SAFETY: `GetCurrentProcess` returns the valid pseudo-handle for the
     // current process, `counters` has the exact Win32 `PROCESS_MEMORY_COUNTERS`
-    // ABI layout, and `cb` matches its byte length.
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, cb) };
+    // ABI layout, and `counters.cb` is its byte length.
+    let ok =
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) };
     if ok != 0 && counters.working_set_size > 0 {
         Some(counters.working_set_size as u64)
     } else {
@@ -251,6 +250,10 @@ mod tests {
     #[test]
     fn abi_layouts_match_platform_headers() {
         assert_eq!(std::mem::size_of::<MachTaskBasicInfo>(), 48);
+        assert_eq!(std::mem::offset_of!(MachTaskBasicInfo, resident_size), 8);
+        assert_eq!(MachTaskBasicInfo::default().resident_size, 0);
+        let counters = ProcessMemoryCounters::default();
+        assert_eq!((counters.cb, counters.working_set_size), (0, 0));
         assert_eq!(
             std::mem::size_of::<ProcessMemoryCounters>(),
             8 + 8 * std::mem::size_of::<usize>()
