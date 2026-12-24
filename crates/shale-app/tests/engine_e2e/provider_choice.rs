@@ -653,6 +653,19 @@ async fn a_turn_on_an_edited_local_address_keeps_the_chat_local() {
 /// "Continue" on a local address marks the chat as local too, and leaves its model as it is.
 #[tokio::test]
 async fn a_reply_continued_on_a_local_address_keeps_the_chat_local() {
+    continue_on_a_local_address(None, Some(ModelParams::default())).await;
+}
+
+/// An imported private chat has no parameters. Its preset says that it is private.
+#[tokio::test]
+async fn a_continued_reply_does_not_give_an_imported_chat_default_parameters() {
+    continue_on_a_local_address(Some(shale_core::LOCAL_PRIVATE_PRESET_ID), None).await;
+}
+
+async fn continue_on_a_local_address(
+    preset_id: Option<shale_core::PresetId>,
+    model_params: Option<ModelParams>,
+) {
     use shale_core::EndpointClass;
 
     let secrets = Arc::new(MemorySecretStore::new());
@@ -676,7 +689,8 @@ async fn a_reply_continued_on_a_local_address_keeps_the_chat_local() {
     };
     let mut conversation = Conversation::new("Mine");
     conversation.model_binding = Some(binding.clone());
-    conversation.model_params = Some(ModelParams::default());
+    conversation.preset_id = preset_id;
+    conversation.model_params = model_params.clone();
     let conversation_id = conversation.id;
     let mut tree = shale_core::ConversationTree::new(conversation);
     let user_id = tree
@@ -728,6 +742,8 @@ async fn a_reply_continued_on_a_local_address_keeps_the_chat_local() {
     assert_eq!(reported, Some(marked.clone()));
     let stored = store.get_conversation(conversation_id).unwrap();
     assert_eq!(stored.model_binding, Some(marked));
+    assert_eq!(stored.model_params, model_params);
+    assert_eq!(stored.preset_id, preset_id);
     assert_eq!(server.requests_served(), 1);
 
     save_card(&handle, &mut rx, &hosted).await;
