@@ -63,6 +63,31 @@ pub fn is_loopback_host_name(host: &str) -> bool {
     norm == "localhost" || norm.ends_with(".localhost")
 }
 
+/// Returns `true` if `host` clearly names something on this computer or its
+/// network: a loopback name, a name without a dot, or a name in a domain that is
+/// reserved for local use or commonly used that way and absent from public DNS.
+#[must_use]
+pub fn is_local_host_name(host: &str) -> bool {
+    const LOCAL_DOMAINS: &[&str] = &[
+        "local",
+        "lan",
+        "internal",
+        "home.arpa",
+        "localdomain",
+        "home",
+        "corp",
+        "intranet",
+        "private",
+    ];
+    let norm = normalize_host_name(host);
+    !norm.contains('.')
+        || is_loopback_host_name(&norm)
+        || LOCAL_DOMAINS.iter().any(|domain| {
+            norm.strip_suffix(domain)
+                .is_some_and(|rest| rest.ends_with('.'))
+        })
+}
+
 /// Returns `true` if `url` has no host, or its host is a blocked IP literal
 /// ([`is_blocked_ip`]) or metadata service name ([`is_metadata_host_name`]).
 #[must_use]

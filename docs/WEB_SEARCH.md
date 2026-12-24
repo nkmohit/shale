@@ -7,13 +7,29 @@ Shale can offer web tools to any model that supports tool calls, without an MCP 
 | Tool | What it does |
 | --- | --- |
 | `web_search` | Queries the selected search backend and returns up to 10 numbered results (title, URL, snippet). |
-| `web_fetch` | Downloads one public page and returns its readable text, using the same SSRF-hardened fetcher as `@url` (private, loopback, link-local, and metadata addresses are refused on every redirect; 512 KiB cap). |
+| `web_fetch` | Downloads one public page and returns its readable text, using the same SSRF-hardened fetcher as `@url` ([addresses on your computer or network are refused](#which-addresses-a-page-may-have); 512 KiB cap). |
 
 Both tools go through the same [approval gate](MCP.md#explicit-approve--deny-gate) as MCP tools: every call waits for your approval unless you grant `Always allow` for that tool. To withdraw that grant, use **Ask every time** in the Web Search settings card. Outputs count against the same model-facing tool-output budget. Pages the model read or found appear as `[1]` citation pills and in the `Sources` drawer. Numbers continue after the web sources of earlier messages in the chat. These sources are [saved with the reply](KNOWLEDGE.md#sources-saved-with-a-reply).
 
 > **Warning:** Think twice before you grant `Always allow` to `web_fetch`. Text on a hostile page can lead the model to request an address that contains parts of your chat. Without the approval step, that request is sent and you see it only afterwards.
 
 The server id `shale_web` is reserved for these tools. An MCP server configured with that id cannot connect.
+
+## Which Addresses a Page May Have
+
+`web_fetch` and `@url` refuse a page, or a redirect, that leads to your computer or your local network. The same rules apply to every step:
+
+- **Names** that are clearly local are refused at once: `localhost`, names without a dot, and names ending in `.local`, `.lan`, `.internal`, `.home.arpa`, `.localdomain`, `.home`, `.corp`, `.intranet`, or `.private`.
+- **Addresses** are refused if they are loopback, private, link-local, shared (`100.64.0.0/10`), reserved, or cloud metadata addresses, including when an IPv6 address contains such an IPv4 address.
+- **Public addresses of your own computer** are refused too, and so are IPv6 addresses in the same `/64` network as your computer.
+- **Names are resolved by Shale**, and it connects only to the addresses it has just checked. A name cannot pass the check and then lead somewhere else.
+
+Some cases cannot be checked:
+
+- **`198.18.0.0/15` and `192.0.0.0/24`** are special ranges that Shale does not refuse. Some VPN and proxy apps give every website an address in the first one, and all pages would stop working.
+- **With a [proxy](PROVIDERS.md#proxies--certificate-trust)**, Shale resolves and checks the name first, but the proxy resolves it again and makes the connection. A name that changes its address in between, or that the proxy resolves differently, can lead to a computer that the proxy can reach. If the proxy runs on your computer, that includes local services. Set rules in the proxy itself if this matters to you.
+- **Your router's public IPv4 address** is not known to your computer. A page could redirect to it and reach a port that the router forwards or its own web page, if the router allows that from inside.
+- **Networks that give each device a public IPv4 address**: other devices there look like any public site. The same goes for IPv6 addresses in another `/64` of your network, and for IPv4 addresses inside IPv6 when your network uses its own translation prefix.
 
 ## What Leaves Your Computer
 
@@ -33,6 +49,8 @@ To keep a chat with a local model offline, turn web search off, do not use `@url
 | Brave | API key |
 | Tavily | API key |
 | Kagi | API key |
+
+A search is sent once, because most services charge for each one. Shale repeats it only if the service says that it did not run: after the answer `429`, or `503` with a time to come back. It repeats a search at most three times, and not at all if the service asks for a wait of more than 10 seconds.
 
 API keys are stored in the OS keychain (accounts `web-search:brave`, `web-search:tavily`, and `web-search:kagi`) and sent only in request headers. If the keychain is unavailable, for example on Linux without a Secret Service, or if you cancel the prompt to create a default keyring on Linux, a key is kept only in memory for this session and is lost when Shale quits. The settings card says so. They are never written to SQLite or included in events.
 

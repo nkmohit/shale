@@ -45,6 +45,10 @@ const BLOCKED: &[&str] = &[
     "fe80::",
     "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
     "ff00::",
+    "::ffff:0:0.0.0.0",
+    "::ffff:0:255.255.255.255",
+    "2606:4700::5efe:10.0.0.1",
+    "2606:4700::200:5efe:10.0.0.1",
     "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
 ];
 

@@ -145,7 +145,13 @@ pub(super) async fn edit_stored_preferences(
         return false;
     };
     state.use_saved_always_allow(&mut preferences);
+    state.keep_latest_web_search(&mut preferences);
+    let web_search_before = preferences.web_search.clone();
     edit(&mut preferences);
+    if preferences.web_search != web_search_before {
+        // The save takes these settings from the cache.
+        state.apply_web_search_preference(&preferences);
+    }
     let saved = handle_save_preferences(state, preferences).await;
     if !saved {
         state.show_last_known_preferences();
@@ -227,6 +233,8 @@ pub(super) async fn send_preferences_to_new_window(state: &Arc<EngineState>) {
     }) = read_preferences_or_report(state).await
     {
         state.use_saved_always_allow(&mut preferences);
+        // Its latest change may still be waiting to be saved.
+        state.keep_latest_web_search(&mut preferences);
         state.emit_preferences(preferences);
     }
 }
