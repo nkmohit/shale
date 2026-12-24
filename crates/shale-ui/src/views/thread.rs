@@ -35,7 +35,7 @@ use crate::theme::{
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
-use crate::views::model_markdown::model_markdown;
+use crate::views::model_markdown::{describe_destination, follow_link, model_markdown};
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
@@ -1446,11 +1446,15 @@ fn render_message_row(
                                 window,
                                 cx,
                             );
+                            // Citation URLs come from search services and providers. The row cuts
+                            // long ones, so the tooltip and the label show the real address too.
+                            let destination = describe_destination(&url);
                             row.child(
                                 div()
                                     .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
                                     .test_support()
-                                    .aria_label(format!("Open {url}"))
+                                    .aria_label(format!("Open {destination}"))
+                                    .tooltip(text_tooltip(destination.clone()))
                                     .track_focus(&link_focus)
                                     .tab_index(0)
                                     .tab_stop(true)
@@ -1463,14 +1467,9 @@ fn render_message_row(
                                     .text_color(p.primary)
                                     .truncate()
                                     .shale_focus_ring(p)
-                                    .child(url.clone())
-                                    .on_click(move |_, _, cx| {
-                                        // Citation URLs come from search services and
-                                        // providers, so never hand other schemes to the OS.
-                                        if url.starts_with("https://") || url.starts_with("http://")
-                                        {
-                                            cx.open_url(&url);
-                                        }
+                                    .child(destination)
+                                    .on_click(move |event, window, cx| {
+                                        follow_link(&url, event, window, cx);
                                     }),
                             )
                         })

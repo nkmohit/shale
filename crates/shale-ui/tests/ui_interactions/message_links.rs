@@ -2,7 +2,11 @@
 
 use gpui_kit::base::test_support;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, VisualTestContext};
+use gpui_kit::{
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    Pixels, Point, VisualTestContext,
+};
+use shale_ui::QUICK_ASK_MIN_SIZE;
 
 use super::helpers::*;
 use super::*;
@@ -33,7 +37,12 @@ fn click_leading_link(cx: &mut TestAppContext, markdown: &str) -> WindowHandle<R
     // The dialog then stands still from its first frame.
     cx.update(|cx| cx.set_reduce_motion(true));
     cx.run_until_parked();
+    click_docs_text(cx, handle);
+    handle
+}
 
+/// Clicks the first text that starts with "DOCS" and returns where.
+fn click_docs_text(cx: &mut TestAppContext, handle: WindowHandle<Root>) -> Point<Pixels> {
     let position = cx
         .update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -47,7 +56,7 @@ fn click_leading_link(cx: &mut TestAppContext, markdown: &str) -> WindowHandle<R
     let mut window_cx = VisualTestContext::from_window(handle.into(), cx);
     window_cx.simulate_click(position, Modifiers::default());
     window_cx.run_until_parked();
-    handle
+    position
 }
 
 /// Draws a frame and returns whether the window asks about a link.
@@ -264,4 +273,139 @@ fn an_invisible_character_in_an_address_is_shown(cx: &mut TestAppContext) {
     let text = shown_text(cx, window);
     assert!(text.contains("https://evil.example/a%E2%80%8Bb"), "{text}");
     assert_eq!(cx.opened_url(), None);
+}
+
+/// Presses and releases the left button as the second half of a double click.
+fn finish_double_click(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    position: Point<Pixels>,
+) {
+    let mut window_cx = VisualTestContext::from_window(handle.into(), cx);
+    window_cx.simulate_event(MouseDownEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    window_cx.simulate_event(MouseUpEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+    });
+}
+
+#[gpui_kit::test]
+fn a_double_click_on_a_link_keeps_the_question_open(cx: &mut TestAppContext) {
+    let window = click_leading_link(cx, "[DOCS link](https://docs.rs/serde) here");
+    assert!(is_asking(cx, window));
+    // Below the title bar and left of the dialog, like a link that the dialog does not cover.
+    let outside = point(px(20.), px(300.));
+    finish_double_click(cx, window, outside);
+    assert!(is_asking(cx, window), "the second click is no answer");
+    assert_eq!(cx.opened_url(), None);
+
+    let mut window_cx = VisualTestContext::from_window(window.into(), cx);
+    window_cx.simulate_click(outside, Modifiers::default());
+    assert!(!is_asking(cx, window), "a new click outside still cancels");
+    assert_eq!(cx.opened_url(), None);
+}
+
+#[gpui_kit::test]
+fn the_address_is_in_view_in_the_smallest_quick_ask_window(cx: &mut TestAppContext) {
+    // Close to the longest host name that DNS allows.
+    let host = format!("{}evil.example", format!("{}.", "a".repeat(59)).repeat(4));
+    let mut state = shale_ui::ShaleUiState::default();
+    state.standalone_quick_ask = true;
+    state.quick_ask.response = format!("[DOCS link](https://{host}/login) here");
+    let (window, _view, _commands) = mount_window_with_size(cx, state, QUICK_ASK_MIN_SIZE);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    click_docs_text(cx, window);
+
+    assert!(shown_text(cx, window).contains(&host));
+    cx.update_window(window.into(), |_, window, _| {
+        let address = window.find("link-address").bounds();
+        let buttons = window.find(CANCEL).bounds();
+        assert!(
+            address.top() + px(24.) <= buttons.top(),
+            "a line of the address {address:?} shows above the buttons {buttons:?}"
+        );
+        assert!(buttons.bottom() <= QUICK_ASK_MIN_SIZE.height);
+    })
+    .unwrap();
+}
+
+/// Shows a message with one web source at `url` and opens its Sources list.
+fn show_source(cx: &mut TestAppContext, url: &str) -> WindowHandle<Root> {
+    let mut state = demo_showcase_state();
+    for citations in state.message_citations.values_mut() {
+        citations.truncate(1);
+        citations[0].url = Some(url.to_owned());
+    }
+    // Tall enough to show the whole cited message.
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(1440.), px(2000.)));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |scroller, cx| {
+            scroller.scroll_to_offset(
+                gpui_kit::ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(0.),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("citation-pill-1", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    handle
+}
+
+/// The id of the only source link that the window shows.
+fn source_link(window: &gpui_kit::Window) -> gpui_kit::ElementId {
+    test_support::snapshots(window)
+        .iter()
+        .filter_map(|element| element.path().last())
+        .find(|id| matches!(id, gpui_kit::ElementId::NamedInteger(name, _) if name == "citation-link"))
+        .expect("the source has a link")
+        .clone()
+}
+
+#[gpui_kit::test]
+fn an_address_under_sources_asks_like_any_link(cx: &mut TestAppContext) {
+    let url = "https://github.com@evil.example/a\u{202e}b";
+    let address = "https://github.com@evil.example/a%E2%80%AEb";
+    let window = show_source(cx, url);
+    cx.update_window(window.into(), |_, window, cx| {
+        let link = source_link(window);
+        assert_eq!(
+            window.find(link.clone()).label(),
+            Some(format!("Open evil.example ({address})").as_str())
+        );
+        window.click(link, cx);
+    })
+    .unwrap();
+    assert!(shown_text(cx, window).contains(address));
+    assert_eq!(cx.opened_url(), None, "nothing opens before the answer");
+    answer(cx, window, OPEN_ONCE);
+    assert_eq!(cx.opened_url().as_deref(), Some(address));
+}
+
+#[gpui_kit::test]
+fn a_source_with_another_scheme_is_refused(cx: &mut TestAppContext) {
+    let window = show_source(cx, "file:///etc/passwd");
+    cx.update_window(window.into(), |_, window, cx| {
+        let link = source_link(window);
+        window.click(link, cx);
+    })
+    .unwrap();
+    assert!(!is_asking(cx, window));
+    assert_eq!(cx.opened_url(), None);
+    let (title, _) = cx.pending_prompt().expect("a refusal is shown");
+    assert_eq!(title, "Link blocked");
 }

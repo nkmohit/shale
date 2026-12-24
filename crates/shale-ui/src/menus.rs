@@ -13,6 +13,7 @@ use crate::actions::{
     Quit, ShowAll, ToggleInspector, ToggleKeyboardCheatSheet, ToggleSidebar, ZoomIn, ZoomOut,
     ZoomReset, ZoomWindow,
 };
+use crate::views::model_markdown::open_fixed_page;
 
 /// Page opened by Help > Shale Documentation.
 const DOCUMENTATION_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#documentation");
@@ -32,7 +33,7 @@ pub fn register_app_menus(cx: &mut App) {
         .on_action(|_: &Minimize, cx| with_active_window(cx, |window, _| window.minimize_window()))
         .on_action(|_: &ZoomWindow, cx| with_active_window(cx, |window, _| window.zoom_window()))
         .on_action(|_: &BringAllToFront, cx| cx.defer(bring_all_to_front))
-        .on_action(|_: &OpenDocumentation, cx| cx.open_url(DOCUMENTATION_URL));
+        .on_action(|_: &OpenDocumentation, cx| open_fixed_page(DOCUMENTATION_URL, cx));
 
     cx.set_menus(app_menus());
 }

@@ -30,6 +30,7 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
+use crate::views::model_markdown::open_fixed_page;
 use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
 
 impl ShaleRootView {
@@ -907,7 +908,7 @@ impl ShaleRootView {
                                 .icon(IconName::ExternalLink)
                                 .label("MCP Documentation")
                                 .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.open_url("https://modelcontextprotocol.io/docs");
+                                    open_fixed_page("https://modelcontextprotocol.io/docs", cx);
                                 })),
                         )
                         .child(

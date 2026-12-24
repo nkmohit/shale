@@ -18,7 +18,9 @@ use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
     run_throttled_integrity_check_weak,
 };
-use shale_ui::{CommandCallback, NewWindowCallback, ShaleRootView, ShaleUiState};
+use shale_ui::{
+    CommandCallback, NewWindowCallback, QUICK_ASK_MIN_SIZE, ShaleRootView, ShaleUiState,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -94,7 +96,7 @@ fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
     let options = if quick_ask {
         WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(420.)), cx)),
-            window_min_size: Some(size(px(520.), px(140.))),
+            window_min_size: Some(QUICK_ASK_MIN_SIZE),
             titlebar: None,
             ..Default::default()
         }

@@ -7,7 +7,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
+    ParentElement as _, Pixels, SharedString, Size, Styled as _, Window, div, prelude::*, px,
 };
 
 use crate::motion::render_streaming_caret;
@@ -20,6 +20,14 @@ use crate::views::ShaleRootView;
 use crate::views::model_markdown::model_markdown;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
+};
+
+/// Smallest size of the standalone Quick Ask window. It leaves room for the question before a link
+/// opens: with the longest host name in its title, the address must still be in view above the
+/// buttons.
+pub const QUICK_ASK_MIN_SIZE: Size<Pixels> = Size {
+    width: px(520.),
+    height: px(320.),
 };
 
 impl ShaleRootView {
