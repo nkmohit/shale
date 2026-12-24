@@ -8,6 +8,15 @@ use image::DynamicImage;
 
 use super::foreign_image::ForeignFormat;
 
+/// A picture as the operating system decoded it.
+#[derive(Debug)]
+pub(super) struct SystemPicture {
+    /// Upright. On macOS it is at most as large as a stored image can be.
+    pub(super) image: DynamicImage,
+    /// Upright width and height of the picture in the file.
+    pub(super) original_size: (u32, u32),
+}
+
 /// Decodes the main picture to upright 8-bit RGB or RGBA.
 ///
 /// CPU bound: call it from `tokio::task::spawn_blocking`.
@@ -19,7 +28,7 @@ pub(super) fn decode(
     bytes: &[u8],
     format: ForeignFormat,
     max_pixels: u64,
-) -> Result<DynamicImage, String> {
+) -> Result<SystemPicture, String> {
     // Image I/O reports a cut-off file as complete and fills in the missing part.
     if !has_complete_picture_data(bytes) {
         return Err(unreadable_message(format));
@@ -35,12 +44,7 @@ pub(super) fn decode(
     };
     decoded.map_err(|error| match error {
         #[cfg(any(target_os = "macos", windows))]
-        DecodeError::TooManyPixels => {
-            format!(
-                "{} image cannot be sent: it has too many pixels",
-                format.name()
-            )
-        }
+        DecodeError::TooManyPixels => "it has too many pixels".to_owned(),
         DecodeError::Unreadable => unreadable_message(format),
     })
 }
@@ -141,9 +145,7 @@ mod macos {
     use std::ffi::c_void;
     use std::ptr;
 
-    use image::DynamicImage;
-
-    use super::{DecodeError, image_from_premultiplied};
+    use super::{DecodeError, SystemPicture, image_from_premultiplied};
 
     type CfRef = *const c_void;
 
@@ -269,7 +271,7 @@ mod macos {
             .filter(|&value| is_read && value > 0)
     }
 
-    pub(super) fn decode(bytes: &[u8], max_pixels: u64) -> Result<DynamicImage, DecodeError> {
+    pub(super) fn decode(bytes: &[u8], max_pixels: u64) -> Result<SystemPicture, DecodeError> {
         let length = isize::try_from(bytes.len()).map_err(|_| DecodeError::Unreadable)?;
         // SAFETY: the pool ends on this thread when the function returns. It is declared
         // first, so it outlives all objects below.
@@ -295,6 +297,8 @@ mod macos {
         if width.saturating_mul(height) > max_pixels {
             return Err(DecodeError::TooManyPixels);
         }
+        let side = |length: u64| u32::try_from(length).map_err(|_| DecodeError::Unreadable);
+        let (original_width, original_height) = (side(width)?, side(height)?);
 
         // The "thumbnail" is the whole picture, turned upright and at most as large as a
         // stored image can be. This keeps the pixel copy below small.
@@ -361,8 +365,21 @@ mod macos {
         unsafe { CGContextDrawImage(context.0, area, picture.0) };
         drop(context);
 
-        let side = |length| u32::try_from(length).map_err(|_| DecodeError::Unreadable);
-        image_from_premultiplied(side(width)?, side(height)?, rgba).ok_or(DecodeError::Unreadable)
+        let side = |length: usize| u32::try_from(length).map_err(|_| DecodeError::Unreadable);
+        let image = image_from_premultiplied(side(width)?, side(height)?, rgba)
+            .ok_or(DecodeError::Unreadable)?;
+        // The size in the header is that before a rotation.
+        let is_turned = (original_width > original_height) != (width > height)
+            && original_width != original_height;
+        let original_size = if is_turned {
+            (original_height, original_width)
+        } else {
+            (original_width, original_height)
+        };
+        Ok(SystemPicture {
+            image,
+            original_size,
+        })
     }
 }
 
@@ -381,7 +398,7 @@ mod windows_imaging {
         CoUninitialize,
     };
 
-    use super::DecodeError;
+    use super::{DecodeError, SystemPicture};
 
     impl From<windows::core::Error> for DecodeError {
         fn from(error: windows::core::Error) -> Self {
@@ -400,12 +417,13 @@ mod windows_imaging {
         }
     }
 
-    pub(super) fn decode(bytes: &[u8], max_pixels: u64) -> Result<DynamicImage, DecodeError> {
+    pub(super) fn decode(bytes: &[u8], max_pixels: u64) -> Result<SystemPicture, DecodeError> {
         // SAFETY: balanced by the guard, which outlives all COM objects below. If the thread
         // already uses COM in another mode, this fails and the objects still work.
         let _com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .is_ok()
-            .then_some(ComGuard);
+            // Not `then_some`: that would build the guard, and so drop it, after a failure too.
+            .then(|| ComGuard);
 
         // SAFETY: plain COM calls with valid arguments. The stream does not copy `bytes`,
         // which outlive it.
@@ -435,9 +453,11 @@ mod windows_imaging {
             let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
             converted.CopyPixels(std::ptr::null(), row_bytes, &mut rgba)?;
         }
-        RgbaImage::from_raw(width, height, rgba)
-            .map(DynamicImage::ImageRgba8)
-            .ok_or(DecodeError::Unreadable)
+        let image = RgbaImage::from_raw(width, height, rgba).ok_or(DecodeError::Unreadable)?;
+        Ok(SystemPicture {
+            image: DynamicImage::ImageRgba8(image),
+            original_size: (width, height),
+        })
     }
 }
 
@@ -486,7 +506,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_decodes_heic_upright() {
-        let image = decode(ROTATED_HEIC, ForeignFormat::Heic, MAX_PIXELS).expect("decodes");
+        let picture = decode(ROTATED_HEIC, ForeignFormat::Heic, MAX_PIXELS).expect("decodes");
+        assert_eq!(picture.original_size, (32, 64));
+        let image = picture.image;
         assert_eq!((image.width(), image.height()), (32, 64));
         assert_colors(&image, (16, 10), (16, 54));
     }
@@ -496,11 +518,11 @@ mod tests {
     #[test]
     fn windows_decodes_heic_or_says_what_to_install() {
         match decode(ROTATED_HEIC, ForeignFormat::Heic, MAX_PIXELS) {
-            Ok(image) => assert_eq!((image.width(), image.height()), (32, 64)),
+            Ok(picture) => assert_eq!(picture.original_size, (32, 64)),
             Err(error) => assert!(error.contains("HEVC Video Extensions"), "{error}"),
         }
         match decode(AVIF, ForeignFormat::Avif, MAX_PIXELS) {
-            Ok(image) => assert_eq!((image.width(), image.height()), (64, 32)),
+            Ok(picture) => assert_eq!(picture.original_size, (64, 32)),
             Err(error) => assert!(error.contains("AV1 Video Extension"), "{error}"),
         }
     }
@@ -510,7 +532,7 @@ mod tests {
     fn macos_decodes_avif_when_the_system_can() {
         // AVIF needs macOS 13, so an older system gives the message instead.
         match decode(AVIF, ForeignFormat::Avif, MAX_PIXELS) {
-            Ok(image) => {
+            Ok(SystemPicture { image, .. }) => {
                 assert_eq!((image.width(), image.height()), (64, 32));
                 assert_colors(&image, (10, 16), (54, 16));
             }

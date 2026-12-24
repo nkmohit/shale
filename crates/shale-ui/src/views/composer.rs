@@ -906,7 +906,12 @@ impl ShaleRootView {
         }
 
         // Context chips: local knowledge folder pills + pending URL pills + attached files
-        if !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_urls.is_empty() {
+        let image_total = self.state.composer_image_total();
+        if !attachments.is_empty()
+            || !knowledge_folders.is_empty()
+            || !pending_urls.is_empty()
+            || image_total.is_some()
+        {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
             for (idx, folder) in knowledge_folders.into_iter().enumerate() {
                 let enabled = folder.enabled && rag_enabled;
@@ -1137,18 +1142,24 @@ impl ShaleRootView {
                         ),
                 );
             }
-            if let Some(total) = self.state.composer_image_total() {
-                let mut label = format!(
-                    "{} image{} · {}",
-                    total.count,
-                    if total.count == 1 { "" } else { "s" },
-                    format_bytes(total.size_bytes)
-                );
-                if total.is_over_limit {
-                    label.push_str(" · oldest images will not be sent");
-                }
+            if let Some(total) = image_total {
+                let label = if total.count == 0 {
+                    "Oldest images will not be sent".to_owned()
+                } else {
+                    format!(
+                        "{} image{} · {}{}",
+                        total.count,
+                        if total.count == 1 { "" } else { "s" },
+                        format_bytes(total.size_bytes),
+                        if total.is_over_limit {
+                            " · oldest images will not be sent"
+                        } else {
+                            ""
+                        }
+                    )
+                };
                 let limit_hint = format!(
-                    "With the images sent earlier, this is more than one request to {} can hold.",
+                    "The images of this conversation are more than one request to {} can hold.",
                     self.state.active_provider.display_name()
                 );
                 chip_row = chip_row.child(

@@ -66,6 +66,7 @@ use crate::rss::sample_process_rss_bytes;
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::images::SmallerImage;
 use self::mcp::SavedAlwaysAllow;
 use self::models::initial_model_catalog_map;
 use self::providers::ProviderClientCache;
@@ -450,6 +451,8 @@ struct EngineState {
     /// Images that the user was told are left out because of a request limit. Later turns
     /// leave them out again, which is no news.
     reported_omitted_images: Mutex<HashSet<AttachmentId>>,
+    /// Images of earlier messages that the user was told are made smaller for a provider.
+    reported_smaller_images: Mutex<HashSet<SmallerImage>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
@@ -538,6 +541,7 @@ impl ShaleEngine {
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             reported_omitted_images: Mutex::new(HashSet::new()),
+            reported_smaller_images: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
@@ -657,6 +661,21 @@ impl EngineState {
                 NotificationLevel::Warning,
                 "Image Not Sent",
                 images::omitted_images_warning(omitted),
+            );
+        }
+    }
+
+    /// Tells the user which images were made smaller. Does nothing if there are none.
+    fn notify_images_made_smaller(&self, smaller: &[SmallerImage]) {
+        if !smaller.is_empty() {
+            self.notify(
+                NotificationLevel::Info,
+                if smaller.len() == 1 {
+                    "Image Made Smaller"
+                } else {
+                    "Images Made Smaller"
+                },
+                images::smaller_images_notice(smaller),
             );
         }
     }

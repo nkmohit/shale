@@ -18,8 +18,8 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::image_metadata::clean_history_images;
 use super::images::{
-    OmittedImage, fit_history_images, fit_request, left_out_images_notice, omit_oldest_images,
-    sent_images,
+    OmittedImage, SmallerImage, fit_history_images, fit_request, left_out_images_notice,
+    omit_oldest_images, sent_images,
 };
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
@@ -68,6 +68,21 @@ impl EngineState {
                 left_out_images_notice(&new, limits, provider),
             );
         }
+    }
+
+    /// Tells the user which images of earlier messages are made smaller, once for each image
+    /// and size. The stored images stay as they are, so every turn makes them smaller again.
+    fn report_smaller_history_images(&self, smaller: Vec<SmallerImage>) {
+        let mut reported = self
+            .reported_smaller_images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new: Vec<SmallerImage> = smaller
+            .into_iter()
+            .filter(|image| reported.insert(image.clone()))
+            .collect();
+        drop(reported);
+        self.notify_images_made_smaller(&new);
     }
 }
 
@@ -289,17 +304,18 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 task_state.cache_cleaned_images(conversation_id, &history);
                 // Images that are not sent anyway need no work. How many are left also decides
                 // how large each may be.
-                let left_out = omit_oldest_images(
-                    &mut history,
-                    request_limits.max_images.unwrap_or(usize::MAX),
-                    usize::MAX,
-                );
+                let image_count_limit = RequestLimits {
+                    max_body_bytes: None,
+                    ..request_limits
+                };
+                let left_out = omit_oldest_images(&mut history, image_count_limit, 0);
                 let limits = shale_providers::image_limits_for_request(
                     provider_kind,
                     sent_images(&history).images,
                 );
-                omitted.extend(fit_history_images(&mut history, limits, &fit_cancel));
-                (history, omitted, left_out)
+                let fitted = fit_history_images(&mut history, limits, &fit_cancel);
+                omitted.extend(fitted.omitted);
+                (history, omitted, fitted.smaller, left_out)
             });
             // Stop ends the turn at once. The task sees the same token and ends soon after.
             let fitted = tokio::select! {
@@ -321,11 +337,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 return;
             };
             match fitted {
-                Ok((fitted_history, omitted, left_out)) => {
+                Ok((fitted_history, omitted, smaller, left_out)) => {
                     history = fitted_history;
                     left_out_images = left_out;
                     if !suppress_events.load(Ordering::SeqCst) {
                         state.notify_images_not_sent(&omitted);
+                        state.report_smaller_history_images(smaller);
                     }
                 }
                 Err(err) => {

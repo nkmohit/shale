@@ -44,8 +44,8 @@ pub fn request_limits(
     match kind {
         // 100 images for models with a 200k-token context window and 600 for all others:
         // https://platform.claude.com/docs/en/build-with-claude/vision#request-limits
-        // 128 MB on the first-party API, 32 MB on the other platforms that Anthropic
-        // operates (AWS, Google Cloud, Microsoft Foundry):
+        // 128 MB on the first-party API. Other platforms take 20 MB (Amazon Bedrock), 30 MB or
+        // 32 MB. A gateway does not show which of them is behind it, so all get the lowest:
         // https://platform.claude.com/docs/en/api/overview#request-size-limits
         ProviderKind::Anthropic => RequestLimits {
             max_images: Some(match context_window {
@@ -55,7 +55,7 @@ pub fn request_limits(
             max_body_bytes: Some(if url_host(base_url) == ANTHROPIC_HOST {
                 128_000_000
             } else {
-                32_000_000
+                20_000_000
             }),
         },
         // OpenRouter picks the upstream itself, and documents only that the number of images
@@ -254,10 +254,11 @@ mod tests {
         assert_eq!(limits(first_party, Some(200_000)).max_images, Some(100));
         assert_eq!(limits(first_party, None).max_images, Some(100));
         for other in [
+            "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1",
             "https://example.services.ai.azure.com/anthropic/v1",
             "https://api.anthropic.com.example.com/v1",
         ] {
-            assert_eq!(limits(other, None).max_body_bytes, Some(32_000_000));
+            assert_eq!(limits(other, None).max_body_bytes, Some(20_000_000));
         }
     }
 

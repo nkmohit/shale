@@ -251,6 +251,7 @@ fn test_engine_state_with_store(
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         reported_omitted_images: Mutex::new(HashSet::new()),
+        reported_smaller_images: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
@@ -701,7 +702,7 @@ fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
     let ingest = |name: &str, bytes: &[u8]| {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).expect("write image");
-        ingest_local_file(&path.to_string_lossy())
+        ingest_local_file(&path.to_string_lossy()).map(|file| file.attachment)
     };
 
     let mut webp = Vec::new();
@@ -754,6 +755,14 @@ fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
             );
         }
     }
+
+    let wide = dir.path().join("wide.tiff");
+    image::DynamicImage::new_rgb8(9_000, 18)
+        .save_with_format(&wide, image::ImageFormat::Tiff)
+        .expect("write tiff");
+    let file = ingest_local_file(&wide.to_string_lossy()).expect("converted");
+    let change = file.smaller_image.expect("made smaller").change;
+    assert_eq!((change.from, change.to), ((9_000, 18), (8_000, 16)));
 
     let limits = shale_providers::PORTABLE_IMAGE_LIMITS;
     let mut seed = 1_u32;

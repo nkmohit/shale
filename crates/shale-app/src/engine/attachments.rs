@@ -5,11 +5,29 @@ use tokio_util::sync::CancellationToken;
 
 use super::foreign_image::{ForeignFormat, max_image_file_bytes};
 use super::image_metadata::strip_image_metadata;
-use super::images::{convert_foreign_image, fit_image_attachment};
+use super::images::{SizeChange, SmallerImage, convert_foreign_image, fit_image_attachment};
 use super::knowledge::handle_add_knowledge_folder;
 use super::*;
 
+/// An attachment made from a local file.
+pub(super) struct IngestedFile {
+    pub(super) attachment: Attachment,
+    /// Set for an image that was made smaller.
+    pub(super) smaller_image: Option<SmallerImage>,
+}
+
+impl From<Attachment> for IngestedFile {
+    fn from(attachment: Attachment) -> Self {
+        Self {
+            attachment,
+            smaller_image: None,
+        }
+    }
+}
+
 pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<String>) {
+    // One notification for all of them, because a drop can hold many files.
+    let mut smaller_images = Vec::new();
     for raw_path in paths {
         let trimmed = raw_path.trim().to_owned();
         if trimmed.is_empty() {
@@ -48,9 +66,10 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
 
         let ingest_path = trimmed.clone();
         match tokio::task::spawn_blocking(move || ingest_local_file(&ingest_path)).await {
-            Ok(Ok(attachment)) => {
+            Ok(Ok(file)) => {
+                smaller_images.extend(file.smaller_image);
                 state.emit(CoreEvent::ContextAttachmentReady {
-                    attachment,
+                    attachment: file.attachment,
                     source_url: None,
                 });
             }
@@ -73,6 +92,7 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
             Err(err) => tracing::error!(error = %err, "attach_files ingestion task panicked"),
         }
     }
+    state.notify_images_made_smaller(&smaller_images);
 }
 
 /// Reads a local file into an attachment.
@@ -80,7 +100,7 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
 /// The attachment keeps only the file's name. Its `path` stays empty because
 /// attachments are saved to SQLite, and the full path would record the OS
 /// username and folder layout there.
-pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
+pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> {
     use std::io::Read as _;
 
     let path = std::path::Path::new(raw_path);
@@ -125,10 +145,13 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         if bytes.is_empty() {
             return Err("image file is empty".into());
         }
+        let mut converted_size = None;
         // Formats that no provider reads become PNG or JPEG first, so that everything below
         // sees only images that can be sent.
         if let Some(format) = ForeignFormat::from_content(&bytes) {
-            bytes = convert_foreign_image(&bytes, format)?;
+            let converted = convert_foreign_image(bytes, format)?;
+            converted_size = converted.size_change;
+            bytes = converted.bytes;
         } else if bytes.len() > shale_core::MAX_IMAGE_BYTES {
             // Something else with the extension of a format that may be larger.
             return Err(format!(
@@ -155,13 +178,28 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             path: None,
             data_base64: Some(data_base64),
         };
-        fit_image_attachment(
+        let fitted_size = fit_image_attachment(
             &mut attachment,
             shale_providers::PORTABLE_IMAGE_LIMITS,
             &CancellationToken::new(),
         )
         .map_err(|reason| format!("image cannot be sent: {reason}"))?;
-        return Ok(attachment);
+        let size_change = match (converted_size, fitted_size) {
+            (Some(first), Some(second)) => Some(SizeChange {
+                from: first.from,
+                to: second.to,
+            }),
+            (first, second) => first.or(second),
+        };
+        let smaller_image = size_change.map(|change| SmallerImage {
+            id: attachment.id,
+            name: attachment.name.clone(),
+            change,
+        });
+        return Ok(IngestedFile {
+            attachment,
+            smaller_image,
+        });
     }
 
     // 2. PDF documents via shale-store's pure-Rust text extractor
@@ -206,7 +244,8 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             size_bytes,
             path: None,
             data_base64: Some(data_base64),
-        });
+        }
+        .into());
     }
 
     // 3. Text, code, Markdown, JSON, YAML, TOML, SQL, etc. (bounded at 512 KiB)
@@ -261,7 +300,8 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         size_bytes,
         path: None,
         data_base64: Some(data_base64),
-    })
+    }
+    .into())
 }
 
 fn is_image_extension(ext: &str) -> bool {
@@ -357,7 +397,9 @@ mod tests {
         for (name, bytes) in files {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).unwrap();
-            let attachment = ingest_local_file(&path.to_string_lossy()).unwrap();
+            let attachment = ingest_local_file(&path.to_string_lossy())
+                .unwrap()
+                .attachment;
             assert_eq!(attachment.name, name);
             assert_eq!(attachment.path, None, "{name}");
         }

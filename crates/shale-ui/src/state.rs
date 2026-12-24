@@ -864,7 +864,8 @@ impl InChatFindMatch {
     }
 }
 
-/// Running total of the images in the composer, as shown next to their chips.
+/// Running total of the images in the composer, as shown next to their chips. The count is zero
+/// for a message without images that comes after too many of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComposerImageTotal {
     pub count: usize,
@@ -2508,7 +2509,8 @@ impl ShaleUiState {
             .unwrap_or_default()
     }
 
-    /// Number and total size of the images in the composer, or `None` without any.
+    /// Number and total size of the images in the composer, or `None` when it has none and all
+    /// earlier images fit into the next request.
     #[must_use]
     pub fn composer_image_total(&self) -> Option<ComposerImageTotal> {
         let images = || {
@@ -2517,16 +2519,19 @@ impl ShaleUiState {
                 .filter(|attachment| attachment.kind == AttachmentKind::Image)
         };
         let count = images().count();
-        if count == 0 {
+        let replayed = self.replayed_images();
+        // Arena sends no earlier images, so they matter there only next to new ones.
+        if count == 0 && (replayed.images == 0 || self.arena_session.is_some()) {
             return None;
         }
         let new_images = ImageUsage::of_new(&self.composer_attachments);
-        Some(ComposerImageTotal {
+        let is_over_limit = !self
+            .active_request_limits()
+            .allows(replayed.plus(new_images));
+        (count > 0 || is_over_limit).then(|| ComposerImageTotal {
             count,
             size_bytes: images().map(|image| image.size_bytes).sum(),
-            is_over_limit: !self
-                .active_request_limits()
-                .allows(self.replayed_images().plus(new_images)),
+            is_over_limit,
         })
     }
 
@@ -10650,6 +10655,23 @@ mod tests {
         state.rebuild_active_path_cache();
         assert_eq!(state.composer_image_total(), None);
 
+        // A message without images also sends the earlier ones again.
+        state.active_provider = ProviderKind::OpenRouter;
+        let tree = state.active_tree.as_mut().expect("tree");
+        let mut many = Message::user(tree.conversation().id, Some(earlier_id), "More");
+        many.attachments = vec![test_image("small.png", 30); 100];
+        let many_id = tree.insert_message(many).expect("message");
+        state.rebuild_active_path_cache();
+        let total = state.composer_image_total().expect("a warning");
+        assert_eq!((total.count, total.is_over_limit), (0, true));
+        state.active_provider = ProviderKind::OpenAi;
+        assert_eq!(state.composer_image_total(), None);
+        // Only the images before an edited message are sent with it.
+        state.active_provider = ProviderKind::OpenRouter;
+        state.editing_message_id = Some(many_id);
+        assert_eq!(state.composer_image_total(), None);
+
+        state.active_provider = ProviderKind::Google;
         assert!(state.attach_to_composer(test_image("new.png", 3_000_000)));
         let total = state.composer_image_total().expect("an image");
         assert_eq!((total.count, total.size_bytes), (1, 3_000_000));

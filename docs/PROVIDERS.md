@@ -70,15 +70,16 @@ Every turn sends the images of earlier messages again, so Shale keeps each reque
 
 | Provider | Images per request | Request size |
 | --- | --- | --- |
-| Anthropic | 600, or 100 for models with a context window of up to 200k tokens | 128 MB, or 32 MB with another base URL |
+| Anthropic | 600, or 100 for models with a context window of up to 200k tokens | 128 MB, or 20 MB with another base URL (the limit of Amazon Bedrock, the strictest platform) |
 | Google Gemini | 3,600 | 20 MB |
 | OpenAI and compatible | 1,500 | 512 MB |
 | OpenRouter | 100 | 20 MB (the strictest known upstream) |
 | Ollama, LM Studio | No documented limit | No documented limit |
 
 - An attachment that does not fit into one request is refused when you add it. The composer shows how many images are attached and how large they are, and warns when older images will be left out.
-- When a conversation has more images than fit, the oldest are left out of the request. The model gets a short note in their place, and you are told once. The stored conversation does not change.
-- BMP and TIFF files become PNG or JPEG when you attach them. A TIFF keeps its first page.
+- When a conversation has more images than fit, the oldest are left out of the request. The model gets a short note in their place, and you are told once. The stored conversation does not change. Several are left out at a time, so that the start of the conversation stays the same for some turns and the prompt cache of the provider keeps working.
+- A picture that is too large for a provider is made smaller, and a notification gives the old and the new size.
+- BMP and TIFF files become PNG or JPEG when you attach them. A TIFF keeps its first page and its color profile. TIFF files with a color palette or YCbCr colors cannot be read: export them as PNG or JPEG first. A conversion that takes longer than 30 seconds is stopped.
 - HEIC and AVIF files are read by the operating system. macOS can read HEIC, and AVIF from macOS 13. Windows needs "HEIF Image Extensions" with "HEVC Video Extensions" (HEIC) or "AV1 Video Extension" (AVIF) from the Microsoft Store. On Linux, export the picture as JPEG or PNG first.
 
 ## Built-In Provider Presets
