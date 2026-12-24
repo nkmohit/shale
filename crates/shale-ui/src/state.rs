@@ -140,14 +140,9 @@ pub const INSPECTOR_AUTO_COLLAPSE_WIDTH: f32 = 1180.0;
 /// Viewport width breakpoint below which opening the Artifact Pane auto-collapses the Inspector.
 pub const ARTIFACT_PANE_AUTO_COLLAPSE_WIDTH: f32 = 1280.0;
 
-/// Minimum resizable width of the right-hand Artifact / Diff Side Pane in logical pixels.
-pub const ARTIFACT_PANE_MIN_WIDTH: f32 = 360.0;
-
-/// Maximum resizable width of the right-hand Artifact / Diff Side Pane in logical pixels.
-pub const ARTIFACT_PANE_MAX_WIDTH: f32 = 680.0;
-
-/// Default width of the right-hand Artifact / Diff Side Pane in logical pixels.
-pub const ARTIFACT_PANE_DEFAULT_WIDTH: f32 = 460.0;
+pub use shale_core::artifact::{
+    ARTIFACT_PANE_DEFAULT_WIDTH, ARTIFACT_PANE_MAX_WIDTH, ARTIFACT_PANE_MIN_WIDTH,
+};
 
 /// Maximum number of message citation entries retained in memory across conversations.
 ///
@@ -2646,6 +2641,8 @@ pub struct ShaleUiState {
     pub global_quick_ask_shortcut: String,
     /// Carried through saves unchanged; see [`AppPreferences::keep_in_tray`].
     pub keep_in_tray: bool,
+    /// Whether the next launch opens the chat that was used last.
+    pub restore_last_conversation: bool,
     pub global_hotkey_status: GlobalHotkeyStatus,
     pub recording_global_shortcut: bool,
     pub global_shortcut_conflict: Option<String>,
@@ -2947,6 +2944,7 @@ impl Default for ShaleUiState {
             update_check_result: None,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
+            restore_last_conversation: true,
             global_hotkey_status: GlobalHotkeyStatus::default(),
             recording_global_shortcut: false,
             global_shortcut_conflict: None,
@@ -4266,6 +4264,8 @@ impl ShaleUiState {
     /// and manual user overrides.
     pub fn toggle_inspector_for_width(&mut self, viewport_width: f32) {
         let currently_collapsed = self.effective_inspector_collapsed_for_width(viewport_width);
+        // From here on the inspector is as the user wants it.
+        self.artifact_pane.restore_inspector_on_close = false;
         if currently_collapsed {
             self.inspector_collapsed = false;
             self.inspector_user_pinned_open = viewport_width < INSPECTOR_AUTO_COLLAPSE_WIDTH;
@@ -5921,7 +5921,13 @@ impl ShaleUiState {
                 let hydrate_window = !self.multi_window_scoped || !self.preferences_hydrated;
                 if hydrate_window {
                     self.sidebar_collapsed = preferences.sidebar_collapsed;
-                    self.inspector_collapsed = preferences.inspector_collapsed;
+                    // The saved value leaves out a collapse that only makes room for
+                    // the artifact pane, so keep that one while it lasts.
+                    self.inspector_collapsed = preferences.inspector_collapsed
+                        || self.artifact_pane.restore_inspector_on_close;
+                    self.artifact_pane.open = preferences.artifact_pane_open;
+                    self.artifact_pane
+                        .set_width(preferences.artifact_pane_width_px);
                 }
                 self.preferences_hydrated = true;
                 self.preference_states_before_hydration.clear();
@@ -5938,6 +5944,7 @@ impl ShaleUiState {
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
                 self.keep_in_tray = preferences.keep_in_tray;
+                self.restore_last_conversation = preferences.restore_last_conversation;
                 self.global_hotkey_status.shortcut =
                     format_global_shortcut_display(&self.global_quick_ask_shortcut);
                 self.knowledge_embeddings = preferences.knowledge_embeddings;
@@ -7847,7 +7854,11 @@ impl ShaleUiState {
             show_perf_chip: self.show_perf_chip,
             show_timestamps: self.show_timestamps,
             sidebar_collapsed: self.sidebar_collapsed,
-            inspector_collapsed: self.inspector_collapsed,
+            // Making room for the artifact pane is not the user's choice.
+            inspector_collapsed: self.inspector_collapsed
+                && !self.artifact_pane.restore_inspector_on_close,
+            artifact_pane_open: self.artifact_pane.open,
+            artifact_pane_width_px: self.artifact_pane.width_px,
             reduced_motion: self.reduced_motion,
             always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
@@ -7860,6 +7871,7 @@ impl ShaleUiState {
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,
+            restore_last_conversation: self.restore_last_conversation,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
             web_search: self.web_search.clone(),
             voice: self.voice.clone(),
@@ -14526,6 +14538,31 @@ mod tests {
             state.in_chat_find_matches_for_message(follow_up_id, InChatFindField::Content),
             [(5, 0..3)]
         );
+    }
+
+    #[test]
+    fn collapsing_the_inspector_for_the_artifact_pane_is_never_saved() {
+        let mut state = ShaleUiState {
+            inspector_collapsed: true,
+            ..ShaleUiState::default()
+        };
+        state.artifact_pane.open = true;
+        state.artifact_pane.set_width(650.0);
+        state.artifact_pane.restore_inspector_on_close = true;
+
+        let saved = state.to_preferences();
+        assert!(!saved.inspector_collapsed);
+        let mut relaunched = ShaleUiState::default();
+        relaunched.apply_core_event(CoreEvent::PreferencesLoaded { preferences: saved });
+        assert!(!relaunched.inspector_collapsed);
+        assert!(relaunched.artifact_pane.open);
+        assert_eq!(relaunched.artifact_pane.width_px, 650.0);
+
+        // Showing and hiding it by hand meanwhile is the user's own choice.
+        state.toggle_inspector_for_width(1_200.0);
+        assert!(!state.to_preferences().inspector_collapsed);
+        state.toggle_inspector_for_width(1_200.0);
+        assert!(state.to_preferences().inspector_collapsed);
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod arena_history;
 mod assistant_stream;
 mod attachments;
 mod bootstrap;
+mod chat_restore;
 mod compaction;
 mod conversations;
 mod costs;
@@ -56,10 +57,11 @@ mod panic_tests;
 mod tests;
 
 pub use self::mcp::BrowserOpener;
+pub use chat_restore::ChatRestoreMark;
 pub use diagnostics::EngineRegistrySnapshot;
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
 pub use preferences::save_preference_changes_after_shutdown;
-pub use settings::persisted_quick_ask_shortcut;
+pub use settings::{persisted_quick_ask_shortcut, persisted_restore_last_conversation};
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -226,6 +228,18 @@ const FILTERED_TOOL_CALL_REASON: &str =
 /// Per-probe timeout for concurrent local runtime discovery.
 const DEFAULT_LOCAL_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_200);
 
+/// Chat that the engine loads at startup, unless another one was selected first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InitialConversation {
+    /// The first chat in the sidebar.
+    #[default]
+    First,
+    /// The chat that was open last, if it still exists.
+    Saved(ConversationId),
+    /// None, so that the window shows an empty new chat.
+    NewChat,
+}
+
 /// Runtime tuning knobs for [`ShaleEngine`].
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -252,6 +266,11 @@ pub struct EngineConfig {
     /// Start in lightweight Quick Ask mode, skipping initial conversation tree
     /// loading and persisted MCP server connections during bootstrap.
     pub quick_ask_mode: bool,
+    /// Chat to load at startup. Quick Ask mode loads none.
+    pub initial_conversation: InitialConversation,
+    /// Set in the store before the startup chat is loaded. Whoever shows the chat
+    /// clears it. `None` when nobody does (headless or tests).
+    pub chat_restore_mark: Option<Arc<ChatRestoreMark>>,
     /// Optional explicit byte budget for tool outputs sent back to the model.
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
@@ -291,6 +310,8 @@ impl Default for EngineConfig {
             local_discovery_targets: None,
             export_dir_override: None,
             quick_ask_mode: false,
+            initial_conversation: InitialConversation::First,
+            chat_restore_mark: None,
             tool_output_budget: None,
             browser_opener: BrowserOpener::default(),
             web_search_endpoint_override: None,

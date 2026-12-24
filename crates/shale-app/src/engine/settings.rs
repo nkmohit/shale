@@ -677,6 +677,18 @@ pub fn persisted_quick_ask_shortcut(store: &Store) -> String {
         .global_quick_ask_shortcut
 }
 
+/// Whether the user wants a launch to open the last chat. Unreadable preferences count
+/// as the default; bootstrap reports them.
+#[must_use]
+pub fn persisted_restore_last_conversation(store: &Store) -> bool {
+    read_preferences(store)
+        .ok()
+        .flatten()
+        .map(|decoded| decoded.preferences)
+        .unwrap_or_default()
+        .restore_last_conversation
+}
+
 /// Forwards `command` to the app's hotkey daemon and broadcasts the resulting
 /// status. A rebind is saved only once the daemon accepts it, so a rejected
 /// shortcut never replaces the working one at the next start. Runs on its own

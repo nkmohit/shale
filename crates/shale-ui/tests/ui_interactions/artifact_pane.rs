@@ -661,3 +661,123 @@ fn artifact_pane_shows_diff_without_hunk_ranges(cx: &mut TestAppContext) {
     })
     .expect("window update");
 }
+
+/// Opens a window of `width` and returns it with the preferences it saves.
+fn open_with_saved_preferences(
+    cx: &mut TestAppContext,
+    state: shale_ui::ShaleUiState,
+    width: f32,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<ShaleRootView>,
+    Arc<Mutex<Vec<shale_core::AppPreferences>>>,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let saves = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&saves);
+    let on_command: CommandCallback = Arc::new(move |command| {
+        if let AppCommand::SavePreferences { preferences } = command {
+            sink.lock().unwrap().push(preferences);
+        }
+    });
+    let mut content = None;
+    let handle = cx.open_window(size(px(width), px(800.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, on_command, window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    (
+        handle.into(),
+        content.expect("root view constructed"),
+        saves,
+    )
+}
+
+#[gpui_kit::test]
+fn artifact_pane_saves_open_state_and_width_without_the_auto_collapse(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.inspector_collapsed = false;
+    let (handle, view, saves) = open_with_saved_preferences(cx, state, 1200.);
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.toggle_artifact_pane(window, cx));
+        assert!(view.read(cx).state().inspector_collapsed);
+    })
+    .unwrap();
+    {
+        let saves = saves.lock().unwrap();
+        assert_eq!(saves.len(), 1);
+        assert!(saves[0].artifact_pane_open);
+        assert!(!saves[0].inspector_collapsed, "the user never collapsed it");
+    }
+
+    let left_edge = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let pane = window.try_find("shale-artifact-pane").expect("pane");
+            point(pane.bounds().origin.x + px(2.), pane.bounds().center().y)
+        })
+        .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let (left, none) = (gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+    vcx.simulate_mouse_down(left_edge, left, none);
+    for step in 1..=4_u8 {
+        let position = point(left_edge.x - px(20. * f32::from(step)), left_edge.y);
+        vcx.simulate_mouse_move(position, Some(left), none);
+    }
+    assert_eq!(saves.lock().unwrap().len(), 1, "saved during the drag");
+    vcx.simulate_mouse_up(point(left_edge.x - px(80.), left_edge.y), left, none);
+    {
+        let saves = saves.lock().unwrap();
+        assert_eq!(saves.len(), 2, "one save per drag");
+        assert_eq!(saves[1].artifact_pane_width_px, 540.0);
+    }
+
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |view, cx| view.close_artifact_pane(cx));
+    })
+    .unwrap();
+    assert!(!saves.lock().unwrap()[2].artifact_pane_open);
+}
+
+#[gpui_kit::test]
+fn restored_artifact_pane_makes_room_only_in_a_narrow_window(cx: &mut TestAppContext) {
+    for (width, collapsed) in [(1200., true), (1600., false)] {
+        let mut state = shale_ui::ShaleUiState::default();
+        state.multi_window_scoped = true;
+        let (handle, view, _) = open_with_saved_preferences(cx, state, width);
+        cx.update_window(handle, |_, window, cx| {
+            let preferences = shale_core::AppPreferences {
+                inspector_collapsed: false,
+                artifact_pane_open: true,
+                ..Default::default()
+            };
+            view.update(cx, |view, cx| {
+                view.apply_core_event(CoreEvent::PreferencesLoaded { preferences }, window, cx);
+            });
+            let state = view.read(cx).state();
+            assert!(state.artifact_pane.open);
+            assert_eq!(state.inspector_collapsed, collapsed, "at {width}px");
+            assert!(!state.to_preferences().inspector_collapsed);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn reopening_the_last_chat_can_be_turned_off_in_settings(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = shale_ui::AppMode::Settings;
+    state.settings_tab = shale_ui::SettingsTab::General;
+    let (handle, view, saves) = open_with_saved_preferences(cx, state, 1440.);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("general-restore-last-chat", cx);
+        assert!(!view.read(cx).state().restore_last_conversation);
+    })
+    .unwrap();
+    assert!(!saves.lock().unwrap()[0].restore_last_conversation);
+}

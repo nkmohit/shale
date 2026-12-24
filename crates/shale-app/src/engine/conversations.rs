@@ -897,7 +897,7 @@ pub(super) async fn handle_move_conversation_to_folder(
 }
 
 impl EngineState {
-    pub(super) async fn emit_conversations_loaded(self: &Arc<Self>) -> Option<ConversationId> {
+    pub(super) async fn emit_conversations_loaded(self: &Arc<Self>) -> Vec<ConversationId> {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
             let conversations = store.list_conversations()?;
@@ -907,12 +907,12 @@ impl EngineState {
         .await
         {
             Ok(Ok((conversations, folders))) => {
-                let first_id = conversations.first().map(|c| c.id);
+                let ids = conversations.iter().map(|c| c.id).collect();
                 self.emit(CoreEvent::ConversationsLoaded {
                     conversations,
                     folders,
                 });
-                first_id
+                ids
             }
             Ok(Err(err)) => {
                 self.notify(
@@ -920,11 +920,11 @@ impl EngineState {
                     "Storage Error",
                     format!("Failed to load conversations: {err}"),
                 );
-                None
+                Vec::new()
             }
             Err(err) => {
                 tracing::error!(error = %err, "blocking task panicked while loading conversations");
-                None
+                Vec::new()
             }
         }
     }

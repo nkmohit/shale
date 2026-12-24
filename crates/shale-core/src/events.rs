@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::{ArenaColumn, ArenaSession, ArenaSessionSummary};
+use crate::artifact::{
+    ARTIFACT_PANE_DEFAULT_WIDTH, ARTIFACT_PANE_MAX_WIDTH, ARTIFACT_PANE_MIN_WIDTH,
+};
 use crate::context_budget::SpendScope;
 use crate::elicitation::{ElicitationRequest, ElicitationResponse};
 use crate::ids::{
@@ -340,6 +343,10 @@ pub struct AppPreferences {
     pub show_timestamps: bool,
     pub sidebar_collapsed: bool,
     pub inspector_collapsed: bool,
+    pub artifact_pane_open: bool,
+    pub artifact_pane_width_px: f32,
+    /// Whether a launch opens the chat that was used last instead of a new one.
+    pub restore_last_conversation: bool,
     pub reduced_motion: bool,
     pub always_visible_focus_rings: bool,
     pub monthly_budget_usd: f64,
@@ -404,6 +411,9 @@ impl Default for AppPreferences {
             show_timestamps: true,
             sidebar_collapsed: false,
             inspector_collapsed: true,
+            artifact_pane_open: false,
+            artifact_pane_width_px: ARTIFACT_PANE_DEFAULT_WIDTH,
+            restore_last_conversation: true,
             reduced_motion: false,
             always_visible_focus_rings: false,
             monthly_budget_usd: 25.0,
@@ -643,6 +653,14 @@ impl AppPreferences {
             self.line_height = 1.55;
         } else {
             self.line_height = self.line_height.clamp(1.3, 1.9);
+        }
+
+        if !self.artifact_pane_width_px.is_finite() {
+            self.artifact_pane_width_px = ARTIFACT_PANE_DEFAULT_WIDTH;
+        } else {
+            self.artifact_pane_width_px = self
+                .artifact_pane_width_px
+                .clamp(ARTIFACT_PANE_MIN_WIDTH, ARTIFACT_PANE_MAX_WIDTH);
         }
 
         if !self.monthly_budget_usd.is_finite() || self.monthly_budget_usd < 0.0 {

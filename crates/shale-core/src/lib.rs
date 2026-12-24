@@ -29,6 +29,7 @@ pub mod preset;
 pub mod prompts;
 pub mod provider;
 pub mod save;
+pub mod session;
 pub mod text;
 pub mod text_encoding;
 pub mod theme;
@@ -1443,6 +1444,37 @@ mod tests {
             ratio > 5.0 && ratio < 5.5,
             "50% white on black expected ~5.32:1, got {ratio:.2}:1"
         );
+    }
+
+    #[test]
+    fn artifact_pane_preferences_default_for_old_files_clamp_and_round_trip() {
+        use crate::artifact::{
+            ARTIFACT_PANE_DEFAULT_WIDTH, ARTIFACT_PANE_MAX_WIDTH, ARTIFACT_PANE_MIN_WIDTH,
+        };
+
+        // Preferences saved before the fields existed.
+        let old: AppPreferences = serde_json::from_str("{}").expect("deserialize");
+        assert!(!old.artifact_pane_open);
+        assert_eq!(old.artifact_pane_width_px, 460.0);
+        assert!(old.restore_last_conversation);
+
+        for (raw, expected) in [
+            (650.0, 650.0),
+            (10.0, ARTIFACT_PANE_MIN_WIDTH),
+            (9_000.0, ARTIFACT_PANE_MAX_WIDTH),
+            (f32::NAN, ARTIFACT_PANE_DEFAULT_WIDTH),
+        ] {
+            let mut prefs = AppPreferences {
+                artifact_pane_open: true,
+                artifact_pane_width_px: raw,
+                ..AppPreferences::default()
+            };
+            prefs.sanitize();
+            assert_eq!(prefs.artifact_pane_width_px, expected);
+            let json = serde_json::to_string(&prefs).expect("serialize");
+            let loaded: AppPreferences = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(loaded, prefs);
+        }
     }
 
     #[test]
