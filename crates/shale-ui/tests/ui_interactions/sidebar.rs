@@ -1064,6 +1064,11 @@ fn sidebar_keys_toggle_folders_rename_rows_and_open_the_action_tray(cx: &mut Tes
                 if *conversation_id == target
         )));
 
+        // The button is gone, and the list has the focus again without a click.
+        let before = view.read(cx).state().sidebar_focus;
+        window.press("down", cx);
+        assert_ne!(view.read(cx).state().sidebar_focus, before);
+
         // Folder: Left closes, Right opens, Enter toggles, F2 renames.
         view.update(cx, |v, cx| {
             v.sidebar_search_input().clone().update(cx, |input, cx| {
@@ -1185,6 +1190,270 @@ fn superseded_selection_is_not_revived_by_another_windows_load(cx: &mut TestAppC
             );
         });
         assert_eq!(view.read(cx).state().active_conversation_id(), active_id);
+    })
+    .unwrap();
+}
+
+/// Presses the key and sends the repeats of a held key before the release.
+fn hold(window: &mut gpui_kit::Window, key: &'static str, cx: &mut gpui_kit::App) {
+    use gpui_kit::{InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke};
+
+    let keystroke = Keystroke::parse(key).expect("key");
+    for is_held in [false, true, true, true] {
+        let event = KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held,
+            prefer_character_input: false,
+        };
+        window.dispatch_event(event.to_platform_input(), cx);
+        window.render_frame(cx);
+    }
+    window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+}
+
+#[gpui_kit::test]
+fn every_way_out_of_the_action_tray_gives_the_focus_back_to_the_list(cx: &mut TestAppContext) {
+    // The first folder of the demo holds the thread, so all actions are offered.
+    let mut state = demo_showcase_state();
+    let folder_id = state.folders[0].id;
+    let target = state
+        .active_conversation_id()
+        .expect("the demo has an open thread");
+    for conversation in &mut state.conversations {
+        if conversation.id == target {
+            conversation.pinned = false;
+            conversation.folder_id = Some(folder_id);
+        }
+    }
+    state.bump_sidebar_generation();
+    let actions = [
+        "thread-action-pin",
+        "thread-action-fork",
+        "thread-action-new-window",
+        "thread-action-move-folder-0",
+        "thread-action-unfile",
+        "sidebar-rename-cancel",
+    ];
+
+    for action in actions {
+        let (handle, view, _) = mount_window(cx, state.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |v, _| {
+                v.state_mut()
+                    .focus_sidebar_row(SidebarFocusTarget::Conversation(target))
+            });
+            window.press("shift-f10", cx);
+            window.render_frame(cx);
+            if action == "sidebar-rename-cancel" {
+                window.click("thread-action-rename", cx);
+                window.render_frame(cx);
+            }
+            window.click(action, cx);
+            window.render_frame(cx);
+
+            view.update(cx, |v, _| {
+                v.state_mut()
+                    .focus_sidebar_row(SidebarFocusTarget::Folder(folder_id))
+            });
+            window.press("down", cx);
+            assert_ne!(
+                view.read(cx).state().sidebar_focus,
+                Some(SidebarFocusTarget::Folder(folder_id)),
+                "arrow keys must work after {action}"
+            );
+            window.press(&mod_shortcut("k"), cx);
+            assert!(
+                view.read(cx).state().command_palette_open,
+                "shortcuts must work after {action}"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn delete_key_asks_about_the_focused_thread_after_the_list_moved(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let deletes = || {
+        let commands = commands.lock().unwrap();
+        commands
+            .iter()
+            .filter(|c| matches!(c, AppCommand::DeleteConversation { .. }))
+            .count()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("down", cx);
+        let target = view.read(cx).state().visible_sidebar_conversation_ids()[1];
+        let mut moved = view.read(cx).state().conversations[5].clone();
+        moved.pinned = true;
+        moved.updated_at = chrono::Utc::now();
+        view.update(cx, |v, cx| {
+            let event = CoreEvent::ConversationSummaryUpdated { summary: moved };
+            v.apply_core_event(event, window, cx);
+        });
+
+        // Holding the key asks once and never answers the question.
+        for key in ["delete", "backspace"] {
+            hold(window, key, cx);
+            let pending = view
+                .read(cx)
+                .state()
+                .pending_delete
+                .clone()
+                .expect("asks first");
+            assert!(matches!(
+                pending.target,
+                shale_ui::DeleteTarget::Conversation { conversation_id, .. }
+                    if conversation_id == target
+            ));
+            assert_eq!(deletes(), 0);
+
+            // Cancel has the focus, and the list gets it back.
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).state().pending_delete.is_none());
+            assert_eq!(deletes(), 0);
+            assert_eq!(view.read(cx).state().sidebar_focus, thread(target));
+        }
+
+        // In the search field the key edits the text.
+        view.update(cx, |v, cx| {
+            v.sidebar_search_input()
+                .clone()
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        window.render_frame(cx);
+        window.press("backspace", cx);
+        assert!(view.read(cx).state().pending_delete.is_none());
+
+        // There is no question for folders, so the key does nothing there.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        let folder_id = view.read(cx).state().folders[0].id;
+        view.update(cx, |v, _| {
+            v.state_mut()
+                .focus_sidebar_row(SidebarFocusTarget::Folder(folder_id))
+        });
+        commands.lock().unwrap().clear();
+        window.press("delete", cx);
+        assert!(view.read(cx).state().pending_delete.is_none());
+        assert!(commands.lock().unwrap().is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn enter_shows_the_focused_thread_in_a_window_of_the_app(cx: &mut TestAppContext) {
+    // Every window of the app has this flag, and ignores threads that it did not ask for.
+    let mut state = demo_showcase_state();
+    state.multi_window_scoped = true;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("down", cx);
+        let target = view.read(cx).state().visible_sidebar_conversation_ids()[1];
+        assert_eq!(view.read(cx).state().sidebar_focus, thread(target));
+        assert_ne!(view.read(cx).state().active_conversation_id(), Some(target));
+
+        commands.lock().unwrap().clear();
+        window.press("enter", cx);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::SelectConversation { conversation_id } if *conversation_id == target
+        )));
+
+        let mut conversation = shale_core::Conversation::new("Opened with Enter");
+        conversation.id = target;
+        view.update(cx, |v, cx| {
+            let tree = Box::new(shale_core::ConversationTree::new(conversation));
+            v.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+        });
+        assert_eq!(view.read(cx).state().active_conversation_id(), Some(target));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_keys_keep_the_focused_row_in_view_without_a_jump(cx: &mut TestAppContext) {
+    let now = chrono::Utc::now();
+    let mut state = shale_ui::ShaleUiState::default();
+    state.folders = (0..40)
+        .map(|i| shale_core::Folder {
+            id: shale_core::FolderId::new(),
+            name: format!("Folder {i:02}"),
+            sort_order: i,
+        })
+        .collect();
+    let folder_id = state.folders[20].id;
+    state.conversations = (0..100)
+        .map(|i| shale_core::ConversationSummary {
+            id: shale_core::ConversationId::new(),
+            title: format!("Thread {i:03}"),
+            folder_id: (i < 3).then_some(folder_id),
+            pinned: false,
+            preset_id: None,
+            created_at: now,
+            updated_at: now - chrono::Duration::minutes(i),
+            message_count: 1,
+            preview: None,
+        })
+        .collect();
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let list = view.read(cx).sidebar_list_state().clone();
+        let scroll_to = |item_ix: usize| {
+            list.scroll_to(gpui_kit::ListOffset {
+                item_ix,
+                offset_in_item: px(7.),
+            });
+        };
+        let scroll_top = || {
+            let top = list.logical_scroll_top();
+            // Rounded, because new row heights rescale the offset.
+            (top.item_ix, f32::from(top.offset_in_item).round())
+        };
+        let is_collapsed =
+            |cx: &gpui_kit::App| view.read(cx).state().collapsed_folders.contains(&folder_id);
+
+        window.render_frame(cx);
+        view.update(cx, |v, _| {
+            v.state_mut()
+                .focus_sidebar_row(SidebarFocusTarget::Folder(folder_id));
+        });
+        scroll_to(12);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-folder-20").is_some());
+
+        // The folder is in full view, so the list stays where it is.
+        let before = scroll_top();
+        for (key, collapsed) in [("left", true), ("right", false)] {
+            window.press(key, cx);
+            window.render_frame(cx);
+            assert_eq!(is_collapsed(cx), collapsed);
+            assert_eq!(scroll_top(), before, "{key} must not scroll the list");
+        }
+
+        // A held Enter toggles once.
+        hold(window, "enter", cx);
+        assert!(is_collapsed(cx));
+
+        // F2 on a row that was scrolled away brings it back, so that its input gets the keys.
+        scroll_to(100);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-folder-20").is_none());
+        window.press("f2", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().renaming_folder_id, Some(folder_id));
+        assert!(window.try_find("sidebar-folder-rename-confirm").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().renaming_folder_id, None);
+        assert!(window.try_find("sidebar-folder-20").is_some());
     })
     .unwrap();
 }

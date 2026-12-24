@@ -4617,25 +4617,50 @@ impl ShaleRootView {
         self.reveal_sidebar_focus(cx);
     }
 
-    /// Scrolls the focused sidebar row into view.
+    /// Scrolls the focused sidebar row into view. A row that is in full view does not move.
     fn reveal_sidebar_focus(&mut self, cx: &mut Context<Self>) {
         let row_count = self.state.sidebar_display_rows().len();
         self.sync_sidebar_list_state(row_count);
         if let Some(display_ix) = self.state.sidebar_focus_display_row() {
-            if self
-                .sidebar_list_state
-                .bounds_for_item(display_ix)
-                .is_some()
-            {
-                self.sidebar_list_state.scroll_to_reveal_item(display_ix);
-            } else {
-                self.sidebar_list_state.scroll_to(ListOffset {
+            let viewport = self.sidebar_list_state.viewport_bounds();
+            match self.sidebar_list_state.bounds_for_item(display_ix) {
+                Some(row) if row.top() >= viewport.top() && row.bottom() <= viewport.bottom() => {}
+                Some(_) => self.sidebar_list_state.scroll_to_reveal_item(display_ix),
+                None => self.sidebar_list_state.scroll_to(ListOffset {
                     item_ix: display_ix,
                     offset_in_item: px(0.),
-                });
+                }),
             }
         }
         cx.notify();
+    }
+
+    /// Handles Left and Right on the focused sidebar row. Returns `false` if there was nothing to
+    /// close, open or move to.
+    fn step_sidebar_tree(&mut self, expand: bool, cx: &mut Context<Self>) -> bool {
+        let before = self.state.visible_sidebar_focus();
+        if matches!(before, Some(SidebarFocusTarget::Folder(_))) {
+            // Before the folder toggles: that drops the measured row heights, and without them
+            // the list would scroll the folder to its top even if it was in full view.
+            self.reveal_sidebar_focus(cx);
+        }
+        if !self.state.step_sidebar_tree(expand) {
+            return false;
+        }
+        if self.state.visible_sidebar_focus() == before {
+            cx.notify();
+        } else {
+            self.reveal_sidebar_focus(cx);
+        }
+        true
+    }
+
+    /// Closes the action tray under a sidebar row and gives the focus back to the list. The
+    /// focused tray button is no longer drawn, and without a drawn focus target no key would
+    /// reach this view.
+    pub(crate) fn close_sidebar_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.active_thread_menu_id = None;
+        self.sidebar_list_focus.focus(window, cx);
     }
 
     /// Opens the focused conversation or toggles the focused folder. Returns `false` if the
@@ -4940,17 +4965,24 @@ impl ShaleRootView {
                         self.move_sidebar_focus(false, cx);
                         cx.stop_propagation();
                     }
-                    "enter" if sidebar_list_active && self.activate_sidebar_focus(cx) => {
+                    // Not while it is held, or a folder would open and close with every repeat.
+                    "enter"
+                        if sidebar_list_active
+                            && !event.is_held
+                            && self.activate_sidebar_focus(cx) =>
+                    {
                         cx.stop_propagation();
                     }
                     "left" | "right"
-                        if sidebar_rows_active && self.state.step_sidebar_tree(key == "right") =>
+                        if sidebar_rows_active && self.step_sidebar_tree(key == "right", cx) =>
                     {
-                        self.reveal_sidebar_focus(cx);
                         cx.stop_propagation();
                     }
                     "f2" if sidebar_rows_active => {
                         if let Some(target) = self.state.visible_sidebar_focus() {
+                            // The list draws only visible rows, and the input has to be drawn to
+                            // receive keys.
+                            self.reveal_sidebar_focus(cx);
                             self.begin_sidebar_rename(target, window, cx);
                             cx.stop_propagation();
                         }
@@ -4961,6 +4993,15 @@ impl ShaleRootView {
                             && self.open_focused_sidebar_tray(window, cx) =>
                     {
                         cx.stop_propagation();
+                    }
+                    "delete" | "backspace" if sidebar_rows_active && !event.is_held => {
+                        if let Some(SidebarFocusTarget::Conversation(id)) =
+                            self.state.visible_sidebar_focus()
+                        {
+                            self.reveal_sidebar_focus(cx);
+                            self.request_delete_conversation(id, window, cx);
+                            cx.stop_propagation();
+                        }
                     }
                     _ => {}
                 }

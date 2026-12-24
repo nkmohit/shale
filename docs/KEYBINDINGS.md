@@ -83,6 +83,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread or toggles focused sidebar folder |
 | Close / open folder | `←` / `→` | `Left` / `Right` | Focused Sidebar row. `Left` on a thread goes to its folder, `Right` on an open folder goes to its first thread |
 | Rename thread or folder | `F2` | `F2` | Focused Sidebar row |
+| Delete thread | `⌫` | `Delete` or `Backspace` | Focused Sidebar thread. Asks first |
 | Open thread actions | `⇧F10` | `Shift+F10` or `Menu` | Focused Sidebar thread. `Tab` goes to the actions |
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
 | Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |
@@ -111,6 +112,6 @@ Keybindings are registered on GPUI's action dispatch layer in `crates/shale-ui/s
 - **`"Shale"`** — Root workspace context handling navigation, mode switching, Settings (`cmd-,` / `ctrl-,`), Edit & Branch (`cmd-e` / `ctrl-e`), theme toggle (`cmd-shift-t` / `ctrl-shift-t`), presets (`1`–`9`), search, `SendPrompt`, and generation cancellation (`cmd-.` / `ctrl-.`).
 - **macOS menu bar (`register_app_menus`)** — `crates/shale-ui/src/menus.rs` binds menu items to the same actions. GPUI reads the key equivalents from the keymap, so it runs after `register_keybindings`.
 - **Input subscriptions (`InputEvent::PressEnter`)** — Composer, Arena composer, Quick Ask, Command Palette, Global Search, and In-Chat Find fields handle `Enter`, `Shift+Enter`, and `Cmd/Ctrl+Enter`.
-- **Capture-phase list navigation (`handle_capture_key_down`)** — Handles plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and the Sidebar list, which also handles `Left`, `Right`, `F2`, `Shift+F10`, and `Menu`.
+- **Capture-phase list navigation (`handle_capture_key_down`)** — Handles plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and the Sidebar list, which also handles `Left`, `Right`, `F2`, `Delete`, `Backspace`, `Shift+F10`, and `Menu`.
 
 Because `register_keybindings` binds `cmd-` on macOS (`#[cfg(target_os = "macos")]`) and `ctrl-` on Windows and Linux (`#[cfg(not(target_os = "macos"))]`), shortcuts follow native OS conventions out of the box.

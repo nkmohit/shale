@@ -922,9 +922,10 @@ fn render_sidebar_row(
                             .xsmall()
                             .icon(IconName::Close)
                             .accessibility_label("Cancel rename")
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 view_cancel.update(cx, |this, cx| {
                                     this.state.renaming_conversation_id = None;
+                                    this.sidebar_list_focus.focus(window, cx);
                                     cx.notify();
                                 });
                             }),
@@ -1125,7 +1126,7 @@ fn render_sidebar_row(
                                 IconName::Star
                             })
                             .label(if is_pinned { "Unpin" } else { "Pin" })
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 view_pin.update(cx, |this, cx| {
                                     let next_pinned = !is_pinned;
                                     if let Some(c) = this
@@ -1141,7 +1142,7 @@ fn render_sidebar_row(
                                     {
                                         t.conversation_mut().pinned = next_pinned;
                                     }
-                                    this.state.active_thread_menu_id = None;
+                                    this.close_sidebar_tray(window, cx);
                                     this.state.bump_sidebar_generation();
                                     this.emit_command(AppCommand::PinConversation {
                                         conversation_id: conv_id,
@@ -1175,9 +1176,9 @@ fn render_sidebar_row(
                             .xsmall()
                             .icon(IconName::ExternalLink)
                             .label("Fork")
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 view_fork.update(cx, |this, cx| {
-                                    this.state.active_thread_menu_id = None;
+                                    this.close_sidebar_tray(window, cx);
                                     this.emit_command(AppCommand::ForkConversation {
                                         conversation_id: conv_id,
                                         pivot_message_id: leaf_id,
@@ -1197,9 +1198,9 @@ fn render_sidebar_row(
                         .icon(IconName::ExternalLink)
                         .label("Open in New Window")
                         .accessibility_label("Open in New Window")
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             view_new_window.update(cx, |this, cx| {
-                                this.state.active_thread_menu_id = None;
+                                this.close_sidebar_tray(window, cx);
                                 this.open_new_window(Some(conv_id), cx);
                                 cx.notify();
                             });
@@ -1236,7 +1237,7 @@ fn render_sidebar_row(
                             .xsmall()
                             .icon(IconName::Folder)
                             .label(fname.clone())
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 view_move.update(cx, |this, cx| {
                                     let target = if is_current { None } else { Some(fid) };
                                     if let Some(c) = this
@@ -1252,7 +1253,7 @@ fn render_sidebar_row(
                                     {
                                         t.conversation_mut().folder_id = target;
                                     }
-                                    this.state.active_thread_menu_id = None;
+                                    this.close_sidebar_tray(window, cx);
                                     this.state.bump_sidebar_generation();
                                     this.emit_command(AppCommand::MoveConversationToFolder {
                                         conversation_id: conv_id,
@@ -1270,7 +1271,7 @@ fn render_sidebar_row(
                                 .ghost()
                                 .xsmall()
                                 .label("Unfile")
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     view_unfile.update(cx, |this, cx| {
                                         if let Some(c) = this
                                             .state
@@ -1285,7 +1286,7 @@ fn render_sidebar_row(
                                         {
                                             t.conversation_mut().folder_id = None;
                                         }
-                                        this.state.active_thread_menu_id = None;
+                                        this.close_sidebar_tray(window, cx);
                                         this.state.bump_sidebar_generation();
                                         this.emit_command(AppCommand::MoveConversationToFolder {
                                             conversation_id: conv_id,
