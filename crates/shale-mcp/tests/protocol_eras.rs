@@ -622,6 +622,35 @@ async fn http_subscription_survives_a_proxy_that_answers_404_for_a_while() {
     manager.shutdown().await;
 }
 
+/// The server itself still works, so every check of it succeeds. That must not
+/// open the forbidden subscription again and again.
+#[tokio::test]
+async fn http_subscription_forbidden_by_a_gateway_is_not_repeated() {
+    let server = ModernHttpServer::start(&[MODERN]).await;
+    server
+        .state
+        .forbid_subscriptions
+        .store(true, Ordering::SeqCst);
+    let manager = connected_manager(http(&server.url())).await;
+    assert!(
+        eventually(LONG, || {
+            server.state.count("modern subscriptions/listen") == 1
+                && server.state.count("modern tools/list") >= 2
+        })
+        .await,
+        "the refusal must be followed by one check of the server"
+    );
+    let lists = server.state.count("modern tools/list");
+    // Many times the pause before a repeated check.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let out = call(&manager, "query", json!({}), LONG).await;
+    assert!(!out.is_error);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.state.count("modern subscriptions/listen"), 1);
+    assert_eq!(server.state.count("modern tools/list"), lists);
+    manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn http_server_without_subscriptions_is_asked_only_once() {
     let server = ModernHttpServer::start(&[MODERN]).await;
