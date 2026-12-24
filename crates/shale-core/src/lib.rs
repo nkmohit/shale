@@ -59,7 +59,7 @@ pub use events::{
     DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
     IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
     KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationLevel, SearchIndexStatus, SendMode, UpdateCheckStatus,
+    NotificationLevel, ReturnedPromptSource, SearchIndexStatus, SendMode, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
@@ -90,7 +90,7 @@ pub use mermaid::{
     LayoutPoint, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS,
     MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
-pub use preset::{AssistantPreset, PresetInstance, builtin_presets};
+pub use preset::{AssistantPreset, LOCAL_PRIVATE_PRESET_ID, PresetInstance, builtin_presets};
 pub use prompts::{
     BUILTIN_PROMPT_VARIABLES, PROMPT_LIBRARY_SCHEMA_VERSION, PromptBuiltinContext, PromptCategory,
     PromptError, PromptImportMode, PromptImportReport, PromptLibrary, PromptLibraryExport,

@@ -11,6 +11,8 @@ use gpui_kit::{
     ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
 
+use shale_core::ProviderId;
+
 use crate::motion::render_streaming_caret;
 use crate::state::{AppMode, SettingsTab};
 use crate::theme::{
@@ -209,7 +211,10 @@ impl ShaleRootView {
                 for (idx, opt) in model_options.into_iter().enumerate() {
                     let is_selected = opt.provider == provider
                         && opt.model_id == model_id
-                        && (opt.provider_id == provider_id || provider_id.is_none());
+                        && (opt.provider_id == provider_id
+                            || provider_id.is_none()
+                            || (opt.provider_id.is_none()
+                                && provider_id == Some(ProviderId::UNRESOLVED)));
                     let opt_provider_id = opt.provider_id;
                     let opt_provider = opt.provider;
                     let opt_model_id = opt.model_id.clone();

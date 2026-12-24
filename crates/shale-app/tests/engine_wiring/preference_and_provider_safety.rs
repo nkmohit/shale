@@ -100,13 +100,13 @@ async fn message_for_a_local_model_is_never_sent_to_a_hosted_instance() {
             use_knowledge: false,
         })
         .unwrap();
-    let error = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::StreamError { error, .. } => Some(error),
+    let returned = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PromptReturned { content, .. } => Some(content),
         CoreEvent::StreamFinished { .. } => panic!("the message must not be answered"),
         _ => None,
     })
     .await;
-    assert!(error.contains("nothing was sent"), "{error}");
+    assert_eq!(returned, "private canary");
     let leaked = captured
         .lock()
         .unwrap()

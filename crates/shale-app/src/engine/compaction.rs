@@ -104,6 +104,19 @@ pub(super) async fn handle_compact_branch(
         return;
     }
 
+    // An offline summary would hide that the chosen model was never asked.
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: reason.clone(),
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
+
     state.flush_dirty_active_streams().await;
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);

@@ -38,6 +38,10 @@ impl PresetInstance {
     }
 }
 
+/// The built-in "Local Private" preset. It promises that nothing leaves the local network.
+pub const LOCAL_PRIVATE_PRESET_ID: PresetId =
+    PresetId::from_uuid(Uuid::from_u128(0x54a1_e000_0000_7000_8000_0000_0002_0005));
+
 /// Reusable assistant profile binding a system prompt, default model/parameters,
 /// enabled MCP servers, and optional quick-switch hotkey slot (`1..=9`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -138,7 +142,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             hotkey_slot: Some(4),
         },
         AssistantPreset {
-            id: PresetId::from_uuid(Uuid::from_u128(0x54a1_e000_0000_7000_8000_0000_0002_0005)),
+            id: LOCAL_PRIVATE_PRESET_ID,
             name: "Local Private".into(),
             description: "100% offline assistant running against a local Ollama model.".into(),
             icon: "shield".into(),

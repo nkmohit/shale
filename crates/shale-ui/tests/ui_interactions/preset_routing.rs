@@ -46,7 +46,7 @@ fn message_stays_in_the_composer_when_the_local_endpoint_is_missing(cx: &mut Tes
                 .state()
                 .notifications
                 .iter()
-                .any(|n| n.title == "Choose a provider")
+                .any(|n| n.title == "Choose a Provider")
         );
     })
     .unwrap();
@@ -115,6 +115,7 @@ fn preset_editor_records_the_chosen_custom_endpoint(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn quick_ask_with_an_offline_local_preset_never_uses_the_hosted_key(cx: &mut TestAppContext) {
     let mut state = shale_ui::ShaleUiState::default();
+    state.providers_loaded = true;
     state.configured_keys = vec![ProviderKind::Anthropic];
     let preset = shale_core::builtin_presets()
         .into_iter()

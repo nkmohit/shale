@@ -64,11 +64,14 @@ pub enum ProviderChoiceError {
 ///
 /// - An ID that names a card of the right kind always wins.
 /// - Without an ID, the only card of that kind is used (settings and messages saved before
-///   cards had IDs).
+///   cards had IDs), if it [accepts requests that do not name it]. Older versions also saved
+///   models of scanned local servers without an ID, so a hosted card must not take them.
 /// - An ID that names no card is refused: the card was removed, or the ID is
 ///   [`ProviderId::UNRESOLVED`]. Another card must not take over without a word.
 /// - An ID of a card of another kind was left behind by another model. The only card of a
 ///   built-in kind may then stand in, unless that could move a local chat to a hosted service.
+///
+/// [accepts requests that do not name it]: ProviderConfig::accepts_unnamed_requests
 ///
 /// # Errors
 /// Returns [`ProviderChoiceError`] when it is unclear which card is meant. Nothing may be sent
@@ -95,10 +98,13 @@ pub fn resolve_provider_card(
         return Err(ProviderChoiceError::Unavailable(kind));
     }
     let card = only_card_of_kind(cards, kind).ok_or(ProviderChoiceError::Unclear(kind))?;
-    if provider_id.is_some() && kind.is_local() && card.endpoint_class() == EndpointClass::Hosted {
-        return Err(ProviderChoiceError::Unavailable(kind));
+    if card.accepts_unnamed_requests() {
+        Ok(card)
+    } else if provider_id.is_some() {
+        Err(ProviderChoiceError::Unavailable(kind))
+    } else {
+        Err(ProviderChoiceError::Unclear(kind))
     }
-    Ok(card)
 }
 
 /// Returns the card of `kind` if there is exactly one that can receive requests.
@@ -142,6 +148,16 @@ impl ProviderConfig {
     #[must_use]
     pub fn endpoint_class(&self) -> EndpointClass {
         endpoint_class(self.effective_base_url())
+    }
+
+    /// Whether the card may receive a request that does not name it by ID.
+    ///
+    /// Ollama, LM Studio and OpenAI-compatible models can run on this computer. Without an ID
+    /// nobody knows whether such a model did, so a hosted card must be named.
+    #[must_use]
+    pub fn accepts_unnamed_requests(&self) -> bool {
+        let can_run_locally = self.kind.is_local() || self.kind == ProviderKind::OpenAiCompatible;
+        !can_run_locally || self.endpoint_class() == EndpointClass::Local
     }
 }
 
@@ -250,9 +266,9 @@ mod tests {
     fn missing_id_still_finds_the_only_card() {
         // The untouched OpenAI-compatible card has no URL and cannot be meant.
         let mut cards = ProviderConfig::default_configs();
-        let hosted = card(COMPATIBLE, HOSTED_URL);
-        cards.push(hosted.clone());
-        assert_eq!(resolve_provider_card(&cards, None, COMPATIBLE), Ok(&hosted));
+        let local = card(COMPATIBLE, LOCAL_URL);
+        cards.push(local.clone());
+        assert_eq!(resolve_provider_card(&cards, None, COMPATIBLE), Ok(&local));
         for &kind in ProviderKind::ALL.iter().filter(|k| **k != COMPATIBLE) {
             let found = resolve_provider_card(&cards, None, kind).expect("only card");
             assert_eq!(found.kind, kind);
@@ -261,6 +277,22 @@ mod tests {
             resolve_provider_card(&[], None, COMPATIBLE),
             Err(ProviderChoiceError::NoCard(COMPATIBLE))
         );
+    }
+
+    #[test]
+    fn missing_id_never_leads_to_a_hosted_card_if_the_model_can_be_local() {
+        for kind in [COMPATIBLE, ProviderKind::Ollama, ProviderKind::LmStudio] {
+            let hosted = card(kind, HOSTED_URL);
+            let cards = [hosted.clone()];
+            assert_eq!(
+                resolve_provider_card(&cards, None, kind),
+                Err(ProviderChoiceError::Unclear(kind))
+            );
+            assert_eq!(
+                resolve_provider_card(&cards, Some(hosted.id), kind),
+                Ok(&hosted)
+            );
+        }
     }
 
     #[test]

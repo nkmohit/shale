@@ -94,9 +94,7 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
                         "Local Runtime Discovery Failed",
                         err.to_string(),
                     );
-                    state.emit(CoreEvent::LocalRuntimesDiscovered {
-                        runtimes: Vec::new(),
-                    });
+                    state.publish_runtime_scan(Vec::new());
                     return;
                 }
             }
@@ -131,9 +129,7 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
     }
 
     let count = summaries.len();
-    state.emit(CoreEvent::LocalRuntimesDiscovered {
-        runtimes: summaries,
-    });
+    state.publish_runtime_scan(summaries);
     state.notify(
         NotificationLevel::Info,
         "Local Runtime Scan Complete",
@@ -166,6 +162,29 @@ fn listed_rates_at(
 }
 
 impl EngineState {
+    /// Reports a finished scan for local servers and keeps it for windows that open later.
+    pub(super) fn publish_runtime_scan(&self, runtimes: Vec<DiscoveredRuntimeSummary>) {
+        // Emitting under the lock keeps a resend from overtaking a newer result.
+        let mut last = self
+            .last_runtime_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = Some(runtimes.clone());
+        self.emit(CoreEvent::LocalRuntimesDiscovered { runtimes });
+    }
+
+    /// Repeats the last scan result for a new window. Without the addresses, it could not tell
+    /// the models of a local server from those of a hosted card of the same kind.
+    pub(super) fn resend_runtime_scan(&self) {
+        let last = self
+            .last_runtime_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(runtimes) = last.clone() {
+            self.emit(CoreEvent::LocalRuntimesDiscovered { runtimes });
+        }
+    }
+
     /// Rates for a request starting now, from the cached model listings.
     pub(super) fn cached_pricing(
         &self,
