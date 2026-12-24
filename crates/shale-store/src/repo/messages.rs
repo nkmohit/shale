@@ -211,6 +211,31 @@ impl Store {
         })
     }
 
+    /// Inserts a user message with the placeholder of its reply and makes the reply the active
+    /// leaf, all or nothing. A failure therefore never leaves half a turn in the conversation,
+    /// and the caller can hand the user's text back without duplicating it.
+    pub fn insert_turn(&self, user: &Message, reply: &Message) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            for message in [user, reply] {
+                if let Some(parent_id) = message.parent_id {
+                    validate_parent_in_conversation(
+                        tx,
+                        message.conversation_id,
+                        message.id,
+                        parent_id,
+                    )?;
+                }
+                insert_message_tx(tx, message)?;
+                bump_updated_at(tx, message.conversation_id, message.created_at)?;
+            }
+            let updated = tx.execute(
+                "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
+                params![reply.conversation_id.to_string(), reply.id.to_string()],
+            )?;
+            expect_one(updated, "conversation", reply.conversation_id)
+        })
+    }
+
     /// Loads a single message.
     pub fn get_message(&self, id: MessageId) -> StoreResult<Message> {
         self.with_read_conn(|conn| {

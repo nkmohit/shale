@@ -10,11 +10,14 @@ use shale_core::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::drafts::SendOutcome;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
 
 pub(super) struct SendMessageParams {
+    /// From [`EngineState::begin_send`]; keeps the message in the chat's draft until it is saved.
+    pub(super) send_id: u64,
     pub(super) conversation_id: ConversationId,
     pub(super) parent_id: Option<MessageId>,
     pub(super) content: String,
@@ -50,6 +53,7 @@ pub(super) struct RegenerateParams {
 
 pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessageParams) {
     let SendMessageParams {
+        send_id,
         conversation_id,
         parent_id,
         content,
@@ -109,7 +113,6 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         let mut user_msg = Message::user(conversation_id, effective_parent, content_clone);
         user_msg.attachments = attachments;
         let user_id = tree.insert_message(user_msg.clone())?;
-        store.insert_message(&user_msg)?;
 
         // Auto-title brand new conversations from the first user prompt.
         let mut conversations_changed = created_conversation;
@@ -136,9 +139,11 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             "",
             MessageStatus::Streaming,
         );
-        let assistant_id = tree.insert_message(assistant_msg.clone())?;
-        store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        tree.insert_message(assistant_msg.clone())?;
+        // Last, because a failure after this would hand back a message that is already saved.
+        store.insert_turn(&user_msg, &assistant_msg)?;
+        // Here and not after the task: quitting drops the handler but lets this closure finish.
+        task_state.finish_send(send_id, conversation_id, SendOutcome::Saved);
 
         Ok::<_, shale_store::StoreError>((
             tree,
@@ -158,10 +163,17 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
                 "Send Failed",
                 format!("Could not save message: {err}"),
             );
+            reject_send(state, send_id, conversation_id).await;
             return;
         }
         Err(err) => {
             tracing::error!(error = %err, "send_message preparation panicked");
+            state.notify(
+                NotificationLevel::Error,
+                "Send Failed",
+                "Could not save message: unexpected internal error",
+            );
+            reject_send(state, send_id, conversation_id).await;
             return;
         }
     };
@@ -200,6 +212,17 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
     }
 }
 
+/// Returns a message that was not saved to the draft of its chat.
+async fn reject_send(state: &Arc<EngineState>, send_id: u64, conversation_id: ConversationId) {
+    let state = Arc::clone(state);
+    let task = tokio::task::spawn_blocking(move || {
+        state.finish_send(send_id, conversation_id, SendOutcome::Rejected);
+    });
+    if let Err(err) = task.await {
+        tracing::error!(error = %err, "returning a rejected message panicked");
+    }
+}
+
 pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAndBranchParams) {
     let EditAndBranchParams {
         conversation_id,
@@ -225,6 +248,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let store = Arc::clone(&state.store);
     let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
+    let (rejected_content, rejected_attachments) = (new_content.clone(), attachments.clone());
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -236,7 +260,6 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
         })?;
-        store.insert_message(&branched_msg)?;
 
         let history: Vec<Message> = tree.active_path(branched_id).into_iter().cloned().collect();
 
@@ -248,26 +271,31 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             "",
             MessageStatus::Streaming,
         );
-        let assistant_id = tree.insert_message(assistant_msg.clone())?;
-        store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        tree.insert_message(assistant_msg.clone())?;
+        store.insert_turn(&branched_msg, &assistant_msg)?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })
     .await;
 
-    let (tree, assistant_msg, history) = match prep {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Edit & Branch Failed",
-                format!("{err}"),
-            );
-            return;
-        }
+    let saved = match prep {
+        Ok(Ok(tuple)) => Ok(tuple),
+        Ok(Err(err)) => Err(err.to_string()),
         Err(err) => {
             tracing::error!(error = %err, "edit_and_branch preparation panicked");
+            Err("unexpected internal error".to_owned())
+        }
+    };
+    let (tree, assistant_msg, history) = match saved {
+        Ok(tuple) => tuple,
+        Err(error) => {
+            state.notify(NotificationLevel::Error, "Edit & Branch Failed", error);
+            state.emit(CoreEvent::EditRejected {
+                conversation_id,
+                target_message_id,
+                content: rejected_content,
+                attachments: rejected_attachments,
+            });
             return;
         }
     };

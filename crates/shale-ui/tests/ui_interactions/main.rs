@@ -35,6 +35,7 @@ mod arena_controls;
 mod artifact_pane;
 mod chat;
 mod composer;
+mod composer_drafts;
 mod cost_and_inspector;
 mod helpers;
 mod layout_and_chrome;

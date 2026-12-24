@@ -967,7 +967,7 @@ fn render_sidebar_row(
                         view_select.update(cx, |this, cx| {
                             this.state.mode = AppMode::Chat;
                             this.state.sidebar_focused_index = Some(row_idx);
-                            this.sidebar_list_focus.focus(window, cx);
+                            this.focus_composer(window, cx);
                             this.state.pending_conversation_id = Some(conv_id);
                             this.emit_command(AppCommand::SelectConversation {
                                 conversation_id: conv_id,
@@ -1212,12 +1212,14 @@ fn render_sidebar_row(
                                     this.state.active_tree = None;
                                     this.state.invalidate_active_path_cache();
                                     this.cancel_edit_and_branch(window, cx);
+                                    this.leave_chat_draft(window, cx);
                                     this.scroller.update(cx, |s, cx| s.reset(0, cx));
                                 }
                                 this.state.active_thread_menu_id = None;
                                 this.emit_command(AppCommand::DeleteConversation {
                                     conversation_id: conv_id,
                                 });
+                                this.show_new_chat_draft_if_idle();
                                 cx.notify();
                             });
                         }),

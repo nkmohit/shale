@@ -2,6 +2,7 @@
 
 mod analytics;
 mod arena;
+mod composer_drafts;
 mod conversations;
 mod folders;
 mod mcp;

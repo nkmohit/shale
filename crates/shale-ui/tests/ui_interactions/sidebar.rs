@@ -41,6 +41,9 @@ fn sidebar_keyboard_arrow_navigation_and_enter_opens_thread(cx: &mut TestAppCont
         let visible = view.read(cx).state().visible_sidebar_conversation_ids();
         assert!(visible.len() >= 4);
 
+        // The composer has focus at launch. F6 moves on to the sidebar list.
+        window.press("f6", cx);
+
         // Press Down twice, Up once -> moves keyboard focus ring cleanly
         window.press("down", cx);
         let idx1 = view
@@ -160,18 +163,22 @@ fn sidebar_folder_and_conversation_crud_emits_all_typed_commands(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn sidebar_click_focuses_list_for_arrow_nav_and_cmd_f_focuses_filter(cx: &mut TestAppContext) {
+fn sidebar_click_focuses_composer_and_f6_returns_to_list_and_filter(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
 
-        // Clicking a sidebar row selects it AND moves focus to the sidebar list.
+        // Clicking a sidebar row selects it and moves focus to the composer (#716).
         window.click("sidebar-thread-0", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().sidebar_focused_index, Some(0));
 
-        // Arrow navigation works immediately after the row click.
+        let composer = view.read(cx).composer_input().clone();
+        assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+
+        // F6 returns to the list, where arrow navigation continues from the clicked row.
+        window.press("f6", cx);
         window.press("down", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().sidebar_focused_index, Some(1));
@@ -184,6 +191,10 @@ fn sidebar_click_focuses_list_for_arrow_nav_and_cmd_f_focuses_filter(cx: &mut Te
             c,
             AppCommand::SelectConversation { conversation_id } if *conversation_id == visible[1]
         )));
+
+        // Opening a chat with Enter focuses the composer as well.
+        assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+        window.press("f6", cx);
 
         // While the sidebar has focus, Cmd/Ctrl+F focuses the sidebar filter instead of opening
         // in-chat find.
@@ -701,6 +712,9 @@ fn sidebar_preserves_scroll_position_across_updates_and_keyboard_reveal(cx: &mut
             after_collapse_ix >= 70,
             "collapsing a folder must preserve scroll position instead of resetting to 0, got {after_collapse_ix}"
         );
+
+        // Arrow keys belong to the composer until the list has focus.
+        window.press("f6", cx);
 
         // 6. Keyboard navigation after a sidebar_generation bump (before render) must keep
         //    scroll_to_reveal_item's scroll offset across the subsequent render_sidebar.

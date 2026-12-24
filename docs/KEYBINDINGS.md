@@ -42,7 +42,7 @@ On macOS these commands are also in the native menu bar, next to their key equiv
 
 | Action | macOS | Windows / Linux | Behavior |
 | --- | --- | --- | --- |
-| Send message | `↵` | `Enter` | Submits the composer or Arena prompt (`submit_on_enter` via `InputEvent::PressEnter`) |
+| Send message | `↵` | `Enter` | Submits the composer or Arena prompt (`submit_on_enter` via `InputEvent::PressEnter`). In the chat composer, Undo (`⌘Z` / `Ctrl+Z`) brings the sent text back |
 | Insert newline | `⇧↵` | `Shift+Enter` | Inserts a line break without submitting |
 | Send prompt (global) | `⌘↵` | `Ctrl+Enter` | Registered as `SendPrompt` in `"Shale"` context; submits the active chat or Arena composer |
 | Stop generation | `⌘.` | `Ctrl+.` | Cancels active chat or Arena streams (`StopGeneration` → `AppCommand::StopGeneration`) |
@@ -79,7 +79,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 
 | Action | macOS | Windows / Linux | Context |
 | --- | --- | --- | --- |
-| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar thread list |
+| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar thread list (choosing a chat focuses the composer; `F6` returns to the list) |
 | Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread |
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
 | Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |

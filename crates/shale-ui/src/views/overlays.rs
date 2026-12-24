@@ -622,7 +622,7 @@ impl ShaleRootView {
                 s.scroll_to_item(row_ix, cx);
             });
         }
-        self.focus_handle.focus(window, cx);
+        self.focus_composer(window, cx);
         cx.notify();
     }
 
@@ -1913,6 +1913,10 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         self.close_command_palette(window, cx);
+        let opens_chat = matches!(
+            action,
+            PaletteAction::NewChat | PaletteAction::SelectConversation(_)
+        );
         match action {
             PaletteAction::NewChat => self.create_new_chat(window, cx),
             PaletteAction::OpenArena => self.set_mode(AppMode::Arena, window, cx),
@@ -1999,7 +2003,9 @@ impl ShaleRootView {
                 }
             }
         }
-        if !self.state.global_search_open && !self.state.quick_ask_open {
+        if opens_chat {
+            self.focus_composer(window, cx);
+        } else if !self.state.global_search_open && !self.state.quick_ask_open {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();

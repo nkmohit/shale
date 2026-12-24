@@ -200,6 +200,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
         search: SearchCoordinator::new(),
+        drafts: DraftBook::default(),
         selection_seq: AtomicU64::new(0),
         active_arenas: Mutex::new(HashMap::new()),
         active_arena_count: Arc::new(AtomicUsize::new(0)),
@@ -949,6 +950,7 @@ async fn assert_next_send_keeps_reply(
     handle_send_message(
         state,
         SendMessageParams {
+            send_id: 0,
             conversation_id,
             parent_id: Some(reply_id),
             content: "Second question".into(),
@@ -1152,6 +1154,7 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
     super::turns::handle_send_message(
         &state,
         super::turns::SendMessageParams {
+            send_id: 0,
             conversation_id,
             parent_id: None,
             content: "ping".into(),

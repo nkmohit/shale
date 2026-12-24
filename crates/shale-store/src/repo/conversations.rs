@@ -10,6 +10,7 @@ use shale_core::{
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::composer_drafts::delete_composer_draft_tx;
 use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_tx};
 use super::{
     enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, to_micros,
@@ -335,8 +336,9 @@ impl Store {
     /// Deletes a conversation; messages and their FTS rows cascade away.
     /// Returns `false` if it did not exist.
     pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {
-        self.with_conn(|conn| {
-            Ok(conn.execute(
+        self.with_tx(|tx| {
+            delete_composer_draft_tx(tx, Some(id))?;
+            Ok(tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",
                 params![id.to_string()],
             )? > 0)
@@ -390,6 +392,7 @@ impl Store {
             drop(rows);
             drop(stmt);
 
+            delete_composer_draft_tx(tx, Some(id))?;
             let deleted = tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",
                 params![id.to_string()],

@@ -920,12 +920,39 @@ fn conversation_changes_never_leave_edit_text_in_the_composer(cx: &mut TestAppCo
     let (tree, msg_id) = tree_with_image_prompt("describe this");
     let conversation_id = tree.conversation().id;
     let (other_tree, _) = tree_with_image_prompt("other chat");
-    let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree.clone()));
+    let (handle, view, commands) = mount_window(cx, state_with_draft_attachment(tree.clone()));
     let draft = ("follow-up idea".to_owned(), vec!["draft.png".to_owned()]);
+    let nothing = (String::new(), Vec::<String>::new());
+    // The draft the window last returned to the engine because it left the chat.
+    let given_back = || -> (String, Vec<String>) {
+        let drained: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        drained
+            .into_iter()
+            .find_map(|command| match command {
+                AppCommand::SaveComposerDraft {
+                    conversation_id: Some(id),
+                    text,
+                    attachments: Some(attachments),
+                    closing: true,
+                    ..
+                } if id == conversation_id => {
+                    Some((text, attachments.into_iter().map(|a| a.name).collect()))
+                }
+                _ => None,
+            })
+            .expect("the draft is given back")
+    };
+    let write_draft = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        view.update(cx, |v, cx| {
+            v.state_mut().composer_attachments = vec![edit_test_attachment("draft.png")];
+            let composer = v.composer_input().clone();
+            composer.update(cx, |s, cx| s.set_value("follow-up idea", window, cx));
+        });
+    };
 
     cx.update_window(handle.into(), |_, window, cx| {
         let composer = view.read(cx).composer_input().clone();
-        composer.update(cx, |s, cx| s.set_value("follow-up idea", window, cx));
+        write_draft(window, cx);
         let load = |tree: &ConversationTree| CoreEvent::ConversationLoaded {
             tree: Box::new(tree.clone()),
         };
@@ -937,15 +964,17 @@ fn conversation_changes_never_leave_edit_text_in_the_composer(cx: &mut TestAppCo
         assert_eq!(view.read(cx).state().editing_message_id, Some(msg_id));
         assert_eq!(composer_snapshot(&view, cx).0, "half-typed edit");
 
-        // Another conversation ends the edit and brings the draft back.
+        // Another conversation ends the edit. The draft, not the edit text, stays with its chat.
         view.update(cx, |v, cx| {
             v.apply_core_event(load(&other_tree), window, cx);
         });
         assert_eq!(view.read(cx).state().editing_message_id, None);
-        assert_eq!(composer_snapshot(&view, cx), draft);
+        assert_eq!(composer_snapshot(&view, cx), nothing);
+        assert_eq!(given_back(), draft);
 
         // So does deleting the conversation being edited.
         view.update(cx, |v, cx| v.apply_core_event(load(&tree), window, cx));
+        write_draft(window, cx);
         window.render_frame(cx);
         window.press(&mod_shortcut("e"), cx);
         assert_eq!(view.read(cx).state().editing_message_id, Some(msg_id));
@@ -957,22 +986,25 @@ fn conversation_changes_never_leave_edit_text_in_the_composer(cx: &mut TestAppCo
             );
         });
         assert_eq!(view.read(cx).state().editing_message_id, None);
-        assert_eq!(composer_snapshot(&view, cx), draft);
+        assert_eq!(composer_snapshot(&view, cx), nothing);
+        assert_eq!(given_back(), draft);
 
         // And starting a new chat.
         view.update(cx, |v, cx| v.apply_core_event(load(&tree), window, cx));
+        write_draft(window, cx);
         window.render_frame(cx);
         window.press(&mod_shortcut("e"), cx);
         assert_eq!(view.read(cx).state().editing_message_id, Some(msg_id));
         window.press(&mod_shortcut("n"), cx);
         assert_eq!(view.read(cx).state().editing_message_id, None);
-        assert_eq!(composer_snapshot(&view, cx), draft);
+        assert_eq!(composer_snapshot(&view, cx), nothing);
+        assert_eq!(given_back(), draft);
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
-fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestAppContext) {
+fn deleting_the_edited_chat_from_the_sidebar_empties_the_composer(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -991,13 +1023,8 @@ fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestApp
 
         assert!(view.read(cx).state().active_tree.is_none());
         assert_eq!(view.read(cx).state().editing_message_id, None);
-        assert_eq!(
-            composer_snapshot(&view, cx),
-            (
-                "follow-up idea".to_owned(),
-                vec!["shale_architecture.md".to_owned()]
-            )
-        );
+        // The draft belonged to the deleted chat, so it must not turn up in the next one.
+        assert_eq!(composer_snapshot(&view, cx), (String::new(), Vec::new()));
     })
     .unwrap();
 }

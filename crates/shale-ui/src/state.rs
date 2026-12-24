@@ -24,10 +24,10 @@ use shale_core::{
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
     SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
+    TokenUsage, ToolCallId, ToolCallRecord, UnsentDraft, UpdateCheckStatus, WindowId,
+    builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
+    estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
 pub use shale_core::SendMode;
@@ -2882,8 +2882,40 @@ impl ShaleUiState {
         Some(draft.text)
     }
 
+    /// The draft that Edit & Branch mode has set aside, as text and attachments. `None` when no
+    /// edit is active, so the composer itself holds the draft.
+    pub(crate) fn stashed_draft(&self) -> Option<(&str, &[Attachment])> {
+        self.stashed_composer_draft
+            .as_ref()
+            .map(|draft| (draft.text.as_str(), &draft.attachments[..]))
+    }
+
+    /// `@url` pages still loading for the unsent draft, not for an edit.
+    pub(crate) fn draft_url_fetches(&self) -> &[String] {
+        self.stashed_composer_draft
+            .as_ref()
+            .map_or(&self.pending_url_fetches, |draft| {
+                &draft.pending_url_fetches
+            })
+    }
+
+    /// Adds an older `draft` above the one that Edit & Branch mode has set aside. Returns `false`
+    /// when no edit is active.
+    pub(crate) fn put_before_stashed_draft(&mut self, draft: &UnsentDraft) -> bool {
+        let Some(stashed) = self.stashed_composer_draft.as_mut() else {
+            return false;
+        };
+        let joined = draft.clone().followed_by(UnsentDraft {
+            text: std::mem::take(&mut stashed.text),
+            attachments: std::mem::take(&mut stashed.attachments),
+        });
+        stashed.text = joined.text;
+        stashed.attachments = joined.attachments;
+        true
+    }
+
     /// Closes composer menus, previews, and confirmations that refer to replaced contents.
-    fn reset_composer_transients(&mut self) {
+    pub(crate) fn reset_composer_transients(&mut self) {
         self.slash_menu_open = false;
         self.slash_menu_selected = 0;
         self.mention_menu_open = false;
@@ -2974,6 +3006,11 @@ impl ShaleUiState {
                 self.sync_compaction_in_progress();
                 effect.reset_scroller = Some(count);
             }
+            // The root view owns the composer and handles these.
+            CoreEvent::ComposerDraftLoaded { .. }
+            | CoreEvent::SendRejected { .. }
+            | CoreEvent::EditRejected { .. }
+            | CoreEvent::ConversationCreateFailed { .. } => {}
             CoreEvent::ConversationUpdated { conversation } => {
                 let mut leaf_changed = false;
                 if let Some(tree) = &mut self.active_tree

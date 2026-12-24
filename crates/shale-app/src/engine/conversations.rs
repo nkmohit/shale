@@ -85,8 +85,20 @@ pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: C
                 "Create Failed",
                 format!("Could not create conversation: {err}"),
             );
+            state.emit(CoreEvent::ConversationCreateFailed {
+                error: err.to_string(),
+            });
         }
-        Err(err) => tracing::error!(error = %err, "create conversation panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "create conversation panicked");
+            let error = "unexpected internal error".to_owned();
+            state.notify(
+                NotificationLevel::Error,
+                "Create Failed",
+                format!("Could not create conversation: {error}"),
+            );
+            state.emit(CoreEvent::ConversationCreateFailed { error });
+        }
     }
 }
 
@@ -147,6 +159,7 @@ pub(super) async fn handle_delete_conversation(
     {
         Ok(Ok((_deleted, removed_usage))) => {
             state.invalidate_cached_tree(conversation_id);
+            state.forget_drafts(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
             state.remove_incremental_cost(&removed_usage).await;
         }

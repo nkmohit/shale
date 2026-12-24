@@ -38,5 +38,6 @@ pub use theme::{
     set_high_contrast_theme_global, shale_dark_tokens, shale_light_tokens, shale_strata_mark,
     tabular_mono_features,
 };
+pub use views::composer_drafts::flush_composer_drafts;
 pub use views::overlays::parse_highlighted_snippet;
 pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView};

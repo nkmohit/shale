@@ -70,11 +70,13 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             params,
             use_knowledge,
         } => {
+            let send_id = state.begin_send(conversation_id, &content, &attachments);
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_send_message(
                     &s,
                     SendMessageParams {
+                        send_id,
                         conversation_id,
                         parent_id,
                         content,
@@ -230,6 +232,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             limit,
         } => {
             state.enqueue_search(window_id, request_seq, query, limit);
+        }
+        command @ (AppCommand::SaveComposerDraft { .. } | AppCommand::LoadComposerDraft { .. }) => {
+            state.queue_draft_command(command);
+            state.spawn_draft_worker();
         }
         AppCommand::SelectConversation { conversation_id } => {
             let selection_seq = state.next_selection_seq();

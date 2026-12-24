@@ -13,6 +13,7 @@ mod compaction;
 mod conversations;
 mod costs;
 mod dispatch;
+mod drafts;
 mod import_export;
 mod knowledge;
 mod mcp;
@@ -57,6 +58,7 @@ use crate::rss::sample_process_rss_bytes;
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::drafts::DraftBook;
 use self::models::initial_model_catalog_map;
 use self::providers::ProviderClientCache;
 use self::quick_ask::QuickAskRun;
@@ -397,6 +399,7 @@ struct EngineState {
     event_broadcast_tx: broadcast::Sender<CoreEvent>,
     config: EngineConfig,
     shutdown: CancellationToken,
+    drafts: DraftBook,
     /// Lock order invariant: whenever both `streams` and `tree_cache` are acquired,
     /// always lock `streams` before `tree_cache`.
     streams: Mutex<StreamRegistry>,
@@ -493,6 +496,7 @@ impl ShaleEngine {
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
             search: SearchCoordinator::new(),
+            drafts: DraftBook::default(),
             selection_seq: AtomicU64::new(0),
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),

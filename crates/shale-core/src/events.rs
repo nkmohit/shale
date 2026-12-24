@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
+use crate::draft::UnsentDraft;
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
@@ -589,6 +590,34 @@ pub enum AppCommand {
         query: String,
         limit: usize,
     },
+    /// Keeps the unsent composer contents a window shows for a chat. `None` stands for the
+    /// composer while no chat is open.
+    ///
+    /// The engine keeps the contents of every window apart, so two windows on the same chat never
+    /// overwrite each other. A draft that is empty in all of them is deleted.
+    SaveComposerDraft {
+        window_id: WindowId,
+        conversation_id: Option<ConversationId>,
+        text: String,
+        /// `None` when they have not changed since this window's previous save, which spares
+        /// copying large files after every pause in typing.
+        attachments: Option<Vec<Attachment>>,
+        /// Whether the contents include what the window's last [`AppCommand::LoadComposerDraft`]
+        /// returned. If not, the engine keeps that part as well.
+        includes_loaded: bool,
+        /// The window no longer shows this chat, so the next one that opens it gets the draft.
+        closing: bool,
+    },
+    /// Asks for the stored draft of a chat the window now shows. The answer is
+    /// [`CoreEvent::ComposerDraftLoaded`]. While the window shows the chat, others that ask get
+    /// an empty draft, so the same text is never in two composers.
+    LoadComposerDraft {
+        window_id: WindowId,
+        conversation_id: Option<ConversationId>,
+        request_seq: u64,
+        /// Also moves the draft written while no chat was open into this new chat.
+        take_new_chat_draft: bool,
+    },
     /// Loads and selects a conversation tree for display.
     SelectConversation { conversation_id: ConversationId },
     /// Creates a new empty conversation.
@@ -801,6 +830,25 @@ pub enum CoreEvent {
     },
     /// Full conversation tree loaded in response to selection or creation.
     ConversationLoaded { tree: Box<ConversationTree> },
+    /// Answer to [`AppCommand::LoadComposerDraft`] for the window that asked. Empty when the chat
+    /// has no draft or another window already shows it.
+    ComposerDraftLoaded {
+        window_id: WindowId,
+        request_seq: u64,
+        draft: UnsentDraft,
+    },
+    /// A message could not be saved and is not part of the conversation. The engine has put it
+    /// back into the chat's draft, where [`AppCommand::LoadComposerDraft`] finds it.
+    SendRejected { conversation_id: ConversationId },
+    /// An edited message could not be saved. The conversation is unchanged.
+    EditRejected {
+        conversation_id: ConversationId,
+        target_message_id: MessageId,
+        content: String,
+        attachments: Vec<Attachment>,
+    },
+    /// [`AppCommand::CreateConversation`] failed, so a first message waiting for it was not sent.
+    ConversationCreateFailed { error: String },
     /// Conversation metadata (title, pin state, active leaf, timestamp) changed.
     ConversationUpdated { conversation: Conversation },
     /// Incremental sidebar upsert for a single conversation summary.

@@ -260,8 +260,14 @@ pub(crate) fn install_quit_hooks(cx: &mut App, shutdown: &Arc<ShutdownCoordinato
     let close_shutdown = Arc::clone(shutdown);
     cx.on_window_closed(move |cx, _window_id| {
         if cx.windows().is_empty() {
-            close_shutdown.begin_shutdown();
-            cx.quit();
+            // Deferred, so that the closed window has reported its unsent text by then, whether
+            // from its own close handler or when its view was dropped.
+            let shutdown = Arc::clone(&close_shutdown);
+            cx.defer(move |cx| {
+                shale_ui::flush_composer_drafts(cx);
+                shutdown.begin_shutdown();
+                cx.quit();
+            });
         }
     })
     .detach();
@@ -273,7 +279,8 @@ pub(crate) fn install_quit_hooks(cx: &mut App, shutdown: &Arc<ShutdownCoordinato
     // platform, and by now the application is quitting, so blocking the UI
     // thread for the bounded drain costs no interactivity.
     let quit_shutdown = Arc::clone(shutdown);
-    cx.on_app_quit(move |_cx| {
+    cx.on_app_quit(move |cx| {
+        shale_ui::flush_composer_drafts(cx);
         quit_shutdown.begin_shutdown();
         quit_shutdown.wait_finished_for(QUIT_CALLBACK_DRAIN_TIMEOUT);
         std::future::ready(())
@@ -294,8 +301,11 @@ pub(crate) fn quit_on_termination_signal(
         if watcher.await.is_ok() {
             // `begin_shutdown` must run here, on the main thread, because macOS
             // hotkey teardown is main-thread-only.
-            shutdown.begin_shutdown();
-            cx.update(|cx| cx.quit());
+            cx.update(|cx| {
+                shale_ui::flush_composer_drafts(cx);
+                shutdown.begin_shutdown();
+                cx.quit();
+            });
         }
     })
     .detach();

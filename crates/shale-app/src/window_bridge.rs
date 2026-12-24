@@ -32,7 +32,8 @@ const MAX_EVENTS_PER_TICK: usize = 64;
 /// different window, avoiding unnecessary cross-window wakes and updates.
 fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId) -> bool {
     match event {
-        CoreEvent::SearchResults { window_id, .. } => *window_id == target_window_id,
+        CoreEvent::SearchResults { window_id, .. }
+        | CoreEvent::ComposerDraftLoaded { window_id, .. } => *window_id == target_window_id,
         _ => true,
     }
 }

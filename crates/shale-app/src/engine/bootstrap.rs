@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
+use super::drafts::flush_drafts_for_shutdown;
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -19,6 +20,7 @@ pub(super) async fn run_engine_loop(
     startup_max_seq: Option<i64>,
 ) {
     if state.shutdown.is_cancelled() {
+        flush_drafts_for_shutdown(&state, &mut cmd_rx).await;
         shutdown_engine(&state).await;
         return;
     }
@@ -42,6 +44,8 @@ pub(super) async fn run_engine_loop(
     for task in bootstrap_tasks {
         task.abort();
     }
+    // First, because the rest can use up the time the application grants for quitting.
+    flush_drafts_for_shutdown(&state, &mut cmd_rx).await;
     shutdown_engine(&state).await;
 }
 
