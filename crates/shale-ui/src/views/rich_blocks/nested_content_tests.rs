@@ -4,8 +4,12 @@
 use markdown::mdast::Node;
 use markdown::{Constructs, ParseOptions, to_mdast};
 
-use super::*;
 use crate::views::thread::find_view_markdown;
+
+use shale_core::markdown::{ListTextDedenter, RichBlock};
+
+use super::cache::render_inline_math_block;
+use super::{RichPart, analyze_rich_blocks, rich_message_parts, split_message_blocks};
 
 /// How a piece of the source has to look on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
