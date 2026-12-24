@@ -241,7 +241,13 @@ pub struct McpClient {
     reinit: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
     catalog_requests: watch::Sender<CatalogRequests>,
+    /// Session generation that the prompt and resource lists came from, or
+    /// [`CATALOG_BUSY`] while they are being refreshed.
+    catalog_generation: AtomicU64,
 }
+
+/// Value of [`McpClient::catalog_generation`] during a refresh.
+const CATALOG_BUSY: u64 = u64::MAX;
 
 impl fmt::Debug for McpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -294,6 +300,7 @@ impl McpClient {
             reinit: tokio::sync::Mutex::new(()),
             changes,
             catalog_requests,
+            catalog_generation: AtomicU64::new(0),
         });
         let setup = async {
             client.handshake().await?;
@@ -668,6 +675,33 @@ impl McpClient {
         if was_stopped {
             self.bump();
         }
+        self.refresh_replaced_catalog();
+    }
+
+    /// Re-lists prompts and resources once if the session was replaced since they
+    /// were listed, because the server may have been redeployed.
+    ///
+    /// A session that a refresh of these lists replaced itself does not count. A
+    /// server that answers every list with `404` would otherwise be asked without end.
+    fn refresh_replaced_catalog(&self) {
+        let listed = self.catalog_generation.load(Ordering::Acquire);
+        let current = self.session_generation.load(Ordering::Acquire);
+        if listed != CATALOG_BUSY
+            && listed != current
+            && self
+                .catalog_generation
+                .compare_exchange(listed, current, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.request_catalog_refresh(true, true);
+        }
+    }
+
+    /// Records that the server is reachable if `result` is an answer from it.
+    fn note_answer(&self, result: &McpResult<Value>) {
+        if matches!(result, Ok(_) | Err(McpError::Rpc { .. })) {
+            self.note_reachable();
+        }
     }
 
     /// Records a failed background refresh. Returns the pause before the next
@@ -1005,8 +1039,9 @@ impl McpClient {
         let params = json!({"name": name, "arguments": arguments});
         let result = self
             .request("prompts/get", Some(params), timeout, false)
-            .await?;
-        parse_prompt_messages(&result)
+            .await;
+        self.note_answer(&result);
+        parse_prompt_messages(&result?)
             .ok_or_else(|| McpError::Protocol("prompts/get result has no `messages`".into()))
     }
 
@@ -1018,8 +1053,9 @@ impl McpClient {
     ) -> McpResult<McpParts<McpResourceContent>> {
         let result = self
             .request("resources/read", Some(json!({"uri": uri})), timeout, false)
-            .await?;
-        parse_resource_contents(&result)
+            .await;
+        self.note_answer(&result);
+        parse_resource_contents(&result?)
             .ok_or_else(|| McpError::Protocol("resources/read result has no `contents`".into()))
     }
 
@@ -1307,6 +1343,9 @@ async fn catalog_loop(
         if client.closed_reason().is_some() {
             return;
         }
+        client
+            .catalog_generation
+            .store(CATALOG_BUSY, Ordering::Release);
         let prompts = async {
             if requested.prompts != handled.prompts {
                 client.refresh_prompts().await
@@ -1327,6 +1366,10 @@ async fn catalog_loop(
                 tracing::warn!(server = %client.server_id, list, error = %err, "mcp list refresh failed");
             }
         }
+        client.catalog_generation.store(
+            client.session_generation.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         handled = requested;
     }
 }
