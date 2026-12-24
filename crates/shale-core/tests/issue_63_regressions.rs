@@ -2,9 +2,10 @@
 
 use chrono::{Duration, TimeZone, Utc};
 use shale_core::{
-    Conversation, ConversationTree, CoreError, Message, MessageId, MessageStatus, ModelPricing,
-    ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance, TokenUsage, default_model_pricing,
-    estimate_cost_for_model, import_zed_theme_json,
+    Conversation, ConversationTree, CoreError, MAX_ZED_THEME_JSON_BYTES, Message, MessageId,
+    MessageStatus, ModelPricing, ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance,
+    TokenUsage, builtin_themes, default_model_pricing, estimate_cost_for_model,
+    import_zed_theme_json, import_zed_themes,
 };
 use uuid::Uuid;
 
@@ -254,6 +255,204 @@ fn zed_import_skips_transparent_and_non_hex_fallbacks_and_expands_syntax_keys() 
     assert!(matches!(
         import_zed_theme_json(only_invalid),
         Err(CoreError::InvalidColor(_))
+    ));
+}
+
+fn import_single_theme(appearance: &str, style: &str) -> shale_core::ImportedZedTheme {
+    let json = format!(
+        r##"{{"name": "Family", "themes": [{{"name": "T", {appearance} "style": {style}}}]}}"##
+    );
+    import_zed_themes(&json).expect("valid Zed theme").remove(0)
+}
+
+/// Asserts the minimums that an imported theme must meet on every surface it paints text on.
+fn assert_readable(theme: &ShaleThemeTokens, case: &str) {
+    let surfaces = [theme.background, theme.surface, theme.elevated_surface];
+    let syntax = &theme.syntax;
+    let text = [
+        ("text", theme.text, 4.5),
+        ("text_muted", theme.text_muted, 4.5),
+        ("success", theme.success, 4.5),
+        ("warning", theme.warning, 4.5),
+        ("error", theme.error, 4.5),
+    ];
+    for (name, color, minimum) in text {
+        assert_eq!(color.a, 255, "{case}: {name} is translucent");
+        for surface in surfaces {
+            let ratio = color.contrast_ratio(surface);
+            assert!(
+                ratio >= minimum,
+                "{case}: {name} {color} on {surface} is {ratio:.2}:1"
+            );
+        }
+    }
+    // Tool approvals paint code on a surface between these two, so it passes as well.
+    for color in [
+        syntax.keyword,
+        syntax.string,
+        syntax.comment,
+        syntax.function,
+        syntax.type_name,
+        syntax.number,
+        syntax.operator,
+        syntax.constant,
+        syntax.variable,
+        syntax.punctuation,
+    ] {
+        assert_eq!(color.a, 255, "{case}: translucent syntax color");
+        for surface in [theme.background, theme.surface] {
+            let ratio = color.contrast_ratio(surface);
+            assert!(
+                ratio >= 3.0,
+                "{case}: syntax {color} on {surface} is {ratio:.2}:1"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_686_light_background_without_appearance_gets_readable_text() {
+    let imported = import_single_theme("", r##"{"background": "#fafafa"}"##);
+    let theme = &imported.tokens;
+    assert_eq!(theme.appearance, ThemeAppearance::Light);
+    assert_eq!(theme.background, RgbaColor::rgb(0xfa, 0xfa, 0xfa));
+    assert_eq!(theme.text, ShaleThemeTokens::shale_light().text);
+    assert_readable(theme, "inferred light");
+
+    let dark = import_single_theme("", r##"{"background": "#1e1e2e"}"##);
+    assert_eq!(dark.tokens.appearance, ThemeAppearance::Dark);
+    // Without a background there is nothing to infer from.
+    let empty = import_single_theme("", "{}");
+    assert_eq!(empty.tokens.appearance, ThemeAppearance::Dark);
+    assert_eq!(empty.contrast.summary(), None);
+
+    // A wrong `appearance` is kept, but the text is still corrected.
+    let mislabeled =
+        import_single_theme(r#""appearance": "dark","#, r##"{"background": "#fafafa"}"##);
+    assert_eq!(mislabeled.tokens.appearance, ThemeAppearance::Dark);
+    assert!(mislabeled.contrast.corrected.contains(&"text"));
+    assert_readable(&mislabeled.tokens, "mislabeled");
+}
+
+#[test]
+fn issue_686_translucent_text_is_flattened_and_corrected() {
+    let imported = import_single_theme(
+        r#""appearance": "dark","#,
+        r##"{
+            "background": "#1e1e2e",
+            "text": "#ffffffe6",
+            "text.muted": "#ffffff40",
+            "syntax": {
+                "comment": { "color": "#ffffff30" },
+                "string": { "color": "#a6e3a1" },
+                "keyword": { "color": "#8a70a8" }
+            }
+        }"##,
+    );
+    let theme = &imported.tokens;
+    assert_readable(theme, "translucent");
+
+    // Readable translucent text keeps the look it has when painted.
+    let painted = RgbaColor::rgba(0xff, 0xff, 0xff, 0xe6).composite_over(theme.background);
+    assert_eq!(theme.text, painted);
+    // Muted text is raised only as far as needed, so it does not become the normal text color.
+    let muted_ratio = theme.text_muted.contrast_ratio(theme.surface);
+    assert!(
+        (4.5..4.7).contains(&muted_ratio),
+        "muted is {muted_ratio:.2}:1"
+    );
+    // A readable color is not touched. A weak one is kept, but named.
+    assert_eq!(theme.syntax.string, RgbaColor::rgb(0xa6, 0xe3, 0xa1));
+    assert_eq!(theme.syntax.keyword, RgbaColor::rgb(0x8a, 0x70, 0xa8));
+    assert_eq!(imported.contrast.corrected, ["muted text", "comments"]);
+    assert_eq!(imported.contrast.weak_syntax, ["keywords"]);
+    assert_eq!(
+        imported.contrast.summary().as_deref(),
+        Some(
+            "Adjusted for readability: muted text, comments. \
+             Low contrast in code, left as is: keywords."
+        )
+    );
+}
+
+#[test]
+fn issue_686_no_combination_of_surfaces_is_left_unreadable() {
+    let grays = [
+        "#000000",
+        "#1e1e2e",
+        "#767676",
+        "#808080",
+        "#ffffff",
+        "#ffffff80",
+    ];
+    for appearance in ["", r#""appearance": "dark","#, r#""appearance": "light","#] {
+        for background in grays {
+            for panel in grays {
+                for text in ["#ffffff", "#000000", "#80808080"] {
+                    let style = format!(
+                        r##"{{"background": "{background}", "panel.background": "{panel}",
+                             "text": "{text}", "text.muted": "{text}", "text.accent": "{text}"}}"##
+                    );
+                    let imported = import_single_theme(appearance, &style);
+                    let case = format!("{appearance} {style}");
+                    assert_readable(&imported.tokens, &case);
+
+                    let applied = imported.tokens.with_readable_colors();
+                    assert_readable(&applied, &case);
+                    for surface in [
+                        applied.background,
+                        applied.surface,
+                        applied.elevated_surface,
+                    ] {
+                        assert!(applied.accent.contrast_ratio(surface) >= 4.5, "{case}");
+                        assert!(applied.text_accent.contrast_ratio(surface) >= 4.5, "{case}");
+                    }
+                    let label = applied.accent.contrast_ratio(applied.accent_foreground);
+                    assert!(label >= 4.5, "{case}: accent label is {label:.2}:1");
+                    assert_eq!(
+                        applied.with_readable_colors(),
+                        applied,
+                        "{case}: not stable"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_686_accent_is_saved_as_written_but_corrected_when_applied() {
+    let imported = import_single_theme(
+        r#""appearance": "dark","#,
+        r##"{"background": "#1a1b26", "text.accent": "#2b3a99"}"##,
+    );
+    assert_eq!(imported.tokens.accent, RgbaColor::rgb(0x2b, 0x3a, 0x99));
+    assert_eq!(imported.contrast.corrected, ["accent"]);
+    let applied = imported.tokens.with_readable_colors();
+    assert_ne!(applied.accent, imported.tokens.accent);
+    assert!(applied.accent.contrast_ratio(applied.background) >= 4.5);
+
+    for theme in builtin_themes() {
+        assert_eq!(
+            theme.with_readable_colors(),
+            theme,
+            "{} changed",
+            theme.name
+        );
+    }
+}
+
+#[test]
+fn issue_686_oversized_theme_documents_are_rejected() {
+    let theme = r#"{"name": "F", "themes": [{"name": "T", "style": {}}]}"#;
+    let at_limit = format!(
+        "{theme}{}",
+        " ".repeat(MAX_ZED_THEME_JSON_BYTES - theme.len())
+    );
+    assert_eq!(import_zed_themes(&at_limit).expect("at the limit").len(), 1);
+    assert!(matches!(
+        import_zed_themes(&format!("{at_limit} ")),
+        Err(CoreError::InvalidThemeJson(message)) if message.contains("2 MiB")
     ));
 }
 

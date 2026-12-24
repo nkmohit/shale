@@ -812,7 +812,7 @@ fn render_math_display_card(
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .font_family(mono.clone())
-                                .text_color(p.primary)
+                                .text_color(p.primary_on_tint)
                                 .whitespace_nowrap()
                                 .child("Math"),
                         )
@@ -1371,7 +1371,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .font_family(mono.clone())
-                                .text_color(p.primary)
+                                .text_color(p.primary_on_tint)
                                 .whitespace_nowrap()
                                 .child("Mermaid"),
                         )

@@ -237,7 +237,18 @@ Shale parses standard Zed theme family JSON documents through `shale_core::theme
 
 ### Zed-to-Shale Token Mapping
 
-Each entry in `themes[]` starts from `ShaleThemeTokens::shale_dark()` (when `appearance` is `"dark"` or omitted) or `ShaleThemeTokens::shale_light()` (when `appearance` is `"light"`), so any missing key falls back gracefully. Unsupported `appearance` values or malformed/non-ASCII color strings return a typed `CoreError` without panicking.
+Each entry in `themes[]` starts from `ShaleThemeTokens::shale_dark()` (when `appearance` is `"dark"`) or `ShaleThemeTokens::shale_light()` (when `appearance` is `"light"`). If `appearance` is missing, the lightness of the background decides. Any missing key falls back gracefully. Unsupported `appearance` values or malformed/non-ASCII color strings return a typed `CoreError` without panicking.
+
+Documents above 2 MiB are rejected.
+
+### Readability Corrections
+
+Shale never refuses a theme because of its colors. It corrects those that could not be read, and names them in the import notification (`shale_core::import_zed_themes` returns the same report):
+
+- Translucent backgrounds and text are flattened to the color they have when painted.
+- `text`, `text_muted`, `success`, `warning` and `error` reach at least `4.5:1` on `background`, `surface` and `elevated_surface`. Syntax colors reach at least `3:1` on `background` and `surface`; those below `4.5:1` are kept, but named in the notification.
+- A color that falls short is mixed toward `text` (and `text` toward black or white) only as far as needed. If a panel is so different from `background` that no text color suits both, the panel is moved toward `background`.
+- `accent` and `text_accent` are saved as written. When the theme is applied, they are corrected to `4.5:1` in the same way, because Shale also uses them for links and labels.
 
 #### UI Surface & Semantic Keys (`themes[i].style`)
 

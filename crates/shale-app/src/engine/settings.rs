@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use shale_core::{
-    AppPreferences, AssistantPreset, CoreEvent, NotificationLevel, PresetId, PromptImportMode,
-    PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
-    import_zed_theme_json,
+    AppPreferences, AssistantPreset, CoreEvent, ImportedZedTheme, NotificationLevel, PresetId,
+    PromptImportMode, PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
+    import_zed_themes,
 };
 use shale_providers::{UpdateChecker, UpdateStatus};
 
@@ -285,9 +285,22 @@ pub(super) async fn handle_import_prompt_templates(
 }
 
 pub(super) async fn handle_import_zed_theme(state: &Arc<EngineState>, json: String) {
-    match import_zed_theme_json(&json) {
-        Ok(themes) => {
-            let count = themes.len();
+    let parsed = match tokio::task::spawn_blocking(move || import_zed_themes(&json)).await {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::error!(error = %err, "Zed theme parsing task panicked");
+            state.notify(
+                NotificationLevel::Error,
+                "Theme Import Failed",
+                format!("Reading the theme failed: {err}"),
+            );
+            return;
+        }
+    };
+    match parsed {
+        Ok(imported) => {
+            let (level, message) = theme_import_notice(&imported);
+            let themes: Vec<_> = imported.into_iter().map(|theme| theme.tokens).collect();
             let store = Arc::clone(&state.store);
             let to_save = themes.clone();
             match tokio::task::spawn_blocking(move || {
@@ -297,11 +310,7 @@ pub(super) async fn handle_import_zed_theme(state: &Arc<EngineState>, json: Stri
             {
                 Ok(Ok(())) => {
                     state.emit(CoreEvent::ThemesImported { themes });
-                    state.notify(
-                        NotificationLevel::Success,
-                        "Theme Imported",
-                        format!("Imported {count} Zed theme(s)."),
-                    );
+                    state.notify(level, "Theme Imported", message);
                 }
                 Ok(Err(err)) => {
                     tracing::error!(error = %err, "failed to persist imported Zed themes");
@@ -329,6 +338,33 @@ pub(super) async fn handle_import_zed_theme(state: &Arc<EngineState>, json: Stri
             );
         }
     }
+}
+
+/// Builds the notification for a finished import. It is a warning if colors were corrected or are
+/// hard to read, and names them for the first few themes.
+fn theme_import_notice(imported: &[ImportedZedTheme]) -> (NotificationLevel, String) {
+    const MAX_DESCRIBED_THEMES: usize = 3;
+
+    let mut message = format!("Imported {} Zed theme(s).", imported.len());
+    let notes: Vec<String> = imported
+        .iter()
+        .filter_map(|theme| {
+            let summary = theme.contrast.summary()?;
+            Some(format!("{}: {summary}", theme.tokens.name))
+        })
+        .collect();
+    if notes.is_empty() {
+        return (NotificationLevel::Success, message);
+    }
+    for note in notes.iter().take(MAX_DESCRIBED_THEMES) {
+        message.push('\n');
+        message.push_str(note);
+    }
+    let hidden = notes.len().saturating_sub(MAX_DESCRIBED_THEMES);
+    if hidden > 0 {
+        message.push_str(&format!("\n{hidden} more theme(s) had similar changes."));
+    }
+    (NotificationLevel::Warning, message)
 }
 
 impl EngineState {

@@ -222,7 +222,7 @@ impl ShaleRootView {
                     .when(is_active, |this| {
                         this.bg(p.primary.opacity(0.14))
                             .border_color(p.primary.opacity(0.45))
-                            .text_color(p.primary)
+                            .text_color(p.primary_on_tint)
                     })
                     .when(!is_active, |this| {
                         this.bg(p.background)
