@@ -4,7 +4,7 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use shale_core::{
     Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage, WindowId,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -21,55 +21,62 @@ pub(super) struct QuickAskRun {
     cancel: CancellationToken,
 }
 
-/// RAII cleanup guard clearing `active_quick_ask` when a Quick Ask stream exits.
+/// RAII cleanup guard clearing the window's `active_quick_asks` entry when a Quick Ask stream exits.
 pub(super) struct QuickAskGuard {
     state: Arc<EngineState>,
+    window_id: WindowId,
     request_id: u64,
 }
 
 impl Drop for QuickAskGuard {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.state.active_quick_ask.lock()
-            && slot
-                .as_ref()
+        if let Ok(mut runs) = self.state.active_quick_asks.lock()
+            && runs
+                .get(&self.window_id)
                 .is_some_and(|run| run.request_id == self.request_id)
         {
-            *slot = None;
+            runs.remove(&self.window_id);
+        }
+        if std::thread::panicking() {
+            self.state.emit(CoreEvent::QuickAskError {
+                window_id: self.window_id,
+                request_id: self.request_id,
+                error: STREAM_PANIC_ERROR.to_owned(),
+            });
         }
     }
 }
 
-pub(super) fn dispatch_cancel_quick_ask(state: &Arc<EngineState>, request_id: Option<u64>) {
-    if let Ok(mut slot) = state.active_quick_ask.lock()
-        && let Some(run) = slot.as_ref()
+pub(super) fn dispatch_cancel_quick_ask(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    request_id: Option<u64>,
+) {
+    if let Ok(mut runs) = state.active_quick_asks.lock()
+        && let Some(run) = runs.get(&window_id)
         && (request_id.is_none() || request_id == Some(run.request_id))
     {
         run.cancel.cancel();
-        *slot = None;
+        runs.remove(&window_id);
     }
 }
 
 pub(super) struct QuickAskStreamRequest {
-    request_id: u64,
-    prompt: String,
-    provider_id: Option<ProviderId>,
-    provider: ProviderKind,
-    model_id: String,
-    params: ModelParams,
+    pub(super) window_id: WindowId,
+    pub(super) request_id: u64,
+    pub(super) prompt: String,
+    pub(super) provider_id: Option<ProviderId>,
+    pub(super) provider: ProviderKind,
+    pub(super) model_id: String,
+    pub(super) params: ModelParams,
 }
 
-pub(super) fn dispatch_run_quick_ask(
-    state: &Arc<EngineState>,
-    request_id: u64,
-    prompt: String,
-    provider_id: Option<ProviderId>,
-    provider: ProviderKind,
-    model_id: String,
-    params: ModelParams,
-) {
-    if prompt.trim().is_empty() {
+/// Starts a Quick Ask stream, superseding only an earlier run from the same window.
+pub(super) fn dispatch_run_quick_ask(state: &Arc<EngineState>, req: QuickAskStreamRequest) {
+    if req.prompt.trim().is_empty() {
         state.emit(CoreEvent::QuickAskCompleted {
-            request_id,
+            window_id: req.window_id,
+            request_id: req.request_id,
             usage: None,
             latency: None,
             status: MessageStatus::Complete,
@@ -78,24 +85,19 @@ pub(super) fn dispatch_run_quick_ask(
     }
 
     let cancel = state.shutdown.child_token();
-    if let Ok(mut slot) = state.active_quick_ask.lock() {
-        let prev = slot.replace(QuickAskRun {
-            request_id,
-            cancel: cancel.clone(),
-        });
+    if let Ok(mut runs) = state.active_quick_asks.lock() {
+        let prev = runs.insert(
+            req.window_id,
+            QuickAskRun {
+                request_id: req.request_id,
+                cancel: cancel.clone(),
+            },
+        );
         if let Some(prev) = prev {
             prev.cancel.cancel();
         }
     }
 
-    let req = QuickAskStreamRequest {
-        request_id,
-        prompt,
-        provider_id,
-        provider,
-        model_id,
-        params,
-    };
     let s = Arc::clone(state);
     tokio::spawn(async move {
         run_quick_ask_stream(s, req, cancel).await;
@@ -132,11 +134,13 @@ pub(super) async fn run_quick_ask_stream(
 ) {
     let _guard = QuickAskGuard {
         state: Arc::clone(&state),
+        window_id: req.window_id,
         request_id: req.request_id,
     };
 
     if cancel.is_cancelled() {
         state.emit(CoreEvent::QuickAskCompleted {
+            window_id: req.window_id,
             request_id: req.request_id,
             usage: None,
             latency: None,
@@ -153,6 +157,7 @@ pub(super) async fn run_quick_ask_stream(
         Err(err) => {
             if cancel.is_cancelled() {
                 state.emit(CoreEvent::QuickAskCompleted {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     usage: None,
                     latency: None,
@@ -160,6 +165,7 @@ pub(super) async fn run_quick_ask_stream(
                 });
             } else {
                 state.emit(CoreEvent::QuickAskError {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     error: err,
                 });
@@ -170,6 +176,7 @@ pub(super) async fn run_quick_ask_stream(
 
     if cancel.is_cancelled() {
         state.emit(CoreEvent::QuickAskCompleted {
+            window_id: req.window_id,
             request_id: req.request_id,
             usage: None,
             latency: None,
@@ -201,6 +208,7 @@ pub(super) async fn run_quick_ask_stream(
         Ok(s) => s,
         Err(ProviderError::Cancelled) => {
             state.emit(CoreEvent::QuickAskCompleted {
+                window_id: req.window_id,
                 request_id: req.request_id,
                 usage: None,
                 latency: None,
@@ -211,6 +219,7 @@ pub(super) async fn run_quick_ask_stream(
         Err(err) => {
             if cancel.is_cancelled() {
                 state.emit(CoreEvent::QuickAskCompleted {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     usage: None,
                     latency: None,
@@ -218,6 +227,7 @@ pub(super) async fn run_quick_ask_stream(
                 });
             } else {
                 state.emit(CoreEvent::QuickAskError {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     error: err.to_string(),
                 });
@@ -249,6 +259,7 @@ pub(super) async fn run_quick_ask_stream(
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
                 state.emit(CoreEvent::QuickAskDelta {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     text_delta: delta.text,
                     reasoning_delta: delta.reasoning,
@@ -263,11 +274,16 @@ pub(super) async fn run_quick_ask_stream(
                 }
                 final_latency = Some(summary.latency);
             }
+            Ok(
+                CoalescedEvent::ToolCall { .. }
+                | CoalescedEvent::WebCitation(_)
+                | CoalescedEvent::ReplayState { .. },
+            ) => {}
             // The summary's latency already accounts for it.
             Ok(CoalescedEvent::OutputStarted) => {}
-            Ok(CoalescedEvent::ToolCall { .. }) => {}
             Err(ProviderError::Cancelled) => {
                 state.emit(CoreEvent::QuickAskCompleted {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     usage: final_usage,
                     latency: final_latency,
@@ -278,6 +294,7 @@ pub(super) async fn run_quick_ask_stream(
             Err(err) => {
                 if cancel.is_cancelled() {
                     state.emit(CoreEvent::QuickAskCompleted {
+                        window_id: req.window_id,
                         request_id: req.request_id,
                         usage: final_usage,
                         latency: final_latency,
@@ -285,6 +302,7 @@ pub(super) async fn run_quick_ask_stream(
                     });
                 } else {
                     state.emit(CoreEvent::QuickAskError {
+                        window_id: req.window_id,
                         request_id: req.request_id,
                         error: err.to_string(),
                     });
@@ -300,6 +318,7 @@ pub(super) async fn run_quick_ask_stream(
         MessageStatus::Complete
     };
     state.emit(CoreEvent::QuickAskCompleted {
+        window_id: req.window_id,
         request_id: req.request_id,
         usage: final_usage,
         latency: final_latency,

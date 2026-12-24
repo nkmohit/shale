@@ -176,7 +176,7 @@ ollama serve
 
 - **Base URL**: `http://localhost:11434` (Shale queries `/api/tags` for installed models and automatically targets `/v1/chat/completions` for OpenAI-compatible streaming).
 - **Context window note**: Ollama defaults to a smaller context window (often 2k–4k tokens) unless configured via a Modelfile (`PARAMETER num_ctx 32768`) or server setting (`OLLAMA_CONTEXT_LENGTH`). For long multi-turn conversations, raise `OLLAMA_CONTEXT_LENGTH` before launching `ollama serve`.
-- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to offline Ollama mode.
+- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to a local Ollama model. Web search, `@url`, and MCP servers can still go online.
 
 ### LM Studio (`:1234`)
 
@@ -242,7 +242,7 @@ Shale separates provider metadata from secrets at the type-system level:
    - **Windows**: Windows Credential Manager. One credential holds at most 1,280 UTF-16 units, so a longer secret is split: the account entry holds a manifest, and the parts are in `<account>#shale-split-<slot>-<index>` entries. Deleting the secret in Shale removes all of them, also if some parts were already removed by hand.
    - **Linux**: D-Bus Secret Service (GNOME Keyring or KWallet). A Secret Service daemon must be running on the session bus.
    - **Headless / no Secret Service / tests**: `MemorySecretStore` (volatile in-memory). Keys are never written to disk and are discarded when the process exits.
-   - **Slow or locked keychain**: Shale waits 3 seconds for the keychain at startup, then uses session-only memory so the app stays usable. If the keychain answers later (for example after you unlock it), Shale switches to it, saves the keys entered in the meantime, applies the removals, and reloads provider and MCP credentials. It lists any change the keychain rejects. Press **Save** on that provider or MCP server again to retry; a secret field can stay blank.
+   - **Slow or locked keychain**: Shale waits 3 seconds for the keychain at startup, then uses session-only memory so the app stays usable. If the keychain answers later (for example after you unlock it), Shale switches to it, saves the keys entered in the meantime (they replace what is stored there), applies the removals, and reloads provider and MCP credentials. It lists any change the keychain rejects. To retry a rejected key, press **Save** on that provider or MCP server again; a secret field can stay blank. A secret whose removal was rejected stays in the keychain under service `shale` and the listed account name, where you can delete it with your system's keychain app.
 3. **Hardened in-memory representation (`SecretKey`)**:
    - `Debug` and `Display` always output `"[REDACTED]"`.
    - `Serialize` and `Deserialize` are intentionally not implemented.
