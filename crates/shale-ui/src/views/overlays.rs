@@ -1039,7 +1039,7 @@ impl ShaleRootView {
                 cx.entity(),
                 "model-picker-results-scroll",
                 row_sizes,
-                move |this, range, _, cx| {
+                move |this, range, window, cx| {
                     let selected = this
                         .state
                         .model_picker_selected
@@ -1053,6 +1053,9 @@ impl ShaleRootView {
                                     render_model_picker_group(group, opt, cx).into_any_element()
                                 }
                                 ModelPickerRow::Option { position, .. } => {
+                                    if position == selected {
+                                        this.note_model_picker_mark_drawn(window, cx);
+                                    }
                                     let is_active = opt.provider == current_provider
                                         && opt.model_id == current_model_id
                                         && (opt.provider_id == current_pid
@@ -1077,6 +1080,8 @@ impl ShaleRootView {
             div()
                 .id("model-picker-results")
                 .test_support()
+                .role(gpui_kit::Role::ListBox)
+                .aria_label("Models")
                 .relative()
                 .w_full()
                 .h((rows_height + px(2. * MODEL_PICKER_LIST_PADDING))
@@ -1966,6 +1971,17 @@ impl ShaleRootView {
     }
 }
 
+/// Whether the user has been shown the highlighted model of the picker since it last changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelPickerMark {
+    Shown,
+    /// The user moved it, or opened or filtered the list. The next frame scrolls to it.
+    Moved,
+    /// Its model disappeared and another one took its place. The next frame scrolls to it, and
+    /// until then the user cannot know which model Return would pick.
+    Replaced,
+}
+
 /// Row heights of one [`ModelPickerMatches`] and their sum, kept between redraws.
 pub(crate) struct ModelPickerRowSizes {
     matches: Arc<ModelPickerMatches>,
@@ -2076,10 +2092,13 @@ fn render_model_picker_option(
     let option = div()
         .id(SharedString::from(format!("model-picker-option-{idx}")))
         .test_support()
+        // GPUI reports nothing about an element that has no role.
+        .role(gpui_kit::Role::ListBoxOption)
         .aria_label(format!(
             "{} · {} · {}",
             opt.display_name, opt.provider_label, opt.status_label
         ))
+        .aria_selected(is_highlighted)
         // Only visible rows exist, so assistive technology cannot count them itself.
         .aria_position_in_set(idx + 1)
         .aria_size_of_set(matches.len())

@@ -143,6 +143,7 @@ pub struct ShaleRootView {
     pub(crate) sidebar_list_state: ListState,
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
     pub(crate) model_picker_scroll: VirtualListScrollHandle,
+    pub(crate) model_picker_mark: overlays::ModelPickerMark,
     pub(crate) model_picker_row_sizes: Option<overlays::ModelPickerRowSizes>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
@@ -984,6 +985,7 @@ impl ShaleRootView {
             sidebar_list_state,
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             model_picker_scroll: VirtualListScrollHandle::new(),
+            model_picker_mark: overlays::ModelPickerMark::Shown,
             model_picker_row_sizes: None,
             scroller,
             arena_scroll_handles,
@@ -4331,21 +4333,16 @@ impl ShaleRootView {
             .model_picker_matches(&self.model_picker_input.read(cx).value())
     }
 
-    fn scroll_model_picker_to_top(&self) {
+    fn scroll_model_picker_to_top(&mut self) {
+        self.model_picker_mark = overlays::ModelPickerMark::Moved;
         self.model_picker_scroll.set_offset(point(px(0.), px(0.)));
         // Replaces a scroll to a row of the previous list that has not been drawn yet.
         self.model_picker_scroll
             .scroll_to_item(0, ScrollStrategy::Nearest);
     }
 
-    /// Highlights the model at `position` and scrolls just far enough to show it.
-    fn select_model_picker_position(
-        &mut self,
-        position: usize,
-        matches: &ModelPickerMatches,
-        cx: &mut Context<Self>,
-    ) {
-        self.state.model_picker_selected = position;
+    /// Requests a scroll just far enough to show the model at `position` in the next frame.
+    fn scroll_to_model_picker_position(&self, position: usize, matches: &ModelPickerMatches) {
         // The first model brings the heading above it into view too.
         let row = if position == 0 {
             Some(0)
@@ -4356,11 +4353,42 @@ impl ShaleRootView {
             self.model_picker_scroll
                 .scroll_to_item(row, ScrollStrategy::Nearest);
         }
+    }
+
+    /// Highlights the model at `position` and scrolls just far enough to show it.
+    fn select_model_picker_position(
+        &mut self,
+        position: usize,
+        matches: &ModelPickerMatches,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.model_picker_selected = position;
+        // A move that starts from a replaced mark the user has not seen is no choice either.
+        if self.model_picker_mark != overlays::ModelPickerMark::Replaced {
+            self.model_picker_mark = overlays::ModelPickerMark::Moved;
+        }
+        self.scroll_to_model_picker_position(position, matches);
         cx.notify();
+    }
+
+    /// Records that the highlighted model is part of the frame being drawn.
+    pub(crate) fn note_model_picker_mark_drawn(&mut self, window: &mut Window, cx: &Context<Self>) {
+        if self.model_picker_mark != overlays::ModelPickerMark::Replaced {
+            self.model_picker_mark = overlays::ModelPickerMark::Shown;
+            return;
+        }
+        // GPUI also draws a changed window right before it handles a key, without presenting it.
+        // Only at the next frame has the user had a chance to see the new mark.
+        cx.on_next_frame(window, |this, _, _| {
+            if this.model_picker_mark == overlays::ModelPickerMark::Replaced {
+                this.model_picker_mark = overlays::ModelPickerMark::Shown;
+            }
+        });
     }
 
     /// Moves the highlight for Page Up, Page Down, Home and End while the picker's input is
     /// focused. Unlike the arrow keys these stop at both ends. Returns whether `key` was used.
+    /// Without a result it is not, so that Home and End move the text cursor of the search field.
     fn page_model_picker_selection(
         &mut self,
         key: &str,
@@ -4379,7 +4407,7 @@ impl ShaleRootView {
         }
         let matches = self.model_picker_matches(cx);
         let Some(last) = matches.len().checked_sub(1) else {
-            return true;
+            return false;
         };
         let current = self.state.model_picker_selected.min(last);
         let page = overlays::model_picker_page_len(self.model_picker_scroll.bounds().size.height);
@@ -4394,7 +4422,8 @@ impl ShaleRootView {
     }
 
     /// Keeps the same model highlighted, at the same place on screen, when an event has changed the
-    /// list while the picker is open. Otherwise Return could pick a model the user never moved to.
+    /// list while the picker is open. If that model is gone, the nearest one left takes the mark,
+    /// is scrolled into view, and cannot be picked with Return before it was on screen as marked.
     fn keep_model_picker_selection(&mut self, shown: &Arc<ModelPickerMatches>, cx: &App) {
         let matches = self.model_picker_matches(cx);
         if Arc::ptr_eq(shown, &matches) {
@@ -4404,16 +4433,22 @@ impl ShaleRootView {
             .state
             .model_picker_selected
             .min(shown.len().saturating_sub(1));
-        let new = shown
-            .option_at(old)
-            .and_then(|option| matches.position_of(option));
-        self.state.model_picker_selected =
-            new.unwrap_or_else(|| old.min(matches.len().saturating_sub(1)));
-        if let Some(new) = new {
+        let nearest = shown.nearest_in(old, &matches);
+        let new = nearest.map_or(0, |(_, new)| new);
+        self.state.model_picker_selected = new;
+        if let Some((near, new)) = nearest {
             let mut offset = self.model_picker_scroll.offset();
-            offset.y += overlays::model_picker_option_top(shown, old)
+            offset.y += overlays::model_picker_option_top(shown, near)
                 - overlays::model_picker_option_top(&matches, new);
             self.model_picker_scroll.set_offset(offset);
+        }
+        if nearest.is_none_or(|(near, _)| near != old) {
+            self.model_picker_mark = overlays::ModelPickerMark::Replaced;
+        }
+        // A scroll that was not drawn yet still names a row of the old list, so request it again.
+        // A mark that was already shown stays put, as the user may have scrolled away from it.
+        if self.model_picker_mark != overlays::ModelPickerMark::Shown {
+            self.scroll_to_model_picker_position(new, &matches);
         }
     }
 
@@ -4456,7 +4491,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.model_picker_target.is_none() {
+        if self.state.model_picker_target.is_none()
+            || self.model_picker_mark == overlays::ModelPickerMark::Replaced
+        {
             return;
         }
         let matches = self.model_picker_matches(cx);

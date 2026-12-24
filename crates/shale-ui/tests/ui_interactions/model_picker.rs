@@ -15,18 +15,17 @@ fn providers_updated(state: &shale_ui::ShaleUiState, keys: &[ProviderKind]) -> C
     }
 }
 
-/// OpenRouter is the only provider with a key, so its 5,000 models are the first group.
-fn large_catalog_state() -> shale_ui::ShaleUiState {
-    let mut state = shale_ui::ShaleUiState::default();
-    let event = providers_updated(&state, &[ProviderKind::OpenRouter]);
-    let _ = state.apply_core_event(event);
+fn models_updated(
+    state: &shale_ui::ShaleUiState,
+    indices: impl Iterator<Item = usize>,
+) -> CoreEvent {
     let provider_id = state
         .providers
         .iter()
         .find(|config| config.kind == ProviderKind::OpenRouter)
         .map(|config| config.id);
     let template = shale_core::builtin_model_catalog().swap_remove(0);
-    let models = (0..MODEL_COUNT)
+    let models = indices
         .map(|index| shale_core::ModelInfo {
             id: format!("vendor/model-{index:04}"),
             display_name: format!("Model {index:04}"),
@@ -34,11 +33,20 @@ fn large_catalog_state() -> shale_ui::ShaleUiState {
             ..template.clone()
         })
         .collect();
-    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+    CoreEvent::ModelsUpdated {
         provider_id,
         provider: ProviderKind::OpenRouter,
         models,
-    });
+    }
+}
+
+/// OpenRouter is the only provider with a key, so its 5,000 models are the first group.
+fn large_catalog_state() -> shale_ui::ShaleUiState {
+    let mut state = shale_ui::ShaleUiState::default();
+    let event = providers_updated(&state, &[ProviderKind::OpenRouter]);
+    let _ = state.apply_core_event(event);
+    let event = models_updated(&state, 0..MODEL_COUNT);
+    let _ = state.apply_core_event(event);
     state
 }
 
@@ -241,4 +249,174 @@ fn model_picker_follows_the_highlighted_model_when_the_catalog_changes(cx: &mut 
         assert_eq!(window.find(option_id(after)).bounds().top(), top);
     })
     .unwrap();
+}
+
+/// The options inside the list box named "Models" in the accessibility tree of the last frame, as
+/// `(label, position, set size, selected)`.
+fn accessible_options(window: &gpui_kit::Window) -> Vec<(String, u64, u64, bool)> {
+    let json = window.debug_a11y_tree_json().expect("accessibility tree");
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let nodes = tree["nodes"].as_object().unwrap();
+    let list = nodes
+        .values()
+        .find(|node| node["aria"]["role"] == "ListBox" && node["aria"]["label"] == "Models")
+        .expect("the list box");
+    list["children"]
+        .as_array()
+        .expect("options in the list box")
+        .iter()
+        .map(|child| {
+            let aria = &nodes[child.as_str().unwrap()]["aria"];
+            assert_eq!(aria["role"], "ListBoxOption");
+            (
+                aria["label"].as_str().expect("label").to_owned(),
+                aria["position_in_set"].as_u64().expect("position"),
+                aria["size_of_set"].as_u64().expect("set size"),
+                aria["selected"].as_bool().expect("selected state"),
+            )
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn model_picker_rows_reach_the_accessibility_tree(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, large_catalog_state());
+    // GPUI builds the tree only while assistive technology is connected.
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-model-picker", cx);
+        window.render_frame(cx);
+        let total = view.read(cx).state().model_picker_matches("").len() as u64;
+        let options = accessible_options(window);
+        assert!(options.len() <= MOST_ROWS_DRAWN);
+        assert_eq!(
+            options[0],
+            (
+                "Model 0000 · OpenRouter · Configured".to_owned(),
+                1,
+                total,
+                true
+            )
+        );
+        assert_eq!(options[1].1, 2);
+        assert!(!options[1].3);
+
+        // The last model is announced as "n of n" although few rows exist.
+        window.press("end", cx);
+        window.render_frame(cx);
+        let options = accessible_options(window);
+        let selected: Vec<_> = options.iter().filter(|option| option.3).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!((selected[0].1, selected[0].2), (total, total));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn model_picker_marks_the_nearest_model_when_the_marked_one_disappears(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, large_catalog_state());
+    let (removed, model_before) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.click("composer-model-picker", cx);
+            window.render_frame(cx);
+            for _ in 0..4 {
+                window.press("pagedown", cx);
+                window.render_frame(cx);
+            }
+            let removed = view.read(cx).state().model_picker_selected;
+            // The user looks at another part of the list, so the mark is out of sight.
+            window.scroll(
+                "model-picker-results",
+                gpui_kit::ScrollDelta::Pixels(point(px(0.), px(36_000.))),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.try_find(option_id(removed)).is_none());
+
+            let model_before = view.read(cx).state().active_model_id.clone();
+            view.update(cx, |view, cx| {
+                // The model above is one row away, the next one below is ten.
+                let left =
+                    (0..MODEL_COUNT).filter(|index| !(removed..removed + 10).contains(index));
+                let event = models_updated(view.state(), left);
+                view.apply_core_event(event, window, cx);
+            });
+            // The new mark was not on screen yet. GPUI draws it before it handles the key, but
+            // the user has not seen that frame.
+            window.press("enter", cx);
+            (removed, model_before)
+        })
+        .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_some());
+        assert_eq!(view.read(cx).state().active_model_id, model_before);
+        assert_eq!(view.read(cx).state().model_picker_selected, removed - 1);
+        assert_selected_in_view(&view, window, cx);
+
+        window.simulate_next_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_none());
+        assert_eq!(
+            view.read(cx).state().active_model_id,
+            format!("vendor/model-{:04}", removed - 1)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn model_picker_scrolls_to_the_new_row_when_the_list_changes_before_a_frame(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _) = mount_window(cx, large_catalog_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("composer-model-picker", cx);
+        window.render_frame(cx);
+        for _ in 0..4 {
+            window.press("pagedown", cx);
+            window.render_frame(cx);
+        }
+        let last_drawn = view.read(cx).state().model_picker_selected;
+        // The scroll for this key is still waiting when Anthropic's group moves to the top.
+        // `press` would draw a frame after the key.
+        window.dispatch_keystroke(gpui_kit::Keystroke::parse("pagedown").unwrap(), cx);
+        let before = view.read(cx).state().model_picker_selected;
+        view.update(cx, |view, cx| {
+            let event = providers_updated(
+                view.state(),
+                &[ProviderKind::Anthropic, ProviderKind::OpenRouter],
+            );
+            view.apply_core_event(event, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(before > last_drawn, "the key moved the mark");
+        assert!(view.read(cx).state().model_picker_selected > before);
+        assert_selected_in_view(&view, window, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn home_and_end_move_the_text_cursor_when_no_model_matches(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, large_catalog_state());
+    // The input reports a change once the update that typed it has ended.
+    for (key, text) in [(None, "zzz"), (Some("home"), "a"), (Some("end"), "b")] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            if let Some(key) = key {
+                window.press(key, cx);
+            } else {
+                window.click("composer-model-picker", cx);
+            }
+            window.render_frame(cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        cx.read(|cx| view.read(cx).state().model_picker_query.clone()),
+        "azzzb"
+    );
 }

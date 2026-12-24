@@ -4,7 +4,10 @@
 //! inputs change. Filtering yields indices into that catalogue, so neither a key press nor a
 //! redraw copies a model.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use shale_core::{ProviderId, ProviderKind};
 
 use crate::state::{ModelPickerOption, ShaleUiState};
 
@@ -145,20 +148,40 @@ impl ModelPickerMatches {
         self.option_rows.get(position).copied()
     }
 
-    /// Returns the position of the same model of the same provider, whatever its labels are now.
+    /// Finds the model at `position`, or the nearest one that is still there, in a `newer` result.
+    ///
+    /// Models are the same if provider and model ID are, whatever their labels are now. Of two
+    /// equally near ones the lower wins. Returns the position here and the one in `newer`.
     #[must_use]
-    pub fn position_of(&self, wanted: &ModelPickerOption) -> Option<usize> {
-        self.iter().position(|option| {
-            option.provider_id == wanted.provider_id
-                && option.provider == wanted.provider
-                && option.model_id == wanted.model_id
-        })
+    pub fn nearest_in(&self, position: usize, newer: &Self) -> Option<(usize, usize)> {
+        let mut newer_positions = HashMap::with_capacity(newer.len());
+        for (newer_position, option) in newer.iter().enumerate() {
+            newer_positions
+                .entry(model_identity(option))
+                .or_insert(newer_position);
+        }
+        (0..self.len())
+            .flat_map(|distance| {
+                [
+                    position.checked_add(distance),
+                    position.checked_sub(distance),
+                ]
+            })
+            .flatten()
+            .find_map(|near| {
+                let identity = model_identity(self.option_at(near)?);
+                Some((near, *newer_positions.get(&identity)?))
+            })
     }
 
     /// Iterates over the matching models in display order.
     pub fn iter(&self) -> impl Iterator<Item = &ModelPickerOption> {
         (0..self.len()).filter_map(|position| self.option_at(position))
     }
+}
+
+fn model_identity(option: &ModelPickerOption) -> (Option<ProviderId>, ProviderKind, &str) {
+    (option.provider_id, option.provider, &option.model_id)
 }
 
 /// What the catalogue was built from. The generation covers every change that arrives as a
@@ -258,7 +281,7 @@ impl ShaleUiState {
 
 #[cfg(test)]
 mod tests {
-    use shale_core::{CoreEvent, ModelInfo, ProviderKind};
+    use shale_core::{CoreEvent, ModelInfo};
 
     use super::*;
 
@@ -414,5 +437,27 @@ mod tests {
         let first = matches.option_at(0).expect("a model");
         let across_fields = format!("{}{}", first.display_name, first.model_id).replace(' ', "");
         assert!(state.model_picker_matches(&across_fields).is_empty());
+    }
+
+    #[test]
+    fn nearest_in_finds_the_same_model_or_the_closest_one_left() {
+        let mut state = ShaleUiState::default();
+        let nearest_to_third = |state: &mut ShaleUiState, removed: &[usize]| {
+            update_models(state, models("Vendor", 6));
+            let old = state.model_picker_matches("vendor-");
+            let mut left = models("Vendor", 6);
+            left.retain(|model| {
+                !removed
+                    .iter()
+                    .any(|index| model.id.ends_with(&index.to_string()))
+            });
+            update_models(state, left);
+            old.nearest_in(2, &state.model_picker_matches("vendor-"))
+        };
+        assert_eq!(nearest_to_third(&mut state, &[0]), Some((2, 1)));
+        assert_eq!(nearest_to_third(&mut state, &[2]), Some((3, 2)));
+        assert_eq!(nearest_to_third(&mut state, &[2, 3]), Some((1, 1)));
+        assert_eq!(nearest_to_third(&mut state, &[2, 3, 4, 5]), Some((1, 1)));
+        assert_eq!(nearest_to_third(&mut state, &[0, 1, 2, 3, 4, 5]), None);
     }
 }
