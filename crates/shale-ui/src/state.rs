@@ -728,6 +728,22 @@ pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
     }
 }
 
+/// Correlation key of the toast that shows how far a chat import is.
+const IMPORT_PROGRESS_TOAST_KEY: &str = "import-progress";
+
+/// Whether the engine sent this notification while an import is running.
+fn is_import_progress_title(title: &str) -> bool {
+    title.starts_with("Importing ") && title.ends_with(" Export")
+}
+
+/// Whether the engine sent this notification at the end of a chat import.
+fn is_import_result_title(title: &str) -> bool {
+    matches!(
+        title.strip_prefix("ChatGPT ").unwrap_or(title),
+        "Import Complete" | "Import Cancelled" | "Import Failed"
+    )
+}
+
 /// Transient toast notification displayed in the floating notification stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastMessage {
@@ -3764,8 +3780,20 @@ impl ShaleUiState {
                     && let Some(key) = self.find_refresh_models_toast_key_by_name(provider_name)
                 {
                     self.resolve_keyed_notification(&key, level, title, message);
+                } else if level == NotificationLevel::Info && is_import_progress_title(&title) {
+                    self.show_import_progress(title, message);
                 } else {
-                    self.push_notification(level, title, message);
+                    // The result of an import takes the place of its progress toast.
+                    if !is_import_result_title(&title)
+                        || !self.resolve_keyed_notification(
+                            IMPORT_PROGRESS_TOAST_KEY,
+                            level,
+                            title.as_str(),
+                            message.as_str(),
+                        )
+                    {
+                        self.push_notification(level, title, message);
+                    }
                 }
             }
         }
@@ -4002,6 +4030,42 @@ impl ShaleUiState {
             remaining_ms: duration,
             paused: false,
         });
+    }
+
+    /// Shows the running totals of an import in one toast that is updated in place.
+    ///
+    /// Progress is less important than anything else on screen, so it never pushes out a
+    /// warning or an error: when only those are visible, it is not shown.
+    fn show_import_progress(&mut self, title: String, message: String) {
+        if let Some(toast) = self
+            .notifications
+            .iter_mut()
+            .find(|t| t.key.as_deref() == Some(IMPORT_PROGRESS_TOAST_KEY))
+        {
+            toast.title = title;
+            toast.message = message;
+            toast.remaining_ms = Some(TOAST_PROGRESS_DURATION_MS);
+            return;
+        }
+        if self.notifications.len() >= 3 {
+            let Some(replaceable) = self.notifications.iter().position(|t| {
+                t.key.is_none()
+                    && matches!(
+                        t.level,
+                        NotificationLevel::Info | NotificationLevel::Success
+                    )
+            }) else {
+                return;
+            };
+            self.notifications.remove(replaceable);
+        }
+        self.upsert_keyed_notification(
+            IMPORT_PROGRESS_TOAST_KEY,
+            NotificationLevel::Info,
+            title,
+            message,
+            Some(TOAST_PROGRESS_DURATION_MS),
+        );
     }
 
     /// Inserts or replaces a keyed progress notification toast in place.
@@ -7879,6 +7943,51 @@ mod tests {
         assert!(state.advance_notification_timers(7_000));
         assert!(state.notifications.is_empty());
         assert!(!state.has_expiring_notifications());
+    }
+
+    #[test]
+    fn import_progress_updates_one_toast_and_never_removes_an_error() {
+        let notify = |state: &mut ShaleUiState, level, title: &str, message: &str| {
+            let _ = state.apply_core_event(CoreEvent::Notification {
+                level,
+                title: title.to_owned(),
+                message: message.to_owned(),
+            });
+        };
+        let titles = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .notifications
+                .iter()
+                .map(|t| t.title.clone())
+                .collect()
+        };
+        let progress = "Importing ChatGPT Export";
+        let mut state = ShaleUiState::default();
+        notify(&mut state, NotificationLevel::Error, "Stream error", "503");
+        for count in 1..=5 {
+            let message = format!("Imported {count}");
+            notify(&mut state, NotificationLevel::Info, progress, &message);
+        }
+        assert_eq!(titles(&state), ["Stream error", progress]);
+        assert_eq!(state.notifications[1].message, "Imported 5");
+
+        // The result replaces the progress and stays as long as any other error.
+        notify(&mut state, NotificationLevel::Error, "Import Failed", "x");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed"]);
+        assert_eq!(state.notifications[1].key, None);
+        assert_eq!(
+            state.notifications[1].remaining_ms,
+            Some(TOAST_ERROR_DURATION_MS)
+        );
+
+        // With a full stack, progress takes the place of a plain notice only.
+        notify(&mut state, NotificationLevel::Success, "Saved", "ok");
+        notify(&mut state, NotificationLevel::Info, progress, "Imported 1");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed", progress]);
+        state.dismiss_notification(state.notifications[2].id);
+        notify(&mut state, NotificationLevel::Warning, "Budget", "80%");
+        notify(&mut state, NotificationLevel::Info, progress, "Imported 2");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed", "Budget"]);
     }
 
     #[test]
