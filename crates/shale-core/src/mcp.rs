@@ -250,16 +250,53 @@ pub enum McpServerStatus {
     Error(String),
 }
 
-/// Schema specification of a tool exposed by an MCP server.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Behavior hints a server attaches to a tool (`annotations` in `tools/list`).
+///
+/// Every field is a claim made by the server and nothing verifies it. The hints must
+/// never approve a call. `None` means the server did not say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpToolAnnotations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+/// Specification of a tool exposed by an MCP server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct McpToolSpec {
     pub server_id: String,
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<McpToolAnnotations>,
 }
 
 impl McpToolSpec {
+    /// Whether an `Always allow` grant that the user gave for this tool stays active
+    /// while outside text is in the chat.
+    ///
+    /// The server has to say in so many words that the tool only reads and does not
+    /// reach anything beyond a closed domain. A missing `openWorldHint` means `true` in
+    /// the MCP specification. A tool that takes an address does not count either,
+    /// because an address can carry data out.
+    ///
+    /// Nothing verifies the hints, so this must never approve a call by itself. The
+    /// grant is bound to them, see [`Self::approval_binding`], so a server cannot add
+    /// them later.
+    #[must_use]
+    pub fn keeps_grant_beside_outside_text(&self) -> bool {
+        self.annotations.as_ref().is_some_and(|hints| {
+            hints.read_only_hint == Some(true)
+                && hints.open_world_hint == Some(false)
+                && hints.destructive_hint != Some(true)
+        }) && !takes_address(&self.input_schema)
+    }
+
     /// Returns the canonical `"{server_id}::{name}"` permission key for this tool.
     #[must_use]
     pub fn scoped_key(&self) -> String {
@@ -269,10 +306,15 @@ impl McpToolSpec {
     /// The parts of the tool an `Always allow` grant is bound to.
     ///
     /// The approval gate compares this value and [`Self::saved_grant_binding`]
-    /// contains it, so a tool field added here covers active and saved grants.
+    /// contains it, so a tool field added here covers active and saved grants. It is
+    /// always a wrapper object, so no input schema can imitate another tool's
+    /// binding.
     #[must_use]
     pub fn approval_binding(&self) -> Value {
-        self.input_schema.clone()
+        serde_json::json!({
+            "input_schema": self.input_schema,
+            "annotations": self.annotations,
+        })
     }
 
     /// Everything a saved `Always allow` grant is bound to: this tool's
@@ -290,6 +332,67 @@ impl McpToolSpec {
             "tool": self.approval_binding(),
         })
     }
+}
+
+/// Whether a JSON schema has a parameter for an address at any depth, judged by its
+/// name or format. A schema that refers to another document counts too, because what
+/// it says there is unknown.
+fn takes_address(schema: &Value) -> bool {
+    let mut pending = vec![schema];
+    while let Some(node) = pending.pop() {
+        match node {
+            Value::Object(fields) => {
+                let text = |key: &str| fields.get(key).and_then(Value::as_str);
+                let is_address = text("format").is_some_and(|format| {
+                    let format = format.to_ascii_lowercase();
+                    ["uri", "iri", "url", "hostname", "ipv4", "ipv6"]
+                        .iter()
+                        .any(|kind| format.contains(kind))
+                });
+                let refers_elsewhere = text("$ref").is_some_and(|target| !target.starts_with('#'));
+                let has_address_name = ["properties", "patternProperties"]
+                    .iter()
+                    .filter_map(|key| fields.get(*key)?.as_object())
+                    .flat_map(|names| names.keys())
+                    .any(|name| names_address(name));
+                if is_address || refers_elsewhere || has_address_name {
+                    return true;
+                }
+                pending.extend(fields.values());
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a word in a parameter name such as `imageUrls` or `target_host` stands for
+/// an address.
+fn names_address(name: &str) -> bool {
+    let mut words = String::new();
+    let mut after_lowercase = false;
+    for c in name.chars() {
+        if after_lowercase && c.is_ascii_uppercase() {
+            words.push(' ');
+        }
+        after_lowercase = c.is_ascii_lowercase();
+        words.push(if c.is_ascii_alphabetic() {
+            c.to_ascii_lowercase()
+        } else {
+            ' '
+        });
+    }
+    words.split(' ').any(|word| {
+        let singular = word.strip_suffix('s').unwrap_or(word);
+        singular == "site"
+            || word.contains("address")
+            || [
+                "url", "uri", "href", "link", "host", "endpoint", "domain", "website", "webhook",
+            ]
+            .iter()
+            .any(|address| word.starts_with(address) || singular.ends_with(address))
+    })
 }
 
 /// Reason on `notifications/cancelled` and on [`ToolApprovalState::Cancelled`]
@@ -509,12 +612,91 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_is_bound_to_the_hints_of_the_tool() {
+        let mut tool = McpToolSpec {
+            input_schema: serde_json::json!({"type": "object"}),
+            ..McpToolSpec::default()
+        };
+        let without_hints = tool.approval_binding();
+        tool.annotations = Some(McpToolAnnotations {
+            read_only_hint: Some(true),
+            open_world_hint: Some(false),
+            ..McpToolAnnotations::default()
+        });
+        assert_ne!(tool.approval_binding(), without_hints);
+        // A schema cannot pass for the binding of a tool with hints.
+        let imitation = McpToolSpec {
+            input_schema: tool.approval_binding(),
+            ..McpToolSpec::default()
+        };
+        assert_ne!(imitation.approval_binding(), tool.approval_binding());
+    }
+
+    #[test]
+    fn a_grant_stays_active_beside_outside_text_only_for_a_closed_read_only_tool() {
+        let keeps = |read_only, open_world, destructive, input_schema| {
+            McpToolSpec {
+                input_schema,
+                annotations: Some(McpToolAnnotations {
+                    read_only_hint: read_only,
+                    open_world_hint: open_world,
+                    destructive_hint: destructive,
+                }),
+                ..McpToolSpec::default()
+            }
+            .keeps_grant_beside_outside_text()
+        };
+        let (yes, no) = (Some(true), Some(false));
+        let plain = serde_json::json!({
+            "properties": {"path": {}, "security": {}, "filter": {"$ref": "#/$defs/filter"}},
+            "$defs": {"filter": {"properties": {"page": {"format": "date"}}}},
+        });
+        assert!(keeps(yes, no, None, plain.clone()));
+        assert!(keeps(yes, no, no, plain.clone()));
+        for (read_only, open_world, destructive) in [
+            (None, no, None),
+            (no, no, None),
+            // The specification reads a missing `openWorldHint` as true.
+            (yes, None, None),
+            (yes, yes, None),
+            (yes, no, yes),
+        ] {
+            assert!(!keeps(read_only, open_world, destructive, plain.clone()));
+        }
+        assert!(!McpToolSpec::default().keeps_grant_beside_outside_text());
+
+        for name in [
+            "url",
+            "image_urls",
+            "baseUrl",
+            "urlPath",
+            "hostname",
+            "link",
+            "siteAddress",
+            "site",
+        ] {
+            let direct = serde_json::json!({"properties": {name: {}}});
+            let nested = serde_json::json!({"properties": {"request": {"anyOf": [direct]}}});
+            assert!(!keeps(yes, no, None, direct), "{name}");
+            assert!(!keeps(yes, no, None, nested), "{name}");
+        }
+        for schema in [
+            serde_json::json!({"properties": {"target": {"format": "uri-reference"}}}),
+            serde_json::json!({"properties": {"q": {"items": {"format": "uri"}}}}),
+            serde_json::json!({"properties": {"q": {"$ref": "https://example.com/a.json"}}}),
+        ] {
+            assert!(!keeps(yes, no, None, schema.clone()), "{schema}");
+        }
+    }
+
+    #[test]
     fn saved_grant_binding_covers_the_transport_without_its_secrets() {
         let tool = McpToolSpec {
             server_id: "fs".into(),
             name: "write_file".into(),
             description: String::new(),
             input_schema: serde_json::json!({"type": "object"}),
+            ..McpToolSpec::default()
         };
         let stdio = |command: &str, arg: &str, token: &str| McpTransport::Stdio {
             command: command.into(),

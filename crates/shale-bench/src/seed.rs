@@ -744,6 +744,7 @@ fn make_message(
             latency: None,
             created_at,
             status: MessageStatus::Complete,
+            outside_origins: None,
         }
     } else {
         let fallback_model = &MODEL_ROTATION[0];
@@ -793,6 +794,7 @@ fn make_message(
             )),
             created_at,
             status: MessageStatus::Complete,
+            outside_origins: None,
         }
     }
 }

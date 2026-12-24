@@ -148,6 +148,45 @@ async fn compact_branch_preserves_original_branch_and_lowers_active_tokens() {
         .expect("summary msg exists");
     assert_eq!(summary_msg.role, shale_core::Role::System);
     assert!(summary_msg.content.contains("Key Decisions"));
+    // The chat holds nothing from outside, and the summary says so.
+    assert_eq!(summary_msg.outside_origins, Some(Vec::new()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_of_an_imported_chat_has_no_hidden_text_and_says_where_it_came_from() {
+    let (handle, mut rx, store) = spawn_test_engine();
+    let mut conv = Conversation::new("Imported");
+    conv.id = shale_core::ConversationId::new_foreign();
+    store.create_conversation(&conv).unwrap();
+    let message = Message::user(conv.id, None, "Decided: use SQLite\u{E0041}\u{200B} here.");
+    store.insert_message(&message).unwrap();
+    store.set_active_leaf(conv.id, Some(message.id)).unwrap();
+    handle
+        .send(AppCommand::CompactBranch {
+            conversation_id: conv.id,
+            pivot_message_id: Some(message.id),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+    let event = recv_matching(&mut rx, Duration::from_secs(10), |ev| {
+        matches!(ev, CoreEvent::BranchCompacted { .. })
+    })
+    .await;
+    let CoreEvent::BranchCompacted {
+        summary_message_id, ..
+    } = event
+    else {
+        unreachable!()
+    };
+    let summary = store.get_message(summary_message_id).unwrap();
+    assert!(summary.content.contains("SQLite here."), "{summary:?}");
+    assert_eq!(
+        summary.outside_origins,
+        Some(vec![shale_core::TextOrigin::ImportedChat])
+    );
 }
 
 #[tokio::test]

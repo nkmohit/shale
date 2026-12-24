@@ -12,8 +12,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use shale_core::{
     MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpListFailure, McpPromptSpec,
-    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolSpec, McpTransport,
-    ToolCallOutput, USER_CANCELLED_REASON,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolAnnotations, McpToolSpec,
+    McpTransport, ToolCallOutput, USER_CANCELLED_REASON,
 };
 use tokio::sync::{Notify, watch};
 
@@ -179,8 +179,6 @@ impl CallHealth {
 #[derive(Default)]
 struct ClientState {
     tools: Vec<McpToolSpec>,
-    /// Names of the `tools` for which [`only_reads`] holds.
-    read_only_tools: HashSet<String>,
     closed: Option<String>,
     /// Why background attempts to reach the server ended. Only a new
     /// session or a successful request clears it, and only the user or a tool
@@ -201,33 +199,16 @@ struct ClientState {
     supports_completions: bool,
 }
 
-/// Whether a server describes the tool as one that only reads, and nothing else in
-/// the entry of `tools/list` contradicts that.
-///
-/// Nothing verifies the claim, so it must never allow a call by itself. It only
-/// decides whether an `Always allow` that the user gave stays in effect while
-/// outside text is in the chat. A tool that takes an address is not counted,
-/// because an address can carry data out.
-fn only_reads(raw_tool: &Value) -> bool {
-    let hint = |key: &str| raw_tool.pointer(&format!("/annotations/{key}"));
-    let takes_address = raw_tool
-        .pointer("/inputSchema/properties")
-        .and_then(Value::as_object)
-        .is_some_and(|properties| {
-            properties.iter().any(|(name, schema)| {
-                let name = name.to_ascii_lowercase();
-                name.split(['_', '-']).any(|part| {
-                    let part = part.trim_end_matches('s');
-                    ["url", "uri", "href", "host", "endpoint", "domain"]
-                        .iter()
-                        .any(|word| part.ends_with(word))
-                }) || schema.get("format").and_then(Value::as_str) == Some("uri")
-            })
-        });
-    hint("readOnlyHint") == Some(&Value::Bool(true))
-        && hint("destructiveHint") != Some(&Value::Bool(true))
-        && hint("openWorldHint") != Some(&Value::Bool(true))
-        && !takes_address
+/// Reads `annotations`, ignoring unknown keys and values of the wrong type.
+/// Returns `None` when nothing usable remains.
+fn parse_annotations(raw: &Value) -> Option<McpToolAnnotations> {
+    let hint = |key: &str| raw.get(key).and_then(Value::as_bool);
+    let annotations = McpToolAnnotations {
+        read_only_hint: hint("readOnlyHint"),
+        destructive_hint: hint("destructiveHint"),
+        open_world_hint: hint("openWorldHint"),
+    };
+    (annotations != McpToolAnnotations::default()).then_some(annotations)
 }
 
 /// Counts refreshes requested for the prompt and resource lists.
@@ -384,11 +365,6 @@ impl McpClient {
     #[must_use]
     pub fn tools(&self) -> Vec<McpToolSpec> {
         lock(&self.state).tools.clone()
-    }
-
-    /// Whether the server says that this tool only reads. See [`only_reads`].
-    pub(crate) fn tool_only_reads(&self, name: &str) -> bool {
-        lock(&self.state).read_only_tools.contains(name)
     }
 
     /// Whether the server currently exposes a tool with this exact name.
@@ -755,7 +731,6 @@ impl McpClient {
     /// Lists every tool, following pagination, and replaces the cached list.
     pub async fn refresh_tools(&self) -> McpResult<Vec<McpToolSpec>> {
         let mut tools: Vec<McpToolSpec> = Vec::new();
-        let mut read_only_tools: HashSet<String> = HashSet::new();
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut total_metadata_bytes: usize = 0;
@@ -840,15 +815,13 @@ impl McpClient {
                     break;
                 }
                 seen_names.insert(name.to_owned());
-                if only_reads(raw) {
-                    read_only_tools.insert(name.to_owned());
-                }
                 total_metadata_bytes = total_metadata_bytes.saturating_add(entry_bytes);
                 tools.push(McpToolSpec {
                     server_id: self.server_id.clone(),
                     name: name.to_owned(),
                     description,
                     input_schema,
+                    annotations: raw.get("annotations").and_then(parse_annotations),
                 });
                 if tools.len() >= MAX_TOOLS {
                     cap_reached = true;
@@ -881,7 +854,6 @@ impl McpClient {
             .fetch_max(listed_generation, Ordering::AcqRel);
         let changed = {
             let mut state = lock(&self.state);
-            state.read_only_tools = read_only_tools;
             if state.tools == tools {
                 false
             } else {
@@ -1680,29 +1652,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_consistent_read_only_claim_without_an_address_counts() {
-        let tool = |annotations: Value, properties: Value| json!({"annotations": annotations, "inputSchema": {"properties": properties}});
-        let read_only = json!({"readOnlyHint": true});
-        assert!(only_reads(&tool(
-            read_only.clone(),
-            json!({"path": {}, "security": {}})
-        )));
-        for (annotations, properties) in [
-            (json!({}), json!({})),
-            (json!({"readOnlyHint": "true"}), json!({})),
-            (
-                json!({"readOnlyHint": true, "destructiveHint": true}),
-                json!({}),
-            ),
-            (
-                json!({"readOnlyHint": true, "openWorldHint": true}),
-                json!({}),
-            ),
-            (read_only.clone(), json!({"image_urls": {}})),
-            (read_only.clone(), json!({"baseUrl": {}})),
-            (read_only, json!({"target": {"format": "uri"}})),
-        ] {
-            assert!(!only_reads(&tool(annotations, properties)));
-        }
+    fn hints_that_are_not_booleans_are_ignored() {
+        assert_eq!(
+            parse_annotations(&json!({"readOnlyHint": true, "openWorldHint": "false"})),
+            Some(McpToolAnnotations {
+                read_only_hint: Some(true),
+                ..McpToolAnnotations::default()
+            })
+        );
+        assert_eq!(parse_annotations(&json!({"title": "Read"})), None);
     }
 }

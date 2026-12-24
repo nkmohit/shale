@@ -6,6 +6,7 @@
 //! risk but does not remove it, so tools that can cause harm ask again as well.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::hidden_text::{strip_invisible_chars, strip_terminal_codes};
 use crate::mcp::{ToolApprovalState, ToolCallRecord};
@@ -50,7 +51,8 @@ pub enum TextOrigin {
     McpPrompt,
     /// A chat imported from another app.
     ImportedChat,
-    /// A summary of messages that held outside text.
+    /// A summary of earlier messages that does not say what it covers, because it is
+    /// from a version that did not record that.
     Summary,
     /// Anything else, including origins saved by a newer version.
     #[serde(other)]
@@ -85,7 +87,7 @@ impl TextOrigin {
             Self::McpResource => "an MCP resource",
             Self::McpPrompt => "an MCP prompt",
             Self::ImportedChat => "an imported chat",
-            Self::Summary => "a summary of outside text",
+            Self::Summary => "a summary of earlier messages",
             Self::Other => "another source",
         }
     }
@@ -204,6 +206,64 @@ impl ToolCallRecord {
     }
 }
 
+/// Removes hidden characters from all text of imported messages that a model gets
+/// without a frame. Use it on the copy for a request; the saved messages stay as they
+/// were imported.
+pub fn clean_imported_messages(messages: &mut [Message]) {
+    for message in messages.iter_mut().filter(|m| m.is_imported()) {
+        clean_content(message);
+        for call in &mut message.tool_calls {
+            clean_strings(&mut call.arguments);
+            if let Some(output) = &mut call.output {
+                output.content = clean_outside_text(&output.content);
+            }
+        }
+    }
+}
+
+/// Cleans the content of `message` in the parts that its tool calls point to by byte
+/// offset, and moves the offsets along.
+fn clean_content(message: &mut Message) {
+    let content = std::mem::take(&mut message.content);
+    let mut offsets: Vec<&mut usize> = message
+        .tool_calls
+        .iter_mut()
+        .flat_map(|call| [&mut call.round_content_start, &mut call.round_content_end])
+        .flatten()
+        .collect();
+    offsets.sort_unstable();
+    let mut done = 0;
+    for offset in offsets {
+        // An import can hold any number here.
+        let end = content.floor_char_boundary(*offset);
+        message
+            .content
+            .push_str(&clean_outside_text(&content[done..end]));
+        done = end;
+        *offset = message.content.len();
+    }
+    message
+        .content
+        .push_str(&clean_outside_text(&content[done..]));
+}
+
+fn clean_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = clean_outside_text(text),
+        Value::Array(items) => items.iter_mut().for_each(clean_strings),
+        Value::Object(fields) => {
+            *fields = std::mem::take(fields)
+                .into_iter()
+                .map(|(key, mut value)| {
+                    clean_strings(&mut value);
+                    (clean_outside_text(&key), value)
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
+
 /// Origins of all outside text in `messages`, sorted, each at most once.
 #[must_use]
 pub fn origins_in_messages(messages: &[Message]) -> Vec<TextOrigin> {
@@ -222,10 +282,13 @@ pub fn origins_in_messages(messages: &[Message]) -> Vec<TextOrigin> {
         if message.content.contains(EXTERNAL_PROMPT_LABEL) {
             origins.push(TextOrigin::McpPrompt);
         }
-        if message.role == Role::System && message.content.contains(OUTSIDE_TEXT_SUMMARY_NOTE) {
-            origins.push(TextOrigin::Summary);
+        match &message.outside_origins {
+            Some(saved) => origins.extend(saved),
+            // Only compaction and imports put system messages into a chat.
+            None if message.role == Role::System => origins.push(TextOrigin::Summary),
+            None => {}
         }
-        if message.id.is_foreign() || message.conversation_id.is_foreign() {
+        if message.is_imported() {
             origins.push(TextOrigin::ImportedChat);
         }
     }
@@ -249,7 +312,9 @@ mod tests {
     use super::*;
     use crate::ids::{AttachmentId, ConversationId, MessageId};
     use crate::mcp::ToolCallOutput;
-    use crate::tree::{Attachment, AttachmentKind, MCP_ATTACHMENT_PATH};
+    use crate::tree::{
+        Attachment, AttachmentKind, Conversation, ConversationTree, MCP_ATTACHMENT_PATH,
+    };
 
     fn framed(text: &str) -> String {
         OutsideText {
@@ -351,11 +416,17 @@ mod tests {
             None,
             format!("{EXTERNAL_PROMPT_LABEL}review\" from MCP server \"x\"]"),
         );
-        let summary = Message::system(
-            ConversationId::new(),
-            None,
-            format!("Summary\n\n{OUTSIDE_TEXT_SUMMARY_NOTE}"),
-        );
+        let mut own_message_in_imported_chat = user();
+        own_message_in_imported_chat.conversation_id = ConversationId::new_foreign();
+        let old_summary = Message::system(ConversationId::new(), None, "Summary");
+        let summary_of = |origins: &[TextOrigin]| {
+            let mut summary = old_summary.clone();
+            summary.outside_origins = Some(origins.to_vec());
+            summary
+        };
+        let mut reply_from_passages = user();
+        assert!(reply_from_passages.add_outside_origin(TextOrigin::Knowledge));
+        assert!(!reply_from_passages.add_outside_origin(TextOrigin::Knowledge));
         for (message, expected) in [
             (user(), None),
             (attached(None), None),
@@ -380,7 +451,14 @@ mod tests {
             ),
             (imported, Some(TextOrigin::ImportedChat)),
             (prompt, Some(TextOrigin::McpPrompt)),
-            (summary, Some(TextOrigin::Summary)),
+            (own_message_in_imported_chat, Some(TextOrigin::ImportedChat)),
+            (old_summary.clone(), Some(TextOrigin::Summary)),
+            (summary_of(&[]), None),
+            (
+                summary_of(&[TextOrigin::WebPage]),
+                Some(TextOrigin::WebPage),
+            ),
+            (reply_from_passages, Some(TextOrigin::Knowledge)),
         ] {
             assert_eq!(
                 origins_that_suspend_grants(std::slice::from_ref(&message)),
@@ -389,6 +467,83 @@ mod tests {
             );
         }
         assert_eq!(origins_in_messages(&[attached(None)]), [TextOrigin::File]);
+    }
+
+    #[test]
+    fn a_fork_of_an_imported_chat_is_still_imported() {
+        let mut conversation = Conversation::new("Imported");
+        conversation.id = ConversationId::new_foreign();
+        let mut tree = ConversationTree::new(conversation);
+        let conversation_id = tree.conversation().id;
+        let mut parent = None;
+        // The second message was written by the user after the import.
+        for id in [MessageId::new_foreign(), MessageId::new()] {
+            let mut message = Message::user(conversation_id, parent, "Hi\u{E0041}");
+            message.id = id;
+            parent = Some(tree.insert_message(message).unwrap());
+        }
+        let fork = tree.fork_from(parent.unwrap(), "Fork").unwrap();
+        let fork = fork.fork_from(fork.conversation().active_leaf.unwrap(), "Again");
+        let fork = fork.unwrap();
+        assert!(fork.conversation().id.is_foreign());
+        let mut messages: Vec<Message> = fork.current_active_path().into_iter().cloned().collect();
+        assert!(messages.iter().all(|m| m.id.is_foreign()));
+        assert_eq!(
+            origins_that_suspend_grants(&messages),
+            [TextOrigin::ImportedChat]
+        );
+        clean_imported_messages(&mut messages);
+        assert!(messages.iter().all(|m| m.content == "Hi"));
+
+        // One imported message in a chat of the user's own.
+        let mut tree = ConversationTree::new(Conversation::new("Own"));
+        let mut message = Message::user(tree.conversation().id, None, "Hi");
+        message.id = MessageId::new_foreign();
+        let imported = tree.insert_message(message).unwrap();
+        let fork = tree.fork_from(imported, "Fork").unwrap();
+        assert!(!fork.conversation().id.is_foreign());
+        assert!(fork.current_active_path()[0].is_imported());
+    }
+
+    #[test]
+    fn cleaning_an_imported_message_keeps_the_offsets_of_its_tool_calls() {
+        let mut message = Message::user(ConversationId::new_foreign(), None, "");
+        let rounds = ["a\u{200B}b", "\u{E0041}é", "tail\u{202E}"];
+        message.content = rounds.concat();
+        let mut at = 0;
+        for round in &rounds[..2] {
+            let mut call =
+                ToolCallRecord::pending("fs", "read", json!({"p\u{200B}": ["x\u{E0042}"]}));
+            call.output = Some(ToolCallOutput {
+                content: "o\u{200B}k".into(),
+                is_error: false,
+                structured_content: None,
+            });
+            call.round_content_start = Some(at);
+            at += round.len();
+            call.round_content_end = Some(at);
+            message.tool_calls.push(call);
+        }
+        let mut broken = message.clone();
+        // Behind the end, inside a character, and in the wrong order.
+        broken.tool_calls[0].round_content_start = Some(usize::MAX);
+        broken.tool_calls[1].round_content_end = Some(2);
+
+        let own = Message::user(ConversationId::new(), None, "a\u{200B}b");
+        let mut messages = [message, broken, own.clone()];
+        clean_imported_messages(&mut messages);
+        let [message, broken, unchanged] = messages;
+        assert_eq!(message.content, "abétail");
+        let parts: Vec<&str> = message
+            .tool_calls
+            .iter()
+            .map(|c| &message.content[c.round_content_start.unwrap()..c.round_content_end.unwrap()])
+            .collect();
+        assert_eq!(parts, ["ab", "é"]);
+        assert_eq!(message.tool_calls[0].arguments, json!({"p": ["x"]}));
+        assert_eq!(message.tool_calls[0].output.as_ref().unwrap().content, "ok");
+        assert_eq!(broken.content, "abétail");
+        assert_eq!(unchanged, own);
     }
 
     #[test]

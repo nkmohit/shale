@@ -126,6 +126,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
         name: "read".into(),
         description: "Read file".into(),
         input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ..McpToolSpec::default()
     };
     let req = ChatRequest::new(
         "claude-sonnet-4-5-20250929",
@@ -361,6 +362,7 @@ async fn gemini_crlf_sse_thought_function_call_usage_and_no_key_in_uri() {
             "properties": { "city": { "type": "string" } },
             "required": ["city"]
         }),
+        ..McpToolSpec::default()
     };
     let req = ChatRequest::new(
         "gemini-2.5-pro",
@@ -892,6 +894,7 @@ fn cache_test_tools() -> Vec<McpToolSpec> {
             name: name.into(),
             description: format!("{name} a file"),
             input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            ..McpToolSpec::default()
         })
         .collect()
 }

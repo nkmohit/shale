@@ -4,7 +4,8 @@ use std::time::Duration;
 use shale_core::{
     ConversationId, CoreEvent, Message, MessageId, ModelParams, NotificationLevel,
     OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId, ProviderKind, Role, build_compaction_prompt,
-    estimate_context_usage, origins_that_suspend_grants,
+    clean_imported_messages, clean_outside_text, estimate_context_usage,
+    origins_that_suspend_grants,
 };
 
 use super::titles::collect_provider_completion;
@@ -110,7 +111,7 @@ pub(super) async fn handle_compact_branch(
     let store = Arc::clone(&state.store);
     let state_for_overlay = Arc::clone(state);
 
-    let snapshot = match tokio::task::spawn_blocking(move || {
+    let mut snapshot = match tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
@@ -157,6 +158,9 @@ pub(super) async fn handle_compact_branch(
     let path_refs: Vec<&Message> = snapshot.iter().collect();
     let tokens_before = estimate_context_usage(&path_refs, 0).used_tokens;
     let compacted_count = snapshot.len();
+    // The summary becomes a system message, so nothing hidden may reach it.
+    clean_imported_messages(&mut snapshot);
+    let path_refs: Vec<&Message> = snapshot.iter().collect();
     let compaction_prompt = build_compaction_prompt(&path_refs);
 
     let summary_params = ModelParams {
@@ -178,7 +182,9 @@ pub(super) async fn handle_compact_branch(
     .map(|s| s.trim().to_owned())
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| build_offline_compaction_summary(&snapshot));
-    let summary_text = if origins_that_suspend_grants(&snapshot).is_empty() {
+    let summary_text = clean_outside_text(&summary_text);
+    let outside_origins = origins_that_suspend_grants(&snapshot);
+    let summary_text = if outside_origins.is_empty() {
         summary_text
     } else {
         format!("{summary_text}\n\n{OUTSIDE_TEXT_SUMMARY_NOTE}")
@@ -208,7 +214,8 @@ pub(super) async fn handle_compact_branch(
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        let summary_msg = Message::system(conversation_id, None, summary_text);
+        let mut summary_msg = Message::system(conversation_id, None, summary_text);
+        summary_msg.outside_origins = Some(outside_origins);
         let summary_id = tree.insert_message(summary_msg.clone())?;
         store.insert_message(&summary_msg)?;
         store.set_active_leaf(conversation_id, Some(summary_id))?;

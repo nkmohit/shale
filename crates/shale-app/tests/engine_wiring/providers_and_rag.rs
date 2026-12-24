@@ -611,6 +611,18 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
         "expected framed retrieved_document citations in the request, got: {last_body}"
     );
 
+    // The reply can quote the passages, so it says where they came from.
+    let reply_origins = |id| {
+        let tree = store.load_tree(id).unwrap();
+        let reply = tree.current_active_path().last().copied().unwrap();
+        assert_eq!(reply.role, shale_core::Role::Assistant);
+        reply.outside_origins.clone()
+    };
+    assert_eq!(
+        reply_origins(conv_id),
+        Some(vec![shale_core::TextOrigin::Knowledge])
+    );
+
     // 3. Toggle folder OFF -> next RAG query retrieves zero passages.
     handle
         .send(AppCommand::ToggleKnowledgeFolder {
@@ -661,6 +673,7 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
     assert!(!saw_citations_when_disabled);
     let disabled_body = captured.lock().unwrap().last().unwrap().body.clone();
     assert!(!disabled_body.contains("<retrieved_document"));
+    assert_eq!(reply_origins(conv_off), None);
 
     // 4. Reindex and remove folder.
     std::fs::write(

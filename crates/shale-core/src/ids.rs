@@ -34,13 +34,50 @@ macro_rules! define_id {
                 self.0
             }
 
-            /// Whether Shale did not create this identifier itself.
+            /// Whether this identifier marks something that came from outside,
+            /// such as an imported chat.
             ///
-            /// Shale creates version 7 UUIDs. Chat imports keep the identifiers
-            /// of the other app or derive version 8 UUIDs from its data.
+            /// Shale creates version 7 UUIDs for its own data. An import never
+            /// keeps one of those, see [`Self::to_foreign`].
             #[must_use]
             pub fn is_foreign(&self) -> bool {
                 self.0.get_version_num() != 7
+            }
+
+            /// Creates a new time-ordered identifier that [`Self::is_foreign`].
+            #[must_use]
+            pub fn new_foreign() -> Self {
+                Self::new().to_foreign()
+            }
+
+            /// Returns this identifier in a form that [`Self::is_foreign`].
+            ///
+            /// A version 7 UUID becomes the version 8 UUID with the same other
+            /// bits, so the same input always gives the same result and the order
+            /// stays. Every other identifier is foreign already and does not change.
+            #[must_use]
+            pub fn to_foreign(self) -> Self {
+                if self.is_foreign() {
+                    self
+                } else {
+                    self.with_version(8)
+                }
+            }
+
+            /// The identifiers under which data with this one can already be stored:
+            /// the one that Shale gave it, and the one it got from an import.
+            #[must_use]
+            pub fn known_forms(self) -> [Self; 2] {
+                match self.0.get_version_num() {
+                    7 | 8 => [self.with_version(7), self.with_version(8)],
+                    _ => [self, self],
+                }
+            }
+
+            fn with_version(self, version: u8) -> Self {
+                let mut bytes = self.0.into_bytes();
+                bytes[6] = (bytes[6] & 0x0F) | (version << 4);
+                Self(Uuid::from_bytes(bytes))
             }
 
             /// Parses an identifier from a standard UUID string representation.
@@ -123,3 +160,28 @@ define_id!(
     /// Unique identifier for an open UI window / client scope.
     WindowId
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_identifiers_are_stable_and_keep_their_order() {
+        let (first, second) = (MessageId::new(), MessageId::new());
+        assert!(!first.is_foreign());
+        assert!(first.to_foreign().is_foreign() && MessageId::new_foreign().is_foreign());
+        assert_eq!(first.to_foreign(), first.to_foreign().to_foreign());
+        assert_eq!(
+            first.cmp(&second),
+            first.to_foreign().cmp(&second.to_foreign())
+        );
+        assert_eq!(first.known_forms(), first.to_foreign().known_forms());
+        assert_eq!(first.known_forms(), [first, first.to_foreign()]);
+
+        // Identifiers of other apps stay as they are.
+        let other = MessageId::parse_str("c3333333-3333-4333-8333-333333333333").unwrap();
+        assert!(other.is_foreign());
+        assert_eq!(other.to_foreign(), other);
+        assert_eq!(other.known_forms(), [other, other]);
+    }
+}

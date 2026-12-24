@@ -521,11 +521,11 @@ async fn enabled_search_without_a_backend_warns_and_offers_only_fetch() {
 }
 
 /// Starts an engine on the mock's Anthropic endpoint with web search enabled.
-async fn start_claude(base: &str, prefer_native: bool) -> (EngineHandle, Events) {
+async fn start_claude(base: &str, prefer_native: bool) -> (EngineHandle, Events, Arc<Store>) {
     let kind = ProviderKind::Anthropic;
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
-    let (engine, mut events) = start_with(store, secrets, base, kind).await;
+    let (engine, mut events) = start_with(store.clone(), secrets, base, kind).await;
     engine
         .send(AppCommand::SaveApiKey {
             provider_id: None,
@@ -549,7 +549,7 @@ async fn start_claude(base: &str, prefer_native: bool) -> (EngineHandle, Events)
             ..WebSearchConfig::default()
         }))
         .unwrap();
-    (engine, events)
+    (engine, events, store)
 }
 
 fn message_requests(log: &RequestLog) -> Vec<Value> {
@@ -573,7 +573,7 @@ fn block_types(message: &Value) -> Vec<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_search_results_and_cap_survive_tool_rounds() {
     let (base, log) = spawn_mock().await;
-    let (engine, mut events) = start_claude(&base, true).await;
+    let (engine, mut events, store) = start_claude(&base, true).await;
     let chat = ConversationId::new();
     let model = "claude-opus-5-6";
     ask_model(&engine, chat, None, ProviderKind::Anthropic, model);
@@ -595,6 +595,12 @@ async fn native_search_results_and_cap_survive_tool_rounds() {
         })
         .unwrap();
     assert_eq!(events.until(finished).await, MessageStatus::Complete);
+    // Later messages do not hold the results, but the reply can quote them.
+    let reply = store.get_message(message_id).unwrap();
+    assert_eq!(
+        reply.outside_origins,
+        Some(vec![shale_core::TextOrigin::WebPage])
+    );
 
     let requests = message_requests(&log);
     assert_eq!(requests.len(), 2);
@@ -653,7 +659,7 @@ async fn native_search_results_and_cap_survive_tool_rounds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_native_search_names_the_switch_and_is_off_by_default() {
     let (base, log) = spawn_mock().await;
-    let (engine, mut events) = start_claude(&base, true).await;
+    let (engine, mut events, _) = start_claude(&base, true).await;
     ask_model(
         &engine,
         ConversationId::new(),
@@ -673,7 +679,7 @@ async fn refused_native_search_names_the_switch_and_is_off_by_default() {
     // With the default setting, the same model is never offered the billed tool.
     log.lock().unwrap().clear();
     let default = WebSearchConfig::default().prefer_native;
-    let (engine, mut events) = start_claude(&base, default).await;
+    let (engine, mut events, _) = start_claude(&base, default).await;
     ask_model(
         &engine,
         ConversationId::new(),

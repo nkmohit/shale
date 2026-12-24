@@ -711,6 +711,7 @@ async fn builtin_tool_runs_only_after_approval_and_reserves_its_server_id() {
         name: "lookup".into(),
         description: String::new(),
         input_schema: json!({ "type": "object" }),
+        ..shale_core::McpToolSpec::default()
     };
     let manager = McpManager::with_builtin_tools(vec![spec]);
     let runs = std::sync::atomic::AtomicUsize::new(0);

@@ -2375,7 +2375,7 @@ fn suspended_grant_note(tc: &ToolCallRecord) -> Option<String> {
     }
     sources.push_str(last.label());
     Some(format!(
-        "You always allow this tool, but this chat holds text from {sources}. That text may have caused this call, so check it first."
+        "You always allow this tool, but this chat holds text from {sources}. That text may have caused this call, so check it first. Approve runs only this call. Your permission stays."
     ))
 }
 

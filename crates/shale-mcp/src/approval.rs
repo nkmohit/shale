@@ -17,8 +17,9 @@
 //! a call approved only by an `Always allow` grant that is withdrawn before the
 //! call is sent: it returns to `Pending` for the user to decide. Dropping an
 //! in-flight call does not rewrite it as `Denied`. Server-provided annotations
-//! never approve a call. The manager uses them for one thing: a tool that claims to
-//! only read keeps a grant that the user gave while outside text is in the chat.
+//! never approve a call. A grant is bound to them (see
+//! [`McpToolSpec::approval_binding`]), so changing them revokes it, and they decide
+//! whether a grant that the user gave stays active while outside text is in the chat.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -140,7 +141,7 @@ pub(crate) struct RegisterOutcome {
 
 #[derive(Debug, Clone)]
 struct AlwaysAllowEntry {
-    /// Tool `input_schema` captured when the grant was created. When `Some`,
+    /// [`McpToolSpec::approval_binding`] captured when the grant was created. When `Some`,
     /// auto-approval only applies while the live tool's schema matches exactly.
     expected_schema: Option<Value>,
 }
@@ -402,7 +403,7 @@ impl ApprovalGate {
     /// discovered `tools` list.
     ///
     /// Revokes any grant for `server_id` whose tool was removed or whose
-    /// `input_schema` changed, while leaving grants for all other servers
+    /// [`McpToolSpec::approval_binding`] changed, while leaving grants for all other servers
     /// untouched. Returns the number of revoked grants.
     pub fn reconcile_server_tools(&self, server_id: &str, tools: &[McpToolSpec]) -> usize {
         let by_name: HashMap<&str, Value> = tools
@@ -506,7 +507,7 @@ impl ApprovalGate {
                     auto_approved_schema = Some(expected.clone());
                 }
                 (Some(_), Some(_)) => {
-                    // Tool input_schema mutated: revoke the stale grant and fail closed.
+                    // The tool definition mutated: revoke the stale grant and fail closed.
                     state.always_allow.remove(&key);
                     state.drift_revoked.insert(key);
                     revoked_stale_allow = true;
@@ -1154,6 +1155,7 @@ mod tests {
             name: "read_file".into(),
             description: "Read file".into(),
             input_schema: schema_v2,
+            ..McpToolSpec::default()
         }];
         assert_eq!(gate.reconcile_server_tools("server_b", &updated_tools), 1);
         assert!(gate.always_allowed_tools().is_empty());

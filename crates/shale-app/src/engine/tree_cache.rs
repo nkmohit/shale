@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use shale_core::{
     AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId, Message,
-    MessageId, MessageStatus, PresetId, ToolCallRecord,
+    MessageId, MessageStatus, PresetId, TextOrigin, ToolCallRecord,
 };
 
 use super::*;
@@ -229,6 +229,20 @@ impl TreeCache {
             && let Some(slot) = entry.tree.get_mut(message_id)
         {
             slot.tool_calls = tool_calls.to_vec();
+        }
+    }
+
+    fn update_message_outside_origins(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        origins: &[TextOrigin],
+    ) {
+        self.bump_version(conversation_id);
+        if let Some(entry) = self.entries.get_mut(&conversation_id)
+            && let Some(slot) = entry.tree.get_mut(message_id)
+        {
+            slot.outside_origins = Some(origins.to_vec());
         }
     }
 
@@ -519,6 +533,17 @@ impl EngineState {
     ) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.update_message_tool_calls(conversation_id, message_id, tool_calls);
+        }
+    }
+
+    pub(super) fn update_cached_message_outside_origins(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        origins: &[TextOrigin],
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_message_outside_origins(conversation_id, message_id, origins);
         }
     }
 

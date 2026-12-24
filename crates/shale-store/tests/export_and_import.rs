@@ -202,7 +202,7 @@ fn importing_an_old_json_export_drops_local_attachment_paths_and_url_secrets() {
         .import_auto(old_export.as_str(), ImportOptions::default())
         .unwrap();
     assert_eq!(report.messages_imported, 1);
-    let stored = store.get_message(expected.id).unwrap();
+    let stored = store.get_message(expected.id.to_foreign()).unwrap();
     assert_eq!(stored.attachments, expected.attachments);
 }
 

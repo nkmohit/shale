@@ -7,13 +7,13 @@ use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
     ConversationId, CoreEvent, McpToolSpec, Message, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, Role, TextOrigin, TokenUsage, clean_outside_text,
-    origins_that_suspend_grants,
+    ProviderId, ProviderKind, ResponseLatency, Role, TextOrigin, TokenUsage,
+    clean_imported_messages, clean_outside_text, origins_that_suspend_grants,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, PAUSED_TURN_REASON, PromptReuse,
-    ProviderError, coalesce_stream,
+    ProviderError, coalesce_stream, replay_state_has_web_results,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -40,43 +40,86 @@ pub(super) struct AssistantStreamParams {
     pub(super) use_knowledge: bool,
 }
 
-/// Removes hidden characters from imported messages of a request. The saved messages
-/// stay as they were imported.
-fn clean_imported_messages(request: &mut [Message]) {
-    for message in request.iter_mut().filter(|m| m.id.is_foreign()) {
-        // Tool calls point into the text by byte offset.
-        if message.tool_calls.is_empty() {
-            message.content = clean_outside_text(&message.content);
-        }
-    }
-}
-
 /// Says in the description of an MCP tool who wrote it, and removes hidden characters
 /// from it and from the descriptions of its parameters.
-fn mark_tool_description(tool: &mut McpToolSpec, server: &str) {
+pub(super) fn mark_tool_description(tool: &mut McpToolSpec, server: &str) {
     if !tool.description.trim().is_empty() {
         tool.description = clean_outside_text(&format!(
             "Description by the MCP server \"{server}\", not by the user: {}",
             tool.description
         ));
     }
-    let mut pending = vec![&mut tool.input_schema];
-    while let Some(node) = pending.pop() {
+    // Each entry says whether the keys of the value are names, not schema keywords.
+    let mut pending = vec![(&mut tool.input_schema, false)];
+    while let Some((node, keys_are_names)) = pending.pop() {
         match node {
             Value::Object(fields) => {
                 for (key, value) in fields {
-                    match value {
-                        Value::String(text) if key == "description" || key == "title" => {
+                    if keys_are_names {
+                        pending.push((value, false));
+                        continue;
+                    }
+                    match (key.as_str(), value) {
+                        ("description" | "title", Value::String(text)) => {
                             *text = clean_outside_text(text);
                         }
                         // Values that the server compares must stay as they are.
-                        _ if matches!(key.as_str(), "const" | "enum" | "default" | "examples") => {}
-                        _ => pending.push(value),
+                        ("const" | "enum" | "default" | "examples", _) => {}
+                        (
+                            "properties" | "patternProperties" | "dependentSchemas" | "$defs"
+                            | "definitions",
+                            value,
+                        ) => pending.push((value, true)),
+                        (_, value) => pending.push((value, false)),
                     }
                 }
             }
-            Value::Array(items) => pending.extend(items),
+            Value::Array(items) => pending.extend(items.iter_mut().map(|item| (item, false))),
             _ => {}
+        }
+    }
+}
+
+/// Saves with the reply that it is written from text of `origin`.
+///
+/// Later messages of the chat hold the reply, which can quote that text, but not the
+/// text itself. It is saved at once, so that it is known even if Shale quits before the
+/// reply is finished.
+async fn save_outside_origin(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    origin: TextOrigin,
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
+) {
+    if !assistant_msg.add_outside_origin(origin) {
+        return;
+    }
+    let conversation_id = assistant_msg.conversation_id;
+    let message_id = assistant_msg.id;
+    let origins = assistant_msg.outside_origins.clone().unwrap_or_default();
+    let _persist_guard = persist_lock.lock().await;
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    let saved = origins.clone();
+    match tokio::task::spawn_blocking(move || {
+        store.update_message_outside_origins(message_id, &saved)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            state.update_cached_message_outside_origins(conversation_id, message_id, &origins);
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if suppress_events.load(Ordering::SeqCst)
+                || state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to save the sources of a reply", err);
+        }
+        Err(err) => {
+            state.report_persistence_error("Saving the sources of a reply failed", err);
         }
     }
 }
@@ -276,6 +319,17 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             return;
         };
 
+        if knowledge.has_passages() {
+            save_outside_origin(
+                &state,
+                &mut assistant_msg,
+                TextOrigin::Knowledge,
+                &suppress_events,
+                &persist_lock,
+            )
+            .await;
+        }
+
         // Images are replayed on every turn, and those stored by older versions or imported
         // still hold their metadata. The request and the cached tree get the cleaned image, the
         // stored message does not change. An image that cannot be cleaned is replaced by a note.
@@ -319,8 +373,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             std::mem::take(&mut knowledge.citations),
         )
         .await;
-        // Set once the provider's own search has put web text in front of the model.
-        let mut provider_searched = false;
 
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
@@ -352,9 +404,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let budget_report = apply_tool_output_budget(&mut req_history, tool_output_budget);
             clean_imported_messages(&mut req_history);
             let mut outside_origins = origins_that_suspend_grants(&req_history);
-            if knowledge.has_passages() {
-                outside_origins.push(TextOrigin::Knowledge);
-            }
             knowledge.add_to_request(&mut req_history);
             if budget_report.outputs_truncated > 0 || budget_report.outputs_omitted > 0 {
                 tracing::debug!(
@@ -545,19 +594,35 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         });
                     }
                     Ok(CoalescedEvent::WebCitation(page)) => {
-                        provider_searched = true;
+                        save_outside_origin(
+                            &state,
+                            &mut assistant_msg,
+                            TextOrigin::WebPage,
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
                         if let Some(web) = &web {
                             web.add_native_citation(&state, &page, &suppress_events);
                         }
                     }
                     Ok(CoalescedEvent::ReplayState {
                         provider_call_id,
-                        state,
+                        state: replayed,
                     }) => {
+                        if replay_state_has_web_results(&replayed) {
+                            save_outside_origin(
+                                &state,
+                                &mut assistant_msg,
+                                TextOrigin::WebPage,
+                                &suppress_events,
+                                &persist_lock,
+                            )
+                            .await;
+                        }
                         // In memory only: search results are large, and later
                         // messages do not send them back.
-                        provider_searched = true;
-                        replay_state.insert(provider_call_id, state);
+                        replay_state.insert(provider_call_id, replayed);
                     }
                     Ok(CoalescedEvent::Usage(u)) => {
                         round_usage = Some(u);
@@ -842,9 +907,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 return;
             }
 
-            if provider_searched && !outside_origins.contains(&TextOrigin::WebPage) {
-                outside_origins.push(TextOrigin::WebPage);
-            }
+            // What this reply itself was written from: passages, and results of the
+            // provider's own search, also those of the response that made the calls.
+            outside_origins.extend(origins_that_suspend_grants(std::slice::from_ref(
+                &assistant_msg,
+            )));
+            outside_origins.sort_unstable();
+            outside_origins.dedup();
             let tool_ctx = ToolRoundContext {
                 conversation_id,
                 message_id,

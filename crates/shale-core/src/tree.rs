@@ -160,7 +160,8 @@ pub struct Attachment {
     pub kind: AttachmentKind,
     pub size_bytes: u64,
     /// Where the content came from: the scheme and host of a web page,
-    /// [`MCP_ATTACHMENT_PATH`], or a path relative to a knowledge folder. Conversations saved by older versions can
+    /// [`MCP_ATTACHMENT_PATH`], or a path relative to a knowledge folder.
+    /// Conversations saved by older versions can
     /// still contain an absolute local path or a full URL, so use
     /// [`Attachment::redacted_path`] for anything that leaves the database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,9 +355,33 @@ pub struct Message {
     pub latency: Option<ResponseLatency>,
     pub created_at: DateTime<Utc>,
     pub status: MessageStatus,
+    /// Origins of text from outside that this message was written from and that
+    /// nothing else in it shows: knowledge passages and web results of the provider's
+    /// own search for a reply, and everything that a summary covers. `None` for
+    /// messages saved before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_origins: Option<Vec<TextOrigin>>,
 }
 
 impl Message {
+    /// Whether the message was imported or belongs to an imported chat. Copies in a
+    /// fork, an export, or another import count too.
+    #[must_use]
+    pub fn is_imported(&self) -> bool {
+        self.id.is_foreign() || self.conversation_id.is_foreign()
+    }
+
+    /// Records that this message was written from text of `origin`. Returns whether
+    /// that was not known yet.
+    pub fn add_outside_origin(&mut self, origin: TextOrigin) -> bool {
+        let origins = self.outside_origins.get_or_insert_default();
+        let is_new = !origins.contains(&origin);
+        if is_new {
+            origins.push(origin);
+        }
+        is_new
+    }
+
     /// Creates a completed user message.
     #[must_use]
     pub fn user(
@@ -379,6 +404,7 @@ impl Message {
             latency: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
+            outside_origins: None,
         }
     }
 
@@ -407,6 +433,7 @@ impl Message {
             latency: None,
             created_at: Utc::now(),
             status,
+            outside_origins: None,
         }
     }
 
@@ -432,6 +459,7 @@ impl Message {
             latency: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
+            outside_origins: None,
         }
     }
 
@@ -457,6 +485,7 @@ impl Message {
             latency: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
+            outside_origins: None,
         }
     }
 
@@ -869,6 +898,8 @@ impl ConversationTree {
             latency: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
+            // The new text is usually a changed copy of the old one.
+            outside_origins: target.outside_origins.clone(),
         };
 
         self.insert_message(branched)
@@ -880,12 +911,17 @@ impl ConversationTree {
     /// Cloned messages have their `usage` and `latency` cleared because those metrics
     /// belong to the original conversation's API calls and must not be double-counted
     /// in cost analytics.
+    ///
+    /// The copy of an imported chat or message still counts as imported.
     pub fn fork_from(&self, pivot_id: MessageId, new_title: impl Into<String>) -> CoreResult<Self> {
         if !self.messages.contains_key(&pivot_id) {
             return Err(CoreError::MessageNotFound(pivot_id));
         }
 
         let mut forked_conv = Conversation::new(new_title);
+        if self.conversation.id.is_foreign() {
+            forked_conv.id = forked_conv.id.to_foreign();
+        }
         forked_conv.folder_id = self.conversation.folder_id;
         forked_conv.preset_id = self.conversation.preset_id;
 
@@ -904,7 +940,11 @@ impl ConversationTree {
         let mut new_parent: Option<MessageId> = None;
         for orig in path {
             let mut cloned = orig.clone();
-            cloned.id = MessageId::new();
+            cloned.id = if orig.is_imported() {
+                MessageId::new_foreign()
+            } else {
+                MessageId::new()
+            };
             cloned.conversation_id = forked.conversation.id;
             cloned.parent_id = new_parent;
             cloned.usage = None;

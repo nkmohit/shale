@@ -74,6 +74,26 @@ fn replays_web_search(req: &ChatRequest) -> bool {
         .any(is_web_search_block)
 }
 
+/// Whether replay state of a tool round holds results of a server-side web search.
+///
+/// The state also holds the text and thinking of rounds without a search, and a search
+/// can fail or find nothing. No text from the web reached the model then.
+#[must_use]
+pub fn replay_state_has_web_results(state: &Value) -> bool {
+    state
+        .get(CONTENT_BLOCKS_KEY)
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block.get("type").and_then(Value::as_str) == Some("web_search_tool_result")
+                    && block
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|results| !results.is_empty())
+            })
+        })
+}
+
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
     chat_base: FallbackUrl,
@@ -1698,6 +1718,25 @@ impl SseDecoder for AnthropicSseDecoder {
 mod tests {
     use super::*;
     use shale_core::{ConversationId, ModelParams, ProviderConfig};
+
+    #[test]
+    fn only_replay_state_with_search_results_counts_as_web_text() {
+        let state = |block: Value| json!({ CONTENT_BLOCKS_KEY: [{"type": "text"}, block] });
+        let result =
+            |content: Value| state(json!({"type": "web_search_tool_result", "content": content}));
+        assert!(replay_state_has_web_results(&result(
+            json!([{"type": "web_search_result"}])
+        )));
+        for without in [
+            state(json!({"type": "tool_use"})),
+            state(json!({"type": "server_tool_use"})),
+            result(json!([])),
+            result(json!({"type": "web_search_tool_result_error"})),
+            json!({}),
+        ] {
+            assert!(!replay_state_has_web_results(&without), "{without}");
+        }
+    }
 
     #[test]
     fn versionless_base_urls_resolve_to_v1() {

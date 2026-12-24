@@ -1,3 +1,4 @@
+use super::assistant_stream::mark_tool_description;
 use super::bootstrap::dispatch_sync_window_state;
 use super::conversations::{
     handle_create_conversation, handle_fork_conversation, handle_select_conversation,
@@ -2030,5 +2031,43 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
     assert!(
         rx.try_recv().is_err(),
         "a normal page must not raise a notification"
+    );
+}
+
+#[test]
+fn descriptions_of_parameters_named_like_schema_keywords_are_cleaned_too() {
+    let hidden = "Path\u{200B}\u{E0041}";
+    let mut tool = shale_core::McpToolSpec {
+        description: hidden.into(),
+        input_schema: serde_json::json!({
+            "title": hidden,
+            "properties": {
+                "default": {"description": hidden, "default": hidden},
+                "enum": {"properties": {"const": {"title": hidden, "enum": [hidden]}}},
+                "description": {"anyOf": [{"description": hidden}]},
+                "properties": {"items": {"description": hidden}},
+            },
+            "$defs": {"examples": {"description": hidden, "examples": [hidden]}},
+        }),
+        ..shale_core::McpToolSpec::default()
+    };
+    mark_tool_description(&mut tool, "notes");
+    assert_eq!(
+        tool.description,
+        "Description by the MCP server \"notes\", not by the user: Path"
+    );
+    // Only values that the server compares keep the hidden characters.
+    assert_eq!(
+        tool.input_schema,
+        serde_json::json!({
+            "title": "Path",
+            "properties": {
+                "default": {"description": "Path", "default": hidden},
+                "enum": {"properties": {"const": {"title": "Path", "enum": [hidden]}}},
+                "description": {"anyOf": [{"description": "Path"}]},
+                "properties": {"items": {"description": "Path"}},
+            },
+            "$defs": {"examples": {"description": "Path", "examples": [hidden]}},
+        })
     );
 }

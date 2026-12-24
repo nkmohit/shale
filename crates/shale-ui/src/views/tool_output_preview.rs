@@ -159,34 +159,43 @@ impl ToolOutputPreviewCache {
 }
 
 /// Builds a capped preview of `content` in which nothing is hidden or reordered.
+///
+/// The cap holds for the text to show. A chip is longer than the character it stands
+/// for, so an output full of them is cut earlier.
 #[must_use]
 pub(crate) fn build_preview(content: &str) -> ToolOutputPreview {
     let total_bytes = content.len();
-    let truncated = total_bytes > MAX_EXPANDED_OUTPUT_PREVIEW_BYTES;
-    let (head, tail) = if truncated {
-        head_and_tail(
-            content,
-            (MAX_EXPANDED_OUTPUT_PREVIEW_BYTES - OMISSION_MARKER_BYTES) / 2,
-        )
-    } else {
-        (content, "")
-    };
-
-    let (mut text, mut revealed_chars) = readable(head);
-    if truncated {
-        let omitted = total_bytes - head.len() - tail.len();
-        let (tail_text, revealed_in_tail) = readable(tail);
-        revealed_chars += revealed_in_tail;
-        text.push_str(&format!("\n… {omitted} bytes omitted …\n{tail_text}"));
+    if total_bytes <= MAX_EXPANDED_OUTPUT_PREVIEW_BYTES {
+        let (text, revealed_chars) = readable(content);
+        if text.len() <= MAX_EXPANDED_OUTPUT_PREVIEW_BYTES {
+            return ToolOutputPreview {
+                differs_from_output: text != content,
+                text: SharedString::from(text),
+                total_bytes,
+                head_bytes: total_bytes,
+                tail_bytes: 0,
+                revealed_chars,
+                truncated: false,
+            };
+        }
     }
+
+    let (head, tail) = head_and_tail(
+        content,
+        (MAX_EXPANDED_OUTPUT_PREVIEW_BYTES - OMISSION_MARKER_BYTES) / 2,
+    );
+    let (mut text, revealed_in_head) = readable(head);
+    let (tail_text, revealed_in_tail) = readable(tail);
+    let omitted = total_bytes - head.len() - tail.len();
+    text.push_str(&format!("\n… {omitted} bytes omitted …\n{tail_text}"));
     ToolOutputPreview {
-        differs_from_output: text != content,
         text: SharedString::from(text),
         total_bytes,
         head_bytes: head.len(),
         tail_bytes: tail.len(),
-        revealed_chars,
-        truncated,
+        revealed_chars: revealed_in_head + revealed_in_tail,
+        differs_from_output: true,
+        truncated: true,
     }
 }
 
@@ -196,16 +205,38 @@ fn readable(part: &str) -> (String, usize) {
     reveal_hidden_chars(&strip_terminal_codes(part))
 }
 
-/// Splits off the first and the last `max_bytes` of `content`, which is longer than
-/// both together. Either part is a little shorter when that ends it at a line break,
-/// so that no terminal code or joined character is cut in two.
+/// Returns the longest length up to `max_bytes` for which the part that `part_of` gives
+/// takes up at most `max_bytes` once it is readable.
+fn fitting_len<'a>(max_bytes: usize, part_of: impl Fn(usize) -> &'a str) -> usize {
+    let (mut fits, mut too_long) = (0, max_bytes + 1);
+    while too_long - fits > 1 {
+        let middle = usize::midpoint(fits, too_long);
+        if readable(part_of(middle)).0.len() <= max_bytes {
+            fits = middle;
+        } else {
+            too_long = middle;
+        }
+    }
+    fits
+}
+
+/// Splits off a first and a last part of `content`, each at most `max_bytes` long as it
+/// is shown. Either part is a little shorter when
+/// that ends it at a line break, so that no terminal code or joined character is cut in
+/// two.
 fn head_and_tail(content: &str, max_bytes: usize) -> (&str, &str) {
-    let head = &content[..content.floor_char_boundary(max_bytes)];
+    let middle = content.floor_char_boundary(content.len() / 2);
+    let (first_half, second_half) = content.split_at(middle);
+    let head_of = |len: usize| &first_half[..first_half.floor_char_boundary(len)];
+    let tail_of = |len: usize| {
+        &second_half[second_half.ceil_char_boundary(second_half.len().saturating_sub(len))..]
+    };
+    let head = head_of(fitting_len(max_bytes, head_of));
     let head = match head.rfind('\n') {
         Some(at) if head.len() - at <= MAX_CUT_SHIFT_BYTES => &head[..at],
         _ => head,
     };
-    let tail = &content[content.ceil_char_boundary(content.len() - max_bytes)..];
+    let tail = tail_of(fitting_len(max_bytes, tail_of));
     let tail = match tail.find('\n') {
         // A break at the very end would leave nothing to show.
         Some(at) if at < MAX_CUT_SHIFT_BYTES && at + 1 < tail.len() => &tail[at + 1..],
@@ -305,6 +336,28 @@ mod tests {
         );
         let label = preview.truncation_label().unwrap();
         assert!(label.contains("and last"), "{label}");
+    }
+
+    #[test]
+    fn chips_do_not_make_the_shown_text_longer_than_the_cap() {
+        let limit = MAX_EXPANDED_OUTPUT_PREVIEW_BYTES;
+        for payload in [
+            "\0".repeat(limit),
+            "\0".repeat(limit / 4),
+            format!("{}{}", "a".repeat(limit / 2), "\u{202E}".repeat(limit)),
+        ] {
+            let preview = build_preview(&payload);
+            assert!(preview.text.len() <= limit, "{}", preview.text.len());
+            assert!(
+                preview.text.len() > limit - 512,
+                "the space is used: {}",
+                preview.text.len()
+            );
+            assert!(preview.truncated && preview.differs_from_output);
+            assert!(preview.head_bytes > 0 && preview.tail_bytes > 0);
+            let omitted = payload.len() - preview.head_bytes - preview.tail_bytes;
+            assert!(preview.text.contains(&format!("{omitted} bytes omitted")));
+        }
     }
 
     #[test]

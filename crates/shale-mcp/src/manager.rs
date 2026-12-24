@@ -719,7 +719,7 @@ impl McpManager {
     }
 
     /// Re-fetches the tool list from a connected server and revokes any
-    /// `Always allow` grants whose tool disappeared or whose `input_schema`
+    /// `Always allow` grants whose tool disappeared or whose definition
     /// changed.
     pub async fn refresh_tools(&self, server_id: &str) -> McpResult<Vec<McpToolSpec>> {
         let client = self
@@ -817,7 +817,7 @@ impl McpManager {
     ///
     /// When enabling (`allowed = true`), the server must be enabled and
     /// connected and must currently expose `tool_name`; the grant is bound to
-    /// the tool's live `input_schema` and is automatically invalidated if the
+    /// the tool's live [`McpToolSpec::approval_binding`] and is automatically invalidated if the
     /// server is reconfigured, removed, or changes the tool's schema.
     pub fn set_always_allow(
         &self,
@@ -981,20 +981,26 @@ impl McpManager {
     /// Current [`McpToolSpec::approval_binding`] of a built-in tool or of a tool on an enabled,
     /// connected server.
     fn live_tool_schema(&self, server_id: &str, tool_name: &str) -> Result<Value, ApprovalError> {
+        self.live_tool(server_id, tool_name)
+            .map(|spec| spec.approval_binding())
+    }
+
+    /// A built-in tool or a tool on an enabled, connected server.
+    fn live_tool(&self, server_id: &str, tool_name: &str) -> Result<McpToolSpec, ApprovalError> {
         if self.inner.is_builtin_server(server_id) {
             return self
                 .inner
                 .builtin_tools
                 .iter()
                 .find(|t| t.server_id == server_id && t.name == tool_name)
-                .map(McpToolSpec::approval_binding)
+                .cloned()
                 .ok_or_else(|| ApprovalError::UnknownTool {
                     server: server_id.to_owned(),
                     tool: tool_name.to_owned(),
                 });
         }
         let (_, spec, _) = self.callable_tool_with_timeout(server_id, tool_name)?;
-        Ok(spec.approval_binding())
+        Ok(spec)
     }
 
     /// What an active and a saved `Always allow` grant for a tool are bound to.
@@ -1064,7 +1070,8 @@ impl McpManager {
     /// that held text of `outside_origins`.
     ///
     /// Such text may have caused the call. If there is any, an `Always allow` grant
-    /// does not approve the call unless the tool only reads. The grant itself stays,
+    /// does not approve the call, except as
+    /// [`McpToolSpec::keeps_grant_beside_outside_text`] says. The grant itself stays,
     /// and [`ToolCallRecord::grant_suspended_by`] of the pending call says why the
     /// user is asked.
     pub fn request_approval_beside_outside_text(
@@ -1073,13 +1080,16 @@ impl McpManager {
         record: ToolCallRecord,
         outside_origins: &[TextOrigin],
     ) -> Result<ToolCallId, ApprovalError> {
-        let schema = self.live_tool_schema(&record.server_id, &record.tool_name)?;
-        // The built-in web tools have no client here. They send a query or an
-        // address out, so they are not tools that only read.
-        let only_reads = self
-            .callable_tool_with_timeout(&record.server_id, &record.tool_name)
-            .is_ok_and(|(client, ..)| client.tool_only_reads(&record.tool_name));
-        let suspended_by: &[TextOrigin] = if only_reads { &[] } else { outside_origins };
+        // One spec for both, so the hints that keep the grant active are the ones that
+        // it is checked against. The built-in web tools have no hints: they send a query
+        // or an address out.
+        let spec = self.live_tool(&record.server_id, &record.tool_name)?;
+        let schema = spec.approval_binding();
+        let suspended_by: &[TextOrigin] = if spec.keeps_grant_beside_outside_text() {
+            &[]
+        } else {
+            outside_origins
+        };
         let outcome = self.inner.gate.register_with_policy(
             Some(conversation_id),
             record,

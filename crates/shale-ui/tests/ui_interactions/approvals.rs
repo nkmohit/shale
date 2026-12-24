@@ -257,6 +257,10 @@ fn approval_card_says_why_an_always_allowed_tool_asks(cx: &mut TestAppContext) {
             note.contains("text from the web and a tool result"),
             "{note}"
         );
+        assert!(
+            note.ends_with("Approve runs only this call. Your permission stays."),
+            "{note}"
+        );
     })
     .unwrap();
 }

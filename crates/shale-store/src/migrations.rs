@@ -435,6 +435,12 @@ FROM messages
 HAVING MAX(seq) IS NOT NULL;
 "#;
 
+/// V10: where the text came from that a reply or summary was written from, as a JSON
+/// list. `NULL` for messages saved before this was recorded.
+const V10_MESSAGE_OUTSIDE_ORIGINS: &str = r#"
+ALTER TABLE messages ADD COLUMN outside_origins_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -481,6 +487,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "fts_unspaced_scripts",
         sql: V9_FTS_UNSPACED_SCRIPTS,
+    },
+    Migration {
+        version: 10,
+        name: "message_outside_origins",
+        sql: V10_MESSAGE_OUTSIDE_ORIGINS,
     },
 ];
 

@@ -86,8 +86,8 @@ pub use math::{
 };
 pub use mcp::{
     CANCELLED_AFTER_START_MESSAGE, DEFAULT_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS,
-    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
+    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpServerStatus, McpToolAnnotations, McpToolSpec,
+    McpTransport, ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
 pub use mcp_context::{
     McpCatalog, McpCompletionRef, McpListFailure, McpPromptArgument, McpPromptSpec,
@@ -104,8 +104,8 @@ pub use mermaid::{
     MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
 pub use outside_text::{
-    EXTERNAL_PROMPT_LABEL, OUTSIDE_TEXT_SUMMARY_NOTE, OutsideText, TextOrigin, clean_outside_text,
-    origins_in_messages, origins_that_suspend_grants,
+    EXTERNAL_PROMPT_LABEL, OUTSIDE_TEXT_SUMMARY_NOTE, OutsideText, TextOrigin,
+    clean_imported_messages, clean_outside_text, origins_in_messages, origins_that_suspend_grants,
 };
 pub use preset::{AssistantPreset, builtin_presets};
 pub use prompts::{

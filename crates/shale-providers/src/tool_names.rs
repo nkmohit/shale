@@ -185,6 +185,7 @@ mod tests {
             name: name.into(),
             description: String::new(),
             input_schema: json!({"type": "object"}),
+            ..McpToolSpec::default()
         }
     }
 

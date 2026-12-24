@@ -69,6 +69,16 @@ pub(crate) fn conversation_exists_tx(conn: &Connection, id: ConversationId) -> S
         .is_some())
 }
 
+/// Whether an import with this identifier is stored already, also from a version that
+/// kept the identifiers of Shale's own exports.
+pub(crate) fn imported_conversation_exists_tx(
+    conn: &Connection,
+    id: ConversationId,
+) -> StoreResult<bool> {
+    let [own, imported] = id.known_forms();
+    Ok(conversation_exists_tx(conn, own)? || conversation_exists_tx(conn, imported)?)
+}
+
 pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> StoreResult<()> {
     conn.prepare_cached(
         "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf)
