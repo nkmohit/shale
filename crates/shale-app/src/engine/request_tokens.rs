@@ -68,11 +68,17 @@ impl EngineState {
         provider: ProviderKind,
         usage: &TokenUsage,
     ) {
-        let has_images = request
-            .messages
-            .iter()
-            .flat_map(|message| &message.attachments)
-            .any(|attachment| attachment.kind == AttachmentKind::Image);
+        let has_images = request.messages.iter().any(|message| {
+            message
+                .attachments
+                .iter()
+                .any(|attachment| attachment.kind == AttachmentKind::Image)
+                || message
+                    .tool_calls
+                    .iter()
+                    .filter_map(|call| call.output.as_ref())
+                    .any(|output| output.images().next().is_some())
+        });
         if usage.input_tokens == 0 || has_images || request.native_web_search {
             return;
         }

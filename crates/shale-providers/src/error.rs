@@ -308,7 +308,18 @@ pub fn extract_error_message(body: &str) -> Option<String> {
                 if let Some(Value::String(m)) = obj.get("message")
                     && !m.trim().is_empty()
                 {
-                    return Some(m.trim().to_owned());
+                    let message = m.trim();
+                    // OpenRouter often names the reason only here, such as `invalid_image`:
+                    // https://openrouter.ai/docs/api_reference/errors-and-debugging
+                    let reason = obj
+                        .get("metadata")
+                        .and_then(|metadata| metadata.get("error_type"))
+                        .and_then(Value::as_str)
+                        .filter(|reason| !reason.is_empty() && !message.contains(reason));
+                    return Some(match reason {
+                        Some(reason) => format!("{message} ({reason})"),
+                        None => message.to_owned(),
+                    });
                 }
                 if let Some(Value::String(t)) = obj.get("type") {
                     return Some(t.clone());
@@ -400,6 +411,13 @@ mod tests {
             )
             .as_deref(),
             Some("quota")
+        );
+        assert_eq!(
+            extract_error_message(
+                r#"{"error":{"message":"Provider returned error","metadata":{"error_type":"invalid_image"}}}"#
+            )
+            .as_deref(),
+            Some("Provider returned error (invalid_image)")
         );
         assert_eq!(extract_error_message("not json"), None);
     }

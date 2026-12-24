@@ -330,12 +330,14 @@ impl WebTurn {
                     content,
                     is_error: false,
                     structured_content: None,
+                    parts: Vec::new(),
                 }
             }
             Err(message) => ToolCallOutput {
                 content: format!("Error: {message}"),
                 is_error: true,
                 structured_content: None,
+                parts: Vec::new(),
             },
         }
     }
@@ -654,6 +656,7 @@ mod tests {
             content: output,
             is_error: false,
             structured_content: None,
+            parts: Vec::new(),
         });
         let mut earlier = Message::user(ConversationId::new(), None, "earlier");
         earlier.tool_calls.push(call);

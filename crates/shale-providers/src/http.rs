@@ -1155,24 +1155,12 @@ fn is_retryable_transport_error(err: &reqwest::Error, retry_connect_timeout: boo
     false
 }
 
-/// Which failed answers [`send_request_with_retries`] may follow with the same request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetryRule {
-    /// Any status that may be temporary. The server may already have done the work.
-    Transient,
-    /// Only an answer which says that the request was not carried out: `429`, or `503` with
-    /// the time to come back. Gateways also send a plain `503`, `500`, `502`, or `504` after
-    /// they lost the answer to a request that did run.
-    NotCarriedOut,
-}
-
-impl RetryRule {
-    fn allows(self, status: u16, has_retry_after: bool) -> bool {
-        match self {
-            Self::Transient => is_transient_status(status),
-            Self::NotCarriedOut => status == 429 || (status == 503 && has_retry_after),
-        }
-    }
+/// Whether a server error says that the model cannot read images at all.
+fn says_images_unsupported(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let contains = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    contains(&["image", "vision", "multimodal"])
+        && contains(&["not supported", "unsupported", "not support"])
 }
 
 /// Returns a uniform pseudo-random value in `[0.0, 1.0)` for retry jitter.
@@ -1426,18 +1414,22 @@ where
         let mut retry_after = retry_after_duration(resp.headers());
         let mut unread = Some(resp);
         let mut body = String::new();
-        // Gemini states its wait in the body of these two statuses. Other errors
-        // are retried without waiting for a body that may be slow to arrive.
-        if retry_after.is_none()
-            && matches!(status_code, 429 | 503)
+        // Gemini states its wait in the body of these two statuses. llama.cpp answers images
+        // that the model cannot read with 500, and asking again gives the same answer. Other
+        // errors are retried without waiting for a body that may be slow to arrive.
+        let may_state_wait = retry_after.is_none() && matches!(status_code, 429 | 503);
+        if (may_state_wait || status_code == 500)
             && let Some(resp) = unread.take()
         {
             body = read_error_body_capped(resp, MAX_ERROR_BODY_BYTES, ERROR_BODY_TIMEOUT, cancel)
                 .await?;
-            retry_after = body_retry_delay(&body);
+            if may_state_wait {
+                retry_after = body_retry_delay(&body);
+            }
         }
 
-        if retry_rule.allows(status_code, retry_after.is_some())
+        if is_transient_status(status_code)
+            && !(status_code == 500 && says_images_unsupported(&body))
             && let Some(wait) = take_retry(attempts, retry_after)
         {
             drop(unread);

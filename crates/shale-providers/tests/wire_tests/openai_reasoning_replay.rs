@@ -93,6 +93,7 @@ async fn run_round(
                     content: "ok".into(),
                     is_error: false,
                     structured_content: None,
+                    parts: Vec::new(),
                 });
                 assistant.tool_calls.push(record);
             }

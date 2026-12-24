@@ -114,6 +114,7 @@ async fn ollama_chat_replays_tools_and_images_in_the_native_format() {
         content: "file text".into(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     let mut answer = Message::assistant(
         question.conversation_id,

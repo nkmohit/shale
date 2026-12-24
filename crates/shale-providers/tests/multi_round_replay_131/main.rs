@@ -59,6 +59,7 @@ fn make_completed_tool_call(
         content: output.to_owned(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     if let Some((idx, start, end)) = round {
         tc.round_index = Some(idx);

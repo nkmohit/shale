@@ -135,6 +135,7 @@ fn conversation_tree_roundtrip_branching_and_fork_preservation() {
         content: "fn main() {}".into(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     tc.finished_at = Some(t0 + Duration::seconds(2));
     a1.tool_calls.push(tc);

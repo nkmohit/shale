@@ -216,6 +216,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
         content: "fn main() {}".into(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     asst.tool_calls.push(rec);
 
@@ -479,6 +480,7 @@ async fn fallback_catalogs_for_missing_keys_and_gemini_signature_replay() {
         content: "22C sunny".into(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     asst.tool_calls.push(tc);
 
@@ -627,6 +629,7 @@ async fn anthropic_never_emits_empty_text_blocks_and_guards_leading_assistant_tu
         content: "file data".to_owned(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     leading_assistant.tool_calls.push(tc);
     let real_user = Message::user(conv, Some(leading_assistant.id), "Actual user question");
@@ -1034,6 +1037,7 @@ async fn anthropic_cache_breakpoints_make_follow_up_requests_read_the_cache() {
         content: "fn main() {}".into(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     tool_round.tool_calls.push(call);
     history.extend([

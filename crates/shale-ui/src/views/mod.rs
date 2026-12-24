@@ -37,6 +37,7 @@ mod system_theme;
 pub mod thread;
 pub mod titlebar;
 mod toast;
+mod tool_images;
 pub mod tool_output_preview;
 mod usage_chart;
 mod voice;
@@ -451,6 +452,8 @@ pub struct ShaleRootView {
     /// Bounded cache of capped tool-output previews (`SharedString` / `Arc<str>`),
     /// avoiding multi-KB clones on collapsed or repeated expanded frames.
     tool_output_preview_cache: RefCell<tool_output_preview::ToolOutputPreviewCache>,
+    /// Decoded images returned by MCP tools, bounded by total pixels.
+    tool_image_cache: RefCell<tool_images::ToolImageCache>,
     /// Bounded cache of memoized Arena Myers diffs and aligned row counts.
     arena_diff_cache: RefCell<arena::ArenaDiffCache>,
     /// Bounded cache of decoded composer attachment preview snippets (`SharedString`).
@@ -1079,6 +1082,7 @@ impl ShaleRootView {
             ended_elicitation_timer: None,
             approval_preview_cache: RefCell::default(),
             tool_output_preview_cache: RefCell::default(),
+            tool_image_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
             composer_turn: composer_turn::ComposerTurn::default(),
@@ -1159,6 +1163,14 @@ impl ShaleRootView {
         }
         rich_blocks::clear_rich_block_caches();
         artifact_pane::clear_highlight_cache();
+    }
+
+    /// Number of MCP tool images decoded and ready to paint on this view.
+    #[must_use]
+    pub fn ready_tool_image_count(&self) -> usize {
+        self.tool_image_cache
+            .try_borrow()
+            .map_or(0, |cache| cache.ready_count())
     }
 
     /// Creates a standalone borderless Quick Ask window view (for `--quick-ask`).
@@ -8658,8 +8670,7 @@ impl Render for ShaleRootView {
         // shortcuts, settings, engine events), so over-budget questions are checked here,
         // before their banner is drawn.
         self.state.drop_stale_over_budget_confirms();
-        self.settle_watched_activity(cx);
-        self.expire_picked_export_path(window, cx);
+        self.tool_image_cache.get_mut().begin_render();
 
         let p = ShalePalette::from_app(cx);
         let sans = cx.theme().font_family.clone();

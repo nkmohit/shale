@@ -18,6 +18,7 @@ use shale_core::tree::Message;
 use shale_core::web_search::WebSearchResult;
 use tokio_util::sync::CancellationToken;
 
+use crate::convert::ToolImageReport;
 use crate::error::ProviderError;
 use crate::tool_names::{ToolNameMap, ToolRef};
 
@@ -191,6 +192,12 @@ pub struct ChatRequest {
     /// `max_tokens` field on every wire request (such as Anthropic) prefer this
     /// over hardcoded family heuristics when `params.max_tokens` is unset.
     pub discovered_max_output_tokens: Option<u32>,
+    /// Whether the model accepts images. When `false` (the default), images
+    /// returned by tools are described in text instead of being sent.
+    pub supports_vision: bool,
+    /// Filled in while the request is sent, for telling the user which images
+    /// returned by tools the model did not get.
+    pub tool_image_report: ToolImageReport,
     /// Ask the provider to run its own server-side web search. Only set this
     /// when [`LlmProvider::supports_native_web_search`] returns `true`.
     pub native_web_search: bool,
@@ -225,6 +232,8 @@ impl ChatRequest {
             tool_names: ToolNameMap::default(),
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
+            supports_vision: false,
+            tool_image_report: ToolImageReport::default(),
             native_web_search: false,
             minimize_reasoning: false,
             tools_rejected: Arc::default(),
@@ -267,6 +276,13 @@ impl ChatRequest {
     #[must_use]
     pub fn with_replay_state(mut self, state: HashMap<String, Value>) -> Self {
         self.replay_state = state;
+        self
+    }
+
+    /// Sets whether images returned by tools may be sent to the model.
+    #[must_use]
+    pub const fn with_vision(mut self, supports_vision: bool) -> Self {
+        self.supports_vision = supports_vision;
         self
     }
 

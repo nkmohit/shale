@@ -82,6 +82,7 @@ fn tool_call(name: &str, arguments: serde_json::Value, output: &str) -> ToolCall
         content: output.into(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     call
 }

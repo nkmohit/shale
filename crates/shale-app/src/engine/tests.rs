@@ -332,6 +332,7 @@ fn test_engine_state_with_store_and_notices(
         preferences_loaded: AtomicBool::new(false),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         pending_message_deletions: Mutex::new(HashSet::new()),
+        deleted_messages: Mutex::new(HashSet::new()),
         local_contexts: Mutex::default(),
         reported_omitted_images: Mutex::new(HashSet::new()),
         reported_smaller_images: Mutex::new(HashSet::new()),
@@ -3940,6 +3941,7 @@ fn tree_byte_estimate_counts_tool_call_payloads() {
             content: String::new(),
             is_error: false,
             structured_content: None,
+            parts: Vec::new(),
         });
         edit(&mut call);
         tree.get_mut(message_id).expect("message").tool_calls = vec![call];

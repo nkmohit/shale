@@ -16,7 +16,7 @@ use shale_providers::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-use super::assistant_stream::omit_images_for_text_only_model;
+use super::assistant_stream::{omit_images_for_text_only_model, remove_tool_images};
 use super::image_metadata::clean_history_images;
 use super::images::{
     OmittedImage, SmallerImage, fit_history_images, fit_request, omit_oldest_images, sent_images,
@@ -616,6 +616,8 @@ pub(super) async fn run_arena_column(
             &target.model_id,
         ))
     });
+    // The Arena sends no images from tools, so they must take nothing from the budget.
+    remove_tool_images(&mut messages);
     apply_tool_output_budget(&mut messages, tool_output_budget);
     let input_estimate = estimate_input_tokens(
         &messages,

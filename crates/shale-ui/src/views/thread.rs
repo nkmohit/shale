@@ -25,8 +25,8 @@ use shale_core::markdown::{
     ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
 };
 use shale_core::{
-    AppCommand, ConversationId, McpToolAnnotations, McpToolHint, MessageId, MessageStatus,
-    ProviderKind, Role, StopReason, ToolApprovalState, ToolCallId,
+    AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, StopReason,
+    ToolApprovalState, ToolCallId, ToolCallRecord, ToolImage,
 };
 
 use crate::motion::{
@@ -43,7 +43,7 @@ use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::model_markdown::{describe_destination, follow_link, model_markdown};
 use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
 use crate::views::{
-    ShaleRootView, approval_args, attachments, keyed_focus_handle, tool_output_preview,
+    ShaleRootView, approval_args, attachments, keyed_focus_handle, tool_images, tool_output_preview,
 };
 
 /// Element id range reserved per message row for its citations.
@@ -374,6 +374,13 @@ struct ToolCardOutput {
     expanded_preview: Option<tool_output_preview::ToolOutputPreview>,
 }
 
+/// The images of a finished tool call.
+struct ToolCardImages {
+    tiles: Vec<gpui_kit::AnyElement>,
+    /// Number of further images, for which there is no tile.
+    hidden: usize,
+}
+
 struct ReasoningRowData {
     tok_hint: String,
     open: bool,
@@ -381,6 +388,27 @@ struct ReasoningRowData {
     text: SharedString,
     find_matches: Vec<(usize, Range<usize>)>,
     active_find_ix: usize,
+}
+
+/// The images to show for each of `calls`, and how many more it has. Copies share the image data.
+fn shown_tool_images(calls: &[ToolCallRecord]) -> Vec<(ToolCallId, Vec<ToolImage>, usize)> {
+    let counts: Vec<usize> = calls
+        .iter()
+        .map(|call| call.output.as_ref().map_or(0, |out| out.images().count()))
+        .collect();
+    calls
+        .iter()
+        .zip(tool_images::shown_image_counts(&counts))
+        .zip(&counts)
+        .map(|((call, shown), count)| {
+            let images = call.output.iter().flat_map(|out| out.images());
+            (
+                call.id,
+                images.take(shown).cloned().collect(),
+                count - shown,
+            )
+        })
+        .collect()
 }
 
 fn render_message_row(
@@ -403,7 +431,7 @@ fn render_message_row(
 
     // Create the focus handles first: they need `&mut App`, and the row borrows its message
     // from the view until it is built. Nothing below this point may need `&mut App`.
-    let (msg_id, has_reasoning, citations, calls_with_output, attachment_strip) = {
+    let (msg_id, has_reasoning, citations, calls_with_output, call_images, attachment_strip) = {
         let root = view.read(cx);
         let state = &root.state;
         let Some(msg) = state
@@ -424,6 +452,7 @@ fn render_message_row(
                 .iter()
                 .map(|call| call.output.is_some())
                 .collect::<Vec<_>>(),
+            shown_tool_images(&msg.tool_calls),
             (msg.role == Role::User)
                 .then(|| root.attachment_strip(msg.id, &msg.attachments))
                 .flatten(),
@@ -454,7 +483,21 @@ fn render_message_row(
                 .then(|| keyed_focus_handle(("focus-mcp-out-toggle", ix * 16 + tc_idx), window, cx))
         })
         .collect();
-    // Starts a decode, so it needs `&mut App` too.
+    // Both start a decode, so they need `&mut App` too.
+    let tool_card_images: Vec<ToolCardImages> = call_images
+        .into_iter()
+        .map(|(tc_id, images, hidden)| ToolCardImages {
+            tiles: images
+                .iter()
+                .enumerate()
+                .map(|(image_ix, image)| {
+                    tool_images::render_tool_image(view, (tc_id, image_ix), image, p, cx)
+                        .into_any_element()
+                })
+                .collect(),
+            hidden,
+        })
+        .collect();
     let attachments_el = attachment_strip.map(|strip| {
         attachments::render_attachment_strip(view, msg_id, ix, strip, &mono, p, window, cx)
     });
@@ -1862,7 +1905,11 @@ fn render_message_row(
     // Inline MCP Tool Approval Cards
     let has_tool_calls = !tool_cards_data.is_empty();
     let mut tool_cards = v_flex().w_full().gap(px(10.));
-    for (tc_idx, card) in tool_cards_data.into_iter().enumerate() {
+    for ((tc_idx, card), images) in tool_cards_data
+        .into_iter()
+        .enumerate()
+        .zip(tool_card_images)
+    {
         tool_cards = tool_cards.child(render_tool_call_card(
             view,
             conv_id,
@@ -1870,6 +1917,7 @@ fn render_message_row(
             ix,
             tc_idx,
             card,
+            images,
             output_focuses[tc_idx].as_ref(),
             cx,
         ));
@@ -2002,6 +2050,7 @@ fn render_tool_call_card(
     row_ix: usize,
     tc_idx: usize,
     card: ToolCardData,
+    images: ToolCardImages,
     // Set exactly when the call has an output.
     out_toggle_focus: Option<&FocusHandle>,
     cx: &App,
@@ -2550,6 +2599,12 @@ fn render_tool_call_card(
             let expanded_preview = output.expanded_preview;
             let output_open = expanded_preview.is_some();
             let view_copy_output = view.clone();
+            // Shown whether or not the text is expanded: for a screenshot tool,
+            // the image is the result.
+            let ToolCardImages {
+                tiles: image_tiles,
+                hidden: hidden_images,
+            } = images;
             this.child(
                 v_flex()
                     .px(px(12.))
@@ -2597,6 +2652,28 @@ fn render_tool_call_card(
                             )
                             .child(duration_label),
                     )
+                    .when(!image_tiles.is_empty(), |el| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .children(image_tiles),
+                        )
+                    })
+                    .when(hidden_images > 0, |el| {
+                        let note =
+                            format!("More images in this result, not shown: {hidden_images}");
+                        el.child(
+                            div()
+                                .id(("mcp-out-hidden-images", row_ix * 16 + tc_idx))
+                                .test_support()
+                                .aria_label(note.clone())
+                                .text_size(px(11.5))
+                                .text_color(p.muted_foreground)
+                                .child(note),
+                        )
+                    })
                     .when_some(expanded_preview, |el, preview| {
                         let truncation_note = preview.truncation_label();
                         let preview_text = preview.text;

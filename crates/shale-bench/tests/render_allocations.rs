@@ -145,6 +145,7 @@ fn thread_frame(hidden_bytes: usize) -> AllocationCount {
                 content: "x".repeat(hidden_bytes),
                 is_error: false,
                 structured_content: None,
+                parts: Vec::new(),
             });
             call
         })

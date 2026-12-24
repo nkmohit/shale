@@ -55,8 +55,9 @@ pub use config_import::{
 };
 pub use convert::{
     ALLOWED_IMAGE_MIMES, ImageLimits, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES,
-    MAX_INLINE_TEXT_BYTES, MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, PORTABLE_IMAGE_LIMITS,
-    image_limits, image_limits_for_request,
+    MAX_INLINE_TEXT_BYTES, MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN,
+    MAX_TOOL_IMAGE_BASE64_PER_REQUEST, MAX_TOOL_IMAGES_PER_REQUEST, PORTABLE_IMAGE_LIMITS,
+    ToolImageReport, image_limits, image_limits_for_request,
 };
 pub use embeddings::{MAX_EMBEDDING_BATCH_SIZE, OpenAiEmbeddingClient, resolve_embeddings_url};
 pub use error::{ProviderError, ProviderResult, redact};
