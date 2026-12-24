@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use shale_core::usage_by_day::{usage_csv, usage_csv_file_name};
 use shale_core::{
-    ConversationId, CoreEvent, CostPeriod, ExportFormat, ExternalAppKind, ImportSummary,
-    McpServerConfig, NotificationLevel, ProviderConfig, SecretKey,
+    ConversationId, CoreEvent, CostPeriod, ExportFormat, ExternalAppKind, FileIdentity,
+    ImportSummary, McpServerConfig, NotificationLevel, ProviderConfig, SavePermission, SecretKey,
+    WindowId,
 };
 use shale_providers::{
     ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, current_target_platform,
@@ -19,8 +20,8 @@ use shale_providers::{
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::repo::McpServerImport;
 use shale_store::{
-    ImportOptions, export_conversation_json, export_conversation_markdown,
-    write_private_file_atomic, write_private_file_unique,
+    ImportOptions, PermittedWrite, export_conversation_json, export_conversation_markdown,
+    permission_for_existing_file, write_permitted_file, write_private_file_unique,
 };
 
 use super::costs::{local_day_of, local_offset_at};
@@ -29,12 +30,92 @@ use super::scheduler::BackgroundTaskCancel;
 use super::secret_upgrade::SessionOnly;
 use super::*;
 
-pub(super) async fn handle_export_conversation(
+/// Where a conversation export is written.
+pub(super) enum ExportDestination {
+    /// A typed path or default file name, resolved by [`resolve_export_path`].
+    Requested(String),
+    /// The path a save dialog returned, used unchanged. Replaces only what `permission` names.
+    Picked {
+        path: PathBuf,
+        permission: SavePermission,
+        /// The window that is asked if another file is there.
+        window_id: WindowId,
+    },
+}
+
+/// What the blocking part of a conversation export did.
+enum ExportOutcome {
+    Cancelled,
+    Written {
+        requested: PathBuf,
+        written: PathBuf,
+    },
+    /// The user has not agreed to replace the file at this path. Nothing was written.
+    NeedsReplaceConfirmation {
+        path: PathBuf,
+        existing: FileIdentity,
+        window_id: WindowId,
+    },
+    WriteFailed {
+        path: PathBuf,
+        error: shale_store::StoreError,
+    },
+}
+
+/// Finds out what a save dialog that has just closed allows, and tells its window.
+pub(super) fn dispatch_check_save_destination(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    request_id: u64,
+    destination: PathBuf,
+) {
+    let state = Arc::clone(state);
+    // Runs at once and not in a lane: a file that appears before the look would count as the one
+    // that the dialog asked about.
+    tokio::task::spawn_blocking(move || {
+        let permission = permission_for_existing_file(&destination);
+        state.emit(CoreEvent::SaveDestinationChecked {
+            window_id,
+            request_id,
+            permission,
+        });
+    });
+}
+
+/// Starts a conversation export unless one is already running for the same conversation.
+pub(super) fn dispatch_export_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     format: ExportFormat,
-    destination_path: String,
-    overwrite_existing: bool,
+    destination: ExportDestination,
+) {
+    let s = Arc::clone(state);
+    if !state.try_spawn_background_task(
+        super::scheduler::BackgroundTaskKey::ExportConversation(conversation_id),
+        move |cancel| async move {
+            handle_export_conversation(&s, conversation_id, format, destination, cancel).await;
+        },
+    ) {
+        tracing::debug!(
+            %conversation_id,
+            "deduplicated in-flight ExportConversation request"
+        );
+        // The view has already cleared a picked destination, so silence would look like success.
+        if !state.shutdown.is_cancelled() {
+            state.notify(
+                NotificationLevel::Warning,
+                "Export Already Running",
+                "This thread is still being exported, so the new export was not started. Try again when it is done.".to_owned(),
+            );
+        }
+    }
+}
+
+async fn handle_export_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    format: ExportFormat,
+    destination: ExportDestination,
     cancel: BackgroundTaskCancel,
 ) {
     if cancel.is_cancelled() {
@@ -51,40 +132,63 @@ pub(super) async fn handle_export_conversation(
     });
     let res = tokio::task::spawn_blocking(move || {
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok(None);
+            return Ok(ExportOutcome::Cancelled);
         }
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok(None);
+            return Ok(ExportOutcome::Cancelled);
         }
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
-        let resolved = resolve_export_path(
-            &destination_path,
-            &tree.conversation().title,
-            format,
-            export_dir_override.as_deref(),
-        )?;
+        let title = tree.conversation().title.as_str();
+        let resolved = match &destination {
+            ExportDestination::Requested(raw) => {
+                resolve_export_path(raw, title, format, export_dir_override.as_deref())?
+            }
+            ExportDestination::Picked { path, .. } => path.clone(),
+        };
         let payload = match format {
             ExportFormat::Markdown => export_conversation_markdown(&tree),
             ExportFormat::Json => export_conversation_json(&tree)?,
         };
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok(None);
+            return Ok(ExportOutcome::Cancelled);
         }
-        // Save dialogs return absolute paths. Any other path is a default or a bare name
-        // that nobody confirmed, so it never replaces a file even if the flag is set.
-        let written = if overwrite_existing && Path::new(destination_path.trim()).is_absolute() {
-            write_private_file_atomic(&resolved, payload.as_bytes())?;
-            resolved.clone()
-        } else if is_generated_export_name(&destination_path, &tree.conversation().title, format) {
-            write_generated_file(&resolved, "conversation", payload.as_bytes())?
-        } else {
-            write_private_file_unique(&resolved, payload.as_bytes())?
+        let result = match &destination {
+            ExportDestination::Picked {
+                permission,
+                window_id,
+                ..
+            } => match write_permitted_file(&resolved, payload.as_bytes(), permission) {
+                Ok(PermittedWrite::Written(written)) => Ok(written),
+                Ok(PermittedWrite::Taken(existing)) => {
+                    return Ok(ExportOutcome::NeedsReplaceConfirmation {
+                        path: resolved,
+                        existing,
+                        window_id: *window_id,
+                    });
+                }
+                Err(error) => Err(error),
+            },
+            ExportDestination::Requested(raw) if is_generated_export_name(raw, title, format) => {
+                write_generated_file(&resolved, "conversation", payload.as_bytes())
+            }
+            ExportDestination::Requested(_) => {
+                write_private_file_unique(&resolved, payload.as_bytes())
+            }
         };
-        Ok::<_, shale_store::StoreError>(Some((resolved, written)))
+        Ok::<_, shale_store::StoreError>(match result {
+            Ok(written) => ExportOutcome::Written {
+                requested: resolved,
+                written,
+            },
+            Err(error) => ExportOutcome::WriteFailed {
+                path: resolved,
+                error,
+            },
+        })
     })
     .await;
 
@@ -94,7 +198,7 @@ pub(super) async fn handle_export_conversation(
         return;
     }
     match res {
-        Ok(Ok(Some((requested, written)))) => {
+        Ok(Ok(ExportOutcome::Written { requested, written })) => {
             state.notify(
                 NotificationLevel::Success,
                 "Export Complete",
@@ -105,7 +209,26 @@ pub(super) async fn handle_export_conversation(
                 ),
             );
         }
-        Ok(Ok(None)) => {}
+        Ok(Ok(ExportOutcome::Cancelled)) => {}
+        Ok(Ok(ExportOutcome::NeedsReplaceConfirmation {
+            path,
+            existing,
+            window_id,
+        })) => {
+            state.emit(CoreEvent::ExportNeedsReplaceConfirmation {
+                window_id,
+                conversation_id,
+                format,
+                destination: path,
+                existing,
+            });
+        }
+        // Names the path, because the view no longer shows a picked destination.
+        Ok(Ok(ExportOutcome::WriteFailed { path, error })) => state.notify(
+            NotificationLevel::Error,
+            "Export Failed",
+            format!("Could not write {}: {error}", path.display()),
+        ),
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, "Export Failed", format!("{err}"));
         }

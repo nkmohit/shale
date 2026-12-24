@@ -62,9 +62,10 @@ use shale_core::{
     MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
     McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, RenderedPrompt, ShaleThemeTokens,
-    ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8,
-    encode_base64, parse_mention_trigger, parse_slash_invocation, strip_mention_trigger,
+    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, RenderedPrompt, SavePermission,
+    ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets,
+    decode_base64_utf8, encode_base64, parse_mention_trigger, parse_slash_invocation,
+    strip_mention_trigger,
 };
 
 use self::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
@@ -374,6 +375,20 @@ pub struct ShaleRootView {
     pub(crate) external_config_path_input: Option<Entity<InputState>>,
     pub(crate) export_path_input: Option<Entity<InputState>>,
     pub(crate) monthly_budget_input: Option<Entity<InputState>>,
+    /// The save panel destination that `export_path_input` currently shows.
+    ///
+    /// The panel's replace confirmation covers one export of one conversation only, so this is
+    /// dropped once it is used or another conversation becomes active.
+    picked_export: Option<PickedExport>,
+    /// The latest click on an export button, used to ignore repeated clicks.
+    last_export_click: Option<ExportClick>,
+    /// Counts the save dialogs of this window, so that a late answer about an earlier choice is
+    /// not used for the current one.
+    last_save_request: u64,
+    /// Questions about replacing a file that wait for an answer. The first one is on screen.
+    /// They are asked one by one, because GPUI's own prompt, used where the system has none,
+    /// drops the previous question when another one opens.
+    export_questions: std::collections::VecDeque<ExportQuestion>,
     pub(crate) editing_preset_id: Option<PresetId>,
     pub(crate) preset_editor_inputs: Option<PresetEditorInputs>,
     pub(crate) preset_editor_hotkey_slot: Option<u8>,
@@ -970,6 +985,10 @@ impl ShaleRootView {
             external_config_path_input: None,
             export_path_input: None,
             monthly_budget_input: None,
+            picked_export: None,
+            last_export_click: None,
+            last_save_request: 0,
+            export_questions: std::collections::VecDeque::new(),
             editing_preset_id: None,
             preset_editor_inputs: None,
             preset_editor_hotkey_slot: None,
@@ -1150,6 +1169,42 @@ impl ShaleRootView {
         }
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
+        }
+        if let CoreEvent::SaveDestinationChecked {
+            window_id,
+            request_id,
+            permission,
+        } = event
+        {
+            if window_id == self.state.window_id
+                && let Some(picked) = &mut self.picked_export
+                && picked.request_id == request_id
+            {
+                picked.permission = permission;
+            }
+            return;
+        }
+        if let CoreEvent::ExportNeedsReplaceConfirmation {
+            window_id,
+            conversation_id,
+            format,
+            destination,
+            existing,
+        } = event
+        {
+            if window_id == self.state.window_id {
+                self.export_questions.push_back(ExportQuestion {
+                    conversation_id,
+                    format,
+                    destination,
+                    existing,
+                });
+                // Otherwise the answer to the question on screen brings up this one.
+                if self.export_questions.len() == 1 {
+                    self.ask_before_replacing_export(window, cx);
+                }
+            }
+            return;
         }
         let previous_chat = self.state.active_conversation_id();
         let was_confirming_delete = self.state.pending_delete.is_some();
@@ -4777,6 +4832,273 @@ impl ShaleRootView {
         .detach();
     }
 
+    /// Opens the native OS file picker and fills `input` with the chosen file's path.
+    ///
+    /// Choosing a file does not start the import, so the path can still be reviewed or edited.
+    pub(crate) fn browse_import_file(
+        &mut self,
+        input: Entity<InputState>,
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            // A dropped sender means that the dialog went away without an answer.
+            let Ok(selection) = rx.await else { return };
+            let selection = selection.map(|paths| paths.and_then(|p| p.into_iter().next()));
+            let _ = weak.update_in(cx, |this, window, cx| {
+                // The field holds text, so such a path would name a file that does not exist.
+                if let Ok(Some(path)) = &selection
+                    && path.to_str().is_none()
+                {
+                    this.state.push_notification(
+                        NotificationLevel::Error,
+                        "Cannot import this file",
+                        "Its name or folder contains characters that are not valid text. Rename it, then browse again.",
+                    );
+                    cx.notify();
+                    return;
+                }
+                this.apply_picked_path(&input, selection, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the native OS save panel and fills the custom export path with the chosen destination.
+    ///
+    /// The panel starts in the Downloads folder with `suggested_name` as the file name.
+    pub(crate) fn browse_export_destination(
+        &mut self,
+        suggested_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation_id) = self.state.active_conversation_id() else {
+            return;
+        };
+        // Only builds a path. If the folder does not exist, the OS dialog picks its own start.
+        let directory = home_dir_from_env()
+            .map(|home| home.join("Downloads"))
+            .unwrap_or_default();
+        let suggested_name = if cfg!(target_os = "macos") {
+            name_kept_by_save_panel(suggested_name)
+        } else {
+            suggested_name.to_owned()
+        };
+        let rx = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+        let input = self.ensure_export_path_input(window, cx);
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(selection) = rx.await else { return };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let picked = selection.as_ref().ok().cloned().flatten();
+                // The panel does not block the app, so the active thread can change while it is
+                // open. The choice was made for the previous thread and must not reach this one.
+                if picked.is_some() && this.state.active_conversation_id() != Some(conversation_id) {
+                    this.state.push_notification(
+                        NotificationLevel::Info,
+                        "Export destination not used",
+                        "The active thread changed while the save dialog was open. Browse again to export this thread.",
+                    );
+                    cx.notify();
+                    return;
+                }
+                this.apply_picked_path(&input, selection, window, cx);
+                if let Some(path) = picked {
+                    this.last_save_request += 1;
+                    let request_id = this.last_save_request;
+                    // The panel may have asked about another name than this one. Then there is
+                    // no permission to replace anything, and Shale asks itself.
+                    if !(cfg!(target_os = "macos") && save_panel_may_have_shortened(&path)) {
+                        this.emit_command(AppCommand::CheckSaveDestination {
+                            window_id: this.state.window_id,
+                            request_id,
+                            destination: path.clone(),
+                        });
+                    }
+                    this.picked_export = Some(PickedExport {
+                        conversation_id,
+                        request_id,
+                        permission: SavePermission::CreateOnly,
+                        path,
+                        shown: input.read(cx).value().to_string(),
+                    });
+                    // A new choice is a new request, not a repeat of the previous export.
+                    this.last_export_click = None;
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Clears a save panel destination that was chosen for a conversation that is no longer active.
+    fn expire_picked_export_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .picked_export
+            .as_ref()
+            .is_some_and(|p| Some(p.conversation_id) != self.state.active_conversation_id())
+        {
+            self.picked_export = None;
+            self.ensure_export_path_input(window, cx)
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    /// Exports `conversation_id` to the custom path, or to `default_name` when that is blank.
+    ///
+    /// A destination from the save panel is used once and then cleared, even if it was edited, so
+    /// that a later export cannot silently replace the file. A path the user typed stays.
+    ///
+    /// Repeated clicks are ignored. The first click clears a picked destination, so the second
+    /// one would write the default name, which the user never chose and which may already exist.
+    pub(crate) fn export_conversation(
+        &mut self,
+        conversation_id: ConversationId,
+        format: shale_core::ExportFormat,
+        default_name: &str,
+        click: &gpui_kit::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = cx.background_executor().now();
+        let input = self.ensure_export_path_input(window, cx);
+        let text = input.read(cx).value().to_string();
+        // Ignored clicks count too, so a held key or a run of clicks stays one request.
+        let previous = self.last_export_click.replace(ExportClick {
+            conversation_id,
+            format,
+            at: now,
+            text_after: text.clone(),
+        });
+        let repeated = previous.is_some_and(|p| {
+            p.conversation_id == conversation_id
+                && p.format == format
+                // Another path in the field is a new request, however soon it comes.
+                && p.text_after == text
+                && now.saturating_duration_since(p.at) < EXPORT_REPEAT_INTERVAL
+        });
+        // The system's double-click interval can be longer than ours.
+        if repeated || click.click_count() > 1 {
+            return;
+        }
+
+        let picked = self.picked_export.take();
+        if picked.is_some() {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+            if let Some(click) = &mut self.last_export_click {
+                click.text_after.clear();
+            }
+        }
+        let picked_for_other = picked
+            .as_ref()
+            .is_some_and(|p| p.conversation_id != conversation_id);
+        if let Some(picked) = picked
+            && !picked_for_other
+            && picked.shown == text
+        {
+            self.emit_command(AppCommand::ExportConversationToConfirmedPath {
+                window_id: self.state.window_id,
+                conversation_id,
+                format,
+                destination: picked.path,
+                permission: picked.permission,
+            });
+            cx.notify();
+            return;
+        }
+        let custom = text.trim();
+        let destination_path = if custom.is_empty() || picked_for_other {
+            default_name.to_owned()
+        } else {
+            custom.to_owned()
+        };
+        self.emit_command(AppCommand::ExportConversation {
+            conversation_id,
+            format,
+            destination_path,
+        });
+        cx.notify();
+    }
+
+    /// Asks the first of `export_questions`, exports again if the user agrees, and then asks the
+    /// next one.
+    fn ask_before_replacing_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(question) = self.export_questions.front() else {
+            return;
+        };
+        let destination = &question.destination;
+        let name = destination.file_name().unwrap_or_default();
+        let folder = destination.parent().unwrap_or(destination);
+        // The order matters on macOS. GPUI gives the first keyboard focus, and with it the Space
+        // key, to the last button that is not Cancel. Keep Both must be that button, because it
+        // loses nothing. The first button would get the Return key, so it must not be Replace.
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            &format!("Replace \u{201c}{}\u{201d}?", name.display()),
+            Some(&format!(
+                "A file with this name already exists in {}. Replacing it overwrites its contents. Keep Both saves the export under a new name.",
+                folder.display()
+            )),
+            &["Cancel", "Replace", "Keep Both"],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = answer.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let Some(question) = this.export_questions.pop_front() else {
+                    return;
+                };
+                let permission = match answer {
+                    Ok(1) => Some(SavePermission::Replace(question.existing)),
+                    Ok(2) => Some(SavePermission::KeepBoth),
+                    _ => None,
+                };
+                if let Some(permission) = permission {
+                    this.emit_command(AppCommand::ExportConversationToConfirmedPath {
+                        window_id: this.state.window_id,
+                        conversation_id: question.conversation_id,
+                        format: question.format,
+                        destination: question.destination,
+                        permission,
+                    });
+                }
+                this.ask_before_replacing_export(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Writes a picker result into `input`. Cancelling keeps the current text, and a picker that
+    /// could not open (for example no file chooser portal on Linux) is reported to the user.
+    fn apply_picked_path<E: std::fmt::Display>(
+        &mut self,
+        input: &Entity<InputState>,
+        selection: Result<Option<std::path::PathBuf>, E>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match selection {
+            Ok(Some(path)) => {
+                let path = path.to_string_lossy().into_owned();
+                input.update(cx, |s, cx| s.set_value(path, window, cx));
+            }
+            Ok(None) => return,
+            Err(err) => self.state.push_notification(
+                NotificationLevel::Error,
+                "Could not open file picker",
+                format!("Type or paste the path instead. ({err})"),
+            ),
+        }
+        cx.notify();
+    }
+
     /// Handles external file/folder paths dropped onto the thread/composer or chosen via picker.
     ///
     /// Emits [`AppCommand::AttachFiles`] so all disk I/O runs off-thread on `ShaleEngine`.
@@ -7999,6 +8321,7 @@ impl Render for ShaleRootView {
         // before their banner is drawn.
         self.state.drop_stale_over_budget_confirms();
         self.settle_watched_activity(cx);
+        self.expire_picked_export_path(window, cx);
 
         let p = ShalePalette::from_app(cx);
         let sans = cx.theme().font_family.clone();
@@ -8566,6 +8889,72 @@ impl Render for ShaleRootView {
     }
 }
 
+/// How long after a click on an export button another click on it counts as a repeat.
+const EXPORT_REPEAT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Returns `true` if `path` may be shorter than the name the macOS save panel showed.
+///
+/// To undo an extra extension that macOS 15 sometimes adds, GPUI drops the last extension after
+/// the panel has closed: `a.md.md` and `a.md.m` both arrive as `a.md`. The panel then asked about
+/// the longer name, or about nothing. GPUI does not report this, but it only changes names with
+/// exactly two dots, so every changed name has exactly one.
+fn save_panel_may_have_shortened(path: &std::path::Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().matches('.').count() == 1)
+}
+
+/// Returns `name`, changed only if GPUI would shorten it as described at
+/// [`save_panel_may_have_shortened`], so that the panel shows the name that is written.
+fn name_kept_by_save_panel(name: &str) -> String {
+    match name.split('.').collect::<Vec<_>>()[..] {
+        [stem, middle, last] if middle == last => format!("{stem}.{last}"),
+        [stem, middle, last] if middle.starts_with(last) => format!("{stem}-{middle}.{last}"),
+        _ => name.to_owned(),
+    }
+}
+
+/// An export destination that the user chose in the save panel.
+struct PickedExport {
+    conversation_id: ConversationId,
+    /// Exactly what GPUI returned for the panel. On macOS, the name can be shorter than the one
+    /// the panel showed: see [`save_panel_may_have_shortened`].
+    path: std::path::PathBuf,
+    /// Identifies the engine's answer about `path`.
+    request_id: u64,
+    /// What the panel's answer allows. Until the engine has looked at `path`, nothing may be
+    /// replaced, so an export that comes sooner leads to a question.
+    permission: SavePermission,
+    /// The field text after it was filled. The field can drop or replace characters of `path`,
+    /// so this only serves to notice that the user edited it.
+    shown: String,
+}
+
+/// A question whether an export may replace the file at its destination.
+struct ExportQuestion {
+    conversation_id: ConversationId,
+    format: shale_core::ExportFormat,
+    destination: std::path::PathBuf,
+    /// The file that the question is about. If it is another one by the time of the answer, the
+    /// engine keeps it and Shale asks again.
+    existing: shale_core::FileIdentity,
+}
+
+/// A click on one of the export buttons.
+struct ExportClick {
+    conversation_id: ConversationId,
+    format: shale_core::ExportFormat,
+    at: std::time::Instant,
+    /// The text that the click left in the path field.
+    text_after: String,
+}
+
+/// Returns the user's home directory from the environment, without any filesystem I/O.
+fn home_dir_from_env() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+}
+
 /// Returns the transport-specific placeholder for the MCP command/endpoint input.
 pub(crate) fn mcp_target_placeholder(transport: McpFormTransport) -> &'static str {
     match transport {
@@ -8765,6 +9154,77 @@ pub(crate) fn byte_offset_to_position(
     let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
     let character = prefix[line_start..].chars().count() as u32;
     gpui_kit::component::input::Position::new(line, character)
+}
+
+#[cfg(test)]
+mod path_picker_tests {
+    use super::*;
+
+    // GPUI's simulated dialogs can only answer or cancel, so the failure is passed in directly.
+    /// Repeats what GPUI does to a name after the macOS save panel closed.
+    fn shortened_by_gpui(name: &str) -> String {
+        match name.split('.').collect::<Vec<_>>()[..] {
+            [stem, second, third] if second.starts_with(third) => format!("{stem}.{second}"),
+            _ => name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn save_panel_names_that_gpui_shortens_are_recognized_and_not_suggested_426() {
+        for name in ["notes.md.md", "notes.md.m", "notes.md.", "chat 1.10.1"] {
+            let shortened = shortened_by_gpui(name);
+            assert_ne!(shortened, name);
+            assert!(super::save_panel_may_have_shortened(shortened.as_ref()));
+        }
+        for name in ["notes", "notes.v2.md", "a.b.c.md"] {
+            assert_eq!(shortened_by_gpui(name), name);
+            assert!(!super::save_panel_may_have_shortened(name.as_ref()));
+        }
+        for (name, suggested) in [
+            ("notes.md", "notes.md"),
+            ("notes.v2.md", "notes.v2.md"),
+            ("notes.md.md", "notes.md"),
+            ("notes.mdraft.md", "notes-mdraft.md"),
+        ] {
+            assert_eq!(super::name_kept_by_save_panel(name), suggested);
+            assert_eq!(shortened_by_gpui(suggested), suggested);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn picker_that_cannot_open_reports_an_error_and_keeps_the_path(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut content = None;
+        let handle = cx.open_window(gpui_kit::size(px(1000.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| {
+                ShaleRootView::with_state(ShaleUiState::default(), Arc::new(|_| {}), window, cx)
+            });
+            content = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = content.expect("root view constructed");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                let input = this.ensure_import_path_input(window, cx);
+                input.update(cx, |s, cx| s.set_value("/tmp/typed.json", window, cx));
+                this.apply_picked_path(&input, Err("no file chooser portal"), window, cx);
+
+                assert_eq!(input.read(cx).value().as_ref(), "/tmp/typed.json");
+                let toast = this
+                    .state
+                    .notifications
+                    .iter()
+                    .find(|n| n.title == "Could not open file picker")
+                    .expect("the failure must be reported");
+                assert_eq!(toast.level, NotificationLevel::Error);
+                assert!(toast.message.contains("no file chooser portal"));
+            });
+        })
+        .unwrap();
+    }
 }
 
 #[cfg(test)]

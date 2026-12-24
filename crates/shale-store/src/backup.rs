@@ -35,8 +35,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use crate::db::o_nofollow_flag;
 use crate::db::{
-    SQLITE_SIDECAR_SUFFIXES, Store, TempFileGuard, is_name_taken, reject_symlink_or_non_file,
-    sidecar_path,
+    SQLITE_SIDECAR_SUFFIXES, Store, TempFileGuard, flush_or_fall_back, is_name_taken,
+    reject_symlink_or_non_file, sidecar_path,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::{is_corrupt_store_error, is_locked_store_error};
@@ -727,10 +727,11 @@ fn link_or_copy(from: &Path, to: &Path) -> StoreResult<()> {
 fn copy_with_final_name(from: &Path, to: &Path) -> StoreResult<()> {
     let partial = sidecar_path(to, ".partial");
     remove_file_if_exists(&partial)?;
-    let guard = TempFileGuard::new(partial.clone());
+    let mut guard = TempFileGuard::new(partial.clone());
     copy_regular_file_private(from, &partial)?;
     make_private_and_sync(&partial)?;
-    guard.persist(to)
+    guard.persist(to)?;
+    Ok(())
 }
 
 /// Content of the marker file. Names are relative to the folder of the database.
@@ -809,7 +810,7 @@ impl Marker {
         let draft = staging_dir.join("marker.json");
         let mut file = create_private_file(&draft)?;
         file.write_all(&serde_json::to_vec(self)?)?;
-        file.sync_all()?;
+        flush_or_fall_back(&file, file.sync_all())?;
         drop(file);
         // The folder entry of the new file must be on disk before the marker names it.
         sync_dir(staging_dir);
@@ -1060,7 +1061,7 @@ fn make_private_and_sync(path: &Path) -> StoreResult<()> {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    file.sync_all()?;
+    flush_or_fall_back(&file, file.sync_all())?;
     Ok(())
 }
 

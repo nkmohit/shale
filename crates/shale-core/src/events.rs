@@ -4,6 +4,7 @@
 //! updates driven exclusively by incoming [`CoreEvent`] notifications.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ use crate::provider::{
     DEFAULT_OPENAI_FAST_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind,
     ResponseLatency, SecretKey, TokenUsage,
 };
+use crate::save::{FileIdentity, SavePermission};
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{
     Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, web_origin,
@@ -1637,16 +1639,39 @@ pub enum AppCommand {
     /// Removes a web search backend API key from the OS keychain.
     DeleteWebSearchKey { backend: WebSearchBackend },
     /// Exports a conversation to Markdown or JSON on disk.
+    ///
+    /// Never replaces an existing file: if the name is taken, the export gets a numbered
+    /// name such as `name (2).md`.
     ExportConversation {
         conversation_id: ConversationId,
         format: ExportFormat,
         destination_path: String,
-        /// Replaces an existing file at `destination_path`. Set this only after the user
-        /// confirmed replacing that exact file, for example in a native save dialog.
-        ///
-        /// Otherwise, and always when the path is not absolute, an existing file is kept
-        /// and the export gets a numbered name such as `name (2).md`.
-        overwrite_existing: bool,
+    },
+    /// Looks at once whether a file exists at the path that a save dialog just returned.
+    ///
+    /// Answered by [`CoreEvent::SaveDestinationChecked`]. Send it as soon as the dialog closes,
+    /// because its answer is about the file that exists then, not when the save starts.
+    CheckSaveDestination {
+        window_id: WindowId,
+        /// Returned unchanged, so that the window can tell its dialogs apart.
+        request_id: u64,
+        destination: PathBuf,
+    },
+    /// Exports a conversation to the exact file that the user chose in a save dialog.
+    ///
+    /// This is the only export that may replace an existing file, and only the one that
+    /// `permission` names. If another file is there, nothing is written and the engine answers
+    /// with [`CoreEvent::ExportNeedsReplaceConfirmation`].
+    ///
+    /// The path is not text: trimming it or converting it to a `String` could name another
+    /// existing file that the dialog never asked about.
+    ExportConversationToConfirmedPath {
+        /// The window that gets the question, if there is one.
+        window_id: WindowId,
+        conversation_id: ConversationId,
+        format: ExportFormat,
+        destination: PathBuf,
+        permission: SavePermission,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
     ///
@@ -2428,6 +2453,24 @@ pub enum CoreEvent {
         endpoint_url: String,
         capability: AudioCapability,
         models: Vec<String>,
+    },
+    /// What a save to the chosen path may replace. Answers
+    /// [`AppCommand::CheckSaveDestination`] and is meant for that window only.
+    SaveDestinationChecked {
+        window_id: WindowId,
+        request_id: u64,
+        permission: SavePermission,
+    },
+    /// An export was not written, because its path holds a file that the user has not agreed to
+    /// replace. Answers [`AppCommand::ExportConversationToConfirmedPath`] and is meant for the
+    /// window that sent it only.
+    ExportNeedsReplaceConfirmation {
+        window_id: WindowId,
+        conversation_id: ConversationId,
+        format: ExportFormat,
+        destination: PathBuf,
+        /// The file that the question is about. The answer covers no other file.
+        existing: FileIdentity,
     },
     /// User-facing status toast notification.
     Notification {

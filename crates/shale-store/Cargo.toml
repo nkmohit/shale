@@ -37,5 +37,8 @@ oo7 = { workspace = true, optional = true }
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 keyring = { workspace = true, optional = true }
 
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
+
 [dev-dependencies]
 proptest = "1.12.0"
