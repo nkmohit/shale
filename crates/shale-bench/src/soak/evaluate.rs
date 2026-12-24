@@ -13,17 +13,29 @@ use crate::hardware::{current_process_rss_bytes, read_self_pss_kb};
 
 use super::{MIB, SoakBudgetEvaluation, SoakConfig, SoakSample};
 
-#[allow(clippy::too_many_arguments)]
+/// When a sample is taken, and the files it measures.
+pub(super) struct SampleParams<'a> {
+    pub(super) cycle: usize,
+    pub(super) elapsed: Duration,
+    pub(super) db_path: &'a Path,
+    pub(super) wal_path: &'a Path,
+    pub(super) peak_wal_since_prev_bytes: u64,
+    pub(super) is_warmup_anchor: bool,
+}
+
 pub(super) fn capture_sample(
-    cycle: usize,
-    elapsed: Duration,
-    db_path: &Path,
-    wal_path: &Path,
     store: &Store,
     ui_state: &ShaleUiState,
-    peak_wal_since_prev_bytes: u64,
-    is_warmup_anchor: bool,
+    params: SampleParams<'_>,
 ) -> Result<SoakSample> {
+    let SampleParams {
+        cycle,
+        elapsed,
+        db_path,
+        wal_path,
+        peak_wal_since_prev_bytes,
+        is_warmup_anchor,
+    } = params;
     let rss_bytes = current_process_rss_bytes().unwrap_or(0);
     let pss_kb = read_self_pss_kb();
     let db_bytes = required_file_len(db_path)?;
@@ -48,17 +60,30 @@ pub(super) fn capture_sample(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The results of a soak run that have a limit.
+pub(super) struct SoakMeasurements {
+    pub(super) rss_growth_mib: f64,
+    pub(super) rss_growth_pct: f64,
+    pub(super) peak_wal_mib: f64,
+    pub(super) final_wal_mib: f64,
+    pub(super) dropped_tokens: usize,
+    pub(super) missed_cancellations: usize,
+    pub(super) final_ui_citations_cached: usize,
+}
+
 pub(super) fn evaluate_soak_budgets(
     config: &SoakConfig,
-    rss_growth_mib: f64,
-    rss_growth_pct: f64,
-    peak_wal_mib: f64,
-    final_wal_mib: f64,
-    dropped_tokens: usize,
-    missed_cancellations: usize,
-    final_ui_citations_cached: usize,
+    measured: SoakMeasurements,
 ) -> SoakBudgetEvaluation {
+    let SoakMeasurements {
+        rss_growth_mib,
+        rss_growth_pct,
+        peak_wal_mib,
+        final_wal_mib,
+        dropped_tokens,
+        missed_cancellations,
+        final_ui_citations_cached,
+    } = measured;
     let rss_growth_within_mib_budget = rss_growth_mib <= config.max_rss_growth_mib;
     let rss_growth_within_pct_budget = rss_growth_pct <= config.max_rss_growth_pct;
     let rss_within_budget = rss_growth_within_mib_budget && rss_growth_within_pct_budget;

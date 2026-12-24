@@ -44,17 +44,29 @@ pub(super) struct SingleStreamOutcome {
     pub(super) terminal_outcome: ObservedStreamOutcome,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One streaming reply of the soak loop.
+pub(super) struct SoakStreamParams<'a> {
+    pub(super) conv_id: ConversationId,
+    pub(super) message_id: shale_core::MessageId,
+    pub(super) model_id: &'a str,
+    pub(super) max_tokens: usize,
+    pub(super) coalesce_window: Duration,
+    pub(super) cancel_mid_stream: bool,
+}
+
 pub(super) async fn run_single_soak_stream(
     provider: Arc<dyn LlmProvider>,
-    conv_id: ConversationId,
-    message_id: shale_core::MessageId,
-    model_id: &str,
-    max_tokens: usize,
-    coalesce_window: Duration,
-    cancel_mid_stream: bool,
     ui_state: &mut ShaleUiState,
+    params: SoakStreamParams<'_>,
 ) -> Result<SingleStreamOutcome> {
+    let SoakStreamParams {
+        conv_id,
+        message_id,
+        model_id,
+        max_tokens,
+        coalesce_window,
+        cancel_mid_stream,
+    } = params;
     let req_start = Instant::now();
     let prompt_msg = Message::user(
         conv_id,

@@ -11,7 +11,8 @@ use crate::hardware::HardwareInfo;
 use crate::seed::{DEFAULT_SEED, SeedConfig, SeedPreset, seed_sqlite_database};
 
 use super::harness::{
-    TimedCommandOutcome, ready_file_expected, run_command_with_deadline, wait_for_startup_readiness,
+    StartupWaitParams, TimedCommandOutcome, ready_file_expected, run_command_with_deadline,
+    wait_for_startup_readiness,
 };
 use super::probes::{
     MACOS_WINDOW_PROBE_SCRIPT, WindowProbeOutcome, attempt_drop_os_page_cache,
@@ -740,19 +741,21 @@ fn macos_window_probe_enforces_startup_deadline_and_reaps_stuck_helper() {
     let t0 = Instant::now();
     let mut probe_calls = 0usize;
     let result = wait_for_startup_readiness(
-        &app,
-        LaunchPhase::Cold,
-        1,
         &mut target.0,
-        &ready_file,
-        t0,
-        Duration::from_millis(120),
-        true,
-        Duration::from_millis(15),
         |root_pid, deadline, should_abort| {
             probe_calls += 1;
             let mut cmd = make_hanging_probe_command(&pid_file);
             check_macos_window_mapped_with_command(&mut cmd, &[root_pid], deadline, should_abort)
+        },
+        StartupWaitParams {
+            app: &app,
+            phase: LaunchPhase::Cold,
+            run_index: 1,
+            ready_file: &ready_file,
+            t0,
+            timeout: Duration::from_millis(120),
+            window_probe_enabled: true,
+            window_probe_interval: Duration::from_millis(15),
         },
     )
     .expect("startup wait should complete cleanly on probe timeout");
@@ -791,15 +794,7 @@ fn macos_window_probe_succeeds_when_target_pid_is_mapped() {
     let t0 = Instant::now();
     let mut probe_calls = 0usize;
     let result = wait_for_startup_readiness(
-        &app,
-        LaunchPhase::Cold,
-        1,
         &mut target.0,
-        &ready_file,
-        t0,
-        HANG_GUARD,
-        true,
-        Duration::from_millis(10),
         |root_pid, deadline, should_abort| {
             probe_calls += 1;
             let mut cmd = if probe_calls == 1 {
@@ -808,6 +803,16 @@ fn macos_window_probe_succeeds_when_target_pid_is_mapped() {
                 make_fast_output_probe_command(&format!("42, {root_pid}, 999999"), 0)
             };
             check_macos_window_mapped_with_command(&mut cmd, &[root_pid], deadline, should_abort)
+        },
+        StartupWaitParams {
+            app: &app,
+            phase: LaunchPhase::Cold,
+            run_index: 1,
+            ready_file: &ready_file,
+            t0,
+            timeout: HANG_GUARD,
+            window_probe_enabled: true,
+            window_probe_interval: Duration::from_millis(10),
         },
     )
     .expect("startup wait should detect mapped window");
@@ -835,19 +840,21 @@ fn macos_window_probe_disables_probing_when_helper_is_unavailable() {
     let t0 = Instant::now();
     let mut probe_calls = 0usize;
     let result = wait_for_startup_readiness(
-        &app,
-        LaunchPhase::Cold,
-        1,
         &mut target.0,
-        &ready_file,
-        t0,
-        Duration::from_millis(100),
-        true,
-        Duration::from_millis(15),
         |root_pid, deadline, should_abort| {
             probe_calls += 1;
             let mut cmd = Command::new(&missing_bin);
             check_macos_window_mapped_with_command(&mut cmd, &[root_pid], deadline, should_abort)
+        },
+        StartupWaitParams {
+            app: &app,
+            phase: LaunchPhase::Cold,
+            run_index: 1,
+            ready_file: &ready_file,
+            t0,
+            timeout: Duration::from_millis(100),
+            window_probe_enabled: true,
+            window_probe_interval: Duration::from_millis(15),
         },
     )
     .expect("startup wait should tolerate unavailable probe helper");
@@ -885,18 +892,20 @@ fn macos_window_probe_aborts_stuck_helper_when_ready_file_appears() {
 
     let t0 = Instant::now();
     let result = wait_for_startup_readiness(
-        &app,
-        LaunchPhase::Cold,
-        1,
         &mut target.0,
-        &ready_file,
-        t0,
-        HANG_GUARD * 2,
-        true,
-        Duration::from_millis(10),
         |root_pid, deadline, should_abort| {
             let mut cmd = make_hanging_probe_command(&pid_file);
             check_macos_window_mapped_with_command(&mut cmd, &[root_pid], deadline, should_abort)
+        },
+        StartupWaitParams {
+            app: &app,
+            phase: LaunchPhase::Cold,
+            run_index: 1,
+            ready_file: &ready_file,
+            t0,
+            timeout: HANG_GUARD * 2,
+            window_probe_enabled: true,
+            window_probe_interval: Duration::from_millis(10),
         },
     )
     .expect("ready file should abort stuck probe cleanly");

@@ -20,11 +20,13 @@ use crate::seed::DEFAULT_SEED;
 
 use super::SoakConfig;
 use super::evaluate::{
-    evaluate_soak_budgets, linear_regression_slope, optional_file_len, optional_file_len_with,
-    required_file_len,
+    SoakMeasurements, evaluate_soak_budgets, linear_regression_slope, optional_file_len,
+    optional_file_len_with, required_file_len,
 };
 use super::run::run_soak_with_provider;
-use super::workloads::{ObservedStreamOutcome, run_arena_soak_session, run_single_soak_stream};
+use super::workloads::{
+    ObservedStreamOutcome, SoakStreamParams, run_arena_soak_session, run_single_soak_stream,
+};
 
 /// Deterministic in-memory mock provider for testing cancellation sensitivity.
 struct MockSoakProvider {
@@ -173,20 +175,33 @@ fn soak_config_validation_rejects_invalid_ranges() {
 #[test]
 fn evaluate_soak_budgets_flags_rss_wal_tokens_cancellations_and_cache_violations() {
     let cfg = SoakConfig::default();
-    let ok = evaluate_soak_budgets(&cfg, 2.5, 4.0, 1.2, 0.0, 0, 0, SOAK_MAX_UI_CITATIONS);
+    let ok = evaluate_soak_budgets(
+        &cfg,
+        SoakMeasurements {
+            rss_growth_mib: 2.5,
+            rss_growth_pct: 4.0,
+            peak_wal_mib: 1.2,
+            final_wal_mib: 0.0,
+            dropped_tokens: 0,
+            missed_cancellations: 0,
+            final_ui_citations_cached: SOAK_MAX_UI_CITATIONS,
+        },
+    );
     assert!(ok.passed);
     assert!(ok.cancellations_honored);
     assert!(ok.failure_reasons.is_empty());
 
     let bad = evaluate_soak_budgets(
         &cfg,
-        22.0,
-        40.0,
-        20.0,
-        18.0,
-        3,
-        2,
-        SOAK_MAX_UI_CITATIONS + 1,
+        SoakMeasurements {
+            rss_growth_mib: 22.0,
+            rss_growth_pct: 40.0,
+            peak_wal_mib: 20.0,
+            final_wal_mib: 18.0,
+            dropped_tokens: 3,
+            missed_cancellations: 2,
+            final_ui_citations_cached: SOAK_MAX_UI_CITATIONS + 1,
+        },
     );
     assert!(!bad.passed);
     assert!(!bad.rss_within_budget);
@@ -266,13 +281,15 @@ async fn single_stream_and_arena_report_observed_outcomes_when_cancellation_is_i
     let mut ui_state = ShaleUiState::default();
     let ignored_single = run_single_soak_stream(
         Arc::clone(&ignoring),
-        ConversationId::new(),
-        shale_core::MessageId::new(),
-        MOCK_ARENA_MODELS[0].0,
-        12,
-        Duration::ZERO,
-        true,
         &mut ui_state,
+        SoakStreamParams {
+            conv_id: ConversationId::new(),
+            message_id: shale_core::MessageId::new(),
+            model_id: MOCK_ARENA_MODELS[0].0,
+            max_tokens: 12,
+            coalesce_window: Duration::ZERO,
+            cancel_mid_stream: true,
+        },
     )
     .await
     .expect("ignoring single stream should return observed outcome");
@@ -300,13 +317,15 @@ async fn single_stream_and_arena_report_observed_outcomes_when_cancellation_is_i
 
     let honored_single = run_single_soak_stream(
         Arc::clone(&honoring),
-        ConversationId::new(),
-        shale_core::MessageId::new(),
-        MOCK_ARENA_MODELS[0].0,
-        12,
-        Duration::ZERO,
-        true,
         &mut ui_state,
+        SoakStreamParams {
+            conv_id: ConversationId::new(),
+            message_id: shale_core::MessageId::new(),
+            model_id: MOCK_ARENA_MODELS[0].0,
+            max_tokens: 12,
+            coalesce_window: Duration::ZERO,
+            cancel_mid_stream: true,
+        },
     )
     .await
     .expect("honoring single stream should cancel cleanly");
