@@ -432,7 +432,7 @@ impl ShaleRootView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.foreground)
-                                    .child("Semantic Embeddings (Optional)"),
+                                    .child("Semantic embeddings (optional)"),
                             )
                             .child(
                                 div()
@@ -448,7 +448,7 @@ impl ShaleRootView {
                             .small()
                             .checked(semantic_enabled)
                             .label("Semantic")
-                            .accessibility_label("Semantic Embeddings")
+                            .accessibility_label("Semantic embeddings")
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.state.knowledge_embeddings.enabled = *checked;
                                 if let Some(endpoint_input) = &this.knowledge_embed_endpoint_input {
@@ -565,7 +565,7 @@ impl ShaleRootView {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
-                    .child("Universal Chat Import (8 Formats)"),
+                    .child("Universal chat import (8 formats)"),
             )
             .child(
                 div()
@@ -660,7 +660,7 @@ impl ShaleRootView {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
-                    .child("Import External IDE / App Config"),
+                    .child("Import external IDE / app config"),
             )
             .child(secret_storage_text(
                 "settings-external-config-desc",
@@ -743,7 +743,7 @@ impl ShaleRootView {
             .id("settings-export-card")
             .role(AccessRole::Group)
             .test_support()
-            .aria_label("Export active thread")
+            .aria_label("Export current chat")
             .w_full()
             .p(px(16.))
             .gap(px(10.))
@@ -756,7 +756,7 @@ impl ShaleRootView {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
-                    .child("Export Active Thread"),
+                    .child("Export current chat"),
             )
             .child(
                 div()
@@ -811,7 +811,7 @@ impl ShaleRootView {
                         Button::new("export-md-btn")
                             .outline()
                             .small()
-                            .label("Export Markdown")
+                            .label("Export as Markdown")
                             .disabled(active_id.is_none())
                             .on_click(cx.listener(move |this, click, window, cx| {
                                 if let Some(cid) = active_id {
@@ -869,11 +869,11 @@ impl ShaleRootView {
             .id("settings-data-view")
             .role(AccessRole::Group)
             .test_support()
-            .aria_label("Data and Portability")
+            .aria_label("Data")
             .w_full()
             .gap(px(16.))
             .child(settings_page_heading(
-                "Data & Portability",
+                "Data",
                 "Stored on this computer · Zero telemetry. Index local docs, migrate from 8 chat formats & 5 IDE configs, and export safely.",
                 p,
             ))

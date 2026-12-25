@@ -71,13 +71,13 @@ sidebar-rename-chat-cancel = 取消重命名
 sidebar-thread-actions = 对话操作 { $name }
 sidebar-pin = 置顶
 sidebar-unpin = 取消置顶
-sidebar-fork = 创建分支
+sidebar-fork = 复制对话
 sidebar-open-window = 在新窗口中打开
 sidebar-unfile = 移出文件夹
 sidebar-empty = 还没有对话
 sidebar-empty-hint = 点击“新建对话”开始。你的对话会显示在这里。
 sidebar-no-matches = 没有与“{ $query }”匹配的对话
-sidebar-no-matches-hint = 此处仅筛选标题。要搜索消息内容，请在命令面板（Command Palette）中选择“Search conversations”。
+sidebar-no-matches-hint = 此处仅筛选标题。要搜索消息内容，请在命令面板（Command Palette）中选择“Search chats”。
 sidebar-clear-search = 清除搜索
 
 ## Input placeholders
@@ -119,7 +119,7 @@ settings-tab-mcp = MCP 服务器
 settings-tab-appearance = 外观
 settings-tab-presets = 预设
 settings-tab-prompts = 提示词
-settings-tab-keybindings = 快捷键
+settings-tab-keybindings = 键盘快捷键
 settings-tab-usage = 用量与费用
 settings-tab-data = 数据
 

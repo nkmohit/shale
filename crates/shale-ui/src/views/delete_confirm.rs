@@ -45,7 +45,7 @@ fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) 
                 _ => messages,
             };
             (
-                "Delete conversation?",
+                "Delete chat?",
                 format!(
                     "“{name}” ({contents}) will be permanently deleted. This cannot be undone."
                 ),

@@ -203,7 +203,7 @@ impl ShaleRootView {
             .collect::<Vec<_>>()
             .join(", ");
         let outcome = if summary.is_running {
-            "running".to_owned()
+            "Running".to_owned()
         } else {
             summary.winner_model_id().map_or_else(
                 || "no winner".to_owned(),

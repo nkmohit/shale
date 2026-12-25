@@ -87,7 +87,7 @@ impl ShaleRootView {
                                     .id("in-chat-find-input")
                                     .appearance(false)
                                     .small()
-                                    .aria_label("Find in conversation"),
+                                    .aria_label("Find in chat"),
                             ),
                     ),
             );

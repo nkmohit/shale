@@ -120,14 +120,14 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
         group: "SUGGESTED",
         icon: IconName::Plus,
         label: "New chat",
-        subtitle: Some("Start a fresh branched conversation"),
+        subtitle: Some("Start a fresh branched chat"),
         gpui_action: Some(build::<NewChat>),
         action: PaletteAction::NewChat,
     },
     PaletteCommand {
         group: "SUGGESTED",
         icon: IconName::LayoutDashboard,
-        label: "Open 4-Model Arena",
+        label: "Open 4-model Arena",
         subtitle: Some("Compare Claude, GPT, Gemini, and Ollama side-by-side"),
         gpui_action: Some(build::<ToggleArenaMode>),
         action: PaletteAction::OpenArena,
@@ -135,7 +135,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "SUGGESTED",
         icon: IconName::Search,
-        label: "Search conversations",
+        label: "Search chats",
         subtitle: Some("Instant full-text search across all chats"),
         gpui_action: Some(build::<OpenGlobalSearch>),
         action: PaletteAction::OpenGlobalSearch,
@@ -151,7 +151,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Info,
-        label: "Keyboard Shortcuts",
+        label: "Keyboard shortcuts",
         subtitle: Some("Show two-column shortcut reference"),
         gpui_action: Some(build::<ToggleKeyboardCheatSheet>),
         action: PaletteAction::OpenKeyboardCheatSheet,
@@ -159,7 +159,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::PanelLeft,
-        label: "Toggle Sidebar",
+        label: "Toggle sidebar",
         subtitle: None,
         gpui_action: Some(build::<ToggleSidebar>),
         action: PaletteAction::ToggleSidebar,
@@ -167,7 +167,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Cpu,
-        label: "Toggle Performance Chip",
+        label: "Toggle performance chip",
         subtitle: Some("Show or hide live memory and frame rate in title bar"),
         gpui_action: Some(build::<TogglePerfChip>),
         action: PaletteAction::TogglePerfChip,
@@ -175,7 +175,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Plus,
-        label: "New Workspace Window",
+        label: "New workspace window",
         subtitle: Some("Open an independent Shale window sharing the same engine"),
         gpui_action: Some(build::<NewWindow>),
         action: PaletteAction::NewWindow,
@@ -183,7 +183,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Eye,
-        label: "Toggle Reduced Motion",
+        label: "Toggle reduced motion",
         subtitle: Some("Disable streaming fade, sparkline animation, and panel springs"),
         gpui_action: None,
         action: PaletteAction::ToggleReducedMotion,
@@ -191,7 +191,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::SquareTerminal,
-        label: "Toggle Send-Key Mode",
+        label: "Toggle send-key mode",
         subtitle: Some("Switch between Enter sends and Cmd/Ctrl+Enter sends"),
         gpui_action: None,
         action: PaletteAction::ToggleSendMode,
@@ -199,7 +199,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Bot,
-        label: "Start or Stop Dictation",
+        label: "Start or stop dictation",
         subtitle: Some("Speak into the composer draft; nothing is sent automatically"),
         gpui_action: Some(build::<ToggleDictation>),
         action: PaletteAction::ToggleDictation,
@@ -207,7 +207,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Bot,
-        label: "Read Last Response Aloud",
+        label: "Read last response aloud",
         subtitle: Some("Listen to the latest response with the configured voice"),
         gpui_action: None,
         action: PaletteAction::ToggleReadAloud,
@@ -215,7 +215,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Undo2,
-        label: "Compact & Summarize Branch",
+        label: "Compact & summarize branch",
         subtitle: Some("Summarize active branch into a clean continuation branch"),
         gpui_action: Some(build::<CompactActiveBranch>),
         action: PaletteAction::CompactBranch,
@@ -223,15 +223,15 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::RefreshCw,
-        label: "Regenerate Title",
-        subtitle: Some("Generate a concise semantic title for this conversation"),
+        label: "Regenerate title",
+        subtitle: Some("Generate a concise semantic title for this chat"),
         gpui_action: Some(build::<RegenerateConversationTitle>),
         action: PaletteAction::RegenerateTitle,
     },
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Info,
-        label: "Toggle Context Budget Breakdown",
+        label: "Toggle context budget breakdown",
         subtitle: Some("Inspect system, history, attachment, and draft token usage"),
         gpui_action: Some(build::<ToggleContextBudget>),
         action: PaletteAction::ToggleContextBudget,
@@ -247,15 +247,15 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Search,
-        label: "Find in Chat",
-        subtitle: Some("Search the messages of this conversation"),
+        label: "Find in chat",
+        subtitle: Some("Search the messages of this chat"),
         gpui_action: Some(build::<FocusSearch>),
         action: PaletteAction::Dispatch(build::<FocusSearch>),
     },
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::PanelRight,
-        label: "Toggle Inspector",
+        label: "Toggle inspector",
         subtitle: Some("Parameters, usage, MCP, and branch map"),
         gpui_action: Some(build::<ToggleInspector>),
         action: PaletteAction::Dispatch(build::<ToggleInspector>),
@@ -263,7 +263,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::FileText,
-        label: "Toggle Artifact Pane",
+        label: "Toggle artifact pane",
         subtitle: Some("Show or hide generated code and documents"),
         gpui_action: Some(build::<ToggleArtifactPane>),
         action: PaletteAction::Dispatch(build::<ToggleArtifactPane>),
@@ -271,7 +271,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Eye,
-        label: "Cycle Artifact View",
+        label: "Cycle artifact view",
         subtitle: Some("Code, diff, or preview"),
         gpui_action: Some(build::<CycleArtifactViewMode>),
         action: PaletteAction::Dispatch(build::<CycleArtifactViewMode>),
@@ -279,7 +279,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::ChevronLeft,
-        label: "Previous Artifact Version",
+        label: "Previous artifact version",
         subtitle: None,
         gpui_action: Some(build::<PrevArtifactVersion>),
         action: PaletteAction::Dispatch(build::<PrevArtifactVersion>),
@@ -287,7 +287,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::ChevronRight,
-        label: "Next Artifact Version",
+        label: "Next artifact version",
         subtitle: None,
         gpui_action: Some(build::<NextArtifactVersion>),
         action: PaletteAction::Dispatch(build::<NextArtifactVersion>),
@@ -295,7 +295,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::ChevronUp,
-        label: "Previous Diff Hunk",
+        label: "Previous diff hunk",
         subtitle: None,
         gpui_action: Some(build::<PrevDiffHunk>),
         action: PaletteAction::Dispatch(build::<PrevDiffHunk>),
@@ -303,7 +303,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::ChevronDown,
-        label: "Next Diff Hunk",
+        label: "Next diff hunk",
         subtitle: None,
         gpui_action: Some(build::<NextDiffHunk>),
         action: PaletteAction::Dispatch(build::<NextDiffHunk>),
@@ -311,7 +311,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Copy,
-        label: "Copy Artifact",
+        label: "Copy artifact",
         subtitle: Some("Copy the selected revision to the clipboard"),
         gpui_action: Some(build::<CopyActiveArtifact>),
         action: PaletteAction::Dispatch(build::<CopyActiveArtifact>),
@@ -319,15 +319,15 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Bot,
-        label: "Toggle System Prompt Editor",
-        subtitle: Some("Edit the system prompt of this conversation"),
+        label: "Toggle system prompt editor",
+        subtitle: Some("Edit the system prompt of this chat"),
         gpui_action: Some(build::<ToggleSystemPromptEditor>),
         action: PaletteAction::Dispatch(build::<ToggleSystemPromptEditor>),
     },
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Plus,
-        label: "Attach File",
+        label: "Attach file",
         subtitle: Some("Add files to the message"),
         gpui_action: Some(build::<AttachFile>),
         action: PaletteAction::Dispatch(build::<AttachFile>),
@@ -335,7 +335,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::FileText,
-        label: "Paste Raw Text",
+        label: "Paste raw text",
         subtitle: Some("Paste into the composer without creating a snippet"),
         gpui_action: Some(build::<PasteRaw>),
         action: PaletteAction::Dispatch(build::<PasteRaw>),
@@ -343,7 +343,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Undo2,
-        label: "Edit & Branch",
+        label: "Edit & branch",
         subtitle: Some("Edit your latest message in a new branch"),
         gpui_action: Some(build::<EditAndBranch>),
         action: PaletteAction::Dispatch(build::<EditAndBranch>),
@@ -351,7 +351,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::CircleX,
-        label: "Stop Generation",
+        label: "Stop generation",
         subtitle: Some("Cancel the active response"),
         gpui_action: Some(build::<StopGeneration>),
         action: PaletteAction::Dispatch(build::<StopGeneration>),
@@ -359,7 +359,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Check,
-        label: "Approve Tool Call",
+        label: "Approve tool call",
         subtitle: Some("Approve the first pending tool call"),
         gpui_action: Some(build::<ApprovePendingTool>),
         action: PaletteAction::Dispatch(build::<ApprovePendingTool>),
@@ -367,7 +367,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Close,
-        label: "Deny Tool Call",
+        label: "Deny tool call",
         subtitle: Some("Deny the first pending tool call"),
         gpui_action: Some(build::<DenyPendingTool>),
         action: PaletteAction::Dispatch(build::<DenyPendingTool>),
@@ -375,7 +375,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Palette,
-        label: "Toggle Theme",
+        label: "Toggle theme",
         subtitle: Some("Switch between dark and light"),
         gpui_action: Some(build::<ToggleTheme>),
         action: PaletteAction::Dispatch(build::<ToggleTheme>),
@@ -383,7 +383,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Bell,
-        label: "Recent Notifications",
+        label: "Recent notifications",
         subtitle: Some("Review messages and errors after their toasts are gone"),
         gpui_action: None,
         action: PaletteAction::OpenNotificationHistory,
@@ -391,7 +391,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Plus,
-        label: "Zoom In",
+        label: "Zoom in",
         subtitle: Some("Increase the interface font size"),
         gpui_action: Some(build::<ZoomIn>),
         action: PaletteAction::Dispatch(build::<ZoomIn>),
@@ -399,7 +399,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Minus,
-        label: "Zoom Out",
+        label: "Zoom out",
         subtitle: Some("Decrease the interface font size"),
         gpui_action: Some(build::<ZoomOut>),
         action: PaletteAction::Dispatch(build::<ZoomOut>),
@@ -407,7 +407,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::RefreshCw,
-        label: "Reset Zoom",
+        label: "Reset zoom",
         subtitle: Some("Restore the default interface font size"),
         gpui_action: Some(build::<ZoomReset>),
         action: PaletteAction::Dispatch(build::<ZoomReset>),
@@ -415,7 +415,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::PanelLeft,
-        label: "Focus Next Workspace Region",
+        label: "Focus next workspace region",
         subtitle: None,
         gpui_action: Some(build::<CyclePaneNext>),
         action: PaletteAction::CyclePaneFocus { forward: true },
@@ -423,7 +423,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::PanelLeft,
-        label: "Focus Previous Workspace Region",
+        label: "Focus previous workspace region",
         subtitle: None,
         gpui_action: Some(build::<CyclePanePrev>),
         action: PaletteAction::CyclePaneFocus { forward: false },
@@ -431,7 +431,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::ExternalLink,
-        label: "Export Conversation",
+        label: "Export chat",
         subtitle: Some("Save as Markdown or JSON from Settings → Data"),
         gpui_action: None,
         action: PaletteAction::OpenSettings(SettingsTab::Data),
@@ -455,7 +455,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::EyeOff,
-        label: "Hide Others",
+        label: "Hide others",
         subtitle: Some("Hide all other apps"),
         gpui_action: Some(build::<HideOthers>),
         action: PaletteAction::Dispatch(build::<HideOthers>),
@@ -463,7 +463,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Eye,
-        label: "Show All Apps",
+        label: "Show all apps",
         subtitle: Some("Show hidden apps again"),
         gpui_action: Some(build::<ShowAll>),
         action: PaletteAction::Dispatch(build::<ShowAll>),
@@ -479,7 +479,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Minus,
-        label: "Minimize Window",
+        label: "Minimize window",
         subtitle: None,
         gpui_action: Some(build::<Minimize>),
         action: PaletteAction::Dispatch(build::<Minimize>),
@@ -487,7 +487,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::Maximize,
-        label: "Zoom Window",
+        label: "Zoom window",
         subtitle: Some("Resize the window to fit the screen, or restore it"),
         gpui_action: Some(build::<ZoomWindow>),
         action: PaletteAction::Dispatch(build::<ZoomWindow>),
@@ -495,7 +495,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::ExternalLink,
-        label: "Bring All to Front",
+        label: "Bring all to front",
         subtitle: Some("Raise every Shale window"),
         gpui_action: Some(build::<BringAllToFront>),
         action: PaletteAction::Dispatch(build::<BringAllToFront>),
@@ -503,7 +503,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::BookOpen,
-        label: "Shale Documentation",
+        label: "Shale documentation",
         subtitle: Some("Open the documentation in the browser"),
         gpui_action: Some(build::<OpenDocumentation>),
         action: PaletteAction::Dispatch(build::<OpenDocumentation>),
@@ -511,7 +511,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::ThumbsUp,
-        label: "Rate Last Reply: Good",
+        label: "Rate last reply: good",
         subtitle: Some("Thumbs up or down; run it again to take the rating back"),
         gpui_action: None,
         action: PaletteAction::RateLastReply(Thumb::Up),
@@ -519,7 +519,7 @@ pub(super) static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         group: "ACTIONS",
         icon: IconName::ThumbsDown,
-        label: "Rate Last Reply: Bad",
+        label: "Rate last reply: bad",
         subtitle: Some("Thumbs up or down; run it again to take the rating back"),
         gpui_action: None,
         action: PaletteAction::RateLastReply(Thumb::Down),
@@ -532,7 +532,7 @@ pub(super) fn palette_group_rank(group: &str) -> u8 {
     match group {
         "SUGGESTED" => 0,
         "ACTIONS" => 1,
-        "CONVERSATIONS" => 2,
+        "CHATS" => 2,
         "MODELS" => 3,
         "PRESETS" => 4,
         "THEMES" => 5,
@@ -547,10 +547,10 @@ pub(super) const fn settings_tab_palette_subtitle(tab: SettingsTab) -> &'static 
         SettingsTab::Providers => "API keys, endpoints, and local runtimes",
         SettingsTab::Mcp => "Tool servers and config import",
         SettingsTab::Appearance => "Themes, typography, and accessibility",
-        SettingsTab::Presets => "Assistant personas and hotkey slots",
-        SettingsTab::Prompts => "Prompt library and slash commands",
+        SettingsTab::Presets => "Saved presets and hotkey slots",
+        SettingsTab::Prompts => "Saved prompts and slash commands",
         SettingsTab::Keybindings => "Shortcut reference and global hotkey",
-        SettingsTab::UsageCost => "Usage & Cost Analytics: per-model token breakdown & spend",
+        SettingsTab::UsageCost => "Usage & cost breakdown by model and day",
         SettingsTab::Data => "Import, export, and backups",
     }
 }

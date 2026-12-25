@@ -193,7 +193,7 @@ Tools are also left out for [models that cannot use them](PROVIDERS.md#model-cap
 
 ## Binding Servers to a Preset
 
-An [Assistant Preset](KEYBINDINGS.md#assistant-presets) can limit which servers a chat may use. Select them under **Settings → Presets → Bound MCP servers** (`AssistantPreset.enabled_mcp_servers`):
+An [Assistant Preset](KEYBINDINGS.md#presets) can limit which servers a chat may use. Select them under **Settings → Presets → Bound MCP servers** (`AssistantPreset.enabled_mcp_servers`):
 
 - **No server selected** (every built-in preset): the preset sets no limit, and the model gets the tools of every enabled server.
 - **One or more servers selected**: the model gets only the tools of those servers. Shale checks again after a call is approved and before it is sent, so a server that you unbind while a reply is running is not called, even if the tool has an **Always allow** grant.

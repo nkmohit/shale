@@ -834,13 +834,13 @@ async fn load_branch_snapshot(
     match snapshot {
         Ok(Ok(snapshot)) if snapshot.path.is_empty() => Err(CompactionFailure::with_notice(
             NotificationLevel::Info,
-            "Nothing to Compact",
+            "Nothing to compact",
             "The active branch has no messages to summarize.",
         )),
         Ok(Ok(snapshot)) => Ok(snapshot),
         Ok(Err(err)) => Err(CompactionFailure::with_notice(
             NotificationLevel::Error,
-            "Compaction Failed",
+            "Compaction failed",
             format!("{err}"),
         )),
         Err(err) => {

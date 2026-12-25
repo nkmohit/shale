@@ -119,7 +119,7 @@ impl ShaleRootView {
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
-                                            .child("Keyboard Shortcuts"),
+                                            .child("Keyboard shortcuts"),
                                     ),
                             )
                             .child(kbd_chip("Esc", cx)),
@@ -246,8 +246,8 @@ pub(crate) fn shortcut_reference_rows(
             }
             SendMode::ModEnterSends => enter,
         };
-        rows.insert(1, ("Insert Newline", newline));
-        rows.push(("Slash Commands & Prompt Library", "/".to_owned()));
+        rows.insert(1, ("Insert newline", newline));
+        rows.push(("Slash commands & prompts", "/".to_owned()));
     }
     rows
 }

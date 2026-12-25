@@ -138,9 +138,9 @@ pub fn download_status(progress: &LocalModelPullProgress) -> String {
         None => text.to_owned(),
     };
     match progress.stage {
-        LocalModelPullStage::Preparing => "Preparing...".to_owned(),
-        LocalModelPullStage::Downloading => amount.unwrap_or_else(|| "Downloading...".to_owned()),
-        LocalModelPullStage::Finishing => "Checking and storing the model...".to_owned(),
+        LocalModelPullStage::Preparing => "Preparing…".to_owned(),
+        LocalModelPullStage::Downloading => amount.unwrap_or_else(|| "Downloading…".to_owned()),
+        LocalModelPullStage::Finishing => "Checking and storing the model…".to_owned(),
         LocalModelPullStage::Reconnecting => with_amount("Connection lost, trying again."),
         LocalModelPullStage::Paused => with_amount("Paused in LM Studio."),
     }
@@ -219,7 +219,7 @@ mod tests {
         );
         progress.stage = LocalModelPullStage::Downloading;
         progress.total_bytes = None;
-        assert_eq!(download_status(&progress), "Downloading...");
+        assert_eq!(download_status(&progress), "Downloading…");
     }
 
     #[test]

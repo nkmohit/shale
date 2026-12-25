@@ -429,7 +429,7 @@ impl ShaleRootView {
                                     .child(
                                         col.latency
                                             .and_then(|l| format_tokens_per_sec(l.tokens_per_sec))
-                                            .unwrap_or_else(|| "streaming".into()),
+                                            .unwrap_or_else(|| "Streaming".into()),
                                     ),
                             )
                         })
@@ -454,7 +454,7 @@ impl ShaleRootView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.danger)
                                     .whitespace_nowrap()
-                                    .child("error"),
+                                    .child("Error"),
                             )
                         })
                         .into_any_element(),
@@ -463,7 +463,7 @@ impl ShaleRootView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.tertiary)
                         .whitespace_nowrap()
-                        .child("stopped")
+                        .child("Stopped")
                         .into_any_element(),
                 };
 
@@ -841,7 +841,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-cheapest-{idx}")))
                                     .test_support()
-                                    .a11y_static_text("Lowest Cost")
+                                    .a11y_static_text("Lowest cost")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -854,7 +854,7 @@ impl ShaleRootView {
                                     .text_color(p.success_on_tint)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
-                                    .child("Lowest Cost"),
+                                    .child("Lowest cost"),
                             );
                         }
                         if is_highest_tps {
@@ -884,7 +884,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-winner-{idx}")))
                                     .test_support()
-                                    .a11y_static_text("Selected Winner")
+                                    .a11y_static_text("Winner")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -897,7 +897,7 @@ impl ShaleRootView {
                                     .text_color(p.primary_on_tint)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
-                                    .child("Selected Winner"),
+                                    .child("Winner"),
                             );
                         }
                         this.child(strip)
@@ -1802,8 +1802,8 @@ impl ShaleRootView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .accessibility_label("Remove conversation context")
-                            .tooltip("Send the prompt without the conversation")
+                            .accessibility_label("Remove chat context")
+                            .tooltip("Send the prompt without the chat")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.change_arena_branch_point(None);
                                 cx.notify();

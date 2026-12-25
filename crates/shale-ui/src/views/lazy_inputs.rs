@@ -319,7 +319,7 @@ impl ShaleRootView {
             .get_or_insert_with(|| {
                 cx.new(|cx| {
                     TextareaState::new(window, cx)
-                        .placeholder("What every chat in this folder should know...")
+                        .placeholder("What every chat in this folder should know…")
                         .auto_grow(4, 12)
                         .soft_wrap(true)
                 })
@@ -561,7 +561,7 @@ impl ShaleRootView {
         let initial_sys_prompt = self.state.editable_system_prompt();
         let input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
-                .placeholder("System prompt instructions for this thread...")
+                .placeholder("System prompt for this chat…")
                 .auto_grow(3, 8)
                 .soft_wrap(true);
             if !initial_sys_prompt.is_empty() {
@@ -801,7 +801,7 @@ impl ShaleRootView {
                     InputState::new(window, cx).placeholder("Preset name (e.g. SQL Architect)")
                 }),
                 desc: cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("Short description of this persona")
+                    InputState::new(window, cx).placeholder("Short description of this preset")
                 }),
                 icon: cx
                     .new(|cx| InputState::new(window, cx).placeholder("Icon (e.g. bot, terminal)")),
@@ -813,7 +813,7 @@ impl ShaleRootView {
                 max_tokens: cx.new(|cx| InputState::new(window, cx).placeholder("Max tokens")),
                 prompt: cx.new(|cx| {
                     TextareaState::new(window, cx)
-                        .placeholder("System prompt instructions...")
+                        .placeholder("System prompt instructions…")
                         .auto_grow(2, 5)
                         .soft_wrap(true)
                 }),
@@ -841,7 +841,7 @@ impl ShaleRootView {
             }),
             json_io: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("Paste an exported prompt library (JSON)…")
+                    .placeholder("Paste exported prompts (JSON)…")
                     .auto_grow(3, 6)
                     .soft_wrap(true)
             }),

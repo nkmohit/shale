@@ -43,12 +43,12 @@ impl ShaleRootView {
             GlobalHotkeyState::Active => ("Active", p.success.opacity(0.14), p.success_on_tint),
             GlobalHotkeyState::Degraded => ("Degraded", p.warning_tint(0.14), p.warning_on_tint),
             GlobalHotkeyState::PermissionDenied => (
-                "Permission Required",
+                "Permission required",
                 p.warning_tint(0.14),
                 p.warning_on_tint,
             ),
             GlobalHotkeyState::Error => ("Error", p.danger.opacity(0.14), p.danger_on_tint),
-            GlobalHotkeyState::Inactive => ("Not Probed", p.elevated, p.muted_foreground),
+            GlobalHotkeyState::Inactive => ("Not probed", p.elevated, p.muted_foreground),
         };
 
         let global_card = v_flex()
@@ -83,7 +83,7 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
-                                            .child("Global Quick Ask Hotkey"),
+                                            .child("Global Quick Ask shortcut"),
                                     )
                                     .child(
                                         div()
@@ -180,7 +180,7 @@ impl ShaleRootView {
                                             .when(recording, |btn| btn.primary())
                                             .when(!recording, |btn| btn.outline())
                                             .label(if recording {
-                                                "Press keys... (Esc)"
+                                                "Press keys… (Esc)"
                                             } else {
                                                 "Record shortcut"
                                             })
@@ -360,7 +360,7 @@ impl ShaleRootView {
             .w_full()
             .gap(px(16.))
             .child(settings_page_heading(
-                "Keybindings",
+                "Keyboard shortcuts",
                 "Quick Ask shortcut and keyboard navigation.",
                 p,
             ))

@@ -40,12 +40,12 @@ titlebar-open-settings = Einstellungen öffnen
 ## Sidebar
 
 sidebar-collapsed = Eingeklappte Seitenleiste
-sidebar-label = Seitenleiste mit Unterhaltungen
-sidebar-list = Unterhaltungen
+sidebar-label = Chat-Seitenleiste
+sidebar-list = Chats
 sidebar-new-chat = Neuer Chat
 sidebar-search-all = Alle Chats durchsuchen
 sidebar-arena-mode = Arena-Modus
-sidebar-filter = Unterhaltungen filtern
+sidebar-filter = Chats filtern
 sidebar-this-month = Dieser Monat
 sidebar-spend = Monatliche Ausgaben: { $spent } / { $budget } ({ $percent }, { $status })
 sidebar-spend-ok = in Ordnung
@@ -65,33 +65,33 @@ sidebar-rename-folder = Ordner umbenennen
 sidebar-rename-folder-confirm = Neuen Ordnernamen bestätigen
 sidebar-rename-folder-index = Ordner { $name } umbenennen
 sidebar-delete-folder-index = Ordner { $name } löschen
-sidebar-rename-chat = Unterhaltung umbenennen
+sidebar-rename-chat = Chat umbenennen
 sidebar-rename-chat-save = Namen speichern
 sidebar-rename-chat-cancel = Umbenennen abbrechen
-sidebar-thread-actions = Aktionen für Unterhaltung { $name }
+sidebar-thread-actions = Aktionen für Chat { $name }
 sidebar-pin = Anheften
 sidebar-unpin = Lösen
-sidebar-fork = Abzweigen
+sidebar-fork = Chat duplizieren
 sidebar-open-window = In neuem Fenster öffnen
 sidebar-unfile = Aus Ordner entfernen
-sidebar-empty = Noch keine Unterhaltungen
-sidebar-empty-hint = Beginne eine mit „Neuer Chat“. Deine Unterhaltungen werden hier aufgelistet.
-sidebar-no-matches = Keine Unterhaltung passt zu „{ $query }“
-sidebar-no-matches-hint = Dieses Feld filtert Titel. Um den Text von Nachrichten zu durchsuchen, wähle „Search conversations“ in der Befehlspalette (Command Palette).
+sidebar-empty = Noch keine Chats
+sidebar-empty-hint = Beginne einen mit „Neuer Chat“. Deine Chats werden hier aufgelistet.
+sidebar-no-matches = Kein Chat passt zu „{ $query }“
+sidebar-no-matches-hint = Dieses Feld filtert Titel. Um den Text von Nachrichten zu durchsuchen, wähle „Search chats“ in der Befehlspalette (Command Palette).
 sidebar-clear-search = Suche leeren
 
 ## Input placeholders
 
 placeholder-search = Suchen
 placeholder-composer = Stell eine beliebige Frage
-placeholder-arena-composer = Einen Prompt an alle Arena-Spalten senden...
-placeholder-quick-ask = Frag Shale...
-placeholder-palette = Befehl, Modell, Vorlage oder Farbschema eingeben...
-placeholder-model-filter = Modelle oder Anbieter filtern...
-placeholder-global-search = Alle Unterhaltungen durchsuchen...
-placeholder-find = In der Unterhaltung suchen...
-placeholder-folder-name = Ordnername...
-placeholder-rename = Neuer Titel...
+placeholder-arena-composer = Einen Prompt an alle Arena-Spalten senden…
+placeholder-quick-ask = Frag Shale…
+placeholder-palette = Befehl, Modell, Vorlage oder Farbschema eingeben…
+placeholder-model-filter = Modelle oder Anbieter filtern…
+placeholder-global-search = Alle Chats durchsuchen…
+placeholder-find = Im Chat suchen…
+placeholder-folder-name = Ordnername…
+placeholder-rename = Neuer Titel…
 
 ## Empty state
 
@@ -145,7 +145,7 @@ general-perf = Leistungsanzeige in der Titelleiste
 general-perf-desc = Zeigt Speicherverbrauch und Bildrate live in der Titelleiste an.
 general-timestamps = Uhrzeit der Nachrichten anzeigen
 general-timestamps-desc = Zeigt die Sendezeit neben jeder Nachrichtenüberschrift an.
-general-auto-title = Neue Unterhaltungen automatisch benennen
+general-auto-title = Neue Chats automatisch benennen
 general-auto-title-desc = Fasst deine erste Nachricht als kurzen Titel für die Seitenleiste zusammen.
 general-auto-title-off = Aus
 general-auto-title-active = Aktives Modell
@@ -162,7 +162,7 @@ general-updates = Updates
 general-updates-local = Noch nicht nach Updates gesucht
 general-updates-local-desc = Keine Telemetrie im Hintergrund und keine automatische Suche nach Updates.
 general-updates-check = Nach Updates suchen
-general-updates-checking = GitHub-Releases werden geprüft (SHA-256-verifiziert)...
+general-updates-checking = GitHub-Releases werden geprüft (SHA-256-verifiziert)…
 general-updates-current = Alles aktuell (Shale v{ $version } · SHA-256-verifizierter Releasekanal).
 general-updates-found = Update verfügbar: Shale v{ $version } ({ $tag }).
 general-updates-failed = Updatesuche fehlgeschlagen: { $message }

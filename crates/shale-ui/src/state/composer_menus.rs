@@ -52,7 +52,7 @@ const MAX_MCP_PROMPT_MENU_ITEMS: usize = 50;
 pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/summarize",
-        description: "Summarize the conversation or pasted content concisely",
+        description: "Summarize the chat or pasted content concisely",
         category: "PROMPT",
         is_action: false,
         template: "Summarize the key points, decisions, and next steps concisely:\n\n",
@@ -108,7 +108,7 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/clear",
-        description: "Start a fresh empty conversation",
+        description: "Start a fresh empty chat",
         category: "ACTION",
         is_action: true,
         template: "",
@@ -119,7 +119,7 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
 pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
     SlashCommand {
         name: "/fork",
-        description: "Fork the active conversation from the current branch",
+        description: "Duplicate the active chat from the current branch",
         category: "COMMAND",
         is_action: true,
         template: "",
@@ -147,7 +147,7 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/export",
-        description: "Open conversation export in Settings → Data",
+        description: "Open chat export in Settings → Data",
         category: "COMMAND",
         is_action: true,
         template: "",
@@ -161,7 +161,7 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/clear",
-        description: "Start a fresh empty conversation",
+        description: "Start a fresh empty chat",
         category: "COMMAND",
         is_action: true,
         template: "",

@@ -505,15 +505,15 @@ impl ShaleRootView {
                             } else {
                                 self.state.push_notification(
                                     NotificationLevel::Warning,
-                                    "Nothing to fork",
-                                    "Send at least one message before forking.",
+                                    "Nothing to duplicate",
+                                    "Send at least one message before duplicating.",
                                 );
                             }
                         } else {
                             self.state.push_notification(
                                 NotificationLevel::Warning,
-                                "No active conversation",
-                                "Open or start a conversation before running /fork.",
+                                "No active chat",
+                                "Open or start a chat before running /fork.",
                             );
                         }
                     }

@@ -359,8 +359,8 @@ impl ShaleRootView {
         }
 
         if let Some(active_id) = self.state.active_conversation_id() {
-            let label = "Open in New Window";
-            let subtitle = "Open the current conversation in a separate workspace window";
+            let label = "Open in new window";
+            let subtitle = "Open the current chat in a separate workspace window";
             if let Some(score) = palette_match_score(
                 "ACTIONS",
                 label,
@@ -384,7 +384,7 @@ impl ShaleRootView {
         }
 
         if self.state.active_model_host() == shale_core::ModelHost::Ollama {
-            let label = "Unload Model";
+            let label = "Unload model";
             let subtitle = format!("Free the memory of {}", self.state.active_model_id);
             let terms = ["ollama", "vram", "keep alive"];
             if let Some(score) =
@@ -409,13 +409,11 @@ impl ShaleRootView {
             if is_empty_query && matched.len() >= limit {
                 break;
             }
-            if let Some(score) =
-                palette_match_score("CONVERSATIONS", &conv.title, None, &[], &query)
-            {
+            if let Some(score) = palette_match_score("CHATS", &conv.title, None, &[], &query) {
                 matched.push((
                     score,
                     PaletteEntry {
-                        group: "CONVERSATIONS",
+                        group: "CHATS",
                         icon: IconName::FileText,
                         label: conv.title.clone(),
                         subtitle: Some(relative_time_short(conv.updated_at)),

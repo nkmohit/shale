@@ -144,7 +144,7 @@ impl ShaleRootView {
             .tab_stop(true)
             .on_mouse_down(MouseButton::Left, keep_input_focus)
             .shale_focus_ring(p)
-            .aria_label("Filter All")
+            .aria_label("Filter all")
             .cursor_pointer()
             .h(px(24.))
             .px(px(9.))
@@ -241,7 +241,7 @@ impl ShaleRootView {
             .tab_stop(true)
             .on_mouse_down(MouseButton::Left, keep_input_focus)
             .shale_focus_ring(p)
-            .aria_label("Filter Has Code")
+            .aria_label("Filter has code")
             .cursor_pointer()
             .h(px(24.))
             .px(px(9.))
@@ -480,7 +480,7 @@ impl ShaleRootView {
                                     Input::new(self.global_search_input())
                                         .id("global-search-input")
                                         .appearance(false)
-                                        .aria_label("Search all conversations"),
+                                        .aria_label("Search all chats"),
                                 ),
                             )
                             .child(

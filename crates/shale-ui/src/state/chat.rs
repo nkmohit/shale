@@ -646,8 +646,8 @@ impl ShaleUiState {
         if deleting {
             self.push_notification(
                 NotificationLevel::Info,
-                "Message Not Sent",
-                "A message in this conversation is still being deleted. Try again in a moment.",
+                "Message not sent",
+                "A message in this chat is still being deleted. Try again in a moment.",
             );
         }
         deleting

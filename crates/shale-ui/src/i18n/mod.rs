@@ -246,9 +246,9 @@ mod tests {
         }
     }
 
-    /// The Settings navigation cuts a label off after about 104 px at 13 px text size
-    /// in windows narrower than 1100 px. The test text system has no real glyph widths,
-    /// so this uses an average: a full em for a Chinese or Japanese character, and a
+    /// The Settings navigation cuts a label off after about 136 px at 13 px text size
+    /// (196 px column minus padding, icon, and gap). The test text system has no real glyph
+    /// widths, so this uses an average: a full em for a Chinese or Japanese character, and a
     /// little more than half an em for a Latin one.
     #[test]
     fn settings_navigation_labels_fit_the_compact_width() {
@@ -260,7 +260,7 @@ mod tests {
                     .map(|c| if c >= '\u{2e80}' { 13.0 } else { 7.2 })
                     .sum();
                 assert!(
-                    width <= 104.0,
+                    width <= 136.0,
                     "{}: {label:?} is about {width} px wide",
                     locale.tag()
                 );

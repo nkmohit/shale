@@ -321,9 +321,9 @@ impl ShaleRootView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
                             .child(if self.editing_prompt_id.is_some() {
-                                "Edit Prompt Template"
+                                "Edit prompt"
                             } else {
-                                "Create Prompt Template"
+                                "New prompt"
                             }),
                     )
                     .child(
@@ -411,7 +411,7 @@ impl ShaleRootView {
             .id("settings-prompt-json-io")
             .role(AccessRole::Group)
             .test_support()
-            .aria_label("Prompt library JSON import and export")
+            .aria_label("Prompt JSON import and export")
             .w_full()
             .min_w_0()
             .p(px(12.))
@@ -434,7 +434,7 @@ impl ShaleRootView {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
-                            .child("JSON Import / Export"),
+                            .child("JSON import / export"),
                     )
                     .child(
                         h_flex()
@@ -457,8 +457,8 @@ impl ShaleRootView {
                                 Button::new("settings-prompt-import-merge-btn")
                                     .outline()
                                     .xsmall()
-                                    .label("Import (Merge)")
-                                    .tooltip("Merge imported prompts into your existing library")
+                                    .label("Import (merge)")
+                                    .tooltip("Merge imported prompts into your existing prompts")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.import_prompts_from_json(
                                             PromptImportMode::Merge,
@@ -472,7 +472,7 @@ impl ShaleRootView {
                                     .ghost()
                                     .danger()
                                     .xsmall()
-                                    .label("Import (Replace)")
+                                    .label("Import (replace)")
                                     .tooltip("Replace all existing prompts with the imported JSON")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.import_prompts_from_json(
@@ -489,7 +489,7 @@ impl ShaleRootView {
                     "settings-prompt-json-label",
                     "JSON payload",
                     p,
-                    Textarea::new(&prompt_inputs.json_io).aria_label("Prompt library JSON payload"),
+                    Textarea::new(&prompt_inputs.json_io).aria_label("Prompt JSON payload"),
                 )
                 .w_full(),
             );
@@ -507,7 +507,7 @@ impl ShaleRootView {
                     .gap(px(12.))
                     .flex_wrap()
                     .child(settings_page_heading(
-                        "Prompt Library",
+                        "Prompts",
                         "Reusable prompts you can insert by typing / in the composer.",
                         p,
                     ))
@@ -515,7 +515,7 @@ impl ShaleRootView {
                         Button::new("settings-restore-builtin-prompts-btn")
                             .ghost()
                             .xsmall()
-                            .label("Restore Built-ins")
+                            .label("Restore built-ins")
                             .tooltip(
                                 "Add back deleted built-in prompts. Other prompts do not change.",
                             )

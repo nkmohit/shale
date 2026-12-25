@@ -430,6 +430,7 @@ impl ShaleRootView {
                             .items_center()
                             .justify_between()
                             .gap(px(12.))
+                            .flex_wrap()
                             .child(
                                 v_flex()
                                     .gap(px(2.))
@@ -457,6 +458,7 @@ impl ShaleRootView {
                                         let active = mode == target;
                                         let btn = Button::new(id)
                                             .xsmall()
+                                            .max_w_full()
                                             .label(l.t(auto_title_message_key(target)));
                                         let btn =
                                             if active { btn.primary() } else { btn.outline() }
@@ -476,7 +478,9 @@ impl ShaleRootView {
                                     .aria_label(l.t("general-auto-title"))
                                     .gap(px(4.))
                                     .items_center()
-                                    .flex_shrink_0()
+                                    .flex_wrap()
+                                    .min_w_0()
+                                    .max_w_full()
                                     .child(mode_btn(
                                         shale_core::AutoTitleMode::Off,
                                         "general-auto-title-off",
@@ -896,7 +900,7 @@ impl ShaleRootView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.update_check_result = None;
                                         this.state.update_check_status = Some(
-                                            "Checking GitHub releases (SHA-256 verified)...".into(),
+                                            "Checking GitHub releases (SHA-256 verified)…".into(),
                                         );
                                         this.emit_command(AppCommand::CheckForUpdates);
                                         cx.notify();

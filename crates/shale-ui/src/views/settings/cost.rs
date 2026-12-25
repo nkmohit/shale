@@ -594,7 +594,7 @@ impl ShaleRootView {
                     .gap(px(12.))
                     .flex_wrap()
                     .child(settings_page_heading(
-                        "Usage & Cost",
+                        "Usage & cost",
                         "Local token accounting and USD cost estimates by day, provider, and model.",
                         p,
                     ))
@@ -678,7 +678,7 @@ impl ShaleRootView {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
-                                            .child("Monthly Spend Guardrail (USD)"),
+                                            .child("Monthly spend guardrail (USD)"),
                                     )
                                     .child(
                                         div()

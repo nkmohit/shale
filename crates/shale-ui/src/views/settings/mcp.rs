@@ -91,7 +91,7 @@ impl ShaleRootView {
                                 .outline()
                                 .small()
                                 .icon(IconName::ExternalLink)
-                                .label("MCP Documentation")
+                                .label("MCP documentation")
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     open_fixed_page("https://modelcontextprotocol.io/docs", cx);
                                 })),
@@ -439,13 +439,13 @@ impl ShaleRootView {
 
         // 2. Full Add / Edit MCP Server Form
         let form_title = if is_editing {
-            "Edit MCP Server"
+            "Edit MCP server"
         } else {
-            "Add MCP Server"
+            "Add MCP server"
         };
         let secrets_label = match transport_mode {
-            McpFormTransport::Stdio => "Environment Variables (Masked Secrets)",
-            McpFormTransport::Http => "HTTP Headers (Masked Secrets)",
+            McpFormTransport::Stdio => "Environment variables (masked secrets)",
+            McpFormTransport::Http => "HTTP headers (masked secrets)",
         };
         let add_secret_label = match transport_mode {
             McpFormTransport::Stdio => "Add variable",
@@ -740,9 +740,9 @@ impl ShaleRootView {
                                 IconName::Plus
                             })
                             .label(if is_editing {
-                                "Save Changes"
+                                "Save changes"
                             } else {
-                                "Add Server"
+                                "Add server"
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_add_mcp_server(window, cx);
@@ -888,7 +888,7 @@ impl ShaleRootView {
             .w_full()
             .gap(px(16.))
             .child(settings_page_heading(
-                "MCP Servers",
+                "MCP servers",
                 "Give models tools by connecting MCP servers, either programs on this computer or remote URLs. Each call asks for your approval unless you chose Always allow for that tool.",
                 p,
             ))

@@ -407,7 +407,7 @@ impl ShaleRootView {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
-                    .child("Whole Library"),
+                    .child("Whole library"),
             )
             .child(text(LIBRARY_FILE_CONTENTS.into(), p.muted_foreground))
             .child(text(LIBRARY_FILE_OMISSIONS.into(), p.muted_foreground))
@@ -419,7 +419,7 @@ impl ShaleRootView {
                         Button::new("settings-library-export-btn")
                             .outline()
                             .small()
-                            .label("Export Library…")
+                            .label("Export library…")
                             .disabled(is_working)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.choose_library_destination(window, cx);
@@ -430,7 +430,7 @@ impl ShaleRootView {
                             .outline()
                             .small()
                             .icon(IconName::Inbox)
-                            .label("Import Library…")
+                            .label("Import library…")
                             .disabled(is_working)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.choose_library_to_import(window, cx);

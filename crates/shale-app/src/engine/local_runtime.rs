@@ -137,7 +137,7 @@ pub(super) async fn handle_unload_local_models(
     match result {
         Ok(names) if names.is_empty() => state.notify(
             NotificationLevel::Info,
-            "Nothing to Unload",
+            "Nothing to unload",
             match model_id {
                 Some(model) => format!("{model} is not in memory."),
                 None => format!("{} has no model in memory.", provider.display_name()),
@@ -145,7 +145,7 @@ pub(super) async fn handle_unload_local_models(
         ),
         Ok(names) => state.notify(
             NotificationLevel::Success,
-            "Model Unloaded",
+            "Model unloaded",
             format!(
                 "{} frees the memory of {} once running replies are done.",
                 provider.display_name(),

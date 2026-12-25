@@ -119,7 +119,7 @@ impl ShaleRootView {
                     Button::new(SharedString::from(format!("{id_prefix}-rescan")))
                         .outline()
                         .xsmall()
-                        .label(if scanning { "Scanning..." } else { "Rescan" })
+                        .label(if scanning { "Scanning…" } else { "Rescan" })
                         .disabled(scanning)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.trigger_local_runtime_discovery(cx);

@@ -329,14 +329,14 @@ fn ask(question: LinkQuestion, window: &mut Window, cx: &mut App) {
             footer = footer.child(
                 open_button("link-open-and-approve", true)
                     .outline()
-                    .label("Open and Don\u{2019}t Ask Again")
+                    .label("Open and don\u{2019}t ask again")
                     .track_focus(&approve_focus),
             );
         }
         footer = footer.child(
             open_button("link-open-once", false)
                 .primary()
-                .label("Open Once")
+                .label("Open once")
                 .track_focus(&open_once_focus),
         );
 

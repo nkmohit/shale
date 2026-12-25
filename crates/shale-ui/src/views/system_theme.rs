@@ -119,7 +119,7 @@ impl ShaleRootView {
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.foreground)
-                            .child("Match System"),
+                            .child("Match system"),
                     )
                     .child(
                         div()
