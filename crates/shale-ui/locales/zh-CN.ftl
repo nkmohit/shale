@@ -204,3 +204,16 @@ appearance-motion = 减少动态效果
 appearance-motion-desc = 关闭流式文本淡入、迷你图动画和面板弹性动画。
 appearance-focus = 始终显示焦点框
 appearance-focus-desc = 为键盘导航的控件绘制清晰的 2px 高对比度焦点轮廓。
+
+## 快速提问历史
+
+quick-ask-recent = 最近
+quick-ask-recent-label = 最近的快速提问
+quick-ask-undo = 撤销
+quick-ask-dismissed = 已关闭：{ $prompt }
+quick-ask-clear-history = 清空
+quick-ask-remove-entry = 从最近记录中移除
+quick-ask-promote-entry = 在完整对话中打开
+quick-ask-status-stopped = 已停止
+quick-ask-status-error = 错误
+quick-ask-status-ended-early = 提前结束

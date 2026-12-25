@@ -112,7 +112,10 @@ pub use pictures::ComposerImageTotal;
 use presets::ChatSettings;
 pub use presets::{describe_model_params, short_preset_label};
 pub use providers::{BUILTIN_PROVIDER_PRESETS, ProviderPreset};
-pub use quick_ask::{QuickAskModelOption, QuickAskPaidAction, QuickAskState};
+pub use quick_ask::{
+    MAX_QUICK_ASK_HISTORY, QuickAskHistoryEntry, QuickAskModelOption, QuickAskPaidAction,
+    QuickAskState,
+};
 pub use ratings::RatingNoteEditor;
 pub use settings::{
     format_global_shortcut_display, sanitized_export_filename, validate_global_shortcut_input,

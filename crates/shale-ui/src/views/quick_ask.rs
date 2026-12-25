@@ -14,6 +14,7 @@ use shale_core::MessageStatus;
 
 use shale_core::ProviderId;
 
+use crate::i18n::Translate as _;
 use crate::motion::render_streaming_caret;
 use crate::state::QuickAskPaidAction;
 use crate::theme::{
@@ -38,6 +39,8 @@ pub const STANDALONE_QUICK_ASK_MIN_SIZE: (f32, f32) = (520., 320.);
 const MISSING_KEY_BANNER_H: f32 = 57.;
 /// Two model rows with the picker's own padding.
 const MODEL_PICKER_MIN_H: f32 = 80.;
+/// Header row height inside the recent Quick Ask history drawer.
+const HISTORY_HEADER_H: f32 = 28.;
 
 impl ShaleRootView {
     pub(crate) fn render_quick_ask_card(
@@ -47,6 +50,7 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let l = self.state.language;
         let qa = &self.state.quick_ask;
         let has_response = !qa.response.trim().is_empty();
         let is_local = qa.provider.is_local();
@@ -57,6 +61,10 @@ impl ShaleRootView {
         let provider_label = self.state.quick_ask_provider_label();
         let missing_key = self.state.is_quick_ask_provider_missing_key();
         let model_picker_open = qa.model_picker_open;
+        let history_count = qa.history.len();
+        let history_empty = history_count == 0;
+        let history_open = qa.history_open && !history_empty;
+        let history_selected = qa.history_selected;
         let standalone = self.state.standalone_quick_ask;
         let saving = self.standalone_save.is_some();
         let model_options = if model_picker_open {
@@ -95,6 +103,25 @@ impl ShaleRootView {
             || is_streaming
             || error_text.is_some()
             || ended_early.is_some();
+        let show_undo_banner =
+            !history_empty && !show_answer_pane && !model_picker_open && !history_open;
+        let latest_history_badge =
+            qa.history
+                .front()
+                .and_then(|entry| match &entry.response_status {
+                    Some(MessageStatus::Cancelled) => {
+                        Some((l.t("quick-ask-status-stopped"), p.warning))
+                    }
+                    Some(MessageStatus::Error(_)) => {
+                        Some((l.t("quick-ask-status-error"), p.danger))
+                    }
+                    Some(MessageStatus::EndedEarly(_)) => {
+                        Some((l.t("quick-ask-status-ended-early"), p.warning))
+                    }
+                    _ if entry.error.is_some() => Some((l.t("quick-ask-status-error"), p.danger)),
+                    _ => None,
+                });
+        let latest_history_prompt = qa.history.front().map(|entry| entry.prompt.clone());
         let is_focused = self
             .quick_ask_input()
             .read(cx)
@@ -126,7 +153,7 @@ impl ShaleRootView {
                 0.0
             };
         let remaining_for_body = (available_card_h - static_chrome_h).max(0.0);
-        // The picker draws a 1px border above its list.
+        // The picker and history drawer each draw a 1px border above their content.
         let picker_space = (remaining_for_body - 1.0).max(0.0);
         let picker_max_h = if show_answer_pane {
             (picker_space * 0.5)
@@ -136,7 +163,11 @@ impl ShaleRootView {
             picker_space.min(240.0)
         };
         let overlay_answer_max_h = (remaining_for_body
-            - if model_picker_open { picker_max_h } else { 0.0 })
+            - if model_picker_open || history_open {
+                picker_max_h
+            } else {
+                0.0
+            })
         .clamp(80.0, 420.0);
         let compact_footer = available_card_w < 620.0;
 
@@ -181,6 +212,57 @@ impl ShaleRootView {
                                 .aria_label("Ask Shale"),
                         ),
                     )
+                    .when(!history_empty, |row| {
+                        row.child(
+                            div()
+                                .id("quick-ask-history-toggle")
+                                .role(AccessRole::Button)
+                                .aria_expanded(history_open)
+                                .test_support()
+                                .aria_label(l.t("quick-ask-recent-label"))
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .h(px(24.))
+                                .px(px(7.))
+                                .rounded(px(6.))
+                                .bg(if history_open {
+                                    p.sidebar_hover
+                                } else {
+                                    p.elevated
+                                })
+                                .border_1()
+                                .border_color(if history_open {
+                                    p.primary
+                                } else {
+                                    p.border_subtle
+                                })
+                                .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
+                                .active(|s| s.bg(p.elevated))
+                                .focus_visible(|s| s.border_color(p.primary))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_quick_ask_history(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::Undo2)
+                                        .xsmall()
+                                        .text_color(p.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(mono.clone())
+                                        .font_features(tabular_mono_features())
+                                        .text_color(p.foreground)
+                                        .child(history_count.to_string()),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id("quick-ask-model-chip")
@@ -215,8 +297,11 @@ impl ShaleRootView {
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.quick_ask.model_picker_open =
-                                    !this.state.quick_ask.model_picker_open;
+                                let next = !this.state.quick_ask.model_picker_open;
+                                this.state.quick_ask.model_picker_open = next;
+                                if next {
+                                    this.state.quick_ask.history_open = false;
+                                }
                                 cx.notify();
                             }))
                             .child(provider_dot(provider, cx))
@@ -444,6 +529,277 @@ impl ShaleRootView {
                         .bg(p.surface)
                         .overflow_hidden()
                         .child(list),
+                )
+            })
+            .when(history_open, |this| {
+                let list_max_h = (picker_max_h - HISTORY_HEADER_H).max(40.0);
+                let mut list = v_flex()
+                    .id("quick-ask-history-list")
+                    .w_full()
+                    .max_h(px(list_max_h))
+                    .py(px(4.))
+                    .overflow_y_scrollbar();
+                for (idx, entry) in self.state.quick_ask.history.iter().enumerate() {
+                    let is_selected = idx == history_selected;
+                    let entry_id = entry.id;
+                    let prompt_label = entry.prompt.clone();
+                    let preview = entry.preview_text();
+                    let entry_model_label = self.state.quick_ask_model_label_for(
+                        entry.provider_id,
+                        entry.provider,
+                        &entry.model_id,
+                    );
+                    let status_badge = match &entry.response_status {
+                        Some(MessageStatus::Cancelled) => {
+                            Some((l.t("quick-ask-status-stopped"), p.warning))
+                        }
+                        Some(MessageStatus::Error(_)) => {
+                            Some((l.t("quick-ask-status-error"), p.danger))
+                        }
+                        Some(MessageStatus::EndedEarly(_)) => {
+                            Some((l.t("quick-ask-status-ended-early"), p.warning))
+                        }
+                        _ if entry.error.is_some() => {
+                            Some((l.t("quick-ask-status-error"), p.danger))
+                        }
+                        _ => None,
+                    };
+                    list = list.child(
+                        h_flex()
+                            .id(SharedString::from(format!("quick-ask-history-row-{idx}")))
+                            .mx(px(8.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .gap(px(6.))
+                            .items_center()
+                            .when(is_selected, |el| el.bg(p.sidebar_hover))
+                            .hover(|s| s.bg(p.sidebar_hover))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("quick-ask-history-item-{idx}")))
+                                    .role(AccessRole::ListBoxOption)
+                                    .aria_selected(is_selected)
+                                    .test_support()
+                                    .aria_label(prompt_label.clone())
+                                    .cursor_pointer()
+                                    .tab_index(0)
+                                    .shale_focus_ring(p)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.recall_quick_ask_history(entry_id, window, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(provider_dot(entry.provider, cx))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(if is_selected {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(p.foreground)
+                                                    .truncate()
+                                                    .child(prompt_label),
+                                            )
+                                            .when_some(status_badge, |row, (label, color)| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(color)
+                                                        .whitespace_nowrap()
+                                                        .flex_shrink_0()
+                                                        .child(label),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_family(mono.clone())
+                                                    .text_color(p.tertiary)
+                                                    .whitespace_nowrap()
+                                                    .flex_shrink_0()
+                                                    .child(entry_model_label),
+                                            )
+                                            .when_some(preview, |row, text| {
+                                                row.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(11.))
+                                                        .text_color(p.muted_foreground)
+                                                        .truncate()
+                                                        .child(text),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(2.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "quick-ask-history-promote-{idx}"
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::ExternalLink)
+                                        .accessibility_label(l.t("quick-ask-promote-entry"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.promote_quick_ask_history_entry(
+                                                entry_id, window, cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "quick-ask-history-remove-{idx}"
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .accessibility_label(l.t("quick-ask-remove-entry"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_quick_ask_history_entry(entry_id, cx);
+                                        })),
+                                    ),
+                            ),
+                    );
+                }
+                this.child(
+                    v_flex()
+                        .id("quick-ask-history-panel")
+                        .role(AccessRole::ListBox)
+                        .test_support()
+                        .aria_label(l.t("quick-ask-recent-label"))
+                        .w_full()
+                        .flex_shrink_0()
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .bg(p.surface)
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .h(px(HISTORY_HEADER_H))
+                                .px(px(14.))
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(p.border_subtle)
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.tertiary)
+                                                .child(l.t("quick-ask-recent")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_family(mono.clone())
+                                                .font_features(tabular_mono_features())
+                                                .text_color(p.muted_foreground)
+                                                .child(history_count.to_string()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("quick-ask-history-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(l.t("quick-ask-clear-history"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_quick_ask_history(cx);
+                                        })),
+                                ),
+                        )
+                        .child(list),
+                )
+            })
+            .when(show_undo_banner, |this| {
+                let prompt = latest_history_prompt.unwrap_or_default();
+                let banner_text = l.t_with("quick-ask-dismissed", &[("prompt", prompt.into())]);
+                this.child(
+                    h_flex()
+                        .id("quick-ask-undo-banner")
+                        .role(AccessRole::Group)
+                        .test_support()
+                        .aria_label(banner_text.clone())
+                        .w_full()
+                        .h(px(32.))
+                        .flex_shrink_0()
+                        .px(px(18.))
+                        .gap(px(8.))
+                        .bg(p.surface)
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::Undo2)
+                                        .xsmall()
+                                        .text_color(p.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .text_color(p.muted_foreground)
+                                        .truncate()
+                                        .child(banner_text),
+                                )
+                                .when_some(latest_history_badge, |row, (label, color)| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(color)
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .child(label),
+                                    )
+                                }),
+                        )
+                        .child(
+                            Button::new("quick-ask-undo")
+                                .ghost()
+                                .xsmall()
+                                .label(l.t("quick-ask-undo"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.undo_quick_ask_dismiss(window, cx);
+                                })),
+                        ),
                 )
             })
             .when(show_answer_pane, |this| {

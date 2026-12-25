@@ -208,3 +208,16 @@ appearance-motion = Reducir movimiento
 appearance-motion-desc = Desactiva el fundido del texto, la animación de los minigráficos y el rebote de los paneles.
 appearance-focus = Mostrar siempre el contorno de foco
 appearance-focus-desc = Dibuja contornos nítidos de 2px y alto contraste en los controles manejados con el teclado.
+
+## Historial de Pregunta rápida
+
+quick-ask-recent = Recientes
+quick-ask-recent-label = Preguntas rápidas recientes
+quick-ask-undo = Deshacer
+quick-ask-dismissed = Cerrado: { $prompt }
+quick-ask-clear-history = Limpiar
+quick-ask-remove-entry = Quitar de recientes
+quick-ask-promote-entry = Abrir en chat completo
+quick-ask-status-stopped = Detenido
+quick-ask-status-error = Error
+quick-ask-status-ended-early = Finalizado antes

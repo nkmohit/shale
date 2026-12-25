@@ -640,6 +640,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         next_request_id: 1,
         error: None,
         pending_over_budget_confirm: None,
+        ..QuickAskState::default()
     };
 
     let demo_citations = vec![

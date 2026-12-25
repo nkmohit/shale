@@ -49,6 +49,8 @@ impl ShaleRootView {
         self.state.notification_history_open = false;
         self.state.quick_ask_open = true;
         self.state.quick_ask.model_picker_open = false;
+        self.state.quick_ask.history_open = false;
+        self.state.quick_ask.history_selected = 0;
         self.state.sync_quick_ask_model();
         let qa_input = self.ensure_quick_ask_input(window, cx);
         qa_input.update(cx, |input, cx| input.focus(window, cx));
@@ -64,12 +66,21 @@ impl ShaleRootView {
         }
     }
 
-    /// Clears Quick Ask overlay state when navigating away to another view or overlay.
+    /// Clears Quick Ask overlay state when navigating away to another view or overlay,
+    /// archiving any active or partial answer so it remains recoverable from history.
     pub(crate) fn close_quick_ask_state(&mut self, cx: &mut Context<Self>) {
         if self.state.quick_ask_open {
+            let (was_streaming, req_id) = self.capture_quick_ask_stream_state();
             self.cancel_quick_ask(cx);
             self.state.quick_ask.model_picker_open = false;
+            self.state.quick_ask.history_open = false;
+            self.state.quick_ask.history_selected = 0;
             self.state.quick_ask.pending_over_budget_confirm = None;
+            self.state.quick_ask.archive_and_clear_answer_with(
+                self.state.window_id,
+                was_streaming,
+                req_id,
+            );
             self.state.quick_ask_open = false;
             // A dialog overlay opened over Quick Ask would return to a control inside the card that
             // is closing here. Hand it the control Quick Ask itself would have returned to.
@@ -81,6 +92,15 @@ impl ShaleRootView {
             }
         }
         self.quick_ask_previous_focus = None;
+    }
+
+    /// Snapshots whether a Quick Ask stream is active and which request id should keep receiving
+    /// trailing coalesced deltas if it is archived.
+    fn capture_quick_ask_stream_state(&self) -> (bool, Option<u64>) {
+        let qa = &self.state.quick_ask;
+        let was_streaming = qa.is_streaming || qa.active_request_id.is_some();
+        let request_id = qa.active_request_id.or(qa.stopped_request_id);
+        (was_streaming, request_id)
     }
 
     /// Selects a model inside Quick Ask's inline picker and refocuses the prompt input (#157).
@@ -204,7 +224,14 @@ impl ShaleRootView {
         let source = self.state.quick_ask_source(provider_id);
 
         self.standalone_save_failed = false;
-        self.state.quick_ask.clear_answer();
+        let (was_streaming, prev_req_id) = self.capture_quick_ask_stream_state();
+        self.state.quick_ask.history_open = false;
+        self.state.quick_ask.history_selected = 0;
+        self.state.quick_ask.archive_and_clear_answer_with(
+            self.state.window_id,
+            was_streaming,
+            prev_req_id,
+        );
         self.state.quick_ask.answered_by = Some(Box::new(source.clone()));
         self.state.quick_ask.prompt = prompt.clone();
         self.state.quick_ask.answered_prompt = Some(prompt.clone());
@@ -360,6 +387,7 @@ impl ShaleRootView {
             return;
         }
         self.state.quick_ask.pending_over_budget_confirm = None;
+        let (was_streaming, req_id) = self.capture_quick_ask_stream_state();
         self.cancel_quick_ask(cx);
         // `quick_ask.prompt` mirrors the input. Writing the question on screen there would look
         // like an edit on the next render and clear the answer.
@@ -404,8 +432,20 @@ impl ShaleRootView {
         };
         let kept = Box::new(self.state.quick_ask.clone());
 
-        // Clear stale answer state so reopening Quick Ask never pairs an old answer with a new prompt.
-        self.state.quick_ask.clear_answer();
+        // Clear stale answer state so reopening Quick Ask never pairs an old answer with a new
+        // prompt. When a partial/errored/cancelled answer is not saved as the chat reply, archive
+        // it into history so it remains recoverable.
+        self.state.quick_ask.history_open = false;
+        self.state.quick_ask.history_selected = 0;
+        if can_promote_answer {
+            self.state.quick_ask.clear_answer();
+        } else {
+            self.state.quick_ask.archive_and_clear_answer_with(
+                self.state.window_id,
+                was_streaming,
+                req_id,
+            );
+        }
         self.standalone_save_failed = false;
 
         if response.trim().is_empty() {
@@ -611,10 +651,17 @@ impl ShaleRootView {
         } else {
             typed
         };
+        let (was_streaming, req_id) = self.capture_quick_ask_stream_state();
         self.cancel_quick_ask(cx);
         self.state.quick_ask.model_picker_open = false;
+        self.state.quick_ask.history_open = false;
+        self.state.quick_ask.history_selected = 0;
         self.state.quick_ask.pending_over_budget_confirm = None;
-        self.state.quick_ask.clear_answer();
+        self.state.quick_ask.archive_and_clear_answer_with(
+            self.state.window_id,
+            was_streaming,
+            req_id,
+        );
         let arena_input = self.ensure_arena_composer_input(window, cx);
         if !prompt.trim().is_empty() {
             self.state.quick_ask.prompt = prompt.clone();
@@ -627,9 +674,85 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Closes the topmost transient layer inside the Quick Ask card (model picker, then the
-    /// over-budget confirmation). Returns `false` when there is none and Escape should
-    /// dismiss the card itself.
+    /// Toggles the inline recent Quick Ask history drawer, closing the model picker when opening.
+    pub(crate) fn toggle_quick_ask_history(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.quick_ask.history_open;
+        self.state.quick_ask.history_open = next && !self.state.quick_ask.history.is_empty();
+        if self.state.quick_ask.history_open {
+            self.state.quick_ask.model_picker_open = false;
+            self.state.quick_ask.history_selected = 0;
+        }
+        cx.notify();
+    }
+
+    /// Restores a saved Quick Ask history entry into the card and focuses the prompt input.
+    pub(crate) fn recall_quick_ask_history(
+        &mut self,
+        entry_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.standalone_save.is_some() {
+            return;
+        }
+        let (was_streaming, req_id) = self.capture_quick_ask_stream_state();
+        self.cancel_quick_ask(cx);
+        let restored = self.state.quick_ask.restore_history_entry(
+            self.state.window_id,
+            entry_id,
+            was_streaming,
+            req_id,
+        );
+        if let Some(entry) = restored {
+            self.standalone_save_failed = false;
+            let qa_input = self.ensure_quick_ask_input(window, cx);
+            let prompt = entry.prompt;
+            qa_input.update(cx, |input, cx| {
+                input.set_value(prompt, window, cx);
+                input.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    /// Undoes the most recent Quick Ask dismissal or replacement by restoring the newest entry.
+    pub(crate) fn undo_quick_ask_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry_id) = self.state.quick_ask.history.front().map(|entry| entry.id) else {
+            return;
+        };
+        self.recall_quick_ask_history(entry_id, window, cx);
+    }
+
+    /// Recalls a history entry and promotes it directly into a full chat conversation.
+    pub(crate) fn promote_quick_ask_history_entry(
+        &mut self,
+        entry_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.standalone_save.is_some() {
+            return;
+        }
+        self.recall_quick_ask_history(entry_id, window, cx);
+        self.promote_quick_ask(window, cx);
+    }
+
+    /// Removes one saved exchange from ephemeral Quick Ask history.
+    pub(crate) fn remove_quick_ask_history_entry(&mut self, entry_id: u64, cx: &mut Context<Self>) {
+        if self.state.quick_ask.remove_history_entry(entry_id) {
+            cx.notify();
+        }
+    }
+
+    /// Clears all ephemeral Quick Ask history entries without touching promoted chats.
+    pub(crate) fn clear_quick_ask_history(&mut self, cx: &mut Context<Self>) {
+        self.state.quick_ask.clear_history();
+        cx.notify();
+    }
+
+    /// Closes the topmost transient layer inside the Quick Ask card (model picker, recent
+    /// history drawer, then the over-budget confirmation). Returns `false` when there is none
+    /// and Escape should dismiss the card itself.
     pub(super) fn dismiss_quick_ask_transient(
         &mut self,
         window: &mut Window,
@@ -638,6 +761,8 @@ impl ShaleRootView {
         let quick_ask = &mut self.state.quick_ask;
         if quick_ask.model_picker_open {
             quick_ask.model_picker_open = false;
+        } else if quick_ask.history_open {
+            quick_ask.history_open = false;
         } else if quick_ask.pending_over_budget_confirm.is_some()
             || self.state.active_pending_paid_command().is_some()
         {
@@ -652,11 +777,19 @@ impl ShaleRootView {
     }
 
     /// Dismisses Quick Ask overlay (or closes the window in standalone `--quick-ask` mode) (#29).
+    /// Any active, partial, or completed exchange is archived into history before clearing.
     pub(crate) fn dismiss_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (was_streaming, req_id) = self.capture_quick_ask_stream_state();
         self.cancel_quick_ask(cx);
         self.state.quick_ask.model_picker_open = false;
+        self.state.quick_ask.history_open = false;
+        self.state.quick_ask.history_selected = 0;
         self.state.quick_ask.pending_over_budget_confirm = None;
-        self.state.quick_ask.clear_answer();
+        self.state.quick_ask.archive_and_clear_answer_with(
+            self.state.window_id,
+            was_streaming,
+            req_id,
+        );
         if self.state.standalone_quick_ask {
             window.remove_window();
             return;

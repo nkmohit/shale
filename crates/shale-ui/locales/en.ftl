@@ -209,3 +209,16 @@ appearance-motion = Reduced Motion
 appearance-motion-desc = Disable streaming text fade, sparkline animation, and panel spring travel.
 appearance-focus = Always-Visible Focus Rings
 appearance-focus-desc = Render crisp 2px high-contrast focus outlines across keyboard-navigated controls.
+
+## Quick Ask history
+
+quick-ask-recent = Recent
+quick-ask-recent-label = Recent Quick Asks
+quick-ask-undo = Undo
+quick-ask-dismissed = Dismissed: { $prompt }
+quick-ask-clear-history = Clear
+quick-ask-remove-entry = Remove from recent
+quick-ask-promote-entry = Open in full chat
+quick-ask-status-stopped = Stopped
+quick-ask-status-error = Error
+quick-ask-status-ended-early = Ended early
