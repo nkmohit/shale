@@ -526,7 +526,7 @@ pub fn short_model_label(model_id: &str) -> String {
         .unwrap_or(model_id);
     if stripped.chars().count() > 26 {
         let prefix: String = stripped.chars().take(23).collect();
-        format!("{prefix}...")
+        format!("{prefix}…")
     } else {
         stripped.to_owned()
     }

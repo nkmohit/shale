@@ -513,9 +513,9 @@ impl ShaleRootView {
         });
 
         let editing_title = if self.editing_preset_id.is_some() {
-            "Edit Preset"
+            "Edit preset"
         } else {
-            "Create Custom Preset"
+            "New preset"
         };
 
         #[expect(clippy::expect_used, reason = "the message says what creates it")]
@@ -669,7 +669,7 @@ impl ShaleRootView {
             .id("settings-preset-editor-card")
             .role(AccessRole::Group)
             .test_support()
-            .aria_label("Assistant preset editor")
+            .aria_label("Preset editor")
             .w_full()
             .min_w_0()
             .p(px(12.))
@@ -798,8 +798,11 @@ impl ShaleRootView {
                     .gap(px(12.))
                     .flex_wrap()
                     .child(settings_page_heading(
-                        "Assistant Presets",
-                        "Instant workspace personas bound to numeric hotkeys and model parameters.",
+                        "Presets",
+                        format!(
+                            "Saved system prompts and model settings. Switch with {}.",
+                            crate::theme::platform_shortcut("⌘1–9", "Ctrl+1–9")
+                        ),
                         p,
                     ))
                     .child(
@@ -814,7 +817,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .icon(IconName::Plus)
-                                    .label("New Preset")
+                                    .label("New preset")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_preset_editor(window, cx);
                                         let name_in = this
@@ -828,7 +831,7 @@ impl ShaleRootView {
                                 Button::new("settings-reset-builtin-presets-btn")
                                     .ghost()
                                     .xsmall()
-                                    .label("Reset Built-ins")
+                                    .label("Restore built-ins")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_builtin_presets(window, cx);
                                     })),

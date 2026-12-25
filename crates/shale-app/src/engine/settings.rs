@@ -490,7 +490,7 @@ pub(super) async fn handle_import_prompt_templates(
             state.emit_prompt_templates_updated().await;
             state.notify(
                 NotificationLevel::Success,
-                "Prompt Library Imported",
+                "Prompts imported",
                 format!(
                     "Added {}, updated {}, skipped {} templates.",
                     report.added, report.updated, report.skipped
@@ -498,7 +498,7 @@ pub(super) async fn handle_import_prompt_templates(
             );
         }
         Ok(Err(err)) => {
-            state.notify(NotificationLevel::Error, "Prompt Import Failed", err);
+            state.notify(NotificationLevel::Error, "Prompt import failed", err);
         }
         Err(err) => tracing::error!(error = %err, "import prompt templates panicked"),
     }
@@ -630,7 +630,7 @@ impl EngineState {
             Ok(Err(err)) => {
                 self.notify(
                     NotificationLevel::Error,
-                    "Prompt Library Error",
+                    "Prompts error",
                     format!("Failed to load prompt templates: {err}"),
                 );
             }

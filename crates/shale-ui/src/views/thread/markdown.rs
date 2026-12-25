@@ -179,8 +179,8 @@ pub(crate) fn code_block_actions_with_pane(
                 .ghost()
                 .xsmall()
                 .icon(IconName::ExternalLink)
-                .label("Open in Pane")
-                .tooltip("Open in Artifact / Diff Side Pane")
+                .label("Open in pane")
+                .tooltip("Open in artifact / diff side pane")
                 .on_click(move |_, window, cx| {
                     let _ = workspace.update(cx, |this, cx| {
                         this.open_artifact_from_code_block(

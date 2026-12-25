@@ -23,7 +23,7 @@ The `.deb` and `.rpm` bring these in. With the AppImage or the archive, install 
 
 The Flatpak runs in a sandbox that cannot see your files or programs. Use another format if you need one of these.
 
-- **Exports:** choose the destination with **Browse…** in **Settings → Data → Export Active Thread**, then export. A typed path or the default folder would only exist inside the sandbox, so Shale refuses it. If the file exists, you can replace it or choose another name, but not keep both.
+- **Exports:** choose the destination with **Browse…** in **Settings → Data → Export current chat**, then export. A typed path or the default folder would only exist inside the sandbox, so Shale refuses it. If the file exists, you can replace it or choose another name, but not keep both.
 - **Artifacts:** **Save…** does not work. Use **Copy**.
 - **Usage CSV and database backup:** both are saved to the Downloads folder, so Shale refuses them.
 - **Imports and attachments:** choose files with **Browse…** or the file dialog. Typed paths, and the one-click import from Claude Desktop, Cursor, VS Code and Zed, cannot read your files.

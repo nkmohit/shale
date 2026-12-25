@@ -647,8 +647,8 @@ async fn load_title_source(
     let (Some(first_user), first_assistant) = extracted else {
         state.notify(
             NotificationLevel::Info,
-            "Nothing to Title",
-            "Send a message first before regenerating the conversation title.",
+            "Nothing to rename",
+            "Send a message first before regenerating the chat title.",
         );
         return None;
     };

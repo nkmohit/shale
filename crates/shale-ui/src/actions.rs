@@ -155,13 +155,13 @@ impl ShortcutSection {
 
     pub(crate) const fn title(self) -> &'static str {
         match self {
-            Self::Navigation => "Navigation & Search",
-            Self::Composer => "Composer & Streaming",
-            Self::ToolApproval => "Tool Approval",
-            Self::Conversation => "Conversation & Presets",
+            Self::Navigation => "Navigation & search",
+            Self::Composer => "Composer & streaming",
+            Self::ToolApproval => "Tool approval",
+            Self::Conversation => "Chat & presets",
             Self::Artifacts => "Artifacts",
-            Self::Appearance => "Appearance & Zoom",
-            Self::MacApp => "macOS App & Window",
+            Self::Appearance => "Appearance & zoom",
+            Self::MacApp => "macOS app & window",
         }
     }
 }
@@ -211,7 +211,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         section: ShortcutSection::Navigation,
         label: "Command Palette",
-        notes: "Searches actions, every Settings section, conversations, models, presets, and themes",
+        notes: "Searches actions, every Settings section, chats, models, presets, and themes",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<OpenCommandPalette>(&["cmd-k"], &["ctrl-k"])],
@@ -229,7 +229,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "New Chat",
+        label: "New chat",
         notes: "Creates a chat and focuses the composer",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -237,7 +237,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "New Workspace Window",
+        label: "New workspace window",
         notes: "Opens an independent window that shares the same engine",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -245,7 +245,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "4-Model Arena",
+        label: "4-model Arena",
         notes: "Switches between Chat and Arena. With Quick Ask open, opens its prompt in Arena",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -261,7 +261,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "Find in Chat",
+        label: "Find in chat",
         notes: "Opens the find bar when the chat has messages. Focuses the sidebar filter when the sidebar has focus or the chat is empty",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -269,7 +269,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "Search All Conversations",
+        label: "Search all chats",
         notes: "No shortcut. Open it from the sidebar search button or the Command Palette",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -277,15 +277,15 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "Toggle Sidebar",
-        notes: "Shows or collapses the conversation sidebar",
+        label: "Toggle sidebar",
+        notes: "Shows or collapses the chat sidebar",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<ToggleSidebar>(&["cmd-b"], &["ctrl-b"])],
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "Toggle Inspector",
+        label: "Toggle inspector",
         notes: "Shows or hides the Inspector (parameters, usage, MCP, branch map)",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -293,8 +293,8 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "Next / Previous Workspace Region",
-        notes: "Moves focus between the sidebar, thread, MCP request, composer, and Inspector",
+        label: "Next / previous workspace region",
+        notes: "Moves focus between the sidebar, chat messages, MCP request, composer, and Inspector",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[
@@ -304,7 +304,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "Keyboard Shortcuts",
+        label: "Keyboard shortcuts",
         notes: "Shows or hides the keyboard cheat sheet",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -312,15 +312,15 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
-        label: "Dismiss Overlay / Cancel Edit",
-        notes: "Closes the open overlay, menu, or find bar, or cancels a pending delete confirmation. Otherwise cancels Edit & Branch, then closes the artifact pane",
+        label: "Dismiss overlay / cancel edit",
+        notes: "Closes the open overlay, menu, or find bar, or cancels a pending delete confirmation. Otherwise cancels Edit & branch, then closes the artifact pane",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<DismissOverlay>(&["escape"], &["escape"])],
     },
     Shortcut {
         section: ShortcutSection::Composer,
-        label: "Send Prompt",
+        label: "Send prompt",
         notes: "Sends the chat or Arena prompt in either send-key mode. In Quick Ask, opens the exchange in a full chat",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -328,7 +328,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Composer,
-        label: "Stop Generation",
+        label: "Stop generation",
         notes: "Cancels the active chat, Arena, or Quick Ask stream, or a running branch compaction or title regeneration",
         contexts: WORKSPACE,
         // Stopping also denies a tool call that is waiting for approval.
@@ -337,7 +337,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Composer,
-        label: "Attach File",
+        label: "Attach file",
         notes: "Opens the file picker and attaches files to the message",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -345,7 +345,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Composer,
-        label: "Start or Stop Dictation",
+        label: "Start or stop dictation",
         notes: "Records into the draft and transcribes it. `Esc` discards. See [Voice](VOICE.md)",
         contexts: WORKSPACE,
         // It turns the microphone on.
@@ -354,7 +354,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Composer,
-        label: "Paste Raw Text",
+        label: "Paste raw text",
         notes: "Pastes into the focused composer without collapsing long text into a snippet attachment",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -362,7 +362,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Composer,
-        label: "System Prompt Editor",
+        label: "System prompt editor",
         notes: "Shows or hides the system prompt editor in the Inspector",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -373,7 +373,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Composer,
-        label: "Context Budget Breakdown",
+        label: "Context budget breakdown",
         notes: "Shows or hides token usage by system prompt, history, attachments, and draft",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -384,7 +384,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::ToolApproval,
-        label: "Approve Tool Call",
+        label: "Approve tool call",
         notes: "Approves the first pending MCP tool call. Active in Chat while an approval card is waiting, no overlay is open, the composer is empty, and focus is in the composer or outside text inputs",
         contexts: PENDING_APPROVAL,
         needs_explicit_choice: true,
@@ -392,7 +392,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::ToolApproval,
-        label: "Deny Tool Call",
+        label: "Deny tool call",
         notes: "Denies the first pending MCP tool call, under the same conditions",
         contexts: PENDING_APPROVAL,
         needs_explicit_choice: true,
@@ -403,7 +403,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Conversation,
-        label: "Edit & Branch",
+        label: "Edit & branch",
         notes: "Loads your latest message and its attachments into the composer to create a sibling branch. Press `Esc` to cancel. An unsent draft is set aside and comes back after you cancel or send",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -411,7 +411,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Conversation,
-        label: "Compact & Summarize Branch",
+        label: "Compact & summarize branch",
         notes: "Summarizes the active branch into a new continuation branch",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -422,8 +422,8 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Conversation,
-        label: "Regenerate Title",
-        notes: "Generates a new title for the conversation",
+        label: "Regenerate title",
+        notes: "Generates a new title for the chat",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<RegenerateConversationTitle>(
@@ -433,8 +433,8 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Conversation,
-        label: "Select Preset 1–9",
-        notes: "Applies the preset assigned to that slot. See [Assistant Presets](#assistant-presets)",
+        label: "Select preset 1–9",
+        notes: "Applies the preset assigned to that slot. See [Presets](#presets)",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[
@@ -451,7 +451,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Artifacts,
-        label: "Toggle Artifact Pane",
+        label: "Toggle artifact pane",
         notes: "Shows or hides the artifact pane. The other keys in this table work while it is open",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -462,7 +462,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Artifacts,
-        label: "Cycle Artifact View",
+        label: "Cycle artifact view",
         notes: "Steps through the available code, unified diff, split diff, and preview views",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -473,7 +473,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Artifacts,
-        label: "Previous / Next Artifact Version",
+        label: "Previous / next artifact version",
         notes: "Steps through the revisions of the artifact",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -484,7 +484,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Artifacts,
-        label: "Previous / Next Diff Hunk",
+        label: "Previous / next diff hunk",
         notes: "Steps through the changes in the selected revision",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -495,7 +495,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Artifacts,
-        label: "Copy Artifact",
+        label: "Copy artifact",
         notes: "Copies the selected revision to the clipboard",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -506,7 +506,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Appearance,
-        label: "Toggle Theme",
+        label: "Toggle theme",
         notes: "Switches between Shale Dark and Shale Light",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -514,7 +514,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Appearance,
-        label: "Performance Chip",
+        label: "Performance chip",
         notes: "Shows or hides live memory and frame rate in the title bar",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -522,7 +522,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Appearance,
-        label: "Zoom In",
+        label: "Zoom in",
         notes: "Increases the interface font size",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -530,7 +530,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Appearance,
-        label: "Zoom Out",
+        label: "Zoom out",
         notes: "Decreases the interface font size",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -538,7 +538,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Appearance,
-        label: "Reset Zoom",
+        label: "Reset zoom",
         notes: "Restores the default interface font size",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -563,7 +563,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::MacApp,
-        label: "Hide Others",
+        label: "Hide others",
         notes: "Hides all other apps",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -571,7 +571,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::MacApp,
-        label: "Show All Apps",
+        label: "Show all apps",
         notes: "Shows hidden apps again. In the Shale menu and the Command Palette",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -587,7 +587,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::MacApp,
-        label: "Minimize Window",
+        label: "Minimize window",
         notes: "Minimizes the active window to the Dock",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -595,7 +595,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::MacApp,
-        label: "Zoom Window",
+        label: "Zoom window",
         notes: "Switches the active window between its own size and the size of the screen. In the Window menu and the Command Palette",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -603,7 +603,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::MacApp,
-        label: "Bring All to Front",
+        label: "Bring all to front",
         notes: "Raises every Shale window. In the Window menu and the Command Palette",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -611,7 +611,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::MacApp,
-        label: "Shale Documentation",
+        label: "Shale documentation",
         notes: "Opens the documentation in the browser. In the Help menu and the Command Palette",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
@@ -758,9 +758,9 @@ fn action_label(action_name: &str) -> String {
     let name = action_name.rsplit("::").next().unwrap_or(action_name);
     match name {
         // Called something else in the rest of the interface.
-        "NewChat" => return "New Conversation".to_owned(),
-        "FocusSearch" => return "Find in Chat".to_owned(),
-        "EditAndBranch" => return "Edit & Branch".to_owned(),
+        "NewChat" => return "New chat".to_owned(),
+        "FocusSearch" => return "Find in chat".to_owned(),
+        "EditAndBranch" => return "Edit & branch".to_owned(),
         "ToggleArenaMode" => return "Multi-Model Arena".to_owned(),
         _ => {}
     }

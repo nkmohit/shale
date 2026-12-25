@@ -53,8 +53,8 @@ pub(crate) const fn settings_tab_icon(tab: SettingsTab) -> IconName {
 }
 
 /// Returns the width of the Settings navigation column at `100%` zoom.
-fn settings_nav_width(compact_nav: bool) -> f32 {
-    if compact_nav { 164.0 } else { 196.0 }
+fn settings_nav_width(_compact_nav: bool) -> f32 {
+    196.0
 }
 
 impl ShaleRootView {
@@ -108,7 +108,7 @@ impl ShaleRootView {
             .iter()
             .map(|tab| {
                 keyed_focus_handle(
-                    SharedString::from(format!("focus-settings-nav-{}", tab.label())),
+                    SharedString::from(format!("focus-settings-nav-{}", tab.nav_id_suffix())),
                     window,
                     cx,
                 )
@@ -119,7 +119,10 @@ impl ShaleRootView {
             let sibling_focus = nav_focus.clone();
             nav = nav.child(
                 div()
-                    .id(SharedString::from(format!("settings-nav-{}", tab.label())))
+                    .id(SharedString::from(format!(
+                        "settings-nav-{}",
+                        tab.nav_id_suffix()
+                    )))
                     .role(AccessRole::Tab)
                     .aria_selected(selected)
                     .test_support()

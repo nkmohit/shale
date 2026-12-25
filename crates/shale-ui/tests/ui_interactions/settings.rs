@@ -3500,14 +3500,16 @@ fn plain_language_copy_toasts_and_compact_zoom_bounds(cx: &mut TestAppContext) {
         let json_io = view.read(cx).prompt_json_io_input().clone();
         assert_eq!(
             json_io.read(cx).presentation().placeholder().as_ref(),
-            "Paste an exported prompt library (JSON)…"
+            "Paste exported prompts (JSON)…"
         );
         window.click("settings-prompt-import-merge-btn", cx);
         window.render_frame(cx);
         assert!(
-            view.read(cx).state().notifications.iter().any(|n| {
-                n.message == "Paste an exported prompt library (JSON) before importing."
-            })
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|n| { n.message == "Paste exported prompts (JSON) before importing." })
         );
 
         // Settings > MCP Servers: Local command / Remote URL labels, aria labels, and validation toasts.

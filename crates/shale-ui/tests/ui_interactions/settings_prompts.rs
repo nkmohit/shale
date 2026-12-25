@@ -756,20 +756,20 @@ fn issue_353_settings_prompts_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
         assert!(
             f32::from(export_btn.right()) <= f32::from(merge_btn.left()) + 0.5
                 || f32::from(export_btn.bottom()) <= f32::from(merge_btn.top()) + 0.5,
-            "{ctx_label}: Export JSON and Import (Merge) must not overlap"
+            "{ctx_label}: Export JSON and Import (merge) must not overlap"
         );
         assert!(
             f32::from(merge_btn.right()) <= f32::from(replace_btn.left()) + 0.5
                 || f32::from(merge_btn.bottom()) <= f32::from(replace_btn.top()) + 0.5,
-            "{ctx_label}: Import (Merge) and Import (Replace) must not overlap"
+            "{ctx_label}: Import (merge) and Import (replace) must not overlap"
         );
         assert_eq!(
             window.find("settings-prompt-import-merge-btn").label(),
-            Some("Import (Merge)")
+            Some("Import (merge)")
         );
         assert_eq!(
             window.find("settings-prompt-import-replace-btn").label(),
-            Some("Import (Replace)")
+            Some("Import (replace)")
         );
 
         // Every prompt list row action button

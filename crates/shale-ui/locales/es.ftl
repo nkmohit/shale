@@ -40,12 +40,12 @@ titlebar-open-settings = Abrir Ajustes
 ## Sidebar
 
 sidebar-collapsed = Barra lateral contraída
-sidebar-label = Barra lateral de conversaciones
-sidebar-list = Conversaciones
+sidebar-label = Barra lateral de chats
+sidebar-list = Chats
 sidebar-new-chat = Nuevo chat
 sidebar-search-all = Buscar en todos los chats
 sidebar-arena-mode = Modo Arena
-sidebar-filter = Filtrar conversaciones
+sidebar-filter = Filtrar chats
 sidebar-this-month = Este mes
 sidebar-spend = Gasto mensual: { $spent } / { $budget } ({ $percent }, { $status })
 sidebar-spend-ok = correcto
@@ -65,33 +65,33 @@ sidebar-rename-folder = Renombrar carpeta
 sidebar-rename-folder-confirm = Confirmar el nombre de la carpeta
 sidebar-rename-folder-index = Renombrar carpeta { $name }
 sidebar-delete-folder-index = Eliminar carpeta { $name }
-sidebar-rename-chat = Renombrar conversación
+sidebar-rename-chat = Renombrar chat
 sidebar-rename-chat-save = Guardar el nombre
 sidebar-rename-chat-cancel = Cancelar el cambio de nombre
-sidebar-thread-actions = Acciones del hilo { $name }
+sidebar-thread-actions = Acciones del chat { $name }
 sidebar-pin = Fijar
 sidebar-unpin = Desfijar
-sidebar-fork = Bifurcar
+sidebar-fork = Duplicar chat
 sidebar-open-window = Abrir en una ventana nueva
 sidebar-unfile = Sacar de la carpeta
-sidebar-empty = Aún no hay conversaciones
-sidebar-empty-hint = Empieza una con «Nuevo chat». Tus conversaciones aparecerán aquí.
-sidebar-no-matches = Ninguna conversación coincide con «{ $query }»
-sidebar-no-matches-hint = Este campo filtra por título. Para buscar en el texto de los mensajes, elige «Search conversations» en la paleta de comandos (Command Palette).
+sidebar-empty = Aún no hay chats
+sidebar-empty-hint = Empieza uno con «Nuevo chat». Tus chats aparecerán aquí.
+sidebar-no-matches = Ningún chat coincide con «{ $query }»
+sidebar-no-matches-hint = Este campo filtra por título. Para buscar en el texto de los mensajes, elige «Search chats» en la paleta de comandos (Command Palette).
 sidebar-clear-search = Borrar la búsqueda
 
 ## Input placeholders
 
 placeholder-search = Buscar
 placeholder-composer = Pregunta lo que quieras
-placeholder-arena-composer = Envía un mensaje a todas las columnas de Arena...
-placeholder-quick-ask = Pregunta a Shale...
-placeholder-palette = Escribe un comando, modelo, preajuste o tema...
-placeholder-model-filter = Filtrar modelos o proveedores...
-placeholder-global-search = Buscar en todas las conversaciones...
-placeholder-find = Buscar en la conversación...
-placeholder-folder-name = Nombre de la carpeta...
-placeholder-rename = Título nuevo...
+placeholder-arena-composer = Envía un mensaje a todas las columnas de Arena…
+placeholder-quick-ask = Pregunta a Shale…
+placeholder-palette = Escribe un comando, modelo, preajuste o tema…
+placeholder-model-filter = Filtrar modelos o proveedores…
+placeholder-global-search = Buscar en todos los chats…
+placeholder-find = Buscar en el chat…
+placeholder-folder-name = Nombre de la carpeta…
+placeholder-rename = Título nuevo…
 
 ## Empty state
 
@@ -123,7 +123,7 @@ settings-tab-mcp = Servidores MCP
 settings-tab-appearance = Apariencia
 settings-tab-presets = Preajustes
 settings-tab-prompts = Prompts
-settings-tab-keybindings = Atajos
+settings-tab-keybindings = Atajos de teclado
 settings-tab-usage = Uso y coste
 settings-tab-data = Datos
 
@@ -145,7 +145,7 @@ general-perf = Mostrar el rendimiento en la barra de título
 general-perf-desc = Muestra en directo el uso de memoria y los fotogramas por segundo.
 general-timestamps = Mostrar la hora de los mensajes
 general-timestamps-desc = Muestra la hora de envío junto al encabezado de cada mensaje.
-general-auto-title = Titular automáticamente las conversaciones nuevas
+general-auto-title = Titular automáticamente los chats nuevos
 general-auto-title-desc = Resume tu primer mensaje en un título corto para la barra lateral.
 general-auto-title-off = No
 general-auto-title-active = Modelo activo
@@ -162,7 +162,7 @@ general-updates = Actualizaciones
 general-updates-local = Aún no se han buscado actualizaciones
 general-updates-local-desc = Sin telemetría en segundo plano ni búsqueda automática de actualizaciones.
 general-updates-check = Buscar actualizaciones
-general-updates-checking = Consultando las versiones de GitHub (verificadas con SHA-256)...
+general-updates-checking = Consultando las versiones de GitHub (verificadas con SHA-256)…
 general-updates-current = Todo está al día (Shale v{ $version } · canal de versiones verificado con SHA-256).
 general-updates-found = Actualización disponible: Shale v{ $version } ({ $tag }).
 general-updates-failed = No se pudo buscar actualizaciones: { $message }

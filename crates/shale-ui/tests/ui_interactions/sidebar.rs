@@ -869,10 +869,10 @@ fn sidebar_search_without_matches_shows_empty_state_and_clear_restores_list(
             .expect("no-match state is labeled")
             .to_owned();
         assert!(
-            label.contains("No conversations match \u{201c}zzqx\u{201d}"),
+            label.contains("No chats match \u{201c}zzqx\u{201d}"),
             "{label}"
         );
-        assert!(label.contains("Search conversations"), "{label}");
+        assert!(label.contains("Search chats"), "{label}");
         assert!(window.try_find("sidebar-empty-state").is_none());
 
         // A very long query is clamped, so it cannot push the Clear action out of reach.
@@ -938,7 +938,7 @@ fn sidebar_shows_first_run_hint_only_after_an_empty_profile_has_loaded(cx: &mut 
             .label()
             .expect("first-run hint is labeled")
             .to_owned();
-        assert!(label.contains("No conversations yet"), "{label}");
+        assert!(label.contains("No chats yet"), "{label}");
         assert!(window.try_find("sidebar-clear-search").is_none());
 
         let conversation = Conversation::new("First chat");

@@ -439,7 +439,7 @@ impl ShaleRootView {
                                 )
                                 .child(
                                     Textarea::new(self.inspector_system_prompt_input())
-                                        .aria_label("Active thread system prompt"),
+                                        .aria_label("System prompt for this chat"),
                                 )
                                 .child(
                                     h_flex()
@@ -451,7 +451,7 @@ impl ShaleRootView {
                                             Button::new("inspector-system-prompt-reset")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("Reset to Preset")
+                                                .label("Reset to preset")
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.reset_system_prompt_to_preset(window, cx);
                                                 })),
@@ -460,7 +460,7 @@ impl ShaleRootView {
                                             Button::new("inspector-system-prompt-save-preset")
                                                 .outline()
                                                 .xsmall()
-                                                .label("Save as New Preset")
+                                                .label("Save as new preset")
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.save_system_prompt_as_new_preset(
                                                         window, cx,
@@ -988,9 +988,9 @@ impl ShaleRootView {
             .child(section_header(
                 "BRANCH MAP",
                 Some(if fork_count == 1 {
-                    "1 fork".into()
+                    "1 branch".into()
                 } else {
-                    format!("{fork_count} forks")
+                    format!("{fork_count} branches")
                 }),
             ));
 

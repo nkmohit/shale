@@ -1217,8 +1217,8 @@ pub(super) fn render_message_row(
                         .ghost()
                         .xsmall()
                         .icon(IconName::ExternalLink)
-                        .label("Fork")
-                        .tooltip("Fork new conversation from here")
+                        .label("Duplicate")
+                        .tooltip("Duplicate chat from here")
                         .on_click(move |_, _, cx| {
                             view_fork.update(cx, |this, _cx| {
                                 this.emit_command(AppCommand::ForkConversation {

@@ -1296,9 +1296,9 @@ fn repeating_the_key_that_opened_a_window_does_not_approve_the_call_there(cx: &m
             view.open_command_palette(window, cx);
             let input = view.palette_input().clone();
             input.update(cx, |input, cx| {
-                input.set_value("Open in New Window", window, cx);
+                input.set_value("Open in new window", window, cx);
             });
-            view.state_mut().command_palette_query = "Open in New Window".into();
+            view.state_mut().command_palette_query = "Open in new window".into();
         });
     })
     .unwrap();

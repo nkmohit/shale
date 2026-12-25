@@ -197,7 +197,7 @@ impl ShaleRootView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip("Close Artifact Pane (Esc)")
+                    .tooltip("Close artifact pane (Esc)")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_artifact_pane(cx);
                     })),

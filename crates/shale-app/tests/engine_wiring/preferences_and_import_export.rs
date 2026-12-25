@@ -2303,7 +2303,7 @@ async fn picked_exports_of_two_windows_never_replace_an_unseen_file_426() {
                             CoreEvent::Notification { title, message, .. } => {
                                 match title.as_str() {
                                     "Export Complete" => Some(Some(Answer::Written)),
-                                    "Export Already Running" => Some(None),
+                                    "Export already running" => Some(None),
                                     _ => panic!("{title}: {message}"),
                                 }
                             }

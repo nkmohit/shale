@@ -975,7 +975,7 @@ fn command_palette_never_duplicates_section_headers_or_leaks_provider_names(
     let mut state = demo_showcase_state();
 
     // Repro for duplicate SUGGESTED header on query "chat":
-    // SUGGESTED has tier-0 ("New chat") and tier-1 ("Search conversations" subtitle "...chats"),
+    // SUGGESTED has tier-0 ("New chat") and tier-1 ("Search chats" subtitle "...chats"),
     // while CONVERSATIONS has tier-0 ("New chat review").
     let chat_conv = Conversation::new("New chat review");
     state.conversations.insert(
@@ -1042,8 +1042,8 @@ fn command_palette_never_duplicates_section_headers_or_leaks_provider_names(
             "expected SUGGESTED header in {headers:?}"
         );
         assert!(
-            headers.iter().any(|h| h == "CONVERSATIONS"),
-            "expected CONVERSATIONS header in {headers:?}"
+            headers.iter().any(|h| h == "CHATS"),
+            "expected CHATS header in {headers:?}"
         );
         let unique: std::collections::HashSet<&str> = headers.iter().map(String::as_str).collect();
         assert_eq!(
@@ -1347,14 +1347,11 @@ fn command_palette_search_conversations_enter_focuses_global_search_without_crea
     })
     .unwrap();
 
-    // 2) Type "Search conversations" via keyboard and verify it is the selected row.
+    // 2) Type "Search chats" via keyboard and verify it is the selected row.
     cx.update_window(handle.into(), |_, window, cx| {
-        window.input("Search conversations", cx);
+        window.input("Search chats", cx);
         window.render_frame(cx);
-        assert_eq!(
-            window.find("palette-row-0").label(),
-            Some("Search conversations")
-        );
+        assert_eq!(window.find("palette-row-0").label(), Some("Search chats"));
     })
     .unwrap();
 
@@ -1374,7 +1371,7 @@ fn command_palette_search_conversations_enter_focuses_global_search_without_crea
         assert!(window.try_find("shale-global-search").is_some());
         assert!(
             root.state().pending_create_request_id.is_none(),
-            "running Search conversations must not start a new conversation"
+            "running Search chats must not start a new conversation"
         );
         assert_eq!(
             root.state().active_conversation_id(),
@@ -1406,7 +1403,7 @@ fn command_palette_search_conversations_enter_focuses_global_search_without_crea
             .count();
         assert_eq!(
             create_count, 0,
-            "expected zero CreateConversation commands after running Search conversations"
+            "expected zero CreateConversation commands after running Search chats"
         );
 
         // Immediately type "xyz" without clicking anywhere.
@@ -1456,18 +1453,18 @@ fn command_palette_enter_executes_selected_action_exactly_once_after_effect_flus
     let initial_active_conv_id = state.active_conversation_id();
     let (handle, view, commands) = mount_window(cx, state);
 
-    // 1) Running "Open 4-Model Arena" via Return must stay in Arena mode and not create a chat.
+    // 1) Running "Open 4-model Arena" via Return must stay in Arena mode and not create a chat.
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.press(&mod_shortcut("k"), cx);
     })
     .unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
-        window.input("Open 4-Model Arena", cx);
+        window.input("Open 4-model Arena", cx);
         window.render_frame(cx);
         assert_eq!(
             window.find("palette-row-0").label(),
-            Some("Open 4-Model Arena")
+            Some("Open 4-model Arena")
         );
     })
     .unwrap();
@@ -1591,7 +1588,7 @@ fn command_palette_runs_gpui_actions(cx: &mut TestAppContext) {
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        run_palette_command(&view, "Zoom In", window, cx);
+        run_palette_command(&view, "Zoom in", window, cx);
     })
     .unwrap();
     // The palette defers the action, so it runs once the window update above has finished.
@@ -1605,7 +1602,7 @@ fn command_palette_runs_gpui_actions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(view.read(cx).state().mode, AppMode::Settings);
-        run_palette_command(&view, "Export Conversation", window, cx);
+        run_palette_command(&view, "Export chat", window, cx);
         assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Data);
     })
     .unwrap();
@@ -1631,7 +1628,7 @@ fn command_palette_paste_raw_targets_the_composer(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("raw text".into()));
-        run_palette_command(&view, "Paste Raw Text", window, cx);
+        run_palette_command(&view, "Paste raw text", window, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1652,7 +1649,7 @@ fn command_palette_offers_approval_only_while_a_tool_call_is_pending(cx: &mut Te
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         // Return alone does nothing, because the only match is not preselected.
-        run_palette_command(&view, "Approve Tool Call", window, cx);
+        run_palette_command(&view, "Approve tool call", window, cx);
         assert!(view.read(cx).state().command_palette_open);
         assert!(view.read(cx).state().first_pending_tool_call_id().is_some());
         window.press("down", cx);
@@ -1672,7 +1669,7 @@ fn command_palette_offers_approval_only_while_a_tool_call_is_pending(cx: &mut Te
         window.press(&mod_shortcut("k"), cx);
         let palette_input = view.read(cx).palette_input().clone();
         palette_input.update(cx, |input, cx| {
-            input.set_value("Approve Tool Call", window, cx);
+            input.set_value("Approve tool call", window, cx);
         });
         window.render_frame(cx);
         assert!(window.try_find("palette-row-0").is_none());
@@ -1710,8 +1707,8 @@ fn command_palette_region_entries_continue_from_the_focused_region(cx: &mut Test
 
     // Three regions are visible, so every third step returns to the composer.
     for query in [
-        "Focus Previous Workspace Region",
-        "Focus Next Workspace Region",
+        "Focus previous workspace region",
+        "Focus next workspace region",
     ] {
         let visits: Vec<bool> = (0..6).map(|_| composer_focused_after(query, cx)).collect();
         assert_eq!(visits, [false, false, true, false, false, true], "{query}");
@@ -1788,7 +1785,7 @@ fn command_palette_return_never_decides_a_tool_call_by_itself(cx: &mut TestAppCo
         "generation",
         "stop",
         "quit",
-        "Stop Generation",
+        "Stop generation",
         "app",
         "call",
         "all",
@@ -1797,8 +1794,8 @@ fn command_palette_return_never_decides_a_tool_call_by_itself(cx: &mut TestAppCo
         "approve",
         "deny",
         "tool call",
-        "Approve Tool Call",
-        "Deny Tool Call",
+        "Approve tool call",
+        "Deny tool call",
     ] {
         let mut state = pending_approval_state(json!({ "cmd": "ls" }));
         state
@@ -1839,7 +1836,7 @@ fn command_palette_approval_choice_ends_with_its_tool_call(cx: &mut TestAppConte
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        search_palette(&view, "Approve Tool Call", window, cx);
+        search_palette(&view, "Approve tool call", window, cx);
         assert_eq!(
             window.find("palette-row-0").description(),
             Some("Approve run_command from shell")
@@ -1873,7 +1870,7 @@ fn command_palette_approval_choice_ends_with_its_tool_call(cx: &mut TestAppConte
 
     // Opening the palette again offers the second call and names it.
     cx.update_window(handle.into(), |_, window, cx| {
-        search_palette(&view, "Approve Tool Call", window, cx);
+        search_palette(&view, "Approve tool call", window, cx);
         assert_eq!(
             window.find("palette-row-0").description(),
             Some("Approve remove_files from disk")
@@ -1907,7 +1904,7 @@ fn command_palette_typing_clears_a_choice_to_approve(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert_eq!(
             window.find("palette-row-0").label(),
-            Some("Approve Tool Call")
+            Some("Approve tool call")
         );
         window.press("down", cx);
         window.input("l", cx);
@@ -1917,7 +1914,7 @@ fn command_palette_typing_clears_a_choice_to_approve(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert_eq!(
             window.find("palette-row-0").label(),
-            Some("Approve Tool Call")
+            Some("Approve tool call")
         );
         window.press("enter", cx);
         assert!(view.read(cx).state().command_palette_open);
@@ -1967,8 +1964,8 @@ fn command_palette_does_not_offer_a_call_that_arrives_while_it_is_open(cx: &mut 
         });
         window.render_frame(cx);
         assert!(view.read(cx).state().first_pending_tool_call_id().is_some());
-        assert_eq!(palette_row_of("Approve Tool Call", window), None);
-        assert_eq!(palette_row_of("Deny Tool Call", window), None);
+        assert_eq!(palette_row_of("Approve tool call", window), None);
+        assert_eq!(palette_row_of("Deny tool call", window), None);
         window.press("enter", cx);
     })
     .unwrap();
@@ -1994,8 +1991,8 @@ fn command_palette_selection_survives_a_decided_tool_call(cx: &mut TestAppContex
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         search_palette(&view, "oo", window, cx);
-        assert!(palette_row_of("Approve Tool Call", window).is_some());
-        let row_before = palette_row_of("Zoom Out", window).unwrap();
+        assert!(palette_row_of("Approve tool call", window).is_some());
+        let row_before = palette_row_of("Zoom out", window).unwrap();
         for _ in 0..20 {
             window.press("down", cx);
             if view.read(cx).state().command_palette_selected == row_before {
@@ -2005,7 +2002,7 @@ fn command_palette_selection_survives_a_decided_tool_call(cx: &mut TestAppContex
         assert_eq!(
             view.read(cx).state().command_palette_selected,
             row_before,
-            "the arrow keys must reach Zoom Out"
+            "the arrow keys must reach Zoom out"
         );
 
         // Another window decides the call, which removes the rows above the selected one.
@@ -2021,9 +2018,9 @@ fn command_palette_selection_survives_a_decided_tool_call(cx: &mut TestAppContex
             );
         });
         window.render_frame(cx);
-        assert_eq!(palette_row_of("Approve Tool Call", window), None);
+        assert_eq!(palette_row_of("Approve tool call", window), None);
         assert_ne!(
-            palette_row_of("Zoom Out", window),
+            palette_row_of("Zoom out", window),
             Some(row_before),
             "the list must have shifted"
         );
@@ -2078,8 +2075,8 @@ fn command_palette_keeps_the_selected_row_in_view(cx: &mut TestAppContext) {
         let first = window.find("palette-row-0").bounds();
         assert!(first.bottom() < list.top(), "the list must overflow");
 
-        // Going up passes "Approve Tool Call", and every row on the way must be visible.
-        let approve_row = palette_row_of("Approve Tool Call", window).unwrap();
+        // Going up passes "Approve tool call", and every row on the way must be visible.
+        let approve_row = palette_row_of("Approve tool call", window).unwrap();
         let mut visited = Vec::new();
         for _ in 0..row_count {
             window.press("up", cx);
@@ -2138,8 +2135,8 @@ fn holding_enter_on_edit_and_branch_does_not_send_the_old_message(cx: &mut TestA
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            search_palette(&view, "Edit & Branch", window, cx);
-            assert_eq!(window.find("palette-row-0").label(), Some("Edit & Branch"));
+            search_palette(&view, "Edit & branch", window, cx);
+            assert_eq!(window.find("palette-row-0").label(), Some("Edit & branch"));
         })
         .unwrap();
         key_down(false, cx);
@@ -2216,7 +2213,7 @@ fn palette_offers(
 #[gpui_kit::test]
 fn command_palette_hides_entries_that_would_do_nothing(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
-    assert!(!palette_offers(handle, &view, "Stop Generation", cx));
+    assert!(!palette_offers(handle, &view, "Stop generation", cx));
 
     // The demo conversation is streaming, but Settings has nothing to stop.
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
@@ -2226,13 +2223,13 @@ fn command_palette_hides_entries_that_would_do_nothing(cx: &mut TestAppContext) 
         })
         .unwrap();
         for query in [
-            "Stop Generation",
-            "Toggle Inspector",
-            "Toggle Context Budget Breakdown",
-            "Toggle Artifact Pane",
-            "Attach File",
-            "Focus Next Workspace Region",
-            "Focus Previous Workspace Region",
+            "Stop generation",
+            "Toggle inspector",
+            "Toggle context budget breakdown",
+            "Toggle artifact pane",
+            "Attach file",
+            "Focus next workspace region",
+            "Focus previous workspace region",
         ] {
             assert_eq!(
                 palette_offers(handle, &view, query, cx),
@@ -2247,11 +2244,11 @@ fn command_palette_hides_entries_that_would_do_nothing(cx: &mut TestAppContext) 
     })
     .unwrap();
     for query in [
-        "Toggle Inspector",
-        "Toggle Artifact Pane",
-        "Attach File",
-        "Focus Next Workspace Region",
-        "Focus Previous Workspace Region",
+        "Toggle inspector",
+        "Toggle artifact pane",
+        "Attach file",
+        "Focus next workspace region",
+        "Focus previous workspace region",
     ] {
         assert!(
             !palette_offers(handle, &view, query, cx),
@@ -2274,7 +2271,7 @@ fn command_palette_offers_stop_while_a_tool_call_is_pending(cx: &mut TestAppCont
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         // Return alone does nothing, because stopping would deny the pending call.
-        run_palette_command(&view, "Stop Generation", window, cx);
+        run_palette_command(&view, "Stop generation", window, cx);
         assert!(view.read(cx).state().command_palette_open);
         window.press("down", cx);
         window.press("enter", cx);
@@ -2406,7 +2403,7 @@ fn closing_an_overlay_returns_focus_to_the_control_that_opened_it(cx: &mut TestA
         window.press(&mod_shortcut("k"), cx);
         let palette = view.read(cx).palette_input().clone();
         palette.update(cx, |input, cx| {
-            input.set_value("Search conversations", window, cx);
+            input.set_value("Search chats", window, cx);
         });
         window.press("enter", cx);
         assert!(view.read(cx).state().global_search_open);
@@ -2938,7 +2935,7 @@ fn command_palette_shows_model_and_provider_changes_while_open(cx: &mut TestAppC
     .expect("update window");
 }
 
-/// Two calls in one reply, where the palette's "Approve Tool Call" answers the first one.
+/// Two calls in one reply, where the palette's "Approve tool call" answers the first one.
 fn state_with_two_pending_calls() -> shale_ui::ShaleUiState {
     let mut state = pending_approval_state(json!({ "cmd": "ls" }));
     let (_, message_id, _) = state.first_pending_tool_call().unwrap();
@@ -2979,7 +2976,7 @@ fn holding_the_key_that_ran_the_approve_entry_leaves_the_next_call_alone(cx: &mu
         let (handle, view, commands) = mount_window(cx, state_with_two_pending_calls());
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            search_palette(&view, "Approve Tool Call", window, cx);
+            search_palette(&view, "Approve tool call", window, cx);
             window.press("down", cx);
         })
         .unwrap();
@@ -3016,7 +3013,7 @@ fn holding_the_key_that_ran_the_approve_entry_leaves_the_next_call_alone(cx: &mu
 
 #[gpui_kit::test]
 fn command_palette_answers_a_call_while_the_composer_holds_a_draft(cx: &mut TestAppContext) {
-    for (query, approves) in [("Approve Tool Call", true), ("Deny Tool Call", false)] {
+    for (query, approves) in [("Approve tool call", true), ("Deny tool call", false)] {
         let (handle, view, commands) =
             mount_window(cx, pending_approval_state(json!({ "cmd": "ls" })));
         let composer = view.read_with(cx, |view, _| view.composer_input().clone());
@@ -3073,7 +3070,7 @@ fn command_palette_enter_brings_a_hidden_approve_row_back_before_it_runs(cx: &mu
     let approve_row_visible = |cx: &mut TestAppContext| {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            let row = palette_row_of("Approve Tool Call", window).unwrap();
+            let row = palette_row_of("Approve tool call", window).unwrap();
             let row = window
                 .find(gpui_kit::SharedString::from(format!("palette-row-{row}")))
                 .bounds();
@@ -3086,7 +3083,7 @@ fn command_palette_enter_brings_a_hidden_approve_row_back_before_it_runs(cx: &mu
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         search_palette(&view, "a", window, cx);
-        let approve_row = palette_row_of("Approve Tool Call", window).unwrap();
+        let approve_row = palette_row_of("Approve tool call", window).unwrap();
         for _ in 0..200 {
             if view.read(cx).state().command_palette_selected == approve_row {
                 break;

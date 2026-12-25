@@ -184,6 +184,22 @@ impl SettingsTab {
         match self {
             Self::General => "General",
             Self::Providers => "Providers",
+            Self::Mcp => "MCP servers",
+            Self::Appearance => "Appearance",
+            Self::Presets => "Presets",
+            Self::Prompts => "Prompts",
+            Self::Keybindings => "Keyboard shortcuts",
+            Self::UsageCost => "Usage & cost",
+            Self::Data => "Data",
+        }
+    }
+
+    /// Stable suffix used for `settings-nav-*` element and focus identifiers.
+    #[must_use]
+    pub const fn nav_id_suffix(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Providers => "Providers",
             Self::Mcp => "MCP Servers",
             Self::Appearance => "Appearance",
             Self::Presets => "Presets",

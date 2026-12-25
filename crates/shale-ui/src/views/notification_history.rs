@@ -231,7 +231,7 @@ impl ShaleRootView {
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
-                                            .child("Recent Notifications"),
+                                            .child("Recent notifications"),
                                     ),
                             )
                             .child(kbd_chip("Esc", cx)),

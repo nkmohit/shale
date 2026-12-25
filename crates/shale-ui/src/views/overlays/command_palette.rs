@@ -580,11 +580,11 @@ impl ShaleRootView {
                 self.set_reduced_motion(next, cx);
                 self.state.push_notification(
                     shale_core::NotificationLevel::Info,
-                    "Reduced Motion",
+                    "Reduced motion",
                     if next {
-                        "Reduced Motion enabled"
+                        "Reduced motion enabled"
                     } else {
-                        "Reduced Motion disabled"
+                        "Reduced motion disabled"
                     },
                 );
             }
@@ -596,7 +596,7 @@ impl ShaleRootView {
                 self.set_send_mode(next, cx);
                 self.state.push_notification(
                     shale_core::NotificationLevel::Info,
-                    "Send Shortcut",
+                    "Send shortcut",
                     match next {
                         SendMode::EnterSends => "Enter sends · Shift+Enter newline",
                         SendMode::ModEnterSends => "Cmd/Ctrl+Enter sends · Enter newline",

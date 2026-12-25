@@ -127,7 +127,7 @@ impl ShaleRootView {
         self.state.push_notification(
             NotificationLevel::Success,
             "Prompt template saved",
-            format!("Saved {saved_cmd} to prompt library."),
+            format!("Saved {saved_cmd} to prompts."),
         );
         cx.notify();
     }
@@ -145,7 +145,7 @@ impl ShaleRootView {
                 }
                 self.state.push_notification(
                     NotificationLevel::Success,
-                    "Prompt library exported",
+                    "Prompts exported",
                     "Versioned JSON copied to clipboard and shown below.",
                 );
             }
@@ -180,14 +180,14 @@ impl ShaleRootView {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "Import JSON required",
-                "Paste an exported prompt library (JSON) before importing.",
+                "Paste exported prompts (JSON) before importing.",
             );
             cx.notify();
             return;
         }
         match self.state.prompt_library.import_json(&raw, mode) {
             Ok(_report) => {
-                // Engine emits the authoritative "Prompt Library Imported" toast after SQLite persistence.
+                // Engine emits the authoritative "Prompts imported" toast after SQLite persistence.
                 self.emit_command(AppCommand::ImportPromptTemplates { json: raw, mode });
                 json_io.update(cx, |s, cx| s.set_value("", window, cx));
             }

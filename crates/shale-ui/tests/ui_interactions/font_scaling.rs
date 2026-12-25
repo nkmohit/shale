@@ -152,7 +152,7 @@ fn zoom_scales_settings_navigation_and_keeps_every_tab_reachable(cx: &mut TestAp
             window
                 .find(gpui_kit::SharedString::from(format!(
                     "settings-nav-{}",
-                    tab.label()
+                    tab.nav_id_suffix()
                 )))
                 .bounds()
         };
@@ -307,7 +307,7 @@ fn zoom_keeps_chat_text_and_buttons_inside_a_column_narrowed_by_a_side_pane(
                 // Every surface that was cut off before must be part of the check.
                 for id in [
                     "context-budget-popover",
-                    "context-budget-value-Conversation history",
+                    "context-budget-value-Chat history",
                     "popover-compact-branch-btn",
                     "shale-in-chat-find",
                     "in-chat-find-counter",

@@ -85,7 +85,7 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
-                                            .child("Local Runtime Auto-Discovery"),
+                                            .child("Local runtime auto-discovery"),
                                     ),
                             )
                             .child(
@@ -103,7 +103,7 @@ impl ShaleRootView {
                             .small()
                             .icon(IconName::RefreshCw)
                             .label(if scanning {
-                                "Scanning localhost..."
+                                "Scanning localhost…"
                             } else {
                                 "Discover local models"
                             })

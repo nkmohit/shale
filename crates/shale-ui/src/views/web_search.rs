@@ -273,7 +273,7 @@ impl ShaleRootView {
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.foreground)
-                                    .child("Web Search"),
+                                    .child("Web search"),
                             )
                             .child(
                                 div()

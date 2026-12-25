@@ -35,7 +35,7 @@ use super::secret_upgrade::SessionOnly;
 use super::*;
 
 /// Why the Flatpak refuses a destination that the user did not choose in a file dialog.
-const SANDBOX_NEEDS_DIALOG: &str = "the Flatpak version of Shale can only save where you choose in a file dialog. Click Browse… in Settings → Data → Export Active Thread, then export again";
+const SANDBOX_NEEDS_DIALOG: &str = "the Flatpak version of Shale can only save where you choose in a file dialog. Click Browse… in Settings → Data → Export current chat, then export again";
 
 pub(super) fn sandbox_refusal(reason: &str) -> shale_store::StoreError {
     shale_store::StoreError::Io(std::io::Error::new(
@@ -129,8 +129,8 @@ pub(super) fn dispatch_export_conversation(
         if !state.shutdown.is_cancelled() {
             state.notify(
                 NotificationLevel::Warning,
-                "Export Already Running",
-                "This thread is still being exported, so the new export was not started. Try again when it is done.".to_owned(),
+                "Export already running",
+                "This chat is still being exported, so the new export was not started. Try again when it is done.".to_owned(),
             );
         }
     }

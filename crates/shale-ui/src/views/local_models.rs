@@ -140,7 +140,7 @@ impl ShaleRootView {
                 ),
             (None, None) => section.child(notice(
                 format!("local-models-loading-{id_slug}"),
-                "Asking the server...".to_owned(),
+                "Asking the server…".to_owned(),
                 p.muted_foreground,
             )),
         };

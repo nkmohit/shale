@@ -142,7 +142,7 @@ impl ShaleRootView {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
-                    .child("Database Backup"),
+                    .child("Database backup"),
             )
             .child(note(
                 "Writes one file with all chats, settings and indexed documents into Downloads. The file is not encrypted: anyone who can open it can read your chats. API keys are not in it."
@@ -156,7 +156,7 @@ impl ShaleRootView {
                         Button::new("database-backup-btn")
                             .outline()
                             .small()
-                            .label("Back Up Database")
+                            .label("Back up database")
                             .on_click(cx.listener(|this, event: &ClickEvent, _, _| {
                                 // The second click of a double click would write a second file.
                                 if event.click_count() <= 1 {
@@ -168,7 +168,7 @@ impl ShaleRootView {
                         Button::new("database-restore-btn")
                             .outline()
                             .small()
-                            .label("Restore Backup…")
+                            .label("Restore backup…")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.prompt_database_restore(cx);
                             })),
@@ -188,7 +188,7 @@ impl ShaleRootView {
                             Button::new("database-restore-confirm-btn")
                                 .danger()
                                 .small()
-                                .label("Restore at Next Start")
+                                .label("Restore at next start")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(source_path) =
                                         this.state.database_restore_candidate.take()
@@ -223,7 +223,7 @@ impl ShaleRootView {
                         Button::new("database-restore-cancel-btn")
                             .outline()
                             .small()
-                            .label("Cancel Restore")
+                            .label("Cancel restore")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.emit_command(AppCommand::CancelDatabaseRestore);
                             })),

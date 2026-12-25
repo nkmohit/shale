@@ -432,8 +432,8 @@ impl ShaleRootView {
         let Some(tree) = &self.state.active_tree else {
             self.state.push_notification(
                 NotificationLevel::Info,
-                "Nothing to Compact",
-                "Open a conversation with messages before compacting.",
+                "Nothing to compact",
+                "Open a chat with messages before compacting.",
             );
             cx.notify();
             return;
@@ -441,7 +441,7 @@ impl ShaleRootView {
         let Some(pivot_message_id) = tree.conversation().active_leaf else {
             self.state.push_notification(
                 NotificationLevel::Info,
-                "Nothing to Compact",
+                "Nothing to compact",
                 "The active branch has no messages to summarize.",
             );
             cx.notify();
@@ -455,9 +455,9 @@ impl ShaleRootView {
         if self.state.compaction_in_progress {
             self.state.push_notification(
                 NotificationLevel::Info,
-                "Compaction In Progress",
+                "Compaction in progress",
                 format!(
-                    "This conversation is already being compacted. Press {} to stop.",
+                    "This chat is already being compacted. Press {} to stop.",
                     platform_shortcut("⌘.", "Ctrl+.")
                 ),
             );
@@ -467,7 +467,7 @@ impl ShaleRootView {
         if self.state.is_streaming() {
             self.state.push_notification(
                 NotificationLevel::Info,
-                "Reply In Progress",
+                "Reply in progress",
                 "Wait for the reply to finish or stop it, then compact.",
             );
             cx.notify();
@@ -497,8 +497,8 @@ impl ShaleRootView {
         let Some(tree) = &self.state.active_tree else {
             self.state.push_notification(
                 NotificationLevel::Info,
-                "Nothing to Title",
-                "Open a conversation before regenerating its title.",
+                "Nothing to rename",
+                "Open a chat before regenerating its title.",
             );
             cx.notify();
             return;

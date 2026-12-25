@@ -49,7 +49,7 @@ impl ShaleRootView {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
-                    .child("Multi-Device Sync"),
+                    .child("Multi-device sync"),
             );
 
         let Some(folder) = status.folder_path.clone() else {
@@ -87,7 +87,7 @@ impl ShaleRootView {
         };
 
         let state_text = if status.in_progress {
-            "Syncing...".to_owned()
+            "Syncing…".to_owned()
         } else {
             match status.last_synced_at {
                 Some(at) => format!("Last synced {}", at.format("%Y-%m-%d %H:%M UTC")),

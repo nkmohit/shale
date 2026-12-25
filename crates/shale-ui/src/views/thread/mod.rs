@@ -202,7 +202,7 @@ impl ShaleRootView {
             .id("shale-thread-pane")
             .role(AccessRole::Region)
             .test_support()
-            .aria_label("Chat thread")
+            .aria_label("Chat messages")
             .track_focus(&self.thread_focus)
             .shale_focus_ring_shadow_only(p)
             .flex_1()

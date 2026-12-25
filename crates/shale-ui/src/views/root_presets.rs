@@ -370,7 +370,7 @@ impl ShaleRootView {
             id: preset_id,
             name: name.clone(),
             description: if desc.is_empty() {
-                "Custom assistant persona".into()
+                "Custom preset".into()
             } else {
                 desc
             },
@@ -486,7 +486,7 @@ impl ShaleRootView {
             .state
             .nameable_preset()
             .map(|p| format!("{} (Custom)", p.name))
-            .unwrap_or_else(|| "Custom System Preset".into());
+            .unwrap_or_else(|| "Custom preset".into());
         let preset = AssistantPreset {
             id: PresetId::new(),
             name: base_name.clone(),

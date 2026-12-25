@@ -74,8 +74,8 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
 
     // Core UI workflows must be documented in MIGRATION.md and KNOWLEDGE.md.
     for needle in [
-        "Universal Chat Import (8 Formats)",
-        "Import External IDE / App Config",
+        "Universal chat import (8 formats)",
+        "Import external IDE / app config",
         "Local knowledge",
     ] {
         assert!(

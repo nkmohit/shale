@@ -233,12 +233,12 @@ impl ShaleRootView {
             .child(
                 div()
                     .id("arena-leaderboard-title")
-                    .a11y_static_text("Model Leaderboard")
+                    .a11y_static_text("Model leaderboard")
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.foreground)
                     .whitespace_nowrap()
-                    .child("Model Leaderboard"),
+                    .child("Model leaderboard"),
             )
             .child(
                 div()

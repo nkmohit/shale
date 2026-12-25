@@ -135,7 +135,7 @@ impl ShaleRootView {
                     this.state.push_notification(
                         NotificationLevel::Info,
                         "Export destination not used",
-                        "The active thread changed while the save dialog was open. Browse again to export this thread.",
+                        "The active chat changed while the save dialog was open. Browse again to export this chat.",
                     );
                     cx.notify();
                     return;

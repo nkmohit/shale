@@ -89,7 +89,7 @@ impl ShaleRootView {
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.foreground)
-                    .child("Share as a Web Page"),
+                    .child("Share as a web page"),
             )
             .child(note(
                 "Writes one HTML file that opens in any browser without a network. It always includes your messages and the replies, the time of each message, and the error text of replies that failed. Choose what else goes in:"
@@ -145,7 +145,7 @@ impl ShaleRootView {
                         Button::new("html-export-count-btn")
                             .ghost()
                             .small()
-                            .label("Count Private Details")
+                            .label("Count private details")
                             .disabled(active_id.is_none() || !options.redact)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.count_html_export_redactions(active_id);
@@ -157,7 +157,7 @@ impl ShaleRootView {
                             Button::new("html-export-copy-path-btn")
                                 .ghost()
                                 .small()
-                                .label("Copy File Path")
+                                .label("Copy file path")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                                     this.state.push_notification(

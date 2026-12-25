@@ -147,20 +147,20 @@ fn in_app_reference_lists_every_bound_shortcut() {
     }
 
     let composer = shortcut_reference_rows(ShortcutSection::Composer, &state);
-    assert_eq!(composer[0].0, "Send Prompt");
-    assert_eq!(composer[1].0, "Insert Newline");
+    assert_eq!(composer[0].0, "Send prompt");
+    assert_eq!(composer[1].0, "Insert newline");
 }
 
 #[test]
 fn rank_and_group_never_splits_group_headers() {
     // Reproduces the exact "chat" query scenario where SUGGESTED has tier-0 & tier-1
-    // and CONVERSATIONS has tier-0.
+    // and CHATS has tier-0.
     let matched = vec![
         (0, dummy_entry("SUGGESTED", "New chat")),
-        (1, dummy_entry("SUGGESTED", "Search conversations")),
-        (0, dummy_entry("CONVERSATIONS", "Rust chat notes")),
+        (1, dummy_entry("SUGGESTED", "Search chats")),
+        (0, dummy_entry("CHATS", "Rust chat notes")),
         (3, dummy_entry("MODELS", "Claude Haiku")),
-        (2, dummy_entry("SUGGESTED", "Open 4-Model Arena")),
+        (2, dummy_entry("SUGGESTED", "Open 4-model Arena")),
     ];
 
     let ranked = rank_and_group_palette_matches(matched, false, 20);
@@ -179,9 +179,9 @@ fn rank_and_group_never_splits_group_headers() {
     assert_eq!(ranked[0].group, "SUGGESTED");
     assert_eq!(ranked[0].label, "New chat");
     assert_eq!(ranked[1].group, "SUGGESTED");
-    assert_eq!(ranked[1].label, "Search conversations");
+    assert_eq!(ranked[1].label, "Search chats");
     assert_eq!(ranked[2].group, "SUGGESTED");
-    assert_eq!(ranked[3].group, "CONVERSATIONS");
+    assert_eq!(ranked[3].group, "CHATS");
     assert_eq!(ranked[4].group, "MODELS");
 }
 
@@ -189,12 +189,12 @@ fn rank_and_group_never_splits_group_headers() {
 fn entries_that_need_a_choice_do_not_lift_their_group() {
     let approve = PaletteEntry {
         needs_explicit_choice: true,
-        ..dummy_entry("ACTIONS", "Approve Tool Call")
+        ..dummy_entry("ACTIONS", "Approve tool call")
     };
     let matched = vec![
         (0, approve),
         (3, dummy_entry("ACTIONS", "Toggle Control")),
-        (0, dummy_entry("CONVERSATIONS", "Tool comparison")),
+        (0, dummy_entry("CHATS", "Tool comparison")),
     ];
     let labels: Vec<String> = rank_and_group_palette_matches(matched, false, 20)
         .into_iter()
@@ -203,7 +203,7 @@ fn entries_that_need_a_choice_do_not_lift_their_group() {
     // The weak ACTIONS match must not outrank the chat only because "Approve" matches well.
     assert_eq!(
         labels,
-        ["Tool comparison", "Approve Tool Call", "Toggle Control"]
+        ["Tool comparison", "Approve tool call", "Toggle Control"]
     );
 }
 

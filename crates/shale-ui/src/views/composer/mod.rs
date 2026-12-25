@@ -1749,7 +1749,7 @@ impl ShaleRootView {
                     )
                 };
                 let limit_hint = format!(
-                    "This conversation has more images than Shale sends in one request to {}.",
+                    "This chat has more images than Shale sends in one request to {}.",
                     self.state.active_provider.display_name()
                 );
                 chip_row = chip_row.child(
@@ -3040,7 +3040,7 @@ impl ShaleRootView {
                             format!("{} tok", format_number(b.system_tokens as u64)),
                         ))
                         .child(row(
-                            "Conversation history",
+                            "Chat history",
                             format!("{} tok", format_number(b.history_tokens as u64)),
                         ))
                         .child(row(

@@ -37,6 +37,24 @@ crates/
 - Translated text in `crates/shale-ui/src/views/` comes from the Fluent catalogs in `crates/shale-ui/locales/`: `self.state.language.t("key")`, or `t_with` for placeholders. Other text is a plain English literal, and new text may start as one.
 - A key needs an entry in every catalog, with the same placeholders. `cargo test -p shale-ui --lib i18n` checks this, and rejects unknown and unused keys. Keep a text about money, privacy, deleting, or permissions in English unless its translation is complete and unambiguous. See [`docs/LOCALIZATION.md`](docs/LOCALIZATION.md).
 
+## UI Terminology & Casing
+
+Use one canonical term per concept in user-facing strings (internal types such as `Conversation` and element IDs such as `sidebar-thread-*` stay unchanged):
+
+| Term | Meaning | Avoid in UI strings |
+| --- | --- | --- |
+| **chat** | A conversation listed in the sidebar | "conversation", "thread" |
+| **branch** | An alternate message path inside one chat (edit & branch, regenerate) | "fork" (for in-chat branches) |
+| **duplicate chat** | Copying a chat (or part of it) into a separate sidebar chat | "fork" (except the `/fork` command name) |
+| **preset** | Saved system prompt, model, and settings bound to `⌘1–9` / `Ctrl+1–9` | "persona", "provider preset" |
+| **prompt** | A reusable template invoked with `/` in the composer | "prompt library" (use "Prompts") |
+| **provider** | A model service or local runtime in **Settings → Providers** | — |
+| **tool server** | An MCP server configured in **Settings → MCP servers** | — |
+
+- **Capitalization:** Use sentence case for buttons, headings, tabs, menu items, toggles, status badges, tooltips, and toast titles (keep proper nouns and acronyms such as `Shale`, `Arena`, `Quick Ask`, `Command Palette`, `Settings`, `MCP`, `JSON`, `Markdown`, and `Zed`).
+- **Ellipsis:** Use the Unicode ellipsis character `…` (U+2026), not three ASCII dots `...`.
+- **Settings navigation:** Every Settings nav label matches its page heading (`General`, `Providers`, `MCP servers`, `Appearance`, `Presets`, `Prompts`, `Keyboard shortcuts`, `Usage & cost`, `Data`).
+
 ## Error Handling
 
 - Library crates (`shale-core`, `shale-net`, `shale-store`, `shale-providers`, `shale-mcp`) expose typed errors built with `thiserror`.

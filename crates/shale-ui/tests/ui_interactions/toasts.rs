@@ -887,7 +887,7 @@ fn recent_notifications_open_from_the_palette_and_list_expired_errors(cx: &mut T
 
         window.press(&mod_shortcut("k"), cx);
         let palette_input = view.read(cx).palette_input().clone();
-        palette_input.update(cx, |s, cx| s.set_value("Recent Notifications", window, cx));
+        palette_input.update(cx, |s, cx| s.set_value("Recent notifications", window, cx));
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
