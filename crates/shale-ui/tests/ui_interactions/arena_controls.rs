@@ -827,3 +827,248 @@ fn arena_history_stops_loading_when_the_list_fails(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+fn sample_leaderboard() -> shale_core::ArenaLeaderboard {
+    shale_core::ArenaLeaderboard {
+        total_voted_sessions: 12,
+        unvoted_sessions: 3,
+        skipped_sessions: 1,
+        standings: vec![
+            shale_core::ArenaModelStanding {
+                provider_kind: ProviderKind::Anthropic,
+                model_id: "claude-sonnet-4-20250514".into(),
+                wins: 7,
+                losses: 2,
+                matchups: 9,
+                win_rate: 7.0 / 9.0,
+                elo: 1548.4,
+                avg_ttft_ms: Some(412.0),
+                avg_tokens_per_sec: Some(64.2),
+                avg_cost_usd: Some(0.0124),
+            },
+            shale_core::ArenaModelStanding {
+                provider_kind: ProviderKind::OpenAi,
+                model_id: "gpt-4.1".into(),
+                wins: 4,
+                losses: 5,
+                matchups: 9,
+                win_rate: 4.0 / 9.0,
+                elo: 1492.1,
+                avg_ttft_ms: Some(1250.0),
+                avg_tokens_per_sec: Some(72.0),
+                avg_cost_usd: Some(0.0085),
+            },
+            shale_core::ArenaModelStanding {
+                provider_kind: ProviderKind::Ollama,
+                model_id: "llama3.3:70b".into(),
+                wins: 1,
+                losses: 5,
+                matchups: 6,
+                win_rate: 1.0 / 6.0,
+                elo: 1459.5,
+                avg_ttft_ms: None,
+                avg_tokens_per_sec: None,
+                avg_cost_usd: None,
+            },
+        ],
+        head_to_head: vec![
+            shale_core::ArenaHeadToHead {
+                provider_a: ProviderKind::OpenAi,
+                model_a: "gpt-4.1".into(),
+                provider_b: ProviderKind::Anthropic,
+                model_b: "claude-sonnet-4-20250514".into(),
+                wins_a: 2,
+                wins_b: 5,
+            },
+            shale_core::ArenaHeadToHead {
+                provider_a: ProviderKind::Anthropic,
+                model_a: "claude-sonnet-4-20250514".into(),
+                provider_b: ProviderKind::Ollama,
+                model_b: "llama3.3:70b".into(),
+                wins_a: 2,
+                wins_b: 0,
+            },
+        ],
+    }
+}
+
+#[gpui_kit::test]
+fn arena_leaderboard_toggles_renders_states_and_closes_on_escape(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Opening History first and then Leaderboard swaps panels cleanly.
+        window.click("arena-history-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history").is_some());
+        commands.lock().unwrap().clear();
+
+        window.click("arena-leaderboard-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history").is_none());
+        assert!(window.try_find("arena-leaderboard").is_some());
+        assert!(matches!(
+            commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
+            [AppCommand::LoadArenaLeaderboard]
+        ));
+        assert!(
+            window
+                .find("arena-leaderboard-message")
+                .label()
+                .expect("loading label")
+                .contains("Loading leaderboard")
+        );
+
+        // Failure state offers Retry which re-emits LoadArenaLeaderboard.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::ArenaLeaderboardFailed, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("arena-leaderboard-message")
+                .label()
+                .expect("error label")
+                .contains("could not be loaded")
+        );
+        window.click("arena-leaderboard-retry", cx);
+        assert!(matches!(
+            commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
+            [AppCommand::LoadArenaLeaderboard]
+        ));
+
+        // Empty state reports unvoted sessions excluded.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaLeaderboard {
+                    leaderboard: shale_core::ArenaLeaderboard {
+                        unvoted_sessions: 2,
+                        ..shale_core::ArenaLeaderboard::default()
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let empty_msg = window
+            .find("arena-leaderboard-message")
+            .label()
+            .expect("empty label")
+            .to_string();
+        assert!(empty_msg.contains("No voted Arena matchups"));
+
+        // Populated leaderboard renders standings, summary, and head-to-head rows.
+        let lb = sample_leaderboard();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::ArenaLeaderboard { leaderboard: lb }, window, cx);
+        });
+        window.render_frame(cx);
+        let summary = window
+            .find("arena-leaderboard-summary")
+            .label()
+            .expect("summary label")
+            .to_string();
+        assert!(summary.contains("12 voted") && summary.contains("3 models"));
+
+        let row0 = window
+            .find("arena-leaderboard-row-0")
+            .label()
+            .expect("row 0 label")
+            .to_string();
+        assert!(
+            row0.contains("Rank 1")
+                && row0.contains("1548")
+                && row0.contains("7–2")
+                && row0.contains("412 ms")
+                && row0.contains("$0.01")
+        );
+        let row1 = window
+            .find("arena-leaderboard-row-1")
+            .label()
+            .expect("row 1 label")
+            .to_string();
+        assert!(row1.contains("Rank 2") && row1.contains("1.25 s") && row1.contains("$0.0085"));
+        let row2 = window
+            .find("arena-leaderboard-row-2")
+            .label()
+            .expect("row 2 label")
+            .to_string();
+        assert!(
+            row2.contains("Rank 3") && row2.contains("avg TTFT –") && row2.contains("avg cost –")
+        );
+        let h2h0 = window
+            .find("arena-leaderboard-h2h-row-0")
+            .label()
+            .expect("h2h 0 label")
+            .to_string();
+        assert!(h2h0.contains("2 wins to 5 wins"));
+
+        // Escape closes leaderboard back to comparison columns.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("arena-leaderboard").is_none());
+        assert!(window.try_find("arena-columns-viewport").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_leaderboard_layout_stays_contained_at_compact_1024x700_and_140_scale(
+    cx: &mut TestAppContext,
+) {
+    use super::layout_audit::*;
+
+    for scale in [1.0_f32, 1.4_f32] {
+        let mut state = demo_showcase_state();
+        state.mode = AppMode::Arena;
+        state.ui_font_scale = scale;
+        state.arena_leaderboard.open = true;
+        state.arena_leaderboard.data = Some(sample_leaderboard());
+        let (handle, _view, _) = mount_window_with_size(cx, state, size(px(1024.0), px(700.0)));
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let surface = format!("arena-leaderboard-1024x700-{}%", (scale * 100.0) as u32);
+            let mut violations = check_within_viewport(
+                window,
+                &surface,
+                &[
+                    "arena-top-bar",
+                    "arena-leaderboard-toggle",
+                    "arena-leaderboard",
+                    "arena-leaderboard-summary",
+                    "arena-leaderboard-standings",
+                    "arena-leaderboard-h2h",
+                ],
+                1024.0,
+                700.0,
+            );
+            violations.extend(check_within_container(
+                window,
+                &surface,
+                "arena-leaderboard",
+                &[
+                    "arena-leaderboard-summary",
+                    "arena-leaderboard-standings",
+                    "arena-leaderboard-h2h",
+                ],
+            ));
+            violations.extend(check_horizontal_order_no_overlap(
+                window,
+                &surface,
+                &[
+                    "arena-history-toggle",
+                    "arena-leaderboard-toggle",
+                    "arena-diff-toggle",
+                ],
+            ));
+            assert_no_violations(&violations);
+        })
+        .unwrap();
+    }
+}

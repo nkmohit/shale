@@ -1,6 +1,6 @@
 //! Multi-model side-by-side arena comparison models.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -465,5 +465,506 @@ impl ArenaSessionSummary {
         self.winner
             .and_then(|idx| self.model_ids.get(idx))
             .map(String::as_str)
+    }
+}
+
+/// Starting Elo rating assigned to every model entering the Arena leaderboard.
+pub const ARENA_INITIAL_ELO: f64 = 1500.0;
+
+/// Base Elo K-factor for a two-model Arena matchup.
+///
+/// For sessions with `N > 1` distinct opponents, each pairwise comparison uses `K / N`
+/// so a multi-model session keeps the same total rating step and remains zero-sum.
+pub const ARENA_ELO_K: f64 = 32.0;
+
+/// Aggregated Arena performance row for a single `(provider_kind, model_id)` pair.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArenaModelStanding {
+    pub provider_kind: ProviderKind,
+    pub model_id: String,
+    /// Number of valid voted sessions won by this model.
+    pub wins: u64,
+    /// Number of valid voted sessions in which a different model beat this model.
+    pub losses: u64,
+    /// Number of valid voted sessions in which this model appeared as an eligible competitor.
+    pub matchups: u64,
+    /// Fraction of eligible matchups won (`0.0..=1.0`).
+    pub win_rate: f64,
+    /// Online Elo rating computed chronologically (`created_at, id`).
+    pub elo: f64,
+    /// Mean time to first token (ms) across eligible columns with recorded latency in voted sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_ttft_ms: Option<f64>,
+    /// Mean generation throughput (tokens/sec) across eligible columns with positive finite values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_tokens_per_sec: Option<f64>,
+    /// Mean USD cost across eligible columns with finite non-negative cost in voted sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cost_usd: Option<f64>,
+}
+
+/// Pairwise head-to-head record between two distinct models across valid voted sessions.
+///
+/// Model A always sorts before model B by `(provider_kind, model_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaHeadToHead {
+    pub provider_a: ProviderKind,
+    pub model_a: String,
+    pub provider_b: ProviderKind,
+    pub model_b: String,
+    pub wins_a: u64,
+    pub wins_b: u64,
+}
+
+impl ArenaHeadToHead {
+    /// Total pairwise matchups recorded between model A and model B.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.wins_a + self.wins_b
+    }
+}
+
+/// Aggregated cross-session Arena leaderboard derived from persisted `arena_sessions`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ArenaLeaderboard {
+    /// Sessions that contributed a valid matchup to the standings.
+    pub total_voted_sessions: u64,
+    /// Sessions excluded because no winner was selected.
+    pub unvoted_sessions: u64,
+    /// Sessions skipped because the winner was invalid/failed, no distinct eligible opponent
+    /// existed, or the stored row could not be decoded.
+    pub skipped_sessions: u64,
+    /// Per-model standings sorted deterministically by Elo, win rate, wins, matchups, provider,
+    /// and model ID.
+    pub standings: Vec<ArenaModelStanding>,
+    /// Pairwise head-to-head records sorted deterministically by total matchups descending, then
+    /// model identities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub head_to_head: Vec<ArenaHeadToHead>,
+}
+
+impl ArenaLeaderboard {
+    /// Computes a leaderboard from an arbitrary-order iterator of sessions.
+    ///
+    /// Sessions are sorted chronologically by `(created_at, id)` before applying Elo updates so
+    /// the result does not depend on input order.
+    #[must_use]
+    pub fn from_sessions<'a>(sessions: impl IntoIterator<Item = &'a ArenaSession>) -> Self {
+        let mut ordered: Vec<&ArenaSession> = sessions.into_iter().collect();
+        ordered.sort_by_key(|s| (s.created_at, s.id));
+        let mut builder = ArenaLeaderboardBuilder::new();
+        for session in ordered {
+            builder.record_session(session);
+        }
+        builder.finish()
+    }
+}
+
+type ModelKey = (ProviderKind, String);
+
+#[derive(Debug, Clone, Default)]
+struct MetricAverage {
+    sum: f64,
+    count: u64,
+}
+
+impl MetricAverage {
+    fn push(&mut self, value: f64) {
+        self.sum += value;
+        self.count += 1;
+    }
+
+    fn mean(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.sum / self.count as f64)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ModelAccumulator {
+    wins: u64,
+    losses: u64,
+    matchups: u64,
+    elo: f64,
+    ttft_ms: MetricAverage,
+    tokens_per_sec: MetricAverage,
+    cost_usd: MetricAverage,
+}
+
+impl Default for ModelAccumulator {
+    fn default() -> Self {
+        Self {
+            wins: 0,
+            losses: 0,
+            matchups: 0,
+            elo: ARENA_INITIAL_ELO,
+            ttft_ms: MetricAverage::default(),
+            tokens_per_sec: MetricAverage::default(),
+            cost_usd: MetricAverage::default(),
+        }
+    }
+}
+
+fn is_eligible_leaderboard_column(col: &ArenaColumn) -> bool {
+    matches!(
+        col.status,
+        MessageStatus::Complete | MessageStatus::EndedEarly(_)
+    )
+}
+
+/// Incremental builder that computes an [`ArenaLeaderboard`] in a single chronological pass.
+///
+/// Feed sessions ordered by `(created_at, id)` ascending so online Elo updates match
+/// [`ArenaLeaderboard::from_sessions`].
+#[derive(Debug, Default)]
+pub struct ArenaLeaderboardBuilder {
+    total_voted_sessions: u64,
+    unvoted_sessions: u64,
+    skipped_sessions: u64,
+    models: BTreeMap<ModelKey, ModelAccumulator>,
+    head_to_head: BTreeMap<(ModelKey, ModelKey), (u64, u64)>,
+}
+
+impl ArenaLeaderboardBuilder {
+    /// Creates an empty leaderboard builder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a persisted row that could not be decoded.
+    pub fn record_unreadable(&mut self) {
+        self.skipped_sessions += 1;
+    }
+
+    /// Incorporates one Arena session into the leaderboard.
+    pub fn record_session(&mut self, session: &ArenaSession) {
+        let Some(winner_idx) = session.winner else {
+            self.unvoted_sessions += 1;
+            return;
+        };
+        let Some(winner_col) = session.columns.get(winner_idx) else {
+            self.skipped_sessions += 1;
+            return;
+        };
+        if !is_eligible_leaderboard_column(winner_col) {
+            self.skipped_sessions += 1;
+            return;
+        }
+
+        let winner_key: ModelKey = (winner_col.provider_kind, winner_col.model_id.clone());
+        let mut opponent_keys: BTreeSet<ModelKey> = BTreeSet::new();
+        for (idx, col) in session.columns.iter().enumerate() {
+            if idx == winner_idx || !is_eligible_leaderboard_column(col) {
+                continue;
+            }
+            let key: ModelKey = (col.provider_kind, col.model_id.clone());
+            if key != winner_key {
+                opponent_keys.insert(key);
+            }
+        }
+        if opponent_keys.is_empty() {
+            self.skipped_sessions += 1;
+            return;
+        }
+
+        // Snapshot ratings before applying updates so multi-model sessions stay order-invariant
+        // and strictly zero-sum.
+        let winner_rating = self
+            .models
+            .get(&winner_key)
+            .map_or(ARENA_INITIAL_ELO, |m| m.elo);
+        let k_eff = ARENA_ELO_K / opponent_keys.len() as f64;
+        let mut winner_delta = 0.0;
+
+        for loser_key in &opponent_keys {
+            let loser_rating = self
+                .models
+                .get(loser_key)
+                .map_or(ARENA_INITIAL_ELO, |m| m.elo);
+            let expected_winner =
+                1.0 / (1.0 + 10.0_f64.powf((loser_rating - winner_rating) / 400.0));
+            let pair_delta = k_eff * (1.0 - expected_winner);
+            winner_delta += pair_delta;
+
+            let loser_entry = self.models.entry(loser_key.clone()).or_default();
+            loser_entry.losses += 1;
+            loser_entry.matchups += 1;
+            loser_entry.elo -= pair_delta;
+
+            let (pair_key, winner_is_a) = if winner_key < *loser_key {
+                ((winner_key.clone(), loser_key.clone()), true)
+            } else {
+                ((loser_key.clone(), winner_key.clone()), false)
+            };
+            let record = self.head_to_head.entry(pair_key).or_insert((0, 0));
+            if winner_is_a {
+                record.0 += 1;
+            } else {
+                record.1 += 1;
+            }
+        }
+
+        let winner_entry = self.models.entry(winner_key.clone()).or_default();
+        winner_entry.wins += 1;
+        winner_entry.matchups += 1;
+        winner_entry.elo += winner_delta;
+
+        // Collect latency and cost samples only from eligible columns participating in this vote.
+        for col in &session.columns {
+            if !is_eligible_leaderboard_column(col) {
+                continue;
+            }
+            let key: ModelKey = (col.provider_kind, col.model_id.clone());
+            if key != winner_key && !opponent_keys.contains(&key) {
+                continue;
+            }
+            if let Some(entry) = self.models.get_mut(&key) {
+                if let Some(latency) = col.latency {
+                    entry.ttft_ms.push(latency.ttft_ms as f64);
+                    if latency.tokens_per_sec.is_finite() && latency.tokens_per_sec > 0.0 {
+                        entry.tokens_per_sec.push(latency.tokens_per_sec);
+                    }
+                }
+                if let Some(cost) = col.cost_usd
+                    && cost.is_finite()
+                    && cost >= 0.0
+                {
+                    entry.cost_usd.push(cost);
+                }
+            }
+        }
+
+        self.total_voted_sessions += 1;
+    }
+
+    /// Finalizes and deterministically sorts the accumulated leaderboard.
+    #[must_use]
+    pub fn finish(self) -> ArenaLeaderboard {
+        let mut standings: Vec<ArenaModelStanding> = self
+            .models
+            .into_iter()
+            .map(|((provider_kind, model_id), acc)| {
+                let win_rate = if acc.matchups > 0 {
+                    acc.wins as f64 / acc.matchups as f64
+                } else {
+                    0.0
+                };
+                ArenaModelStanding {
+                    provider_kind,
+                    model_id,
+                    wins: acc.wins,
+                    losses: acc.losses,
+                    matchups: acc.matchups,
+                    win_rate,
+                    elo: acc.elo,
+                    avg_ttft_ms: acc.ttft_ms.mean(),
+                    avg_tokens_per_sec: acc.tokens_per_sec.mean(),
+                    avg_cost_usd: acc.cost_usd.mean(),
+                }
+            })
+            .collect();
+        standings.sort_by(|a, b| {
+            b.elo
+                .total_cmp(&a.elo)
+                .then_with(|| b.win_rate.total_cmp(&a.win_rate))
+                .then_with(|| b.wins.cmp(&a.wins))
+                .then_with(|| b.matchups.cmp(&a.matchups))
+                .then_with(|| a.provider_kind.cmp(&b.provider_kind))
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        });
+
+        let mut head_to_head: Vec<ArenaHeadToHead> = self
+            .head_to_head
+            .into_iter()
+            .map(
+                |(((provider_a, model_a), (provider_b, model_b)), (wins_a, wins_b))| {
+                    ArenaHeadToHead {
+                        provider_a,
+                        model_a,
+                        provider_b,
+                        model_b,
+                        wins_a,
+                        wins_b,
+                    }
+                },
+            )
+            .collect();
+        head_to_head.sort_by(|a, b| {
+            b.total()
+                .cmp(&a.total())
+                .then_with(|| a.provider_a.cmp(&b.provider_a))
+                .then_with(|| a.model_a.cmp(&b.model_a))
+                .then_with(|| a.provider_b.cmp(&b.provider_b))
+                .then_with(|| a.model_b.cmp(&b.model_b))
+        });
+
+        ArenaLeaderboard {
+            total_voted_sessions: self.total_voted_sessions,
+            unvoted_sessions: self.unvoted_sessions,
+            skipped_sessions: self.skipped_sessions,
+            standings,
+            head_to_head,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn completed_column(
+        provider: ProviderKind,
+        model: &str,
+        ttft_ms: Option<u64>,
+        tps: f64,
+        cost_usd: Option<f64>,
+    ) -> ArenaColumn {
+        let mut col = ArenaColumn::new(provider, model, ModelParams::default());
+        col.status = MessageStatus::Complete;
+        col.content = "Answer".into();
+        col.latency = ttft_ms.map(|ms| ResponseLatency {
+            ttft_ms: ms,
+            total_ms: ms + 1_000,
+            tokens_per_sec: tps,
+        });
+        col.cost_usd = cost_usd;
+        col
+    }
+
+    #[test]
+    fn arena_leaderboard_elo_is_zero_sum_order_invariant_and_deterministic_on_ties() {
+        let base = Utc::now() - Duration::minutes(10);
+        let mut s1 = ArenaSession::new(
+            "Q1",
+            vec![
+                completed_column(ProviderKind::OpenAi, "gpt-4.1", Some(100), 40.0, Some(0.01)),
+                completed_column(
+                    ProviderKind::Anthropic,
+                    "claude-sonnet-4",
+                    Some(200),
+                    30.0,
+                    Some(0.02),
+                ),
+                completed_column(
+                    ProviderKind::Google,
+                    "gemini-2.5-pro",
+                    Some(150),
+                    35.0,
+                    Some(0.015),
+                ),
+            ],
+        )
+        .unwrap();
+        s1.created_at = base;
+        s1.pick_winner(0).unwrap();
+
+        let mut s2 = ArenaSession::new(
+            "Q2",
+            vec![
+                completed_column(ProviderKind::OpenAi, "gpt-4.1", Some(300), 50.0, Some(0.03)),
+                completed_column(
+                    ProviderKind::Anthropic,
+                    "claude-sonnet-4",
+                    Some(100),
+                    50.0,
+                    Some(0.01),
+                ),
+            ],
+        )
+        .unwrap();
+        s2.created_at = base + Duration::minutes(1);
+        s2.pick_winner(1).unwrap();
+
+        let forward = ArenaLeaderboard::from_sessions([&s1, &s2]);
+        let reversed = ArenaLeaderboard::from_sessions([&s2, &s1]);
+        assert_eq!(forward, reversed);
+        assert_eq!(forward.total_voted_sessions, 2);
+        assert_eq!(forward.standings.len(), 3);
+
+        // Elo across all models stays zero-sum around 1500.
+        let elo_sum: f64 = forward.standings.iter().map(|s| s.elo).sum();
+        assert!((elo_sum - 3.0 * ARENA_INITIAL_ELO).abs() < 1e-9);
+
+        // Check serde roundtrip.
+        let json = serde_json::to_string(&forward).unwrap();
+        let back: ArenaLeaderboard = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, forward);
+
+        // Tie on identical stats sorts deterministically by (provider_kind, model_id).
+        let mut tied_a = ArenaSession::new(
+            "T1",
+            vec![
+                completed_column(ProviderKind::Google, "m-b", None, 0.0, None),
+                completed_column(ProviderKind::OpenAi, "m-a", None, 0.0, None),
+                completed_column(ProviderKind::Anthropic, "m-z", None, 0.0, None),
+            ],
+        )
+        .unwrap();
+        tied_a.created_at = base;
+        tied_a.pick_winner(0).unwrap();
+        let tied = ArenaLeaderboard::from_sessions([&tied_a]);
+        assert_eq!(tied.standings[0].model_id, "m-b");
+        assert_eq!(tied.standings[1].provider_kind, ProviderKind::OpenAi);
+        assert_eq!(tied.standings[2].provider_kind, ProviderKind::Anthropic);
+    }
+
+    #[test]
+    fn arena_leaderboard_ignores_non_finite_and_negative_metrics() {
+        let mut session = ArenaSession::new(
+            "Metrics",
+            vec![
+                completed_column(
+                    ProviderKind::OpenAi,
+                    "a",
+                    Some(120),
+                    f64::NAN,
+                    Some(f64::INFINITY),
+                ),
+                completed_column(ProviderKind::Anthropic, "b", Some(240), -5.0, Some(-0.5)),
+            ],
+        )
+        .unwrap();
+        session.pick_winner(0).unwrap();
+        let lb = ArenaLeaderboard::from_sessions([&session]);
+        let a = lb.standings.iter().find(|s| s.model_id == "a").unwrap();
+        let b = lb.standings.iter().find(|s| s.model_id == "b").unwrap();
+        assert_eq!(a.avg_ttft_ms, Some(120.0));
+        assert_eq!(a.avg_tokens_per_sec, None);
+        assert_eq!(a.avg_cost_usd, None);
+        assert_eq!(b.avg_ttft_ms, Some(240.0));
+        assert_eq!(b.avg_tokens_per_sec, None);
+        assert_eq!(b.avg_cost_usd, None);
+    }
+
+    #[test]
+    fn arena_leaderboard_handles_duplicate_models_and_ended_early() {
+        let mut col_early = completed_column(
+            ProviderKind::Anthropic,
+            "claude",
+            Some(200),
+            20.0,
+            Some(0.02),
+        );
+        col_early.status = MessageStatus::EndedEarly(crate::StopReason::OutputLimit);
+        let mut session = ArenaSession::new(
+            "Dup",
+            vec![
+                completed_column(ProviderKind::OpenAi, "gpt", Some(100), 40.0, Some(0.01)),
+                completed_column(ProviderKind::OpenAi, "gpt", Some(300), 60.0, Some(0.03)),
+                col_early,
+            ],
+        )
+        .unwrap();
+        session.pick_winner(0).unwrap();
+
+        let lb = ArenaLeaderboard::from_sessions([&session]);
+        assert_eq!(lb.total_voted_sessions, 1);
+        let gpt = lb.standings.iter().find(|s| s.model_id == "gpt").unwrap();
+        assert_eq!((gpt.wins, gpt.losses, gpt.matchups), (1, 0, 1));
+        assert_eq!(gpt.avg_ttft_ms, Some(200.0));
+        assert_eq!(gpt.avg_tokens_per_sec, Some(50.0));
+        assert_eq!(gpt.avg_cost_usd, Some(0.02));
+        assert_eq!(lb.head_to_head.len(), 1);
+        assert_eq!(lb.head_to_head[0].total(), 1);
     }
 }

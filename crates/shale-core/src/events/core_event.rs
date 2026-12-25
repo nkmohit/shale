@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
-use crate::arena::{ArenaColumn, ArenaSession, ArenaSessionSummary};
+use crate::arena::{ArenaColumn, ArenaLeaderboard, ArenaSession, ArenaSessionSummary};
 use crate::context_budget::SpendScope;
 use crate::draft::{ComposerTarget, UnsentDraft};
 use crate::elicitation::ElicitationRequest;
@@ -296,6 +296,10 @@ pub enum CoreEvent {
     },
     /// A persisted arena session no longer exists.
     ArenaSessionDeleted { session_id: ArenaSessionId },
+    /// Aggregated Arena leaderboard computed across persisted voted sessions.
+    ArenaLeaderboard { leaderboard: ArenaLeaderboard },
+    /// Computing the Arena leaderboard failed, so no snapshot will follow.
+    ArenaLeaderboardFailed,
     /// The stored rating of `reply` is now `rating` (`None` if it was taken back).
     ReplyRated {
         reply: RatedReply,

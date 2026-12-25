@@ -188,6 +188,7 @@ impl ShaleRootView {
             return;
         }
         self.state.arena_history.open = false;
+        self.state.arena_leaderboard.open = false;
         self.set_mode(AppMode::Arena, window, cx);
         self.ensure_arena_composer_input(window, cx)
             .update(cx, |s, cx| s.focus(window, cx));
@@ -471,6 +472,7 @@ impl ShaleRootView {
         self.arena_restored_prompt = None;
         self.state.arena_slots = targets.clone();
         self.state.arena_history.open = false;
+        self.state.arena_leaderboard.open = false;
 
         if let Some(point) = &self.state.arena_branch_point {
             let run = AppCommand::RunArenaFromConversation {

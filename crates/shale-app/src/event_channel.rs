@@ -57,6 +57,7 @@ enum EventKey {
     /// later event without one must not discard.
     CostSummary(CostPeriod, bool),
     RatingSummary(CostPeriod),
+    ArenaLeaderboard,
     LocalRuntimes,
     HotkeyStatus,
     SecretStoreStatus,
@@ -132,6 +133,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         CoreEvent::RatingSummaryUpdated { period, .. } => {
             Delivery::Snapshot(EventKey::RatingSummary(*period))
         }
+        CoreEvent::ArenaLeaderboard { .. } => Delivery::Snapshot(EventKey::ArenaLeaderboard),
         CoreEvent::LocalRuntimesDiscovered { .. } => Delivery::Snapshot(EventKey::LocalRuntimes),
         CoreEvent::GlobalHotkeyStatusUpdated { .. } => Delivery::Snapshot(EventKey::HotkeyStatus),
         CoreEvent::SecretStoreStatusChanged { .. } => {
@@ -191,6 +193,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::ArenaSessionsListFailed { .. }
         | CoreEvent::ArenaSessionLoaded { .. }
         | CoreEvent::ArenaSessionDeleted { .. }
+        | CoreEvent::ArenaLeaderboardFailed
         | CoreEvent::QuickAskTextWasReasoning { .. }
         | CoreEvent::QuickAskPromotionFailed { .. }
         | CoreEvent::McpContextReady { .. }

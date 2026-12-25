@@ -353,6 +353,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_delete_arena_session(&s, session_id).await;
             });
         }
+        AppCommand::LoadArenaLeaderboard => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                s.emit_arena_leaderboard().await;
+            });
+        }
         AppCommand::RateReply { reply, rating } => {
             state.rating_queue.push(reply, rating);
             let s = Arc::clone(state);

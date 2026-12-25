@@ -7,6 +7,7 @@ mod approval_args;
 mod approval_keys;
 mod arena;
 mod arena_history;
+mod arena_leaderboard;
 mod arena_params;
 mod artifact_pane;
 mod attachments;

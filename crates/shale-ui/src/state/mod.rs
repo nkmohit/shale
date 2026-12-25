@@ -72,7 +72,7 @@ pub use shale_core::artifact::{
 
 pub use arena::{
     ARENA_HISTORY_PAGE_SIZE, ArenaBranchPoint, ArenaColumnBadges, ArenaHistoryState,
-    MIN_ARENA_COLUMNS, PendingArenaLeave, compute_arena_badges,
+    ArenaLeaderboardState, MIN_ARENA_COLUMNS, PendingArenaLeave, compute_arena_badges,
 };
 use arena_text::ArenaTextCache;
 pub use artifacts::{ArtifactPaneState, ArtifactViewMode};
@@ -493,6 +493,7 @@ pub struct ShaleUiState {
     /// Column whose parameter editor is open.
     pub arena_param_editor: Option<usize>,
     pub arena_history: ArenaHistoryState,
+    pub arena_leaderboard: ArenaLeaderboardState,
     pub arena_slots_customized: bool,
     /// Branch the next run continues, or `None` to send the prompt on its own.
     pub arena_branch_point: Option<ArenaBranchPoint>,
@@ -807,6 +808,7 @@ impl Default for ShaleUiState {
             arena_overrides_are_from_a_chat: false,
             arena_param_editor: None,
             arena_history: ArenaHistoryState::default(),
+            arena_leaderboard: ArenaLeaderboardState::default(),
             arena_slots_customized: false,
             arena_branch_point: None,
             arena_sync_scroll: true,

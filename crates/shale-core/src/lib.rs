@@ -67,8 +67,9 @@ pub use analytics::{
     UsageRecord, UsageSource,
 };
 pub use arena::{
-    ArenaAttemptUsage, ArenaColumn, ArenaContext, ArenaSession, ArenaSessionSummary,
-    MAX_ARENA_COLUMNS,
+    ARENA_ELO_K, ARENA_INITIAL_ELO, ArenaAttemptUsage, ArenaColumn, ArenaContext, ArenaHeadToHead,
+    ArenaLeaderboard, ArenaLeaderboardBuilder, ArenaModelStanding, ArenaSession,
+    ArenaSessionSummary, MAX_ARENA_COLUMNS,
 };
 pub use artifact::{
     ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_REVISION_SIMILARITY_PERCENT,

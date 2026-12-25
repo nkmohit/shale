@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use shale_core::{
-    AppCommand, ArenaColumn, ArenaSession, ArenaSessionId, ArenaSessionSummary, ArenaTarget,
-    ConversationId, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, MAX_ARENA_COLUMNS, MessageId,
-    MessageStatus, ModelParams, ProviderChoiceError, ProviderId, ProviderKind,
+    AppCommand, ArenaColumn, ArenaLeaderboard, ArenaSession, ArenaSessionId, ArenaSessionSummary,
+    ArenaTarget, ConversationId, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, MAX_ARENA_COLUMNS,
+    MessageId, MessageStatus, ModelParams, ProviderChoiceError, ProviderId, ProviderKind,
 };
 
 use super::ShaleUiState;
@@ -31,6 +31,16 @@ pub struct ArenaHistoryState {
     pub confirm_delete: Option<ArenaSessionId>,
     /// Run this window asked to reopen. A reply to an older request is ignored.
     pub pending_reopen: Option<ArenaSessionId>,
+}
+
+/// Arena cross-session leaderboard shown in place of the comparison columns while open.
+#[derive(Debug, Clone, Default)]
+pub struct ArenaLeaderboardState {
+    pub open: bool,
+    /// Latest aggregated standings from the engine. `None` until the first load finishes.
+    pub data: Option<ArenaLeaderboard>,
+    /// Whether the latest request failed, so the view stops waiting for a reply.
+    pub load_failed: bool,
 }
 
 /// Auto-computed semantic winner badges for a single Arena comparison column.
@@ -379,6 +389,7 @@ impl ShaleUiState {
         self.arena_param_editor = None;
         self.arena_history.open = false;
         self.arena_history.pending_reopen = None;
+        self.arena_leaderboard.open = false;
         self.invalidate_arena_text_cache();
     }
 

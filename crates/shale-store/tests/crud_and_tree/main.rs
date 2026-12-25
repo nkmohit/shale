@@ -18,6 +18,7 @@ use shale_store::{MemorySecretStore, Store, StoreError};
 
 use tempfile::tempdir;
 
+mod arena_leaderboard;
 mod cost_and_perf;
 mod tree_and_crud;
 
