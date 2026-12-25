@@ -251,6 +251,10 @@ pub struct ConversationSummary {
     pub title: String,
     pub folder_id: Option<FolderId>,
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub preset_id: Option<PresetId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

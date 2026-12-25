@@ -7,7 +7,7 @@ use shale_core::branch_choice::{BranchChoices, before_active_leaf_moves, before_
 use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId,
     ImportedSetupOffer, LOCAL_PRIVATE_PRESET_ID, Message, MessageId, ModelBinding, ModelParams,
-    PresetId,
+    PresetId, normalize_tag, normalize_tags,
 };
 
 use crate::db::Store;
@@ -24,14 +24,14 @@ use super::ratings::conversation_ratings;
 use super::settings::set_setting_tx;
 use super::{
     enum_from_string, enum_to_string, expect_one, from_micros, is_damaged_row, opt_to_json,
-    parse_id, parse_opt_id, parse_opt_json, to_micros, validate_message_in_conversation,
-    validate_parent_in_conversation,
+    parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros,
+    validate_message_in_conversation, validate_parent_in_conversation,
 };
 
 pub(super) const CONVERSATION_COLUMNS: &str =
     "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf,
      provider_id, provider_kind, model_id, endpoint_class, scanned_url, model_chosen, params_json,
-     folder_context_json";
+     folder_context_json, archived, tags_json";
 
 pub(super) struct ConversationRow {
     id: String,
@@ -50,6 +50,8 @@ pub(super) struct ConversationRow {
     model_chosen: bool,
     params_json: Option<String>,
     folder_context_json: Option<String>,
+    archived: bool,
+    tags_json: String,
 }
 
 impl ConversationRow {
@@ -71,6 +73,8 @@ impl ConversationRow {
             model_chosen: r.get(13)?,
             params_json: r.get(14)?,
             folder_context_json: r.get(15)?,
+            archived: r.get(16)?,
+            tags_json: r.get(17)?,
         })
     }
 
@@ -89,12 +93,15 @@ impl ConversationRow {
             }),
             _ => None,
         };
+        let tags: Vec<String> = parse_json("conversation tags", &self.tags_json)?;
         Ok(Conversation {
             id: parse_id("conversation id", &self.id)?,
             title: self.title,
             folder_id: parse_opt_id("conversation folder", self.folder_id)?,
             folder_context: parse_opt_json("conversation folder setup", self.folder_context_json)?,
             pinned: self.pinned,
+            archived: self.archived,
+            tags,
             preset_id: parse_opt_id("conversation preset", self.preset_id)?,
             model_binding,
             model_params: parse_opt_json("conversation params", self.params_json)?,
@@ -114,6 +121,33 @@ pub(crate) fn conversation_exists_tx(conn: &Connection, id: ConversationId) -> S
         )
         .optional()?
         .is_some())
+}
+
+/// Replaces all normalized tags for `id` in both `conversation_tags` and `conversations.tags_json`.
+pub(crate) fn set_conversation_tags_tx(
+    conn: &Connection,
+    id: ConversationId,
+    raw_tags: &[String],
+) -> StoreResult<Vec<String>> {
+    if !conversation_exists_tx(conn, id)? {
+        return Err(StoreError::not_found("conversation", id));
+    }
+    let normalized = normalize_tags(raw_tags.iter().map(String::as_str));
+    let id_str = id.to_string();
+    conn.prepare_cached("DELETE FROM conversation_tags WHERE conversation_id = ?1")?
+        .execute(params![&id_str])?;
+    {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO conversation_tags (conversation_id, tag) VALUES (?1, ?2)",
+        )?;
+        for tag in &normalized {
+            stmt.execute(params![&id_str, tag])?;
+        }
+    }
+    let tags_json = serde_json::to_string(&normalized)?;
+    conn.prepare_cached("UPDATE conversations SET tags_json = ?2 WHERE id = ?1")?
+        .execute(params![&id_str, tags_json])?;
+    Ok(normalized)
 }
 
 /// `insert` stores one message, with or without counting its usage.
@@ -157,14 +191,18 @@ fn folder_context_json(conversation: &Conversation) -> StoreResult<Option<String
 
 pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> StoreResult<()> {
     let model = c.model_binding.as_ref();
+    let normalized_tags = normalize_tags(c.tags.iter().map(String::as_str));
+    let tags_json = serde_json::to_string(&normalized_tags)?;
+    let id_str = c.id.to_string();
     conn.prepare_cached(
         "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf,
                                     provider_id, provider_kind, model_id, endpoint_class,
-                                    scanned_url, model_chosen, params_json, folder_context_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                    scanned_url, model_chosen, params_json, folder_context_json,
+                                    archived, tags_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
     )?
     .execute(params![
-        c.id.to_string(),
+        &id_str,
         c.title,
         c.folder_id.map(|f| f.to_string()),
         c.pinned,
@@ -180,7 +218,17 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
         model.is_some_and(|m| m.chosen_by_user),
         opt_to_json(&c.model_params)?,
         folder_context_json(c)?,
+        c.archived,
+        tags_json,
     ])?;
+    if !normalized_tags.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO conversation_tags (conversation_id, tag) VALUES (?1, ?2)",
+        )?;
+        for tag in &normalized_tags {
+            stmt.execute(params![&id_str, tag])?;
+        }
+    }
     Ok(())
 }
 
@@ -436,6 +484,8 @@ type RawConversationSummaryRow = (
     String,
     Option<String>,
     bool,
+    bool,
+    String,
     Option<String>,
     i64,
     i64,
@@ -449,21 +499,38 @@ fn read_conversation_summary_row(r: &Row<'_>) -> rusqlite::Result<RawConversatio
         r.get::<_, String>(1)?,
         r.get::<_, Option<String>>(2)?,
         r.get::<_, bool>(3)?,
-        r.get::<_, Option<String>>(4)?,
-        r.get::<_, i64>(5)?,
-        r.get::<_, i64>(6)?,
+        r.get::<_, bool>(4)?,
+        r.get::<_, String>(5)?,
+        r.get::<_, Option<String>>(6)?,
         r.get::<_, i64>(7)?,
-        r.get::<_, Option<String>>(8)?,
+        r.get::<_, i64>(8)?,
+        r.get::<_, i64>(9)?,
+        r.get::<_, Option<String>>(10)?,
     ))
 }
 
 fn build_conversation_summary(row: RawConversationSummaryRow) -> StoreResult<ConversationSummary> {
-    let (id, title, folder_id, pinned, preset_id, created, updated, count, preview) = row;
+    let (
+        id,
+        title,
+        folder_id,
+        pinned,
+        archived,
+        tags_json,
+        preset_id,
+        created,
+        updated,
+        count,
+        preview,
+    ) = row;
+    let tags: Vec<String> = parse_json("conversation tags", &tags_json)?;
     Ok(ConversationSummary {
         id: parse_id("conversation id", &id)?,
         title,
         folder_id: parse_opt_id("conversation folder", folder_id)?,
         pinned,
+        archived,
+        tags,
         preset_id: parse_opt_id("conversation preset", preset_id)?,
         created_at: from_micros("conversation created_at", created)?,
         updated_at: from_micros("conversation updated_at", updated)?,
@@ -651,6 +718,73 @@ impl Store {
         self.list_conversations_where(None)
     }
 
+    /// Lists non-archived conversations: pinned first, then most recently updated.
+    pub fn list_active_conversations(&self) -> StoreResult<Vec<ConversationSummary>> {
+        self.list_conversations_by_archived(false)
+    }
+
+    /// Lists archived conversations: pinned first, then most recently updated.
+    pub fn list_archived_conversations(&self) -> StoreResult<Vec<ConversationSummary>> {
+        self.list_conversations_by_archived(true)
+    }
+
+    fn list_conversations_by_archived(
+        &self,
+        archived: bool,
+    ) -> StoreResult<Vec<ConversationSummary>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.id, c.title, c.folder_id, c.pinned, c.archived, c.tags_json, c.preset_id,
+                        c.created_at, c.updated_at, c.message_count, c.last_preview
+                 FROM conversations c
+                 WHERE c.archived = ?1
+                 ORDER BY c.pinned DESC, c.updated_at DESC, c.id",
+            )?;
+            let rows = stmt
+                .query_map(params![archived], read_conversation_summary_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().map(build_conversation_summary).collect()
+        })
+    }
+
+    /// Lists every tag in use along with how many conversations carry it, sorted alphabetically.
+    pub fn list_tags(&self) -> StoreResult<Vec<(String, usize)>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT tag, COUNT(*) FROM conversation_tags GROUP BY tag ORDER BY tag",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let tag: String = r.get(0)?;
+                    let count: i64 = r.get(1)?;
+                    Ok((tag, usize::try_from(count).unwrap_or(0)))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Lists conversations carrying `tag` (normalized), ordered like [`Self::list_conversations`].
+    pub fn list_conversations_by_tag(&self, tag: &str) -> StoreResult<Vec<ConversationSummary>> {
+        let Some(tag) = normalize_tag(tag) else {
+            return Ok(Vec::new());
+        };
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.id, c.title, c.folder_id, c.pinned, c.archived, c.tags_json, c.preset_id,
+                        c.created_at, c.updated_at, c.message_count, c.last_preview
+                 FROM conversation_tags ct
+                 JOIN conversations c ON c.id = ct.conversation_id
+                 WHERE ct.tag = ?1
+                 ORDER BY c.pinned DESC, c.updated_at DESC, c.id",
+            )?;
+            let rows = stmt
+                .query_map(params![tag], read_conversation_summary_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().map(build_conversation_summary).collect()
+        })
+    }
+
     /// Lists conversations in `folder` (`None` = unfiled), same ordering.
     pub fn list_conversations_in_folder(
         &self,
@@ -665,7 +799,7 @@ impl Store {
         self.with_conn(|conn| {
             let row = conn
                 .prepare_cached(
-                    "SELECT c.id, c.title, c.folder_id, c.pinned, c.preset_id,
+                    "SELECT c.id, c.title, c.folder_id, c.pinned, c.archived, c.tags_json, c.preset_id,
                             c.created_at, c.updated_at, c.message_count, c.last_preview
                      FROM conversations c
                      WHERE c.id = ?1",
@@ -688,7 +822,7 @@ impl Store {
                 Some(Some(_)) => "WHERE c.folder_id = ?1",
             };
             let sql = format!(
-                "SELECT c.id, c.title, c.folder_id, c.pinned, c.preset_id,
+                "SELECT c.id, c.title, c.folder_id, c.pinned, c.archived, c.tags_json, c.preset_id,
                         c.created_at, c.updated_at, c.message_count, c.last_preview
                  FROM conversations c {filter}
                  ORDER BY c.pinned DESC, c.updated_at DESC, c.id"
@@ -789,6 +923,172 @@ impl Store {
                 params![id.to_string(), pinned],
             )?;
             expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Archives or unarchives a conversation.
+    pub fn set_conversation_archived(&self, id: ConversationId, archived: bool) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations SET archived = ?2 WHERE id = ?1",
+                params![id.to_string(), archived],
+            )?;
+            expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Replaces a conversation's tags (normalized, deduplicated, sorted) in one transaction.
+    pub fn set_conversation_tags(
+        &self,
+        id: ConversationId,
+        tags: &[String],
+    ) -> StoreResult<Vec<String>> {
+        self.with_tx(|tx| set_conversation_tags_tx(tx, id, tags))
+    }
+
+    /// Adds a normalized tag to a conversation and returns its resulting tag list.
+    pub fn add_conversation_tag(
+        &self,
+        id: ConversationId,
+        raw_tag: &str,
+    ) -> StoreResult<Vec<String>> {
+        self.with_tx(|tx| {
+            let mut tags = load_conversation(tx, id)?.tags;
+            if let Some(tag) = normalize_tag(raw_tag) {
+                tags.push(tag);
+            }
+            set_conversation_tags_tx(tx, id, &tags)
+        })
+    }
+
+    /// Removes a normalized tag from a conversation and returns its resulting tag list.
+    pub fn remove_conversation_tag(
+        &self,
+        id: ConversationId,
+        raw_tag: &str,
+    ) -> StoreResult<Vec<String>> {
+        self.with_tx(|tx| {
+            let mut tags = load_conversation(tx, id)?.tags;
+            if let Some(target) = normalize_tag(raw_tag) {
+                tags.retain(|t| t != &target);
+            }
+            set_conversation_tags_tx(tx, id, &tags)
+        })
+    }
+
+    /// Moves multiple conversations into `folder` (`None` = unfile) in one atomic transaction,
+    /// updating each conversation's folder setup copy identically to
+    /// [`Self::move_conversation_to_folder`]. Returns the count updated.
+    pub fn bulk_move_conversations_to_folder(
+        &self,
+        ids: &[ConversationId],
+        folder: Option<FolderId>,
+    ) -> StoreResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.with_tx(|tx| {
+            let folder = folder.map(|id| load_folder(tx, id)).transpose()?;
+            let mut updated = 0usize;
+            let mut seen = HashSet::new();
+            for &id in ids {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let mut conversation = match load_conversation(tx, id) {
+                    Ok(c) => c,
+                    Err(StoreError::NotFound { .. }) => continue,
+                    Err(err) => return Err(err),
+                };
+                conversation.join_folder(folder.as_ref());
+                let n = tx.execute(
+                    "UPDATE conversations
+                     SET folder_id = ?2, preset_id = ?3, folder_context_json = ?4
+                     WHERE id = ?1",
+                    params![
+                        id.to_string(),
+                        conversation.folder_id.map(|f| f.to_string()),
+                        conversation.preset_id.map(|p| p.to_string()),
+                        folder_context_json(&conversation)?,
+                    ],
+                )?;
+                if conversation.model_binding.is_none() && conversation.model_params.is_none() {
+                    clear_selection_tx(tx, id)?;
+                }
+                updated += n;
+            }
+            Ok(updated)
+        })
+    }
+
+    /// Pins or unpins multiple conversations in one atomic transaction.
+    pub fn bulk_set_conversations_pinned(
+        &self,
+        ids: &[ConversationId],
+        pinned: bool,
+    ) -> StoreResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.with_tx(|tx| {
+            let mut stmt =
+                tx.prepare_cached("UPDATE conversations SET pinned = ?2 WHERE id = ?1")?;
+            let mut updated = 0usize;
+            let mut seen = HashSet::new();
+            for &id in ids {
+                if seen.insert(id) {
+                    updated += stmt.execute(params![id.to_string(), pinned])?;
+                }
+            }
+            Ok(updated)
+        })
+    }
+
+    /// Archives or unarchives multiple conversations in one atomic transaction.
+    pub fn bulk_set_conversations_archived(
+        &self,
+        ids: &[ConversationId],
+        archived: bool,
+    ) -> StoreResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.with_tx(|tx| {
+            let mut stmt =
+                tx.prepare_cached("UPDATE conversations SET archived = ?2 WHERE id = ?1")?;
+            let mut updated = 0usize;
+            let mut seen = HashSet::new();
+            for &id in ids {
+                if seen.insert(id) {
+                    updated += stmt.execute(params![id.to_string(), archived])?;
+                }
+            }
+            Ok(updated)
+        })
+    }
+
+    /// Permanently deletes multiple conversations (and their drafts) in one atomic transaction.
+    pub fn bulk_delete_conversations(
+        &self,
+        ids: &[ConversationId],
+    ) -> StoreResult<Vec<ConversationId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_tx(|tx| {
+            let mut deleted = Vec::new();
+            let mut seen = HashSet::new();
+            let mut stmt = tx.prepare_cached("DELETE FROM conversations WHERE id = ?1")?;
+            for &id in ids {
+                if !seen.insert(id) {
+                    continue;
+                }
+                delete_composer_draft_tx(tx, Some(id))?;
+                if stmt.execute(params![id.to_string()])? > 0 {
+                    deleted.push(id);
+                }
+            }
+            Ok(deleted)
         })
     }
 

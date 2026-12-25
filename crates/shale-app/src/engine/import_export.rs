@@ -136,6 +136,86 @@ pub(super) fn dispatch_export_conversation(
     }
 }
 
+pub(super) async fn handle_bulk_export_conversations(
+    state: &Arc<EngineState>,
+    conversation_ids: Vec<ConversationId>,
+    format: ExportFormat,
+) {
+    if conversation_ids.is_empty() {
+        return;
+    }
+    let flatpak_sandbox = state.config.flatpak_sandbox;
+    if flatpak_sandbox {
+        state.notify(
+            NotificationLevel::Warning,
+            "Export Failed",
+            sandbox_refusal(SANDBOX_NEEDS_DIALOG).to_string(),
+        );
+        return;
+    }
+    let export_dir_override = state.config.export_dir_override.clone();
+    let task_state = Arc::clone(state);
+    let res = tokio::task::spawn_blocking(move || {
+        let mut exported = 0usize;
+        let mut failed = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for id in conversation_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let result = (|| -> shale_store::StoreResult<()> {
+                let mut tree = match task_state.cached_tree_clone(id) {
+                    Some(tree) => tree,
+                    None => task_state.load_tree_blocking(id)?,
+                };
+                task_state.overlay_live_stream_onto_tree(id, &mut tree);
+                if format == ExportFormat::Json
+                    && tree.conversation().model_params.is_none()
+                    && task_state.store.is_local_conversation(id)?
+                {
+                    tree.conversation_mut().model_params = Some(ModelParams {
+                        local_only: true,
+                        ..ModelParams::default()
+                    });
+                }
+                let title = export_title(&tree, format);
+                let resolved =
+                    resolve_export_path("", &title, format, export_dir_override.as_deref())?;
+                let (payload, _redactions) = render_export(&task_state.store, &tree, format)?;
+                write_generated_file(&resolved, "conversation", payload.as_bytes(), false)?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => exported += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        (exported, failed)
+    })
+    .await;
+
+    match res {
+        Ok((exported, 0)) => {
+            state.notify(
+                NotificationLevel::Success,
+                "Bulk Export Complete",
+                format!(
+                    "Exported {exported} conversation{}.",
+                    if exported == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        Ok((exported, failed)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Bulk Export Finished with Errors",
+                format!("Exported {exported}, failed {failed}."),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "bulk_export_conversations panicked"),
+    }
+}
+
 async fn handle_export_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,

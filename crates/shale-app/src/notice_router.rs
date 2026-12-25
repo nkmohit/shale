@@ -311,6 +311,8 @@ mod tests {
                             title: chat.title,
                             folder_id: None,
                             pinned: false,
+                            archived: false,
+                            tags: Vec::new(),
                             preset_id: None,
                             created_at: chat.created_at,
                             updated_at: chat.updated_at,

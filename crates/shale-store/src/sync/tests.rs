@@ -141,6 +141,8 @@ pub(super) fn snapshot(store: &Store) -> BTreeMap<String, String> {
                 ("prompt_templates", records::RecordKind::PromptTemplate),
                 ("conversations", records::RecordKind::ConversationTitle),
                 ("conversations", records::RecordKind::ConversationPinned),
+                ("conversations", records::RecordKind::ConversationArchived),
+                ("conversations", records::RecordKind::ConversationTags),
                 ("conversations", records::RecordKind::ConversationFolder),
                 ("conversations", records::RecordKind::ConversationPreset),
                 ("messages", records::RecordKind::Message),

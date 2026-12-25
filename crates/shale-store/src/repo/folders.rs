@@ -1,27 +1,42 @@
-//! Conversation folder CRUD.
+//! Conversation folder CRUD, reordering, and nesting validation.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use shale_core::{Folder, FolderId, FolderSettings};
+use shale_core::{Folder, FolderId, FolderSettings, MAX_FOLDER_DEPTH};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
 use super::{expect_one, parse_id, parse_opt_id};
 
-const FOLDER_COLUMNS: &str = "id, name, sort_order, instructions, default_preset_id";
+const FOLDER_COLUMNS: &str = "id, name, sort_order, parent_id, instructions, default_preset_id";
 
-type RawFolderRow = (String, String, i32, Option<String>, Option<String>);
+type RawFolderRow = (
+    String,
+    String,
+    i32,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn read_folder_row(r: &Row<'_>) -> rusqlite::Result<RawFolderRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
 }
 
 fn build_folder(row: RawFolderRow) -> StoreResult<Folder> {
-    let (id, name, sort_order, instructions, default_preset_id) = row;
+    let (id, name, sort_order, parent_id, instructions, default_preset_id) = row;
     Ok(Folder {
         id: parse_id("folder id", &id)?,
         name,
         sort_order,
+        parent_id: parse_opt_id("folder parent", parent_id)?,
         instructions,
         default_preset_id: parse_opt_id("folder preset", default_preset_id)?,
     })
@@ -36,18 +51,118 @@ pub(super) fn load_folder(conn: &Connection, id: FolderId) -> StoreResult<Folder
     build_folder(row)
 }
 
+/// Verifies that placing `folder_id` (or a new folder when `None`) under `parent_id`
+/// references an existing parent, introduces no ancestor cycle, and stays within
+/// [`MAX_FOLDER_DEPTH`].
+pub(crate) fn validate_folder_parent_tx(
+    conn: &Connection,
+    folder_id: Option<FolderId>,
+    parent_id: Option<FolderId>,
+) -> StoreResult<()> {
+    let Some(parent_id) = parent_id else {
+        return Ok(());
+    };
+    if folder_id == Some(parent_id) {
+        return Err(StoreError::InvalidInput(
+            "A folder cannot be moved inside itself.".to_owned(),
+        ));
+    }
+    let parent_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1)",
+        params![parent_id.to_string()],
+        |r| r.get(0),
+    )?;
+    if !parent_exists {
+        return Err(StoreError::not_found("folder", parent_id));
+    }
+
+    let max_walk = i64::try_from(MAX_FOLDER_DEPTH.saturating_add(64)).unwrap_or(68);
+    let parent_depth: usize = if let Some(moving_id) = folder_id {
+        let (cycle, depth): (bool, i64) = conn.query_row(
+            "WITH RECURSIVE ancestors(id, parent_id, depth) AS (
+                 SELECT id, parent_id, 1
+                 FROM folders
+                 WHERE id = ?1
+                 UNION
+                 SELECT f.id, f.parent_id, a.depth + 1
+                 FROM folders f
+                 JOIN ancestors a ON f.id = a.parent_id
+                 WHERE a.depth < ?3
+             )
+             SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2),
+                    COALESCE(MAX(depth), 0)
+             FROM ancestors",
+            params![parent_id.to_string(), moving_id.to_string(), max_walk],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if cycle {
+            return Err(StoreError::InvalidInput(
+                "Cannot move a folder into one of its own subfolders.".to_owned(),
+            ));
+        }
+        usize::try_from(depth).unwrap_or(MAX_FOLDER_DEPTH.saturating_add(1))
+    } else {
+        let depth: i64 = conn.query_row(
+            "WITH RECURSIVE ancestors(id, parent_id, depth) AS (
+                 SELECT id, parent_id, 1
+                 FROM folders
+                 WHERE id = ?1
+                 UNION
+                 SELECT f.id, f.parent_id, a.depth + 1
+                 FROM folders f
+                 JOIN ancestors a ON f.id = a.parent_id
+                 WHERE a.depth < ?2
+             )
+             SELECT COALESCE(MAX(depth), 0) FROM ancestors",
+            params![parent_id.to_string(), max_walk],
+            |r| r.get(0),
+        )?;
+        usize::try_from(depth).unwrap_or(MAX_FOLDER_DEPTH.saturating_add(1))
+    };
+
+    let subtree_height: usize = if let Some(moving_id) = folder_id {
+        let height: i64 = conn.query_row(
+            "WITH RECURSIVE descendants(id, depth) AS (
+                 SELECT id, 1
+                 FROM folders
+                 WHERE id = ?1
+                 UNION
+                 SELECT f.id, d.depth + 1
+                 FROM folders f
+                 JOIN descendants d ON f.parent_id = d.id
+                 WHERE d.depth < ?2
+             )
+             SELECT COALESCE(MAX(depth), 1) FROM descendants",
+            params![moving_id.to_string(), max_walk],
+            |r| r.get(0),
+        )?;
+        usize::try_from(height).unwrap_or(MAX_FOLDER_DEPTH.saturating_add(1))
+    } else {
+        1
+    };
+
+    if parent_depth.saturating_add(subtree_height) > MAX_FOLDER_DEPTH {
+        return Err(StoreError::InvalidInput(format!(
+            "Folders can only be nested up to {MAX_FOLDER_DEPTH} levels deep."
+        )));
+    }
+    Ok(())
+}
+
 /// Folders.
 impl Store {
-    /// Inserts a folder.
+    /// Inserts a folder, validating `folder.parent_id` if present.
     pub fn create_folder(&self, folder: &Folder) -> StoreResult<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO folders (id, name, sort_order, instructions, default_preset_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+        self.with_tx(|tx| {
+            validate_folder_parent_tx(tx, None, folder.parent_id)?;
+            tx.execute(
+                "INSERT INTO folders (id, name, sort_order, parent_id, instructions, default_preset_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     folder.id.to_string(),
                     folder.name,
                     folder.sort_order,
+                    folder.parent_id.map(|p| p.to_string()),
                     folder.instructions,
                     folder.default_preset_id.map(|p| p.to_string()),
                 ],
@@ -123,8 +238,36 @@ impl Store {
         })
     }
 
+    /// Updates `sort_order` for every listed folder (`0, 1, 2, ...`) in one atomic transaction.
+    pub fn reorder_folders(&self, ordered_ids: &[FolderId]) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let mut stmt = tx.prepare_cached("UPDATE folders SET sort_order = ?2 WHERE id = ?1")?;
+            for (idx, id) in ordered_ids.iter().enumerate() {
+                let order = i32::try_from(idx).unwrap_or(i32::MAX);
+                let n = stmt.execute(params![id.to_string(), order])?;
+                expect_one(n, "folder", *id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Moves a folder under `parent_id` (`None` = top-level) after rejecting missing parents,
+    /// ancestor cycles, and nesting beyond [`MAX_FOLDER_DEPTH`].
+    pub fn move_folder(&self, id: FolderId, parent_id: Option<FolderId>) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let _ = load_folder(tx, id)?;
+            validate_folder_parent_tx(tx, Some(id), parent_id)?;
+            let n = tx.execute(
+                "UPDATE folders SET parent_id = ?2 WHERE id = ?1",
+                params![id.to_string(), parent_id.map(|p| p.to_string())],
+            )?;
+            expect_one(n, "folder", id)
+        })
+    }
+
     /// Deletes a folder; its conversations become unfiled and keep their copy of its
-    /// setup. Returns `false` if absent.
+    /// setup, and any child folders become top-level via `ON DELETE SET NULL`.
+    /// Returns `false` if absent.
     pub fn delete_folder(&self, id: FolderId) -> StoreResult<bool> {
         self.with_conn(|conn| {
             Ok(conn.execute("DELETE FROM folders WHERE id = ?1", params![id.to_string()])? > 0)

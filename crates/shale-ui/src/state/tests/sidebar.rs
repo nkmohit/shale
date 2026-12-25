@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use shale_core::{
-    Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent,
+    AppCommand, Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent,
     DEFAULT_MODEL_ID, Folder, FolderId, Message, MessageStatus, ProviderKind,
 };
 
@@ -30,6 +30,8 @@ fn conversation_summary_updated_upserts_and_preserves_sidebar_sort_order() {
             title: "Older".into(),
             folder_id: None,
             pinned: false,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             created_at: now - Duration::minutes(30),
             updated_at: now - Duration::minutes(30),
@@ -43,6 +45,8 @@ fn conversation_summary_updated_upserts_and_preserves_sidebar_sort_order() {
             title: "Newest".into(),
             folder_id: None,
             pinned: false,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             created_at: now - Duration::minutes(5),
             updated_at: now - Duration::minutes(5),
@@ -56,6 +60,8 @@ fn conversation_summary_updated_upserts_and_preserves_sidebar_sort_order() {
             title: "Middle".into(),
             folder_id: None,
             pinned: false,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             created_at: now - Duration::minutes(15),
             updated_at: now - Duration::minutes(15),
@@ -74,6 +80,8 @@ fn conversation_summary_updated_upserts_and_preserves_sidebar_sort_order() {
             title: "Older (Pinned)".into(),
             folder_id: None,
             pinned: true,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             created_at: now - Duration::minutes(30),
             updated_at: now - Duration::minutes(30),
@@ -126,6 +134,8 @@ fn sidebar_cache_memoizes_grouping_across_stream_deltas_and_invalidates_on_updat
             title: format!("Conversation {i:04}"),
             folder_id: fid,
             pinned,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             created_at: updated_at,
             updated_at,
@@ -371,6 +381,8 @@ fn sidebar_summary(title: &str, updated_at: DateTime<Utc>) -> ConversationSummar
         title: title.into(),
         folder_id: None,
         pinned: false,
+        archived: false,
+        tags: Vec::new(),
         preset_id: None,
         created_at: updated_at,
         updated_at,
@@ -652,4 +664,132 @@ fn left_and_right_walk_sidebar_folders_like_a_tree() {
     assert!(!state.step_sidebar_tree(false));
     assert!(state.step_sidebar_tree(true));
     assert!(state.collapsed_folders.is_empty());
+}
+
+#[test]
+fn archived_conversations_are_excluded_from_default_sidebar_and_search() {
+    let now = Utc::now();
+    let active = sidebar_summary("Active needle", now);
+    let mut archived = sidebar_summary("Archived needle", now - Duration::minutes(1));
+    archived.archived = true;
+    let folder = Folder::new("Work", 0);
+    archived.folder_id = Some(folder.id);
+    let mut state = ShaleUiState {
+        conversations: vec![active.clone(), archived.clone()],
+        folders: vec![folder],
+        ..ShaleUiState::default()
+    };
+
+    assert_eq!(state.archived_conversation_count(), 1);
+    assert_eq!(state.visible_sidebar_conversation_ids(), vec![active.id]);
+
+    // Sidebar search still hides archived conversations when show_archived is false.
+    state.set_sidebar_search_query("needle".into());
+    assert_eq!(state.visible_sidebar_conversation_ids(), vec![active.id]);
+
+    // Turning show_archived on reveals archived rows under ARCHIVED (including in search).
+    state.toggle_show_archived();
+    let visible = state.visible_sidebar_conversation_ids();
+    assert_eq!(visible, vec![active.id, archived.id]);
+    assert!(state.sidebar_display_rows().iter().any(|r| matches!(
+        r,
+        SidebarDisplayRow::SectionHeader(SidebarSection::Archived)
+    )));
+    assert!(!state.is_listed_in_folder(archived.id, archived.folder_id.unwrap()));
+}
+
+#[test]
+fn nested_folders_group_indent_count_and_guard_cycles_and_depth() {
+    let root = Folder::new("Engineering", 0);
+    let mut child = Folder::new("Rust", 1);
+    child.parent_id = Some(root.id);
+    let mut grandchild = Folder::new("GPUI", 2);
+    grandchild.parent_id = Some(child.id);
+    let mut deep_chat = sidebar_summary("Layout tree", Utc::now());
+    deep_chat.folder_id = Some(grandchild.id);
+
+    let mut state = ShaleUiState {
+        conversations: vec![deep_chat],
+        folders: vec![root.clone(), child, grandchild.clone()],
+        ..ShaleUiState::default()
+    };
+
+    let rows = state.sidebar_display_rows();
+    let depths: Vec<_> = rows
+        .iter()
+        .filter_map(|r| match r {
+            SidebarDisplayRow::Folder {
+                name,
+                depth,
+                item_count,
+                ..
+            } => Some((name.clone(), *depth, *item_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        depths,
+        vec![
+            ("Engineering".to_owned(), 0, 1),
+            ("Rust".to_owned(), 1, 1),
+            ("GPUI".to_owned(), 2, 1),
+        ]
+    );
+
+    // Cycle check refuses placing root under its grandchild.
+    assert!(!state.can_nest_folder(root.id, Some(root.id)));
+    assert!(!state.can_nest_folder(root.id, Some(grandchild.id)));
+
+    // Depth check refuses adding a 2-level subtree under a depth-3 folder (total 5 > 4).
+    let mut l4 = Folder::new("L4", 3);
+    l4.parent_id = Some(grandchild.id);
+    state.folders.push(l4.clone());
+    assert!(!state.can_nest_folder(root.id, Some(l4.id)));
+
+    // Keyboard outdent / reorder emit expected AppCommands.
+    assert!(matches!(
+        state.move_folder_keyboard(grandchild.id, crate::state::FolderKeyboardMove::Outdent),
+        Some(AppCommand::MoveFolder { folder_id, parent_id })
+            if folder_id == grandchild.id && parent_id == Some(root.id)
+    ));
+    assert!(matches!(
+        state.move_folder_keyboard(grandchild.id, crate::state::FolderKeyboardMove::Up),
+        Some(AppCommand::ReorderFolders { .. })
+    ));
+}
+
+#[test]
+fn tag_filter_and_multi_select_helpers_work() {
+    let now = Utc::now();
+    let mut c1 = sidebar_summary("First", now);
+    c1.tags = vec!["rust".into(), "ui".into()];
+    let mut c2 = sidebar_summary("Second", now - Duration::minutes(1));
+    c2.tags = vec!["rust".into()];
+    let c3 = sidebar_summary("Third", now - Duration::minutes(2));
+
+    let mut state = ShaleUiState {
+        conversations: vec![c1.clone(), c2.clone(), c3.clone()],
+        ..ShaleUiState::default()
+    };
+
+    assert_eq!(
+        state.available_sidebar_tags(),
+        vec![("rust".to_owned(), 2), ("ui".to_owned(), 1)]
+    );
+
+    state.set_active_tag_filter(Some(" #UI ".into()));
+    assert_eq!(state.visible_sidebar_conversation_ids(), vec![c1.id]);
+
+    state.set_active_tag_filter(None);
+    state.toggle_select_conversation(c1.id);
+    state.select_conversation_range(c3.id);
+    assert_eq!(state.selected_conversation_ids.len(), 3);
+
+    state.toggle_select_conversation(c2.id);
+    assert_eq!(state.selected_conversation_ids.len(), 2);
+    assert!(state.selected_conversation_ids.contains(&c1.id));
+    assert!(state.selected_conversation_ids.contains(&c3.id));
+
+    state.clear_conversation_selection();
+    assert!(state.selected_conversation_ids.is_empty());
 }

@@ -59,6 +59,11 @@ pub enum StoreError {
     #[error("import error: {0}")]
     Import(String),
 
+    /// A mutation was rejected because its inputs violate a storage invariant (such as a folder
+    /// cycle or maximum nesting depth).
+    #[error("{0}")]
+    InvalidInput(String),
+
     /// An import stopped after some of its conversations were already saved.
     #[error("{source}{}", kept_conversations_note(.report))]
     ImportInterrupted {

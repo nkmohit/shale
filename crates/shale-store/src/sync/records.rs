@@ -52,6 +52,8 @@ pub(crate) enum RecordKind {
     Conversation,
     ConversationTitle,
     ConversationPinned,
+    ConversationArchived,
+    ConversationTags,
     ConversationFolder,
     ConversationPreset,
     /// The copy of the instructions and preset of its folder that a chat keeps.
@@ -62,9 +64,11 @@ pub(crate) enum RecordKind {
 }
 
 /// Fields of a conversation, in the order they are written after its header.
-pub(crate) const CONVERSATION_FIELDS: [RecordKind; 6] = [
+pub(crate) const CONVERSATION_FIELDS: [RecordKind; 8] = [
     RecordKind::ConversationTitle,
     RecordKind::ConversationPinned,
+    RecordKind::ConversationArchived,
+    RecordKind::ConversationTags,
     RecordKind::ConversationFolder,
     RecordKind::ConversationPreset,
     RecordKind::ConversationFolderSetup,
@@ -82,6 +86,8 @@ impl RecordKind {
             Self::Conversation => "conversation",
             Self::ConversationTitle => "conversation_title",
             Self::ConversationPinned => "conversation_pinned",
+            Self::ConversationArchived => "conversation_archived",
+            Self::ConversationTags => "conversation_tags",
             Self::ConversationFolder => "conversation_folder",
             Self::ConversationPreset => "conversation_preset",
             Self::ConversationFolderSetup => "conversation_folder_setup",
@@ -109,6 +115,8 @@ impl RecordKind {
             self,
             Self::ConversationTitle
                 | Self::ConversationPinned
+                | Self::ConversationArchived
+                | Self::ConversationTags
                 | Self::ConversationFolder
                 | Self::ConversationPreset
                 | Self::ConversationFolderSetup
@@ -329,9 +337,10 @@ fn into_map(preferences: &AppPreferences) -> StoreResult<Map<String, Value>> {
 pub(crate) fn is_initial_value(key: &RecordKey, payload: &Value) -> StoreResult<bool> {
     Ok(match key.kind {
         RecordKind::ConversationTitle => payload.as_str() == Some(""),
-        RecordKind::ConversationPinned | RecordKind::ConversationLocalOnly => {
-            payload.as_bool() == Some(false)
-        }
+        RecordKind::ConversationPinned
+        | RecordKind::ConversationArchived
+        | RecordKind::ConversationLocalOnly => payload.as_bool() == Some(false),
+        RecordKind::ConversationTags => payload.as_array().is_some_and(Vec::is_empty),
         RecordKind::ConversationFolder
         | RecordKind::ConversationPreset
         | RecordKind::ConversationFolderSetup => payload.is_null(),
@@ -385,14 +394,15 @@ pub(crate) fn read_local(conn: &Connection, key: &RecordKey) -> StoreResult<Opti
     let payload = match key.kind {
         RecordKind::Folder => conn
             .prepare_cached(
-                "SELECT name, sort_order, instructions, default_preset_id FROM folders WHERE id = ?1",
+                "SELECT name, sort_order, parent_id, instructions, default_preset_id FROM folders WHERE id = ?1",
             )?
             .query_row(params![id], |r| {
                 Ok(json!({
                     "name": r.get::<_, String>(0)?,
                     "sort_order": r.get::<_, i32>(1)?,
-                    "instructions": r.get::<_, Option<String>>(2)?,
-                    "default_preset_id": r.get::<_, Option<String>>(3)?,
+                    "parent_id": r.get::<_, Option<String>>(2)?,
+                    "instructions": r.get::<_, Option<String>>(3)?,
+                    "default_preset_id": r.get::<_, Option<String>>(4)?,
                 }))
             })
             .optional()?,
@@ -418,6 +428,15 @@ pub(crate) fn read_local(conn: &Connection, key: &RecordKey) -> StoreResult<Opti
         RecordKind::ConversationPinned => {
             conversation_field("pinned")?.map(|v| json!(v.as_i64() != Some(0)))
         }
+        RecordKind::ConversationArchived => {
+            conversation_field("archived")?.map(|v| json!(v.as_i64() != Some(0)))
+        }
+        RecordKind::ConversationTags => match conversation_field("tags_json")? {
+            Some(Value::String(raw)) => serde_json::from_str::<Vec<String>>(&raw)
+                .ok()
+                .map(|tags| json!(shale_core::normalize_tags(tags))),
+            _ => None,
+        },
         RecordKind::ConversationFolder => conversation_field("folder_id")?,
         RecordKind::ConversationPreset => conversation_field("preset_id")?,
         // Text that cannot be read counts as missing, so it is neither sent nor replaced.
@@ -506,33 +525,43 @@ pub(crate) fn write_local(
                 name: String,
                 sort_order: i32,
                 #[serde(default)]
+                parent_id: Option<FolderId>,
+                #[serde(default)]
                 instructions: Option<String>,
                 #[serde(default)]
                 default_preset_id: Option<PresetId>,
             }
             let parsed: FolderPayload = parse_payload(payload)?;
+            let folder_id = repo::parse_id::<FolderId>("folder id", id)?;
+            let parent_invalid = parsed.parent_id.is_some()
+                && repo::validate_folder_parent_tx(conn, Some(folder_id), parsed.parent_id)
+                    .is_err();
             let folder = Folder {
-                id: repo::parse_id::<FolderId>("folder id", id)?,
+                id: folder_id,
                 name: parsed.name,
                 sort_order: parsed.sort_order,
+                parent_id: parsed.parent_id.filter(|_| !parent_invalid),
                 instructions: parsed.instructions,
                 default_preset_id: parsed.default_preset_id,
             };
             conn.execute(
-                "INSERT INTO folders (id, name, sort_order, instructions, default_preset_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO folders (id, name, sort_order, parent_id, instructions, default_preset_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET
                      name = excluded.name, sort_order = excluded.sort_order,
+                     parent_id = excluded.parent_id,
                      instructions = excluded.instructions,
                      default_preset_id = excluded.default_preset_id",
                 params![
                     folder.id.to_string(),
                     folder.name,
                     folder.sort_order,
+                    folder.parent_id.map(|id| id.to_string()),
                     folder.instructions,
                     folder.default_preset_id.map(|id| id.to_string())
                 ],
             )?;
+            return Ok(parent_invalid);
         }
         RecordKind::Preset => {
             let mut preset: AssistantPreset = parse_payload(payload)?;
@@ -566,6 +595,16 @@ pub(crate) fn write_local(
         }
         RecordKind::ConversationPinned => {
             set_field("pinned", &parse_payload::<bool>(payload)?)?;
+        }
+        RecordKind::ConversationArchived => {
+            set_field("archived", &parse_payload::<bool>(payload)?)?;
+        }
+        RecordKind::ConversationTags => {
+            if row_exists(conn, "conversations", id)? {
+                let conv_id = repo::parse_id::<ConversationId>("conversation id", id)?;
+                let tags: Vec<String> = parse_payload(payload)?;
+                let _ = repo::set_conversation_tags_tx(conn, conv_id, &tags)?;
+            }
         }
         RecordKind::ConversationFolder => {
             let folder = parse_payload::<Option<FolderId>>(payload)?.map(|f| f.to_string());

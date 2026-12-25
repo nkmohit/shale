@@ -2089,6 +2089,8 @@ fn convert(
         folder_id: None,
         folder_context: None,
         pinned: false,
+        archived: false,
+        tags: Vec::new(),
         preset_id: None,
         model_binding: None,
         model_params: None,

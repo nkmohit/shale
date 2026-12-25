@@ -193,6 +193,9 @@ pub(crate) struct SidebarListSyncKey {
     pub(crate) active_thread_menu_id: Option<ConversationId>,
     pub(crate) renaming_conversation_id: Option<ConversationId>,
     pub(crate) renaming_folder_id: Option<FolderId>,
+    pub(crate) tagging_conversation_id: Option<ConversationId>,
+    pub(crate) show_archived: bool,
+    pub(crate) active_tag_filter: Option<String>,
 }
 
 /// Tracks which artifact revision the Artifact Pane code scroll positions belong to,
@@ -304,6 +307,7 @@ pub struct ShaleRootView {
     pub(crate) arena_entrance_generation: u64,
     pub(crate) sidebar_search_input: Entity<InputState>,
     pub(crate) new_folder_input: Option<Entity<InputState>>,
+    pub(crate) tag_input: Option<Entity<InputState>>,
     pub(crate) rename_input: Option<Entity<InputState>>,
     pub(crate) rating_note_input: Entity<InputState>,
     /// Contains the note field and its buttons, to notice when the focus leaves them.

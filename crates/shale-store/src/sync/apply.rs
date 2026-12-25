@@ -134,6 +134,8 @@ fn describe(key: &RecordKey, payload: &Value) -> String {
             format!("chat title \"{}\"", payload.as_str().unwrap_or("untitled"))
         }
         RecordKind::ConversationPinned => "a chat's pin state".to_owned(),
+        RecordKind::ConversationArchived => "a chat's archive state".to_owned(),
+        RecordKind::ConversationTags => "a chat's tags".to_owned(),
         RecordKind::ConversationFolder => "a chat's folder".to_owned(),
         RecordKind::ConversationPreset => "a chat's preset".to_owned(),
         RecordKind::ConversationFolderSetup => "the folder instructions of a chat".to_owned(),

@@ -2123,6 +2123,8 @@ fn open_existing_chat(
                 title: conversation.title.clone(),
                 folder_id: None,
                 pinned: false,
+                archived: false,
+                tags: Vec::new(),
                 preset_id: None,
                 created_at: conversation.created_at,
                 updated_at: conversation.updated_at,

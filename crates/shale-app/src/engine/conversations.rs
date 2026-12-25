@@ -951,6 +951,310 @@ pub(super) async fn handle_move_conversation_to_folder(
     }
 }
 
+pub(super) async fn handle_reorder_folders(state: &Arc<EngineState>, ordered_ids: Vec<FolderId>) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.reorder_folders(&ordered_ids)).await {
+        Ok(Ok(())) => {
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Folder Reorder Failed",
+                format!("{err}"),
+            );
+            state.emit_conversations_loaded().await;
+        }
+        Err(err) => tracing::error!(error = %err, "reorder_folders panicked"),
+    }
+}
+
+pub(super) async fn handle_move_folder(
+    state: &Arc<EngineState>,
+    folder_id: FolderId,
+    parent_id: Option<FolderId>,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.move_folder(folder_id, parent_id)).await {
+        Ok(Ok(())) => {
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(shale_store::StoreError::InvalidInput(msg))) => {
+            state.notify(NotificationLevel::Warning, "Cannot Move Folder", msg);
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Folder Move Failed",
+                format!("{err}"),
+            );
+            state.emit_conversations_loaded().await;
+        }
+        Err(err) => tracing::error!(error = %err, "move_folder panicked"),
+    }
+}
+
+pub(super) async fn handle_archive_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    archived: bool,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.set_conversation_archived(conversation_id, archived)?;
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Archive Failed",
+                format!("Could not update archive state: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "archive task panicked"),
+    }
+}
+
+pub(super) async fn handle_add_conversation_tag(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    tag: String,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let _ = store.add_conversation_tag(conversation_id, &tag)?;
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Tag Update Failed",
+                format!("Could not add tag: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "add_conversation_tag panicked"),
+    }
+}
+
+pub(super) async fn handle_remove_conversation_tag(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    tag: String,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let _ = store.remove_conversation_tag(conversation_id, &tag)?;
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Tag Update Failed",
+                format!("Could not remove tag: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "remove_conversation_tag panicked"),
+    }
+}
+
+pub(super) async fn handle_bulk_move_conversations_to_folder(
+    state: &Arc<EngineState>,
+    conversation_ids: Vec<ConversationId>,
+    folder_id: Option<FolderId>,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.bulk_move_conversations_to_folder(&conversation_ids, folder_id)?;
+        let updated = conversation_ids
+            .into_iter()
+            .filter_map(|id| store.get_conversation(id).ok())
+            .collect::<Vec<_>>();
+        Ok::<_, shale_store::StoreError>(updated)
+    })
+    .await
+    {
+        Ok(Ok(updated)) => {
+            for conv in updated {
+                state.update_cached_conversation(&conv);
+                state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+            }
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Bulk Move Failed",
+                format!("{err}"),
+            );
+            state.emit_conversations_loaded().await;
+        }
+        Err(err) => tracing::error!(error = %err, "bulk_move_conversations_to_folder panicked"),
+    }
+}
+
+pub(super) async fn handle_bulk_pin_conversations(
+    state: &Arc<EngineState>,
+    conversation_ids: Vec<ConversationId>,
+    pinned: bool,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.bulk_set_conversations_pinned(&conversation_ids, pinned)?;
+        let updated = conversation_ids
+            .into_iter()
+            .filter_map(|id| store.get_conversation(id).ok())
+            .collect::<Vec<_>>();
+        Ok::<_, shale_store::StoreError>(updated)
+    })
+    .await
+    {
+        Ok(Ok(updated)) => {
+            for conv in updated {
+                state.update_cached_conversation(&conv);
+                state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+            }
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Bulk Pin Failed",
+                format!("{err}"),
+            );
+            state.emit_conversations_loaded().await;
+        }
+        Err(err) => tracing::error!(error = %err, "bulk_pin_conversations panicked"),
+    }
+}
+
+pub(super) async fn handle_bulk_archive_conversations(
+    state: &Arc<EngineState>,
+    conversation_ids: Vec<ConversationId>,
+    archived: bool,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.bulk_set_conversations_archived(&conversation_ids, archived)?;
+        let updated = conversation_ids
+            .into_iter()
+            .filter_map(|id| store.get_conversation(id).ok())
+            .collect::<Vec<_>>();
+        Ok::<_, shale_store::StoreError>(updated)
+    })
+    .await
+    {
+        Ok(Ok(updated)) => {
+            for conv in updated {
+                state.update_cached_conversation(&conv);
+                state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+            }
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Bulk Archive Failed",
+                format!("{err}"),
+            );
+            state.emit_conversations_loaded().await;
+        }
+        Err(err) => tracing::error!(error = %err, "bulk_archive_conversations panicked"),
+    }
+}
+
+pub(super) async fn handle_bulk_delete_conversations(
+    state: &Arc<EngineState>,
+    conversation_ids: Vec<ConversationId>,
+) {
+    for &id in &conversation_ids {
+        state
+            .cancel_and_drain_conversation_stream(id, None, true, "conversation deleted")
+            .await;
+        state.invalidate_cached_tree(id);
+    }
+    let ids_for_store = conversation_ids.clone();
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let deleted = store.bulk_delete_conversations(&ids_for_store)?;
+        let _ = store.shrink_memory();
+        Ok::<_, shale_store::StoreError>(deleted)
+    })
+    .await
+    {
+        Ok(Ok(deleted)) => {
+            for id in &deleted {
+                state.invalidate_cached_tree(*id);
+                if let Ok(mut pending) = state.pending_message_deletions.lock() {
+                    pending.retain(|&(pending_id, _)| pending_id != *id);
+                }
+                state.forget_unsaved_replies(*id).await;
+                state.forget_drafts(*id);
+                state.emit(CoreEvent::ConversationDeleted {
+                    conversation_id: *id,
+                });
+            }
+            state.dispatch_rating_summary();
+            state.emit_conversations_loaded().await;
+            if !deleted.is_empty() {
+                state.notify(
+                    NotificationLevel::Info,
+                    "Conversations Deleted",
+                    format!(
+                        "Deleted {} conversation{}.",
+                        deleted.len(),
+                        if deleted.len() == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            for id in conversation_ids {
+                state.clear_conversation_deleted(id);
+            }
+            state.notify(
+                NotificationLevel::Error,
+                "Bulk Delete Failed",
+                format!("{err}"),
+            );
+            state.emit_conversations_loaded().await;
+        }
+        Err(err) => {
+            for id in conversation_ids {
+                state.clear_conversation_deleted(id);
+            }
+            tracing::error!(error = %err, "bulk_delete_conversations panicked");
+        }
+    }
+}
+
 impl EngineState {
     pub(super) async fn emit_conversations_loaded(self: &Arc<Self>) -> Vec<ConversationId> {
         let store = Arc::clone(&self.store);

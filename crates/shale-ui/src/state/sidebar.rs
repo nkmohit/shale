@@ -1,20 +1,35 @@
 //! The sidebar: conversations by day and folder, search and keyboard focus.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{
     DateTime, Datelike as _, Duration, FixedOffset, Local, NaiveDate, NaiveTime, Offset as _,
     TimeZone, Utc,
 };
-use shale_core::{ConversationId, ConversationSummary, Folder, FolderId};
+use shale_core::{
+    AppCommand, ConversationId, ConversationSummary, Folder, FolderId, MAX_FOLDER_DEPTH,
+};
 
 use super::ShaleUiState;
 
+/// Keyboard reorganization action on a focused sidebar folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderKeyboardMove {
+    /// Swap with the previous sibling folder (`Alt+Up`).
+    Up,
+    /// Swap with the next sibling folder (`Alt+Down`).
+    Down,
+    /// Nest under the previous sibling folder (`Alt+Right`).
+    Indent,
+    /// Lift up to the parent folder's parent (`Alt+Left`).
+    Outdent,
+}
+
 /// Heading of a group of conversations in the sidebar.
 ///
-/// Everything but [`Self::Pinned`] is chosen by the calendar day of the last update in the
-/// user's time zone, not by the hours elapsed since then.
+/// Everything but [`Self::Pinned`] and [`Self::Archived`] is chosen by the calendar day of the
+/// last update in the user's time zone, not by the hours elapsed since then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarSection {
     Pinned,
@@ -26,6 +41,8 @@ pub enum SidebarSection {
     Previous30Days,
     /// Older than that, one section per calendar month, identified by its first day.
     Month(NaiveDate),
+    /// Archived conversations (only shown when `show_archived` is enabled).
+    Archived,
 }
 
 impl SidebarSection {
@@ -52,6 +69,7 @@ impl SidebarSection {
             Self::Previous7Days => (3, 0),
             Self::Previous30Days => (4, 0),
             Self::Month(first_day) => (5, -first_day.num_days_from_ce()),
+            Self::Archived => (6, 0),
         }
     }
 
@@ -65,6 +83,7 @@ impl SidebarSection {
             Self::Previous7Days => "PREVIOUS 7 DAYS".into(),
             Self::Previous30Days => "PREVIOUS 30 DAYS".into(),
             Self::Month(first_day) => first_day.format("%B %Y").to_string().to_uppercase(),
+            Self::Archived => "ARCHIVED".into(),
         }
     }
 }
@@ -122,27 +141,31 @@ pub enum SidebarFocusTarget {
 pub enum SidebarDisplayRow {
     /// Inline input row when creating a new folder.
     CreateFolderInput,
-    /// Heading above pinned conversations or above one date section.
+    /// Heading above pinned conversations, one date section, or archived conversations.
     SectionHeader(SidebarSection),
     /// `"FOLDERS"` section heading with the `+` add-folder button.
     FoldersHeader,
-    /// Folder row with its index in `folders`, ID, name, item count, and collapsed flag.
+    /// Folder row with its index in `folders`, ID, name, nesting depth, parent, subtree item
+    /// count, and collapsed flag.
     Folder {
         folder_index: usize,
         folder_id: FolderId,
         name: String,
+        depth: usize,
+        parent_id: Option<FolderId>,
         item_count: usize,
         collapsed: bool,
     },
     /// Conversation row with its index in `conversations`, position among the visible
-    /// conversations, recency flag, and folder-indentation flag. The age label is not cached
-    /// here, because it depends on the time of the render.
+    /// conversations, recency flag, folder-indentation flag, and nesting depth. The age label is
+    /// not cached here, because it depends on the time of the render.
     Conversation {
         conversation_index: usize,
         conversation_id: ConversationId,
         flat_index: usize,
         is_today: bool,
         in_folder: bool,
+        folder_depth: usize,
     },
 }
 
@@ -169,13 +192,19 @@ pub(super) struct SidebarCache {
     collapsed_folders_len: usize,
     pub(super) creating_folder: bool,
     pub(super) search_query: String,
+    show_archived: bool,
+    active_tag_filter: Option<String>,
     pub(super) rows: Arc<Vec<SidebarDisplayRow>>,
     visible_conversation_ids: Vec<ConversationId>,
     /// Conversations that pass the filter, including those inside collapsed folders.
     matched_conversation_count: usize,
+    /// Total archived conversations regardless of filter state.
+    archived_count: usize,
+    /// Sorted `(tag, count)` pairs across visible archive scope.
+    available_tags: Vec<(String, usize)>,
     /// Rows that the arrow keys visit, in display order, with their index in `rows`.
     focus_targets: Vec<(SidebarFocusTarget, usize)>,
-    /// Folder of each conversation that is listed in one. Pinned ones are listed outside.
+    /// Folder of each conversation that is listed in one. Pinned/archived ones are listed outside.
     folder_by_conversation: HashMap<ConversationId, FolderId>,
     pub(super) rebuild_count: u64,
 }
@@ -190,28 +219,51 @@ impl SidebarCache {
             && self.collapsed_folders_len == state.collapsed_folders.len()
             && self.creating_folder == state.creating_folder
             && self.search_query == state.sidebar_search_query
+            && self.show_archived == state.show_archived
+            && self.active_tag_filter == state.active_tag_filter
     }
 
     /// Regroups the sidebar for the calendar day and time zone of `now`.
     pub(super) fn rebuild_from<Tz: TimeZone>(&mut self, state: &ShaleUiState, now: &DateTime<Tz>) {
         let query = state.sidebar_search_query.trim().to_lowercase();
         let searching = state.is_sidebar_search_active();
+        let active_tag = state.active_tag_filter.as_deref();
         let zone = now.timezone();
         let today = now.date_naive();
 
+        let folder_exists: HashSet<FolderId> = state.folders.iter().map(|f| f.id).collect();
         let mut pinned: Vec<usize> = Vec::new();
+        let mut archived_rows: Vec<usize> = Vec::new();
         let mut foldered: HashMap<FolderId, Vec<usize>> = HashMap::new();
         let mut dated: Vec<(SidebarSection, usize)> = Vec::new();
         let mut matched_conversation_count = 0usize;
+        let mut archived_count = 0usize;
+        let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
 
         for (conv_idx, conv) in state.conversations.iter().enumerate() {
+            if conv.archived {
+                archived_count += 1;
+                if !state.show_archived {
+                    continue;
+                }
+            }
+            for tag in &conv.tags {
+                *tag_counts.entry(tag.clone()).or_insert(0) += 1;
+            }
+            if let Some(filter_tag) = active_tag
+                && !conv.tags.iter().any(|t| t == filter_tag)
+            {
+                continue;
+            }
             if !query.is_empty() && !conv.title.to_lowercase().contains(&query) {
                 continue;
             }
             matched_conversation_count += 1;
-            if conv.pinned {
+            if conv.archived {
+                archived_rows.push(conv_idx);
+            } else if conv.pinned {
                 pinned.push(conv_idx);
-            } else if let Some(fid) = conv.folder_id {
+            } else if let Some(fid) = conv.folder_id.filter(|fid| folder_exists.contains(fid)) {
                 foldered.entry(fid).or_default().push(conv_idx);
             } else {
                 let updated_day = conv.updated_at.with_timezone(&zone).date_naive();
@@ -221,7 +273,64 @@ impl SidebarCache {
         // Stable, so each section keeps the order of `conversations`.
         dated.sort_by_key(|(section, _)| section.display_order());
 
-        let mut rows = Vec::with_capacity(state.conversations.len() + state.folders.len() + 6);
+        // Group folders by valid parent_id while preserving `state.folders` sibling order.
+        let mut children_by_parent: HashMap<Option<FolderId>, Vec<usize>> = HashMap::new();
+        for (idx, folder) in state.folders.iter().enumerate() {
+            let parent = folder
+                .parent_id
+                .filter(|pid| *pid != folder.id && folder_exists.contains(pid));
+            children_by_parent.entry(parent).or_default().push(idx);
+        }
+
+        // Compute recursive subtree item counts (guarding against any corrupted cycle).
+        let mut subtree_counts: HashMap<FolderId, usize> = HashMap::new();
+        let mut visiting: HashSet<FolderId> = HashSet::new();
+        fn compute_subtree_count(
+            fid: FolderId,
+            folders: &[Folder],
+            children_by_parent: &HashMap<Option<FolderId>, Vec<usize>>,
+            foldered: &HashMap<FolderId, Vec<usize>>,
+            memo: &mut HashMap<FolderId, usize>,
+            visiting: &mut HashSet<FolderId>,
+        ) -> usize {
+            if let Some(&cached) = memo.get(&fid) {
+                return cached;
+            }
+            if !visiting.insert(fid) {
+                return 0;
+            }
+            let mut total = foldered.get(&fid).map_or(0, Vec::len);
+            if let Some(child_indices) = children_by_parent.get(&Some(fid)) {
+                for &child_idx in child_indices {
+                    let child_id = folders[child_idx].id;
+                    total = total.saturating_add(compute_subtree_count(
+                        child_id,
+                        folders,
+                        children_by_parent,
+                        foldered,
+                        memo,
+                        visiting,
+                    ));
+                }
+            }
+            visiting.remove(&fid);
+            memo.insert(fid, total);
+            total
+        }
+        for folder in &state.folders {
+            let _ = compute_subtree_count(
+                folder.id,
+                &state.folders,
+                &children_by_parent,
+                &foldered,
+                &mut subtree_counts,
+                &mut visiting,
+            );
+        }
+
+        let filtering_rows = searching || active_tag.is_some();
+
+        let mut rows = Vec::with_capacity(state.conversations.len() + state.folders.len() + 8);
         let mut visible_ids = Vec::with_capacity(state.conversations.len());
         let mut focus_targets = Vec::with_capacity(state.conversations.len() + state.folders.len());
 
@@ -230,7 +339,8 @@ impl SidebarCache {
                          focus_targets: &mut Vec<(SidebarFocusTarget, usize)>,
                          conv_idx: usize,
                          is_today: bool,
-                         in_folder: bool| {
+                         in_folder: bool,
+                         folder_depth: usize| {
             let conv = &state.conversations[conv_idx];
             let flat_index = visible_ids.len();
             visible_ids.push(conv.id);
@@ -241,6 +351,7 @@ impl SidebarCache {
                 flat_index,
                 is_today,
                 in_folder,
+                folder_depth,
             });
         };
 
@@ -258,23 +369,43 @@ impl SidebarCache {
                     conv_idx,
                     true,
                     false,
+                    0,
                 );
             }
         }
 
-        // A search lists results: folders without a match are left out, and the others are shown
-        // open. `collapsed_folders` is not touched, so ending the search restores the folders.
-        let is_listed = |folder: &Folder| !searching || foldered.contains_key(&folder.id);
-        if state.folders.iter().any(is_listed) {
+        // During search or tag filter, folders without matching items (direct or descendant) are
+        // hidden and matching folders render expanded without mutating `collapsed_folders`.
+        let is_listed =
+            |fid: FolderId| !filtering_rows || subtree_counts.get(&fid).copied().unwrap_or(0) > 0;
+        let has_any_listed_folder = state.folders.iter().any(|f| is_listed(f.id));
+        if has_any_listed_folder {
             rows.push(SidebarDisplayRow::FoldersHeader);
-            for (folder_index, folder) in state.folders.iter().enumerate() {
-                if !is_listed(folder) {
-                    continue;
+            let mut emitted_folders: HashSet<FolderId> = HashSet::new();
+            #[allow(clippy::too_many_arguments)]
+            fn emit_folder_subtree(
+                folder_index: usize,
+                depth: usize,
+                state: &ShaleUiState,
+                children_by_parent: &HashMap<Option<FolderId>, Vec<usize>>,
+                foldered: &HashMap<FolderId, Vec<usize>>,
+                subtree_counts: &HashMap<FolderId, usize>,
+                filtering_rows: bool,
+                searching: bool,
+                emitted: &mut HashSet<FolderId>,
+                rows: &mut Vec<SidebarDisplayRow>,
+                visible_ids: &mut Vec<ConversationId>,
+                focus_targets: &mut Vec<(SidebarFocusTarget, usize)>,
+            ) {
+                let folder = &state.folders[folder_index];
+                if !emitted.insert(folder.id) {
+                    return;
                 }
-                let items = foldered.get(&folder.id).map(Vec::as_slice).unwrap_or(&[]);
-                let collapsed = !searching && state.collapsed_folders.contains(&folder.id);
-                // Folders cannot be toggled during a search, so the arrow keys go from match
-                // to match.
+                let item_count = subtree_counts.get(&folder.id).copied().unwrap_or(0);
+                if filtering_rows && item_count == 0 {
+                    return;
+                }
+                let collapsed = !filtering_rows && state.collapsed_folders.contains(&folder.id);
                 if !searching {
                     focus_targets.push((SidebarFocusTarget::Folder(folder.id), rows.len()));
                 }
@@ -282,20 +413,85 @@ impl SidebarCache {
                     folder_index,
                     folder_id: folder.id,
                     name: folder.name.clone(),
-                    item_count: items.len(),
+                    depth,
+                    parent_id: folder.parent_id,
+                    item_count,
                     collapsed,
                 });
                 if !collapsed {
-                    for &conv_idx in items {
-                        push_conv(
-                            &mut rows,
-                            &mut visible_ids,
-                            &mut focus_targets,
-                            conv_idx,
-                            true,
-                            true,
-                        );
+                    if let Some(child_indices) = children_by_parent.get(&Some(folder.id)) {
+                        for &child_idx in child_indices {
+                            emit_folder_subtree(
+                                child_idx,
+                                depth.saturating_add(1),
+                                state,
+                                children_by_parent,
+                                foldered,
+                                subtree_counts,
+                                filtering_rows,
+                                searching,
+                                emitted,
+                                rows,
+                                visible_ids,
+                                focus_targets,
+                            );
+                        }
                     }
+                    if let Some(items) = foldered.get(&folder.id) {
+                        for &conv_idx in items {
+                            let conv = &state.conversations[conv_idx];
+                            let flat_index = visible_ids.len();
+                            visible_ids.push(conv.id);
+                            focus_targets
+                                .push((SidebarFocusTarget::Conversation(conv.id), rows.len()));
+                            rows.push(SidebarDisplayRow::Conversation {
+                                conversation_index: conv_idx,
+                                conversation_id: conv.id,
+                                flat_index,
+                                is_today: true,
+                                in_folder: true,
+                                folder_depth: depth,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if let Some(roots) = children_by_parent.get(&None) {
+                for &root_idx in roots {
+                    emit_folder_subtree(
+                        root_idx,
+                        0,
+                        state,
+                        &children_by_parent,
+                        &foldered,
+                        &subtree_counts,
+                        filtering_rows,
+                        searching,
+                        &mut emitted_folders,
+                        &mut rows,
+                        &mut visible_ids,
+                        &mut focus_targets,
+                    );
+                }
+            }
+            // Emit any folders orphaned by a cycle in corrupt data so nothing vanishes.
+            for idx in 0..state.folders.len() {
+                if !emitted_folders.contains(&state.folders[idx].id) {
+                    emit_folder_subtree(
+                        idx,
+                        0,
+                        state,
+                        &children_by_parent,
+                        &foldered,
+                        &subtree_counts,
+                        filtering_rows,
+                        searching,
+                        &mut emitted_folders,
+                        &mut rows,
+                        &mut visible_ids,
+                        &mut focus_targets,
+                    );
                 }
             }
         }
@@ -313,7 +509,23 @@ impl SidebarCache {
                 conv_idx,
                 section == SidebarSection::Today,
                 false,
+                0,
             );
+        }
+
+        if !archived_rows.is_empty() {
+            rows.push(SidebarDisplayRow::SectionHeader(SidebarSection::Archived));
+            for conv_idx in archived_rows {
+                push_conv(
+                    &mut rows,
+                    &mut visible_ids,
+                    &mut focus_targets,
+                    conv_idx,
+                    false,
+                    false,
+                    0,
+                );
+            }
         }
 
         self.valid = true;
@@ -324,14 +536,18 @@ impl SidebarCache {
         self.collapsed_folders_len = state.collapsed_folders.len();
         self.creating_folder = state.creating_folder;
         self.search_query = state.sidebar_search_query.clone();
+        self.show_archived = state.show_archived;
+        self.active_tag_filter = state.active_tag_filter.clone();
         self.rows = Arc::new(rows);
         self.visible_conversation_ids = visible_ids;
         self.matched_conversation_count = matched_conversation_count;
+        self.archived_count = archived_count;
+        self.available_tags = tag_counts.into_iter().collect();
         self.focus_targets = focus_targets;
         self.folder_by_conversation = state
             .conversations
             .iter()
-            .filter(|conv| !conv.pinned)
+            .filter(|conv| !conv.pinned && !conv.archived)
             .filter_map(|conv| Some((conv.id, conv.folder_id?)))
             .collect();
         self.rebuild_count = self.rebuild_count.saturating_add(1);
@@ -478,24 +694,44 @@ impl ShaleUiState {
                     self.toggle_sidebar_folder(folder_id);
                     return true;
                 }
-                let first_child = self
-                    .conversations
-                    .iter()
-                    .find(|c| !c.pinned && c.folder_id == Some(folder_id))
-                    .map(|c| c.id);
-                match first_child {
-                    Some(id) if expand => {
-                        self.focus_sidebar_row(SidebarFocusTarget::Conversation(id));
-                        true
+                if expand {
+                    if let Some(child_folder) = self
+                        .folders
+                        .iter()
+                        .find(|f| f.parent_id == Some(folder_id))
+                        .map(|f| f.id)
+                    {
+                        self.focus_sidebar_row(SidebarFocusTarget::Folder(child_folder));
+                        return true;
                     }
-                    _ => false,
+                    let first_child = self
+                        .conversations
+                        .iter()
+                        .find(|c| !c.pinned && !c.archived && c.folder_id == Some(folder_id))
+                        .map(|c| c.id);
+                    if let Some(id) = first_child {
+                        self.focus_sidebar_row(SidebarFocusTarget::Conversation(id));
+                        return true;
+                    }
+                    false
+                } else {
+                    let parent_folder = self
+                        .folders
+                        .iter()
+                        .find(|f| f.id == folder_id)
+                        .and_then(|f| f.parent_id);
+                    if let Some(pid) = parent_folder {
+                        self.focus_sidebar_row(SidebarFocusTarget::Folder(pid));
+                        return true;
+                    }
+                    false
                 }
             }
             Some(SidebarFocusTarget::Conversation(id)) if !expand => {
                 let parent = self
                     .conversations
                     .iter()
-                    .find(|c| c.id == id && !c.pinned)
+                    .find(|c| c.id == id && !c.pinned && !c.archived)
                     .and_then(|c| c.folder_id);
                 let Some(folder_id) = parent else {
                     return false;
@@ -531,9 +767,257 @@ impl ShaleUiState {
                 .conversations_loaded
                 .then_some(SidebarEmptyState::NoConversations);
         }
+        // Avoid showing "No matches for ''" when only archived conversations exist.
+        if !self.is_sidebar_search_active()
+            && self.active_tag_filter.is_none()
+            && self.conversations.iter().all(|c| c.archived)
+            && !self.show_archived
+        {
+            return self
+                .conversations_loaded
+                .then_some(SidebarEmptyState::NoConversations);
+        }
         self.ensure_sidebar_cache();
         (self.sidebar_cache.borrow().matched_conversation_count == 0)
             .then_some(SidebarEmptyState::NoMatches)
+    }
+
+    /// Toggles showing archived conversations in the sidebar and sidebar search.
+    pub fn toggle_show_archived(&mut self) {
+        self.show_archived = !self.show_archived;
+        self.bump_sidebar_generation();
+        self.sidebar_focus = self.visible_sidebar_focus();
+    }
+
+    /// Sets or clears the active sidebar tag filter.
+    pub fn set_active_tag_filter(&mut self, tag: Option<String>) {
+        let normalized = tag.and_then(|t| shale_core::normalize_tag(&t));
+        if self.active_tag_filter != normalized {
+            self.active_tag_filter = normalized;
+            self.bump_sidebar_generation();
+            self.sidebar_focus = self.visible_sidebar_focus();
+        }
+    }
+
+    /// Returns the total number of archived conversations.
+    #[must_use]
+    pub fn archived_conversation_count(&self) -> usize {
+        self.ensure_sidebar_cache();
+        self.sidebar_cache.borrow().archived_count
+    }
+
+    /// Returns `(tag, count)` pairs visible under the current archive scope.
+    #[must_use]
+    pub fn available_sidebar_tags(&self) -> Vec<(String, usize)> {
+        self.ensure_sidebar_cache();
+        self.sidebar_cache.borrow().available_tags.clone()
+    }
+
+    /// Toggles a single conversation in the multi-selection set (Cmd/Ctrl-click).
+    pub fn toggle_select_conversation(&mut self, id: ConversationId) {
+        if !self.selected_conversation_ids.remove(&id) {
+            self.selected_conversation_ids.insert(id);
+        }
+        self.last_selected_conversation_id = Some(id);
+        if self.selected_conversation_ids.is_empty() {
+            self.bulk_move_picker_open = false;
+        }
+    }
+
+    /// Selects the contiguous visible range between `last_selected_conversation_id` and `target`
+    /// (Shift-click).
+    pub fn select_conversation_range(&mut self, target: ConversationId) {
+        let visible = self.visible_sidebar_conversation_ids();
+        let Some(target_idx) = visible.iter().position(|id| *id == target) else {
+            self.toggle_select_conversation(target);
+            return;
+        };
+        let anchor_idx = self
+            .last_selected_conversation_id
+            .and_then(|anchor| visible.iter().position(|id| *id == anchor))
+            .unwrap_or(target_idx);
+        let (start, end) = if anchor_idx <= target_idx {
+            (anchor_idx, target_idx)
+        } else {
+            (target_idx, anchor_idx)
+        };
+        for &id in &visible[start..=end] {
+            self.selected_conversation_ids.insert(id);
+        }
+        self.last_selected_conversation_id = Some(target);
+    }
+
+    /// Selects all currently visible conversations matching the active filter.
+    pub fn select_all_visible_conversations(&mut self) {
+        let visible = self.visible_sidebar_conversation_ids();
+        for id in visible {
+            self.selected_conversation_ids.insert(id);
+        }
+    }
+
+    /// Clears multi-selection and closes the bulk move folder picker.
+    pub fn clear_conversation_selection(&mut self) {
+        self.selected_conversation_ids.clear();
+        self.last_selected_conversation_id = None;
+        self.bulk_move_picker_open = false;
+    }
+
+    /// Returns whether `folder_id` can be moved under `parent_id` without creating a cycle or
+    /// exceeding [`MAX_FOLDER_DEPTH`].
+    #[must_use]
+    pub fn can_nest_folder(&self, folder_id: FolderId, parent_id: Option<FolderId>) -> bool {
+        let Some(target_parent) = parent_id else {
+            return true;
+        };
+        if folder_id == target_parent {
+            return false;
+        }
+        let by_id: HashMap<FolderId, Option<FolderId>> =
+            self.folders.iter().map(|f| (f.id, f.parent_id)).collect();
+        if !by_id.contains_key(&folder_id) || !by_id.contains_key(&target_parent) {
+            return false;
+        }
+        // Walk ancestors of `target_parent` to reject cycles and measure depth.
+        let mut parent_depth = 0usize;
+        let mut cursor = Some(target_parent);
+        let mut seen = HashSet::new();
+        while let Some(id) = cursor {
+            if id == folder_id || !seen.insert(id) {
+                return false;
+            }
+            parent_depth += 1;
+            cursor = by_id.get(&id).copied().flatten();
+        }
+        // Measure height of `folder_id` subtree.
+        let mut children: HashMap<FolderId, Vec<FolderId>> = HashMap::new();
+        for f in &self.folders {
+            if let Some(pid) = f.parent_id {
+                children.entry(pid).or_default().push(f.id);
+            }
+        }
+        fn subtree_height(
+            id: FolderId,
+            children: &HashMap<FolderId, Vec<FolderId>>,
+            seen: &mut HashSet<FolderId>,
+        ) -> usize {
+            if !seen.insert(id) {
+                return 0;
+            }
+            let max_child = children
+                .get(&id)
+                .map(|kids| {
+                    kids.iter()
+                        .map(|kid| subtree_height(*kid, children, seen))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            seen.remove(&id);
+            1 + max_child
+        }
+        let mut height_seen = HashSet::new();
+        let height = subtree_height(folder_id, &children, &mut height_seen);
+        parent_depth.saturating_add(height) <= MAX_FOLDER_DEPTH
+    }
+
+    /// Reorders `dragged` to the position of `target` in `self.folders`, reassigning sequential
+    /// `sort_order` values, and returns the resulting ordered ID list for persistence.
+    pub fn reorder_folders_local(
+        &mut self,
+        dragged: FolderId,
+        target: FolderId,
+    ) -> Option<Vec<FolderId>> {
+        if dragged == target {
+            return None;
+        }
+        let from = self.folders.iter().position(|f| f.id == dragged)?;
+        let to = self.folders.iter().position(|f| f.id == target)?;
+        let item = self.folders.remove(from);
+        self.folders.insert(to, item);
+        for (idx, folder) in self.folders.iter_mut().enumerate() {
+            folder.sort_order = i32::try_from(idx).unwrap_or(i32::MAX);
+        }
+        self.bump_sidebar_generation();
+        Some(self.folders.iter().map(|f| f.id).collect())
+    }
+
+    /// Applies a keyboard reorder (`Alt+Up`/`Down`) or nest/outdent (`Alt+Right`/`Left`) action
+    /// to `folder_id`, returning the matching [`AppCommand`] when the move succeeds.
+    pub fn move_folder_keyboard(
+        &mut self,
+        folder_id: FolderId,
+        direction: FolderKeyboardMove,
+    ) -> Option<AppCommand> {
+        let folder_idx = self.folders.iter().position(|f| f.id == folder_id)?;
+        let parent_id = self.folders[folder_idx].parent_id;
+        let sibling_indices: Vec<usize> = self
+            .folders
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| (f.parent_id == parent_id).then_some(i))
+            .collect();
+        let sib_pos = sibling_indices.iter().position(|&i| i == folder_idx)?;
+
+        match direction {
+            FolderKeyboardMove::Up => {
+                if sib_pos == 0 {
+                    return None;
+                }
+                let prev_idx = sibling_indices[sib_pos - 1];
+                self.folders.swap(folder_idx, prev_idx);
+                for (idx, folder) in self.folders.iter_mut().enumerate() {
+                    folder.sort_order = i32::try_from(idx).unwrap_or(i32::MAX);
+                }
+                self.bump_sidebar_generation();
+                Some(AppCommand::ReorderFolders {
+                    ordered_ids: self.folders.iter().map(|f| f.id).collect(),
+                })
+            }
+            FolderKeyboardMove::Down => {
+                if sib_pos + 1 >= sibling_indices.len() {
+                    return None;
+                }
+                let next_idx = sibling_indices[sib_pos + 1];
+                self.folders.swap(folder_idx, next_idx);
+                for (idx, folder) in self.folders.iter_mut().enumerate() {
+                    folder.sort_order = i32::try_from(idx).unwrap_or(i32::MAX);
+                }
+                self.bump_sidebar_generation();
+                Some(AppCommand::ReorderFolders {
+                    ordered_ids: self.folders.iter().map(|f| f.id).collect(),
+                })
+            }
+            FolderKeyboardMove::Indent => {
+                if sib_pos == 0 {
+                    return None;
+                }
+                let prev_sibling_id = self.folders[sibling_indices[sib_pos - 1]].id;
+                if !self.can_nest_folder(folder_id, Some(prev_sibling_id)) {
+                    return None;
+                }
+                self.folders[folder_idx].parent_id = Some(prev_sibling_id);
+                self.collapsed_folders.remove(&prev_sibling_id);
+                self.bump_sidebar_generation();
+                Some(AppCommand::MoveFolder {
+                    folder_id,
+                    parent_id: Some(prev_sibling_id),
+                })
+            }
+            FolderKeyboardMove::Outdent => {
+                let current_parent = parent_id?;
+                let grandparent = self
+                    .folders
+                    .iter()
+                    .find(|f| f.id == current_parent)
+                    .and_then(|f| f.parent_id);
+                self.folders[folder_idx].parent_id = grandparent;
+                self.bump_sidebar_generation();
+                Some(AppCommand::MoveFolder {
+                    folder_id,
+                    parent_id: grandparent,
+                })
+            }
+        }
     }
 
     /// Returns the index of the focused row in [`Self::sidebar_display_rows`], if it is listed.
@@ -554,7 +1038,7 @@ impl ShaleUiState {
     }
 
     /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today ->
-    /// Yesterday -> Previous 7 days -> Previous 30 days -> months).
+    /// Yesterday -> Previous 7 days -> Previous 30 days -> months -> Archived).
     #[must_use]
     pub fn visible_sidebar_conversation_ids(&self) -> Vec<ConversationId> {
         self.ensure_sidebar_cache();

@@ -23,6 +23,10 @@ pub enum DeleteTarget {
         /// `None` until the engine has counted the branches of a thread that is not open.
         branch_count: Option<usize>,
     },
+    Conversations {
+        conversation_ids: Vec<ConversationId>,
+        total_messages: usize,
+    },
     ApiKey {
         provider_id: ProviderId,
         provider: ProviderKind,

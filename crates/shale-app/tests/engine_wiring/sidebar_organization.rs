@@ -1,0 +1,269 @@
+//! End-to-end engine tests for issue #584 sidebar organization commands.
+
+use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sidebar_organization_commands_dispatch_and_update_events() {
+    let dir = tempdir().unwrap();
+    let export_dir = dir.path().join("exports");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(dir.path().join("shale.db"), secrets.clone()).unwrap());
+    let mut cfg = base_test_config();
+    cfg.export_dir_override = Some(export_dir.clone());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        cfg,
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // Create 3 folders: A, B, C.
+    for name in ["Alpha", "Beta", "Gamma"] {
+        handle
+            .send(AppCommand::CreateFolder { name: name.into() })
+            .unwrap();
+    }
+    let (fa, fb, fc) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationsLoaded { folders, .. } if folders.len() == 3 => Some((
+            folders.iter().find(|f| f.name == "Alpha")?.id,
+            folders.iter().find(|f| f.name == "Beta")?.id,
+            folders.iter().find(|f| f.name == "Gamma")?.id,
+        )),
+        _ => None,
+    })
+    .await;
+
+    // Reorder folders atomically: Gamma, Alpha, Beta.
+    handle
+        .send(AppCommand::ReorderFolders {
+            ordered_ids: vec![fc, fa, fb],
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationsLoaded { folders, .. } => {
+            let ids: Vec<_> = folders.iter().map(|f| f.id).collect();
+            (ids == vec![fc, fa, fb]).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Nest Alpha under Gamma, then reject moving Gamma under Alpha (cycle).
+    handle
+        .send(AppCommand::MoveFolder {
+            folder_id: fa,
+            parent_id: Some(fc),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationsLoaded { folders, .. }
+            if folders
+                .iter()
+                .any(|f| f.id == fa && f.parent_id == Some(fc)) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::MoveFolder {
+            folder_id: fc,
+            parent_id: Some(fa),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            title,
+            ..
+        } if title == "Cannot Move Folder" => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Create 2 conversations.
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("First Chat".into()),
+            folder_id: None,
+            preset_id: None,
+            request_id: None,
+        })
+        .unwrap();
+    let c1 = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationCreated { tree, .. }
+            if tree.conversation().title == "First Chat" =>
+        {
+            Some(tree.conversation().id)
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Second Chat".into()),
+            folder_id: None,
+            preset_id: None,
+            request_id: None,
+        })
+        .unwrap();
+    let c2 = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationCreated { tree, .. }
+            if tree.conversation().title == "Second Chat" =>
+        {
+            Some(tree.conversation().id)
+        }
+        _ => None,
+    })
+    .await;
+
+    // Archive + tag add/remove on c1.
+    handle
+        .send(AppCommand::ArchiveConversation {
+            conversation_id: c1,
+            archived: true,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationUpdated { conversation }
+            if conversation.id == c1 && conversation.archived =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::AddConversationTag {
+            conversation_id: c1,
+            tag: "  #Release Prep ".into(),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationUpdated { conversation }
+            if conversation.id == c1 && conversation.tags == vec!["release-prep"] =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::RemoveConversationTag {
+            conversation_id: c1,
+            tag: "release-prep".into(),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationUpdated { conversation }
+            if conversation.id == c1 && conversation.tags.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Bulk move, pin, archive (unarchive), export, delete.
+    handle
+        .send(AppCommand::BulkMoveConversationsToFolder {
+            conversation_ids: vec![c1, c2],
+            folder_id: Some(fb),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationsLoaded { conversations, .. }
+            if conversations
+                .iter()
+                .filter(|c| (c.id == c1 || c.id == c2) && c.folder_id == Some(fb))
+                .count()
+                == 2 =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::BulkPinConversations {
+            conversation_ids: vec![c1, c2],
+            pinned: true,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationsLoaded { conversations, .. }
+            if conversations
+                .iter()
+                .filter(|c| (c.id == c1 || c.id == c2) && c.pinned)
+                .count()
+                == 2 =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::BulkArchiveConversations {
+            conversation_ids: vec![c1, c2],
+            archived: false,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationsLoaded { conversations, .. }
+            if conversations
+                .iter()
+                .filter(|c| (c.id == c1 || c.id == c2) && !c.archived)
+                .count()
+                == 2 =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::BulkExportConversations {
+            conversation_ids: vec![c1, c2],
+            format: ExportFormat::Markdown,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Success,
+            title,
+            message,
+        } if title == "Bulk Export Complete" && message.contains("2 conversations") => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(std::fs::read_dir(&export_dir).unwrap().count(), 2);
+
+    handle
+        .send(AppCommand::BulkDeleteConversations {
+            conversation_ids: vec![c1, c2],
+        })
+        .unwrap();
+    let mut deleted = Vec::new();
+    while deleted.len() < 2 {
+        let id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ConversationDeleted { conversation_id } => Some(conversation_id),
+            _ => None,
+        })
+        .await;
+        deleted.push(id);
+    }
+    assert!(deleted.contains(&c1) && deleted.contains(&c2));
+    assert_eq!(store.list_conversations().unwrap().len(), 0);
+
+    handle.shutdown_and_wait().await;
+}

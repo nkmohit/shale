@@ -28,13 +28,14 @@ pub(crate) struct RowCheck {
 pub(crate) const ROW_CHECKS: &[RowCheck] = &[
     RowCheck {
         table: "folders",
-        columns: "id, name, sort_order, instructions, default_preset_id",
+        columns: "id, name, sort_order, parent_id, instructions, default_preset_id",
         decode: |r| {
             parse_id::<FolderId>("folder id", &r.get::<_, String>(0)?)?;
             r.get::<_, String>(1)?;
             r.get::<_, i32>(2)?;
-            r.get::<_, Option<String>>(3)?;
-            parse_opt_id::<PresetId>("folder preset", r.get(4)?)?;
+            parse_opt_id::<FolderId>("folder parent", r.get(3)?)?;
+            r.get::<_, Option<String>>(4)?;
+            parse_opt_id::<PresetId>("folder preset", r.get(5)?)?;
             Ok(())
         },
     },
@@ -211,6 +212,15 @@ pub(crate) const KEYED_ROW_CHECKS: &[RowCheck] = &[
             parse_id::<ConversationId>("conversation id", &r.get::<_, String>(0)?)?;
             parse_id::<MessageId>("branch choice parent", &r.get::<_, String>(1)?)?;
             parse_id::<MessageId>("branch choice child", &r.get::<_, String>(2)?)?;
+            Ok(())
+        },
+    },
+    RowCheck {
+        table: "conversation_tags",
+        columns: "conversation_id, tag",
+        decode: |r| {
+            parse_id::<ConversationId>("conversation id", &r.get::<_, String>(0)?)?;
+            r.get::<_, String>(1)?;
             Ok(())
         },
     },
