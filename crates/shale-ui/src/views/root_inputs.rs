@@ -663,6 +663,7 @@ impl ShaleRootView {
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
             generated_image_cache: RefCell::default(),
+            svg_preview_cache: RefCell::default(),
             composer_turn: composer_turn::ComposerTurn::default(),
             attachment_cache: RefCell::default(),
             other_branch_versions: None,

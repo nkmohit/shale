@@ -115,6 +115,8 @@ minisign-verify = "0.3.2"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 # Interface localization: Fluent message catalogs
 fluent-bundle = "0.16"
+# Pure-Rust XML parser (already linked by usvg via gpui-kit) for sanitizing SVG previews.
+roxmltree = "0.21.3"
 
 # Testing & screenshot tooling
 tempfile = "3"

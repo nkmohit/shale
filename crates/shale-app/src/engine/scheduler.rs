@@ -236,6 +236,7 @@ pub(super) enum BackgroundTaskKey {
     /// Export, preview and import of the library, which exclude each other.
     LibraryTransfer,
     ExportArtifact(u64),
+    PreviewArtifact(u64),
     SaveImage(shale_core::AttachmentId),
     /// Keyed by run as well: a stopped run may still be winding down when the next one starts.
     CompactBranch {

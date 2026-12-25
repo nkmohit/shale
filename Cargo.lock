@@ -7860,6 +7860,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "markdown",
+ "roxmltree",
  "serde",
  "serde_json",
  "shale-core",

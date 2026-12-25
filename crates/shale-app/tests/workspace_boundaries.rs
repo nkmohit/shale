@@ -35,6 +35,8 @@ const SHALE_UI_ALLOWED: &[&str] = &[
     "gpui-kit",
     "image",
     "markdown",
+    // Pure-Rust XML parser for sanitizing SVG previews before GPUI rasterizes them.
+    "roxmltree",
     "serde",
     "serde_json",
     "shale-core",
