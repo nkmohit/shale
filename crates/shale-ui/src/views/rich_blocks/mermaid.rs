@@ -79,28 +79,9 @@ pub(crate) fn compute_mermaid_canvas_metrics(
 /// painting directional edges/arrowheads on a GPUI `canvas` and placing styled `LayoutNode`
 /// cards/pills at deterministic coordinates. Degrades cleanly on malformed syntax.
 /// An unterminated block draws whatever part of the diagram arrived, with its source below.
-pub(crate) fn render_mermaid_diagram_card(
-    row_ix: usize,
-    block_idx: usize,
-    source: &str,
-    progress: BlockProgress,
-    available_width: Option<f32>,
-    p: ShalePalette,
-    cx: &App,
-) -> impl IntoElement {
-    render_mermaid_diagram_card_with_id_suffix(
-        &format!("r{row_ix}-b{block_idx}"),
-        source,
-        progress,
-        available_width,
-        p,
-        cx,
-    )
-}
-
-/// Renders a Mermaid fenced block with a caller-supplied element ID suffix so
-/// non-thread surfaces (such as the Artifact Pane preview) never collide with
-/// chat row element IDs.
+///
+/// The caller supplies an element ID suffix so non-thread surfaces (such as the Artifact Pane
+/// preview and Arena columns) never collide with chat row element IDs.
 pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
     id_suffix: &str,
     source: &str,
@@ -185,19 +166,22 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
         .overflow_hidden()
         .child(
             h_flex()
-                .h(ui.px(32.))
+                .min_h(ui.px(32.))
                 .px(px(12.))
+                .py(px(4.))
                 .bg(p.muted)
                 .border_b_1()
                 .border_color(p.border_subtle)
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap(px(8.))
                 .child(
                     h_flex()
                         .gap(px(8.))
                         .items_center()
                         .min_w_0()
+                        .flex_wrap()
                         .child(
                             div()
                                 .px(px(6.))
@@ -301,17 +285,22 @@ fn render_mermaid_fallback_card(
         .overflow_hidden()
         .child(
             h_flex()
-                .h(ui.px(30.))
+                .min_h(ui.px(30.))
                 .px(px(12.))
+                .py(px(4.))
                 .bg(p.muted)
                 .border_b_1()
                 .border_color(p.border_subtle)
                 .items_center()
                 .justify_between()
+                .flex_wrap()
+                .gap(px(8.))
                 .child(
                     h_flex()
                         .gap(px(7.))
                         .items_center()
+                        .min_w_0()
+                        .flex_wrap()
                         .child(
                             div()
                                 .px(px(6.))
@@ -324,6 +313,7 @@ fn render_mermaid_fallback_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .font_family(mono.clone())
                                 .text_color(p.muted_foreground)
+                                .whitespace_nowrap()
                                 .child("Mermaid"),
                         )
                         .child(
@@ -331,18 +321,23 @@ fn render_mermaid_fallback_card(
                                 .text_size(ui.px(11.))
                                 .font_family(mono.clone())
                                 .text_color(p.tertiary)
+                                .whitespace_nowrap()
                                 .child(subtitle),
                         ),
                 )
                 .child(
-                    Button::new(copy_id)
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Copy)
-                        .label("Copy source")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_source.clone()));
-                        }),
+                    div().flex_shrink_0().child(
+                        Button::new(copy_id)
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .label("Copy source")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_source.clone(),
+                                ));
+                            }),
+                    ),
                 ),
         )
         .child(

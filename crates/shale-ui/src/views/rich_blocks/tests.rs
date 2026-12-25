@@ -553,3 +553,57 @@ fn estimate_thread_card_inner_width_accounts_for_side_panes_and_max_column() {
     assert!((w_1440 - 758.0).abs() < 1.0, "got {w_1440}");
     assert!(w_with_artifact < w_1440);
 }
+
+#[test]
+fn rich_body_target_keys_arena_chunks_and_cards_without_collisions() {
+    use super::RichBodyTarget;
+    use gpui_kit::ElementId;
+    use shale_core::{ArenaSessionId, MessageId};
+    use std::collections::HashSet;
+
+    let msg_id = MessageId::new();
+    let msg_target = RichBodyTarget::Message {
+        msg_id,
+        row_ix: 3,
+        workspace: None,
+    };
+    let expected_msg_chunk0: ElementId = ("msg-md", uuid_element_key(msg_id.as_uuid(), 0)).into();
+    assert_eq!(msg_target.markdown_chunk_id(0), expected_msg_chunk0);
+    assert_eq!(msg_target.card_id_suffix(1), "r3-b1");
+
+    let sess_a = ArenaSessionId::new();
+    let sess_b = ArenaSessionId::new();
+    let mut chunk_ids = HashSet::new();
+    let mut card_suffixes = HashSet::new();
+    for session_id in [sess_a, sess_b] {
+        for col_idx in 0..4 {
+            let target = RichBodyTarget::ArenaColumn {
+                session_id,
+                col_idx,
+            };
+            let expected_chunk0: ElementId = (
+                "arena-col-md",
+                uuid_element_key(session_id.as_uuid(), col_idx as u64),
+            )
+                .into();
+            assert_eq!(target.markdown_chunk_id(0), expected_chunk0);
+            for chunk_idx in 0..4 {
+                assert!(
+                    chunk_ids.insert(target.markdown_chunk_id(chunk_idx)),
+                    "duplicate chunk id for session={session_id:?}, col={col_idx}, chunk={chunk_idx}"
+                );
+            }
+            for block_idx in 0..4 {
+                let suffix = target.card_id_suffix(block_idx);
+                assert_eq!(
+                    suffix,
+                    format!("arena-{}-c{col_idx}-b{block_idx}", session_id.as_uuid())
+                );
+                assert!(
+                    card_suffixes.insert(suffix),
+                    "duplicate card suffix for session={session_id:?}, col={col_idx}, block={block_idx}"
+                );
+            }
+        }
+    }
+}

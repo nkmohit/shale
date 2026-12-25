@@ -16,8 +16,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    App, ClipboardItem, Context, ElementId, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div, point, prelude::*, px,
+    App, ClipboardItem, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Window, div, point, prelude::*, px,
 };
 use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel, RatedReply};
 
@@ -30,13 +30,12 @@ use crate::theme::{
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::generated_image::ImageOwner;
-use crate::views::model_markdown::model_markdown;
 use crate::views::provider_setup::ProviderSetupTarget;
 use crate::views::rating::{RatingFocus, render_rating_buttons, render_rating_note};
-use crate::views::rich_blocks::uuid_element_key;
+use crate::views::rich_blocks::{RichArenaColumnBodyProps, render_rich_arena_column_body};
 use crate::views::thread::{
-    build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
-    format_tokens_per_sec, render_ended_early_notice,
+    build_blockquote_style, build_markdown_style_with_typography, format_tokens_per_sec,
+    render_ended_early_notice,
 };
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -467,11 +466,8 @@ impl ShaleRootView {
                         .into_any_element(),
                 };
 
-                let md_id: ElementId = (
-                    "arena-col-md",
-                    uuid_element_key(sess_id.as_uuid(), idx as u64),
-                )
-                    .into();
+                // Account for column body padding (`px(12)` -> 24px) and card border (2px).
+                let available_card_width = (layout.col_width - 26.0).max(180.0);
                 let col_model_label: SharedString = self
                     .state
                     .arena_column_model_id_shared(idx)
@@ -1010,16 +1006,20 @@ impl ShaleRootView {
                                                 ))
                                                 .w_full()
                                                 .gap(px(12.))
-                                                .child(
-                                                    model_markdown(md_id, partial_content)
-                                                        .style(md_style.clone())
-                                                        .blockquote_style(bq_style.clone())
-                                                        .selectable(true)
-                                                        .stream_fade(false)
-                                                        .code_block_actions(
-                                                            code_block_copy_actions,
-                                                        ),
-                                                )
+                                                .child(render_rich_arena_column_body(
+                                                    RichArenaColumnBodyProps {
+                                                        session_id: sess_id,
+                                                        col_idx: idx,
+                                                        content: partial_content,
+                                                        is_streaming: false,
+                                                        enable_stream_fade: false,
+                                                        md_style: md_style.clone(),
+                                                        bq_style: bq_style.clone(),
+                                                        available_width: Some(available_card_width),
+                                                        p,
+                                                    },
+                                                    cx,
+                                                ))
                                                 .child(error_card)
                                                 .into_any_element()
                                         }
@@ -1067,18 +1067,21 @@ impl ShaleRootView {
                                                                 )),
                                                         ),
                                                 )
-                                                .child(
-                                                    model_markdown(md_id, col_content_shared())
-                                                        .style(md_style.clone())
-                                                        .blockquote_style(bq_style.clone())
-                                                        .selectable(true)
-                                                        .stream_fade(
-                                                            is_streaming && !reduced_motion,
-                                                        )
-                                                        .code_block_actions(
-                                                            code_block_copy_actions,
-                                                        ),
-                                                )
+                                                .child(render_rich_arena_column_body(
+                                                    RichArenaColumnBodyProps {
+                                                        session_id: sess_id,
+                                                        col_idx: idx,
+                                                        content: col_content_shared(),
+                                                        is_streaming,
+                                                        enable_stream_fade: is_streaming
+                                                            && !reduced_motion,
+                                                        md_style: md_style.clone(),
+                                                        bq_style: bq_style.clone(),
+                                                        available_width: Some(available_card_width),
+                                                        p,
+                                                    },
+                                                    cx,
+                                                ))
                                                 .when(is_streaming, |this| {
                                                     this.child(div().pt(px(2.)).child(
                                                         render_streaming_caret(
@@ -1104,18 +1107,26 @@ impl ShaleRootView {
                                             .into_any_element()
                                         }
                                     } else {
-                                        let md = model_markdown(md_id, col_content_shared())
-                                            .style(md_style.clone())
-                                            .blockquote_style(bq_style.clone())
-                                            .selectable(true)
-                                            .stream_fade(is_streaming && !reduced_motion)
-                                            .code_block_actions(code_block_copy_actions);
+                                        let body = render_rich_arena_column_body(
+                                            RichArenaColumnBodyProps {
+                                                session_id: sess_id,
+                                                col_idx: idx,
+                                                content: col_content_shared(),
+                                                is_streaming,
+                                                enable_stream_fade: is_streaming && !reduced_motion,
+                                                md_style: md_style.clone(),
+                                                bq_style: bq_style.clone(),
+                                                available_width: Some(available_card_width),
+                                                p,
+                                            },
+                                            cx,
+                                        );
                                         if is_streaming {
                                             v_flex()
                                                 .w_full()
                                                 .min_w_0()
                                                 .gap(px(2.))
-                                                .child(md)
+                                                .child(body)
                                                 .child(render_streaming_caret(
                                                     SharedString::from(format!(
                                                         "stream-caret-arena-{idx}"
@@ -1125,7 +1136,7 @@ impl ShaleRootView {
                                                 ))
                                                 .into_any_element()
                                         } else {
-                                            div().w_full().min_w_0().child(md).into_any_element()
+                                            div().w_full().min_w_0().child(body).into_any_element()
                                         }
                                     })
                                     .when_some(images_el, |this, images| this.child(images)),

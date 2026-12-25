@@ -18,17 +18,17 @@ use super::{BlockProgress, looks_like_partial_formula};
 /// Maximum recursion depth when translating a [`MathNode`] AST into nested GPUI boxes.
 const MAX_MATH_RENDER_DEPTH: usize = 16;
 
-/// Renders a display LaTeX math block inside a centered hairline card with `Math` badge
-/// and a `Copy LaTeX` action. An unterminated block always shows its source, and is typeset
-/// above it only when it still looks like a formula.
-pub(super) fn render_math_display_card(
-    row_ix: usize,
-    block_idx: usize,
+/// Renders a display LaTeX math block inside a centered hairline card with `Math` badge,
+/// a `Copy LaTeX` action, and a caller-supplied element ID suffix so non-thread surfaces
+/// (such as Arena columns) never collide with chat row element IDs. An unterminated block
+/// always shows its source, and is typeset above it only when it still looks like a formula.
+pub(super) fn render_math_display_card_with_id_suffix(
+    id_suffix: &str,
     source: &str,
     progress: BlockProgress,
     p: ShalePalette,
     cx: &App,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let mono = cx.theme().mono_font_family.clone();
     let ui = UiFontScale::from_app(cx);
     let trimmed = source.trim();
@@ -46,17 +46,10 @@ pub(super) fn render_math_display_card(
         None => SharedString::from(trimmed.to_owned()),
     };
 
-    let card_id: SharedString = format!("math-card-r{row_ix}-b{block_idx}").into();
-    let copy_id: SharedString = format!("copy-latex-r{row_ix}-b{block_idx}").into();
-    let unterminated_source = (typeset && progress == BlockProgress::Unterminated).then(|| {
-        render_unterminated_source(
-            &format!("math-r{row_ix}-b{block_idx}"),
-            trimmed,
-            p,
-            ui,
-            &mono,
-        )
-    });
+    let card_id: SharedString = format!("math-card-{id_suffix}").into();
+    let copy_id: SharedString = format!("copy-latex-{id_suffix}").into();
+    let unterminated_source = (typeset && progress == BlockProgress::Unterminated)
+        .then(|| render_unterminated_source(&format!("math-{id_suffix}"), trimmed, p, ui, &mono));
 
     let body = if let Some(pm) = parsed {
         if pm.parsed.ast.is_empty() {
@@ -99,18 +92,22 @@ pub(super) fn render_math_display_card(
         .overflow_hidden()
         .child(
             h_flex()
-                .h(ui.px(30.))
+                .min_h(ui.px(30.))
                 .px(px(12.))
+                .py(px(4.))
                 .bg(p.muted)
                 .border_b_1()
                 .border_color(p.border_subtle)
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap(px(8.))
                 .child(
                     h_flex()
                         .gap(px(7.))
                         .items_center()
+                        .min_w_0()
+                        .flex_wrap()
                         .child(
                             div()
                                 .px(px(6.))
@@ -137,21 +134,23 @@ pub(super) fn render_math_display_card(
                         ),
                 )
                 .child(
-                    Button::new(copy_id)
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Copy)
-                        .label("Copy LaTeX")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_latex.clone()));
-                        }),
+                    div().flex_shrink_0().child(
+                        Button::new(copy_id)
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .label("Copy LaTeX")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_latex.clone(),
+                                ));
+                            }),
+                    ),
                 ),
         )
         .child(
             div()
-                .id(SharedString::from(format!(
-                    "math-scroll-r{row_ix}-b{block_idx}"
-                )))
+                .id(SharedString::from(format!("math-scroll-{id_suffix}")))
                 .test_support()
                 .a11y_static_text(formula_text)
                 .w_full()

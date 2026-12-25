@@ -17,16 +17,17 @@ mod tests;
 
 use std::borrow::Cow;
 
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    AnyElement, App, ElementId, IntoElement, ParentElement as _, SharedString, Styled as _,
-    WeakEntity, px,
+    AnyElement, App, ElementId, IntoElement, ParentElement as _, SharedString, StyleRefinement,
+    Styled as _, WeakEntity, px,
 };
-use shale_core::MessageId;
 use shale_core::markdown::{
     ListTextDedenter, MarkdownBlockKind, RichBlock, escape_math_fences, split_finished_rich_blocks,
     split_rich_blocks,
 };
+use shale_core::{ArenaSessionId, MessageId};
 
 use crate::theme::{ShalePalette, UiFontScale};
 use crate::views::ShaleRootView;
@@ -38,8 +39,7 @@ use crate::views::thread::{
 
 use cache::cached_inline_math_block;
 pub(crate) use cache::{BoundedGenCache, clear_rich_block_caches};
-use math::render_math_display_card;
-use mermaid::render_mermaid_diagram_card;
+use math::render_math_display_card_with_id_suffix;
 pub(crate) use mermaid::render_mermaid_diagram_card_with_id_suffix;
 
 /// Derives a collision-resistant 64-bit integer key from a 128-bit UUID and an optional
@@ -57,19 +57,89 @@ pub(crate) const fn uuid_element_key(uuid: uuid::Uuid, salt: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Element id of the `chunk_idx`-th Markdown `TextView` of a message body.
-///
-/// Chunk 0 is also the id of the single `TextView` on the plain path. A streaming body
-/// moves from the plain to the rich path when its first formula or diagram arrives, and
-/// sharing the id keeps the keyed `TextViewState` alive across that move. A new state
-/// would lose its fade tracking and, above gpui-kit's synchronous parse limit (4 KiB),
-/// lay out an empty document until the background parse lands.
-fn markdown_chunk_id(msg_id: MessageId, chunk_idx: usize) -> ElementId {
-    (
-        "msg-md",
-        uuid_element_key(msg_id.as_uuid(), chunk_idx as u64),
-    )
-        .into()
+/// Identifies which surface owns a rich Markdown body so element IDs and code-block
+/// actions never collide across chat rows and Arena columns.
+pub(super) enum RichBodyTarget {
+    Message {
+        msg_id: MessageId,
+        row_ix: usize,
+        workspace: Option<WeakEntity<ShaleRootView>>,
+    },
+    ArenaColumn {
+        session_id: ArenaSessionId,
+        col_idx: usize,
+    },
+}
+
+impl RichBodyTarget {
+    /// Element id of the `chunk_idx`-th Markdown `TextView` of a body.
+    ///
+    /// Chunk 0 is also the id of the single `TextView` on the plain path. A streaming body
+    /// moves from the plain to the rich path when its first formula or diagram arrives, and
+    /// sharing the id keeps the keyed `TextViewState` alive across that move. A new state
+    /// would lose its fade tracking and, above gpui-kit's synchronous parse limit (4 KiB),
+    /// lay out an empty document until the background parse lands.
+    pub(super) fn markdown_chunk_id(&self, chunk_idx: usize) -> ElementId {
+        match *self {
+            Self::Message { msg_id, .. } => (
+                "msg-md",
+                uuid_element_key(msg_id.as_uuid(), chunk_idx as u64),
+            )
+                .into(),
+            Self::ArenaColumn {
+                session_id,
+                col_idx,
+            } if chunk_idx == 0 => (
+                "arena-col-md",
+                uuid_element_key(session_id.as_uuid(), col_idx as u64),
+            )
+                .into(),
+            Self::ArenaColumn {
+                session_id,
+                col_idx,
+            } => (
+                "arena-col-md-part",
+                uuid_element_key(
+                    session_id.as_uuid(),
+                    ((col_idx as u64) << 32) ^ (chunk_idx as u64),
+                ),
+            )
+                .into(),
+        }
+    }
+
+    pub(super) fn card_id_suffix(&self, block_idx: usize) -> String {
+        match *self {
+            Self::Message { row_ix, .. } => format!("r{row_ix}-b{block_idx}"),
+            Self::ArenaColumn {
+                session_id,
+                col_idx,
+            } => format!("arena-{}-c{col_idx}-b{block_idx}", session_id.as_uuid()),
+        }
+    }
+
+    fn finish_markdown(&self, tv: TextView) -> AnyElement {
+        match self {
+            Self::Message {
+                msg_id,
+                workspace: Some(ws),
+                ..
+            } => {
+                let ws = ws.clone();
+                let msg_id = *msg_id;
+                tv.code_block_actions(move |block, window, cx| {
+                    code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
+                })
+                .into_any_element()
+            }
+            Self::Message {
+                workspace: None, ..
+            }
+            | Self::ArenaColumn { .. } => tv
+                .code_block_actions(code_block_copy_actions)
+                .into_any_element(),
+        }
+    }
 }
 
 /// How far a delimited block (display math, Mermaid or artifact fence) has got.
@@ -213,30 +283,21 @@ pub(crate) fn may_contain_rich_blocks(content: &str) -> bool {
         && contains_ascii_ignore_case(content.as_bytes(), b"mermaid")
 }
 
-/// Renders a plain Markdown message body on the single-`TextView` fast path with zero
+/// Renders a plain Markdown body on the single-`TextView` fast path with zero
 /// UUID `format!` allocations and zero `String` body clones.
 fn render_plain_markdown(
-    msg_id: MessageId,
+    target: &RichBodyTarget,
     content: SharedString,
-    md_style: gpui_kit::component::text::TextViewStyle,
-    bq_style: gpui_kit::StyleRefinement,
+    md_style: TextViewStyle,
+    bq_style: StyleRefinement,
     enable_stream_fade: bool,
-    workspace: Option<WeakEntity<ShaleRootView>>,
 ) -> AnyElement {
-    let tv = model_markdown(markdown_chunk_id(msg_id, 0), content)
+    let tv = model_markdown(target.markdown_chunk_id(0), content)
         .style(md_style)
         .blockquote_style(bq_style)
         .selectable(true)
         .stream_fade(enable_stream_fade);
-    if let Some(ws) = workspace {
-        tv.code_block_actions(move |block, window, cx| {
-            code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
-        })
-        .into_any_element()
-    } else {
-        tv.code_block_actions(code_block_copy_actions)
-            .into_any_element()
-    }
+    target.finish_markdown(tv)
 }
 
 /// Scans `blocks` once to detect rich cards and pre-resolve inline math for
@@ -350,6 +411,29 @@ pub(crate) struct RichMessageBodyProps {
     pub(crate) p: ShalePalette,
 }
 
+/// An Arena column body and how to draw it.
+pub(crate) struct RichArenaColumnBodyProps {
+    pub(crate) session_id: ArenaSessionId,
+    pub(crate) col_idx: usize,
+    pub(crate) content: SharedString,
+    pub(crate) is_streaming: bool,
+    pub(crate) enable_stream_fade: bool,
+    pub(crate) md_style: TextViewStyle,
+    pub(crate) bq_style: StyleRefinement,
+    pub(crate) available_width: Option<f32>,
+    pub(crate) p: ShalePalette,
+}
+
+struct RichBodyOptions {
+    content: SharedString,
+    is_streaming: bool,
+    enable_stream_fade: bool,
+    md_style: TextViewStyle,
+    bq_style: StyleRefinement,
+    available_width: Option<f32>,
+    p: ShalePalette,
+}
+
 /// Renders a message body, seamlessly mixing Markdown, native LaTeX math display cards,
 /// inline Unicode math, and native GPUI Mermaid vector diagrams.
 #[must_use]
@@ -377,17 +461,76 @@ pub(crate) fn render_rich_message_body(props: RichMessageBodyProps, cx: &App) ->
     let bq_style = build_blockquote_style(p);
     let enable_stream_fade = is_assistant && is_streaming && !reduced_motion;
 
-    // O(N) byte-level fast path for plain Markdown messages (zero Vec/String allocations,
-    // skips split_rich_blocks() and find_math_spans() completely on 10k-message threads).
-    if !may_contain_rich_blocks(content.as_str()) {
-        return render_plain_markdown(
+    render_rich_body(
+        &RichBodyTarget::Message {
             msg_id,
+            row_ix,
+            workspace,
+        },
+        RichBodyOptions {
             content,
+            is_streaming,
+            enable_stream_fade,
             md_style,
             bq_style,
+            available_width,
+            p,
+        },
+        cx,
+    )
+}
+
+/// Renders an Arena column body using the same Markdown, math, and Mermaid pipeline as chat,
+/// keyed by Arena session and column index so states never collide across sessions or columns.
+#[must_use]
+pub(crate) fn render_rich_arena_column_body(
+    props: RichArenaColumnBodyProps,
+    cx: &App,
+) -> AnyElement {
+    let RichArenaColumnBodyProps {
+        session_id,
+        col_idx,
+        content,
+        is_streaming,
+        enable_stream_fade,
+        md_style,
+        bq_style,
+        available_width,
+        p,
+    } = props;
+
+    render_rich_body(
+        &RichBodyTarget::ArenaColumn {
+            session_id,
+            col_idx,
+        },
+        RichBodyOptions {
+            content,
+            is_streaming,
             enable_stream_fade,
-            workspace,
-        );
+            md_style,
+            bq_style,
+            available_width,
+            p,
+        },
+        cx,
+    )
+}
+
+fn render_rich_body(target: &RichBodyTarget, opts: RichBodyOptions, cx: &App) -> AnyElement {
+    let RichBodyOptions {
+        content,
+        is_streaming,
+        enable_stream_fade,
+        md_style,
+        bq_style,
+        available_width,
+        p,
+    } = opts;
+    // O(N) byte-level fast path for plain Markdown bodies (zero Vec/String allocations,
+    // skips split_rich_blocks() and find_math_spans() completely on plain text).
+    if !may_contain_rich_blocks(content.as_str()) {
+        return render_plain_markdown(target, content, md_style, bq_style, enable_stream_fade);
     }
 
     let raw_content = content.as_str();
@@ -404,12 +547,11 @@ pub(crate) fn render_rich_message_body(props: RichMessageBodyProps, cx: &App) ->
             Cow::Borrowed(_) => None,
         };
         return render_plain_markdown(
-            msg_id,
+            target,
             escaped.unwrap_or(content),
             md_style,
             bq_style,
             enable_stream_fade,
-            workspace,
         );
     }
 
@@ -420,36 +562,29 @@ pub(crate) fn render_rich_message_body(props: RichMessageBodyProps, cx: &App) ->
     for part in parts {
         match part {
             RichPart::Markdown(chunk) => {
-                let id = markdown_chunk_id(msg_id, md_chunk_idx);
+                let id = target.markdown_chunk_id(md_chunk_idx);
                 md_chunk_idx += 1;
                 let tv = model_markdown(id, chunk)
                     .style(md_style.clone())
                     .blockquote_style(bq_style.clone())
                     .selectable(true)
                     .stream_fade(enable_stream_fade);
-                children.push(if let Some(ws) = workspace.clone() {
-                    tv.code_block_actions(move |block, window, cx| {
-                        code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
-                    })
-                    .into_any_element()
-                } else {
-                    tv.code_block_actions(code_block_copy_actions)
-                        .into_any_element()
-                });
+                children.push(target.finish_markdown(tv));
             }
             RichPart::Card(block_idx, RichBlock::MathDisplay { source, closed, .. }) => {
                 let progress = BlockProgress::new(closed, is_streaming);
+                let id_suffix = target.card_id_suffix(block_idx);
                 children.push(
-                    render_math_display_card(row_ix, block_idx, &source, progress, p, cx)
+                    render_math_display_card_with_id_suffix(&id_suffix, &source, progress, p, cx)
                         .into_any_element(),
                 );
             }
             RichPart::Card(block_idx, RichBlock::Mermaid { source, closed, .. }) => {
                 let progress = BlockProgress::new(closed, is_streaming);
+                let id_suffix = target.card_id_suffix(block_idx);
                 children.push(
-                    render_mermaid_diagram_card(
-                        row_ix,
-                        block_idx,
+                    render_mermaid_diagram_card_with_id_suffix(
+                        &id_suffix,
                         &source,
                         progress,
                         available_width,
@@ -465,6 +600,7 @@ pub(crate) fn render_rich_message_body(props: RichMessageBodyProps, cx: &App) ->
 
     v_flex()
         .w_full()
+        .min_w_0()
         .gap(px(10.))
         .children(children)
         .into_any_element()
