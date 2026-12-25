@@ -64,6 +64,48 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Stages an `Always allow` grant for one pending tool call until the user approves it.
+    ///
+    /// Does not modify [`crate::state::UiState::always_allow_tools`] or emit a command;
+    /// denying, stopping, or closing the call drops the staged choice.
+    pub(crate) fn stage_tool_always_allow(
+        &mut self,
+        tool_call_id: ToolCallId,
+        shown_definition: Option<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .staged_always_allow
+            .insert(tool_call_id, shown_definition);
+        cx.notify();
+    }
+
+    /// Clears a staged `Always allow` choice for one pending tool call, and if the tool
+    /// already has an active grant (for example while suspended beside outside text),
+    /// revokes that grant right away.
+    pub(crate) fn unstage_or_revoke_tool_always_allow(
+        &mut self,
+        tool_call_id: ToolCallId,
+        server_id: &str,
+        tool_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let cleared = self
+            .state
+            .staged_always_allow
+            .remove(&tool_call_id)
+            .is_some();
+        let has_active_grant = self
+            .state
+            .always_allow_tools
+            .contains(&scoped_tool_key(server_id, tool_name));
+        if has_active_grant {
+            self.revoke_tool_always_allow(server_id, tool_name, cx);
+        } else if cleared {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn approve_tool_call(
         &mut self,
         conversation_id: ConversationId,
@@ -71,6 +113,9 @@ impl ShaleRootView {
         tool_call_id: ToolCallId,
         cx: &mut Context<Self>,
     ) {
+        let staged = self.state.staged_always_allow.remove(&tool_call_id);
+        let always_allow = staged.is_some();
+        let shown_definition = staged.flatten();
         let mut updated = false;
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
@@ -87,6 +132,8 @@ impl ShaleRootView {
             conversation_id,
             message_id,
             tool_call_id,
+            always_allow,
+            shown_definition,
         });
         cx.notify();
     }
@@ -99,6 +146,7 @@ impl ShaleRootView {
         reason: String,
         cx: &mut Context<Self>,
     ) {
+        self.state.staged_always_allow.remove(&tool_call_id);
         let mut updated = false;
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id

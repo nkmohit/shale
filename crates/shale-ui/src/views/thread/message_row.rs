@@ -54,7 +54,6 @@ pub(super) struct ToolCardData {
     pub(super) id: ToolCallId,
     pub(super) server_id: String,
     pub(super) tool_name: String,
-    pub(super) scoped_key: String,
     /// Service that a web search sends the query to.
     pub(super) destination: Option<String>,
     pub(super) approval: ToolApprovalState,
@@ -64,6 +63,7 @@ pub(super) struct ToolCardData {
     pub(super) output: Option<ToolCardOutput>,
     pub(super) is_primary_pending: bool,
     pub(super) always_allow: bool,
+    pub(super) always_allow_staged: bool,
     pub(super) auto_approved: bool,
 }
 
@@ -1394,7 +1394,6 @@ pub(super) fn render_message_row(
                         id: tc.id,
                         server_id: tc.server_id.clone(),
                         tool_name: tc.tool_name.clone(),
-                        scoped_key,
                         destination: tc.destination.clone(),
                         approval: tc.approval.clone(),
                         suspended_grant: suspended_grant_note(tc),
@@ -1417,6 +1416,7 @@ pub(super) fn render_message_row(
                         }),
                         is_primary_pending,
                         always_allow: allowed,
+                        always_allow_staged: root.state.staged_always_allow.contains_key(&tc.id),
                         auto_approved: tc.auto_approved,
                     }
                 })

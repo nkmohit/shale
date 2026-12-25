@@ -250,6 +250,8 @@ async fn unbinding_a_server_while_its_call_waits_for_approval_stops_the_call() {
             conversation_id,
             message_id,
             tool_call_id,
+            always_allow: false,
+            shown_definition: None,
         })
         .unwrap();
 

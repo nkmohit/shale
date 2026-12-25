@@ -318,6 +318,8 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
                 conversation_id,
                 message_id,
                 tool_call_id: tool_call.id,
+                always_allow: false,
+                shown_definition: None,
             });
             None
         }
@@ -563,6 +565,8 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
                 conversation_id,
                 message_id,
                 tool_call_id: tool_call.id,
+                always_allow: false,
+                shown_definition: None,
             });
             None
         }
@@ -603,6 +607,8 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
                 conversation_id,
                 message_id,
                 tool_call_id: tool_call.id,
+                always_allow: false,
+                shown_definition: None,
             });
             None
         }
@@ -843,6 +849,8 @@ async fn long_tool_loop_keeps_prompt_prefix_cacheable_after_budget_is_exceeded()
                 conversation_id,
                 message_id,
                 tool_call_id: tool_call.id,
+                always_allow: false,
+                shown_definition: None,
             });
             None
         }

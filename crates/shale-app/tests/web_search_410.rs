@@ -462,6 +462,8 @@ async fn web_tools_follow_the_toggle_approval_gate_ssrf_guard_and_key_hygiene() 
                 conversation_id,
                 message_id,
                 tool_call_id: call.id,
+                always_allow: false,
+                shown_definition: None,
             })
             .unwrap();
     }
@@ -588,6 +590,8 @@ async fn web_and_file_sources_of_a_reply_survive_a_restart() {
                 conversation_id: chat,
                 message_id,
                 tool_call_id,
+                always_allow: false,
+                shown_definition: None,
             })
             .unwrap();
     }
@@ -762,6 +766,8 @@ async fn web_tools_stay_available_with_a_preset_bound_to_mcp_servers() {
                 conversation_id,
                 message_id,
                 tool_call_id,
+                always_allow: false,
+                shown_definition: None,
             })
             .unwrap();
     }
@@ -813,6 +819,8 @@ async fn native_search_results_and_cap_survive_tool_rounds() {
             conversation_id: chat,
             message_id,
             tool_call_id,
+            always_allow: false,
+            shown_definition: None,
         })
         .unwrap();
     assert_eq!(events.until(finished).await, MessageStatus::Complete);

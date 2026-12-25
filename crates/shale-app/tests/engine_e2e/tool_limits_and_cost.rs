@@ -339,6 +339,8 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
             conversation_id: conv_id,
             message_id: round0_msg_id,
             tool_call_id: round0_call_id,
+            always_allow: false,
+            shown_definition: None,
         })
         .unwrap();
 

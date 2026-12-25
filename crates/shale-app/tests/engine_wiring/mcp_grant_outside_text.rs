@@ -118,6 +118,8 @@ async fn call_after(
                     conversation_id,
                     message_id,
                     tool_call_id: tool_call.id,
+                    always_allow: false,
+                    shown_definition: None,
                 })
                 .unwrap();
             asked = Some(tool_call);

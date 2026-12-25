@@ -283,6 +283,8 @@ async fn screenshot_turn(
                 conversation_id,
                 message_id,
                 tool_call_id: tool_call.id,
+                always_allow: false,
+                shown_definition: None,
             });
             None
         }

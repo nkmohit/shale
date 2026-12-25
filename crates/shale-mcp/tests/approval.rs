@@ -782,3 +782,69 @@ async fn builtin_tool_runs_only_after_approval_and_reserves_its_server_id() {
     assert!(err.to_string().contains("reserved"), "{err}");
     assert!(manager.tools().is_empty());
 }
+
+#[tokio::test]
+async fn approve_and_grant_always_allow_if_checks_definition_and_pending_state() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("srv", &[])).await;
+    manager.connect("srv").await.expect("connect");
+
+    let definition = manager
+        .tools()
+        .into_iter()
+        .find(|t| t.name == "read_file")
+        .expect("read_file tool")
+        .approval_binding();
+
+    let call_id = manager
+        .request_approval(ToolCallRecord::pending(
+            "srv",
+            "read_file",
+            json!({"path": "hello.txt"}),
+        ))
+        .expect("pending call");
+
+    // Wrong definition leaves the call Pending and grants nothing.
+    let err = manager
+        .approve_and_grant_always_allow_if(call_id, &json!({"name": "wrong"}), |_, _| true)
+        .unwrap_err();
+    assert!(matches!(err, ApprovalError::DefinitionChanged { .. }));
+    assert_eq!(
+        manager.gate().get(call_id).unwrap().approval,
+        ToolApprovalState::Pending
+    );
+    assert!(!manager.is_always_allowed("srv", "read_file"));
+
+    // Returning false from should_grant approves the call without granting.
+    let (record, granted) = manager
+        .approve_and_grant_always_allow_if(call_id, &definition, |_, _| false)
+        .expect("approve without grant");
+    assert_eq!(record.approval, ToolApprovalState::Approved);
+    assert!(!granted);
+    assert!(!manager.is_always_allowed("srv", "read_file"));
+
+    // An already-approved call is rejected without granting.
+    let err = manager
+        .approve_and_grant_always_allow_if(call_id, &definition, |_, _| true)
+        .unwrap_err();
+    assert!(matches!(err, ApprovalError::AlreadyDecided(_)));
+    assert!(!manager.is_always_allowed("srv", "read_file"));
+
+    // Matching definition + should_grant == true approves and grants atomically.
+    let second_id = manager
+        .request_approval(ToolCallRecord::pending(
+            "srv",
+            "read_file",
+            json!({"path": "hello.txt"}),
+        ))
+        .expect("second pending call");
+    let (record, granted) = manager
+        .approve_and_grant_always_allow_if(second_id, &definition, |_, _| true)
+        .expect("approve and grant");
+    assert_eq!(record.approval, ToolApprovalState::Approved);
+    assert!(granted);
+    assert!(manager.is_always_allowed("srv", "read_file"));
+
+    manager.shutdown().await;
+}
