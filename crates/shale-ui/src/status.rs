@@ -829,6 +829,7 @@ mod tests {
                 usage: None,
                 latency: None,
                 cost_usd: None,
+                pricing: None,
                 status: MessageStatus::Error("Connection refused".into()),
             });
         }
@@ -865,6 +866,7 @@ mod tests {
                 usage: None,
                 latency: None,
                 cost_usd: None,
+                pricing: None,
                 status,
             });
             draw(&mut state).0

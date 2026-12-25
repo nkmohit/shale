@@ -306,6 +306,7 @@ fn column_stop_and_retry_buttons_act_on_one_column(cx: &mut TestAppContext) {
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
                     status: MessageStatus::Cancelled,
                 },
                 window,

@@ -1317,6 +1317,7 @@ async fn finish_arena_column(
         usage,
         latency,
         cost_usd,
+        pricing: reply_pricing,
         status,
     });
 

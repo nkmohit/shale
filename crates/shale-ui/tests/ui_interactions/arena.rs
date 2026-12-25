@@ -73,6 +73,7 @@ fn arena_four_column_streaming_pick_winner_and_sync_scroll_toggle(cx: &mut TestA
                             240,
                         )),
                         cost_usd: Some(0.004),
+                        pricing: None,
                         status: MessageStatus::Complete,
                     },
                     window,
@@ -224,6 +225,7 @@ fn changing_completed_arena_column_model_resets_session_without_relabeling(
                         usage: None,
                         latency: None,
                         cost_usd: None,
+                        pricing: None,
                         status: MessageStatus::Complete,
                     },
                     window,
@@ -424,6 +426,7 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
                     usage: None,
                     latency: Some(ResponseLatency::from_metrics(10, 100, 500)),
                     cost_usd: Some(0.0),
+                    pricing: None,
                     status: MessageStatus::Error(auth_error.into()),
                 },
                 window,
@@ -448,6 +451,7 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
                     status: MessageStatus::Error(timeout_error.into()),
                 },
                 window,
@@ -479,6 +483,7 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
                     }),
                     latency: Some(ResponseLatency::from_metrics(180, 1500, 160)),
                     cost_usd: Some(0.005),
+                    pricing: None,
                     status: MessageStatus::Complete,
                 },
                 window,
@@ -493,6 +498,7 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
                     status: MessageStatus::Complete,
                 },
                 window,
@@ -732,6 +738,7 @@ fn arena_zero_clone_render_reuses_column_buffers_and_reads_live_state_on_click(
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
                     status: MessageStatus::Complete,
                 },
                 window,
@@ -1882,6 +1889,7 @@ fn arena_column_stopped_by_safety_filter_shows_notice_and_is_not_a_candidate(
                         usage: None,
                         latency: Some(ResponseLatency::from_metrics(ttft_ms, 1500, 160)),
                         cost_usd: Some(cost),
+                        pricing: None,
                         status,
                     },
                     window,
@@ -2015,6 +2023,7 @@ fn arena_columns_render_math_and_mermaid_cards_when_complete_and_in_diff_baselin
                         usage: None,
                         latency: Some(ResponseLatency::from_metrics(120, 1200, 120)),
                         cost_usd: Some(0.002),
+                        pricing: None,
                         status: MessageStatus::Complete,
                     },
                     window,
@@ -2134,6 +2143,7 @@ fn arena_columns_render_math_and_mermaid_cards_when_complete_and_in_diff_baselin
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
                     status: MessageStatus::Complete,
                 },
                 window,
@@ -2222,6 +2232,7 @@ fn arena_columns_stream_and_degrade_incomplete_or_invalid_math_and_mermaid_clean
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
                     status: MessageStatus::Complete,
                 },
                 window,
@@ -2262,6 +2273,7 @@ fn arena_columns_stream_and_degrade_incomplete_or_invalid_math_and_mermaid_clean
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
                     status: MessageStatus::Error("connection reset".into()),
                 },
                 window,
@@ -2274,6 +2286,7 @@ fn arena_columns_stream_and_degrade_incomplete_or_invalid_math_and_mermaid_clean
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
                     status: MessageStatus::Cancelled,
                 },
                 window,
@@ -2604,4 +2617,240 @@ fn arena_per_column_copy_fits_narrow_four_column_and_compact_layouts(cx: &mut Te
         })
         .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn arena_continue_preserves_usage_latency_and_pricing(cx: &mut TestAppContext) {
+    use shale_core::{ModelPricing, ReplyPricing};
+
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    let col0_usage = TokenUsage {
+        input_tokens: 140,
+        output_tokens: 280,
+        reasoning_tokens: 40,
+        cached_tokens: 20,
+        cache_creation_tokens: 10,
+        provider_cost_usd: None,
+    };
+    let col0_latency = ResponseLatency::from_metrics(120, 2200, 280);
+    let col0_pricing = ReplyPricing::Rates(ModelPricing::new(1.5, 6.0));
+
+    let col1_usage = TokenUsage {
+        input_tokens: 90,
+        output_tokens: 180,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+        provider_cost_usd: None,
+    };
+    let col1_latency = ResponseLatency::from_metrics(210, 1800, 180);
+    let col1_pricing = ReplyPricing::Unknown;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let cols = vec![
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::OpenAiCompatible,
+                "gpt-4o",
+                ModelParams::default(),
+            ),
+        ];
+        let session = ArenaSession::new("Compare pricing preservation", cols).unwrap();
+        let session_id = session.id;
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            for (column_index, text, usage, latency, cost_usd, pricing) in [
+                (
+                    0,
+                    "Column 0 answer",
+                    col0_usage,
+                    col0_latency,
+                    Some(0.00189),
+                    Some(col0_pricing),
+                ),
+                (
+                    1,
+                    "Column 1 answer",
+                    col1_usage,
+                    col1_latency,
+                    None,
+                    Some(col1_pricing),
+                ),
+            ] {
+                v.apply_core_event(
+                    CoreEvent::ArenaDelta {
+                        session_id,
+                        column_index,
+                        text_delta: text.into(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+                v.apply_core_event(
+                    CoreEvent::ArenaColumnFinished {
+                        session_id,
+                        column_index,
+                        usage: Some(usage),
+                        latency: Some(latency),
+                        cost_usd,
+                        pricing,
+                        status: MessageStatus::Complete,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        window.render_frame(cx);
+
+        // 1. "Continue in chat" (winner button) carries column 0's usage, latency, and pricing.
+        window.click("arena-pick-winner-0", cx);
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+        window.click("arena-continue-winner", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        {
+            let recorded = commands.lock().unwrap();
+            let found = recorded.iter().find_map(|cmd| match cmd {
+                AppCommand::PromoteQuickAsk {
+                    response,
+                    usage,
+                    latency,
+                    pricing,
+                    ..
+                } => Some((response.clone(), *usage, *latency, *pricing)),
+                _ => None,
+            });
+            assert_eq!(
+                found,
+                Some((
+                    "Column 0 answer".into(),
+                    Some(col0_usage),
+                    Some(col0_latency),
+                    Some(col0_pricing),
+                )),
+                "Continue in chat must preserve the winning column's usage, latency, and pricing"
+            );
+        }
+
+        // 2. Per-column "Continue →" carries column 1's usage, latency, and ReplyPricing::Unknown.
+        view.update(cx, |v, cx| v.set_mode(AppMode::Arena, window, cx));
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+        window.click("arena-continue-chat-1", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        {
+            let recorded = commands.lock().unwrap();
+            let found = recorded.iter().find_map(|cmd| match cmd {
+                AppCommand::PromoteQuickAsk {
+                    response,
+                    usage,
+                    latency,
+                    pricing,
+                    ..
+                } => Some((response.clone(), *usage, *latency, *pricing)),
+                _ => None,
+            });
+            assert_eq!(
+                found,
+                Some((
+                    "Column 1 answer".into(),
+                    Some(col1_usage),
+                    Some(col1_latency),
+                    Some(col1_pricing),
+                )),
+                "Per-column Continue must preserve usage, latency, and ReplyPricing::Unknown"
+            );
+        }
+    })
+    .unwrap();
+
+    // 3. Reopened persisted session loaded via pending_reopen + CoreEvent::ArenaSessionLoaded
+    //    preserves usage (including OpenRouter billed provider_cost_usd), latency, and pricing
+    //    without needing ArenaColumnFinished.
+    let reopened_usage = TokenUsage {
+        input_tokens: 310,
+        output_tokens: 190,
+        reasoning_tokens: 25,
+        cached_tokens: 50,
+        cache_creation_tokens: 0,
+        provider_cost_usd: Some(0.00042),
+    };
+    let reopened_latency = ResponseLatency::from_metrics(95, 1400, 190);
+    let reopened_pricing = ReplyPricing::Rates(ModelPricing::new(2.5, 10.0));
+    let mut reopened_col = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default());
+    reopened_col.content = "Reopened answer".into();
+    reopened_col.status = MessageStatus::Complete;
+    reopened_col.usage = Some(reopened_usage);
+    reopened_col.latency = Some(reopened_latency);
+    reopened_col.pricing = Some(reopened_pricing);
+    let reopened_session = ArenaSession::new("Reopened prompt", vec![reopened_col]).unwrap();
+    let reopened_session_id = reopened_session.id;
+    let mut reopened_state = demo_showcase_state();
+    reopened_state.mode = AppMode::Arena;
+    reopened_state.arena_session = None;
+    let (reopened_handle, reopened_view, reopened_commands) = mount_window(cx, reopened_state);
+    cx.update_window(reopened_handle.into(), |_, window, cx| {
+        reopened_view.update(cx, |v, cx| {
+            v.state_mut().arena_history.pending_reopen = Some(reopened_session_id);
+            let window_id = v.state().window_id;
+            v.apply_core_event(
+                CoreEvent::ArenaSessionLoaded {
+                    window_id,
+                    session: Box::new(reopened_session),
+                    context_message_count: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        reopened_commands.lock().unwrap().clear();
+        window.click("arena-continue-chat-0", cx);
+        window.render_frame(cx);
+        let recorded = reopened_commands.lock().unwrap();
+        let found = recorded.iter().find_map(|cmd| match cmd {
+            AppCommand::PromoteQuickAsk {
+                response,
+                usage,
+                latency,
+                pricing,
+                ..
+            } => Some((response.clone(), *usage, *latency, *pricing)),
+            _ => None,
+        });
+        assert_eq!(
+            found,
+            Some((
+                "Reopened answer".into(),
+                Some(reopened_usage),
+                Some(reopened_latency),
+                Some(reopened_pricing),
+            )),
+            "Continuing a reopened Arena session must preserve usage, latency, and pricing"
+        );
+        assert_eq!(
+            found
+                .as_ref()
+                .and_then(|(_, usage, _, _)| *usage)
+                .and_then(|usage| usage.billed_cost_usd()),
+            Some(0.00042),
+            "Continuing a reopened Arena session must preserve provider_cost_usd"
+        );
+    })
+    .unwrap();
 }
