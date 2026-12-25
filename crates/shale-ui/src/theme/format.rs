@@ -5,16 +5,7 @@ use shale_core::usage_by_day::CostKnowledge;
 /// Formats a token count with comma separators (e.g. `12,480`).
 #[must_use]
 pub fn format_number(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        let remaining = s.len() - i;
-        if i > 0 && remaining.is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
+    shale_core::format::number(n)
 }
 
 /// [`format_usd`] for a total that leaves out `unknown_costs` requests of unknown cost.
@@ -34,16 +25,10 @@ pub(crate) fn format_count(n: u64, noun: &str) -> String {
     format!("{} {noun}{plural}", format_number(n))
 }
 
-/// Formats USD currency concisely (`$4.82`, `$0.0041`, `$0.00`).
+/// Formats USD currency concisely (`$4.82`, `$1,234.50`, `$0.0041`, `$0.00`).
 #[must_use]
 pub fn format_usd(cost: f64) -> String {
-    if cost == 0.0 {
-        "$0.00".into()
-    } else if cost < 0.01 {
-        format!("${cost:.4}")
-    } else {
-        format!("${cost:.2}")
-    }
+    shale_core::format::usd(cost)
 }
 
 /// Formats a sum of request costs. Requests without a known price never look free: the result is
@@ -66,5 +51,20 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatters_group_thousands_and_keep_sub_cent_precision() {
+        assert_eq!(format_number(12_480), "12,480");
+        assert_eq!(format_usd(0.0041), "$0.0041");
+        assert_eq!(format_usd(1234.5), "$1,234.50");
+        assert_eq!(format_usd(1_000_000.0), "$1,000,000.00");
+        assert_eq!(format_known_usd(1234.5, 2), "$1,234.50 + unknown");
+        assert_eq!(format_cost(1234.5, 3, 1), "≥ $1,234.50");
     }
 }

@@ -425,6 +425,100 @@ async fn spend_guardrail_emits_single_event_per_threshold_crossing() {
 }
 
 #[tokio::test]
+async fn sub_cent_budget_alert_notification_keeps_four_decimals() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store =
+        Arc::new(Store::open_in_memory(Arc::clone(&secrets) as _).expect("in-memory store"));
+
+    // claude-sonnet-4: $3/1M input + $15/1M output -> 1,000 input + 100 output = $0.0045.
+    let conv = Conversation::new("Cheap Chat");
+    let conv_id = conv.id;
+    store.create_conversation(&conv).expect("create conv");
+    let mut msg = Message::assistant(
+        conv_id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Short response",
+        MessageStatus::Complete,
+    );
+    msg.usage = Some(TokenUsage {
+        input_tokens: 1_000,
+        output_tokens: 100,
+        ..TokenUsage::default()
+    });
+    store.insert_message(&msg).expect("insert cheap msg");
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        test_engine_config(),
+    );
+
+    let (mut spend_loaded, mut settings_loaded) = (false, false);
+    let _ = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
+        match ev {
+            CoreEvent::CostSummaryUpdated { summary, .. } => {
+                spend_loaded |= summary.total_cost_usd > 0.004;
+            }
+            CoreEvent::PreferencesLoaded { .. } => settings_loaded = true,
+            _ => {}
+        }
+        spend_loaded && settings_loaded
+    })
+    .await;
+
+    // Budget $0.005 with 80% warning: $0.0045 is 90% -> soft warning notification.
+    handle
+        .send(AppCommand::UpdateMonthlyBudget {
+            monthly_budget_usd: 0.005,
+            warning_pct: Some(80.0),
+            confirm_over_budget: Some(false),
+        })
+        .expect("send sub-cent UpdateMonthlyBudget");
+
+    let soft_note = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            CoreEvent::Notification { title, .. } if title == "Monthly Spend Reached 80%"
+        )
+    })
+    .await;
+    match soft_note {
+        CoreEvent::Notification { message, .. } => {
+            assert_eq!(message, "$0.0045 of $0.0050 monthly budget used.");
+            assert!(!message.contains("$0.00 "));
+        }
+        other => panic!("expected Notification, got {other:?}"),
+    }
+
+    // Budget $0.004 -> $0.0045 exceeds 100% -> hard cap notification.
+    handle
+        .send(AppCommand::UpdateMonthlyBudget {
+            monthly_budget_usd: 0.004,
+            warning_pct: Some(80.0),
+            confirm_over_budget: Some(true),
+        })
+        .expect("send lower sub-cent UpdateMonthlyBudget");
+
+    let hard_note = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            CoreEvent::Notification { title, .. } if title == "Monthly Spend Cap Reached"
+        )
+    })
+    .await;
+    match hard_note {
+        CoreEvent::Notification { message, .. } => {
+            assert_eq!(message, "$0.0045 reached your $0.0040 monthly budget.");
+            assert!(!message.contains("$0.00 "));
+        }
+        other => panic!("expected Notification, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn compact_branch_emits_failure_event_on_empty_or_missing_and_avoids_conversation_loaded() {
     let (handle, mut rx, store) = spawn_test_engine();
 

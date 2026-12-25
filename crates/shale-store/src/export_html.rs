@@ -373,7 +373,7 @@ impl<'a> Page<'a> {
                 );
             }
             if let Some(cost) = message.estimated_cost_usd().filter(|cost| cost.is_finite()) {
-                let _ = write!(self.out, " · about {}", format_usd(cost));
+                let _ = write!(self.out, " · about {}", shale_core::format::usd(cost));
                 *self.cost_usd.get_or_insert(0.0) += cost;
             }
         }
@@ -638,7 +638,7 @@ impl<'a> Page<'a> {
             }
         }
         if let Some(cost) = self.cost_usd {
-            let _ = write!(html, " · about {} in total", format_usd(cost));
+            let _ = write!(html, " · about {} in total", shale_core::format::usd(cost));
         }
         html.push_str("</p>\n");
 
@@ -1398,14 +1398,6 @@ fn image_type(base64: &str) -> Option<&'static str> {
         Some("image/webp")
     } else {
         None
-    }
-}
-
-fn format_usd(cost: f64) -> String {
-    if cost > 0.0 && cost < 0.01 {
-        format!("${cost:.4}")
-    } else {
-        format!("${cost:.2}")
     }
 }
 

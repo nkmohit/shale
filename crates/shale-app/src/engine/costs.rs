@@ -371,7 +371,7 @@ impl EngineState {
         });
 
         match crossed {
-            Some(SpendStatus::SoftLimitReached) => {
+            Some(status @ SpendStatus::SoftLimitReached) => {
                 let threshold_pct = prefs.budget_warning_pct.round().clamp(1.0, 99.0) as u8;
                 self.emit(CoreEvent::BudgetThresholdCrossed {
                     scope: SpendScope::Monthly,
@@ -379,30 +379,34 @@ impl EngineState {
                     current_spend_usd: current_monthly_spend_usd,
                     budget_usd: prefs.monthly_budget_usd,
                 });
-                self.notify_app(
-                    NotificationLevel::Warning,
-                    format!("Monthly Spend Reached {threshold_pct}%"),
-                    format!(
-                        "${current_monthly_spend_usd:.2} of ${:.2} monthly budget used.{unknown}",
-                        prefs.monthly_budget_usd
-                    ),
-                );
+                if let Some(body) = format_budget_alert_message(
+                    status,
+                    current_monthly_spend_usd,
+                    prefs.monthly_budget_usd,
+                    &unknown,
+                ) {
+                    self.notify_app(
+                        NotificationLevel::Warning,
+                        format!("Monthly Spend Reached {threshold_pct}%"),
+                        body,
+                    );
+                }
             }
-            Some(SpendStatus::HardLimitReached) => {
+            Some(status @ SpendStatus::HardLimitReached) => {
                 self.emit(CoreEvent::BudgetThresholdCrossed {
                     scope: SpendScope::Monthly,
                     threshold_pct: 100,
                     current_spend_usd: current_monthly_spend_usd,
                     budget_usd: prefs.monthly_budget_usd,
                 });
-                self.notify_app(
-                    NotificationLevel::Error,
-                    "Monthly Spend Cap Reached",
-                    format!(
-                        "${current_monthly_spend_usd:.2} reached your ${:.2} monthly budget.{unknown}",
-                        prefs.monthly_budget_usd
-                    ),
-                );
+                if let Some(body) = format_budget_alert_message(
+                    status,
+                    current_monthly_spend_usd,
+                    prefs.monthly_budget_usd,
+                    &unknown,
+                ) {
+                    self.notify_app(NotificationLevel::Error, "Monthly Spend Cap Reached", body);
+                }
             }
             Some(SpendStatus::Ok) | None => {}
         }
@@ -588,5 +592,76 @@ impl EngineState {
             .summaries
             .get(&CostPeriod::ThisMonth)
             .map(MonthlySpend::of)
+    }
+}
+
+fn format_budget_alert_message(
+    status: SpendStatus,
+    current_monthly_spend_usd: f64,
+    monthly_budget_usd: f64,
+    unknown: &str,
+) -> Option<String> {
+    let spent = shale_core::format::usd(current_monthly_spend_usd);
+    let budget = shale_core::format::usd(monthly_budget_usd);
+    match status {
+        SpendStatus::SoftLimitReached => {
+            Some(format!("{spent} of {budget} monthly budget used.{unknown}"))
+        }
+        SpendStatus::HardLimitReached => Some(format!(
+            "{spent} reached your {budget} monthly budget.{unknown}"
+        )),
+        SpendStatus::Ok => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_alert_message_preserves_sub_cent_precision() {
+        let sub_cent_soft =
+            format_budget_alert_message(SpendStatus::SoftLimitReached, 0.0041, 0.005, "")
+                .expect("soft alert message");
+        assert_eq!(sub_cent_soft, "$0.0041 of $0.0050 monthly budget used.");
+        assert!(!sub_cent_soft.contains("$0.00 "));
+
+        let near_cent_soft =
+            format_budget_alert_message(SpendStatus::SoftLimitReached, 0.0083, 0.01, "")
+                .expect("soft alert message");
+        assert_eq!(near_cent_soft, "$0.0083 of $0.01 monthly budget used.");
+
+        let sub_cent_hard =
+            format_budget_alert_message(SpendStatus::HardLimitReached, 0.0045, 0.004, "")
+                .expect("hard alert message");
+        assert_eq!(
+            sub_cent_hard,
+            "$0.0045 reached your $0.0040 monthly budget."
+        );
+        assert!(!sub_cent_hard.contains("$0.00 "));
+    }
+
+    #[test]
+    fn budget_alert_message_groups_thousands_and_keeps_unknown_note() {
+        let soft = format_budget_alert_message(
+            SpendStatus::SoftLimitReached,
+            1234.56,
+            2000.0,
+            " (1 request unknown)",
+        )
+        .expect("soft alert message");
+        assert_eq!(
+            soft,
+            "$1,234.56 of $2,000.00 monthly budget used. (1 request unknown)"
+        );
+
+        let hard = format_budget_alert_message(SpendStatus::HardLimitReached, 2000.0, 2000.0, "")
+            .expect("hard alert message");
+        assert_eq!(hard, "$2,000.00 reached your $2,000.00 monthly budget.");
+
+        assert_eq!(
+            format_budget_alert_message(SpendStatus::Ok, 1.0, 10.0, ""),
+            None
+        );
     }
 }
