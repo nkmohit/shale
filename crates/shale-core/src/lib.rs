@@ -235,8 +235,9 @@ pub use tool_media::{
 };
 pub use tree::{
     Attachment, AttachmentKind, BranchMapRow, Conversation, ConversationTree, Folder, InChatMatch,
-    MCP_ATTACHMENT_PATH, Message, MessageStatus, ModelBinding, Role, StopReason, SubtreeNode,
-    move_text_to_reasoning, turn_request_count, web_origin,
+    MAX_FOLDER_DEPTH, MAX_TAG_LENGTH, MAX_TAGS_PER_CONVERSATION, MCP_ATTACHMENT_PATH, Message,
+    MessageStatus, ModelBinding, Role, StopReason, SubtreeNode, move_text_to_reasoning,
+    normalize_tag, normalize_tags, turn_request_count, web_origin,
 };
 pub use voice::{
     AudioCapability, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE, DEFAULT_TRANSCRIPTION_MODEL,

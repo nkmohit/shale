@@ -372,9 +372,24 @@ impl<'a> Importer<'a> {
         self.folder_ids.insert(folder.id, folder.id);
         self.report.added.folders += 1;
         if let Some(tx) = tx {
+            let candidate_parent = folder
+                .parent_id
+                .and_then(|parent| self.folder_ids.get(&parent).copied());
+            let parent_id = if candidate_parent.is_some()
+                && crate::repo::validate_folder_parent_tx(tx, None, candidate_parent).is_ok()
+            {
+                candidate_parent
+            } else {
+                None
+            };
             tx.execute(
-                "INSERT INTO folders (id, name, sort_order) VALUES (?1, ?2, ?3)",
-                params![folder.id.to_string(), name, folder.sort_order],
+                "INSERT INTO folders (id, name, sort_order, parent_id) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    folder.id.to_string(),
+                    name,
+                    folder.sort_order,
+                    parent_id.map(|p| p.to_string())
+                ],
             )?;
         }
         Ok(())

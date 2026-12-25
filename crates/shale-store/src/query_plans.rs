@@ -165,6 +165,40 @@ fn reads_use_their_indexes() {
             |s| drop(s.list_conversations_in_folder(filter).unwrap()),
         );
     }
+    let active_plan = check(
+        &store,
+        "list_active_conversations",
+        &["SEARCH c USING INDEX idx_conversations_archived (archived=?)"],
+        |s| drop(s.list_active_conversations().unwrap()),
+    );
+    assert!(
+        !active_plan
+            .iter()
+            .any(|line| line == "USE TEMP B-TREE FOR ORDER BY"),
+        "list_active_conversations must not sort all rows: {active_plan:#?}"
+    );
+    let archived_plan = check(
+        &store,
+        "list_archived_conversations",
+        &["SEARCH c USING INDEX idx_conversations_archived (archived=?)"],
+        |s| drop(s.list_archived_conversations().unwrap()),
+    );
+    assert!(
+        !archived_plan
+            .iter()
+            .any(|line| line == "USE TEMP B-TREE FOR ORDER BY"),
+        "list_archived_conversations must not sort all rows: {archived_plan:#?}"
+    );
+    store.add_conversation_tag(conversation.id, "rust").unwrap();
+    check(
+        &store,
+        "list_conversations_by_tag",
+        &[
+            "SEARCH ct USING COVERING INDEX idx_conversation_tags_tag (tag=?)",
+            CONVERSATION_BY_ID,
+        ],
+        |s| assert_eq!(s.list_conversations_by_tag("rust").unwrap().len(), 1),
+    );
     check(
         &store,
         "get_conversation_summary",

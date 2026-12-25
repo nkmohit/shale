@@ -127,6 +127,7 @@ impl Library {
             id: shale_core::FolderId::new(),
             name: "Work".to_owned(),
             sort_order: 0,
+            parent_id: None,
             instructions: None,
             default_preset_id: None,
         };

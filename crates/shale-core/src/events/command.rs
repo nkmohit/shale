@@ -326,10 +326,56 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         pinned: bool,
     },
+    /// Archives or unarchives a conversation so it is hidden from the default sidebar and search.
+    ArchiveConversation {
+        conversation_id: ConversationId,
+        archived: bool,
+    },
+    /// Adds a normalized tag to a conversation.
+    AddConversationTag {
+        conversation_id: ConversationId,
+        tag: String,
+    },
+    /// Removes a normalized tag from a conversation.
+    RemoveConversationTag {
+        conversation_id: ConversationId,
+        tag: String,
+    },
+    /// Moves multiple conversations into a folder (or `None` to unfile) in one transaction.
+    BulkMoveConversationsToFolder {
+        conversation_ids: Vec<ConversationId>,
+        folder_id: Option<FolderId>,
+    },
+    /// Pins or unpins multiple conversations in one transaction.
+    BulkPinConversations {
+        conversation_ids: Vec<ConversationId>,
+        pinned: bool,
+    },
+    /// Archives or unarchives multiple conversations in one transaction.
+    BulkArchiveConversations {
+        conversation_ids: Vec<ConversationId>,
+        archived: bool,
+    },
+    /// Permanently deletes multiple conversations and all of their branches.
+    BulkDeleteConversations {
+        conversation_ids: Vec<ConversationId>,
+    },
+    /// Exports multiple conversations to files in the default export directory.
+    BulkExportConversations {
+        conversation_ids: Vec<ConversationId>,
+        format: ExportFormat,
+    },
     /// Creates a sidebar folder.
     CreateFolder { name: String },
     /// Renames a sidebar folder.
     RenameFolder { folder_id: FolderId, name: String },
+    /// Reorders sidebar folders in one transaction (`sort_order = 0, 1, 2, ...`).
+    ReorderFolders { ordered_ids: Vec<FolderId> },
+    /// Moves a folder under `parent_id` (or `None` for top level), checking cycles and depth.
+    MoveFolder {
+        folder_id: FolderId,
+        parent_id: Option<FolderId>,
+    },
     /// Saves the instructions and default preset that a folder gives to its chats.
     ///
     /// Chats already in the folder keep the copy they have. Nothing is saved if the folder

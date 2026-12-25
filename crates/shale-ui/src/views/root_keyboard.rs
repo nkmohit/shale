@@ -210,6 +210,7 @@ impl ShaleRootView {
     /// reach this view.
     pub(crate) fn close_sidebar_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.active_thread_menu_id = None;
+        self.state.tagging_conversation_id = None;
         self.sidebar_list_focus.focus(window, cx);
     }
 
@@ -248,6 +249,45 @@ impl ShaleRootView {
         self.state.active_thread_menu_id = Some(id);
         self.reveal_sidebar_focus(cx);
         self.sidebar_tray_focus.focus(window, cx);
+        true
+    }
+
+    /// Reorders or indents/outdents the focused sidebar folder when keyboard focus is on the
+    /// sidebar list rather than an inline editor. Shared by capture handling (`Alt+Left`/`Right`)
+    /// and the `PrevDiffHunk`/`NextDiffHunk` actions bound to `Alt+Up`/`Down`.
+    pub(super) fn try_move_focused_folder(
+        &mut self,
+        direction: crate::state::FolderKeyboardMove,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.mode != AppMode::Chat || self.state.sidebar_collapsed {
+            return false;
+        }
+        let sidebar_inline_input_focused =
+            self.rename_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).contains_focused(window, cx))
+                || self.new_folder_input.as_ref().is_some_and(|input| {
+                    input.read(cx).focus_handle(cx).contains_focused(window, cx)
+                })
+                || self.tag_input.as_ref().is_some_and(|input| {
+                    input.read(cx).focus_handle(cx).contains_focused(window, cx)
+                });
+        let sidebar_rows_active = !sidebar_inline_input_focused
+            && (self.focus_handle.is_focused(window)
+                || self.sidebar_list_focus.contains_focused(window, cx));
+        if !sidebar_rows_active {
+            return false;
+        }
+        let Some(SidebarFocusTarget::Folder(folder_id)) = self.state.visible_sidebar_focus() else {
+            return false;
+        };
+        let Some(cmd) = self.state.move_folder_keyboard(folder_id, direction) else {
+            return false;
+        };
+        self.emit_command(cmd);
+        self.reveal_sidebar_focus(cx);
         true
     }
 
@@ -321,6 +361,23 @@ impl ShaleRootView {
             && !ks.modifiers.control
             && !ks.modifiers.platform
             && !ks.modifiers.alt;
+        let alt_arrow = matches!(key, "up" | "down" | "left" | "right")
+            && ks.modifiers.alt
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.shift;
+        if alt_arrow {
+            let direction = match key {
+                "up" => crate::state::FolderKeyboardMove::Up,
+                "down" => crate::state::FolderKeyboardMove::Down,
+                "right" => crate::state::FolderKeyboardMove::Indent,
+                _ => crate::state::FolderKeyboardMove::Outdent,
+            };
+            if self.try_move_focused_folder(direction, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !plain && !shift_f10 {
             return;
         }
@@ -518,15 +575,24 @@ impl ShaleRootView {
                 || self.state.creating_folder
                 || self.state.renaming_folder_id.is_some()
                 || self.state.renaming_conversation_id.is_some()
+                || self.state.tagging_conversation_id.is_some()
             {
                 let was_creating_folder = self.state.creating_folder;
                 self.state.active_thread_menu_id = None;
                 self.state.creating_folder = false;
                 self.state.renaming_folder_id = None;
                 self.state.renaming_conversation_id = None;
+                self.state.tagging_conversation_id = None;
                 if was_creating_folder {
                     self.state.bump_sidebar_generation();
                 }
+                self.sidebar_list_focus.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !self.state.selected_conversation_ids.is_empty() {
+                self.state.clear_conversation_selection();
                 self.sidebar_list_focus.focus(window, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -544,6 +610,8 @@ impl ShaleRootView {
                 self.rename_input.as_ref().is_some_and(|input| {
                     input.read(cx).focus_handle(cx).contains_focused(window, cx)
                 }) || self.new_folder_input.as_ref().is_some_and(|input| {
+                    input.read(cx).focus_handle(cx).contains_focused(window, cx)
+                }) || self.tag_input.as_ref().is_some_and(|input| {
                     input.read(cx).focus_handle(cx).contains_focused(window, cx)
                 });
             // Keys that also edit text act on the focused row only while no input has the focus.

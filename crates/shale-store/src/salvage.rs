@@ -417,7 +417,11 @@ SET message_count = (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c
         SELECT substr(m.content, 1, 160) FROM messages m
         WHERE m.conversation_id = conversations.id
         ORDER BY m.created_at DESC, m.seq DESC LIMIT 1
-    );
+    ),
+    tags_json = COALESCE((
+        SELECT json_group_array(tag)
+        FROM (SELECT tag FROM conversation_tags ct WHERE ct.conversation_id = conversations.id ORDER BY ct.tag)
+    ), '[]');
 INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
 SELECT seq, shale_fts_text(content), conversation_id, id FROM messages
 WHERE status NOT IN ('pending', 'streaming');
@@ -712,11 +716,40 @@ fn repair_conversations(dest: &Transaction<'_>) -> StoreResult<()> {
         [RECOVERED_CONVERSATION_TITLE],
     )?;
     dest.execute_batch(
-        "UPDATE conversations SET folder_id = NULL
+        "UPDATE folders SET parent_id = NULL
+         WHERE parent_id IS NOT NULL
+           AND (parent_id = id OR parent_id NOT IN (SELECT id FROM folders));
+         UPDATE conversations SET folder_id = NULL
          WHERE folder_id NOT IN (SELECT id FROM folders);
+         DELETE FROM conversation_tags
+         WHERE conversation_id NOT IN (SELECT id FROM conversations);
          UPDATE conversations SET active_leaf = NULL
          WHERE active_leaf NOT IN (SELECT id FROM messages);",
     )?;
+    // Break any surviving multi-node folder cycles so tree walks always terminate.
+    let links: Vec<(String, Option<String>)> = dest
+        .prepare("SELECT id, parent_id FROM folders WHERE parent_id IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let parents: HashMap<&str, &str> = links
+        .iter()
+        .filter_map(|(id, parent)| Some((id.as_str(), parent.as_deref()?)))
+        .collect();
+    for (id, _) in &links {
+        let mut cursor = id.as_str();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(cursor);
+        while let Some(&parent) = parents.get(cursor) {
+            if !seen.insert(parent) {
+                dest.execute(
+                    "UPDATE folders SET parent_id = NULL WHERE id = ?1",
+                    [id.as_str()],
+                )?;
+                break;
+            }
+            cursor = parent;
+        }
+    }
     Ok(())
 }
 

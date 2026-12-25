@@ -19,12 +19,14 @@ use super::attachments::{handle_attach_files, handle_fetch_url_context};
 use super::bootstrap::dispatch_sync_window_state;
 use super::compaction::{CompactBranchParams, dispatch_compact_branch};
 use super::conversations::{
-    handle_count_conversation_branches, handle_create_conversation, handle_create_folder,
-    handle_delete_conversation, handle_delete_folder, handle_delete_message,
-    handle_fork_conversation, handle_move_conversation_to_folder, handle_pin_conversation,
-    handle_rename_conversation, handle_rename_folder, handle_reveal_message,
-    handle_select_branch_node, handle_select_conversation, handle_set_conversation_selection,
-    handle_switch_branch,
+    handle_add_conversation_tag, handle_archive_conversation, handle_bulk_archive_conversations,
+    handle_bulk_delete_conversations, handle_bulk_move_conversations_to_folder,
+    handle_bulk_pin_conversations, handle_count_conversation_branches, handle_create_conversation,
+    handle_create_folder, handle_delete_conversation, handle_delete_folder, handle_delete_message,
+    handle_fork_conversation, handle_move_conversation_to_folder, handle_move_folder,
+    handle_pin_conversation, handle_remove_conversation_tag, handle_rename_conversation,
+    handle_rename_folder, handle_reorder_folders, handle_reveal_message, handle_select_branch_node,
+    handle_select_conversation, handle_set_conversation_selection, handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
 use super::database_backup::{
@@ -35,8 +37,8 @@ use super::folder_setup::{handle_accept_imported_folder_setup, handle_save_folde
 use super::import_export::{
     ExportDestination, dispatch_check_save_destination, dispatch_export_artifact,
     dispatch_export_conversation, dispatch_export_usage_csv, dispatch_save_image,
-    handle_count_html_export_redactions, handle_import_auto, handle_import_chatgpt,
-    handle_import_default_external_config, handle_import_external_config,
+    handle_bulk_export_conversations, handle_count_html_export_redactions, handle_import_auto,
+    handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
 };
 use super::knowledge::{
     IndexRunKind, dispatch_cancel_knowledge_index, enqueue_add_knowledge_folder,
@@ -645,6 +647,79 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_pin_conversation(&s, conversation_id, pinned).await;
             });
         }
+        AppCommand::ArchiveConversation {
+            conversation_id,
+            archived,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_archive_conversation(&s, conversation_id, archived).await;
+            });
+        }
+        AppCommand::AddConversationTag {
+            conversation_id,
+            tag,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_add_conversation_tag(&s, conversation_id, tag).await;
+            });
+        }
+        AppCommand::RemoveConversationTag {
+            conversation_id,
+            tag,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_remove_conversation_tag(&s, conversation_id, tag).await;
+            });
+        }
+        AppCommand::BulkMoveConversationsToFolder {
+            conversation_ids,
+            folder_id,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_bulk_move_conversations_to_folder(&s, conversation_ids, folder_id).await;
+            });
+        }
+        AppCommand::BulkPinConversations {
+            conversation_ids,
+            pinned,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_bulk_pin_conversations(&s, conversation_ids, pinned).await;
+            });
+        }
+        AppCommand::BulkArchiveConversations {
+            conversation_ids,
+            archived,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_bulk_archive_conversations(&s, conversation_ids, archived).await;
+            });
+        }
+        AppCommand::BulkDeleteConversations { conversation_ids } => {
+            for &id in &conversation_ids {
+                state.discard_compaction(id);
+                state.cancel_background_task(BackgroundTaskKey::RegenerateTitle(id));
+            }
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_bulk_delete_conversations(&s, conversation_ids).await;
+            });
+        }
+        AppCommand::BulkExportConversations {
+            conversation_ids,
+            format,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_bulk_export_conversations(&s, conversation_ids, format).await;
+            });
+        }
         AppCommand::CreateFolder { name } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Folders, async move {
@@ -655,6 +730,21 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Folders, async move {
                 handle_rename_folder(&s, folder_id, name).await;
+            });
+        }
+        AppCommand::ReorderFolders { ordered_ids } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_reorder_folders(&s, ordered_ids).await;
+            });
+        }
+        AppCommand::MoveFolder {
+            folder_id,
+            parent_id,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_move_folder(&s, folder_id, parent_id).await;
             });
         }
         AppCommand::SaveFolderSetup {

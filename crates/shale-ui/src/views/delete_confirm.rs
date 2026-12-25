@@ -52,6 +52,23 @@ fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) 
                 "Delete",
             )
         }
+        DeleteTarget::Conversations {
+            conversation_ids,
+            total_messages,
+        } => {
+            let count = conversation_ids.len();
+            let chats = count_label(count, "conversation", "conversations");
+            let messages = count_label(*total_messages, "message", "messages");
+            (
+                if count == 1 {
+                    "Delete conversation?"
+                } else {
+                    "Delete conversations?"
+                },
+                format!("{chats} ({messages}) will be permanently deleted. This cannot be undone."),
+                "Delete all",
+            )
+        }
         DeleteTarget::ApiKey { .. } | DeleteTarget::WebSearchKey { .. } => (
             "Delete API key?",
             format!(
@@ -158,6 +175,50 @@ impl ShaleRootView {
         );
     }
 
+    /// Opens the confirmation dialog for multiple selected sidebar conversations.
+    pub(crate) fn request_delete_conversations(
+        &mut self,
+        conversation_ids: Vec<ConversationId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if conversation_ids.is_empty() {
+            return;
+        }
+        if conversation_ids.len() == 1 {
+            self.request_delete_conversation(conversation_ids[0], window, cx);
+            return;
+        }
+        let total_messages: usize = conversation_ids
+            .iter()
+            .map(|id| {
+                self.state
+                    .active_tree
+                    .as_ref()
+                    .filter(|t| t.conversation().id == *id)
+                    .map(|t| t.len())
+                    .or_else(|| {
+                        self.state
+                            .conversations
+                            .iter()
+                            .find(|c| c.id == *id)
+                            .map(|c| c.message_count)
+                    })
+                    .unwrap_or(0)
+            })
+            .sum();
+        let name = format!("{} conversations", conversation_ids.len());
+        self.request_delete(
+            DeleteTarget::Conversations {
+                conversation_ids,
+                total_messages,
+            },
+            name,
+            window,
+            cx,
+        );
+    }
+
     /// Closes the confirmation dialog without deleting anything and restores focus.
     pub(crate) fn cancel_pending_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.pending_delete = None;
@@ -181,6 +242,9 @@ impl ShaleRootView {
             DeleteTarget::Conversation {
                 conversation_id, ..
             } => self.delete_conversation(conversation_id, window, cx),
+            DeleteTarget::Conversations {
+                conversation_ids, ..
+            } => self.delete_conversations_bulk(conversation_ids, window, cx),
             DeleteTarget::ApiKey {
                 provider_id,
                 provider,
@@ -261,6 +325,41 @@ impl ShaleRootView {
         }
         self.state.active_thread_menu_id = None;
         self.emit_command(AppCommand::DeleteConversation { conversation_id });
+        self.show_new_chat_draft_if_idle();
+    }
+
+    fn delete_conversations_bulk(
+        &mut self,
+        conversation_ids: Vec<ConversationId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if conversation_ids.is_empty() {
+            return;
+        }
+        let id_set: std::collections::HashSet<ConversationId> =
+            conversation_ids.iter().copied().collect();
+        self.state.conversations.retain(|c| !id_set.contains(&c.id));
+        self.state.clear_conversation_selection();
+        self.state.bump_sidebar_generation();
+        if self
+            .state
+            .active_tree
+            .as_ref()
+            .is_some_and(|t| id_set.contains(&t.conversation().id))
+        {
+            self.discard_dictation_when_leaving_chat(None);
+            self.state.active_tree = None;
+            self.state.restore_workspace_selection();
+            self.sync_model_param_widgets(window, cx);
+            self.state.invalidate_active_path_cache();
+            self.cancel_edit_and_branch(window, cx);
+            self.leave_chat_draft(window, cx);
+            self.scroller.update(cx, |s, cx| s.reset(0, cx));
+        }
+        self.state.active_thread_menu_id = None;
+        self.state.tagging_conversation_id = None;
+        self.emit_command(AppCommand::BulkDeleteConversations { conversation_ids });
         self.show_new_chat_draft_if_idle();
     }
 

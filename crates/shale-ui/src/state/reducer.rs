@@ -161,6 +161,19 @@ impl ShaleUiState {
                 self.conversations = conversations;
                 self.conversations_loaded = true;
                 self.folders = folders;
+                let live_ids: HashSet<ConversationId> =
+                    self.conversations.iter().map(|c| c.id).collect();
+                self.selected_conversation_ids
+                    .retain(|id| live_ids.contains(id));
+                if self
+                    .last_selected_conversation_id
+                    .is_some_and(|id| !live_ids.contains(&id))
+                {
+                    self.last_selected_conversation_id = None;
+                }
+                if self.selected_conversation_ids.is_empty() {
+                    self.bulk_move_picker_open = false;
+                }
                 self.bump_sidebar_generation();
             }
             CoreEvent::ConversationLoaded { mut tree } => {
@@ -287,10 +300,14 @@ impl ShaleUiState {
                         || summary.updated_at != conversation.updated_at;
                     sidebar_changed = needs_sort
                         || summary.title != conversation.title
-                        || summary.folder_id != conversation.folder_id;
+                        || summary.folder_id != conversation.folder_id
+                        || summary.archived != conversation.archived
+                        || summary.tags != conversation.tags;
                     summary.title = conversation.title;
                     summary.folder_id = conversation.folder_id;
                     summary.pinned = conversation.pinned;
+                    summary.archived = conversation.archived;
+                    summary.tags = conversation.tags;
                     summary.preset_id = conversation.preset_id;
                     summary.updated_at = conversation.updated_at;
                 }
@@ -344,6 +361,29 @@ impl ShaleUiState {
                     }) if *id == conversation_id
                 ) {
                     self.pending_delete = None;
+                }
+                if let Some(PendingDelete {
+                    target:
+                        DeleteTarget::Conversations {
+                            conversation_ids, ..
+                        },
+                    ..
+                }) = &mut self.pending_delete
+                {
+                    conversation_ids.retain(|id| *id != conversation_id);
+                    if conversation_ids.is_empty() {
+                        self.pending_delete = None;
+                    }
+                }
+                self.selected_conversation_ids.remove(&conversation_id);
+                if self.last_selected_conversation_id == Some(conversation_id) {
+                    self.last_selected_conversation_id = None;
+                }
+                if self.selected_conversation_ids.is_empty() {
+                    self.bulk_move_picker_open = false;
+                }
+                if self.tagging_conversation_id == Some(conversation_id) {
+                    self.tagging_conversation_id = None;
                 }
                 self.conversation_knowledge_overrides
                     .remove(&conversation_id);

@@ -474,13 +474,20 @@ impl Render for ShaleRootView {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &PrevDiffHunk, _, cx| {
+            .on_action(cx.listener(|this, _: &PrevDiffHunk, window, cx| {
+                if this.try_move_focused_folder(crate::state::FolderKeyboardMove::Up, window, cx) {
+                    return;
+                }
                 if this.state.artifact_pane.open {
                     this.state.step_diff_hunk(-1);
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &NextDiffHunk, _, cx| {
+            .on_action(cx.listener(|this, _: &NextDiffHunk, window, cx| {
+                if this.try_move_focused_folder(crate::state::FolderKeyboardMove::Down, window, cx)
+                {
+                    return;
+                }
                 if this.state.artifact_pane.open {
                     this.state.step_diff_hunk(1);
                     cx.notify();

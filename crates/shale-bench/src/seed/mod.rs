@@ -229,6 +229,8 @@ impl SeededConversation {
             title: self.conversation.title.clone(),
             folder_id: self.conversation.folder_id,
             pinned: self.conversation.pinned,
+            archived: self.conversation.archived,
+            tags: self.conversation.tags.clone(),
             preset_id: self.conversation.preset_id,
             created_at: self.conversation.created_at,
             updated_at: self.conversation.updated_at,

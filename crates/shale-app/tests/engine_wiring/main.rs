@@ -47,6 +47,7 @@ mod mcp_security;
 mod preference_and_provider_safety;
 mod preferences_and_import_export;
 mod providers_and_rag;
+mod sidebar_organization;
 mod sync;
 
 async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T

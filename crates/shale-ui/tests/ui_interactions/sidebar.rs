@@ -397,6 +397,8 @@ fn virtualized_sidebar_and_inspector_caches_avoid_rebuilds_during_streaming(
             title: format!("Imported thread #{i:04}"),
             folder_id: None,
             pinned: false,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             created_at: updated_at,
             updated_at,
@@ -566,6 +568,8 @@ fn sidebar_preserves_scroll_position_across_updates_and_keyboard_reveal(cx: &mut
             title: format!("Scroll thread #{i:03}"),
             folder_id: if i < 5 { Some(folder_id) } else { None },
             pinned: false,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             created_at: updated_at,
             updated_at,
@@ -950,6 +954,8 @@ fn sidebar_shows_first_run_hint_only_after_an_empty_profile_has_loaded(cx: &mut 
                         title: conversation.title,
                         folder_id: None,
                         pinned: false,
+                        archived: false,
+                        tags: Vec::new(),
                         preset_id: None,
                         created_at: conversation.created_at,
                         updated_at: conversation.updated_at,
@@ -1704,6 +1710,7 @@ fn sidebar_keys_keep_the_focused_row_in_view_without_a_jump(cx: &mut TestAppCont
             id: shale_core::FolderId::new(),
             name: format!("Folder {i:02}"),
             sort_order: i,
+            parent_id: None,
         })
         .collect();
     let folder_id = state.folders[20].id;
@@ -1713,6 +1720,8 @@ fn sidebar_keys_keep_the_focused_row_in_view_without_a_jump(cx: &mut TestAppCont
             title: format!("Thread {i:03}"),
             folder_id: (i < 3).then_some(folder_id),
             pinned: false,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             created_at: now,
             updated_at: now - chrono::Duration::minutes(i),
@@ -2087,6 +2096,8 @@ fn sidebar_font_scale_140_compact_density_and_scroll_preservation(cx: &mut TestA
             title: format!("Compact scale thread #{i:02}"),
             folder_id: None,
             pinned: false,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             created_at: ts,
             updated_at: ts,
@@ -2176,6 +2187,485 @@ fn sidebar_font_scale_140_compact_density_and_scroll_preservation(cx: &mut TestA
             after_reset_ix >= 25,
             "zoom reset must remeasure in place rather than snapping scroll to 0, got {after_reset_ix}"
         );
+    })
+    .unwrap();
+}
+
+fn simulate_drag(
+    from: gpui_kit::Point<gpui_kit::Pixels>,
+    to: gpui_kit::Point<gpui_kit::Pixels>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    use gpui_kit::InputEvent as _;
+    let modifiers = gpui_kit::Modifiers::default();
+    window.dispatch_event(
+        gpui_kit::MouseMoveEvent {
+            position: from,
+            pressed_button: None,
+            modifiers,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.dispatch_event(
+        gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: from,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.dispatch_event(
+        gpui_kit::MouseMoveEvent {
+            position: to,
+            pressed_button: Some(gpui_kit::MouseButton::Left),
+            modifiers,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.render_frame(cx);
+    window.dispatch_event(
+        gpui_kit::MouseUpEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: to,
+            modifiers,
+            click_count: 1,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn sidebar_drag_conversation_to_folder_and_unfile(cx: &mut TestAppContext) {
+    let now = chrono::Utc::now();
+    let folder = shale_core::Folder::new("Work", 0);
+    let conv = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Draggable chat".into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now,
+        updated_at: now,
+        message_count: 1,
+        preview: None,
+    };
+    let mut state = demo_showcase_state();
+    state.folders = vec![folder.clone()];
+    state.conversations = vec![conv.clone()];
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let thread_center = window.find("sidebar-thread-0").bounds().center();
+        let folder_center = window.find("sidebar-folder-0").bounds().center();
+
+        // Drag conversation onto folder row.
+        simulate_drag(thread_center, folder_center, window, cx);
+        assert_eq!(
+            view.read(cx).state().conversations[0].folder_id,
+            Some(folder.id)
+        );
+
+        // Now drag it out onto the scroll area below the folder to unfile.
+        let moved_center = window.find("sidebar-thread-0").bounds().center();
+        let scroll_bounds = window.find("sidebar-thread-scroll").bounds();
+        let empty_drop = gpui_kit::point(
+            scroll_bounds.center().x,
+            scroll_bounds.bottom() - gpui_kit::px(20.),
+        );
+        simulate_drag(moved_center, empty_drop, window, cx);
+        assert_eq!(view.read(cx).state().conversations[0].folder_id, None);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::MoveConversationToFolder { conversation_id, folder_id: Some(fid) }
+            if *conversation_id == conv.id && *fid == folder.id
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::MoveConversationToFolder { conversation_id, folder_id: None }
+            if *conversation_id == conv.id
+    )));
+}
+
+#[gpui_kit::test]
+fn sidebar_drag_folder_to_reorder_and_keyboard_alt_arrows(cx: &mut TestAppContext) {
+    let f1 = shale_core::Folder::new("Alpha", 0);
+    let f2 = shale_core::Folder::new("Beta", 1);
+    let f3 = shale_core::Folder::new("Gamma", 2);
+    let mut state = demo_showcase_state();
+    state.folders = vec![f1.clone(), f2.clone(), f3.clone()];
+    state.conversations.clear();
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let f0_center = window.find("sidebar-folder-0").bounds().center();
+        let f2_center = window.find("sidebar-folder-2").bounds().center();
+        simulate_drag(f2_center, f0_center, window, cx);
+
+        let ids_after_drag: Vec<_> = view.read(cx).state().folders.iter().map(|f| f.id).collect();
+        assert_eq!(ids_after_drag, vec![f3.id, f1.id, f2.id]);
+
+        // Focus sidebar list -> first folder (Gamma) -> Alt+Down swaps with Alpha.
+        window.press("f6", cx);
+        window.press("down", cx);
+        assert_eq!(
+            view.read(cx).state().sidebar_focus,
+            Some(SidebarFocusTarget::Folder(f3.id))
+        );
+        window.press("alt-down", cx);
+        let ids_after_alt_down: Vec<_> =
+            view.read(cx).state().folders.iter().map(|f| f.id).collect();
+        assert_eq!(ids_after_alt_down, vec![f1.id, f3.id, f2.id]);
+
+        // Alt+Right nests Gamma under Alpha; Alt+Left outdents back to top level.
+        window.press("alt-right", cx);
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .folders
+                .iter()
+                .find(|f| f.id == f3.id)
+                .and_then(|f| f.parent_id),
+            Some(f1.id)
+        );
+        window.press("alt-left", cx);
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .folders
+                .iter()
+                .find(|f| f.id == f3.id)
+                .and_then(|f| f.parent_id),
+            None
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::ReorderFolders { .. }))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::MoveFolder { folder_id, parent_id: Some(pid) }
+            if *folder_id == f3.id && *pid == f1.id
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::MoveFolder { folder_id, parent_id: None } if *folder_id == f3.id
+    )));
+}
+
+#[gpui_kit::test]
+fn sidebar_archive_toggle_and_tags_filter_and_tray_crud(cx: &mut TestAppContext) {
+    let now = chrono::Utc::now();
+    let active = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Active rust note".into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: vec!["rust".into()],
+        preset_id: None,
+        created_at: now,
+        updated_at: now,
+        message_count: 1,
+        preview: None,
+    };
+    let archived = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Old archived note".into(),
+        folder_id: None,
+        pinned: false,
+        archived: true,
+        tags: vec!["legacy".into()],
+        preset_id: None,
+        created_at: now - chrono::Duration::days(1),
+        updated_at: now - chrono::Duration::days(1),
+        message_count: 1,
+        preview: None,
+    };
+    let mut state = demo_showcase_state();
+    state.folders.clear();
+    state.conversations = vec![active.clone(), archived.clone()];
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().visible_sidebar_conversation_ids(),
+            vec![active.id]
+        );
+
+        // Toggle archived on via header icon button.
+        window.click("sidebar-toggle-archived", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().show_archived);
+        assert_eq!(
+            view.read(cx).state().visible_sidebar_conversation_ids(),
+            vec![active.id, archived.id]
+        );
+
+        // Filter by #rust pill.
+        window.click("sidebar-tag-filter-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().visible_sidebar_conversation_ids(),
+            vec![active.id]
+        );
+        window.click("sidebar-tag-filter-all", cx);
+        window.render_frame(cx);
+
+        // Open tray on active chat, add a tag, remove it, and archive it.
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-add-tag", cx);
+        let tag_input = view.read(cx).tag_input().clone();
+        tag_input.update(cx, |s, cx| s.set_value("  #Sprint 4 ", window, cx));
+        window.render_frame(cx);
+        window.click("sidebar-tag-confirm", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().conversations[0]
+                .tags
+                .contains(&"sprint-4".to_owned())
+        );
+
+        window.click("thread-action-rm-tag-1", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().conversations[0]
+                .tags
+                .contains(&"sprint-4".to_owned())
+        );
+
+        window.click("thread-action-archive", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().conversations[0].archived);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::AddConversationTag { conversation_id, tag }
+            if *conversation_id == active.id && tag == "sprint-4"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::RemoveConversationTag { conversation_id, tag }
+            if *conversation_id == active.id && tag == "sprint-4"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::ArchiveConversation { conversation_id, archived: true }
+            if *conversation_id == active.id
+    )));
+}
+
+#[gpui_kit::test]
+fn sidebar_multiselect_bulk_actions_and_delete_confirmation(cx: &mut TestAppContext) {
+    let now = chrono::Utc::now();
+    let folder = shale_core::Folder::new("Sprint", 0);
+    let convs: Vec<_> = (0..3)
+        .map(|i| shale_core::ConversationSummary {
+            id: shale_core::ConversationId::new(),
+            title: format!("Bulk item {i}"),
+            folder_id: None,
+            pinned: false,
+            archived: false,
+            tags: Vec::new(),
+            preset_id: None,
+            created_at: now - chrono::Duration::minutes(i),
+            updated_at: now - chrono::Duration::minutes(i),
+            message_count: 2,
+            preview: None,
+        })
+        .collect();
+    let mut state = demo_showcase_state();
+    state.folders = vec![folder.clone()];
+    state.conversations = convs;
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let cmd_mod = gpui_kit::Modifiers {
+            control: true,
+            ..gpui_kit::Modifiers::default()
+        };
+        let shift_mod = gpui_kit::Modifiers {
+            shift: true,
+            ..gpui_kit::Modifiers::default()
+        };
+        let p0 = window.find("sidebar-thread-0").bounds().center();
+        let p2 = window.find("sidebar-thread-2").bounds().center();
+        // Ctrl-click first row, then Shift-click third row -> all 3 selected.
+        use gpui_kit::InputEvent as _;
+        window.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: p0,
+                modifiers: cmd_mod,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: p0,
+                modifiers: cmd_mod,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: p2,
+                modifiers: shift_mod,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: p2,
+                modifiers: shift_mod,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 3);
+        assert!(window.try_find("sidebar-bulk-bar").is_some());
+
+        // Bulk move via picker.
+        window.click("sidebar-bulk-move", cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-folder-0", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .conversations
+                .iter()
+                .all(|c| c.folder_id == Some(folder.id))
+        );
+
+        // Select all again, trigger bulk Delete, cancel first, then accept.
+        view.update(cx, |this, cx| {
+            this.state.select_all_visible_conversations();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("sidebar-bulk-delete", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-delete-confirm").is_some());
+        window.click("delete-confirm-cancel", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().conversations.len(), 3);
+
+        window.click("sidebar-bulk-delete", cx);
+        window.render_frame(cx);
+        window.click("delete-confirm-accept", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().conversations.is_empty());
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::BulkMoveConversationsToFolder { conversation_ids, folder_id: Some(fid) }
+            if conversation_ids.len() == 3 && *fid == folder.id
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::BulkDeleteConversations { conversation_ids } if conversation_ids.len() == 3
+    )));
+}
+
+#[gpui_kit::test]
+fn sidebar_organization_controls_fit_at_1024x700_and_140_percent(cx: &mut TestAppContext) {
+    let now = chrono::Utc::now();
+    let root = shale_core::Folder::new("Engineering", 0);
+    let mut child = shale_core::Folder::new("Subfolder", 1);
+    child.parent_id = Some(root.id);
+    let mut c1 = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Zoom test thread".into(),
+        folder_id: Some(child.id),
+        pinned: false,
+        archived: false,
+        tags: vec!["rust".into(), "ui".into()],
+        preset_id: None,
+        created_at: now,
+        updated_at: now,
+        message_count: 1,
+        preview: None,
+    };
+    let mut c2 = c1.clone();
+    c2.id = shale_core::ConversationId::new();
+    c2.archived = true;
+    c1.tags.push("perf".into());
+
+    let mut state = demo_showcase_state();
+    state.ui_font_scale = 1.40;
+    state.folders = vec![root, child];
+    state.conversations = vec![c1.clone(), c2];
+    state.selected_conversation_ids.insert(c1.id);
+
+    let (handle, _view, _commands) = mount_window_with_size(
+        cx,
+        state,
+        gpui_kit::size(gpui_kit::px(1024.), gpui_kit::px(700.)),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let sidebar = window.find("shale-sidebar").bounds();
+        for id in [
+            "sidebar-toggle-archived",
+            "sidebar-filter-strip",
+            "sidebar-bulk-bar",
+            "sidebar-folder-0",
+            "sidebar-folder-1",
+            "sidebar-thread-0",
+        ] {
+            let b = window.find(id).bounds();
+            assert!(
+                f32::from(b.left()) >= f32::from(sidebar.left()) - 1.0
+                    && f32::from(b.right()) <= f32::from(sidebar.right()) + 1.0,
+                "{id} overflowed sidebar horizontally at 1024x700 140%: {b:?} vs {sidebar:?}"
+            );
+        }
+        // Nested subfolder must be indented further right than its parent.
+        let parent_left = f32::from(window.find("sidebar-folder-0").bounds().left());
+        let child_left = f32::from(window.find("sidebar-folder-1").bounds().left());
+        assert!(child_left > parent_left + 8.0);
     })
     .unwrap();
 }

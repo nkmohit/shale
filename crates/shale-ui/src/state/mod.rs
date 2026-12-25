@@ -121,7 +121,9 @@ pub use settings::{
     format_global_shortcut_display, sanitized_export_filename, validate_global_shortcut_input,
 };
 use sidebar::SidebarCache;
-pub use sidebar::{SidebarDisplayRow, SidebarEmptyState, SidebarFocusTarget, SidebarSection};
+pub use sidebar::{
+    FolderKeyboardMove, SidebarDisplayRow, SidebarEmptyState, SidebarFocusTarget, SidebarSection,
+};
 pub use spending::{PaidAction, PendingPaidCommand};
 pub(crate) use types::ModelSelection;
 pub use types::{
@@ -317,6 +319,12 @@ pub struct ShaleUiState {
     pub collapsed_folders: HashSet<FolderId>,
     pub creating_folder: bool,
     pub renaming_folder_id: Option<FolderId>,
+    pub show_archived: bool,
+    pub active_tag_filter: Option<String>,
+    pub selected_conversation_ids: HashSet<ConversationId>,
+    pub last_selected_conversation_id: Option<ConversationId>,
+    pub bulk_move_picker_open: bool,
+    pub tagging_conversation_id: Option<ConversationId>,
     pub active_thread_menu_id: Option<ConversationId>,
     /// Message whose permanent deletion (with every reply below it) awaits confirmation.
     pub pending_delete_message_id: Option<MessageId>,
@@ -707,6 +715,12 @@ impl Default for ShaleUiState {
             collapsed_folders: HashSet::new(),
             creating_folder: false,
             renaming_folder_id: None,
+            show_archived: false,
+            active_tag_filter: None,
+            selected_conversation_ids: HashSet::new(),
+            last_selected_conversation_id: None,
+            bulk_move_picker_open: false,
+            tagging_conversation_id: None,
             folder_ui: FolderUiState::default(),
             active_thread_menu_id: None,
             pending_delete_message_id: None,

@@ -38,8 +38,10 @@ pub(crate) use conversations::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
     imported_conversation_exists_tx, insert_branch_choices_tx, insert_conversation_tx,
     is_local_chat_tx, keep_branch_choices_before_insert_tx, keeps_chat_local,
-    load_conversation_without_params, move_active_leaf_tx, set_local_only_tx,
+    load_conversation_without_params, move_active_leaf_tx, set_conversation_tags_tx,
+    set_local_only_tx,
 };
+pub(crate) use folders::validate_folder_parent_tx;
 pub(crate) use messages::{
     for_each_message, for_each_message_in, imported_message_exists_tx, insert_message_tx,
     insert_message_without_spend_tx, message_by_id, update_message_tx, visit_messages,

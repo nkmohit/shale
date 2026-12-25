@@ -68,6 +68,9 @@ impl ShaleRootView {
         {
             self.ensure_rename_input(window, cx);
         }
+        if self.state.tagging_conversation_id.is_some() {
+            self.ensure_tag_input(window, cx);
+        }
         match self.state.mode {
             AppMode::Chat => {
                 if self.state.in_chat_find_open {
@@ -201,6 +204,28 @@ impl ShaleRootView {
             },
         ));
         self.new_folder_input = Some(input.clone());
+        input
+    }
+
+    pub(crate) fn ensure_tag_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(input) = &self.tag_input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Add tag..."));
+        self._subscriptions.push(cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_add_tag(window, cx);
+                }
+            },
+        ));
+        self.tag_input = Some(input.clone());
         input
     }
 
@@ -912,6 +937,7 @@ impl ShaleRootView {
     pub fn initialized_deferred_input_count(&self) -> usize {
         let mut count = 0usize;
         count += usize::from(self.new_folder_input.is_some());
+        count += usize::from(self.tag_input.is_some());
         count += usize::from(self.rename_input.is_some());
         count += usize::from(self.arena_composer_input.is_some());
         count += usize::from(self.quick_ask_input.is_some());
