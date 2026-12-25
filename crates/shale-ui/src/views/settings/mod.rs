@@ -198,7 +198,7 @@ impl ShaleRootView {
             SettingsTab::Providers => self
                 .render_settings_providers(window, cx)
                 .into_any_element(),
-            SettingsTab::Mcp => self.render_settings_mcp(cx).into_any_element(),
+            SettingsTab::Mcp => self.render_settings_mcp(window, cx).into_any_element(),
             SettingsTab::Appearance => self
                 .render_settings_appearance(window, cx)
                 .into_any_element(),
@@ -362,25 +362,43 @@ fn settings_page_heading(
 }
 
 fn settings_labeled_field(
-    label_id: &'static str,
-    label: &'static str,
+    label_id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
     p: ShalePalette,
     control: impl IntoElement,
 ) -> gpui_kit::Div {
+    let label = label.into();
     v_flex()
         .min_w_0()
         .gap(px(4.))
         .child(
             div()
-                .id(label_id)
+                .id(label_id.into())
                 .test_support()
-                .a11y_static_text(label)
+                .a11y_static_text(label.clone())
+                .w_full()
                 .min_w_0()
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.muted_foreground)
-                .truncate()
                 .child(label),
         )
         .child(div().w_full().min_w_0().child(control))
+}
+
+fn settings_field_hint(
+    hint_id: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    p: ShalePalette,
+) -> impl IntoElement {
+    let hint = hint.into();
+    div()
+        .id(hint_id.into())
+        .test_support()
+        .a11y_static_text(hint.clone())
+        .w_full()
+        .min_w_0()
+        .text_size(px(11.))
+        .text_color(p.tertiary)
+        .child(hint)
 }

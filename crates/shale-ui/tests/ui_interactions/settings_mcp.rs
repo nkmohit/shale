@@ -287,6 +287,7 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
         assert!(window.try_find("settings-mcp-empty-state").is_some());
 
         // 7. Direct Import buttons (Claude Desktop, Cursor, VS Code, Zed) + Custom path
+        scroll_settings_until_visible(window, "settings-mcp-import-claude-btn", cx);
         window.click("settings-mcp-import-claude-btn", cx);
         window.click("settings-mcp-import-cursor-btn", cx);
         window.click("settings-mcp-import-vscode-btn", cx);
@@ -465,10 +466,10 @@ fn mcp_settings_form_validates_and_roundtrips_tool_timeout(cx: &mut TestAppConte
 fn settings_mcp_transport_toggle_updates_placeholders_and_preserves_inputs(
     cx: &mut TestAppContext,
 ) {
-    const STDIO_TARGET_HINT: &str = "Command (e.g. npx -y @modelcontextprotocol/server-memory)";
-    const HTTP_TARGET_HINT: &str = "Endpoint URL (e.g. https://mcp.example.com/mcp)";
-    const STDIO_KEY_HINT: &str = "ENV_KEY (e.g. GITHUB_TOKEN)";
-    const HTTP_KEY_HINT: &str = "Header-Name (e.g. Authorization)";
+    const STDIO_TARGET_HINT: &str = "npx";
+    const HTTP_TARGET_HINT: &str = "https://mcp.example.com/mcp";
+    const STDIO_KEY_HINT: &str = "e.g. GITHUB_TOKEN";
+    const HTTP_KEY_HINT: &str = "e.g. Authorization";
 
     let mut state = shale_ui::ShaleUiState::default();
     state.mode = AppMode::Settings;
@@ -497,10 +498,18 @@ fn settings_mcp_transport_toggle_updates_placeholders_and_preserves_inputs(
             Some(STDIO_TARGET_HINT)
         );
         assert_eq!(
+            window.find("settings-mcp-cmd-label").label(),
+            Some("Command")
+        );
+        assert_eq!(
             window.find("settings-mcp-cmd-input").label(),
             Some("MCP local command")
         );
         assert!(window.try_find("settings-mcp-args-input").is_some());
+        assert_eq!(
+            window.find("settings-mcp-secret-key-label-0").label(),
+            Some("Variable name")
+        );
         assert_eq!(
             key0.read(cx).presentation().placeholder().as_ref(),
             STDIO_KEY_HINT
@@ -511,7 +520,7 @@ fn settings_mcp_transport_toggle_updates_placeholders_and_preserves_inputs(
         );
         assert_eq!(
             window.find("settings-mcp-secret-key-0").label(),
-            Some("MCP environment variable key 0")
+            Some("MCP environment variable name 0")
         );
         assert!(val0.read(cx).presentation().is_masked());
 
@@ -531,10 +540,18 @@ fn settings_mcp_transport_toggle_updates_placeholders_and_preserves_inputs(
             Some(HTTP_TARGET_HINT)
         );
         assert_eq!(
+            window.find("settings-mcp-cmd-label").label(),
+            Some("Remote URL")
+        );
+        assert_eq!(
             window.find("settings-mcp-cmd-input").label(),
             Some("MCP remote URL")
         );
         assert!(window.try_find("settings-mcp-args-input").is_none());
+        assert_eq!(
+            window.find("settings-mcp-secret-key-label-0").label(),
+            Some("Header name")
+        );
         assert_eq!(
             key0.read(cx).presentation().placeholder().as_ref(),
             HTTP_KEY_HINT
@@ -1216,6 +1233,7 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
         k0.update(cx, |s, cx| s.set_value("SYNTH_TOKEN", window, cx));
         v0.update(cx, |s, cx| s.set_value("synth_value_123", window, cx));
         window.render_frame(cx);
+        scroll_settings_until_visible(window, "settings-add-mcp-btn", cx);
         window.click("settings-add-mcp-btn", cx);
         window.render_frame(cx);
 
@@ -1226,6 +1244,7 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
         );
 
         // 4. Editing the saved server while volatile shows session-only Edit help & placeholder.
+        scroll_settings_until_visible(window, "settings-mcp-edit-0", cx);
         window.click("settings-mcp-edit-0", cx);
         window.render_frame(cx);
         let volatile_edit_help = window
@@ -2181,4 +2200,651 @@ fn settings_mcp_oauth_row_offers_sign_in_cancel_and_sign_out(cx: &mut TestAppCon
         ),
         "{sent:?}"
     );
+}
+
+fn assert_label_above_input(
+    window: &gpui_kit::Window,
+    label_id: impl Into<gpui_kit::SharedString>,
+    input_id: impl Into<gpui_kit::SharedString>,
+    expected_label: &str,
+    ctx_label: &str,
+) {
+    let label_id = label_id.into();
+    let input_id = input_id.into();
+    let label_el = window.find(label_id.clone());
+    let input_el = window.find(input_id.clone());
+    assert_eq!(
+        label_el.role(),
+        Some(gpui_kit::Role::Label),
+        "{ctx_label}: {label_id} must expose Label role"
+    );
+    assert_eq!(
+        label_el.label(),
+        Some(expected_label),
+        "{ctx_label}: {label_id} text mismatch"
+    );
+    let label_bounds = label_el.bounds();
+    let input_bounds = input_el.bounds();
+    let label_bottom: f32 = label_bounds.bottom().into();
+    let input_top: f32 = input_bounds.top().into();
+    assert!(
+        label_bottom <= input_top + 1.0,
+        "{ctx_label}: label {label_id} (bottom={label_bottom:.1}) must sit above {input_id} (top={input_top:.1})"
+    );
+}
+
+fn mcp_stdio_and_http_fixture() -> Vec<(shale_core::McpServerConfig, shale_core::McpServerStatus)> {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("GITHUB_TOKEN".to_owned(), String::new());
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("Authorization".to_owned(), String::new());
+    vec![
+        (
+            shale_core::McpServerConfig {
+                id: "sqlite".into(),
+                name: "SQLite".into(),
+                transport: shale_core::McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "@modelcontextprotocol/server-sqlite".into()],
+                    env,
+                },
+                enabled: true,
+                tool_timeout_secs: Some(90),
+            },
+            shale_core::McpServerStatus::Disconnected,
+        ),
+        (
+            shale_core::McpServerConfig {
+                id: "remote-docs".into(),
+                name: "Remote Docs".into(),
+                transport: shale_core::McpTransport::Http {
+                    url: "https://mcp.example.com/mcp".into(),
+                    headers,
+                },
+                enabled: true,
+                tool_timeout_secs: Some(45),
+            },
+            shale_core::McpServerStatus::Disconnected,
+        ),
+    ]
+}
+
+#[gpui_kit::test]
+fn issue_682_filled_editors_keep_visible_labels_and_hints(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.presets[0].default_model = Some("gpt-4.1".into());
+    state.presets[0].default_params.temperature = Some(0.7);
+    state.presets[0].default_params.top_p = Some(0.95);
+    state.presets[0].default_params.max_tokens = Some(4096);
+    state.presets[0].system_prompt = "Be concise and accurate.".into();
+    state.mcp_servers = mcp_stdio_and_http_fixture();
+    state.mcp_auth = vec![shale_core::McpServerAuth {
+        server_id: "remote-docs".into(),
+        status: None,
+        client_id: Some("client-123".into()),
+    }];
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Presets;
+
+    let (handle, view, _) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // 1. Presets editor in Edit mode (every field filled)
+        window.render_frame(cx);
+        window.click("settings-edit-preset-0", cx);
+        window.render_frame(cx);
+        assert!(
+            !view
+                .read(cx)
+                .new_preset_name_input()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(
+            !view
+                .read(cx)
+                .new_preset_temp_input()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(
+            !view
+                .read(cx)
+                .new_preset_prompt_input()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+
+        for (label_id, input_id, expected_label, aria_needle) in [
+            (
+                "settings-preset-name-label",
+                "settings-preset-name-input",
+                "Name",
+                "name",
+            ),
+            (
+                "settings-preset-desc-label",
+                "settings-preset-desc-input",
+                "Description",
+                "description",
+            ),
+            (
+                "settings-preset-icon-label",
+                "settings-preset-icon-input",
+                "Icon",
+                "icon",
+            ),
+            (
+                "settings-preset-model-label",
+                "settings-preset-model-input",
+                "Model",
+                "model",
+            ),
+            (
+                "settings-preset-temp-label",
+                "settings-preset-temp-input",
+                "Temperature",
+                "temperature",
+            ),
+            (
+                "settings-preset-top-p-label",
+                "settings-preset-top-p-input",
+                "Top-p",
+                "top-p",
+            ),
+            (
+                "settings-preset-max-tokens-label",
+                "settings-preset-max-tokens-input",
+                "Max response length (tokens)",
+                "max response length (tokens)",
+            ),
+        ] {
+            assert_label_above_input(window, label_id, input_id, expected_label, "preset edit");
+            let aria = window
+                .find(input_id)
+                .label()
+                .expect("input aria label")
+                .to_lowercase();
+            assert!(
+                aria.contains(aria_needle),
+                "input {input_id} aria_label {aria:?} must contain visible label {aria_needle:?}"
+            );
+        }
+        assert_eq!(
+            window.find("settings-preset-temp-hint").label(),
+            Some("0–2. Higher is more varied.")
+        );
+        assert_eq!(
+            window.find("settings-preset-top-p-hint").label(),
+            Some("0–1")
+        );
+        assert_eq!(
+            window.find("settings-preset-prompt-label").label(),
+            Some("System prompt")
+        );
+        assert_eq!(
+            window.find("settings-preset-name-input").placeholder(),
+            Some("e.g. SQL Architect")
+        );
+        assert_eq!(
+            window.find("settings-preset-desc-input").placeholder(),
+            Some("Optional")
+        );
+        assert_eq!(
+            window.find("settings-preset-icon-input").placeholder(),
+            Some("Icon name, e.g. bot")
+        );
+        assert_eq!(
+            window.find("settings-preset-model-input").placeholder(),
+            Some("Use the current model")
+        );
+        assert_eq!(
+            window
+                .find("settings-preset-max-tokens-input")
+                .placeholder(),
+            Some("Model default")
+        );
+
+        // 2. Prompts editor in Edit mode (every field filled)
+        window.click("settings-nav-Prompts", cx);
+        window.render_frame(cx);
+        window.click("settings-edit-prompt-0", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).prompt_cmd_input().read(cx).value().is_empty());
+        assert!(
+            !view
+                .read(cx)
+                .prompt_title_input()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(
+            !view
+                .read(cx)
+                .prompt_body_input()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+
+        for (label_id, input_id, expected_label, aria_needle) in [
+            (
+                "settings-prompt-cmd-label",
+                "settings-prompt-cmd-input",
+                "Shortcut",
+                "shortcut",
+            ),
+            (
+                "settings-prompt-title-label",
+                "settings-prompt-title-input",
+                "Title",
+                "title",
+            ),
+            (
+                "settings-prompt-desc-label",
+                "settings-prompt-desc-input",
+                "Description",
+                "description",
+            ),
+        ] {
+            assert_label_above_input(window, label_id, input_id, expected_label, "prompt edit");
+            let aria = window
+                .find(input_id)
+                .label()
+                .expect("input aria label")
+                .to_lowercase();
+            assert!(aria.contains(aria_needle), "{input_id}: {aria:?}");
+        }
+        assert_eq!(
+            window.find("settings-prompt-body-label").label(),
+            Some("Prompt")
+        );
+        let body_hint_el = window.find("settings-prompt-body-hint");
+        let body_hint = body_hint_el
+            .label()
+            .expect("persistent variable syntax helper");
+        for token in [
+            "{{variable}}",
+            "{{clipboard}}",
+            "{{date}}",
+            "{{model}}",
+            "{{selection}}",
+        ] {
+            assert!(
+                body_hint.contains(token),
+                "prompt body hint {body_hint:?} must include {token}"
+            );
+        }
+        assert_eq!(
+            window.find("settings-prompt-cmd-input").placeholder(),
+            Some("/pr-summary")
+        );
+        assert_eq!(
+            window.find("settings-prompt-title-input").placeholder(),
+            Some("e.g. PR summary")
+        );
+        assert_eq!(
+            window.find("settings-prompt-desc-input").placeholder(),
+            Some("Optional")
+        );
+
+        // 3. MCP editor in Stdio Edit mode (all fields filled)
+        window.click("settings-nav-MCP Servers", cx);
+        window.render_frame(cx);
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert!(
+            !view
+                .read(cx)
+                .new_mcp_name_input()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(
+            !view
+                .read(cx)
+                .new_mcp_cmd_input()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(
+            !view
+                .read(cx)
+                .new_mcp_args_input()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(
+            !view
+                .read(cx)
+                .new_mcp_timeout_input()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+
+        for (label_id, input_id, expected_label, aria_needle) in [
+            (
+                "settings-mcp-name-label",
+                "settings-mcp-name-input",
+                "Name",
+                "name",
+            ),
+            (
+                "settings-mcp-cmd-label",
+                "settings-mcp-cmd-input",
+                "Command",
+                "command",
+            ),
+            (
+                "settings-mcp-args-label",
+                "settings-mcp-args-input",
+                "Arguments",
+                "arguments",
+            ),
+            (
+                "settings-mcp-timeout-label",
+                "settings-mcp-timeout-input",
+                "Timeout (seconds)",
+                "timeout (seconds)",
+            ),
+            (
+                "settings-mcp-secret-key-label-0",
+                "settings-mcp-secret-key-0",
+                "Variable name",
+                "variable name",
+            ),
+            (
+                "settings-mcp-secret-val-label-0",
+                "settings-mcp-secret-val-0",
+                "Secret value",
+                "secret value",
+            ),
+            (
+                "settings-mcp-import-path-label",
+                "settings-mcp-import-path-input",
+                "Config file path",
+                "config file path",
+            ),
+        ] {
+            assert_label_above_input(window, label_id, input_id, expected_label, "mcp stdio edit");
+            let aria = window
+                .find(input_id)
+                .label()
+                .expect("input aria label")
+                .to_lowercase();
+            assert!(
+                aria.contains(aria_needle),
+                "input {input_id} aria_label {aria:?} must contain visible label {aria_needle:?}"
+            );
+        }
+        assert_eq!(
+            window.find("settings-mcp-name-input").placeholder(),
+            Some("e.g. sqlite")
+        );
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").placeholder(),
+            Some("npx")
+        );
+        assert_eq!(
+            window.find("settings-mcp-timeout-input").placeholder(),
+            Some("60")
+        );
+        assert!(
+            window
+                .find("settings-mcp-timeout-hint")
+                .label()
+                .is_some_and(|h| h.contains("1–600") && h.contains("60s"))
+        );
+
+        // 4. MCP editor in HTTP Edit mode (all fields filled)
+        window.click("settings-mcp-edit-1", cx);
+        window.render_frame(cx);
+        for (label_id, input_id, expected_label, aria_needle) in [
+            (
+                "settings-mcp-name-label",
+                "settings-mcp-name-input",
+                "Name",
+                "name",
+            ),
+            (
+                "settings-mcp-cmd-label",
+                "settings-mcp-cmd-input",
+                "Remote URL",
+                "remote url",
+            ),
+            (
+                "settings-mcp-client-id-label",
+                "settings-mcp-client-id-input",
+                "OAuth client ID",
+                "oauth client id",
+            ),
+            (
+                "settings-mcp-timeout-label",
+                "settings-mcp-timeout-input",
+                "Timeout (seconds)",
+                "timeout (seconds)",
+            ),
+            (
+                "settings-mcp-secret-key-label-0",
+                "settings-mcp-secret-key-0",
+                "Header name",
+                "header name",
+            ),
+            (
+                "settings-mcp-secret-val-label-0",
+                "settings-mcp-secret-val-0",
+                "Secret value",
+                "secret value",
+            ),
+        ] {
+            assert_label_above_input(window, label_id, input_id, expected_label, "mcp http edit");
+            let aria = window
+                .find(input_id)
+                .label()
+                .expect("input aria label")
+                .to_lowercase();
+            assert!(
+                aria.contains(aria_needle),
+                "input {input_id} aria_label {aria:?} must contain visible label {aria_needle:?}"
+            );
+        }
+        assert_eq!(
+            window.find("settings-mcp-client-id-input").placeholder(),
+            Some("Optional")
+        );
+        assert!(
+            window
+                .find("settings-mcp-client-id-hint")
+                .label()
+                .is_some_and(|h| h.contains("Optional"))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_682_editor_labels_fit_cleanly_at_1024x700_and_140_scale(cx: &mut TestAppContext) {
+    for scale in [1.0_f32, 1.4_f32] {
+        let mut state = demo_showcase_state();
+        state.sidebar_collapsed = false;
+        state.ui_font_scale = scale;
+        state.presets[0].default_model = Some("gpt-4.1".into());
+        state.presets[0].default_params.temperature = Some(0.7);
+        state.presets[0].default_params.top_p = Some(0.95);
+        state.presets[0].default_params.max_tokens = Some(4096);
+        state.mcp_servers = mcp_stdio_and_http_fixture();
+        state.mode = AppMode::Settings;
+        state.settings_tab = SettingsTab::Presets;
+
+        let (handle, _, _) = mount_window_with_size(cx, state, size(px(1024.), px(700.)));
+        let pct = (scale * 100.0) as u32;
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let check_ids = |window: &gpui_kit::Window,
+                             ids: &[&'static str],
+                             inputs: &[&'static str],
+                             ctx: &str| {
+                let pane = window.find("settings-content-pane").bounds();
+                let pane_left: f32 = pane.left().into();
+                let pane_right: f32 = pane.right().into();
+                for id in ids {
+                    assert_in_horizontal_bounds(window, *id, pane_left, pane_right, ctx);
+                }
+                for id in inputs {
+                    let b = assert_in_horizontal_bounds(window, *id, pane_left, pane_right, ctx);
+                    assert!(
+                        f32::from(b.size.width) >= 95.0,
+                        "{ctx}: input {id} too narrow ({:.1}px)",
+                        f32::from(b.size.width)
+                    );
+                }
+            };
+
+            // Presets
+            window.render_frame(cx);
+            scroll_settings_until_visible(window, "settings-edit-preset-0", cx);
+            window.click("settings-edit-preset-0", cx);
+            window.render_frame(cx);
+            let ctx = format!("presets 1024x700 @{pct}%");
+            check_ids(
+                window,
+                &[
+                    "settings-preset-name-label",
+                    "settings-preset-desc-label",
+                    "settings-preset-icon-label",
+                    "settings-preset-model-label",
+                    "settings-preset-temp-label",
+                    "settings-preset-temp-hint",
+                    "settings-preset-top-p-label",
+                    "settings-preset-top-p-hint",
+                    "settings-preset-max-tokens-label",
+                    "settings-preset-prompt-label",
+                ],
+                &[
+                    "settings-preset-name-input",
+                    "settings-preset-desc-input",
+                    "settings-preset-icon-input",
+                    "settings-preset-model-input",
+                    "settings-preset-temp-input",
+                    "settings-preset-top-p-input",
+                    "settings-preset-max-tokens-input",
+                ],
+                &ctx,
+            );
+            assert_label_above_input(
+                window,
+                "settings-preset-max-tokens-label",
+                "settings-preset-max-tokens-input",
+                "Max response length (tokens)",
+                &ctx,
+            );
+
+            // Prompts
+            window.click("settings-nav-Prompts", cx);
+            window.render_frame(cx);
+            scroll_settings_until_visible(window, "settings-edit-prompt-0", cx);
+            window.click("settings-edit-prompt-0", cx);
+            window.render_frame(cx);
+            let ctx = format!("prompts 1024x700 @{pct}%");
+            check_ids(
+                window,
+                &[
+                    "settings-prompt-cmd-label",
+                    "settings-prompt-title-label",
+                    "settings-prompt-desc-label",
+                    "settings-prompt-body-label",
+                    "settings-prompt-body-hint",
+                    "settings-prompt-json-label",
+                ],
+                &[
+                    "settings-prompt-cmd-input",
+                    "settings-prompt-title-input",
+                    "settings-prompt-desc-input",
+                ],
+                &ctx,
+            );
+
+            // MCP Stdio
+            window.click("settings-nav-MCP Servers", cx);
+            window.render_frame(cx);
+            scroll_settings_until_visible(window, "settings-mcp-edit-0", cx);
+            window.click("settings-mcp-edit-0", cx);
+            window.render_frame(cx);
+            let ctx = format!("mcp-stdio 1024x700 @{pct}%");
+            check_ids(
+                window,
+                &[
+                    "settings-mcp-name-label",
+                    "settings-mcp-cmd-label",
+                    "settings-mcp-args-label",
+                    "settings-mcp-timeout-label",
+                    "settings-mcp-timeout-hint",
+                    "settings-mcp-secret-key-label-0",
+                    "settings-mcp-secret-val-label-0",
+                    "settings-mcp-import-path-label",
+                ],
+                &[
+                    "settings-mcp-name-input",
+                    "settings-mcp-cmd-input",
+                    "settings-mcp-args-input",
+                    "settings-mcp-timeout-input",
+                    "settings-mcp-secret-key-0",
+                    "settings-mcp-secret-val-0",
+                    "settings-mcp-import-path-input",
+                ],
+                &ctx,
+            );
+            assert_label_above_input(
+                window,
+                "settings-mcp-cmd-label",
+                "settings-mcp-cmd-input",
+                "Command",
+                &ctx,
+            );
+
+            // MCP HTTP
+            scroll_settings_until_visible(window, "settings-mcp-edit-1", cx);
+            window.click("settings-mcp-edit-1", cx);
+            window.render_frame(cx);
+            let ctx = format!("mcp-http 1024x700 @{pct}%");
+            check_ids(
+                window,
+                &[
+                    "settings-mcp-name-label",
+                    "settings-mcp-cmd-label",
+                    "settings-mcp-client-id-label",
+                    "settings-mcp-client-id-hint",
+                    "settings-mcp-timeout-label",
+                    "settings-mcp-secret-key-label-0",
+                    "settings-mcp-secret-val-label-0",
+                ],
+                &[
+                    "settings-mcp-name-input",
+                    "settings-mcp-cmd-input",
+                    "settings-mcp-client-id-input",
+                    "settings-mcp-timeout-input",
+                    "settings-mcp-secret-key-0",
+                    "settings-mcp-secret-val-0",
+                ],
+                &ctx,
+            );
+            assert_label_above_input(
+                window,
+                "settings-mcp-cmd-label",
+                "settings-mcp-cmd-input",
+                "Remote URL",
+                &ctx,
+            );
+        })
+        .unwrap();
+    }
 }

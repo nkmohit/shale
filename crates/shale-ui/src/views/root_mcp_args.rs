@@ -9,16 +9,16 @@ use super::McpFormTransport;
 /// Returns the transport-specific placeholder for the MCP command/endpoint input.
 pub(crate) fn mcp_target_placeholder(transport: McpFormTransport) -> &'static str {
     match transport {
-        McpFormTransport::Stdio => "Command (e.g. npx -y @modelcontextprotocol/server-memory)",
-        McpFormTransport::Http => "Endpoint URL (e.g. https://mcp.example.com/mcp)",
+        McpFormTransport::Stdio => "npx",
+        McpFormTransport::Http => "https://mcp.example.com/mcp",
     }
 }
 
 /// Returns the transport-specific placeholder for an MCP secret row key input.
 pub(crate) fn mcp_secret_key_placeholder(transport: McpFormTransport) -> &'static str {
     match transport {
-        McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
-        McpFormTransport::Http => "Header-Name (e.g. Authorization)",
+        McpFormTransport::Stdio => "e.g. GITHUB_TOKEN",
+        McpFormTransport::Http => "e.g. Authorization",
     }
 }
 

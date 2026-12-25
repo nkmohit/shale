@@ -17,7 +17,7 @@ use crate::theme::{ShalePalette, kbd_chip};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::{MIN_POINTER_TARGET, REASONING_LEVEL_HINT, ShaleRootView};
 
-use super::{settings_labeled_field, settings_page_heading};
+use super::{settings_field_hint, settings_labeled_field, settings_page_heading};
 
 impl ShaleRootView {
     /// The button that makes the edited preset use exactly this provider card.
@@ -525,7 +525,7 @@ impl ShaleRootView {
             .expect("preset_editor_inputs initialized when Presets tab is active");
         let name_field = settings_labeled_field(
             "settings-preset-name-label",
-            "Preset name",
+            "Name",
             p,
             Input::new(&preset_inputs.name)
                 .id("settings-preset-name-input")
@@ -568,6 +568,7 @@ impl ShaleRootView {
                     h_flex()
                         .w_full()
                         .min_w_0()
+                        .items_start()
                         .gap(px(8.))
                         .child(name_field.flex_1())
                         .child(icon_field.w(px(140.))),
@@ -578,6 +579,7 @@ impl ShaleRootView {
             h_flex()
                 .w_full()
                 .min_w_0()
+                .items_start()
                 .gap(px(8.))
                 .child(name_field.w(px(200.)))
                 .child(desc_field.flex_1())
@@ -587,12 +589,12 @@ impl ShaleRootView {
 
         let model_field = settings_labeled_field(
             "settings-preset-model-label",
-            "Default model",
+            "Model",
             p,
             Input::new(&preset_inputs.model)
                 .id("settings-preset-model-input")
                 .small()
-                .aria_label("Default model ID"),
+                .aria_label("Preset model"),
         );
         let temp_field = settings_labeled_field(
             "settings-preset-temp-label",
@@ -601,8 +603,13 @@ impl ShaleRootView {
             Input::new(&preset_inputs.temp)
                 .id("settings-preset-temp-input")
                 .small()
-                .aria_label("Default temperature"),
-        );
+                .aria_label("Preset temperature"),
+        )
+        .child(settings_field_hint(
+            "settings-preset-temp-hint",
+            "0–2. Higher is more varied.",
+            p,
+        ));
         let top_p_field = settings_labeled_field(
             "settings-preset-top-p-label",
             "Top-p",
@@ -610,18 +617,20 @@ impl ShaleRootView {
             Input::new(&preset_inputs.top_p)
                 .id("settings-preset-top-p-input")
                 .small()
-                .aria_label("Default top-p"),
-        );
+                .aria_label("Preset top-p"),
+        )
+        .child(settings_field_hint("settings-preset-top-p-hint", "0–1", p));
         let max_tokens_field = settings_labeled_field(
             "settings-preset-max-tokens-label",
-            "Max tokens",
+            "Max response length (tokens)",
             p,
             Input::new(&preset_inputs.max_tokens)
                 .id("settings-preset-max-tokens-input")
                 .small()
-                .aria_label("Default max tokens"),
+                .aria_label("Preset max response length (tokens)"),
         );
-        let param_fields = if stacked_fields {
+        let narrow_params = effective_w < 520.0;
+        let param_fields = if stacked_fields || narrow_params {
             v_flex()
                 .w_full()
                 .min_w_0()
@@ -631,6 +640,7 @@ impl ShaleRootView {
                     h_flex()
                         .w_full()
                         .min_w_0()
+                        .items_start()
                         .gap(px(8.))
                         .child(temp_field.flex_1())
                         .child(top_p_field.flex_1()),
@@ -647,6 +657,7 @@ impl ShaleRootView {
                     h_flex()
                         .w_full()
                         .min_w_0()
+                        .items_start()
                         .gap(px(8.))
                         .child(temp_field.flex_1())
                         .child(top_p_field.flex_1())
@@ -657,11 +668,12 @@ impl ShaleRootView {
             h_flex()
                 .w_full()
                 .min_w_0()
+                .items_start()
                 .gap(px(8.))
                 .child(model_field.flex_1())
-                .child(temp_field.w(px(110.)))
-                .child(top_p_field.w(px(110.)))
-                .child(max_tokens_field.w(px(110.)))
+                .child(temp_field.w(px(140.)))
+                .child(top_p_field.w(px(100.)))
+                .child(max_tokens_field.w(px(180.)))
                 .into_any_element()
         };
 

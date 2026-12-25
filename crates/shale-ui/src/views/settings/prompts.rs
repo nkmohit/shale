@@ -17,7 +17,7 @@ use crate::theme::ShalePalette;
 use crate::views::ShaleRootView;
 use crate::views::a11y::AccessRole;
 
-use super::{settings_labeled_field, settings_page_heading};
+use super::{settings_field_hint, settings_labeled_field, settings_page_heading};
 
 impl ShaleRootView {
     pub(super) fn render_settings_prompts(
@@ -229,12 +229,12 @@ impl ShaleRootView {
 
         let cmd_field = settings_labeled_field(
             "settings-prompt-cmd-label",
-            "Slash command",
+            "Shortcut",
             p,
             Input::new(&prompt_inputs.cmd)
                 .id("settings-prompt-cmd-input")
                 .small()
-                .aria_label("Slash command slug"),
+                .aria_label("Prompt shortcut"),
         );
         let title_field = settings_labeled_field(
             "settings-prompt-title-label",
@@ -272,6 +272,7 @@ impl ShaleRootView {
                     h_flex()
                         .w_full()
                         .min_w_0()
+                        .items_start()
                         .gap(px(8.))
                         .child(cmd_field.flex_1())
                         .child(title_field.flex_1()),
@@ -282,6 +283,7 @@ impl ShaleRootView {
             h_flex()
                 .w_full()
                 .min_w_0()
+                .items_start()
                 .gap(px(8.))
                 .child(cmd_field.w(px(160.)))
                 .child(title_field.w(px(200.)))
@@ -365,11 +367,16 @@ impl ShaleRootView {
             .child(
                 settings_labeled_field(
                     "settings-prompt-body-label",
-                    "Template body",
+                    "Prompt",
                     p,
                     Textarea::new(&prompt_inputs.body).aria_label("Prompt template body"),
                 )
-                .w_full(),
+                .w_full()
+                .child(settings_field_hint(
+                    "settings-prompt-body-hint",
+                    "Use {{variable}} or {{variable|default=...}}. Built-ins: {{clipboard}}, {{date}}, {{model}}, {{selection}}.",
+                    p,
+                )),
             )
             .when(!detected_vars.is_empty(), |this| {
                 let mut row = h_flex()

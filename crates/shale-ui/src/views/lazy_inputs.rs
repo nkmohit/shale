@@ -797,23 +797,17 @@ impl ShaleRootView {
     ) -> &PresetEditorInputs {
         self.preset_editor_inputs
             .get_or_insert_with(|| PresetEditorInputs {
-                name: cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("Preset name (e.g. SQL Architect)")
-                }),
-                desc: cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("Short description of this preset")
-                }),
-                icon: cx
-                    .new(|cx| InputState::new(window, cx).placeholder("Icon (e.g. bot, terminal)")),
-                model: cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("Default model ID (blank = current)")
-                }),
-                temp: cx.new(|cx| InputState::new(window, cx).placeholder("Temp (0.0–2.0)")),
-                top_p: cx.new(|cx| InputState::new(window, cx).placeholder("Top-p (0.0–1.0)")),
-                max_tokens: cx.new(|cx| InputState::new(window, cx).placeholder("Max tokens")),
+                name: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. SQL Architect")),
+                desc: cx.new(|cx| InputState::new(window, cx).placeholder("Optional")),
+                icon: cx.new(|cx| InputState::new(window, cx).placeholder("Icon name, e.g. bot")),
+                model: cx
+                    .new(|cx| InputState::new(window, cx).placeholder("Use the current model")),
+                temp: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 0.7")),
+                top_p: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 0.95")),
+                max_tokens: cx.new(|cx| InputState::new(window, cx).placeholder("Model default")),
                 prompt: cx.new(|cx| {
                     TextareaState::new(window, cx)
-                        .placeholder("System prompt instructions…")
+                        .placeholder("How should the assistant behave?")
                         .auto_grow(2, 5)
                         .soft_wrap(true)
                 }),
@@ -825,27 +819,24 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> &PromptEditorInputs {
-        self.prompt_editor_inputs.get_or_insert_with(|| PromptEditorInputs {
-            cmd: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("/slug (e.g. /pr-summary)")
-            }),
-            title: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Title (e.g. PR Summary)")
-            }),
-            desc: cx.new(|cx| InputState::new(window, cx).placeholder("Short description")),
-            body: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Prompt template body. Use {{variable}} or {{variable|default=...}} (built-ins: {{clipboard}}, {{date}}, {{model}}, {{selection}}).")
-                    .auto_grow(3, 7)
-                    .soft_wrap(true)
-            }),
-            json_io: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Paste exported prompts (JSON)…")
-                    .auto_grow(3, 6)
-                    .soft_wrap(true)
-            }),
-        })
+        self.prompt_editor_inputs
+            .get_or_insert_with(|| PromptEditorInputs {
+                cmd: cx.new(|cx| InputState::new(window, cx).placeholder("/pr-summary")),
+                title: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. PR summary")),
+                desc: cx.new(|cx| InputState::new(window, cx).placeholder("Optional")),
+                body: cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .placeholder("Write your prompt template…")
+                        .auto_grow(3, 7)
+                        .soft_wrap(true)
+                }),
+                json_io: cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .placeholder("Paste exported prompts (JSON)…")
+                        .auto_grow(3, 6)
+                        .soft_wrap(true)
+                }),
+            })
     }
 
     #[expect(clippy::expect_used, reason = "the function itself creates them")]
@@ -857,19 +848,16 @@ impl ShaleRootView {
         if self.mcp_editor_inputs.is_none() {
             let transport = self.mcp_form_transport;
             self.mcp_editor_inputs = Some(McpEditorInputs {
-                name: cx
-                    .new(|cx| InputState::new(window, cx).placeholder("Server name (e.g. sqlite)")),
+                name: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. sqlite")),
                 cmd: cx.new(|cx| {
                     InputState::new(window, cx).placeholder(mcp_target_placeholder(transport))
                 }),
                 args: cx.new(|cx| {
-                    InputState::new(window, cx).placeholder(
-                        "Arguments (optional, e.g. -y @modelcontextprotocol/server-memory)",
-                    )
+                    InputState::new(window, cx)
+                        .placeholder("Optional, e.g. -y @modelcontextprotocol/server-memory")
                 }),
-                timeout: cx
-                    .new(|cx| InputState::new(window, cx).placeholder("Timeout (s, default 60)")),
-                client_id: cx.new(|cx| InputState::new(window, cx).placeholder("OAuth client ID")),
+                timeout: cx.new(|cx| InputState::new(window, cx).placeholder("60")),
+                client_id: cx.new(|cx| InputState::new(window, cx).placeholder("Optional")),
             });
             // Whether a blank value keeps the saved secret depends on the target.
             if let Some(inputs) = &self.mcp_editor_inputs {
