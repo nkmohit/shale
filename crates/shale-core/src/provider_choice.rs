@@ -35,7 +35,7 @@ pub enum ProviderChoiceError {
     Unclear(ProviderKind),
     /// The selection was never linked to a card ([`ProviderId::UNRESOLVED`]).
     #[error(
-        "No {} provider is chosen for this model, so nothing was sent. If a scan found its server, open Settings → Providers, click Discover local models and then Install next to the server. Then choose the model again.",
+        "No {} provider is chosen for this model, so nothing was sent. If a scan found its server, open Settings → Providers, click Discover local models and then Add next to the server. Then choose the model again.",
         .0.display_name()
     )]
     NotSetUp(ProviderKind),

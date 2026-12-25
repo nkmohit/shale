@@ -822,7 +822,7 @@ impl ShaleRootView {
                         MentionEntry::AddLocalFolder => (
                             IconName::FolderOpen,
                             "Add local folder…".to_owned(),
-                            "Index a local folder for offline RAG".to_owned(),
+                            "Index a local folder for offline search".to_owned(),
                             "Index".to_owned(),
                         ),
                         MentionEntry::AttachKnowledgePassage(hit) => {
@@ -2573,14 +2573,17 @@ impl ShaleRootView {
                                         .test_support()
                                         .aria_label(if active_rag {
                                             format!(
-                                                "Knowledge RAG enabled ({enabled_folder_count})"
+                                                "Local knowledge enabled ({enabled_folder_count})"
                                             )
                                         } else if rag_enabled {
-                                            "Knowledge RAG enabled, no folder on in this chat"
+                                            "Local knowledge enabled, no folder on in this chat"
                                                 .into()
                                         } else {
-                                            "Knowledge RAG disabled".into()
+                                            "Local knowledge disabled".into()
                                         })
+                                        .tooltip(text_tooltip(
+                                            "Toggle local knowledge search for all chats",
+                                        ))
                                         .track_focus(&rag_toggle_focus)
                                         .tab_index(0)
                                         .cursor_pointer()

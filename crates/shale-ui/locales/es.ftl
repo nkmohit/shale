@@ -172,7 +172,7 @@ general-updates-release = Versión { $tag }
 ## Settings: Appearance
 
 appearance-label = Apariencia y temas
-appearance-subtitle = Paletas integradas oscuras, claras y de alto contraste WCAG AAA, controles de tipografía e importación de temas JSON de Zed.
+appearance-subtitle = Temas, tamaño de texto y contraste.
 appearance-theme-tile = Tema { $name }
 appearance-builtin = TEMAS INTEGRADOS ({ $count })
 appearance-imported = TEMAS DE ZED IMPORTADOS

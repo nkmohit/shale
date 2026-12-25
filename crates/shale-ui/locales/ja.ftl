@@ -168,7 +168,7 @@ general-updates-release = リリース { $tag }
 ## Settings: Appearance
 
 appearance-label = 外観とテーマ
-appearance-subtitle = ダーク、ライト、WCAG AAA 高コントラストの内蔵配色、文字組みの調整、Zed テーマ JSON の読み込み。
+appearance-subtitle = テーマ、文字サイズ、コントラスト。
 appearance-theme-tile = テーマ { $name }
 appearance-builtin = 内蔵テーマ（{ $count }）
 appearance-imported = 読み込んだ ZED テーマ

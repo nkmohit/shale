@@ -180,7 +180,7 @@ impl ShaleRootView {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "Import JSON required",
-                "Paste a PromptLibraryExport JSON payload before importing.",
+                "Paste an exported prompt library (JSON) before importing.",
             );
             cx.notify();
             return;

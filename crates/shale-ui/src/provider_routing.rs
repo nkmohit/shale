@@ -539,7 +539,7 @@ impl ShaleUiState {
             return Some(format!(
                 "Nothing was sent. The {name} provider chosen for {} is unknown or was removed. \
                  Choose the model again from the model picker. If a scan found its server, first \
-                 open Settings → Providers, click Discover local models and then Install next to \
+                 open Settings → Providers, click Discover local models and then Add next to \
                  the server.",
                 self.active_model_id
             ));

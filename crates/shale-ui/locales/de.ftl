@@ -172,7 +172,7 @@ general-updates-release = Release { $tag }
 ## Settings: Appearance
 
 appearance-label = Darstellung und Farbschemata
-appearance-subtitle = Integrierte dunkle, helle und kontrastreiche Farbschemata (WCAG AAA), Schriftoptionen und Import von Zed-Themes als JSON.
+appearance-subtitle = Farbschemata, Textgröße und Kontrast.
 appearance-theme-tile = Farbschema { $name }
 appearance-builtin = INTEGRIERTE FARBSCHEMATA ({ $count })
 appearance-imported = IMPORTIERTE ZED-THEMES

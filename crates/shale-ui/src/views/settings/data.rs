@@ -16,7 +16,7 @@ use gpui_kit::{
 use shale_core::{AppCommand, ExportFormat};
 
 use crate::state::{DeleteTarget, sanitized_export_filename};
-use crate::theme::{ShalePalette, format_number, tabular_mono_features};
+use crate::theme::{ShalePalette, format_number, tabular_mono_features, text_tooltip};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
@@ -43,7 +43,7 @@ impl ShaleRootView {
             .id("settings-knowledge-card")
             .role(AccessRole::Group)
             .test_support()
-            .aria_label("Local Knowledge Base")
+            .aria_label("Local knowledge")
             .w_full()
             .p(px(16.))
             .gap(px(12.))
@@ -65,14 +65,14 @@ impl ShaleRootView {
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.foreground)
-                                    .child("Local Knowledge Base (RAG)"),
+                                    .child("Local knowledge"),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
                                     .child(
-                                        "Index local Markdown, code, and notes folders with built-in lexical BM25 + hashed feature-vector citations (plus optional Ollama / OpenAI-compatible semantic embeddings). Folder switches here set the default for every chat; use the composer or Inspector to change one chat.",
+                                        "Let models search and cite your local notes, docs, and code. Your index stays on this computer. Folder switches here set the default for every chat; use the composer or Inspector to change one chat.",
                                     ),
                             ),
                     )
@@ -80,8 +80,8 @@ impl ShaleRootView {
                         Switch::new("settings-rag-global-toggle")
                             .small()
                             .checked(self.state.knowledge_rag_enabled)
-                            .label("RAG")
-                            .accessibility_label("Local Knowledge Base (RAG)")
+                            .label("Use in chats")
+                            .accessibility_label("Local knowledge")
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.state.knowledge_rag_enabled = *checked;
                                 this.persist_preferences();
@@ -425,6 +425,10 @@ impl ShaleRootView {
                             .min_w_0()
                             .child(
                                 div()
+                                    .id("settings-knowledge-semantic-heading")
+                                    .tooltip(text_tooltip(
+                                        "Uses an Ollama or OpenAI-compatible /v1/embeddings endpoint. Falls back to keyword search automatically.",
+                                    ))
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.foreground)
@@ -435,7 +439,7 @@ impl ShaleRootView {
                                     .text_size(px(11.))
                                     .text_color(p.muted_foreground)
                                     .child(
-                                        "Built-in retrieval is lexical BM25 + 256-dim feature hashing. Enable an Ollama or OpenAI-compatible /v1/embeddings endpoint for neural semantic search (falls back to lexical automatically).",
+                                        "Optional: connect an embedding model (Ollama or any OpenAI-compatible server) to also match by meaning, not just keywords. Without one, keyword search still works.",
                                     ),
                             ),
                     )

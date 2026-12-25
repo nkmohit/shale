@@ -204,7 +204,7 @@ impl ShaleRootView {
                                 )))
                                 .outline()
                                 .xsmall()
-                                .label("Install")
+                                .label("Add")
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.emit_command(AppCommand::InstallProviderPreset {
@@ -773,7 +773,7 @@ impl ShaleRootView {
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
-                            .child("ONE-CLICK PROVIDER PRESETS (INSTALL MULTIPLE INSTANCES)"),
+                            .child("ADD A PROVIDER"),
                     )
                     .child(preset_grid),
             )

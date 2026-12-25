@@ -247,7 +247,7 @@ pub(super) fn lost_binding_status(
         portal_trigger_description: None,
         diagnostic: Some(problem),
         fallback_instructions: Some(format!(
-            "Press \"Re-probe portal\" to try again, or choose another shortcut. {in_app} opens Quick Ask while Shale is focused."
+            "Press \"Check again\" to try again, or choose another shortcut. {in_app} opens Quick Ask while Shale is focused."
         )),
     }
 }

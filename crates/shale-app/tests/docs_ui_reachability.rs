@@ -76,7 +76,7 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
     for needle in [
         "Universal Chat Import (8 Formats)",
         "Import External IDE / App Config",
-        "Local Knowledge Base (RAG)",
+        "Local knowledge",
     ] {
         assert!(
             migration.contains(needle),

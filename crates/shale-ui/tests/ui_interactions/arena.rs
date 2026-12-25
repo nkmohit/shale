@@ -545,11 +545,11 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
                 .map(str::to_owned)
                 .expect("the telemetry strip exposes its values")
         };
-        assert!(telemetry(0).starts_with("Column 1: TTFT 10ms, "));
+        assert!(telemetry(0).starts_with("Column 1: First token 10ms, "));
         assert_eq!(telemetry(1), "Column 2: failed, no telemetry");
         let complete = telemetry(2);
         assert!(
-            complete.starts_with("Column 3: TTFT 180ms, ")
+            complete.starts_with("Column 3: First token 180ms, ")
                 && complete.contains("240 tokens, cost $"),
             "{complete}"
         );
@@ -1484,7 +1484,7 @@ fn arena_narrow_wraps_three_badges_without_clipping_and_resets_track_when_widene
     let (handle, view, _) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
     let win: gpui_kit::AnyWindowHandle = handle.into();
 
-    // At 900x600 (100% and 140% scale), column 2 holds all 3 badges: Fastest TTFT, Lowest Cost, Highest tok/s.
+    // At 900x600 (100% and 140% scale), column 2 holds all 3 badges: Fastest first token, Lowest Cost, Fastest output.
     // Every badge must stay strictly inside column 2's bounds (wrapping instead of clipping).
     cx.update_window(win, |_, window, cx| {
         for scale in [1.0_f32, 1.40_f32] {
@@ -1495,6 +1495,14 @@ fn arena_narrow_wraps_three_badges_without_clipping_and_resets_track_when_widene
 
             let col2_b = window.find("arena-col-2").bounds();
             let strip2_b = window.find("arena-col-badges-2").bounds();
+            assert_eq!(
+                window.find("arena-badge-fastest-2").label(),
+                Some("Fastest first token")
+            );
+            assert_eq!(
+                window.find("arena-badge-tps-2").label(),
+                Some("Fastest output")
+            );
             for badge_id in [
                 "arena-badge-fastest-2",
                 "arena-badge-cheapest-2",

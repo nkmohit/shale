@@ -447,7 +447,7 @@ impl ShaleRootView {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "MCP details required",
-                "Enter both a server name and stdio command or HTTP URL.",
+                "Enter both a server name and a local command or remote URL.",
             );
             cx.notify();
             return;
@@ -480,8 +480,8 @@ impl ShaleRootView {
         if !use_http && (raw_target.starts_with("http://") || raw_target.starts_with("https://")) {
             self.state.push_notification(
                 NotificationLevel::Warning,
-                "Switch transport to HTTP",
-                "HTTP/HTTPS URLs require the HTTP transport mode. Select HTTP above and save again.",
+                "Switch to Remote URL",
+                "HTTP/HTTPS URLs require Remote URL mode. Select Remote URL above and save again.",
             );
             cx.notify();
             return;
@@ -490,8 +490,8 @@ impl ShaleRootView {
         if use_http && !(raw_target.starts_with("http://") || raw_target.starts_with("https://")) {
             self.state.push_notification(
                 NotificationLevel::Warning,
-                "Invalid MCP HTTP URL",
-                "HTTP MCP server URLs must start with http:// or https://.",
+                "Invalid remote URL",
+                "Remote MCP server URLs must start with http:// or https://.",
             );
             cx.notify();
             return;
@@ -500,7 +500,7 @@ impl ShaleRootView {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "MCP command required",
-                "Enter an executable command for this stdio MCP server.",
+                "Enter an executable command for this local MCP server.",
             );
             cx.notify();
             return;

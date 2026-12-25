@@ -14,7 +14,7 @@ use gpui_kit::{
 use shale_core::{AppCommand, ExternalAppKind, McpAuthStatus, McpServerStatus, McpTransport};
 
 use crate::state::DeleteTarget;
-use crate::theme::{ShalePalette, tabular_mono_features};
+use crate::theme::{ShalePalette, tabular_mono_features, text_tooltip};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::model_markdown::open_fixed_page;
 use crate::views::{MIN_POINTER_TARGET, McpFormTransport, ShaleRootView};
@@ -77,7 +77,7 @@ impl ShaleRootView {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(p.muted_foreground)
-                                        .child("Model Context Protocol (MCP) lets models call local stdio tools or remote HTTP APIs. Each call asks for your approval unless you chose Always allow for that tool."),
+                                        .child("Model Context Protocol (MCP) lets models call programs on this computer or remote URLs. Each call asks for your approval unless you chose Always allow for that tool."),
                                 ),
                         ),
                 )
@@ -128,29 +128,35 @@ impl ShaleRootView {
                     McpServerStatus::Error(_) => p.danger,
                     McpServerStatus::Disconnected => p.tertiary,
                 };
-                let (transport_tag, endpoint, secret_badge) = match &cfg.transport {
-                    McpTransport::Stdio { command, args, env } => {
-                        let ep = if args.is_empty() {
-                            command.clone()
-                        } else {
-                            format!("{command} {}", args.join(" "))
-                        };
-                        let badge = if env.is_empty() {
-                            None
-                        } else {
-                            Some(format!("{} env", env.len()))
-                        };
-                        ("stdio", ep, badge)
-                    }
-                    McpTransport::Http { url, headers } => {
-                        let badge = if headers.is_empty() {
-                            None
-                        } else {
-                            Some(format!("{} hdr", headers.len()))
-                        };
-                        ("http", shale_core::mcp::redact_url(url), badge)
-                    }
-                };
+                let (transport_tag, transport_tooltip, endpoint, secret_badge) =
+                    match &cfg.transport {
+                        McpTransport::Stdio { command, args, env } => {
+                            let ep = if args.is_empty() {
+                                command.clone()
+                            } else {
+                                format!("{command} {}", args.join(" "))
+                            };
+                            let badge = if env.is_empty() {
+                                None
+                            } else {
+                                Some(format!("{} env", env.len()))
+                            };
+                            ("local", "Runs a local command over stdio", ep, badge)
+                        }
+                        McpTransport::Http { url, headers } => {
+                            let badge = if headers.is_empty() {
+                                None
+                            } else {
+                                Some(format!("{} hdr", headers.len()))
+                            };
+                            (
+                                "remote",
+                                "Connects to a remote HTTP/HTTPS URL",
+                                shale_core::mcp::redact_url(url),
+                                badge,
+                            )
+                        }
+                    };
                 let status_label = match status {
                     McpServerStatus::Connected { tool_count } if list_failure.is_some() => {
                         format!("{tool_count} tools · list error")
@@ -224,16 +230,21 @@ impl ShaleRootView {
                                         .test_text(name.clone()),
                                 )
                                 .child(
-                                    Tag::custom(p.elevated, p.muted_foreground, p.border)
-                                        .outline()
-                                        .small()
+                                    div()
+                                        .id(("settings-mcp-transport-tag", idx))
+                                        .tooltip(text_tooltip(transport_tooltip))
                                         .child(
-                                            div()
-                                                .font_family(mono.clone())
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .whitespace_nowrap()
-                                                .child(transport_tag),
+                                            Tag::custom(p.elevated, p.muted_foreground, p.border)
+                                                .outline()
+                                                .small()
+                                                .child(
+                                                    div()
+                                                        .font_family(mono.clone())
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .whitespace_nowrap()
+                                                        .child(transport_tag),
+                                                ),
                                         ),
                                 )
                                 .when_some(secret_badge, |this, badge| {
@@ -498,7 +509,8 @@ impl ShaleRootView {
             let b = Button::new("settings-mcp-transport-stdio")
                 .xsmall()
                 .icon(IconName::SquareTerminal)
-                .label("Stdio");
+                .label("Local command")
+                .tooltip("Runs a local command over stdio");
             if transport_mode == McpFormTransport::Stdio {
                 b.primary()
             } else {
@@ -515,7 +527,8 @@ impl ShaleRootView {
             let b = Button::new("settings-mcp-transport-http")
                 .xsmall()
                 .icon(IconName::Globe)
-                .label("HTTP");
+                .label("Remote URL")
+                .tooltip("Connects to a remote HTTP/HTTPS URL");
             if transport_mode == McpFormTransport::Http {
                 b.primary()
             } else {
@@ -601,8 +614,8 @@ impl ShaleRootView {
                                 .id("settings-mcp-cmd-input")
                                 .small()
                                 .aria_label(match transport_mode {
-                                    McpFormTransport::Stdio => "MCP stdio command",
-                                    McpFormTransport::Http => "MCP HTTP endpoint URL",
+                                    McpFormTransport::Stdio => "MCP local command",
+                                    McpFormTransport::Http => "MCP remote URL",
                                 }),
                         ),
                     ),
@@ -612,7 +625,7 @@ impl ShaleRootView {
                     Input::new(self.new_mcp_args_input())
                         .id("settings-mcp-args-input")
                         .small()
-                        .aria_label("MCP stdio arguments"),
+                        .aria_label("MCP command arguments"),
                 )
             })
             .when(transport_mode == McpFormTransport::Http, |this| {
@@ -876,7 +889,7 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "MCP Servers",
-                "Connect local stdio or remote HTTP tool servers. Each call asks for your approval unless you chose Always allow for that tool.",
+                "Give models tools by connecting MCP servers, either programs on this computer or remote URLs. Each call asks for your approval unless you chose Always allow for that tool.",
                 p,
             ))
             .child(self.render_web_search_settings_card(cx))

@@ -1062,7 +1062,7 @@ mod tests {
                 assert!(state.active_request_provider_id().is_err());
                 assert!(state.quick_ask_request_provider_id().is_err());
                 let message = state.undecided_provider_message(state.active_provider_id);
-                assert!(message.is_some_and(|text| text.contains("Install")));
+                assert!(message.is_some_and(|text| text.contains("then Add next to")));
             }
 
             // Once the server has a card, the saved address leads to it.

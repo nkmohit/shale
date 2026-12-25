@@ -508,7 +508,7 @@ impl ShaleRootView {
                     .flex_wrap()
                     .child(settings_page_heading(
                         "Prompt Library",
-                        "Reusable `/` slash-command templates with {{variable|default=...}} parameters and JSON sync.",
+                        "Reusable prompts you can insert by typing / in the composer.",
                         p,
                     ))
                     .child(
@@ -516,7 +516,9 @@ impl ShaleRootView {
                             .ghost()
                             .xsmall()
                             .label("Restore Built-ins")
-                            .tooltip("Add back deleted built-in prompts. Other prompts do not change.")
+                            .tooltip(
+                                "Add back deleted built-in prompts. Other prompts do not change.",
+                            )
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.emit_command(AppCommand::RestoreBuiltinPromptTemplates);
                             })),
