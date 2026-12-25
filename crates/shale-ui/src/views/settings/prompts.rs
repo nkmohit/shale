@@ -17,7 +17,9 @@ use crate::theme::ShalePalette;
 use crate::views::ShaleRootView;
 use crate::views::a11y::AccessRole;
 
-use super::{settings_field_hint, settings_labeled_field, settings_page_heading};
+use super::{
+    settings_empty_state, settings_field_hint, settings_labeled_field, settings_page_heading,
+};
 
 impl ShaleRootView {
     pub(super) fn render_settings_prompts(
@@ -34,6 +36,50 @@ impl ShaleRootView {
         let stacked_fields = effective_w < 380.0;
 
         let mut list = v_flex().w_full().min_w_0().gap(px(8.));
+        if templates.is_empty() {
+            list = list.child(
+                settings_empty_state(
+                    "settings-prompts-empty-state",
+                    IconName::File,
+                    "No saved prompts",
+                    "Create one, then type / in the composer to insert it.",
+                    false,
+                    p,
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            Button::new("settings-prompts-empty-new-btn")
+                                .outline()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label("New prompt")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_prompt_editor(window, cx);
+                                    this.ensure_prompt_editor_inputs(window, cx);
+                                    if let Some(inputs) = &this.prompt_editor_inputs {
+                                        let cmd_in = inputs.cmd.clone();
+                                        cmd_in.update(cx, |s, cx| s.focus(window, cx));
+                                    }
+                                    this.settings_scroll_handle.set_offset(Default::default());
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-prompts-empty-restore-btn")
+                                .outline()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("Restore built-ins")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.emit_command(AppCommand::RestoreBuiltinPromptTemplates);
+                                })),
+                        ),
+                ),
+            );
+        }
         for (idx, tpl) in templates.iter().enumerate() {
             let tpl_for_edit = tpl.clone();
             let cmd_for_delete = tpl.command.clone();

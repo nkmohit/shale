@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::{Disableable as _, ScrollBounce, TestTextExt as _, spring};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::slider::Slider;
@@ -18,7 +18,7 @@ use gpui_kit::{
 use shale_core::{AppCommand, BranchMapRow, McpServerStatus, ReasoningEffort, Role};
 
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
-use crate::state::{DeleteTarget, ShaleUiState, format_branch_preview};
+use crate::state::{AppMode, DeleteTarget, SettingsTab, ShaleUiState, format_branch_preview};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_known_usd, format_number, tabular_mono_features,
     text_tooltip,
@@ -654,24 +654,57 @@ impl ShaleRootView {
                     )),
             );
 
-        // 3. Local Knowledge Folders (shown when attached)
-        let knowledge_section = (!self.state.knowledge_folders.is_empty()).then(|| {
-            let total_files: usize = self
-                .state
-                .active_knowledge_folders()
-                .map(|f| f.indexed_files)
-                .sum();
-            let mut sec = v_flex()
-                .w_full()
-                .px(px(14.))
-                .py(sec_py)
-                .gap(px(4.))
-                .border_b_1()
-                .border_color(p.border_subtle)
-                .child(section_header(
-                    "LOCAL KNOWLEDGE",
-                    Some(format!("{total_files} files")),
-                ));
+        // 3. Local Knowledge Folders
+        let total_files: usize = self
+            .state
+            .active_knowledge_folders()
+            .map(|f| f.indexed_files)
+            .sum();
+        let mut knowledge_section = v_flex()
+            .w_full()
+            .px(px(14.))
+            .py(sec_py)
+            .gap(px(4.))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(section_header(
+                "LOCAL KNOWLEDGE",
+                (!self.state.knowledge_folders.is_empty()).then(|| format!("{total_files} files")),
+            ));
+        if self.state.knowledge_folders.is_empty() {
+            knowledge_section = knowledge_section.child(
+                v_flex()
+                    .id("inspector-knowledge-empty-state")
+                    .role(AccessRole::Group)
+                    .test_support()
+                    .aria_label("No folders. Add one in Settings → Data")
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .items_start()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(p.tertiary)
+                            .child("No folders."),
+                    )
+                    .child(
+                        Button::new("inspector-open-data-settings-btn")
+                            .with_variant(ButtonVariant::Link)
+                            .xsmall()
+                            .max_w_full()
+                            .min_h(MIN_POINTER_TARGET)
+                            .label("Settings → Data")
+                            .accessibility_label("Add a knowledge folder in Settings → Data")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.state.settings_tab = SettingsTab::Data;
+                                this.set_mode(AppMode::Settings, window, cx);
+                            })),
+                    ),
+            );
+        } else {
             let folder_names = self.state.distinct_knowledge_folder_names();
             for (idx, (folder, name)) in self
                 .state
@@ -699,7 +732,7 @@ impl ShaleRootView {
                     || format!("{} indexed", folder.indexed_files),
                     |progress| progress.label(),
                 );
-                sec = sec.child(
+                knowledge_section = knowledge_section.child(
                     h_flex()
                         .min_h(px(24.))
                         .items_center()
@@ -819,7 +852,7 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
-                sec = sec.children(self.render_knowledge_index_status(
+                knowledge_section = knowledge_section.children(self.render_knowledge_index_status(
                     "inspector-knowledge",
                     idx,
                     folder,
@@ -827,8 +860,7 @@ impl ShaleRootView {
                     cx,
                 ));
             }
-            sec
-        });
+        }
 
         // 4. MCP Servers
         let mut mcp_section = v_flex()
@@ -840,10 +872,44 @@ impl ShaleRootView {
             .border_color(p.border_subtle)
             .child(section_header(
                 "MCP SERVERS",
-                Some(format!("{} tools", self.state.connected_mcp_tool_count())),
+                (!self.state.mcp_servers.is_empty())
+                    .then(|| format!("{} tools", self.state.connected_mcp_tool_count())),
             ));
 
-        if !self.state.mcp_servers.is_empty() {
+        if self.state.mcp_servers.is_empty() {
+            mcp_section = mcp_section.child(
+                v_flex()
+                    .id("inspector-mcp-empty-state")
+                    .role(AccessRole::Group)
+                    .test_support()
+                    .aria_label("No tool servers connected. Add one in Settings → MCP servers")
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .items_start()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(p.tertiary)
+                            .child("No tool servers connected."),
+                    )
+                    .child(
+                        Button::new("inspector-open-mcp-settings-btn")
+                            .with_variant(ButtonVariant::Link)
+                            .xsmall()
+                            .max_w_full()
+                            .min_h(MIN_POINTER_TARGET)
+                            .label("Settings → MCP servers")
+                            .accessibility_label("Add an MCP server in Settings → MCP servers")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.state.settings_tab = SettingsTab::Mcp;
+                                this.set_mode(AppMode::Settings, window, cx);
+                            })),
+                    ),
+            );
+        } else {
             mcp_section = mcp_section.child(
                 h_flex()
                     .h(if compact { px(22.) } else { px(25.) })
@@ -1066,7 +1132,7 @@ impl ShaleRootView {
                             .overflow_y_scrollbar()
                             .child(params_section)
                             .child(usage_section)
-                            .when_some(knowledge_section, |this, k| this.child(k))
+                            .child(knowledge_section)
                             .child(mcp_section)
                             .child(branch_section),
                     )

@@ -17,7 +17,9 @@ use crate::theme::{ShalePalette, kbd_chip};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::{MIN_POINTER_TARGET, REASONING_LEVEL_HINT, ShaleRootView};
 
-use super::{settings_field_hint, settings_labeled_field, settings_page_heading};
+use super::{
+    settings_empty_state, settings_field_hint, settings_labeled_field, settings_page_heading,
+};
 
 impl ShaleRootView {
     /// The button that makes the edited preset use exactly this provider card.
@@ -64,6 +66,48 @@ impl ShaleRootView {
         let stacked_fields = effective_w < 380.0;
 
         let mut list = v_flex().w_full().min_w_0().gap(px(10.));
+        if self.state.presets.is_empty() {
+            list = list.child(
+                settings_empty_state(
+                    "settings-presets-empty-state",
+                    IconName::Bot,
+                    "No presets",
+                    "Create one, or restore the built-in presets.",
+                    false,
+                    p,
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            Button::new("settings-presets-empty-new-btn")
+                                .outline()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label("New preset")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_preset_editor(window, cx);
+                                    let name_in =
+                                        this.ensure_preset_editor_inputs(window, cx).name.clone();
+                                    name_in.update(cx, |s, cx| s.focus(window, cx));
+                                    this.settings_scroll_handle.set_offset(Default::default());
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-presets-empty-restore-btn")
+                                .outline()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("Restore built-ins")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_builtin_presets(window, cx);
+                                })),
+                        ),
+                ),
+            );
+        }
         for (idx, preset) in self.state.presets.iter().enumerate() {
             let pid = preset.id;
             let preset_name_for_delete = preset.name.clone();
