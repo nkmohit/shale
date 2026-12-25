@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use crate::hidden_text::{strip_invisible_chars, strip_terminal_codes};
 use crate::mcp::{ToolApprovalState, ToolCallRecord};
-use crate::tree::{Message, Role};
+use crate::tokens::{MAX_INLINE_TEXT_ATTACHMENT_BYTES, decode_inline_text_prefix_with_limit};
+use crate::tree::{Attachment, AttachmentKind, Message, Role};
 use crate::web_search::BUILTIN_WEB_SERVER_ID;
 
 /// Start of the label that MCP prompt text carries in the composer.
@@ -212,8 +213,11 @@ impl ToolCallRecord {
 pub fn clean_imported_messages(messages: &mut [Message]) {
     for message in messages.iter_mut().filter(|m| m.is_imported()) {
         clean_content(message);
+        if let Some(reasoning) = &mut message.reasoning {
+            *reasoning = clean_outside_text(reasoning);
+        }
         for call in &mut message.tool_calls {
-            clean_strings(&mut call.arguments);
+            clean_json_strings(&mut call.arguments);
             if let Some(output) = &mut call.output {
                 output.content = clean_outside_text(&output.content);
             }
@@ -247,21 +251,176 @@ fn clean_content(message: &mut Message) {
         .push_str(&clean_outside_text(&content[done..]));
 }
 
-fn clean_strings(value: &mut Value) {
+/// Removes hidden characters, bidi controls, and terminal escape codes from all
+/// string keys and string values inside a JSON value.
+pub fn clean_json_strings(value: &mut Value) {
     match value {
         Value::String(text) => *text = clean_outside_text(text),
-        Value::Array(items) => items.iter_mut().for_each(clean_strings),
+        Value::Array(items) => items.iter_mut().for_each(clean_json_strings),
         Value::Object(fields) => {
             *fields = std::mem::take(fields)
                 .into_iter()
                 .map(|(key, mut value)| {
-                    clean_strings(&mut value);
+                    clean_json_strings(&mut value);
                     (clean_outside_text(&key), value)
                 })
                 .collect();
         }
         _ => {}
     }
+}
+
+/// Cleans a single-line attachment label, removing hidden, bidi, terminal, and control
+/// characters and capping length at 128 characters.
+#[must_use]
+pub fn sanitize_attachment_label(raw: &str) -> String {
+    sanitize_label_with_fallback(raw, "attachment")
+}
+
+/// Formats a sanitized, single-line tool call label (`server_id::tool_name` or `tool_name`).
+#[must_use]
+pub fn format_tool_call_label(server_id: &str, tool_name: &str) -> String {
+    let clean_server = sanitize_label_with_fallback(server_id, "");
+    let clean_tool = sanitize_label_with_fallback(tool_name, "tool");
+    if clean_server.is_empty() {
+        clean_tool
+    } else {
+        let combined = format!("{clean_server}::{clean_tool}");
+        combined.chars().take(MAX_NAME_CHARS).collect()
+    }
+}
+
+fn sanitize_label_with_fallback(raw: &str, fallback: &str) -> String {
+    let visible = clean_outside_text(raw);
+    let cleaned: String = visible
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn code_fence_lang(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|_| filename.contains('.'))
+        .unwrap_or("");
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => "rust",
+        "py" => "python",
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "markdown" => "markdown",
+        "sh" | "bash" | "zsh" => "bash",
+        "sql" => "sql",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+        "java" => "java",
+        "xml" => "xml",
+        _ => "",
+    }
+}
+
+/// Returns a backtick fence strictly longer than any contiguous backtick run in `content`.
+fn safe_fence(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for b in content.bytes() {
+        if b == b'`' {
+            run += 1;
+            if run > max_run {
+                max_run = run;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+fn is_raw_pdf_payload(att: &Attachment, text: &str) -> bool {
+    let mime = att.mime_type.split(';').next().unwrap_or("").trim();
+    mime.eq_ignore_ascii_case("application/pdf") && text.trim_start().starts_with("%PDF-")
+}
+
+/// Decodes up to `max_bytes` bytes of valid, NUL-free UTF-8 text from a non-image attachment.
+///
+/// Returns `None` for images, metadata-only attachments, invalid/non-ASCII base64, binary
+/// payloads containing NUL bytes or invalid UTF-8, and raw unextracted `%PDF-` payloads.
+#[must_use]
+pub fn decode_inline_attachment_text(att: &Attachment, max_bytes: usize) -> Option<(String, bool)> {
+    if att.kind == AttachmentKind::Image {
+        return None;
+    }
+    let data = att.data_base64.as_deref()?;
+    let (text, truncated) = decode_inline_text_prefix_with_limit(data, max_bytes)?;
+    if is_raw_pdf_payload(att, &text) {
+        return None;
+    }
+    Some((text, truncated))
+}
+
+/// Returns a fenced context block for file / snippet attachments carrying UTF-8
+/// base64 data, framed as outside text, using [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`].
+#[must_use]
+pub fn format_attachment_text(att: &Attachment) -> Option<String> {
+    format_attachment_text_with_limit(att, MAX_INLINE_TEXT_ATTACHMENT_BYTES)
+}
+
+/// Same as [`format_attachment_text`] with a caller-supplied decoded byte limit.
+///
+/// For non-file image attachments (e.g. MCP resources or web pages), returns a framed
+/// provenance note with the sanitized, redacted name without decoding image bytes.
+/// Returns `None` for user-picked images, metadata-only attachments, and binary payloads.
+#[must_use]
+pub fn format_attachment_text_with_limit(att: &Attachment, max_bytes: usize) -> Option<String> {
+    let origin = att.origin();
+    let name = sanitize_attachment_label(&att.redacted_name());
+    if att.kind == AttachmentKind::Image {
+        return (origin != TextOrigin::File).then(|| {
+            OutsideText {
+                origin,
+                name: &name,
+                text: "The attached picture of this name, including any text in it, comes from this source.",
+            }
+            .framed()
+        });
+    }
+    let (text, truncated) = decode_inline_attachment_text(att, max_bytes)?;
+    // Before the fence is chosen: removing a character can join two runs of backticks.
+    let text = clean_outside_text(&text);
+    let lang = code_fence_lang(&name);
+    let fence = safe_fence(&text);
+    let body = if truncated || att.size_bytes > max_bytes as u64 {
+        let limit_label = if max_bytes.is_multiple_of(1024) && max_bytes > 0 {
+            format!("{} KiB", max_bytes / 1024)
+        } else {
+            format!("{max_bytes} byte")
+        };
+        format!("{text}\n[truncated — attachment exceeded {limit_label} limit]")
+    } else {
+        text
+    };
+    Some(
+        OutsideText {
+            origin,
+            name: &name,
+            text: &format!("[Attachment: {name}]\n{fence}{lang}\n{body}\n{fence}"),
+        }
+        .framed(),
+    )
 }
 
 /// Origins of all outside text in `messages`, sorted, each at most once.
@@ -579,5 +738,95 @@ mod tests {
     fn an_origin_of_a_newer_version_still_loads() {
         let origins: Vec<TextOrigin> = serde_json::from_str(r#"["web_page","telepathy"]"#).unwrap();
         assert_eq!(origins, [TextOrigin::WebPage, TextOrigin::Other]);
+    }
+
+    #[test]
+    fn clean_imported_messages_cleans_reasoning_on_imported_rows_only() {
+        use crate::{MessageStatus, ProviderKind};
+
+        let mut imported = Message::assistant(
+            ConversationId::new_foreign(),
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "hi",
+            MessageStatus::Complete,
+        );
+        imported.reasoning = Some("step\u{200B}\u{E0041}\u{202E}1".into());
+        let mut own = Message::assistant(
+            ConversationId::new(),
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "hi",
+            MessageStatus::Complete,
+        );
+        own.reasoning = Some("step\u{200B}1".into());
+        let mut messages = [imported, own];
+        clean_imported_messages(&mut messages);
+        assert_eq!(messages[0].reasoning.as_deref(), Some("step1"));
+        assert_eq!(messages[1].reasoning.as_deref(), Some("step\u{200B}1"));
+    }
+
+    #[test]
+    fn attachment_formatter_handles_exact_limits_utf8_cuts_and_raw_pdf() {
+        let make = |name: &str, mime: &str, data: &[u8]| Attachment {
+            id: AttachmentId::new(),
+            name: name.into(),
+            mime_type: mime.into(),
+            kind: AttachmentKind::File,
+            size_bytes: data.len() as u64,
+            path: None,
+            data_base64: Some(crate::mention::encode_base64(data)),
+        };
+
+        let exact = make("exact.txt", "text/plain", b"123456");
+        let rendered = format_attachment_text_with_limit(&exact, 6).unwrap();
+        assert!(
+            rendered.contains("123456") && !rendered.contains("[truncated"),
+            "{rendered}"
+        );
+
+        // 8-byte cap cuts mid-codepoint inside 3-byte '€' chars and trims cleanly.
+        let euros = make("euros.txt", "text/plain", "€€€€".as_bytes());
+        let rendered = format_attachment_text_with_limit(&euros, 8).unwrap();
+        assert!(
+            rendered.contains("€€\n[truncated — attachment exceeded 8 byte limit]"),
+            "{rendered}"
+        );
+
+        let raw_pdf = make("doc.pdf", "application/pdf", b"%PDF-1.4\n1 0 obj\n%%EOF");
+        assert!(format_attachment_text_with_limit(&raw_pdf, 1024).is_none());
+
+        let ws_raw_pdf = make(
+            "doc.pdf",
+            "application/pdf",
+            b"  \n%PDF-1.4\n1 0 obj\n%%EOF",
+        );
+        assert!(format_attachment_text_with_limit(&ws_raw_pdf, 1024).is_none());
+
+        let extracted_pdf = make("doc.pdf", "application/pdf", b"Summary of chapter one.");
+        assert!(
+            format_attachment_text_with_limit(&extracted_pdf, 1024)
+                .unwrap()
+                .contains("Summary of chapter one.")
+        );
+
+        // Non-zero unused padding bits must be rejected (matches STANDARD base64).
+        for non_canonical in ["QB==", "UUF=", "QUN="] {
+            let att = Attachment {
+                id: AttachmentId::new(),
+                name: "bad.txt".into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::File,
+                size_bytes: 2,
+                path: None,
+                data_base64: Some(non_canonical.into()),
+            };
+            assert!(
+                format_attachment_text_with_limit(&att, 1024).is_none(),
+                "expected rejection for {non_canonical}"
+            );
+        }
     }
 }
