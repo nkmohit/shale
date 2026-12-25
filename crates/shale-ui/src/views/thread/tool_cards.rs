@@ -64,7 +64,6 @@ pub(super) fn render_tool_call_card(
         id: tc_id,
         server_id,
         tool_name,
-        scoped_key: scoped_key_allow,
         destination,
         approval,
         suspended_grant,
@@ -72,6 +71,7 @@ pub(super) fn render_tool_call_card(
         output,
         is_primary_pending,
         always_allow,
+        always_allow_staged,
         auto_approved,
     } = card;
     let output_row = output.zip(out_toggle_focus);
@@ -529,33 +529,27 @@ pub(super) fn render_tool_call_card(
                         div().min_w_0().child(
                             Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
                                 .small()
-                                .checked(always_allow)
+                                .checked(always_allow || always_allow_staged)
                                 .label(format!(
                                     "Always allow {}/{}",
                                     approval_args::visible_label(&server_id),
                                     approval_args::visible_label(&tool_name),
                                 ))
                                 .on_change(move |checked, _, cx| {
-                                    let key = scoped_key_allow.clone();
                                     let srv = server_id.clone();
                                     let tool = tool_name.clone();
                                     view_allow.update(cx, |this, cx| {
                                         if *checked {
-                                            this.state.always_allow_tools.insert(key);
+                                            this.stage_tool_always_allow(
+                                                tc_id,
+                                                shown_definition.clone(),
+                                                cx,
+                                            );
                                         } else {
-                                            this.state.always_allow_tools.remove(&key);
+                                            this.unstage_or_revoke_tool_always_allow(
+                                                tc_id, &srv, &tool, cx,
+                                            );
                                         }
-                                        this.emit_command(
-                                            shale_core::AppCommand::SetToolAlwaysAllow {
-                                                server_id: srv,
-                                                tool_name: tool,
-                                                allowed: *checked,
-                                                shown_definition: shown_definition
-                                                    .clone()
-                                                    .filter(|_| *checked),
-                                            },
-                                        );
-                                        cx.notify();
                                     });
                                 }),
                         ),

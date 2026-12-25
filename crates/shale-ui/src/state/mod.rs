@@ -421,6 +421,9 @@ pub struct ShaleUiState {
     /// Tools shown as always allowed. For display only: this copy can be out of
     /// date, so the engine alone decides whether a call may run without asking.
     pub always_allow_tools: HashSet<String>,
+    /// Pending tool calls whose `Always allow` switch is toggled on but not yet approved.
+    /// Kept separate from [`Self::always_allow_tools`] so denying or stopping drops the grant.
+    pub staged_always_allow: HashMap<ToolCallId, Option<serde_json::Value>>,
     /// Tools that ask again although their grant could not be removed from disk.
     pub unsaved_always_allow_revocations: HashSet<String>,
     /// MCP servers whose tool permissions are unfolded in Settings.
@@ -757,6 +760,7 @@ impl Default for ShaleUiState {
             mcp_auth: Vec::new(),
             mcp_paused_servers: Vec::new(),
             always_allow_tools: HashSet::new(),
+            staged_always_allow: HashMap::new(),
             unsaved_always_allow_revocations: HashSet::new(),
             expanded_mcp_permissions: HashSet::new(),
             expanded_mcp_definition: None,

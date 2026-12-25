@@ -394,6 +394,13 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         message_id: MessageId,
         tool_call_id: ToolCallId,
+        /// When `true`, also grants server-scoped, schema-bound `Always allow`
+        /// for this call's `(server_id, tool_name)`.
+        always_allow: bool,
+        /// [`crate::McpToolSpec::approval_binding`] of the tool as the user saw it.
+        /// Required when `always_allow` is `true`, and ignored otherwise; a grant
+        /// is refused if it is missing or no longer matches the live tool.
+        shown_definition: Option<serde_json::Value>,
     },
     /// Denies a pending MCP tool call with a user-provided reason.
     DenyToolCall {

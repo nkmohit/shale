@@ -368,6 +368,8 @@ async fn closing_tags_in_a_tool_loop_move_only_their_own_round() {
                     conversation_id,
                     message_id,
                     tool_call_id: tool_call.id,
+                    always_allow: false,
+                    shown_definition: None,
                 }),
                 _ => None,
             }

@@ -162,6 +162,8 @@ async fn a_tool_waiting_for_approval_does_not_count() {
             conversation_id,
             message_id,
             tool_call_id: tool_call.id,
+            always_allow: false,
+            shown_definition: None,
         }),
         _ => None,
     })

@@ -283,6 +283,8 @@ async fn mcp_secret_isolation_redacted_events_toggle_and_scoped_always_allow_e2e
             conversation_id: conv_b,
             message_id: msg_b_id,
             tool_call_id: tc_b_id,
+            always_allow: false,
+            shown_definition: None,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {

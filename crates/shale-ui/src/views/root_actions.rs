@@ -554,6 +554,13 @@ impl ShaleRootView {
                 if let Some(tree) = &self.state.active_tree {
                     let conv_id = tree.conversation().id;
                     let msg_id = self.state.streaming_message_id();
+                    for msg in tree.all_messages() {
+                        for tc in &msg.tool_calls {
+                            if tc.approval == shale_core::ToolApprovalState::Pending {
+                                self.state.staged_always_allow.remove(&tc.id);
+                            }
+                        }
+                    }
                     self.emit_command(AppCommand::StopGeneration {
                         conversation_id: conv_id,
                         message_id: msg_id,

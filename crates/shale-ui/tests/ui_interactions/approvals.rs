@@ -1465,16 +1465,38 @@ fn approval_card_shows_server_hints_and_never_approves_on_them(cx: &mut TestAppC
                     .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
                 "a hint must never approve a call"
             );
-            // "Always allow" names exactly the definition on the card.
+            // "Always allow" stages the exact definition on the card and only sends it on Approve.
             let shown = state.mcp_tools[1].approval_binding();
             window.click(("mcp-always-allow", 0usize), cx);
-            assert!(commands.lock().unwrap().iter().any(|c| matches!(
-                c,
-                AppCommand::SetToolAlwaysAllow { allowed: true, shown_definition, .. }
-                    if shown_definition.as_ref() == Some(&shown)
-            )));
+            assert!(
+                !commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::SetToolAlwaysAllow { .. })),
+                "toggling Always allow must not send SetToolAlwaysAllow"
+            );
+            assert!(
+                view.read(cx).state().always_allow_tools.is_empty(),
+                "toggling Always allow must not mutate active always_allow_tools"
+            );
             // Hints describe a pending decision, not a call that already ran.
             window.click("mcp-approve-btn", cx);
+            assert!(commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::ApproveToolCall {
+                    always_allow: true,
+                    shown_definition,
+                    ..
+                } if shown_definition.as_ref() == Some(&shown)
+            )));
+            assert!(
+                !commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::SetToolAlwaysAllow { .. }))
+            );
             window.render_frame(cx);
             assert!(window.try_find("mcp-tool-hints").is_none());
         })
@@ -1526,6 +1548,231 @@ fn auto_approved_call_can_stop_auto_approving_from_the_thread(cx: &mut TestAppCo
         window.render_frame(cx);
         assert!(window.try_find(chip).is_some());
         assert!(window.try_find(stop).is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn always_allow_toggle_dropped_on_deny_stop_and_untoggle(cx: &mut TestAppContext) {
+    let make_state = || {
+        let mut state = pending_approval_named("filesystem", "write_file", json!({"path": "a"}));
+        state.mcp_tools = vec![McpToolSpec {
+            server_id: "filesystem".into(),
+            name: "write_file".into(),
+            input_schema: json!({"type": "object"}),
+            ..McpToolSpec::default()
+        }];
+        state
+    };
+
+    // 1. Toggle Always allow ON, then click Deny -> no SetToolAlwaysAllow, grant unchanged.
+    let (handle, view, commands) = mount_window(cx, make_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("mcp-always-allow", 0usize), cx);
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
+        assert_eq!(view.read(cx).state().staged_always_allow.len(), 1);
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SetToolAlwaysAllow { .. }))
+        );
+
+        window.click("mcp-deny-btn", cx);
+        let cmds = commands.lock().unwrap();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::DenyToolCall { .. }))
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::SetToolAlwaysAllow { .. }))
+        );
+        drop(cmds);
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
+        assert!(view.read(cx).state().staged_always_allow.is_empty());
+    })
+    .unwrap();
+
+    // 2. Toggle Always allow ON, then Stop -> staged grant dropped, no SetToolAlwaysAllow.
+    let mut stop_state = make_state();
+    let msg_id = stop_state.active_messages()[0].id;
+    stop_state
+        .active_tree
+        .as_mut()
+        .unwrap()
+        .get_mut(msg_id)
+        .unwrap()
+        .status = MessageStatus::Streaming;
+    let (handle, view, commands) = mount_window(cx, stop_state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("mcp-always-allow", 0usize), cx);
+        assert_eq!(view.read(cx).state().staged_always_allow.len(), 1);
+
+        window.click("composer-stop-btn", cx);
+        let cmds = commands.lock().unwrap();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::StopGeneration { .. }))
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::SetToolAlwaysAllow { .. }))
+        );
+        drop(cmds);
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
+        assert!(view.read(cx).state().staged_always_allow.is_empty());
+    })
+    .unwrap();
+
+    // 3. Toggle ON then OFF, then Approve -> no grant requested and no SetToolAlwaysAllow.
+    let (handle, view, commands) = mount_window(cx, make_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("mcp-always-allow", 0usize), cx);
+        assert_eq!(view.read(cx).state().staged_always_allow.len(), 1);
+        window.render_frame(cx);
+        window.click(("mcp-always-allow", 0usize), cx);
+        assert!(view.read(cx).state().staged_always_allow.is_empty());
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
+
+        window.click("mcp-approve-btn", cx);
+        let cmds = commands.lock().unwrap();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::ApproveToolCall {
+                always_allow: false,
+                shown_definition: None,
+                ..
+            }
+        )));
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::SetToolAlwaysAllow { .. }))
+        );
+    })
+    .unwrap();
+
+    // 4. Remote ToolCallUpdated settling the call drops its staged grant.
+    let (handle, view, _) = mount_window(cx, make_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("mcp-always-allow", 0usize), cx);
+        assert_eq!(view.read(cx).state().staged_always_allow.len(), 1);
+        let conv_id = view
+            .read(cx)
+            .state()
+            .active_tree
+            .as_ref()
+            .unwrap()
+            .conversation()
+            .id;
+        let msg = view.read(cx).state().active_messages()[0];
+        let msg_id = msg.id;
+        let mut settled = msg.tool_calls[0].clone();
+        settled.approval = ToolApprovalState::Cancelled {
+            reason: "stopped".into(),
+        };
+        view.update(cx, |this, cx| {
+            this.apply_core_event(
+                CoreEvent::ToolCallUpdated {
+                    conversation_id: conv_id,
+                    message_id: msg_id,
+                    tool_call: settled,
+                },
+                window,
+                cx,
+            );
+        });
+        assert!(view.read(cx).state().staged_always_allow.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn always_allow_staging_is_per_call_and_respects_existing_grant(cx: &mut TestAppContext) {
+    // Two pending calls to the same tool: staging on call 0 must not affect call 1.
+    let mut state = pending_approval_named("filesystem", "write_file", json!({"path": "first"}));
+    let message_id = state.active_messages()[0].id;
+    let tc1 = ToolCallRecord::pending("filesystem", "write_file", json!({"path": "second"}));
+    let tc1_id = tc1.id;
+    state
+        .active_tree
+        .as_mut()
+        .unwrap()
+        .get_mut(message_id)
+        .unwrap()
+        .tool_calls
+        .push(tc1);
+    state.mcp_tools = vec![McpToolSpec {
+        server_id: "filesystem".into(),
+        name: "write_file".into(),
+        input_schema: json!({"type": "object"}),
+        ..McpToolSpec::default()
+    }];
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        window.click(("mcp-always-allow", 0usize), cx);
+        assert_eq!(view.read(cx).state().staged_always_allow.len(), 1);
+        window.click(("mcp-approve", 1usize), cx);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::ApproveToolCall {
+                tool_call_id,
+                always_allow: false,
+                shown_definition: None,
+                ..
+            } if *tool_call_id == tc1_id
+        )));
+        assert_eq!(view.read(cx).state().staged_always_allow.len(), 1);
+    })
+    .unwrap();
+
+    // Existing grant (e.g. suspended beside outside text): turning switch OFF revokes
+    // immediately; turning it back ON and clicking Deny drops the staged re-grant.
+    let mut suspended = pending_approval_named("filesystem", "write_file", json!({"path": "x"}));
+    suspended.mcp_tools = vec![McpToolSpec {
+        server_id: "filesystem".into(),
+        name: "write_file".into(),
+        input_schema: json!({"type": "object"}),
+        ..McpToolSpec::default()
+    }];
+    suspended
+        .always_allow_tools
+        .insert("filesystem::write_file".into());
+    let (handle, view, commands) = mount_window(cx, suspended);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("mcp-always-allow", 0usize), cx);
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SetToolAlwaysAllow { allowed: false, .. }))
+        );
+        window.render_frame(cx);
+        window.click(("mcp-always-allow", 0usize), cx);
+        window.click("mcp-deny-btn", cx);
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SetToolAlwaysAllow { allowed: true, .. }))
+        );
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
+        assert!(view.read(cx).state().staged_always_allow.is_empty());
     })
     .unwrap();
 }

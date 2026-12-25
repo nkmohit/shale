@@ -321,6 +321,8 @@ async fn e2e_openai_multi_round_tool_turn_replays_chronologically_on_next_user_t
                 conversation_id,
                 message_id,
                 tool_call_id: tool_call.id,
+                always_allow: false,
+                shown_definition: None,
             });
             None
         }
@@ -550,6 +552,8 @@ async fn e2e_gemini3_multi_round_persists_thought_signatures_across_turns() {
                 conversation_id,
                 message_id,
                 tool_call_id: tool_call.id,
+                always_allow: false,
+                shown_definition: None,
             });
             None
         }
@@ -760,6 +764,8 @@ async fn approval_wait_between_tool_rounds_does_not_lower_throughput() {
             conversation_id: conv_id,
             message_id,
             tool_call_id,
+            always_allow: false,
+            shown_definition: None,
         })
         .expect("approve");
 

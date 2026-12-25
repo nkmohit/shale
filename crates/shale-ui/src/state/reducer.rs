@@ -1229,6 +1229,7 @@ impl ShaleUiState {
             } => {
                 // Only a request makes a call wait, so an update can only settle it.
                 if tool_call.approval != ToolApprovalState::Pending {
+                    self.staged_always_allow.remove(&tool_call.id);
                     let _ = self.track_tool_call(
                         conversation_id,
                         message_id,

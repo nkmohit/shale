@@ -13,9 +13,9 @@ use super::import_export::{
 };
 use super::local_runtime::LocalRuntime;
 use super::mcp::{
-    handle_delete_mcp_server, handle_revoke_server_always_allow, handle_save_mcp_server,
-    handle_set_tool_always_allow, reconcile_saved_always_allow, saved_grant_fingerprint,
-    settle_saved_always_allow_for_tool,
+    dispatch_approve_tool_call, dispatch_deny_tool_call, handle_delete_mcp_server,
+    handle_revoke_server_always_allow, handle_save_mcp_server, handle_set_tool_always_allow,
+    reconcile_saved_always_allow, saved_grant_fingerprint, settle_saved_always_allow_for_tool,
 };
 use super::preferences::{
     PREFERENCES_SETTING_KEY, UNREADABLE_PREFERENCES_BACKUP_KEY, load_preferences, read_preferences,
@@ -5479,6 +5479,8 @@ fn full_command_queue_keeps_room_for_urgent_commands_in_order() {
         conversation_id: ConversationId::new(),
         message_id: MessageId::new(),
         tool_call_id: shale_core::ToolCallId::new(),
+        always_allow: false,
+        shown_definition: None,
     };
     commands.send(urgent_command()).expect("room for a cancel");
     commands.send(approval).expect("room for an answer");
@@ -5847,4 +5849,215 @@ async fn stalled_windows_and_full_queues_hold_up_neither_the_engine_nor_the_exit
         .expect("quitting must not hang")
         .expect("engine loop");
     drop(stalled_secondary);
+}
+
+fn live_write_note_definition(state: &EngineState, server_id: &str) -> serde_json::Value {
+    state
+        .mcp
+        .tools()
+        .into_iter()
+        .find(|t| t.server_id == server_id && t.name == "write_note")
+        .expect("write_note tool spec")
+        .approval_binding()
+}
+
+fn pending_write_note_call(state: &EngineState, server_id: &str) -> shale_core::ToolCallId {
+    let record =
+        shale_core::ToolCallRecord::pending(server_id, "write_note", serde_json::json!({}));
+    state
+        .mcp
+        .request_approval_for_conversation(ConversationId::new(), record)
+        .expect("register pending call")
+}
+
+#[tokio::test]
+async fn deny_does_not_grant_always_allow_and_approve_grants_atomically() {
+    let app = UnreliableStorage::new().await;
+    let definition = live_write_note_definition(&app.state, "notes");
+
+    // Denying a pending call leaves both the gate and persisted preferences empty.
+    let denied_id = pending_write_note_call(&app.state, "notes");
+    dispatch_deny_tool_call(
+        &app.state,
+        ConversationId::new(),
+        MessageId::new(),
+        denied_id,
+        "Denied by user".into(),
+    );
+    drain_preferences_lane(&app.state).await;
+    assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+    assert!(app.stored_grants().is_empty());
+
+    // Approving an already-denied call with always_allow: true must not grant.
+    dispatch_approve_tool_call(
+        &app.state,
+        ConversationId::new(),
+        MessageId::new(),
+        denied_id,
+        true,
+        Some(definition.clone()),
+    );
+    drain_preferences_lane(&app.state).await;
+    assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+    assert!(app.stored_grants().is_empty());
+
+    // Approving a pending call with always_allow: true and the shown definition
+    // approves the call immediately and persists the schema-bound grant.
+    let approved_id = pending_write_note_call(&app.state, "notes");
+    dispatch_approve_tool_call(
+        &app.state,
+        ConversationId::new(),
+        MessageId::new(),
+        approved_id,
+        true,
+        Some(definition),
+    );
+    assert_eq!(
+        app.state.mcp.gate().get(approved_id).unwrap().approval,
+        shale_core::ToolApprovalState::Approved
+    );
+    assert!(app.state.mcp.is_always_allowed("notes", "write_note"));
+    drain_preferences_lane(&app.state).await;
+    assert_eq!(app.stored_grants(), vec!["notes::write_note".to_owned()]);
+    let stored = app
+        .state
+        .store
+        .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+        .expect("read prefs")
+        .expect("stored prefs");
+    assert!(
+        stored
+            .always_allow_schema_fingerprints
+            .contains_key("notes::write_note")
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn approve_with_always_allow_refuses_missing_or_changed_definition() {
+    let mut app = UnreliableStorage::new().await;
+    let conv_id = ConversationId::new();
+    let msg_id = MessageId::new();
+    let record = shale_core::ToolCallRecord::pending("notes", "write_note", serde_json::json!({}));
+    let call_id = app
+        .state
+        .mcp
+        .request_approval_for_conversation(conv_id, record)
+        .expect("register pending call");
+
+    for bad_definition in [None, Some(serde_json::json!({"name": "other"}))] {
+        dispatch_approve_tool_call(&app.state, conv_id, msg_id, call_id, true, bad_definition);
+        drain_preferences_lane(&app.state).await;
+        assert_eq!(
+            app.state.mcp.gate().get(call_id).unwrap().approval,
+            shale_core::ToolApprovalState::Pending
+        );
+        assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+        assert!(app.stored_grants().is_empty());
+        let events: Vec<_> = std::iter::from_fn(|| app.event_rx.try_recv().ok()).collect();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            CoreEvent::ToolApprovalRequested { tool_call, .. }
+                if tool_call.id == call_id
+                    && tool_call.approval == shale_core::ToolApprovalState::Pending
+        )));
+    }
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn approve_with_always_allow_rolls_back_when_persist_fails() {
+    let app = UnreliableStorage::new().await;
+    let definition = live_write_note_definition(&app.state, "notes");
+    app.fail_writes();
+
+    let call_id = pending_write_note_call(&app.state, "notes");
+    dispatch_approve_tool_call(
+        &app.state,
+        ConversationId::new(),
+        MessageId::new(),
+        call_id,
+        true,
+        Some(definition),
+    );
+    drain_preferences_lane(&app.state).await;
+    assert_eq!(
+        app.state.mcp.gate().get(call_id).unwrap().approval,
+        shale_core::ToolApprovalState::Approved
+    );
+    assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn approve_with_always_allow_defers_grant_behind_pending_revocation() {
+    let app = UnreliableStorage::new().await;
+    let definition = live_write_note_definition(&app.state, "notes");
+    app.set_allowed("notes", true).await;
+
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    app.state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = release_rx.await;
+    });
+    dispatch_from_main_window(
+        &app.state,
+        AppCommand::SetToolAlwaysAllow {
+            server_id: "notes".into(),
+            tool_name: "write_note".into(),
+            allowed: false,
+            shown_definition: None,
+        },
+    );
+    assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+
+    let call_id = pending_write_note_call(&app.state, "notes");
+    dispatch_approve_tool_call(
+        &app.state,
+        ConversationId::new(),
+        MessageId::new(),
+        call_id,
+        true,
+        Some(definition),
+    );
+    assert_eq!(
+        app.state.mcp.gate().get(call_id).unwrap().approval,
+        shale_core::ToolApprovalState::Approved
+    );
+    // Must not bypass the in-flight revocation before the lane runs it.
+    assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+
+    release_tx.send(()).expect("release lane");
+    drain_preferences_lane(&app.state).await;
+    assert!(app.state.mcp.is_always_allowed("notes", "write_note"));
+    assert_eq!(app.stored_grants(), vec!["notes::write_note".to_owned()]);
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn approve_with_always_allow_rolls_back_in_memory_grant_if_tool_changes_before_persist() {
+    let app = UnreliableStorage::new().await;
+    let definition = live_write_note_definition(&app.state, "notes");
+
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    app.state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = release_rx.await;
+    });
+    let call_id = pending_write_note_call(&app.state, "notes");
+    dispatch_approve_tool_call(
+        &app.state,
+        ConversationId::new(),
+        MessageId::new(),
+        call_id,
+        true,
+        Some(definition),
+    );
+    assert!(app.state.mcp.is_always_allowed("notes", "write_note"));
+
+    app.set_widened(true).await;
+    release_tx.send(()).expect("release lane");
+    drain_preferences_lane(&app.state).await;
+    assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
 }

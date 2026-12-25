@@ -125,6 +125,8 @@ async fn stop_generation_on_conversation_a_leaves_conversation_b_pending_mcp_app
             conversation_id: conv_b,
             message_id: msg_b,
             tool_call_id: tc_b,
+            always_allow: false,
+            shown_definition: None,
         })
         .unwrap();
 
@@ -303,6 +305,8 @@ async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denie
             conversation_id: conv_id,
             message_id: msg_id,
             tool_call_id,
+            always_allow: false,
+            shown_definition: None,
         })
         .unwrap();
 
@@ -639,6 +643,8 @@ async fn withdrawing_always_allow_during_persist_asks_before_dispatch() {
             conversation_id: conv_id,
             message_id: msg_id,
             tool_call_id,
+            always_allow: false,
+            shown_definition: None,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -768,6 +774,8 @@ async fn branch_navigation_keeps_pending_mcp_approval_on_streaming_branch() {
             conversation_id: conv_id,
             message_id: new_id,
             tool_call_id: call_id,
+            always_allow: false,
+            shown_definition: None,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {

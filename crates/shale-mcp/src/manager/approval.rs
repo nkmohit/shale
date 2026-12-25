@@ -7,7 +7,8 @@ use std::time::Duration;
 use serde_json::Value;
 use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS};
 use shale_core::{
-    ConversationId, McpToolSpec, TextOrigin, ToolCallId, ToolCallOutput, ToolCallRecord,
+    ConversationId, McpToolSpec, TextOrigin, ToolApprovalState, ToolCallId, ToolCallOutput,
+    ToolCallRecord,
 };
 
 use crate::approval::{ApprovalError, ApprovalGate, Decision, ToolAllowKey};
@@ -201,6 +202,56 @@ impl McpManager {
             .allow_tool_always(&approved.server_id, &approved.tool_name, Some(schema));
         self.inner.bump();
         Ok(approved)
+    }
+
+    /// Transitions `tool_call_id` from `Pending → Approved` after verifying that
+    /// its live tool matches `shown_definition`, and records a server-scoped,
+    /// schema-bound `Always allow` grant when `should_grant(server_id, tool_name)`
+    /// returns `true`.
+    ///
+    /// Holds the server list lock across verification, approval, and grant,
+    /// matching [`Self::grant_always_allow`]. If the call is not `Pending` or
+    /// the live tool differs from `shown_definition`, nothing is approved or
+    /// granted. Returns `(approved_record, granted_in_memory)`.
+    pub fn approve_and_grant_always_allow_if(
+        &self,
+        tool_call_id: ToolCallId,
+        shown_definition: &Value,
+        should_grant: impl FnOnce(&str, &str) -> bool,
+    ) -> Result<(ToolCallRecord, bool), ApprovalError> {
+        let (approved, granted) = {
+            let servers = self.inner.servers();
+            let pending = self
+                .inner
+                .gate
+                .get(tool_call_id)
+                .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+            if pending.approval != ToolApprovalState::Pending {
+                return Err(ApprovalError::AlreadyDecided(tool_call_id));
+            }
+            let (definition, _binding) =
+                self.grant_bindings_in(&servers, &pending.server_id, &pending.tool_name)?;
+            if definition != *shown_definition {
+                return Err(ApprovalError::DefinitionChanged {
+                    server: pending.server_id,
+                    tool: pending.tool_name,
+                });
+            }
+            let approved = self.inner.gate.approve(tool_call_id)?;
+            let granted = should_grant(&approved.server_id, &approved.tool_name);
+            if granted {
+                self.inner.gate.allow_tool_always(
+                    &approved.server_id,
+                    &approved.tool_name,
+                    Some(definition),
+                );
+            }
+            (approved, granted)
+        };
+        if granted {
+            self.inner.bump();
+        }
+        Ok((approved, granted))
     }
 
     /// Revokes `Always allow` for `(server_id, tool_name)`.

@@ -339,6 +339,8 @@ async fn assert_first_round_is_counted_when_round_2_fails(
             conversation_id: conv_id,
             message_id,
             tool_call_id,
+            always_allow: false,
+            shown_definition: None,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {

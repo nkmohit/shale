@@ -93,6 +93,8 @@ async fn elicitation_reaches_the_ui_and_the_answer_reaches_the_server() {
             conversation_id,
             message_id,
             tool_call_id: tool_call.id,
+            always_allow: false,
+            shown_definition: None,
         }),
         _ => None,
     })

@@ -747,8 +747,17 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             conversation_id,
             message_id,
             tool_call_id,
+            always_allow,
+            shown_definition,
         } => {
-            dispatch_approve_tool_call(state, conversation_id, message_id, tool_call_id);
+            dispatch_approve_tool_call(
+                state,
+                conversation_id,
+                message_id,
+                tool_call_id,
+                always_allow,
+                shown_definition,
+            );
         }
         AppCommand::DenyToolCall {
             conversation_id,

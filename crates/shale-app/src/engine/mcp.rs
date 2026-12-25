@@ -165,17 +165,74 @@ pub(super) fn dispatch_approve_tool_call(
     conversation_id: ConversationId,
     message_id: MessageId,
     tool_call_id: shale_core::ToolCallId,
+    always_allow: bool,
+    shown_definition: Option<Value>,
 ) {
-    match state.mcp.approve(tool_call_id) {
-        Ok(record) => {
+    if !always_allow {
+        match state.mcp.approve(tool_call_id) {
+            Ok(record) => {
+                state.record_tool_call_and_emit(conversation_id, message_id, record, false);
+            }
+            Err(err) => {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Tool Approval",
+                    format!("Could not approve tool call: {err}"),
+                );
+            }
+        }
+        return;
+    }
+
+    // No live definition is `Null`, so a missing one is refused too.
+    let shown = shown_definition.unwrap_or_default();
+    let approved = {
+        // Held across the grant check to keep lock order `pending_always_allow_revocations ->
+        // servers -> gate` and avoid granting in memory while a revocation is in flight.
+        let pending = state.pending_always_allow_revocations();
+        state
+            .mcp
+            .approve_and_grant_always_allow_if(tool_call_id, &shown, |server_id, tool_name| {
+                let key = scoped_tool_key(server_id, tool_name);
+                parse_scoped_tool_key(&key).is_some()
+                    && !is_always_allow_revocation_pending(&pending, &key)
+            })
+    };
+    match approved {
+        Ok((record, granted_in_memory)) => {
+            let server_id = record.server_id.clone();
+            let tool_name = record.tool_name.clone();
             state.record_tool_call_and_emit(conversation_id, message_id, record, false);
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_set_tool_always_allow_inner(
+                    &s,
+                    server_id,
+                    tool_name,
+                    true,
+                    Some(shown),
+                    granted_in_memory,
+                )
+                .await;
+            });
         }
         Err(err) => {
             state.notify(
                 NotificationLevel::Warning,
                 "Tool Approval",
-                format!("Could not approve tool call: {err}"),
+                format!("Could not approve and always allow tool call: {err}"),
             );
+            // The window optimistically marked the card Approved before sending the command;
+            // restore it to Pending if the call is still waiting in the gate.
+            if let Some(pending) = state.mcp.gate().get(tool_call_id)
+                && pending.approval == ToolApprovalState::Pending
+            {
+                state.emit(CoreEvent::ToolApprovalRequested {
+                    conversation_id,
+                    message_id,
+                    tool_call: pending,
+                });
+            }
         }
     }
 }
@@ -1045,6 +1102,25 @@ pub(super) async fn handle_set_tool_always_allow(
     allowed: bool,
     shown_definition: Option<Value>,
 ) {
+    handle_set_tool_always_allow_inner(
+        state,
+        server_id,
+        tool_name,
+        allowed,
+        shown_definition,
+        false,
+    )
+    .await;
+}
+
+async fn handle_set_tool_always_allow_inner(
+    state: &Arc<EngineState>,
+    server_id: String,
+    tool_name: String,
+    allowed: bool,
+    shown_definition: Option<Value>,
+    revoke_new_grant_on_err: bool,
+) {
     let canonical = scoped_tool_key(&server_id, &tool_name);
     if parse_scoped_tool_key(&canonical).is_none() {
         state.notify(
@@ -1094,6 +1170,10 @@ pub(super) async fn handle_set_tool_always_allow(
                 Some((canonical.clone(), fingerprint))
             }
             Err(err) => {
+                if revoke_new_grant_on_err && !state.saved_always_allow().keys.contains(&canonical)
+                {
+                    state.mcp.revoke_always_allow(&server_id, &tool_name);
+                }
                 state.notify(
                     NotificationLevel::Warning,
                     "Always-Allow Update Failed",
