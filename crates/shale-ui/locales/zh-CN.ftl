@@ -226,3 +226,31 @@ quick-ask-status-ended-early = 提前结束
 ## Schema upgrade guard
 
 schema-updated-restart-banner = Shale 已更新，请重启以继续。
+
+## 错误恢复
+
+err-auth-missing = { $provider } 尚未设置 API 密钥。请在“设置 → 服务商”中添加。
+err-auth-invalid = { $provider } 的 API 密钥无效。请在“设置 → 服务商”中更新。
+err-rate-limited = { $provider } 已达到速率限制或配额上限。请稍后重试。
+err-rate-limited-wait = { $provider } 已达到速率限制或配额上限。请在 { $seconds } 秒后重试。
+err-context-too-long = 此对话对于 { $model } 过长。请压缩分支或切换模型。
+err-model-not-found = { $provider } 无法提供 { $model }。请切换模型或检查服务商设置。
+err-model-fallback = 此模型
+err-unreachable-local = 无法连接到位于 { $url } 的 { $provider }。请确认它正在运行。
+err-unreachable-local-ollama = 无法连接到位于 { $url } 的 { $provider }。请运行 `ollama serve` 后重试。
+err-unreachable-remote = 无法连接到位于 { $url } 的 { $provider }。请检查网络连接后重试。
+err-unreachable-generic = 无法连接到 { $provider }。请检查网络连接后重试。
+err-content-filter = { $provider } 的内容过滤已拦截此请求。
+err-overloaded = { $provider } 暂时负载过高。请稍后重试。
+err-overloaded-wait = { $provider } 暂时负载过高。请在 { $seconds } 秒后重试。
+err-provider-rejected = { $provider } 因错误中止了回复。请重试或查看详情。
+err-interrupted = 连接在 { $provider } 完成回复前中断。请重试。
+err-other = { $provider } 发生错误。
+err-details-show = 详情
+err-details-hide = 隐藏详情
+err-action-open-settings = 打开服务商设置
+err-action-add-api-key = 添加 API 密钥
+err-action-retry = 重试
+err-action-compact-branch = 压缩分支
+err-action-switch-model = 切换模型
+err-action-rescan-local = 重新扫描本地服务

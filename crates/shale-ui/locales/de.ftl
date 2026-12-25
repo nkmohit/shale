@@ -230,3 +230,31 @@ quick-ask-status-ended-early = Vorzeitig beendet
 ## Schema upgrade guard
 
 schema-updated-restart-banner = Shale wurde aktualisiert. Zum Fortfahren neu starten.
+
+## Fehlerbehebung
+
+err-auth-missing = Für { $provider } ist kein API-Schlüssel hinterlegt. Füge unter Einstellungen → Anbieter einen hinzu.
+err-auth-invalid = Ungültiger API-Schlüssel für { $provider }. Aktualisiere ihn unter Einstellungen → Anbieter.
+err-rate-limited = Ratenlimit oder Kontingent für { $provider } erreicht. Versuche es in Kürze erneut.
+err-rate-limited-wait = Ratenlimit oder Kontingent für { $provider } erreicht. Versuche es in { $seconds } s erneut.
+err-context-too-long = Dieser Chat ist zu lang für { $model }. Komprimiere den Zweig oder wechsle das Modell.
+err-model-not-found = { $model } ist bei { $provider } nicht verfügbar. Wechsle das Modell oder prüfe die Anbietereinstellungen.
+err-model-fallback = dieses Modell
+err-unreachable-local = { $provider } unter { $url } ist nicht erreichbar. Stelle sicher, dass der Server läuft.
+err-unreachable-local-ollama = { $provider } unter { $url } ist nicht erreichbar. Starte ihn mit `ollama serve` und versuche es erneut.
+err-unreachable-remote = { $provider } unter { $url } ist nicht erreichbar. Prüfe deine Verbindung und versuche es erneut.
+err-unreachable-generic = { $provider } ist nicht erreichbar. Prüfe deine Verbindung und versuche es erneut.
+err-content-filter = { $provider } hat diese Anfrage durch seinen Inhaltsfilter blockiert.
+err-overloaded = { $provider } ist vorübergehend überlastet. Versuche es in Kürze erneut.
+err-overloaded-wait = { $provider } ist vorübergehend überlastet. Versuche es in { $seconds } s erneut.
+err-provider-rejected = { $provider } hat die Antwort mit einem Fehler beendet. Versuche es erneut oder prüfe die Details.
+err-interrupted = Die Verbindung wurde unterbrochen, bevor { $provider } fertig antworten konnte. Versuche es erneut.
+err-other = Bei { $provider } ist ein Fehler aufgetreten.
+err-details-show = Details
+err-details-hide = Details ausblenden
+err-action-open-settings = Anbietereinstellungen öffnen
+err-action-add-api-key = API-Schlüssel hinzufügen
+err-action-retry = Erneut versuchen
+err-action-compact-branch = Zweig komprimieren
+err-action-switch-model = Modell wechseln
+err-action-rescan-local = Lokale Server neu suchen

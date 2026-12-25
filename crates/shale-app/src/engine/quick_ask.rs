@@ -17,7 +17,7 @@ use super::providers::complete_binding;
 use super::streaming::next_stream_event;
 use super::titles::derive_conversation_title;
 use super::tool_scope::PendingToolScope;
-use super::turns::status_for_finish;
+use super::turns::{classify_provider_error, status_for_finish};
 use super::*;
 
 pub(super) struct QuickAskRun {
@@ -46,6 +46,7 @@ impl Drop for QuickAskGuard {
                 window_id: self.window_id,
                 request_id: self.request_id,
                 error: STREAM_PANIC_ERROR.to_owned(),
+                error_kind: Some(shale_core::StreamErrorKind::Other),
             });
         }
     }
@@ -149,10 +150,15 @@ pub(super) async fn run_quick_ask_stream(
                     status: MessageStatus::Cancelled,
                 });
             } else {
+                let error_kind = Some(shale_core::StreamErrorKind::classify_legacy_message(
+                    &err,
+                    Some(req.provider),
+                ));
                 state.emit(CoreEvent::QuickAskError {
                     window_id: req.window_id,
                     request_id: req.request_id,
                     error: err,
+                    error_kind,
                 });
             }
             return;
@@ -179,6 +185,7 @@ pub(super) async fn run_quick_ask_stream(
                 "{} generates images, which Quick Ask cannot show. Use it in Chat or pick another model.",
                 req.model_id
             ),
+            error_kind: Some(shale_core::StreamErrorKind::Other),
         });
         return;
     }
@@ -221,10 +228,12 @@ pub(super) async fn run_quick_ask_stream(
                     status: MessageStatus::Cancelled,
                 });
             } else {
+                let error_kind = Some(classify_provider_error(&err, &resolved_cfg));
                 state.emit(CoreEvent::QuickAskError {
                     window_id: req.window_id,
                     request_id: req.request_id,
                     error: err.to_string(),
+                    error_kind,
                 });
             }
             return;
@@ -300,11 +309,15 @@ pub(super) async fn run_quick_ask_stream(
             .await;
     }
     match failure {
-        Some(err) if !cancelled => state.emit(CoreEvent::QuickAskError {
-            window_id: req.window_id,
-            request_id: req.request_id,
-            error: err.to_string(),
-        }),
+        Some(err) if !cancelled => {
+            let error_kind = Some(classify_provider_error(&err, &resolved_cfg));
+            state.emit(CoreEvent::QuickAskError {
+                window_id: req.window_id,
+                request_id: req.request_id,
+                error: err.to_string(),
+                error_kind,
+            });
+        }
         _ => state.emit(CoreEvent::QuickAskCompleted {
             window_id: req.window_id,
             request_id: req.request_id,

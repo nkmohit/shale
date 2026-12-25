@@ -158,6 +158,7 @@ impl ConversationTree {
             pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
+            error_kind: None,
             outside_origins: target.outside_origins.clone(),
         };
         if target.content.contains(EXTERNAL_PROMPT_LABEL) {

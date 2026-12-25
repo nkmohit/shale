@@ -122,7 +122,7 @@ impl ShaleRootView {
         self.state
             .select_quick_ask_model(provider_id, provider, model_id);
         if refusal.is_some() || !self.state.quick_ask.is_streaming {
-            self.state.quick_ask.error = refusal;
+            self.state.quick_ask.set_error(refusal, None);
         }
         let qa_input = self.ensure_quick_ask_input(window, cx);
         qa_input.update(cx, |input, cx| input.focus(window, cx));
@@ -192,7 +192,7 @@ impl ShaleRootView {
 
         if let Some(message) = self.state.undecided_quick_ask_message() {
             self.state.quick_ask.prompt = prompt;
-            self.state.quick_ask.error = Some(message);
+            self.state.quick_ask.set_error(Some(message), None);
             cx.notify();
             return;
         }
@@ -204,7 +204,7 @@ impl ShaleRootView {
             );
             self.state
                 .announce_error(format!("Quick Ask error: {error}"));
-            self.state.quick_ask.error = Some(error);
+            self.state.quick_ask.set_error(Some(error), None);
             cx.notify();
             return;
         }
@@ -213,8 +213,10 @@ impl ShaleRootView {
             Ok(id) => id,
             Err(err) => {
                 self.state.quick_ask.prompt = prompt;
-                self.state.quick_ask.error =
-                    Some(format!("{}: {err}", self.state.quick_ask.model_id));
+                let model_id = self.state.quick_ask.model_id.clone();
+                self.state
+                    .quick_ask
+                    .set_error(Some(format!("{model_id}: {err}")), None);
                 cx.notify();
                 return;
             }
@@ -331,7 +333,7 @@ impl ShaleRootView {
             if !shows_answer {
                 self.state.quick_ask.prompt = prompt;
             }
-            self.state.quick_ask.error = Some(message);
+            self.state.quick_ask.set_error(Some(message), None);
             cx.notify();
             return;
         }
@@ -353,7 +355,7 @@ impl ShaleRootView {
             );
             self.state
                 .announce_error(format!("Quick Ask error: {error}"));
-            self.state.quick_ask.error = Some(error);
+            self.state.quick_ask.set_error(Some(error), None);
             cx.notify();
             return;
         }
@@ -378,8 +380,10 @@ impl ShaleRootView {
                     if !shows_answer {
                         self.state.quick_ask.prompt = prompt;
                     }
-                    self.state.quick_ask.error =
-                        Some(format!("{}: {err}", self.state.quick_ask.model_id));
+                    let model_id = self.state.quick_ask.model_id.clone();
+                    self.state
+                        .quick_ask
+                        .set_error(Some(format!("{model_id}: {err}")), None);
                     cx.notify();
                     return;
                 }

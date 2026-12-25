@@ -683,6 +683,9 @@ impl ShaleUiState {
                         msg.usage = usage;
                         msg.latency = latency;
                         msg.pricing = pricing;
+                        if !matches!(status, MessageStatus::Error(_)) {
+                            msg.error_kind = None;
+                        }
                         msg.status = status;
                         if !msg.status.is_in_progress() {
                             for tc in &msg.tool_calls {
@@ -743,6 +746,7 @@ impl ShaleUiState {
                 conversation_id,
                 message_id,
                 error,
+                error_kind,
                 usage,
             } => {
                 self.announced_reply_ids.remove(&message_id);
@@ -762,6 +766,7 @@ impl ShaleUiState {
                     if let Some(msg) = tree.get_mut(message_id) {
                         let before = estimate_message_tokens(msg);
                         msg.status = MessageStatus::Error(error.clone());
+                        msg.error_kind = error_kind;
                         msg.usage = usage;
                         for tc in &msg.tool_calls {
                             if tc.approval == ToolApprovalState::Pending {
@@ -878,6 +883,7 @@ impl ShaleUiState {
                 if window_id != self.window_id {
                     return effect;
                 }
+                self.expanded_arena_error_details.clear();
                 self.submitted_arena_command.take_if(|sent| {
                     matches!(sent, AppCommand::RunArenaFromConversation { prompt, .. }
                         if *prompt == session.prompt)
@@ -949,6 +955,7 @@ impl ShaleUiState {
                     && self.arena_history.pending_reopen == Some(session.id)
                     && !self.is_arena_streaming()
                 {
+                    self.expanded_arena_error_details.clear();
                     self.reopen_arena_session(*session, context_message_count);
                 }
             }
@@ -968,6 +975,7 @@ impl ShaleUiState {
                     self.arena_slots = self.resolved_arena_targets();
                     self.arena_slots_customized = true;
                     self.arena_session = None;
+                    self.expanded_arena_error_details.clear();
                     self.invalidate_arena_text_cache();
                 }
             }
@@ -1025,6 +1033,7 @@ impl ShaleUiState {
                 cost_usd,
                 pricing,
                 status,
+                error_kind,
             } => {
                 if let Some(session) = &mut self.arena_session
                     && session.id == session_id
@@ -1037,6 +1046,10 @@ impl ShaleUiState {
                     col.cost_usd = cost_usd;
                     col.pricing = pricing;
                     col.status = status;
+                    col.error_kind = if is_error { error_kind } else { None };
+                    if !is_error {
+                        self.expanded_arena_error_details.remove(&column_index);
+                    }
                     if is_error && session.winner == Some(column_index) {
                         session.winner = None;
                     }
@@ -1089,6 +1102,7 @@ impl ShaleUiState {
                     && let Some(slot) = session.columns.get_mut(column_index)
                 {
                     *slot = *column;
+                    self.expanded_arena_error_details.remove(&column_index);
                     if session.winner == Some(column_index) {
                         session.winner = None;
                     }
@@ -1194,7 +1208,7 @@ impl ShaleUiState {
                             .push_str(&delta);
                     }
                     self.quick_ask.is_streaming = true;
-                    self.quick_ask.error = None;
+                    self.quick_ask.clear_error();
                 } else if self.stopped_quick_ask_request(window_id, request_id) {
                     self.quick_ask.response.push_str(&text_delta);
                     if let Some(delta) = reasoning_delta.filter(|d| !d.is_empty()) {
@@ -1259,7 +1273,7 @@ impl ShaleUiState {
                     // An `EndedEarly` notice is drawn from `response_status`, so it stays with the
                     // answer when `error` is cleared or replaced.
                     if let MessageStatus::Error(err) = status {
-                        self.quick_ask.error = Some(err);
+                        self.quick_ask.set_error(Some(err), None);
                     }
                 } else if let Some(entry) = self
                     .quick_ask
@@ -1277,6 +1291,7 @@ impl ShaleUiState {
                     }
                     if let MessageStatus::Error(err) = &status {
                         entry.error = Some(err.clone());
+                        entry.error_kind = None;
                     }
                     entry.response_status = Some(status);
                 }
@@ -1285,13 +1300,14 @@ impl ShaleUiState {
                 window_id,
                 request_id,
                 error,
+                error_kind,
             } => {
                 if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
                     self.announce_error(format!("Quick Ask error: {error}"));
-                    self.quick_ask.error = Some(error);
+                    self.quick_ask.set_error(Some(error), error_kind);
                 } else if let Some(entry) = self
                     .quick_ask
                     .find_stopped_history_entry_mut(window_id, request_id)

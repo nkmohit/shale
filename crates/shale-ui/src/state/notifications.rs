@@ -3,8 +3,8 @@
 use crate::activity::ActivitySource;
 use crate::status::AnnouncedAction;
 use shale_core::{
-    AppCommand, HtmlExportReport, MessageId, Notice, NoticeScope, NotificationLevel, ProviderId,
-    ProviderKind,
+    AppCommand, ConversationId, HtmlExportReport, MessageId, Notice, NoticeScope,
+    NotificationLevel, ProviderId, ProviderKind,
 };
 
 use super::ShaleUiState;
@@ -406,6 +406,14 @@ impl ShaleUiState {
             NoticeScope::Window(window_id) => window_id == self.window_id,
             NoticeScope::Conversation(id) => self.active_conversation_id() == Some(id),
         }
+    }
+
+    /// Whether this window is currently displaying `id` in Chat mode (where inline
+    /// stream-error banners are visible). Returns `false` in Arena, Settings, or standalone
+    /// Quick Ask even when `id` remains the active conversation.
+    #[must_use]
+    pub fn is_conversation_visible(&self, id: ConversationId) -> bool {
+        self.shown_source() == Some(ActivitySource::Conversation(id))
     }
 
     pub(super) fn refresh_models_toast_key_for(&self, title: &str) -> Option<String> {

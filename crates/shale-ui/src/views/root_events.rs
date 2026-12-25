@@ -103,7 +103,9 @@ impl ShaleRootView {
                     self.standalone_save = None;
                     self.standalone_promote_dispatched = false;
                     self.standalone_save_failed = self.state.quick_ask.answered_prompt.is_some();
-                    self.state.quick_ask.error = Some(format!("Could not save this chat: {error}"));
+                    self.state
+                        .quick_ask
+                        .set_error(Some(format!("Could not save this chat: {error}")), None);
                     cx.notify();
                 }
                 _ => {}

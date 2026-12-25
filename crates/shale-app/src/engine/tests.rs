@@ -5903,6 +5903,7 @@ async fn stalled_windows_and_full_queues_hold_up_neither_the_engine_nor_the_exit
         conversation_id,
         message_id,
         error: "rate limited".into(),
+        error_kind: None,
         usage: None,
     };
     state.emit(approval.clone());

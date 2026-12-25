@@ -282,7 +282,7 @@ impl ShaleUiState {
                 })
             });
         if is_outdated {
-            self.quick_ask.error = None;
+            self.quick_ask.clear_error();
         }
     }
 

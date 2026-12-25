@@ -10,10 +10,9 @@ use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
-use shale_core::MessageStatus;
+use shale_core::{AppCommand, MessageStatus, ProviderId};
 
-use shale_core::ProviderId;
-
+use crate::error_presentation::{ErrorAction, ErrorContext, error_presentation};
 use crate::i18n::Translate as _;
 use crate::motion::render_streaming_caret;
 use crate::state::QuickAskPaidAction;
@@ -81,6 +80,8 @@ impl ShaleRootView {
         let has_reasoning = reasoning_text.is_some();
         let reasoning_open = qa.is_reasoning_expanded();
         let error_text = qa.error.clone();
+        let error_kind = qa.error_kind.clone();
+        let error_details_open = qa.error_details_open;
         let ui = UiFontScale::from_app(cx);
         let ended_early = match &qa.response_status {
             Some(MessageStatus::EndedEarly(reason)) => Some(render_ended_early_notice(
@@ -880,11 +881,108 @@ impl ShaleRootView {
                                     )
                                 })
                                 .when_some(error_text, |el, err| {
+                                    let language = self.state.language;
+                                    let pres = error_presentation(ErrorContext {
+                                        raw_error: &err,
+                                        stored_kind: error_kind.as_ref(),
+                                        provider,
+                                        model_label: Some(&model_id),
+                                        allow_compact: false,
+                                        allow_settings: !standalone,
+                                        language,
+                                    });
+                                    let target_provider = pres.target_provider;
+                                    let mut actions_row = h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .items_center();
+                                    for (action_ix, action) in
+                                        pres.actions.iter().copied().enumerate()
+                                    {
+                                        let btn_id = match action {
+                                            ErrorAction::OpenProviderSettings { .. } => {
+                                                "quick-ask-error-settings"
+                                            }
+                                            ErrorAction::SwitchModel => {
+                                                "quick-ask-error-switch-model"
+                                            }
+                                            ErrorAction::Retry => "quick-ask-error-retry",
+                                            ErrorAction::RescanLocalServers => {
+                                                "quick-ask-error-rescan"
+                                            }
+                                            ErrorAction::CompactBranch => continue,
+                                        };
+                                        let mut btn =
+                                            Button::new(btn_id).xsmall().label(action.label(language));
+                                        btn = if action_ix == 0 {
+                                            btn.outline()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn = btn.on_click(cx.listener(
+                                            move |this, _, window, cx| match action {
+                                                ErrorAction::OpenProviderSettings { .. } => {
+                                                    this.open_provider_settings(
+                                                        this.state.quick_ask.provider_id,
+                                                        target_provider,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                ErrorAction::SwitchModel => {
+                                                    this.state.quick_ask.model_picker_open = true;
+                                                    cx.notify();
+                                                }
+                                                ErrorAction::Retry => {
+                                                    this.submit_quick_ask(window, cx);
+                                                }
+                                                ErrorAction::RescanLocalServers => {
+                                                    if !this.state.local_discovery_in_progress {
+                                                        this.state.local_discovery_in_progress =
+                                                            true;
+                                                        this.emit_command(
+                                                            AppCommand::DiscoverLocalRuntimes,
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                }
+                                                ErrorAction::CompactBranch => {}
+                                            },
+                                        ));
+                                        actions_row = actions_row.child(btn);
+                                    }
+                                    let has_actions = !pres.actions.is_empty();
+                                    let has_details = pres.details.is_some();
+                                    if has_details {
+                                        actions_row = actions_row.child(
+                                            Button::new("quick-ask-error-details-toggle")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(if error_details_open {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .label(if error_details_open {
+                                                    language.t("err-details-hide")
+                                                } else {
+                                                    language.t("err-details-show")
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.quick_ask.error_details_open =
+                                                        !this.state.quick_ask.error_details_open;
+                                                    cx.notify();
+                                                })),
+                                        );
+                                    }
                                     el.child(
-                                        h_flex()
+                                        v_flex()
                                             .id("quick-ask-error")
-                                            .a11y_static_text(err.clone())
                                             .test_support()
+                                            .w_full()
+                                            .min_w_0()
                                             .gap(px(8.))
                                             .px(px(10.))
                                             .py(px(8.))
@@ -892,19 +990,55 @@ impl ShaleRootView {
                                             .bg(p.danger.opacity(0.12))
                                             .border_1()
                                             .border_color(p.danger.opacity(0.4))
-                                            .items_center()
                                             .child(
-                                                Icon::new(IconName::TriangleAlert)
-                                                    .small()
-                                                    .text_color(p.danger),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
+                                                h_flex()
+                                                    .w_full()
                                                     .min_w_0()
-                                                    .text_size(px(12.5))
-                                                    .text_color(p.danger_on_tint)
-                                                    .child(err),
+                                                    .gap(px(8.))
+                                                    .items_center()
+                                                    .child(
+                                                        Icon::new(IconName::TriangleAlert)
+                                                            .small()
+                                                            .flex_shrink_0()
+                                                            .text_color(p.danger),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("quick-ask-error-text")
+                                                            .test_support()
+                                                            .a11y_static_text(pres.headline.clone())
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(12.5))
+                                                            .text_color(p.danger_on_tint)
+                                                            .child(pres.headline),
+                                                    ),
+                                            )
+                                            .when(has_actions || has_details, |this| {
+                                                this.child(actions_row)
+                                            })
+                                            .when_some(
+                                                pres.details.filter(|_| error_details_open),
+                                                |this, details| {
+                                                    this.child(
+                                                        div()
+                                                            .id("quick-ask-error-details")
+                                                            .test_support()
+                                                            .a11y_static_text(details.clone())
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .px(px(8.))
+                                                            .py(px(6.))
+                                                            .rounded(px(4.))
+                                                            .bg(p.background.opacity(0.55))
+                                                            .border_1()
+                                                            .border_color(p.danger.opacity(0.22))
+                                                            .font_family(mono.clone())
+                                                            .text_size(px(11.5))
+                                                            .text_color(p.muted_foreground)
+                                                            .child(details),
+                                                    )
+                                                },
                                             ),
                                     )
                                 })

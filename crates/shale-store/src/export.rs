@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize, Serializer};
 use shale_core::{
     Attachment, Conversation, ConversationId, ConversationTree, KnowledgeCitation, Message,
-    MessageStatus, ModelParams, ReplyRating, Role,
+    MessageStatus, ModelParams, ReplyRating, Role, StreamErrorKind,
 };
 
 use crate::error::{StoreError, StoreResult};
@@ -179,7 +179,15 @@ struct JsonExportRef<'a> {
 /// of the user's own SearXNG instance, and only a waiting call needs it.
 pub(crate) fn redact_private_details(message: &Message) -> Cow<'_, Message> {
     let citations = KnowledgeCitation::portable_list(&message.citations);
+    let has_private_error_url = matches!(
+        message.error_kind,
+        Some(StreamErrorKind::Unreachable {
+            base_url: Some(_),
+            ..
+        })
+    );
     if citations == message.citations
+        && !has_private_error_url
         && message
             .attachments
             .iter()
@@ -196,6 +204,9 @@ pub(crate) fn redact_private_details(message: &Message) -> Cow<'_, Message> {
     message.citations = citations;
     for call in &mut message.tool_calls {
         call.destination = None;
+    }
+    if let Some(StreamErrorKind::Unreachable { base_url, .. }) = &mut message.error_kind {
+        *base_url = None;
     }
     Cow::Owned(message)
 }

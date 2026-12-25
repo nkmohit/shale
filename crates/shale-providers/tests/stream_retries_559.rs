@@ -376,7 +376,7 @@ async fn failure_after_any_output_is_never_retried() {
         )
         .await;
         assert!(
-            matches!(out.error(1), ProviderError::Http { status: 529, .. }),
+            matches!(out.error(1), ProviderError::Overloaded { status: None, .. }),
             "{block}: {out:?}"
         );
     }
@@ -429,7 +429,10 @@ async fn failure_while_text_is_held_back_delivers_it_and_is_not_retried() {
 async fn retry_limit_is_shared_by_status_connection_and_stream_failures() {
     let overloaded = run(ProviderKind::Anthropic, vec![sse(ANTHROPIC_OVERLOADED)]).await;
     assert!(
-        matches!(overloaded.error(4), ProviderError::Http { status: 529, .. }),
+        matches!(
+            overloaded.error(4),
+            ProviderError::Overloaded { status: None, .. }
+        ),
         "{overloaded:?}"
     );
 
@@ -713,10 +716,12 @@ async fn long_provider_delay_is_reported_instead_of_retried() {
         let err = out.error(1);
         assert_eq!(err.retry_after_secs(), Some(30), "{err:?}");
         assert!(err.is_transient());
+        let rendered = err.to_string();
         assert!(
-            err.to_string()
-                .starts_with(&format!("HTTP {code} (retry after 30s): ")),
-            "{err}"
+            rendered.starts_with("Anthropic: ")
+                && rendered.contains(&format!("(HTTP {code})"))
+                && rendered.contains("(retry after 30s)"),
+            "{rendered}"
         );
     }
 }

@@ -114,6 +114,7 @@ mod tests {
                 conversation_id,
                 message_id: shale_core::MessageId::new(),
                 error: "429".into(),
+                error_kind: None,
                 usage: None,
             });
             state.notify(NotificationLevel::Info, "D", "");

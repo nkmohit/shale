@@ -10,7 +10,9 @@ use crate::catalog::emits_inline_think;
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, next_synthetic_call_id, parse_tool_arguments,
 };
-use crate::error::{ProviderError, redact, truncate_message};
+use crate::error::{
+    ProviderError, classify_error_payload, extract_error_reason, redact, truncate_message,
+};
 use crate::http::{SseDecoder, retry_info_secs};
 use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
 use crate::traits::{FinishReason, StreamPart, finish_reason_for_turn};
@@ -589,37 +591,42 @@ impl SseDecoder for OpenAiSseDecoder {
             ProviderError::Protocol(format!(
                 "{}: malformed SSE JSON chunk ({})",
                 self.label,
-                redact(&e.to_string(), self.secret.as_ref())
+                truncate_message(&redact(&e.to_string(), self.secret.as_ref()))
             ))
         })?;
 
         if let Some(err_val) = chunk.error {
+            let err_obj = err_val.as_object();
             let msg = match &err_val {
-                Value::String(s) => s.clone(),
+                Value::String(s) => s.as_str(),
                 Value::Object(obj) => obj
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("upstream stream error")
-                    .to_owned(),
-                _ => "upstream stream error".to_owned(),
+                    .unwrap_or("upstream stream error"),
+                _ => "upstream stream error",
             };
-            let status = err_val
-                .get("code")
+            let status = err_obj
+                .and_then(|o| o.get("code"))
                 .and_then(Value::as_u64)
                 .and_then(|c| u16::try_from(c).ok());
-            let clean = truncate_message(&redact(&msg, self.secret.as_ref()));
-            return Err(match status {
-                Some(401 | 403) => ProviderError::Auth {
-                    message: format!("{}: {clean}", self.label),
-                },
-                Some(code) => ProviderError::from_upstream_status(
-                    code,
-                    // Gemini's OpenAI-compatible endpoint also sends `RetryInfo`.
-                    retry_info_secs(&err_val),
-                    format!("{}: {clean}", self.label),
-                ),
-                None => ProviderError::Protocol(format!("{}: {clean}", self.label)),
-            });
+            let err_type = err_obj.and_then(|o| o.get("type")).and_then(Value::as_str);
+            let err_code = err_obj.and_then(|o| o.get("code")).and_then(Value::as_str);
+            let err_status = err_obj
+                .and_then(|o| o.get("status"))
+                .and_then(Value::as_str);
+            let err_reason = extract_error_reason(&err_val);
+            return Err(classify_error_payload(
+                self.label,
+                status,
+                err_type,
+                err_code,
+                err_status,
+                err_reason,
+                msg,
+                // Gemini's OpenAI-compatible endpoint also sends `RetryInfo`.
+                retry_info_secs(&err_val),
+                self.secret.as_ref(),
+            ));
         }
 
         if let Some(usage) = chunk.usage {

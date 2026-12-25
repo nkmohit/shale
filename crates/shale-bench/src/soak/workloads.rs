@@ -448,6 +448,7 @@ pub(super) async fn run_arena_soak_session(
             cost_usd: None,
             pricing: None,
             status,
+            error_kind: None,
         });
         // Read cached Arc<str> snapshots to exercise ArenaTextCache reuse & invalidation.
         let _ = ui_state.arena_column_content_shared(col_idx);

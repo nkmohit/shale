@@ -761,6 +761,7 @@ mod tests {
                 cost_usd: None,
                 pricing: None,
                 status: MessageStatus::Complete,
+                error_kind: None,
             });
         }
         tx.send(CoreEvent::QuickAskCompleted {

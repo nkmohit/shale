@@ -37,8 +37,8 @@ use super::streaming::{ActiveStreamGuard, next_stream_event};
 use super::titles::maybe_spawn_background_auto_title;
 use super::tool_scope::{PendingToolScope, ToolScope};
 use super::turns::{
-    chat_status_for_finish, combine_usage, finalize_cancelled, persist_and_emit_stream_error,
-    record_discarded_usage,
+    chat_status_for_finish, classify_provider_error, combine_usage, finalize_cancelled,
+    persist_and_emit_stream_error, record_discarded_usage,
 };
 use super::unsaved_replies::save_finished_reply;
 use super::web_tools::{
@@ -487,10 +487,15 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     )
                     .await;
                 } else {
+                    let error_kind = Some(shale_core::StreamErrorKind::classify_legacy_message(
+                        &err,
+                        Some(provider_kind),
+                    ));
                     persist_and_emit_stream_error(
                         &state,
                         &mut assistant_msg,
                         err,
+                        error_kind,
                         total_usage,
                         &progress,
                         &suppress_events,
@@ -686,6 +691,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         &state,
                         &mut assistant_msg,
                         format!("Could not prepare image attachments: {err}"),
+                        Some(shale_core::StreamErrorKind::Other),
                         total_usage,
                         &progress,
                         &suppress_events,
@@ -928,6 +934,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         )
                         .await;
                     } else {
+                        let error_kind = Some(classify_provider_error(&err, &resolved_cfg));
                         let mut message = err.to_string();
                         if chat_req.native_web_search && is_native_search_refusal(&err) {
                             message.push_str(NATIVE_SEARCH_REFUSED_HINT);
@@ -937,6 +944,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             &state,
                             &mut assistant_msg,
                             message,
+                            error_kind,
                             total_usage,
                             &progress,
                             &suppress_events,
@@ -1210,10 +1218,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             )
                             .await;
                         } else {
+                            let error_kind = Some(classify_provider_error(&err, &resolved_cfg));
                             persist_and_emit_stream_error(
                                 &state,
                                 &mut assistant_msg,
                                 err.to_string(),
+                                error_kind,
                                 combine_usage(total_usage, round_usage),
                                 &progress,
                                 &suppress_events,
@@ -1311,6 +1321,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     &state,
                     &mut assistant_msg,
                     reason.to_owned(),
+                    Some(shale_core::StreamErrorKind::Other),
                     total_usage,
                     &progress,
                     &suppress_events,

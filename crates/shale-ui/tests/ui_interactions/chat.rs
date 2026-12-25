@@ -3978,6 +3978,7 @@ fn unsaved_reply_is_marked_until_saved_and_failed_turn_shows_its_usage_703_710(
                 message_id,
                 error: "overloaded".into(),
                 usage: Some(usage),
+                error_kind: None,
             };
             v.apply_core_event(failed, window, cx);
             v.apply_core_event(save_state(false), window, cx);

@@ -75,6 +75,7 @@ mod pointer_targets;
 mod preset_lifecycle;
 mod preset_routing;
 mod provider_choice;
+mod provider_error_recovery;
 mod provider_setup;
 mod quick_ask;
 mod quick_ask_models;

@@ -277,6 +277,7 @@ fn arena_column_shows_its_image_and_can_win_without_text(cx: &mut TestAppContext
         cost_usd: Some(0.04),
         pricing: None,
         status: MessageStatus::Complete,
+        error_kind: None,
     });
 
     let (handle, _view, commands) = mount_window(cx, state);

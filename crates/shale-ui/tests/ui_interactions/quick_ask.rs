@@ -453,6 +453,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
                     window_id: v.state().window_id,
                     request_id: 3,
                     error: "upstream 502".into(),
+                    error_kind: None,
                 },
                 window,
                 cx,
@@ -616,6 +617,7 @@ fn quick_ask_in_two_windows_keeps_each_answer_in_its_own_window(cx: &mut TestApp
             window_id: window_a,
             request_id: request_a,
             error: "error for A".into(),
+            error_kind: None,
         },
         CoreEvent::QuickAskCompleted {
             window_id: window_b,
@@ -1965,6 +1967,7 @@ fn standalone_open_in_full_chat_keeps_unfinished_answers_with_their_status(
                             window_id: v.state().window_id,
                             request_id,
                             error: "upstream 502".into(),
+                            error_kind: None,
                         },
                         window,
                         cx,

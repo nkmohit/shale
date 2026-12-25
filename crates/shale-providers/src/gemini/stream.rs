@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use shale_core::provider::{SecretKey, TokenUsage};
 
 use crate::convert::{MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, next_synthetic_call_id};
-use crate::error::{ProviderError, redact, truncate_message};
+use crate::error::{
+    ProviderError, classify_error_payload, extract_error_reason, redact, truncate_message,
+};
 use crate::http::{SseDecoder, retry_info_secs};
 use crate::images::{MAX_GENERATED_IMAGES_PER_TURN, image_from_base64};
 use crate::sse::SseEvent;
@@ -203,33 +205,37 @@ impl SseDecoder for GeminiSseDecoder {
         let chunk: GeminiStreamChunk = serde_json::from_str(data).map_err(|e| {
             ProviderError::Protocol(format!(
                 "Google Gemini: malformed SSE JSON ({})",
-                redact(&e.to_string(), self.secret.as_ref())
+                truncate_message(&redact(&e.to_string(), self.secret.as_ref()))
             ))
         })?;
 
         self.saw_output |= chunk.has_output();
 
         if let Some(err_val) = chunk.error {
-            let msg = err_val
-                .get("message")
+            let err_obj = err_val.as_object();
+            let msg = err_obj
+                .and_then(|o| o.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("Gemini stream error");
-            let code = err_val
-                .get("code")
+            let code = err_obj
+                .and_then(|o| o.get("code"))
                 .and_then(Value::as_u64)
                 .and_then(|c| u16::try_from(c).ok());
-            let clean = truncate_message(&redact(msg, self.secret.as_ref()));
-            return Err(match code {
-                Some(401 | 403) => ProviderError::Auth {
-                    message: format!("Google Gemini: {clean}"),
-                },
-                Some(status) => ProviderError::from_upstream_status(
-                    status,
-                    retry_info_secs(&err_val),
-                    format!("Google Gemini: {clean}"),
-                ),
-                None => ProviderError::Protocol(format!("Google Gemini: {clean}")),
-            });
+            let err_status = err_obj
+                .and_then(|o| o.get("status"))
+                .and_then(Value::as_str);
+            let err_reason = extract_error_reason(&err_val);
+            return Err(classify_error_payload(
+                "Google Gemini",
+                code,
+                None,
+                None,
+                err_status,
+                err_reason,
+                msg,
+                retry_info_secs(&err_val),
+                self.secret.as_ref(),
+            ));
         }
 
         if let Some(usage) = chunk.usage_metadata {

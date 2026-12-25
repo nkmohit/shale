@@ -8,7 +8,8 @@ use shale_core::{
     ConversationId, CoreEvent, GenerationMeter, ImageTokenRule, LOCAL_PRIVATE_PRESET_ID,
     MAX_ARENA_COLUMNS, Message, MessageId, MessageStatus, ModelPricing, NoticeScope,
     NotificationLevel, ProviderConfig, ProviderId, RatedReply, ReplyPricing, RequestLimits,
-    ResponseLatency, TokenUsage, WindowId, clean_imported_messages, estimate_cost_with_images,
+    ResponseLatency, StreamErrorKind, TokenUsage, WindowId, clean_imported_messages,
+    estimate_cost_with_images,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -29,7 +30,7 @@ use super::knowledge::{KnowledgeContext, retrieve_knowledge_context};
 use super::local_runtime::local_prompt_tokens;
 use super::notices::with_notice_scope;
 use super::streaming::next_stream_event;
-use super::turns::{resolve_partial_usage, status_for_finish};
+use super::turns::{classify_provider_error, resolve_partial_usage, status_for_finish};
 use super::*;
 
 pub(super) struct ArenaRun {
@@ -113,6 +114,7 @@ impl Drop for ArenaColumnGuard {
                     input_estimate: None,
                     reply_pricing: None,
                     status: MessageStatus::Error(STREAM_PANIC_ERROR.to_owned()),
+                    error_kind: Some(StreamErrorKind::Other),
                 };
                 finish_arena_column(&state, completion, &mut guard).await;
             });
@@ -683,6 +685,7 @@ pub(super) async fn run_arena_column(
                 input_estimate: None,
                 reply_pricing: None,
                 status: MessageStatus::Cancelled,
+                error_kind: None,
             },
             &mut guard,
         )
@@ -700,10 +703,12 @@ pub(super) async fn run_arena_column(
     {
         Ok(pair) => pair,
         Err(err) => {
-            let status = if cancel.is_cancelled() {
-                MessageStatus::Cancelled
+            let (status, error_kind) = if cancel.is_cancelled() {
+                (MessageStatus::Cancelled, None)
             } else {
-                MessageStatus::Error(err)
+                let kind =
+                    StreamErrorKind::classify_legacy_message(&err, Some(target.provider_kind));
+                (MessageStatus::Error(err), Some(kind))
             };
             finish_arena_column(
                 &state,
@@ -718,6 +723,7 @@ pub(super) async fn run_arena_column(
                     input_estimate: None,
                     reply_pricing: None,
                     status,
+                    error_kind,
                 },
                 &mut guard,
             )
@@ -800,6 +806,8 @@ pub(super) async fn run_arena_column(
     } = match images_ready {
         Ok(images) => images,
         Err(status) => {
+            let error_kind =
+                matches!(status, MessageStatus::Error(_)).then_some(StreamErrorKind::Other);
             finish_arena_column(
                 &state,
                 ArenaColumnCompletion {
@@ -813,6 +821,7 @@ pub(super) async fn run_arena_column(
                     generation: GenerationMeter::default(),
                     input_estimate: None,
                     status,
+                    error_kind,
                 },
                 &mut guard,
             )
@@ -875,6 +884,7 @@ pub(super) async fn run_arena_column(
                     input_estimate: None,
                     reply_pricing: None,
                     status: MessageStatus::Cancelled,
+                    error_kind: None,
                 },
                 &mut guard,
             )
@@ -882,10 +892,11 @@ pub(super) async fn run_arena_column(
             return;
         }
         Err(err) => {
-            let status = if cancel.is_cancelled() {
-                MessageStatus::Cancelled
+            let (status, error_kind) = if cancel.is_cancelled() {
+                (MessageStatus::Cancelled, None)
             } else {
-                MessageStatus::Error(err.to_string())
+                let kind = classify_provider_error(&err, &resolved_cfg);
+                (MessageStatus::Error(err.to_string()), Some(kind))
             };
             finish_arena_column(
                 &state,
@@ -900,6 +911,7 @@ pub(super) async fn run_arena_column(
                     input_estimate: None,
                     reply_pricing: None,
                     status,
+                    error_kind,
                 },
                 &mut guard,
             )
@@ -923,11 +935,11 @@ pub(super) async fn run_arena_column(
     let mut finish_reason = None;
     let mut generation = GenerationMeter::default();
 
-    let status = loop {
+    let (status, error_kind) = loop {
         let item = match next_stream_event(&mut stream, &cancel).await {
             Some(item) => item,
-            None if cancel.is_cancelled() => break MessageStatus::Cancelled,
-            None => break status_for_finish(finish_reason.as_ref()),
+            None if cancel.is_cancelled() => break (MessageStatus::Cancelled, None),
+            None => break (status_for_finish(finish_reason.as_ref()), None),
         };
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
@@ -995,9 +1007,12 @@ pub(super) async fn run_arena_column(
                     column_index,
                 });
             }
-            Err(ProviderError::Cancelled) => break MessageStatus::Cancelled,
-            Err(_) if cancel.is_cancelled() => break MessageStatus::Cancelled,
-            Err(err) => break MessageStatus::Error(err.to_string()),
+            Err(ProviderError::Cancelled) => break (MessageStatus::Cancelled, None),
+            Err(_) if cancel.is_cancelled() => break (MessageStatus::Cancelled, None),
+            Err(err) => {
+                let kind = classify_provider_error(&err, &resolved_cfg);
+                break (MessageStatus::Error(err.to_string()), Some(kind));
+            }
         }
     };
     let early_stop_notice = match &status {
@@ -1052,6 +1067,7 @@ pub(super) async fn run_arena_column(
             input_estimate: Some(input_estimate),
             reply_pricing,
             status,
+            error_kind,
         },
         &mut guard,
     )
@@ -1082,6 +1098,7 @@ struct ArenaColumnCompletion {
     /// Price of the server the column ran on, if that and not the model decides it.
     reply_pricing: Option<ReplyPricing>,
     status: MessageStatus,
+    error_kind: Option<StreamErrorKind>,
 }
 
 /// What [`prepare_arena_images`] changed, for the notices.
@@ -1255,6 +1272,7 @@ async fn finish_arena_column(
                     col.cost_usd = completion.cost_usd;
                     col.pricing = completion.reply_pricing;
                     col.status = completion.status.clone();
+                    col.error_kind = completion.error_kind.clone();
                 }
                 run.remaining_columns = run.remaining_columns.saturating_sub(1);
                 let is_last = run.is_finished();
@@ -1268,6 +1286,7 @@ async fn finish_arena_column(
         cost_usd,
         reply_pricing,
         status,
+        error_kind,
         ..
     } = completion;
     guard.finished = true;
@@ -1333,6 +1352,7 @@ async fn finish_arena_column(
         cost_usd,
         pricing: reply_pricing,
         status,
+        error_kind,
     });
 
     if saved_ok {
@@ -1639,6 +1659,7 @@ mod tests {
             generation: GenerationMeter::default(),
             input_estimate: None,
             status: MessageStatus::Error("connection lost".into()),
+            error_kind: None,
         };
         completion.account_for_partial_output(&column);
         assert_eq!(completion.cost_usd, Some(0.04));
@@ -1725,6 +1746,7 @@ mod tests {
             input_estimate: None,
             reply_pricing: None,
             status,
+            error_kind: None,
         }
     }
 

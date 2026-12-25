@@ -1314,6 +1314,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                     level: NotificationLevel::Warning,
                     title: "OS Keychain Unavailable".to_owned(),
                     message,
+                    only_when_hidden: false,
                 };
                 cx.update(|cx| status_notices.show(notice, cx));
             }
