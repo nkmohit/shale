@@ -320,6 +320,7 @@ fn cli_db_validation_rejects_flags_whitespace_and_directories() {
             quick_ask: false,
             demo_seed: false,
             bench_latency_out: None,
+            open_targets: Vec::new(),
         }))
     );
     let valid_file = dir.path().join("custom.db");
@@ -330,6 +331,7 @@ fn cli_db_validation_rejects_flags_whitespace_and_directories() {
             quick_ask: false,
             demo_seed: false,
             bench_latency_out: None,
+            open_targets: Vec::new(),
         }))
     );
     assert!(validate_db_path_arg("./-dashed.db").is_ok());

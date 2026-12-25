@@ -393,6 +393,7 @@ fn test_engine_state_with_store_config_and_notices(
         // Nothing was bootstrapped here, and a window sync must not start it in between.
         workspace_tasks_started: AtomicBool::new(true),
         sync: super::sync::SyncRuntime::default(),
+        pending_mcp_installs: Mutex::default(),
     });
     (state, event_rx, notice_rx)
 }

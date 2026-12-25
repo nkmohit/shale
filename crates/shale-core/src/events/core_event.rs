@@ -742,6 +742,24 @@ pub enum CoreEvent {
     /// Another (newer) Shale process migrated the database schema while this
     /// instance was running. Writes are refused until restart.
     SchemaChangedUnderneath { found: i64, supported: i64 },
+    /// Safe UI navigation action decoded from a validated `shale://` URL.
+    OpenUrlActionRequested {
+        /// Target window (`None` targets the primary window).
+        window_id: Option<WindowId>,
+        action: crate::open_target::OpenUiAction,
+    },
+    /// Opened local file awaiting explicit user confirmation before any import runs.
+    ImportFileProposed {
+        /// Target window (`None` targets the primary window).
+        window_id: Option<WindowId>,
+        proposal: crate::open_target::ImportFileProposal,
+    },
+    /// Redacted `shale://mcp/install` request awaiting explicit user confirmation.
+    McpInstallProposed {
+        /// Target window (`None` targets the primary window).
+        window_id: Option<WindowId>,
+        proposal: crate::open_target::McpInstallProposal,
+    },
 }
 
 /// What a [`Notice`] is about, which decides the windows that show it.

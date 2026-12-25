@@ -853,6 +853,16 @@ pub enum AppCommand {
     /// Checks cheaply (via `PRAGMA data_version`) whether another process
     /// migrated the database to a newer schema version while Shale was running.
     CheckDatabaseSchema,
+    /// Parses and routes a `shale://` or `file://` URL off the UI thread.
+    ///
+    /// Never auto-sends prompts, auto-imports files, or auto-installs MCP servers.
+    OpenUrl { url: String },
+    /// Validates and sniffs a local file for safe import preview without modifying storage.
+    ImportFile { path: String },
+    /// Confirms a previously proposed `shale://mcp/install` server (always stored disabled).
+    ConfirmMcpInstall { proposal_id: String },
+    /// Dismisses a previously proposed `shale://mcp/install` server and drops any transient secrets.
+    CancelMcpInstall { proposal_id: String },
 }
 
 impl AppCommand {

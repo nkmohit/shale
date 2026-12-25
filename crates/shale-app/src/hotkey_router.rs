@@ -426,6 +426,8 @@ mod tests {
                         event_broadcaster: events.clone().into(),
                         new_window_rx,
                         launch_rx,
+                        open_urls_rx: mpsc::channel(1).1,
+                        initial_open_targets: Vec::new(),
                         primary_opened_rx,
                         restore_first_workspace: false,
                         on_window_command: Arc::new(move |_, cmd| {

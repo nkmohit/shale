@@ -56,6 +56,7 @@ pub use config_import::{
     import_continue_config_json, import_cursor_mcp_json, import_vscode_mcp_json,
     import_zed_settings_json, is_endpoint_keychain_account, is_same_endpoint, is_secret_env_key,
     is_secret_header_name, looks_like_secret_value, own_endpoint_keychain_account,
+    parse_mcp_server_json,
 };
 pub use convert::{
     ALLOWED_IMAGE_MIMES, ImageLimits, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES,

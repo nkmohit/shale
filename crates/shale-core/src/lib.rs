@@ -36,6 +36,7 @@ pub mod mcp_context;
 pub mod mcp_credentials;
 pub mod mention;
 pub mod mermaid;
+pub mod open_target;
 pub mod outside_text;
 pub mod panic;
 pub mod preset;
@@ -175,6 +176,14 @@ pub use mermaid::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutGroup, LayoutNode,
     LayoutPoint, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS,
     MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
+};
+pub use open_target::{
+    ImportFileKind, ImportFileProposal, MAX_MCP_CONFIG_JSON_BYTES, MAX_MCP_NAME_CHARS,
+    MAX_OPEN_FILE_PATH_BYTES, MAX_OPEN_TARGETS_PER_LAUNCH, MAX_OPEN_URL_BYTES,
+    MAX_PREFILL_PROMPT_BYTES, McpInstallProposal, OPEN_FILE_EXTENSIONS, OpenTarget,
+    OpenTargetError, OpenUiAction, SHALE_URL_SCHEME, SettingsSection, ShaleUrlAction,
+    is_url_like_arg, parse_file_url, parse_open_url, parse_shale_url, percent_decode_strict,
+    percent_encode_utf8, validate_cli_file_path, validate_open_file_path,
 };
 pub use outside_text::{
     EXTERNAL_PROMPT_LABEL, OUTSIDE_TEXT_SUMMARY_NOTE, OutsideText, TextOrigin,

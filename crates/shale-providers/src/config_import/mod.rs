@@ -52,7 +52,10 @@ pub use detect::{
     current_target_platform, default_external_config_paths, detect_and_import_external_config,
     external_config_path_from_env, external_config_paths_for_platform,
 };
-pub use editors::{import_claude_desktop_mcp_json, import_cursor_mcp_json, import_vscode_mcp_json};
+pub use editors::{
+    import_claude_desktop_mcp_json, import_cursor_mcp_json, import_vscode_mcp_json,
+    parse_mcp_server_json,
+};
 pub use endpoints::{
     is_endpoint_keychain_account, is_same_endpoint, own_endpoint_keychain_account,
 };

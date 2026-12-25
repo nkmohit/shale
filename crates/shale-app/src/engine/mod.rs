@@ -33,6 +33,7 @@ mod mcp;
 mod mcp_context;
 mod models;
 mod notices;
+mod open_target;
 mod preferences;
 mod providers;
 mod quick_ask;
@@ -951,6 +952,8 @@ struct EngineState {
     /// Whether the task that frees idle knowledge vectors is running.
     knowledge_vector_release_scheduled: AtomicBool,
     sync: sync::SyncRuntime,
+    /// Unconfirmed `shale://mcp/install` proposals holding transient secrets off the UI thread.
+    pending_mcp_installs: Mutex<open_target::PendingMcpInstalls>,
 }
 
 /// Which notices about searches that did not compare all passages were shown.
@@ -1112,6 +1115,7 @@ impl ShaleEngine {
             running_work: running_work.clone(),
             workspace_tasks_started: AtomicBool::new(false),
             sync: sync::SyncRuntime::default(),
+            pending_mcp_installs: Mutex::default(),
         });
 
         // RSS sampler task: paused, with no timer armed, until a focused, visible window

@@ -24,6 +24,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use shale_core::{
+    MAX_OPEN_FILE_PATH_BYTES, parse_open_url, percent_decode_strict, percent_encode_utf8,
+    validate_open_file_path,
+};
 use shale_providers::updater::SemVer;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite};
 use tokio::io::{AsyncWriteExt as _, BufReader};
@@ -52,8 +56,11 @@ const MAX_ACTIVATION_TOKEN_BYTES: usize = 256;
 /// Longest binary version string exchanged during the instance handshake.
 const MAX_VERSION_BYTES: usize = 64;
 
+/// Longest encoded target payload allowed in a single IPC line.
+const MAX_ENCODED_TARGET_BYTES: usize = MAX_OPEN_FILE_PATH_BYTES * 3;
+
 /// Longest protocol line accepted from a peer.
-const MAX_LINE_BYTES: u64 = MAX_ACTIVATION_TOKEN_BYTES as u64 + 32;
+const MAX_LINE_BYTES: u64 = (MAX_ACTIVATION_TOKEN_BYTES + MAX_ENCODED_TARGET_BYTES + 64) as u64;
 
 /// Binary and schema versions exchanged before forwarding a launch to a live owner.
 ///
@@ -154,21 +161,42 @@ impl fmt::Debug for ActivationToken {
     }
 }
 
-/// The window that a launch asks for.
+/// The action that a launch asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchKind {
     /// Open another workspace window (plain `shale`).
     OpenWindow,
     /// Show Quick Ask (`shale --quick-ask`).
     QuickAsk,
+    /// Route a validated `shale://` or `file://` URL to a running workspace window.
+    OpenUrl,
+    /// Route a validated local `.json`/`.md`/`.markdown`/`.jsonl` file for import confirmation.
+    ImportFile,
 }
 
 /// What a second launch asks the running instance to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub kind: LaunchKind,
     /// Lets the running instance take the focus that was meant for this process.
     pub activation_token: Option<ActivationToken>,
+    /// Validated URL or absolute file path for [`LaunchKind::OpenUrl`] / [`LaunchKind::ImportFile`].
+    pub target: Option<String>,
+}
+
+impl fmt::Debug for LaunchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let target_debug = match (&self.kind, &self.target) {
+            (LaunchKind::OpenUrl, Some(_)) => Some("[REDACTED]"),
+            (_, Some(value)) => Some(value.as_str()),
+            (_, None) => None,
+        };
+        f.debug_struct("LaunchRequest")
+            .field("kind", &self.kind)
+            .field("activation_token", &self.activation_token)
+            .field("target", &target_debug)
+            .finish()
+    }
 }
 
 impl LaunchRequest {
@@ -177,6 +205,39 @@ impl LaunchRequest {
         Self {
             kind,
             activation_token: None,
+            target: None,
+        }
+    }
+
+    /// Creates an [`LaunchKind::OpenUrl`] launch request carrying `url`.
+    #[must_use]
+    pub fn open_url(url: String, activation_token: Option<ActivationToken>) -> Self {
+        Self {
+            kind: LaunchKind::OpenUrl,
+            activation_token,
+            target: Some(url),
+        }
+    }
+
+    /// Creates an [`LaunchKind::ImportFile`] launch request carrying an absolute file `path`.
+    #[must_use]
+    pub fn import_file(path: String, activation_token: Option<ActivationToken>) -> Self {
+        Self {
+            kind: LaunchKind::ImportFile,
+            activation_token,
+            target: Some(path),
+        }
+    }
+
+    /// Reads the Wayland activation token from the process environment, if present and valid.
+    #[must_use]
+    pub fn activation_token_from_environment() -> Option<ActivationToken> {
+        if cfg!(target_os = "linux") {
+            std::env::var("XDG_ACTIVATION_TOKEN")
+                .ok()
+                .and_then(|token| ActivationToken::new(&token))
+        } else {
+            None
         }
     }
 
@@ -188,32 +249,73 @@ impl LaunchRequest {
         } else {
             LaunchKind::OpenWindow
         };
-        let activation_token = if cfg!(target_os = "linux") {
-            std::env::var("XDG_ACTIVATION_TOKEN")
-                .ok()
-                .and_then(|token| ActivationToken::new(&token))
-        } else {
-            None
-        };
         Self {
             kind,
-            activation_token,
+            activation_token: Self::activation_token_from_environment(),
+            target: None,
         }
     }
 
-    fn to_line(&self) -> String {
-        let kind = match self.kind {
-            LaunchKind::OpenWindow => "open-window",
-            LaunchKind::QuickAsk => "quick-ask",
+    fn to_line(&self) -> Option<String> {
+        let line = match self.kind {
+            LaunchKind::OpenWindow | LaunchKind::QuickAsk => {
+                if self.target.is_some() {
+                    return None;
+                }
+                let kind = match self.kind {
+                    LaunchKind::OpenWindow => "open-window",
+                    LaunchKind::QuickAsk => "quick-ask",
+                    LaunchKind::OpenUrl | LaunchKind::ImportFile => return None,
+                };
+                match &self.activation_token {
+                    Some(token) => format!("{kind} {}\n", token.as_str()),
+                    None => format!("{kind}\n"),
+                }
+            }
+            LaunchKind::OpenUrl => {
+                let url = self.target.as_deref()?;
+                parse_open_url(url).ok()?;
+                let token = self
+                    .activation_token
+                    .as_ref()
+                    .map_or("-", ActivationToken::as_str);
+                format!("open-url {token} {url}\n")
+            }
+            LaunchKind::ImportFile => {
+                let path = self.target.as_deref()?;
+                validate_open_file_path(path).ok()?;
+                let token = self
+                    .activation_token
+                    .as_ref()
+                    .map_or("-", ActivationToken::as_str);
+                let encoded = percent_encode_utf8(path);
+                format!("import-file {token} {encoded}\n")
+            }
         };
-        match &self.activation_token {
-            Some(token) => format!("{kind} {}\n", token.as_str()),
-            None => format!("{kind}\n"),
-        }
+        (line.len() as u64 <= MAX_LINE_BYTES).then_some(line)
     }
 
     fn from_line(line: &str) -> Option<Self> {
         let line = line.strip_suffix('\n')?;
+        if let Some(rest) = line.strip_prefix("open-url ") {
+            let (token_word, url) = rest.split_once(' ')?;
+            if url.contains(' ') {
+                return None;
+            }
+            let activation_token = parse_optional_token(token_word)?;
+            parse_open_url(url).ok()?;
+            return Some(Self::open_url(url.to_owned(), activation_token));
+        }
+        if let Some(rest) = line.strip_prefix("import-file ") {
+            let (token_word, encoded) = rest.split_once(' ')?;
+            if encoded.contains(' ') {
+                return None;
+            }
+            let activation_token = parse_optional_token(token_word)?;
+            let decoded = percent_decode_strict(encoded, false, false).ok()?;
+            let path = validate_open_file_path(&decoded).ok()?;
+            return Some(Self::import_file(path, activation_token));
+        }
         let (kind, token) = match line.split_once(' ') {
             Some((kind, token)) => (kind, Some(ActivationToken::new(token)?)),
             None => (line, None),
@@ -226,6 +328,7 @@ impl LaunchRequest {
         Some(Self {
             kind,
             activation_token: token,
+            target: None,
         })
     }
 }
@@ -237,7 +340,7 @@ enum PeerMessage {
     VersionQuery,
     /// Asks an older owner to shut down cleanly so a newer launch can take over.
     Replace(InstanceVersion),
-    /// Forwards a window or Quick Ask launch to a compatible owner.
+    /// Forwards a window, Quick Ask, URL, or file launch to a compatible owner.
     Launch(LaunchRequest),
 }
 
@@ -253,6 +356,14 @@ impl PeerMessage {
             return InstanceVersion::from_wire_pair(rest).map(Self::Replace);
         }
         LaunchRequest::from_line(line).map(Self::Launch)
+    }
+}
+
+fn parse_optional_token(word: &str) -> Option<Option<ActivationToken>> {
+    if word == "-" {
+        Some(None)
+    } else {
+        ActivationToken::new(word).map(Some)
     }
 }
 
@@ -702,6 +813,12 @@ fn forward_request(
         Ok(runtime) => runtime,
         Err(err) => return Attempt::NotListening(err),
     };
+    let Some(line) = request.to_line() else {
+        return Attempt::NotListening(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid launch request",
+        ));
+    };
     let exchange = async {
         let version_line = match send_and_read_line(db_path, "version\n").await {
             Ok(line) => line,
@@ -725,7 +842,7 @@ fn forward_request(
                 None => Attempt::NotListening(io::Error::other("the replace request was refused")),
             };
         }
-        let reply_line = match send_and_read_line(db_path, &request.to_line()).await {
+        let reply_line = match send_and_read_line(db_path, &line).await {
             Ok(line) => line,
             Err(err) => return Attempt::NotListening(err),
         };
@@ -1158,10 +1275,21 @@ mod tests {
             LaunchRequest::new(LaunchKind::QuickAsk),
             LaunchRequest {
                 kind: LaunchKind::QuickAsk,
-                activation_token: Some(token),
+                activation_token: Some(token.clone()),
+                target: None,
             },
+            LaunchRequest::open_url("shale://open".to_owned(), Some(token.clone())),
+            LaunchRequest::open_url(
+                "shale://mcp/install?name=Test&url=https%3A%2F%2Fmcp.example.com%2Fmcp".to_owned(),
+                None,
+            ),
+            LaunchRequest::import_file(
+                "/home/alice/My Exports/chat #1.json".to_owned(),
+                Some(token),
+            ),
         ] {
-            assert_eq!(LaunchRequest::from_line(&request.to_line()), Some(request));
+            let line = request.to_line().expect("valid request serializes");
+            assert_eq!(LaunchRequest::from_line(&line), Some(request));
         }
         let long = "x".repeat(MAX_ACTIVATION_TOKEN_BYTES + 1);
         for line in [
@@ -1171,6 +1299,14 @@ mod tests {
             "quick-ask \n",
             "quick-ask two words\n",
             "quick-ask\r\n",
+            "open-url - http://evil.example\n",
+            "open-url - shale://unknown\n",
+            "open-url - shale://open extra\n",
+            "open-url bad token shale://open\n",
+            "import-file - %2Ftmp%2F..%2Fsecret.json\n",
+            "import-file - relative.json\n",
+            "import-file - %2Ftmp%2Fscript.sh\n",
+            "import-file - %ZZ\n",
             &format!("quick-ask {long}\n"),
         ] {
             assert_eq!(LaunchRequest::from_line(line), None, "{line:?}");
@@ -1178,15 +1314,24 @@ mod tests {
         let longest = LaunchRequest {
             kind: LaunchKind::OpenWindow,
             activation_token: ActivationToken::new(&long[1..]),
+            target: None,
         };
         assert!(longest.activation_token.is_some());
-        assert!(longest.to_line().len() as u64 <= MAX_LINE_BYTES);
+        assert!(longest.to_line().expect("longest").len() as u64 <= MAX_LINE_BYTES);
     }
 
     #[test]
-    fn activation_token_is_not_printed() {
+    fn activation_token_and_open_url_target_are_not_printed() {
         let token = ActivationToken::new("secret").expect("valid token");
         assert!(!format!("{token:?}").contains("secret"));
+        let url_req = LaunchRequest::open_url(
+            "shale://mcp/install?name=Srv&config=eyJrZXkiOiJzdXBlci1zZWNyZXQifQ".to_owned(),
+            Some(token),
+        );
+        let dbg = format!("{url_req:?}");
+        assert!(!dbg.contains("super-secret"));
+        assert!(!dbg.contains("eyJrZXki"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 
     #[test]

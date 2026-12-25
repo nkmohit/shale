@@ -198,6 +198,7 @@ fn second_launch_hands_its_request_to_the_owner() {
     let with_token = LaunchRequest {
         kind: LaunchKind::QuickAsk,
         activation_token: ActivationToken::new("compositor-token_TIME42"),
+        target: None,
     };
     owner.expect_forwarded(&db, &with_token);
     assert!(forward_to_running(&db, &QUICK_ASK, TIMEOUT).expect("forward"));
@@ -546,6 +547,7 @@ fn quick_ask_binary_forwards_and_exits() {
         kind: LaunchKind::QuickAsk,
         activation_token: cfg!(target_os = "linux")
             .then(|| ActivationToken::new("from-the-compositor").unwrap()),
+        target: None,
     };
     assert_eq!(owner.shown.try_recv(), Ok(expected));
     assert!(
@@ -574,4 +576,80 @@ fn socket_falls_back_when_the_database_path_cannot_hold_one() {
     }
     let kept = std::fs::read_to_string(dir.path().join("shale.db.sock")).unwrap();
     assert_eq!(kept, "keep me");
+}
+
+#[test]
+fn url_and_file_binary_launches_forward_and_exit_without_opening_db() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("shale.db");
+    let owner = Owner::listen(claim_primary(&db));
+
+    // 1. shale:// URL handoff.
+    let url = "shale://mcp/install?name=Docs&url=https%3A%2F%2Fmcp.example.com%2Fmcp";
+    let mut url_child = Command::new(env!("CARGO_BIN_EXE_shale"))
+        .arg("--db")
+        .arg(&db)
+        .arg(url)
+        .env("SHALE_LOG_DIR", dir.path().join("logs"))
+        .env("XDG_ACTIVATION_TOKEN", "url-token")
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn shale with URL");
+    let status = wait_child_exit(&mut url_child, Duration::from_secs(30));
+    assert!(status.success(), "url child failed: {status}");
+    assert_eq!(
+        owner.shown.try_recv(),
+        Ok(LaunchRequest::open_url(
+            url.to_owned(),
+            cfg!(target_os = "linux").then(|| ActivationToken::new("url-token").unwrap()),
+        ))
+    );
+
+    // 2. Relative document path handoff resolves against the caller's cwd.
+    let export_file = dir.path().join("My Export.json");
+    std::fs::write(&export_file, "[]").expect("write export file");
+    let mut file_child = Command::new(env!("CARGO_BIN_EXE_shale"))
+        .current_dir(dir.path())
+        .arg("--db")
+        .arg(&db)
+        .arg("./My Export.json")
+        .env("SHALE_LOG_DIR", dir.path().join("logs"))
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn shale with file");
+    let status = wait_child_exit(&mut file_child, Duration::from_secs(30));
+    assert!(status.success(), "file child failed: {status}");
+    let expected_dir = if cfg!(target_os = "windows") {
+        dir.path().to_path_buf()
+    } else {
+        dir.path().canonicalize().expect("canonicalize tempdir")
+    };
+    let expected_path = expected_dir
+        .join("My Export.json")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        owner.shown.try_recv(),
+        Ok(LaunchRequest::import_file(expected_path, None))
+    );
+
+    // Neither handoff touched logs or SQLite.
+    assert!(!dir.path().join("logs").exists());
+    assert!(!db.exists());
+}
+
+fn wait_child_exit(child: &mut std::process::Child, timeout: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the second instance kept running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

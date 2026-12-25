@@ -325,6 +325,14 @@ impl ShaleRootView {
             return;
         }
 
+        if !self.state.pending_open_confirm.is_empty() {
+            if key == "escape" {
+                self.cancel_open_confirm(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if self.state.pending_delete.is_some() {
             if key == "escape" {
                 self.cancel_pending_delete(window, cx);

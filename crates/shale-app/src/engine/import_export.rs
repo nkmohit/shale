@@ -686,6 +686,12 @@ pub(super) async fn handle_import_auto(
                     format!("refusing to import symlink path: {}", path.display()),
                 )));
             }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(shale_store::StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to import non-regular file: {}", path.display()),
+                )));
+            }
             Ok(_) => {}
             Err(err) => return Err(shale_store::StoreError::Io(err)),
         }
