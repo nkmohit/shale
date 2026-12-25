@@ -11,14 +11,16 @@ use gpui_kit::{
 use shale_core::{AppCommand, ConversationId, NotificationLevel};
 
 use crate::actions::{
-    ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
-    CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
-    NewChat, NewWindow, NextArtifactVersion, NextDiffHunk, OpenCommandPalette, OpenGlobalSearch,
-    OpenSettings, PasteRaw, PrevArtifactVersion, PrevDiffHunk, RegenerateConversationTitle,
-    SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6,
-    SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt, StopGeneration, ToggleArenaMode,
-    ToggleArtifactPane, ToggleContextBudget, ToggleDictation, ToggleInspector,
-    ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar,
+    ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CopyLastCodeBlock,
+    CopyLastResponse, CycleArtifactViewMode, CyclePaneNext, CyclePanePrev,
+    DeleteActiveConversation, DenyPendingTool, DismissOverlay, EditAndBranch, FocusComposer,
+    FocusSearch, NewChat, NewWindow, NextArtifactVersion, NextDiffHunk, NextSiblingBranch,
+    OpenCommandPalette, OpenGlobalSearch, OpenSettings, PasteRaw, PrevArtifactVersion,
+    PrevDiffHunk, PrevSiblingBranch, RegenerateConversationTitle, RegenerateLastResponse,
+    RenameActiveConversation, SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4,
+    SelectPreset5, SelectPreset6, SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt,
+    StopGeneration, ToggleArenaMode, ToggleArtifactPane, ToggleContextBudget, ToggleDictation,
+    ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar,
     ToggleSystemPromptEditor, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::i18n::Translate as _;
@@ -449,6 +451,9 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &OpenGlobalSearch, window, cx| {
                 this.open_global_search(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                this.focus_composer(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 this.step_ui_font_scale(0.05, cx);
                 let pct = (this.state.ui_font_scale * 100.0).round() as u32;
@@ -496,6 +501,45 @@ impl Render for ShaleRootView {
                     this.start_edit_and_branch(id, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &RegenerateLastResponse, window, cx| {
+                if !this.is_typing_in_input(window, cx) {
+                    this.regenerate_last_response(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyLastResponse, window, cx| {
+                if !this.is_typing_in_input(window, cx) {
+                    this.copy_last_response(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyLastCodeBlock, window, cx| {
+                if !this.is_typing_in_input(window, cx) {
+                    this.copy_last_code_block(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PrevSiblingBranch, window, cx| {
+                if !this.is_typing_in_input(window, cx) {
+                    this.switch_last_sibling_branch(-1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextSiblingBranch, window, cx| {
+                if !this.is_typing_in_input(window, cx) {
+                    this.switch_last_sibling_branch(1, cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &RenameActiveConversation, window, cx| {
+                    if !this.is_typing_in_input(window, cx) {
+                        this.rename_focused_sidebar_or_active_conversation(window, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &DeleteActiveConversation, window, cx| {
+                    if !this.is_typing_in_input(window, cx) {
+                        this.request_delete_active_conversation(window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
                 this.stop_generation(cx);
             }))

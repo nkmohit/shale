@@ -140,7 +140,7 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    fn copy_message_markdown(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
+    pub(crate) fn copy_message_markdown(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
         if let Some(message) = self
             .state
             .active_tree

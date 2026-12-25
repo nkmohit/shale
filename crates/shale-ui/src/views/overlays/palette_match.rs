@@ -5,11 +5,12 @@ use gpui_kit::component::IconName;
 use shale_core::{ProviderId, ProviderKind, ThemeAppearance};
 
 use crate::actions::{
-    ApprovePendingTool, AttachFile, CopyActiveArtifact, CycleArtifactViewMode, CyclePaneNext,
-    CyclePanePrev, DenyPendingTool, EditAndBranch, NextArtifactVersion, NextDiffHunk, PasteRaw,
-    PrevArtifactVersion, PrevDiffHunk, SHORTCUTS, ShortcutSection, StopGeneration,
-    ToggleArtifactPane, ToggleContextBudget, ToggleInspector, needs_explicit_choice,
-    shortcut_label,
+    ApprovePendingTool, AttachFile, CopyActiveArtifact, CopyLastCodeBlock, CopyLastResponse,
+    CycleArtifactViewMode, CyclePaneNext, CyclePanePrev, DeleteActiveConversation, DenyPendingTool,
+    EditAndBranch, FocusComposer, NextArtifactVersion, NextDiffHunk, NextSiblingBranch, PasteRaw,
+    PrevArtifactVersion, PrevDiffHunk, PrevSiblingBranch, RegenerateLastResponse,
+    RenameActiveConversation, SHORTCUTS, ShortcutSection, StopGeneration, ToggleArtifactPane,
+    ToggleContextBudget, ToggleInspector, needs_explicit_choice, shortcut_label,
 };
 use crate::state::{AppMode, SettingsTab, ShaleUiState, relative_time_short};
 use crate::theme::builtin_all_themes;
@@ -265,11 +266,38 @@ impl ShaleRootView {
             || action.is::<AttachFile>()
             || action.is::<CyclePaneNext>()
             || action.is::<CyclePanePrev>()
+            || action.is::<FocusComposer>()
         {
             // These act on the chat composer and thread, which must be there to receive them.
             in_chat
         } else if action.is::<EditAndBranch>() {
             in_chat && self.state.active_message_count() > 0
+        } else if action.is::<RegenerateLastResponse>() {
+            in_chat && !self.state.is_streaming() && self.last_assistant_message_id().is_some()
+        } else if action.is::<CopyLastResponse>() {
+            in_chat && self.last_copyable_assistant_message_id().is_some()
+        } else if action.is::<CopyLastCodeBlock>() {
+            in_chat && self.last_assistant_code_block().is_some()
+        } else if action.is::<PrevSiblingBranch>() {
+            in_chat
+                && self
+                    .state
+                    .last_branched_node()
+                    .is_some_and(|node| node.prev_sibling_id.is_some())
+        } else if action.is::<NextSiblingBranch>() {
+            in_chat
+                && self
+                    .state
+                    .last_branched_node()
+                    .is_some_and(|node| node.next_sibling_id.is_some())
+        } else if action.is::<RenameActiveConversation>() {
+            in_chat
+                && self
+                    .state
+                    .active_conversation_id()
+                    .is_some_and(|id| self.state.conversations.iter().any(|c| c.id == id))
+        } else if action.is::<DeleteActiveConversation>() {
+            in_chat && self.state.active_conversation_id().is_some()
         } else if action.is::<StopGeneration>() {
             self.can_stop_generation()
         } else if action.is::<ToggleInspector>()

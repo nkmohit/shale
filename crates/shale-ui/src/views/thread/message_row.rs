@@ -1172,49 +1172,7 @@ pub(super) fn render_message_row(
                     .tooltip("Regenerate response")
                     .on_click(move |_, window, cx| {
                         view_regen.update(cx, |this, cx| {
-                            if this.refuse_missing_preset(cx) {
-                                return;
-                            }
-                            let use_knowledge = this.state.uses_knowledge();
-                            let Some(target) = this
-                                .state
-                                .active_tree
-                                .as_ref()
-                                .and_then(|t| t.get(msg_id))
-                                .map(|m| this.state.regenerate_target(m))
-                            else {
-                                return;
-                            };
-                            let Some((provider_id, provider, model_id)) = target else {
-                                this.state.notify_no_local_image_model();
-                                cx.notify();
-                                return;
-                            };
-                            let model = ModelSelection {
-                                provider_id,
-                                provider,
-                                model_id: model_id.clone(),
-                            };
-                            let Ok(provider_id) = this.begin_turn(&model, cx) else {
-                                return;
-                            };
-                            let command = AppCommand::Regenerate {
-                                conversation_id: conv_id,
-                                assistant_message_id: msg_id,
-                                provider_id,
-                                provider,
-                                model_id,
-                                params: this.state.model_params.clone(),
-                                use_knowledge,
-                                preset_id: this.state.active_preset_for_command(),
-                            };
-                            this.request_paid_command(
-                                PaidAction::Regenerate,
-                                conv_id,
-                                command,
-                                window,
-                                cx,
-                            );
+                            this.regenerate_message(conv_id, msg_id, window, cx);
                         });
                     }),
             );

@@ -168,7 +168,7 @@ impl ShaleRootView {
     }
 
     /// Scrolls the focused sidebar row into view. A row that is in full view does not move.
-    fn reveal_sidebar_focus(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reveal_sidebar_focus(&mut self, cx: &mut Context<Self>) {
         let row_count = self.state.sidebar_display_rows().len();
         self.sync_sidebar_list_state(row_count);
         if let Some(display_ix) = self.state.sidebar_focus_display_row() {
@@ -183,6 +183,36 @@ impl ShaleRootView {
             }
         }
         cx.notify();
+    }
+
+    /// Renames the currently focused sidebar folder or chat if sidebar rows are active.
+    pub(super) fn try_rename_focused_sidebar_target(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.mode != AppMode::Chat || self.state.sidebar_collapsed {
+            return false;
+        }
+        let sidebar_inline_input_focused =
+            self.rename_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).contains_focused(window, cx))
+                || self.new_folder_input.as_ref().is_some_and(|input| {
+                    input.read(cx).focus_handle(cx).contains_focused(window, cx)
+                });
+        let sidebar_rows_active = !sidebar_inline_input_focused
+            && (self.focus_handle.is_focused(window) || self.sidebar_list_focus.is_focused(window));
+        if !sidebar_rows_active {
+            return false;
+        }
+        let Some(target) = self.state.visible_sidebar_focus() else {
+            return false;
+        };
+        // The list draws only visible rows, and the input has to be drawn to receive keys.
+        self.reveal_sidebar_focus(cx);
+        self.begin_sidebar_rename(target, window, cx);
+        true
     }
 
     /// Handles Left and Right on the focused sidebar row. Returns `false` if there was nothing to
@@ -587,11 +617,7 @@ impl ShaleRootView {
                         cx.stop_propagation();
                     }
                     "f2" if sidebar_rows_active => {
-                        if let Some(target) = self.state.visible_sidebar_focus() {
-                            // The list draws only visible rows, and the input has to be drawn to
-                            // receive keys.
-                            self.reveal_sidebar_focus(cx);
-                            self.begin_sidebar_rename(target, window, cx);
+                        if self.try_rename_focused_sidebar_target(window, cx) {
                             cx.stop_propagation();
                         }
                     }

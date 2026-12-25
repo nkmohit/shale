@@ -76,6 +76,19 @@ pub(crate) fn extract_fenced_code(input: &str, complete: bool) -> Vec<FencedCode
     scanner.blocks
 }
 
+/// Returns the contents of the last non-empty fenced code block in `input`, if any.
+///
+/// `complete` is `false` while more text may arrive or when the reply ended early, so an
+/// unclosed trailing fence is still returned.
+#[must_use]
+pub fn last_fenced_code_block(input: &str, complete: bool) -> Option<String> {
+    extract_fenced_code(input, complete)
+        .into_iter()
+        .rev()
+        .find(|block| !block.content.trim().is_empty())
+        .map(|block| block.content)
+}
+
 #[derive(Clone, Copy)]
 enum Container {
     Blockquote,
@@ -845,5 +858,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn last_fenced_code_block_handles_multiple_tildes_and_nested_fences() {
+        let multi = "Intro\n```rs\nlet a = 1;\n```\nMiddle\n~~~py\nprint(2)\n~~~\n";
+        assert_eq!(
+            super::last_fenced_code_block(multi, true).as_deref(),
+            Some("print(2)")
+        );
+
+        let nested = "````md\n```rust\nfn inside() {}\n```\n````";
+        assert_eq!(
+            super::last_fenced_code_block(nested, true).as_deref(),
+            Some("```rust\nfn inside() {}\n```")
+        );
+    }
+
+    #[test]
+    fn last_fenced_code_block_handles_unclosed_kept_and_blockquoted_fences() {
+        let unclosed = "Text\n```rust\nfn partial() {";
+        assert_eq!(
+            super::last_fenced_code_block(unclosed, false).as_deref(),
+            Some("fn partial() {")
+        );
+        assert_eq!(
+            super::last_fenced_code_block(unclosed, true).as_deref(),
+            Some("fn partial() {")
+        );
+
+        // KeptFence inside a list item ends early at a blank line when `complete = true`.
+        let list_unclosed = "1. Step\n   ```sh\n   echo one\n\nunindented";
+        assert_eq!(
+            super::last_fenced_code_block(list_unclosed, false).as_deref(),
+            Some("   echo one\n\nunindented")
+        );
+        assert_eq!(
+            super::last_fenced_code_block(list_unclosed, true).as_deref(),
+            Some("echo one\n")
+        );
+
+        // Fences inside blockquotes are ignored; earlier top-level fence is returned instead.
+        let quoted = "```js\nconst ok = 1;\n```\n\n> ```js\n> const ignored = 2;\n> ```";
+        assert_eq!(
+            super::last_fenced_code_block(quoted, true).as_deref(),
+            Some("const ok = 1;")
+        );
+        assert_eq!(
+            super::last_fenced_code_block("> ```js\n> const only_quoted = 1;\n> ```", true),
+            None
+        );
+    }
+
+    #[test]
+    fn last_fenced_code_block_skips_empty_and_whitespace_blocks() {
+        let trailing_empty = "```rust\nfn real() {}\n```\n\n```rust\n```\n\n```\n   \n```";
+        assert_eq!(
+            super::last_fenced_code_block(trailing_empty, true).as_deref(),
+            Some("fn real() {}")
+        );
+        assert_eq!(
+            super::last_fenced_code_block("```rust\n```\n```\n\t \n```", true),
+            None
+        );
+        assert_eq!(super::last_fenced_code_block("no code here", true), None);
     }
 }

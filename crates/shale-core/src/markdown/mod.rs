@@ -17,6 +17,7 @@ mod list_text;
 mod rich;
 
 pub(crate) use fenced_code::extract_fenced_code;
+pub use fenced_code::last_fenced_code_block;
 
 pub use blocks::{MarkdownBlock, MarkdownBlockKind, split_frozen_and_tail, split_markdown_blocks};
 pub use display_math::escape_math_fences;
