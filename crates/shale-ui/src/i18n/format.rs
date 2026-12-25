@@ -2,9 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use shale_core::UiLocale;
+use shale_core::format::{NumberFormat, usd_digits_with};
 
 use super::Translate as _;
-use crate::theme::format_usd;
 
 /// Value formatting for a [`UiLocale`].
 ///
@@ -37,6 +37,17 @@ const fn uses_decimal_comma(locale: UiLocale) -> bool {
     }
 }
 
+const fn number_format(locale: UiLocale) -> NumberFormat {
+    if uses_decimal_comma(locale) {
+        NumberFormat {
+            decimal: ',',
+            group: '.',
+        }
+    } else {
+        NumberFormat::EN_US
+    }
+}
+
 impl LocaleFormat for UiLocale {
     fn decimal(self, value: f64, decimals: usize) -> String {
         let plain = format!("{value:.decimals$}");
@@ -48,15 +59,16 @@ impl LocaleFormat for UiLocale {
     }
 
     fn usd(self, amount: f64) -> String {
-        // `format_usd` decides the precision: four decimals below one cent.
-        let plain = format_usd(amount);
-        let digits = plain.trim_start_matches('$');
+        let Some((is_negative, digits)) = usd_digits_with(amount, number_format(self)) else {
+            return "—".to_owned();
+        };
+        let sign = if is_negative { "-" } else { "" };
         match self {
-            Self::En | Self::Ja => plain,
+            Self::En | Self::Ja => format!("{sign}${digits}"),
             // `¥` is the local currency, so a bare `$` would be ambiguous.
-            Self::ZhCn => format!("US${digits}"),
-            Self::Es => format!("{}\u{a0}US$", digits.replace('.', ",")),
-            Self::De => format!("{}\u{a0}$", digits.replace('.', ",")),
+            Self::ZhCn => format!("{sign}US${digits}"),
+            Self::Es => format!("{sign}{digits}\u{a0}US$"),
+            Self::De => format!("{sign}{digits}\u{a0}$"),
         }
     }
 
@@ -89,14 +101,40 @@ mod tests {
 
     #[test]
     fn currency_and_numbers_follow_the_locale() {
-        for (locale, usd, tiny, decimal, percent) in [
-            (UiLocale::En, "$4.82", "$0.0041", "1.55", "82%"),
-            (UiLocale::Ja, "$4.82", "$0.0041", "1.55", "82%"),
-            (UiLocale::ZhCn, "US$4.82", "US$0.0041", "1.55", "82%"),
+        for (locale, usd, tiny, large, neg_large, decimal, percent) in [
+            (
+                UiLocale::En,
+                "$4.82",
+                "$0.0041",
+                "$1,234.50",
+                "-$1,234.50",
+                "1.55",
+                "82%",
+            ),
+            (
+                UiLocale::Ja,
+                "$4.82",
+                "$0.0041",
+                "$1,234.50",
+                "-$1,234.50",
+                "1.55",
+                "82%",
+            ),
+            (
+                UiLocale::ZhCn,
+                "US$4.82",
+                "US$0.0041",
+                "US$1,234.50",
+                "-US$1,234.50",
+                "1.55",
+                "82%",
+            ),
             (
                 UiLocale::Es,
                 "4,82\u{a0}US$",
                 "0,0041\u{a0}US$",
+                "1.234,50\u{a0}US$",
+                "-1.234,50\u{a0}US$",
                 "1,55",
                 "82\u{a0}%",
             ),
@@ -104,12 +142,17 @@ mod tests {
                 UiLocale::De,
                 "4,82\u{a0}$",
                 "0,0041\u{a0}$",
+                "1.234,50\u{a0}$",
+                "-1.234,50\u{a0}$",
                 "1,55",
                 "82\u{a0}%",
             ),
         ] {
             assert_eq!(locale.usd(4.82), usd);
             assert_eq!(locale.usd(0.0041), tiny);
+            assert_eq!(locale.usd(1234.5), large);
+            assert_eq!(locale.usd(-1234.5), neg_large);
+            assert_eq!(locale.usd(f64::NAN), "—");
             assert_eq!(locale.decimal(1.55, 2), decimal);
             assert_eq!(locale.percent(81.6), percent);
         }

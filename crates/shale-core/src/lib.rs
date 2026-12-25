@@ -18,6 +18,7 @@ pub mod error;
 pub mod events;
 pub mod filename;
 pub mod folder_setup;
+pub mod format;
 pub mod hidden_text;
 pub mod html_export;
 pub mod ids;

@@ -568,7 +568,7 @@ impl LibrarySettings {
                 ),
                 (
                     "Monthly budget",
-                    format!("${:.2}", preferences.monthly_budget_usd),
+                    shale_core::format::usd(preferences.monthly_budget_usd),
                 ),
                 (
                     "Budget warning",
