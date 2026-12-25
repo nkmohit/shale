@@ -366,6 +366,7 @@ impl ShaleRootView {
         let next_turn = &self.composer_turn.estimate;
         let tok_est = next_turn.draft_readout_tokens;
         let next_budget = next_turn.budget;
+        let context_window_known = next_turn.context_window_known;
         let makes_image = self.state.draft_makes_image(text_value.as_ref());
         let next_turn_cost = self
             .state
@@ -1246,6 +1247,89 @@ impl ShaleRootView {
                     cx,
                 ))
             };
+        }
+
+        if !makes_image
+            && self.state.pending_over_context_confirm
+            && context_window_known
+            && next_budget.is_over_budget()
+        {
+            let question = format!(
+                "This message is about {} tokens, over {}'s {} limit.",
+                format_number(next_budget.used_tokens as u64),
+                self.state.model_short_name(&composer_model),
+                format_number(next_budget.limit_tokens as u64),
+            );
+            banners = banners.child(
+                h_flex()
+                    .id("composer-over-context-banner")
+                    .test_support()
+                    .role(AccessRole::Group)
+                    .aria_label("Message exceeds context window")
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(p.warning.opacity(0.10))
+                    .border_b_1()
+                    .border_color(p.warning.opacity(0.35))
+                    .items_center()
+                    .justify_between()
+                    // In a narrow column the buttons go below the text.
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("composer-over-context-question")
+                            .test_support()
+                            .a11y_static_text(question.clone())
+                            .flex_1()
+                            .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
+                            .text_size(ui.px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.warning_on_tint)
+                            .child(question),
+                    )
+                    .child(
+                        h_flex()
+                            .ml_auto()
+                            .gap(px(6.))
+                            .items_center()
+                            .max_w_full()
+                            .flex_wrap()
+                            .justify_end()
+                            .when(has_branch_messages, |this| {
+                                this.child(
+                                    Button::new("composer-over-context-compact")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Compact and send")
+                                        .disabled(self.state.compaction_in_progress || is_streaming)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.compact_and_send_over_context(window, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("composer-over-context-send-anyway")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Send anyway")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_over_context_anyway(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-over-context-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.clear_over_context_confirm();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
         }
 
         // One folder at a time, so that every folder gets its own answer.
@@ -2725,19 +2809,32 @@ impl ShaleRootView {
                             keyed_focus_handle("focus-composer-context-gauge", window, cx);
                         let compact_chip_focus =
                             keyed_focus_handle("focus-composer-compact-chip", window, cx);
-                        let gauge_color = match next_budget.status {
-                            shale_core::BudgetStatus::Healthy => p.primary,
-                            shale_core::BudgetStatus::Warning => p.warning,
-                            shale_core::BudgetStatus::Critical => p.danger,
+                        let gauge_color = if !context_window_known {
+                            p.muted_foreground
+                        } else {
+                            match next_budget.status {
+                                shale_core::BudgetStatus::Healthy => p.primary,
+                                shale_core::BudgetStatus::Warning => p.warning,
+                                shale_core::BudgetStatus::Critical => p.danger,
+                            }
                         };
                         let compact_chip_text = match next_budget.status {
                             shale_core::BudgetStatus::Warning => p.warning_on_tint,
                             _ => gauge_color,
                         };
                         let gauge_pct_display = next_budget.utilization_pct.round() as u64;
-                        let gauge_ratio =
-                            (next_budget.utilization_pct / 100.0).clamp(0.0, 1.0) as f32;
-                        let gauge_text = if ultra_compact_toolbar {
+                        let gauge_ratio = if context_window_known {
+                            (next_budget.utilization_pct / 100.0).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        let gauge_text = if !context_window_known {
+                            if ultra_compact_toolbar {
+                                "?".to_owned()
+                            } else {
+                                format!("{} / ?", format_compact_tokens(next_budget.used_tokens))
+                            }
+                        } else if ultra_compact_toolbar {
                             format!("{gauge_pct_display}%")
                         } else {
                             format!(
@@ -2759,6 +2856,11 @@ impl ShaleRootView {
                                 format!(" ({} reserved for the reply)", format_compact_tokens(reserved))
                             }
                         };
+                        let limit_summary = if context_window_known {
+                            format_compact_tokens(next_budget.limit_tokens)
+                        } else {
+                            "unknown context window".to_owned()
+                        };
                         let gauge_tooltip = format!(
                             "System {} + History {} + Attachments {} + Draft {} + Tools {} + Knowledge {} = {} / {}{}{}",
                             format_number(next_budget.breakdown.system_tokens as u64),
@@ -2768,19 +2870,27 @@ impl ShaleRootView {
                             format_number(next_budget.breakdown.tools_tokens as u64),
                             format_number(next_budget.breakdown.retrieval_tokens as u64),
                             format_compact_tokens(next_budget.used_tokens),
-                            format_compact_tokens(next_budget.limit_tokens),
+                            limit_summary,
                             reserve_suffix,
                             cost_suffix,
                         );
-                        let gauge_aria = format!(
-                            "Context window {}% ({} / {} tokens, {})",
-                            gauge_pct_display,
-                            format_number(next_budget.used_tokens as u64),
-                            format_number(next_budget.limit_tokens as u64),
-                            ShaleUiState::budget_status_label(next_budget.status),
-                        );
-                        let show_compact_chip =
-                            next_budget.should_suggest_compaction() && has_branch_messages;
+                        let gauge_aria = if context_window_known {
+                            format!(
+                                "Context window {}% ({} / {} tokens, {})",
+                                gauge_pct_display,
+                                format_number(next_budget.used_tokens as u64),
+                                format_number(next_budget.limit_tokens as u64),
+                                ShaleUiState::budget_status_label(next_budget.status),
+                            )
+                        } else {
+                            format!(
+                                "Context window unknown ({} tokens estimated)",
+                                format_number(next_budget.used_tokens as u64),
+                            )
+                        };
+                        let show_compact_chip = context_window_known
+                            && next_budget.should_suggest_compaction()
+                            && has_branch_messages;
                         let compacting = self.state.compaction_in_progress;
 
                         // Right controls: optional compact chip + live context gauge + draft estimate + Send/Stop
@@ -3083,7 +3193,11 @@ impl ShaleRootView {
                                 .font_family(mono.clone())
                                 .font_features(tabular_mono_features())
                                 .text_color(p.tertiary)
-                                .child(format!("{:.1}%", next_budget.utilization_pct)),
+                                .child(if context_window_known {
+                                    format!("{:.1}%", next_budget.utilization_pct)
+                                } else {
+                                    "—".to_owned()
+                                }),
                         ),
                 )
                 // The rows scroll when the space above the composer is too low for all of them. The
@@ -3120,14 +3234,20 @@ impl ShaleRootView {
                             format!("{} tok", format_number(b.retrieval_tokens as u64)).into(),
                         ))
                         .child(div().h(px(1.)).flex_shrink_0().bg(p.border_subtle))
-                        .child(row(
-                            "Context size",
-                            format!(
-                                "{} tok",
-                                format_number(self.state.active_context_window() as u64)
-                            )
-                            .into(),
-                        ))
+                        .child(row("Context size", {
+                            let window = self.state.active_context_window();
+                            if window > 0 {
+                                format!("{} tok", format_number(window as u64)).into()
+                            } else if context_window_known {
+                                format!(
+                                    "{} tok (max input)",
+                                    format_number(next_budget.limit_tokens as u64)
+                                )
+                                .into()
+                            } else {
+                                "Unknown".into()
+                            }
+                        }))
                         .child(row(
                             "Reserved for the reply",
                             format!(
@@ -3138,8 +3258,15 @@ impl ShaleRootView {
                         ))
                         .child(row(
                             "Remaining headroom",
-                            format!("{} tok", format_number(next_budget.remaining_tokens as u64))
-                                .into(),
+                            if context_window_known {
+                                format!(
+                                    "{} tok",
+                                    format_number(next_budget.remaining_tokens as u64)
+                                )
+                                .into()
+                            } else {
+                                "Unknown".into()
+                            },
                         ))
                         .child(row("Est. next turn cost", next_cost_text.clone())),
                 )

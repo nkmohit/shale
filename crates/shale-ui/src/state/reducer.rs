@@ -352,6 +352,8 @@ impl ShaleUiState {
                     .retain(|(id, _)| *id != conversation_id);
                 self.tool_round_progress
                     .retain(|(id, _), _| *id != conversation_id);
+                self.context_trimmed_counts
+                    .retain(|(id, _), _| *id != conversation_id);
                 self.forget_conversation_activity(conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 if self
@@ -457,6 +459,7 @@ impl ShaleUiState {
                         self.expanded_reasoning.remove(&id);
                         self.unsaved_reply_ids.remove(&id);
                         self.tool_round_progress.remove(&(conversation_id, id));
+                        self.context_trimmed_counts.remove(&(conversation_id, id));
                     }
                     self.message_citation_order
                         .retain(|id| !removed.contains(id));
@@ -648,6 +651,24 @@ impl ShaleUiState {
             } => {
                 self.tool_round_progress
                     .insert((conversation_id, message_id), (round, max_rounds));
+                if self.active_conversation_id() == Some(conversation_id)
+                    && let Some(ix) = self.active_row_index(message_id)
+                {
+                    effect.remeasure_row = Some(ix);
+                }
+            }
+            CoreEvent::StreamContextTrimmed {
+                conversation_id,
+                message_id,
+                dropped_count,
+            } => {
+                if dropped_count > 0 {
+                    self.context_trimmed_counts
+                        .insert((conversation_id, message_id), dropped_count);
+                } else {
+                    self.context_trimmed_counts
+                        .remove(&(conversation_id, message_id));
+                }
                 if self.active_conversation_id() == Some(conversation_id)
                     && let Some(ix) = self.active_row_index(message_id)
                 {
@@ -1740,6 +1761,8 @@ impl ShaleUiState {
                 self.budget_warning_pct = preferences.budget_warning_pct;
                 self.response_header_timeout_secs = preferences.response_header_timeout_secs;
                 self.max_tool_rounds = preferences.max_tool_rounds;
+                self.auto_context_mode = preferences.auto_context_mode;
+                self.auto_compact_threshold_pct = preferences.auto_compact_threshold_pct;
                 self.ollama = preferences.ollama.clone();
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 effect.sync_provider_prices = self.provider_prices != preferences.provider_prices;
@@ -2228,6 +2251,7 @@ impl ShaleUiState {
                     .is_some_and(|t| t.conversation().id == conversation_id)
                 {
                     self.context_budget_popover_open = false;
+                    self.clear_over_context_confirm();
                 }
             }
             CoreEvent::BranchCompactionFailed {

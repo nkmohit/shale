@@ -2326,6 +2326,43 @@ pub(super) fn render_message_row(
         p.background
     };
 
+    let trimmed_divider = if !is_user {
+        view.read(cx)
+            .state
+            .context_trimmed_counts
+            .get(&(conv_id, msg_id))
+            .copied()
+            .filter(|&count| count > 0)
+            .map(|count| {
+                let label = format!(
+                    "{} not sent",
+                    count_label(count as u64, "earlier message", "earlier messages")
+                );
+                h_flex()
+                    .id(SharedString::from(format!("context-trimmed-divider-{ix}")))
+                    .test_support()
+                    .a11y_static_text(label.clone())
+                    .w_full()
+                    .max_w(px(760.))
+                    .mx_auto()
+                    .pb(px(6.))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(div().flex_1().h(px(1.)).bg(p.border_subtle))
+                    .child(
+                        div()
+                            .text_size(ui.px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                    .child(div().flex_1().h(px(1.)).bg(p.border_subtle))
+            })
+    } else {
+        None
+    };
+
     // Full-width rows with a hairline, matching `list_example` (`border_b_1`, `text_sm`).
     div()
         .id(("msg-row", ix))
@@ -2338,6 +2375,7 @@ pub(super) fn render_message_row(
         .border_b_1()
         .border_color(p.border_subtle)
         .bg(row_bg)
+        .when_some(trimmed_divider, |this, divider| this.child(divider))
         .child(inner)
         .context_menu({
             let view = view.downgrade();

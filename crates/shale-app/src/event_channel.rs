@@ -249,7 +249,8 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::BranchCompactionFailed { .. }
         | CoreEvent::OpenUrlActionRequested { .. }
         | CoreEvent::ImportFileProposed { .. }
-        | CoreEvent::McpInstallProposed { .. } => Delivery::Always,
+        | CoreEvent::McpInstallProposed { .. }
+        | CoreEvent::StreamContextTrimmed { .. } => Delivery::Always,
     }
 }
 

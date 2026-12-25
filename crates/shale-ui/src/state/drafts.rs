@@ -188,6 +188,7 @@ impl ShaleUiState {
         self.knowledge_preview_hits.clear();
         self.preview_attachment_id = None;
         self.pending_over_budget_confirm = false;
+        self.clear_over_context_confirm();
         self.pending_text_only_images_confirm = false;
     }
 

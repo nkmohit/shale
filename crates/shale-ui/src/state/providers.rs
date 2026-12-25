@@ -209,14 +209,16 @@ impl ShaleUiState {
     /// sends. The shared list may describe a model of the same name on another server.
     #[must_use]
     pub fn active_context_window(&self) -> usize {
-        self.context_window_of(&self.composer_model())
+        self.known_context_window_of(&self.composer_model())
+            .unwrap_or(0)
     }
 
-    pub(super) fn context_window_of(&self, model: &ModelSelection) -> usize {
+    pub(super) fn known_context_window_of(&self, model: &ModelSelection) -> Option<usize> {
         if model.provider != ProviderKind::Ollama {
             return self
                 .model_info(model.provider, &model.model_id)
-                .map_or(200_000, |m| m.context_window as usize);
+                .map(|m| m.context_window as usize)
+                .filter(|&w| w > 0);
         }
         let listed_window = |models: &[ModelInfo]| {
             models
@@ -236,7 +238,7 @@ impl ShaleUiState {
             .or_else(|| unlisted.requested(host, settings))
             .or_else(|| listed_window(&self.models))
             .unwrap_or_else(|| unlisted.window(host, settings));
-        window as usize
+        (window > 0).then_some(window as usize)
     }
 
     /// Returns `true` when `cfg` is ready for requests (local or has an API key configured).

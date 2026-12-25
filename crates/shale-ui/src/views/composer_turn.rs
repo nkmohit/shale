@@ -28,6 +28,7 @@ impl Default for ComposerTurn {
             draft: SharedString::default(),
             estimate: Arc::new(NextTurnEstimate {
                 budget: ContextWindowBudget::from_counts(0, 0),
+                context_window_known: false,
                 attachment_tokens: Vec::new(),
                 draft_readout_tokens: 0,
             }),

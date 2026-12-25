@@ -280,6 +280,7 @@ impl ShaleRootView {
             || !self.state.pending_url_fetches.is_empty()
             || self.active_prompt_vars.is_some()
             || self.state.pending_over_budget_confirm
+            || self.state.pending_over_context_confirm
             || self.state.pending_text_only_images_confirm
             || self.state.active_pending_paid_command().is_some()
     }

@@ -84,13 +84,14 @@ pub use context_budget::{
     DEFAULT_AUTO_TITLE_MAX_CHARS, DEFAULT_COMPACTION_SUGGEST_PCT, DEFAULT_CRITICAL_THRESHOLD_PCT,
     DEFAULT_WARNING_THRESHOLD_PCT, FALLBACK_CONVERSATION_TITLE, KNOWLEDGE_RESERVE_TOKENS,
     MAX_KNOWLEDGE_CONTEXT_CHARS, RequestContents, SpendEvaluation, SpendGuardrail, SpendScope,
-    SpendStatus, TokenCalibration, build_compaction_prompt, calculate_context_budget,
-    calculate_context_budget_from_history_tokens,
+    SpendStatus, TokenCalibration, TrimmedHistory, build_compaction_prompt,
+    calculate_context_budget, calculate_context_budget_from_history_tokens,
     calculate_context_budget_from_history_tokens_with_thresholds,
     calculate_context_budget_with_thresholds, evaluate_session_and_monthly_spend,
     format_compaction_message_body, generate_auto_title, generate_auto_title_with_max_chars,
     max_input_tokens, plan_branch_compaction, plan_branch_compaction_for_budget,
-    reserved_output_tokens, scale_tokens, truncate_conversation_title,
+    reserved_output_tokens, scale_tokens, trim_history_to_context_window,
+    truncate_conversation_title,
 };
 pub use diff::{
     ArtifactKind, DetectedArtifact, DiffHunk, DiffLine, DiffStats, LineDiff,
@@ -105,19 +106,19 @@ pub use elicitation::{
 };
 pub use error::{CoreError, CoreResult};
 pub use events::{
-    ActivePreset, AppCommand, AppPreferences, ArenaRequest, ArenaTarget, AutoTitleMode,
-    ConversationKnowledgeOverride, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MAX_TOOL_ROUNDS,
+    ActivePreset, AppCommand, AppPreferences, ArenaRequest, ArenaTarget, AutoContextMode,
+    AutoTitleMode, ConversationKnowledgeOverride, ConversationSummary, CoreEvent,
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MAX_TOOL_ROUNDS,
     DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS, DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME,
     DecodedPreferences, DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState,
     GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
     KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary,
     KnowledgeIndexReport, KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit,
-    KnowledgeSkipReason, KnowledgeSkippedFile, MAX_MAX_TOOL_ROUNDS,
-    MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_MAX_TOOL_ROUNDS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    Notice, NoticeScope, NotificationDuration, NotificationLevel, PreferenceChange,
-    SearchIndexStatus, SendMode, StoredData, SyncStatus, TokenMeasurement, ToolRefusal,
-    UpdateCheckStatus, is_safe_knowledge_relative_path,
+    KnowledgeSkipReason, KnowledgeSkippedFile, MAX_AUTO_COMPACT_THRESHOLD_PCT, MAX_MAX_TOOL_ROUNDS,
+    MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_AUTO_COMPACT_THRESHOLD_PCT, MIN_MAX_TOOL_ROUNDS,
+    MIN_RESPONSE_HEADER_TIMEOUT_SECS, Notice, NoticeScope, NotificationDuration, NotificationLevel,
+    PreferenceChange, SearchIndexStatus, SendMode, StoredData, SyncStatus, TokenMeasurement,
+    ToolRefusal, UpdateCheckStatus, is_safe_knowledge_relative_path,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use folder_setup::{

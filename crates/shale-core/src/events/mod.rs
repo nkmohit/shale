@@ -29,11 +29,12 @@ pub use knowledge::{
     is_safe_knowledge_relative_path,
 };
 pub use preferences::{
-    AppPreferences, AutoTitleMode, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MAX_TOOL_ROUNDS,
+    AppPreferences, AutoContextMode, AutoTitleMode, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MAX_TOOL_ROUNDS,
     DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS, DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME,
-    DecodedPreferences, KnowledgeEmbeddingConfig, MAX_MAX_TOOL_ROUNDS,
-    MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_MAX_TOOL_ROUNDS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationDuration, PreferenceChange,
+    DecodedPreferences, KnowledgeEmbeddingConfig, MAX_AUTO_COMPACT_THRESHOLD_PCT,
+    MAX_MAX_TOOL_ROUNDS, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_AUTO_COMPACT_THRESHOLD_PCT,
+    MIN_MAX_TOOL_ROUNDS, MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationDuration, PreferenceChange,
 };
 
 /// Supported conversation export file formats.
