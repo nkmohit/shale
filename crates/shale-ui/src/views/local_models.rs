@@ -358,6 +358,7 @@ fn render_installed(
                         .xsmall()
                         .icon(IconName::Delete)
                         .accessibility_label(format!("Delete model {name}"))
+                        .tooltip(format!("Delete model {name}"))
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 let target = DeleteTarget::LocalModel {

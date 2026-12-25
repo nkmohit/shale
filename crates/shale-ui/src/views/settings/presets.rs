@@ -297,6 +297,7 @@ impl ShaleRootView {
                                 .xsmall()
                                 .icon(IconName::Delete)
                                 .accessibility_label(format!("Delete preset {}", preset.name))
+                                .tooltip(format!("Delete preset {}", preset.name))
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         this.request_delete(

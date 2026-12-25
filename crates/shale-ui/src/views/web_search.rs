@@ -313,7 +313,12 @@ impl ShaleRootView {
                                 .ghost()
                                 .danger()
                                 .small()
-                                .label("Clear key")
+                                .label("Remove API key")
+                                .accessibility_label(format!(
+                                    "Remove API key for {}",
+                                    selected.label()
+                                ))
+                                .tooltip(format!("Remove API key for {}", selected.label()))
                                 .disabled(!has_key)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.request_delete(

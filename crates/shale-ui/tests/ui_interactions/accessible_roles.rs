@@ -159,6 +159,8 @@ struct NativeNode {
     name: String,
     /// The label alone, which is the name of every node that is not static text.
     label: String,
+    /// The accessible description (for `Button`, populated from `.tooltip(...)`).
+    description: String,
     clickable: bool,
 }
 
@@ -182,6 +184,7 @@ fn native_nodes(window: &gpui_kit::Window) -> Vec<NativeNode> {
                     label => label,
                 },
                 label: text(&aria["label"]),
+                description: text(&aria["description"]),
                 clickable: aria["on_action"]
                     .as_array()
                     .is_some_and(|actions| actions.iter().any(|action| action == "Click")),
@@ -916,8 +919,8 @@ fn folder_and_toast_controls_are_named_after_their_item(cx: &mut TestAppContext)
         for name in [
             "Dismiss: Stream error".to_owned(),
             "Dismiss: Sync".to_owned(),
-            "Reindex folder notes".to_owned(),
-            "Remove folder notes".to_owned(),
+            "Reindex notes".to_owned(),
+            "Stop indexing notes".to_owned(),
             "Enable knowledge folder notes".to_owned(),
             format!("Rename folder {folder}"),
             format!("Delete folder {folder}"),
@@ -940,6 +943,462 @@ fn folder_and_toast_controls_are_named_after_their_item(cx: &mut TestAppContext)
         assert!(
             static_text(&nodes, "shale-toast-message").contains(&"HTTP 503".to_owned()),
             "the toast text itself is exposed"
+        );
+    })
+    .unwrap();
+}
+
+/// Finds `.danger()` buttons and `.icon(IconName::Delete)` buttons in `source` that lack a
+/// visible label or tooltip (or, for trash-icon buttons, lack a tooltip or accessible name).
+///
+/// Relies on rustfmt layout (which CI enforces): calls of one builder chain share indentation.
+fn unlabelled_danger_or_delete_controls(source: &str) -> Vec<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let indentation = |line: &str| line.len() - line.trim_start().len();
+    let mut problems = Vec::new();
+    let mut checked_heads = std::collections::HashSet::new();
+
+    for (ix, line) in lines.iter().enumerate() {
+        let call = line.trim_start();
+        let is_danger = call.starts_with(".danger()");
+        let is_delete_icon = call.starts_with(".icon(IconName::Delete)");
+        if !is_danger && !is_delete_icon {
+            continue;
+        }
+        let chain_indentation = indentation(line);
+        let starts_chain = |candidate: &str| {
+            let text = candidate.trim_start();
+            !text.is_empty()
+                && (indentation(candidate) < chain_indentation
+                    || (indentation(candidate) == chain_indentation
+                        && !text.starts_with(['.', ')', '}', ']', '/'])))
+        };
+        let Some(head_ix) = (0..ix).rev().find(|&cand| starts_chain(lines[cand])) else {
+            continue;
+        };
+        if !checked_heads.insert((head_ix, is_danger, is_delete_icon)) {
+            continue;
+        }
+        let head = lines[head_ix].trim();
+        // `PopupMenuItem::new(..)` always carries its visible label as its constructor argument.
+        if head.starts_with("PopupMenuItem::new(") {
+            continue;
+        }
+
+        let calls: Vec<&str> = lines[head_ix + 1..]
+            .iter()
+            .take_while(|candidate| !starts_chain(candidate))
+            .filter(|candidate| indentation(candidate) == chain_indentation)
+            .map(|candidate| candidate.trim_start())
+            .collect();
+        let has = |name: &str| calls.iter().any(|c| c.starts_with(name));
+        let has_label = has(".label(");
+        let has_tooltip = has(".tooltip(");
+        let has_a11y_label = has(".accessibility_label(") || has(".aria_label(");
+
+        if is_danger && !has_label && !has_tooltip {
+            problems.push(format!(
+                "line {}: `{head}` has `.danger()` with no `.label(..)` or `.tooltip(..)`",
+                head_ix + 1
+            ));
+        }
+        if is_delete_icon && !has_tooltip {
+            problems.push(format!(
+                "line {}: `{head}` has `.icon(IconName::Delete)` with no `.tooltip(..)`",
+                head_ix + 1
+            ));
+        }
+        if is_delete_icon && !has_label && !has_a11y_label {
+            problems.push(format!(
+                "line {}: `{head}` has `.icon(IconName::Delete)` with no accessible name",
+                head_ix + 1
+            ));
+        }
+    }
+    problems
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
+fn danger_and_delete_buttons_have_labels_and_tooltips() {
+    let mut problems = Vec::new();
+    let mut scanned = 0usize;
+    let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).expect("read source directory") {
+            let path = entry.expect("read source directory entry").path();
+            if path.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            scanned += 1;
+            let source = std::fs::read_to_string(&path).expect("read source file");
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            problems.extend(
+                unlabelled_danger_or_delete_controls(&source)
+                    .into_iter()
+                    .map(|problem| format!("{file} {problem}")),
+            );
+        }
+    }
+    assert!(scanned > 10, "expected to scan every view, got {scanned}");
+    assert!(
+        problems.is_empty(),
+        "every `.danger()` or trash-icon button must have a label/tooltip and accessible name:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn the_danger_scan_reports_missing_labels_and_tooltips() {
+    let sample = r#"
+        Button::new("bare-danger")
+            .danger()
+            .icon(IconName::Delete)
+            .on_click(|_, _, _| {});
+        Button::new("no-tooltip")
+            .danger()
+            .icon(IconName::Delete)
+            .accessibility_label("Delete thing")
+            .on_click(|_, _, _| {});
+        Button::new("good")
+            .danger()
+            .icon(IconName::Delete)
+            .accessibility_label("Delete thing")
+            .tooltip("Delete thing")
+            .on_click(|_, _, _| {});
+        PopupMenuItem::new("Delete message…")
+            .icon(IconName::Delete)
+            .danger();
+    "#;
+    let problems = unlabelled_danger_or_delete_controls(sample);
+    assert_eq!(problems.len(), 5, "{problems:#?}");
+    assert!(problems[0].contains("bare-danger") && problems[0].contains(".danger()"));
+    assert!(problems[1].contains("bare-danger") && problems[1].contains(".tooltip("));
+    assert!(problems[2].contains("bare-danger") && problems[2].contains("accessible name"));
+    assert!(problems[3].contains("no-tooltip") && problems[3].contains(".danger()"));
+    assert!(problems[4].contains("no-tooltip") && problems[4].contains(".tooltip("));
+}
+
+#[gpui_kit::test]
+fn delete_buttons_name_their_object_in_labels_and_tooltips(cx: &mut TestAppContext) {
+    let assert_node = |window: &gpui_kit::Window, id: &str, label: &str, desc: &str| {
+        let nodes = native_nodes(window);
+        let expected_id = format!("Name({id:?})");
+        let node = nodes
+            .iter()
+            .find(|n| n.element_id == expected_id)
+            .unwrap_or_else(|| panic!("expected node {expected_id:?} in {nodes:#?}"));
+        assert_eq!(node.label, label, "unexpected label for {id}");
+        assert_eq!(node.description, desc, "unexpected description for {id}");
+    };
+
+    // 1. Sidebar, composer attachment, and inspector (idle + active indexing).
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+    let folder_id = state.folders[0].id;
+    let folder_name = state.folders[0].name.clone();
+    let knowledge_id = state.knowledge_folders[0].id.clone();
+    let knowledge_name = state.knowledge_folders[0].name.clone();
+    let att_name = state.composer_attachments[0].name.clone();
+    let open_id = state.active_conversation_id().expect("open chat");
+    let open_title = state
+        .active_tree
+        .as_ref()
+        .expect("open tree")
+        .conversation()
+        .title
+        .clone();
+    if let Some(conv) = state.conversations.iter_mut().find(|c| c.id == open_id) {
+        conv.folder_id = Some(folder_id);
+    }
+    state.bump_sidebar_generation();
+
+    let (handle, view, _) = mount_window_with_size(cx, state, size(px(1440.), px(1200.)));
+    activate_accessibility(cx, handle);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "inspector-knowledge-reindex-0",
+            &format!("Reindex {knowledge_name}"),
+            &format!("Reindex {knowledge_name}"),
+        );
+        assert_node(
+            window,
+            "inspector-knowledge-remove-0",
+            &format!("Stop indexing {knowledge_name}"),
+            &format!("Stop indexing {knowledge_name} (files on disk are kept)"),
+        );
+        assert_node(
+            window,
+            "sidebar-folder-delete-0",
+            &format!("Delete folder {folder_name}"),
+            "",
+        );
+        assert_node(window, "remove-att-0", &format!("Remove {att_name}"), "");
+
+        // Hovering custom icon buttons shows their tooltip element.
+        window.hover("remove-att-0", cx);
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("text-tooltip").is_some());
+
+        window.hover("sidebar-folder-0", cx);
+        window.render_frame(cx);
+        window.hover("sidebar-folder-delete-0", cx);
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("text-tooltip").is_some());
+
+        // Open thread action tray in sidebar.
+        let row = view
+            .read(cx)
+            .state()
+            .visible_sidebar_conversation_ids()
+            .iter()
+            .position(|id| *id == open_id)
+            .expect("open thread row");
+        window.hover(
+            gpui_kit::SharedString::from(format!("sidebar-thread-{row}")),
+            cx,
+        );
+        window.click(
+            gpui_kit::SharedString::from(format!("sidebar-thread-menu-{row}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "thread-action-delete",
+            &format!("Delete chat {open_title}"),
+            &format!("Delete chat {open_title} and its branches"),
+        );
+        assert_node(
+            window,
+            "thread-action-unfile",
+            &format!("Remove from folder {folder_name}"),
+            &format!("Remove from folder {folder_name}"),
+        );
+
+        // Active indexing shows cancel button named after the folder.
+        view.update(cx, |v, _| {
+            v.state.knowledge_index_progress.insert(
+                knowledge_id.clone(),
+                shale_ui::KnowledgeIndexProgress { done: 1, total: 3 },
+            );
+        });
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "inspector-knowledge-cancel-0",
+            &format!("Cancel indexing {knowledge_name}"),
+            &format!("Cancel indexing {knowledge_name}"),
+        );
+    })
+    .unwrap();
+
+    // 2. Settings tabs (MCP, Presets, Prompts, Data, Providers, Web Search) and Local Models.
+    let mut settings_state = demo_showcase_state();
+    let mut groq = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    groq.display_name = "Groq".into();
+    groq.base_url = "https://api.groq.com/openai/v1".into();
+    settings_state.configured_provider_ids.push(groq.id);
+    settings_state.providers.insert(0, groq);
+    let ollama = shale_core::ProviderConfig::for_kind(ProviderKind::Ollama);
+    let ollama_id = ollama.id;
+    settings_state.providers.insert(1, ollama);
+    settings_state.web_search.backend = shale_core::WebSearchBackend::Brave;
+    settings_state
+        .web_search_keys
+        .push(shale_core::WebSearchBackend::Brave);
+    let mcp_name = settings_state.mcp_servers[0].0.name.clone();
+    let mcp_id = settings_state.mcp_servers[0].0.id.clone();
+    settings_state.expanded_mcp_permissions.insert(mcp_id);
+    let preset_name = settings_state.presets[0].name.clone();
+    let prompt_cmd = settings_state.prompt_library.all()[0].command.clone();
+    let data_folder = settings_state.knowledge_folders[0].name.clone();
+    settings_state.mode = AppMode::Settings;
+    settings_state.settings_tab = SettingsTab::Mcp;
+
+    let (settings_handle, settings_view, _) =
+        mount_window_with_size(cx, settings_state, size(px(1440.), px(1400.)));
+    activate_accessibility(cx, settings_handle);
+    cx.update_window(settings_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "settings-mcp-delete-0",
+            &format!("Delete MCP server {mcp_name}"),
+            &format!("Delete MCP server {mcp_name}"),
+        );
+        assert_node(
+            window,
+            "settings-mcp-revoke-all-0",
+            &format!("Revoke all grants of {mcp_name}"),
+            &format!("Revoke all grants of {mcp_name}"),
+        );
+        assert_node(
+            window,
+            "settings-web-search-clear-key-btn",
+            "Remove API key for Brave",
+            "Remove API key for Brave",
+        );
+        window.click("settings-mcp-secret-add-btn", cx);
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "settings-mcp-secret-remove-0",
+            "Remove secret",
+            "Remove secret",
+        );
+        let secret_key_input = settings_view
+            .read(cx)
+            .mcp_secret_key_input(0)
+            .expect("secret key input")
+            .clone();
+        secret_key_input.update(cx, |input, cx| input.set_value("API_TOKEN", window, cx));
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "settings-mcp-secret-remove-0",
+            "Remove secret API_TOKEN",
+            "Remove secret API_TOKEN",
+        );
+
+        window.click("settings-nav-Presets", cx);
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "settings-delete-preset-0",
+            &format!("Delete preset {preset_name}"),
+            &format!("Delete preset {preset_name}"),
+        );
+
+        window.click("settings-nav-Prompts", cx);
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "settings-delete-prompt-0",
+            &format!("Delete prompt {prompt_cmd}"),
+            &format!("Delete prompt {prompt_cmd}"),
+        );
+
+        window.click("settings-nav-Data", cx);
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "settings-knowledge-remove-0",
+            &format!("Stop indexing {data_folder}"),
+            &format!("Stop indexing {data_folder} (files on disk are kept)"),
+        );
+
+        window.click("settings-nav-Providers", cx);
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "provider-delete-key-Groq-0",
+            "Remove API key for Groq",
+            "Remove API key for Groq",
+        );
+        assert_node(
+            window,
+            "provider-delete-config-Groq-0",
+            "Delete provider Groq",
+            "Delete provider Groq",
+        );
+
+        window.click("local-models-toggle-Ollama", cx);
+        settings_view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::LocalModelsListed {
+                    provider_id: ollama_id,
+                    models: vec![shale_core::InstalledLocalModel {
+                        name: "qwen3:8b".into(),
+                        size_bytes: Some(5_200_000_000),
+                        in_use: Some(false),
+                        hosted: false,
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "local-models-delete-Ollama-0",
+            "Delete model qwen3:8b",
+            "Delete model qwen3:8b",
+        );
+    })
+    .unwrap();
+
+    // 3. Arena history delete and confirm buttons.
+    let mut arena_state = demo_showcase_state();
+    arena_state.mode = AppMode::Arena;
+    let mut session = shale_core::ArenaSession::new(
+        "Compare async runtimes",
+        vec![
+            shale_core::ArenaColumn::new(
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                shale_core::ModelParams::default(),
+            ),
+            shale_core::ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                shale_core::ModelParams::default(),
+            ),
+        ],
+    )
+    .expect("valid arena session");
+    session.winner = Some(0);
+    let arena_window_id = arena_state.window_id;
+    let (arena_handle, arena_view, _) = mount_window(cx, arena_state);
+    activate_accessibility(cx, arena_handle);
+    cx.update_window(arena_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("arena-history-toggle", cx);
+        arena_view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaSessionsListed {
+                    window_id: arena_window_id,
+                    sessions: vec![shale_core::ArenaSessionSummary::new(&session, false)],
+                    has_more: false,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "arena-history-delete-0",
+            "Delete Arena run: Compare async runtimes",
+            "Delete Arena run: Compare async runtimes",
+        );
+        window.click("arena-history-delete-0", cx);
+        window.render_frame(cx);
+        assert_node(
+            window,
+            "arena-history-confirm-delete-0",
+            "Delete Arena run: Compare async runtimes",
+            "Delete Arena run: Compare async runtimes",
         );
     })
     .unwrap();

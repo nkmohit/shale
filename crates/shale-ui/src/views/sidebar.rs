@@ -22,7 +22,7 @@ use crate::state::{
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, clamp_ui_font_scale,
-    focus_ring_inset_shadow, tabular_mono_features,
+    focus_ring_inset_shadow, tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::folder_setup::render_folder_row_buttons;
@@ -1074,6 +1074,10 @@ fn render_sidebar_row(
                                             "sidebar-delete-folder-index",
                                             &[("name", folder_name.as_ref().into())],
                                         ))
+                                        .tooltip(text_tooltip(l.t_with(
+                                            "sidebar-delete-folder-index",
+                                            &[("name", folder_name.as_str().into())],
+                                        )))
                                         .track_focus(&delete_focus)
                                         .tab_index(0)
                                         .tab_stop(true)
@@ -1192,6 +1196,7 @@ fn render_sidebar_row(
             } else {
                 Vec::new()
             };
+            let menu_title = (is_menu_open && !is_renaming).then(|| title.clone());
 
             let row_main = if is_renaming {
                 let rename_input = root.rename_input().clone();
@@ -1553,13 +1558,20 @@ fn render_sidebar_row(
                         }),
                 );
 
+                let delete_title = menu_title.as_deref().unwrap_or_default();
                 primary_row = primary_row.child(
                     Button::new("thread-action-delete")
                         .ghost()
                         .danger()
                         .xsmall()
                         .icon(IconName::Delete)
-                        .label(l.t("delete"))
+                        .label(l.t("sidebar-delete-chat"))
+                        .accessibility_label(
+                            l.t_with("sidebar-delete-chat-name", &[("name", delete_title.into())]),
+                        )
+                        .tooltip(
+                            l.t_with("sidebar-delete-chat-tip", &[("name", delete_title.into())]),
+                        )
                         .on_click(move |_, window, cx| {
                             view_delete.update(cx, |this, cx| {
                                 this.request_delete_conversation(conv_id, window, cx);
@@ -1610,13 +1622,27 @@ fn render_sidebar_row(
                             }),
                         );
                     }
-                    if current_folder.is_some() {
+                    if let Some(current_folder_id) = current_folder {
                         let view_unfile = view.clone();
+                        let unfile_name = folders_snapshot
+                            .iter()
+                            .find(|(id, _)| *id == current_folder_id)
+                            .map_or_else(
+                                || l.t("sidebar-unfile"),
+                                |(_, fname)| {
+                                    l.t_with(
+                                        "sidebar-unfile-name",
+                                        &[("name", fname.as_str().into())],
+                                    )
+                                },
+                            );
                         folder_row = folder_row.child(
                             Button::new("thread-action-unfile")
                                 .ghost()
                                 .xsmall()
                                 .label(l.t("sidebar-unfile"))
+                                .accessibility_label(unfile_name.clone())
+                                .tooltip(unfile_name)
                                 .on_click(move |_, window, cx| {
                                     view_unfile.update(cx, |this, cx| {
                                         if let Some(c) = this

@@ -249,6 +249,8 @@ impl ShaleRootView {
                     .danger()
                     .xsmall()
                     .label("Delete")
+                    .accessibility_label(format!("Delete Arena run: {name}"))
+                    .tooltip(format!("Delete Arena run: {name}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.arena_history.confirm_delete = None;
                         this.emit_command(AppCommand::DeleteArenaSession { session_id });
@@ -287,6 +289,7 @@ impl ShaleRootView {
                         .xsmall()
                         .icon(IconName::Delete)
                         .accessibility_label(format!("Delete Arena run: {name}"))
+                        .tooltip(format!("Delete Arena run: {name}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.arena_history.confirm_delete = Some(session_id);
                             cx.notify();

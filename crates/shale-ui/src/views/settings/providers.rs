@@ -619,9 +619,13 @@ impl ShaleRootView {
                                             .ghost()
                                             .danger()
                                             .xsmall()
-                                            .label("Clear key")
+                                            .label("Remove API key")
                                             .accessibility_label(format!(
-                                                "Delete API key for {}",
+                                                "Remove API key for {}",
+                                                cfg.display_name
+                                            ))
+                                            .tooltip(format!(
+                                                "Remove API key for {}",
                                                 cfg.display_name
                                             ))
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -648,8 +652,12 @@ impl ShaleRootView {
                                             .ghost()
                                             .danger()
                                             .xsmall()
-                                            .label("Remove")
+                                            .label("Delete provider")
                                             .accessibility_label(format!(
+                                                "Delete provider {}",
+                                                cfg.display_name
+                                            ))
+                                            .tooltip(format!(
                                                 "Delete provider {}",
                                                 cfg.display_name
                                             ))
