@@ -105,13 +105,14 @@ pub use error::{CoreError, CoreResult};
 pub use events::{
     ActivePreset, AppCommand, AppPreferences, ArenaRequest, ArenaTarget, AutoTitleMode,
     ConversationKnowledgeOverride, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
-    DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME, DecodedPreferences,
-    DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
-    ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexReport,
-    KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit, KnowledgeSkipReason,
-    KnowledgeSkippedFile, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MAX_TOOL_ROUNDS,
+    DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS, DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME,
+    DecodedPreferences, DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState,
+    GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
+    KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary,
+    KnowledgeIndexReport, KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit,
+    KnowledgeSkipReason, KnowledgeSkippedFile, MAX_MAX_TOOL_ROUNDS,
+    MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_MAX_TOOL_ROUNDS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
     Notice, NoticeScope, NotificationDuration, NotificationLevel, PreferenceChange,
     SearchIndexStatus, SendMode, StoredData, SyncStatus, TokenMeasurement, ToolRefusal,
     UpdateCheckStatus,
@@ -1629,6 +1630,27 @@ mod tests {
             };
             prefs.sanitize();
             assert_eq!(prefs.response_header_timeout_secs, expected);
+        }
+    }
+
+    #[test]
+    fn max_tool_rounds_defaults_for_old_preferences_and_clamps() {
+        let old: AppPreferences = serde_json::from_str("{}").expect("deserialize");
+        assert_eq!(old.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS);
+
+        for (raw, expected) in [
+            (0, MIN_MAX_TOOL_ROUNDS),
+            (1, 1),
+            (25, 25),
+            (100, 100),
+            (u32::MAX, MAX_MAX_TOOL_ROUNDS),
+        ] {
+            let mut prefs = AppPreferences {
+                max_tool_rounds: raw,
+                ..AppPreferences::default()
+            };
+            prefs.sanitize();
+            assert_eq!(prefs.max_tool_rounds, expected);
         }
     }
 

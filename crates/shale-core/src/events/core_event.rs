@@ -178,6 +178,13 @@ pub enum CoreEvent {
         message_id: MessageId,
         attachment: Box<Attachment>,
     },
+    /// A streaming assistant reply entered a tool-calling round (`1`-based).
+    ToolRoundProgress {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        round: u32,
+        max_rounds: u32,
+    },
     /// Streaming finished (completed or cancelled) with final metrics.
     StreamFinished {
         conversation_id: ConversationId,

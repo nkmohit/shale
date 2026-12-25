@@ -15,8 +15,8 @@ use gpui_kit::{
     SharedString, Styled as _, StyledText, Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, MessageStatus, ProviderKind, RatedReply, Role, ToolApprovalState, ToolCallId,
-    ToolCallRecord, ToolImage,
+    AppCommand, MessageStatus, ProviderKind, RatedReply, Role, StopReason, ToolApprovalState,
+    ToolCallId, ToolCallRecord, ToolImage,
 };
 
 use crate::fallback::is_missing_key_error;
@@ -450,6 +450,33 @@ pub(super) fn render_message_row(
                             .child(streaming_label),
                     ),
             );
+            if let Some(&(round, max_rounds)) =
+                root.state.tool_round_progress.get(&(conv_id, msg_id))
+            {
+                let round_label = format!("Tool round {round}/{max_rounds}");
+                telemetry = telemetry.child(
+                    div()
+                        .id(SharedString::from(format!("tool-round-badge-{ix}")))
+                        .test_support()
+                        .a11y_static_text(round_label.clone())
+                        .h(ui.px(20.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(p.elevated)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_size(ui.px(11.))
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child(round_label),
+                );
+            }
         } else if is_assistant {
             let mut parts: Vec<String> = Vec::new();
             if let Some(lat) = msg.latency {
@@ -1225,13 +1252,31 @@ pub(super) fn render_message_row(
             // Later messages answered the text as it stands, so only the last
             // reply can be extended in place.
             if is_last && can_continue {
+                let (continue_label, continue_tooltip) = match &msg.status {
+                    MessageStatus::EndedEarly(StopReason::ToolRoundLimit { .. }) => {
+                        let extra = root.state.max_tool_rounds;
+                        let label = if extra == 1 {
+                            "Continue (1 more round)".to_owned()
+                        } else {
+                            format!("Continue ({extra} more rounds)")
+                        };
+                        (
+                            label,
+                            "Grant more tool rounds and continue without re-running completed tools",
+                        )
+                    }
+                    _ => (
+                        "Continue".to_owned(),
+                        "Continue generating from where it stopped",
+                    ),
+                };
                 let view_continue = view.clone();
                 secondary_left = secondary_left.child(
                     Button::new(SharedString::from(format!("msg-continue-{ix}")))
                         .ghost()
                         .xsmall()
-                        .label("Continue")
-                        .tooltip("Continue generating from where it stopped")
+                        .label(continue_label)
+                        .tooltip(continue_tooltip)
                         .on_click(move |_, window, cx| {
                             view_continue.update(cx, |this, cx| {
                                 if this.refuse_missing_preset(cx) {

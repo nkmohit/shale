@@ -3,12 +3,17 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     Styled as _, div, prelude::*, px,
 };
-use shale_core::{AppCommand, AutoTitleMode, NotificationDuration, UpdateCheckStatus};
+use shale_core::{
+    AppCommand, AutoTitleMode, MAX_MAX_TOOL_ROUNDS, MIN_MAX_TOOL_ROUNDS, NotificationDuration,
+    UpdateCheckStatus,
+};
 
 use crate::i18n::Translate as _;
 use crate::state::SendMode;
@@ -547,6 +552,152 @@ impl ShaleRootView {
                                     .child(wait_btn(5, "general-response-wait-5", cx))
                                     .child(wait_btn(10, "general-response-wait-10", cx))
                                     .child(wait_btn(30, "general-response-wait-30", cx))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .flex_wrap()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child(l.t("general-max-tool-rounds")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(l.t_with(
+                                                "general-max-tool-rounds-desc",
+                                                &[
+                                                    ("min", MIN_MAX_TOOL_ROUNDS.to_string().into()),
+                                                    ("max", MAX_MAX_TOOL_ROUNDS.to_string().into()),
+                                                ],
+                                            )),
+                                    ),
+                            )
+                            .child({
+                                let current = self
+                                    .state
+                                    .max_tool_rounds
+                                    .clamp(MIN_MAX_TOOL_ROUNDS, MAX_MAX_TOOL_ROUNDS);
+                                let preset_btn =
+                                    |rounds: u32, id: &'static str, cx: &mut Context<Self>| {
+                                        let btn = Button::new(id)
+                                            .xsmall()
+                                            .label(rounds.to_string());
+                                        let btn = if current == rounds {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        }
+                                        .role(AccessRole::RadioButton)
+                                        .toggled(current == rounds);
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.max_tool_rounds = rounds
+                                                .clamp(MIN_MAX_TOOL_ROUNDS, MAX_MAX_TOOL_ROUNDS);
+                                            this.persist_preferences();
+                                            cx.notify();
+                                        }))
+                                    };
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .flex_wrap()
+                                    .flex_shrink_0()
+                                    .child(
+                                        h_flex()
+                                            .id("general-max-tool-rounds")
+                                            .role(AccessRole::RadioGroup)
+                                            .aria_label(l.t("general-max-tool-rounds"))
+                                            .gap(px(4.))
+                                            .items_center()
+                                            .child(preset_btn(5, "general-max-tool-rounds-5", cx))
+                                            .child(preset_btn(10, "general-max-tool-rounds-10", cx))
+                                            .child(preset_btn(25, "general-max-tool-rounds-25", cx))
+                                            .child(preset_btn(50, "general-max-tool-rounds-50", cx))
+                                            .child(preset_btn(
+                                                100,
+                                                "general-max-tool-rounds-100",
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap(px(4.))
+                                            .items_center()
+                                            .child(
+                                                Button::new("general-max-tool-rounds-dec")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("-")
+                                                    .disabled(current <= MIN_MAX_TOOL_ROUNDS)
+                                                    .accessibility_label(
+                                                        l.t("general-max-tool-rounds-dec"),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.state.max_tool_rounds = this
+                                                            .state
+                                                            .max_tool_rounds
+                                                            .saturating_sub(1)
+                                                            .clamp(
+                                                                MIN_MAX_TOOL_ROUNDS,
+                                                                MAX_MAX_TOOL_ROUNDS,
+                                                            );
+                                                        this.persist_preferences();
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("general-max-tool-rounds-val")
+                                                    .test_support()
+                                                    .a11y_static_text(l.t_with(
+                                                        "general-max-tool-rounds-value",
+                                                        &[("count", current.to_string().into())],
+                                                    ))
+                                                    .w(px(36.))
+                                                    .text_center()
+                                                    .text_size(px(11.5))
+                                                    .font_family(mono.clone())
+                                                    .font_features(tabular_mono_features())
+                                                    .text_color(p.foreground)
+                                                    .child(current.to_string()),
+                                            )
+                                            .child(
+                                                Button::new("general-max-tool-rounds-inc")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("+")
+                                                    .disabled(current >= MAX_MAX_TOOL_ROUNDS)
+                                                    .accessibility_label(
+                                                        l.t("general-max-tool-rounds-inc"),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.state.max_tool_rounds = this
+                                                            .state
+                                                            .max_tool_rounds
+                                                            .saturating_add(1)
+                                                            .clamp(
+                                                                MIN_MAX_TOOL_ROUNDS,
+                                                                MAX_MAX_TOOL_ROUNDS,
+                                                            );
+                                                        this.persist_preferences();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
                             }),
                     )
                     .child(

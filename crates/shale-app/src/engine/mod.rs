@@ -191,7 +191,7 @@ const KNOWLEDGE_VECTOR_IDLE_TIME: Duration = Duration::from_mins(10);
 const KNOWLEDGE_VECTOR_RELEASE_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Default maximum number of consecutive MCP tool-calling rounds per turn.
-pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = shale_core::DEFAULT_MAX_TOOL_ROUNDS as usize;
 
 /// Default interval for process RSS sampling while a focused window shows it.
 pub const DEFAULT_RSS_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -993,6 +993,7 @@ impl ShaleEngine {
         let rss_bytes = Arc::new(AtomicU64::new(0));
         let (rss_control, rss_control_rx, rss_update_tx) = rss_telemetry_channel(0);
         let rss_poll_interval = config.rss_poll_interval;
+        let initial_max_tool_rounds = config.max_tool_rounds;
         let active_arena_count = Arc::new(AtomicUsize::new(0));
         let active_background_task_count = Arc::new(AtomicUsize::new(0));
         let running_work = RunningWork::default();
@@ -1069,7 +1070,15 @@ impl ShaleEngine {
             saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
             pending_always_allow_revocations: Mutex::new(HashMap::new()),
             image_sizes: Mutex::new(HashMap::new()),
-            preferences: Mutex::new(AppPreferences::default()),
+            preferences: Mutex::new(AppPreferences {
+                max_tool_rounds: u32::try_from(initial_max_tool_rounds)
+                    .unwrap_or(u32::MAX)
+                    .clamp(
+                        shale_core::MIN_MAX_TOOL_ROUNDS,
+                        shale_core::MAX_MAX_TOOL_ROUNDS,
+                    ),
+                ..AppPreferences::default()
+            }),
             preferences_loaded: AtomicBool::new(false),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             pending_message_deletions: Mutex::new(HashSet::new()),

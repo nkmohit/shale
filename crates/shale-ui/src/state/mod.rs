@@ -523,6 +523,10 @@ pub struct ShaleUiState {
     pub budget_warning_pct: f64,
     /// Seconds a chat request may wait for response headers before it fails.
     pub response_header_timeout_secs: u32,
+    /// Maximum number of consecutive tool-calling rounds per turn (`1..=100`).
+    pub max_tool_rounds: u32,
+    /// Latest `(round, max_rounds)` reported for active tool-calling replies.
+    pub tool_round_progress: HashMap<(ConversationId, MessageId), (u32, u32)>,
     /// Context size and residency choices for each Ollama provider card.
     pub ollama: BTreeMap<ProviderId, OllamaSettings>,
     pub confirm_over_budget_send: bool,
@@ -825,6 +829,8 @@ impl Default for ShaleUiState {
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
             response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            max_tool_rounds: shale_core::DEFAULT_MAX_TOOL_ROUNDS,
+            tool_round_progress: HashMap::new(),
             ollama: BTreeMap::new(),
             confirm_over_budget_send: false,
             provider_prices: Vec::new(),

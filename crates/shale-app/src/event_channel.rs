@@ -60,6 +60,7 @@ enum EventKey {
     LocalRuntimes,
     HotkeyStatus,
     SecretStoreStatus,
+    ToolRound(ConversationId, MessageId),
 }
 
 /// How an event may be treated while it waits. See the [module documentation](self).
@@ -82,6 +83,11 @@ fn delivery(event: &CoreEvent) -> Delivery {
             message_id,
             ..
         } => Delivery::Text(EventKey::ChatText(*conversation_id, *message_id)),
+        CoreEvent::ToolRoundProgress {
+            conversation_id,
+            message_id,
+            ..
+        } => Delivery::Snapshot(EventKey::ToolRound(*conversation_id, *message_id)),
         CoreEvent::ArenaDelta {
             session_id,
             column_index,

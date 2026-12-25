@@ -47,9 +47,18 @@ async fn read_preferences_or_report(state: &Arc<EngineState>) -> Option<DecodedP
     let store = Arc::clone(&state.store);
     let error = match tokio::task::spawn_blocking(move || read_preferences(&store)).await {
         Ok(Ok(decoded)) => {
-            return Some(decoded.unwrap_or_else(|| DecodedPreferences {
-                preferences: AppPreferences::for_new_profile(),
-                unreadable_fields: Vec::new(),
+            return Some(decoded.unwrap_or_else(|| {
+                let mut preferences = AppPreferences::for_new_profile();
+                preferences.max_tool_rounds = u32::try_from(state.config.max_tool_rounds)
+                    .unwrap_or(u32::MAX)
+                    .clamp(
+                        shale_core::MIN_MAX_TOOL_ROUNDS,
+                        shale_core::MAX_MAX_TOOL_ROUNDS,
+                    );
+                DecodedPreferences {
+                    preferences,
+                    unreadable_fields: Vec::new(),
+                }
             }));
         }
         Ok(Err(err)) => err.to_string(),

@@ -674,6 +674,14 @@ impl EngineState {
         ))
     }
 
+    /// Maximum number of consecutive tool-calling rounds per turn, from preferences.
+    pub(super) fn max_tool_rounds(&self) -> usize {
+        self.current_preferences().max_tool_rounds.clamp(
+            shale_core::MIN_MAX_TOOL_ROUNDS,
+            shale_core::MAX_MAX_TOOL_ROUNDS,
+        ) as usize
+    }
+
     /// Replaces the cached preferences after `saved` was written, except for the web
     /// search settings, which take their latest value from the cache.
     ///
