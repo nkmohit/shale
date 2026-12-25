@@ -944,3 +944,51 @@ fn switching_conversations_prunes_per_conversation_caches_and_disclosure_state()
         "switching conversations must drop old branch_map_cache nodes immediately"
     );
 }
+
+#[test]
+fn tool_approval_requested_stays_pending_when_always_allow_tools_contains_key() {
+    let mut state = ShaleUiState::default();
+    let conv = Conversation::new("Stale allowlist");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let msg = Message::assistant(
+        conv_id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Waiting for tool approval",
+        MessageStatus::Complete,
+    );
+    let msg_id = msg.id;
+    tree.insert_message(msg).expect("insert assistant message");
+    state.active_tree = Some(tree);
+    state.always_allow_tools.insert("s::t".into());
+
+    let drifted = ToolCallRecord::pending("s", "t", json!({"text": "hello", "path": "/tmp/x"}));
+    let drifted_id = drifted.id;
+    let mut suspended = ToolCallRecord::pending("s", "t", json!({"text": "hi"}));
+    suspended.grant_suspended_by = vec![shale_core::TextOrigin::WebPage];
+    let suspended_id = suspended.id;
+
+    state.apply_core_event(CoreEvent::ToolApprovalRequested {
+        conversation_id: conv_id,
+        message_id: msg_id,
+        tool_call: drifted,
+    });
+    state.apply_core_event(CoreEvent::ToolApprovalRequested {
+        conversation_id: conv_id,
+        message_id: msg_id,
+        tool_call: suspended,
+    });
+
+    assert_eq!(
+        state.first_pending_tool_call(),
+        Some((conv_id, msg_id, drifted_id))
+    );
+    assert!(state.always_allow_tools.contains("s::t"));
+    let tool_calls = &state.active_messages()[0].tool_calls;
+    for id in [drifted_id, suspended_id] {
+        let call = tool_calls.iter().find(|c| c.id == id).expect("tool call");
+        assert_eq!(call.approval, shale_core::ToolApprovalState::Pending);
+    }
+}
