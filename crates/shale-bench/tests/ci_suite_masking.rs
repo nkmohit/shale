@@ -256,6 +256,18 @@ fn ci_workflow_enforces_pr_and_headline_budget_gates() {
         !pr_job.contains("--release") && pr_job.contains("shared-key: test-ubuntu-latest"),
         "pr-budget-gates must stay fast: no optimized build and no build cache of its own"
     );
+    let perf_ci_cmd = xvfb_command(perf_job);
+    for flag in [
+        "--messages",
+        "--ui-scroll-steps",
+        "--ui-token-samples",
+        "--ui-keystroke-samples",
+    ] {
+        assert!(
+            !has_token(&perf_ci_cmd, flag),
+            "perf-and-size-gates must keep full default sample counts (found {flag} in {perf_ci_cmd})"
+        );
+    }
     let perf_step = |text: &str| {
         perf_job
             .split("      - name: ")

@@ -329,8 +329,8 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](../crates/shale-be
 
 | Metric | Scope | Budget |
 | --- | --- | --- |
-| Cold start to first frame | Desktop hardware / CI (`--app-gates`) | `< 150 ms` `p50` hardware (`< 2000 ms` Xvfb/Lavapipe CI ceiling) |
-| Idle memory footprint (full process tree) | Desktop hardware / CI (`--app-gates`) | `< 50 MiB` RSS `p50` hardware (`< 250 MiB` Xvfb/Lavapipe CI ceiling) |
+| Cold start to first frame | Desktop hardware / CI (`--app-gates`) | `< 150 ms` `p50` hardware (`< 500 ms` Xvfb/Lavapipe CI ceiling) |
+| Idle memory footprint (full process tree) | Desktop hardware / CI (`--app-gates`) | `< 50 MiB` RSS `p50` hardware (`< 220 MiB` Xvfb/Lavapipe CI ceiling) |
 | Idle CPU (background) | Desktop hardware / CI (`--app-gates`) | `< 1.0%` (~0% hardware; `p50 < 2.0%` & `p95 < 5.0%` CI) |
 | 10,000-message timeline scroll | Desktop hardware & Headless GPUI CI | `120 FPS` (`p50 < 8.3 ms`, `p95 < 12.0 ms` hardware; `p50 < 12.0 ms`, `p95 < 25.0 ms` release headless CI proxy) |
 | Token arrival to pixels (CI: stream delta apply + CPU paint proxy) | Desktop hardware & Headless GPUI CI | `< 1 frame` (`p95 < 8.3 ms` hardware; `p50 < 8.3 ms`, `p95 < 16.6 ms` release headless CI proxy, enforced for a new reply; 20 KB and 50 KB replies are reported only) |

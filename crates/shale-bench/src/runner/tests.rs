@@ -755,3 +755,34 @@ fn format_ci_markdown_distinguishes_software_rasterizer_app_gates_from_hardware_
     assert!(cpu_row.contains("**PASS** (software rasterizer CI) against CI budget"));
     assert!(cpu_row.contains("desktop target `< 1.0%`: not yet measured on hardware GPU"));
 }
+
+#[test]
+fn default_ui_sample_counts_are_at_least_200() {
+    let config = CiRunConfig::default();
+    assert!(config.ui_scroll_steps >= 200);
+    assert!(config.ui_token_samples >= 200);
+    assert!(config.ui_keystroke_samples >= 200);
+}
+
+#[test]
+fn format_ci_markdown_omits_p95_for_buckets_without_a_p95_limit() {
+    let mut report = sample_report(
+        sample_hardware("Ubuntu 24.04", "Lavapipe Software Vulkan; X11 (:99)"),
+        Vec::new(),
+    );
+    report.latency_buckets = vec![
+        crate::budgets::LatencyBucket::new("gate8a", "wheel scroll", &[2.0; 200], 12.0, Some(25.0)),
+        crate::budgets::LatencyBucket::new("gate8a", "cold jumps", &[15.0; 22], 25.0, None),
+    ];
+    let md = format_ci_markdown(&report);
+    let scroll_row = md
+        .lines()
+        .find(|line| line.contains(" | wheel scroll | "))
+        .expect("wheel scroll bucket row present");
+    assert!(scroll_row.contains("| 2.000 ms | 2.000 ms | 2.000 ms |"));
+    let jumps_row = md
+        .lines()
+        .find(|line| line.contains(" | cold jumps | "))
+        .expect("cold jumps bucket row present");
+    assert!(jumps_row.contains("| 15.000 ms | — | 15.000 ms |"));
+}

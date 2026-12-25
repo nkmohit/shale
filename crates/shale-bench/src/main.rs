@@ -303,13 +303,16 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
             .iter()
             .filter(|bucket| bucket.gate_id == g.gate_id)
         {
+            let p95 = match bucket.p95_limit_ms {
+                Some(_) => format!("{:.3} ms", bucket.stats.p95),
+                None => "—".to_owned(),
+            };
             println!(
-                "            - [{}] {:<32} n={:<5} p50={:.3} ms | p95={:.3} ms | max={:.3} ms",
+                "            - [{}] {:<32} n={:<5} p50={:.3} ms | p95={p95} | max={:.3} ms",
                 bucket.status_label(),
                 bucket.name,
                 bucket.stats.count,
                 bucket.stats.p50,
-                bucket.stats.p95,
                 bucket.stats.max
             );
         }
