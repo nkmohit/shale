@@ -6,6 +6,8 @@ use shale_core::{Attachment, McpRequestId, McpServerStatus, McpToolAnnotations, 
 
 use crate::distinct_names::distinct_names;
 
+use crate::theme::count_label;
+
 use super::ShaleUiState;
 use super::drafts::text_below_draft;
 
@@ -32,16 +34,15 @@ impl ComposerMcpStatus {
     /// Tooltip and screen reader name: the state, then what pressing the button does.
     #[must_use]
     pub fn label(self, tool_count: usize) -> String {
-        let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
         match self {
             Self::On { servers } => format!(
                 "MCP is on: {} from {}. Press to turn off.",
-                count(tool_count, "tool"),
-                count(servers, "server")
+                count_label(tool_count as u64, "tool", "tools"),
+                count_label(servers as u64, "server", "servers")
             ),
             Self::Paused { servers } => format!(
                 "MCP is off. Press to turn on {} that this button turned off.",
-                count(servers, "server")
+                count_label(servers as u64, "server", "servers")
             ),
             Self::NoneEnabled => {
                 "MCP is off: no server is enabled. Press to open the list of servers.".into()

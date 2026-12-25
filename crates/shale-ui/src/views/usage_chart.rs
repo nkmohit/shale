@@ -15,7 +15,7 @@ use gpui_kit::{
 use shale_core::usage_by_day::{ChartStep, CostKnowledge, UsageBucket, UsageChart, UsageTotals};
 use shale_core::{AppCommand, CostPeriod};
 
-use crate::theme::{ShalePalette, format_cost, format_count, format_number, tabular_mono_features};
+use crate::theme::{ShalePalette, count_label, format_cost, format_number, tabular_mono_features};
 use crate::views::ShaleRootView;
 
 /// One bar, with its texts made once per frame because the chart reads them several times.
@@ -58,7 +58,7 @@ fn spoken_cost(totals: &UsageTotals) -> String {
             "at least {}, with unknown cost for {} of {}",
             crate::theme::format_usd(totals.cost_usd),
             format_number(totals.unpriced_requests),
-            format_count(totals.request_count, "request"),
+            count_label(totals.request_count, "request", "requests"),
         ),
     }
 }
@@ -109,8 +109,8 @@ fn bucket_sentence(step: ChartStep, bucket: &UsageBucket) -> String {
         "{}: {}, {}, {}. {}.",
         bucket.full_label(step),
         spoken_cost(&bucket.totals),
-        format_count(bucket.totals.request_count, "request"),
-        format_count(bucket.totals.usage.total_tokens(), "token"),
+        count_label(bucket.totals.request_count, "request", "requests"),
+        count_label(bucket.totals.usage.total_tokens(), "token", "tokens"),
         providers.join("; "),
     )
 }
@@ -130,7 +130,7 @@ fn unknown_cost_note(unpriced: u64, has_bars: bool) -> String {
     };
     format!(
         "{} {verb} no known price and {be} missing from the amounts.{marks}",
-        format_count(unpriced, "request")
+        count_label(unpriced, "request", "requests")
     )
 }
 
@@ -382,8 +382,8 @@ fn render_table(
                         .collect();
                     let details = format!(
                         "{}, {} · {}",
-                        format_count(bucket.totals.request_count, "request"),
-                        format_count(bucket.totals.usage.total_tokens(), "token"),
+                        count_label(bucket.totals.request_count, "request", "requests"),
+                        count_label(bucket.totals.usage.total_tokens(), "token", "tokens"),
                         providers.join(", ")
                     );
                     let id = if bucket.later_than_today {

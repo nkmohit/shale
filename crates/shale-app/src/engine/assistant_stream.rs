@@ -885,15 +885,20 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 let mcp_tools = chat_req.tools.iter().filter(|t| !is_web_tool(t)).count();
                 let (title, tools) = match (mcp_tools, sent_web_tools) {
                     (0, _) => ("Web Search Unavailable", "web search was".to_owned()),
-                    (1, false) => ("MCP Tools Not Sent", "1 MCP tool was".to_owned()),
-                    (count, false) => ("MCP Tools Not Sent", format!("{count} MCP tools were")),
-                    (1, true) => (
+                    (count, false) => (
                         "MCP Tools Not Sent",
-                        "1 MCP tool and web search were".to_owned(),
+                        format!(
+                            "{} {}",
+                            shale_ui::theme::count_label(count as u64, "MCP tool", "MCP tools"),
+                            if count == 1 { "was" } else { "were" },
+                        ),
                     ),
                     (count, true) => (
                         "MCP Tools Not Sent",
-                        format!("{count} MCP tools and web search were"),
+                        format!(
+                            "{} and web search were",
+                            shale_ui::theme::count_label(count as u64, "MCP tool", "MCP tools"),
+                        ),
                     ),
                 };
                 state.notify(

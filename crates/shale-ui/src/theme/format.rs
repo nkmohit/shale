@@ -18,11 +18,12 @@ pub fn format_known_usd(cost: f64, unknown_costs: u64) -> String {
     }
 }
 
-/// Formats a count with its noun, such as `1 request` or `1,500 tokens`.
+/// Formats a count with its singular or plural noun and thousands separators
+/// (e.g. `0 files`, `1 file`, `1,000 files`).
 #[must_use]
-pub(crate) fn format_count(n: u64, noun: &str) -> String {
-    let plural = if n == 1 { "" } else { "s" };
-    format!("{} {noun}{plural}", format_number(n))
+pub fn count_label(n: u64, singular: &str, plural: &str) -> String {
+    let noun = if n == 1 { singular } else { plural };
+    format!("{} {noun}", format_number(n))
 }
 
 /// Formats USD currency concisely (`$4.82`, `$1,234.50`, `$0.0041`, `$0.00`).

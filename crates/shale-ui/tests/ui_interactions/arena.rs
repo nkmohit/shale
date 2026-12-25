@@ -2080,7 +2080,7 @@ fn arena_columns_render_math_and_mermaid_cards_when_complete_and_in_diff_baselin
                 .unwrap_or_default()
                 .to_owned();
             assert!(
-                mermaid_label.contains("2 nodes · 1 edges"),
+                mermaid_label.contains("2 nodes · 1 edge"),
                 "expected rendered Mermaid stats label, got {mermaid_label:?}"
             );
 

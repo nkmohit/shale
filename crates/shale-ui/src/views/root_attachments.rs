@@ -316,7 +316,10 @@ impl ShaleRootView {
                 let size_bytes = text.len() as u64;
                 self.state.attach_to_composer(Attachment {
                     id: AttachmentId::new(),
-                    name: format!("Pasted snippet ({line_count} lines)"),
+                    name: format!(
+                        "Pasted snippet ({})",
+                        crate::theme::count_label(line_count as u64, "line", "lines"),
+                    ),
                     mime_type: "text/plain".into(),
                     kind: AttachmentKind::TextSnippet,
                     size_bytes,

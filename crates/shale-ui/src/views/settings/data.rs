@@ -16,7 +16,7 @@ use gpui_kit::{
 use shale_core::{AppCommand, ExportFormat};
 
 use crate::state::{DeleteTarget, sanitized_export_filename};
-use crate::theme::{ShalePalette, format_number, tabular_mono_features, text_tooltip};
+use crate::theme::{ShalePalette, count_label, format_number, tabular_mono_features, text_tooltip};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
@@ -771,7 +771,9 @@ impl ShaleRootView {
                         .font_family(mono.clone())
                         .text_color(p.success_on_tint)
                         .child(format!(
-                            "{app}: imported {mcp_n} MCP servers & {prov_n} providers"
+                            "{app}: imported {} & {}",
+                            count_label(mcp_n as u64, "MCP server", "MCP servers"),
+                            count_label(prov_n as u64, "provider", "providers"),
                         )),
                 )
             });

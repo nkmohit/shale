@@ -89,11 +89,11 @@ pub(super) async fn handle_list_arena_sessions(
             });
             drop(active_runs);
             if unreadable > 0 {
-                let runs = if unreadable == 1 {
-                    "1 past Arena run".to_owned()
-                } else {
-                    format!("{unreadable} past Arena runs")
-                };
+                let runs = shale_ui::theme::count_label(
+                    unreadable as u64,
+                    "past Arena run",
+                    "past Arena runs",
+                );
                 state.notify(
                     NotificationLevel::Warning,
                     "Arena History",

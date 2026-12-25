@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::selection::ChatSelection;
+use crate::theme::count_label;
 use shale_core::vision::vision_support_by_name;
 use shale_core::{ModelInfo, ProviderChoiceError, ProviderId, ProviderKind};
 
@@ -83,13 +84,14 @@ impl ShaleUiState {
         if count == 0 {
             return None;
         }
-        let tools = if count == 1 { "tool is" } else { "tools are" };
+        let tools = count_label(count as u64, "MCP tool", "MCP tools");
+        let verb = if count == 1 { "is" } else { "are" };
         if !self.model_params.tools_enabled {
-            return Some(format!("Tools are off; {count} MCP {tools} not sent"));
+            return Some(format!("Tools are off; {tools} {verb} not sent"));
         }
         self.active_model_lacks_tools().then(|| {
             format!(
-                "This model can't use tools; {count} MCP {tools} not sent. \
+                "This model can't use tools; {tools} {verb} not sent. \
                  If you updated the model, refresh the provider's models in Settings."
             )
         })
@@ -509,11 +511,7 @@ impl ShaleUiState {
 /// (`"1 model"` vs `"0 models"`, `"2 models"`).
 #[must_use]
 pub fn format_model_count(count: usize) -> String {
-    if count == 1 {
-        "1 model".to_owned()
-    } else {
-        format!("{count} models")
-    }
+    count_label(count as u64, "model", "models")
 }
 
 /// Shortens long model identifiers into compact pill labels.

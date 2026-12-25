@@ -11,7 +11,7 @@ use shale_core::{
 
 use crate::distinct_names::distinct_names;
 
-use crate::theme::{format_bytes, format_number};
+use crate::theme::{count_label, format_bytes, format_number};
 
 use super::ShaleUiState;
 use super::message_text::relative_time_short;
@@ -142,18 +142,18 @@ impl KnowledgeFolder {
     #[must_use]
     pub fn skipped_files_summary(&self) -> Option<String> {
         let report = self.index_report.as_ref()?;
-        let files = |count: usize| {
-            let noun = if count == 1 { "file" } else { "files" };
-            (format_number(count as u64), noun)
-        };
         let mut parts = Vec::new();
         if report.failed_count > 0 {
-            let (count, noun) = files(report.failed_count);
-            parts.push(format!("{count} {noun} could not be indexed"));
+            let count = count_label(report.failed_count as u64, "file", "files");
+            parts.push(format!("{count} could not be indexed"));
         }
         if report.online_only_count > 0 {
-            let (count, noun) = files(report.online_only_count);
-            parts.push(format!("{count} online-only {noun} skipped"));
+            let count = count_label(
+                report.online_only_count as u64,
+                "online-only file",
+                "online-only files",
+            );
+            parts.push(format!("{count} skipped"));
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
@@ -169,9 +169,9 @@ impl KnowledgeFolder {
             ""
         };
         Some(format!(
-            "Indexed {} of {at_least}{} files (limit reached). To index the rest, exclude files with a .shaleignore file or add smaller subfolders instead.",
+            "Indexed {} of {at_least}{} (limit reached). To index the rest, exclude files with a .shaleignore file or add smaller subfolders instead.",
             format_number(self.indexed_files as u64),
-            format_number(report.eligible_files as u64),
+            count_label(report.eligible_files as u64, "file", "files"),
         ))
     }
 }
@@ -201,11 +201,18 @@ impl KnowledgeFolder {
     /// embeddings are configured.
     #[must_use]
     pub fn stats_label(&self) -> String {
-        let mut label = format!("{} files", self.indexed_files);
+        let mut label = count_label(self.indexed_files as u64, "file", "files");
         if self.chunk_count > 0 {
-            label.push_str(&format!(" · {} chunks", self.chunk_count));
+            label.push_str(&format!(
+                " · {}",
+                count_label(self.chunk_count as u64, "chunk", "chunks")
+            ));
             if let Some(semantic) = self.semantic_chunk_count {
-                label.push_str(&format!(" · {semantic}/{} semantic", self.chunk_count));
+                label.push_str(&format!(
+                    " · {}/{} semantic",
+                    format_number(semantic as u64),
+                    format_number(self.chunk_count as u64)
+                ));
             }
         }
         label

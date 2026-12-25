@@ -1111,11 +1111,7 @@ fn notify_unreadable_pdfs(state: &EngineState, pdfs_unreadable: usize) {
     if pdfs_unreadable == 0 {
         return;
     }
-    let subject = if pdfs_unreadable == 1 {
-        "1 PDF".to_owned()
-    } else {
-        format!("{pdfs_unreadable} PDFs")
-    };
+    let subject = shale_ui::theme::count_label(pdfs_unreadable as u64, "PDF", "PDFs");
     state.notify(
         NotificationLevel::Warning,
         "Some PDF Text Not Indexed",

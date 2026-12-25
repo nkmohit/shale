@@ -25,7 +25,7 @@ use crate::fallback::is_missing_key_error;
 use crate::motion::render_streaming_caret;
 use crate::state::{MIN_ARENA_COLUMNS, ModelPickerTarget, compute_arena_badges, short_model_label};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, UiFontScale, format_number, format_usd,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, count_label, format_number, format_usd,
     platform_shortcut, provider_dot, tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -605,8 +605,11 @@ impl ShaleRootView {
                     }
                     if let Some(u) = col.usage {
                         push_sep(&mut telemetry_text);
-                        let _ =
-                            write!(telemetry_text, "{} tokens", format_number(u.total_tokens()));
+                        let _ = write!(
+                            telemetry_text,
+                            "{}",
+                            count_label(u.total_tokens(), "token", "tokens")
+                        );
                     }
                     if let Some(cost) = col.cost_usd {
                         push_sep(&mut telemetry_text);
@@ -1121,9 +1124,11 @@ impl ShaleRootView {
                                                                 .text_size(px(10.5))
                                                                 .font_family(mono.clone())
                                                                 .text_color(p.muted_foreground)
-                                                                .child(format!(
-                                                                    "{} lines",
+                                                                .child(count_label(
                                                                     col.content.lines().count()
+                                                                        as u64,
+                                                                    "line",
+                                                                    "lines",
                                                                 )),
                                                         ),
                                                 )
@@ -1781,8 +1786,9 @@ impl ShaleRootView {
                     .test_support()
                     .role(AccessRole::Group)
                     .aria_label(format!(
-                        "Continuing {} with {} messages of context",
-                        point.title, point.message_count
+                        "Continuing {} with {} of context",
+                        point.title,
+                        count_label(point.message_count as u64, "message", "messages"),
                     ))
                     .px(px(12.))
                     .py(px(5.))
@@ -1800,14 +1806,9 @@ impl ShaleRootView {
                             .text_size(px(11.5))
                             .text_color(p.muted_foreground)
                             .child(format!(
-                                "Continuing \u{201c}{}\u{201d} \u{b7} {} {} of context",
+                                "Continuing \u{201c}{}\u{201d} \u{b7} {} of context",
                                 point.title,
-                                point.message_count,
-                                if point.message_count == 1 {
-                                    "message"
-                                } else {
-                                    "messages"
-                                }
+                                count_label(point.message_count as u64, "message", "messages"),
                             )),
                     )
                     .child(

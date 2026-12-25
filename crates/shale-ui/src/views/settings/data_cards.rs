@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use shale_core::AppCommand;
 
-use crate::theme::ShalePalette;
+use crate::theme::{ShalePalette, count_label, format_number};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
@@ -251,17 +251,19 @@ fn import_warning_row(index: usize, warning: &str) -> AnyElement {
 
 pub(super) fn import_summary_text(summary: &shale_core::ImportSummary) -> String {
     let mut text = format!(
-        "Imported {} chats ({} messages) from {}",
-        summary.conversations_imported, summary.messages_imported, summary.format
+        "Imported {} ({}) from {}",
+        count_label(summary.conversations_imported, "chat", "chats"),
+        count_label(summary.messages_imported, "message", "messages"),
+        summary.format
     );
     if summary.messages_merged > 0 {
         text.push_str(&format!(
-            ", merged {} new messages into existing chats",
-            summary.messages_merged
+            ", merged {} into existing chats",
+            count_label(summary.messages_merged, "new message", "new messages"),
         ));
     }
     if summary.skipped > 0 {
-        text.push_str(&format!(", skipped {}", summary.skipped));
+        text.push_str(&format!(", skipped {}", format_number(summary.skipped)));
     }
     text
 }

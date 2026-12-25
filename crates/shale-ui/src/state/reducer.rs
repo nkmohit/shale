@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::activity::{ActivityEvent, ActivitySource};
 use crate::fallback::StandIn;
 use crate::status::AnnouncedAction;
+use crate::theme::count_label;
 use chrono::Utc;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
@@ -911,7 +912,10 @@ impl ShaleUiState {
                 }
                 self.announce_start(
                     AnnouncedAction::Arena(session.id),
-                    format!("Arena started: {} models responding", session.columns.len()),
+                    format!(
+                        "Arena started: {} responding",
+                        count_label(session.columns.len() as u64, "model", "models")
+                    ),
                 );
                 self.arena_session = Some(*session);
                 self.arena_param_editor = None;

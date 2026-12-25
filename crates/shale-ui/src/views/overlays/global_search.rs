@@ -15,7 +15,8 @@ use shale_core::{AppCommand, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit, Searc
 
 use crate::state::{AppMode, relative_time_short, search_hit_has_code};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, kbd_chip, popover_shadow, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, count_label, kbd_chip, popover_shadow,
+    tabular_mono_features,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::approval_keys::ApprovalKeyGuard;
@@ -583,7 +584,11 @@ impl ShaleRootView {
             }
         }
 
-        let hits_count_label: SharedString = format!("{} hits · {elapsed_ms}ms", hits.len()).into();
+        let hits_count_label: SharedString = format!(
+            "{} · {elapsed_ms}ms",
+            count_label(hits.len() as u64, "hit", "hits"),
+        )
+        .into();
 
         div()
             .id("shale-global-search")

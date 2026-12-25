@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use shale_core::diff::{DiffLine, LineDiff, compute_line_diff};
 
-use crate::theme::{ShalePalette, tabular_mono_features};
+use crate::theme::{ShalePalette, count_label, tabular_mono_features};
 use crate::views::a11y::AccessRole;
 
 /// Cached Myers diff result and its precomputed side-by-side aligned row count.
@@ -280,7 +280,8 @@ pub(super) fn render_arena_myers_diff(
         .role(AccessRole::Group)
         .test_support()
         .aria_label(format!(
-            "Myers diff vs {baseline_label}: +{added} -{removed} ({aligned_row_count} aligned rows)"
+            "Myers diff vs {baseline_label}: +{added} -{removed} ({})",
+            count_label(aligned_row_count as u64, "aligned row", "aligned rows"),
         ))
         .w_full()
         .min_w_0()

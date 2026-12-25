@@ -65,27 +65,39 @@ impl DamagedDatabaseError {
 /// Says how much of the chat history could not be read, or `None` if nothing is
 /// missing.
 fn describe_missing_history(report: &SalvageReport) -> Option<String> {
-    let describe = |missing: MissingRows, singular: &str, total: Option<u64>| {
+    let describe = |missing: MissingRows, singular: &str, plural: &str, total: Option<u64>| {
         let known = missing.known;
-        let plural = if known == 1 { "" } else { "s" };
         match (known, missing.maybe_more, total) {
             (0, false, _) => None,
-            (0, true, _) => Some(format!("an unknown number of {singular}s")),
-            (_, true, _) => Some(format!("at least {known} {singular}{plural}")),
-            (_, false, Some(total)) => Some(format!("{known} of {total} {singular}s")),
-            (_, false, None) => Some(format!("{known} {singular}{plural}")),
+            (0, true, _) => Some(format!("an unknown number of {plural}")),
+            (_, true, _) => Some(format!(
+                "at least {}",
+                shale_ui::theme::count_label(known, singular, plural)
+            )),
+            (_, false, Some(total)) => Some(format!(
+                "{} of {}",
+                shale_ui::theme::format_number(known),
+                shale_ui::theme::count_label(total, singular, plural)
+            )),
+            (_, false, None) => Some(shale_ui::theme::count_label(known, singular, plural)),
         }
     };
     let messages = describe(
         report.missing_messages,
         "message",
+        "messages",
         Some(
             report
                 .messages
                 .saturating_add(report.missing_messages.known),
         ),
     );
-    let conversations = describe(report.missing_conversations, "conversation title", None);
+    let conversations = describe(
+        report.missing_conversations,
+        "conversation title",
+        "conversation titles",
+        None,
+    );
     let missing: Vec<String> = messages.into_iter().chain(conversations).collect();
     if missing.is_empty() {
         return None;
@@ -116,10 +128,10 @@ impl fmt::Display for DamagedDatabaseError {
         if let Some(report) = self.readable_part() {
             return write!(
                 f,
-                "the database at `{path}` is damaged ({}). Shale can recover {} conversations and {} messages, but not everything. {} Nothing was moved or changed. If you continue, Shale starts with the recovered chats and keeps the damaged file in the same folder as `{path}.corrupt.<time>`. Otherwise restore a backup with `--restore-db <backup>`, or launch with `--db <other-path>`",
+                "the database at `{path}` is damaged ({}). Shale can recover {} and {}, but not everything. {} Nothing was moved or changed. If you continue, Shale starts with the recovered chats and keeps the damaged file in the same folder as `{path}.corrupt.<time>`. Otherwise restore a backup with `--restore-db <backup>`, or launch with `--db <other-path>`",
                 self.reason,
-                report.conversations,
-                report.messages,
+                shale_ui::theme::count_label(report.conversations, "conversation", "conversations"),
+                shale_ui::theme::count_label(report.messages, "message", "messages"),
                 describe_missing_history(report).unwrap_or_default(),
                 path = self.path.display(),
             );
@@ -172,11 +184,15 @@ impl DbRecoveryNotice {
             ));
         }
         format!(
-            "The database at {} was damaged ({}). Shale recovered {} conversations and {} messages into a new database.{incomplete} The damaged file was quarantined to {}. This report is also in {}.",
+            "The database at {} was damaged ({}). Shale recovered {} and {} into a new database.{incomplete} The damaged file was quarantined to {}. This report is also in {}.",
             self.original_path.display(),
             self.reason,
-            self.salvage.conversations,
-            self.salvage.messages,
+            shale_ui::theme::count_label(
+                self.salvage.conversations,
+                "conversation",
+                "conversations"
+            ),
+            shale_ui::theme::count_label(self.salvage.messages, "message", "messages"),
             self.quarantine_path.display(),
             self.report_path.display()
         )

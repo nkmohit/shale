@@ -25,7 +25,7 @@ use crate::state::{
     AppMode, InChatFindField, KnowledgeCitation, ModelPickerTarget, ModelSelection, PaidAction,
 };
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, UiFontScale, format_number, format_usd,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, count_label, format_number, format_usd,
     provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -1371,7 +1371,12 @@ pub(super) fn render_message_row(
             let toks = msg
                 .usage
                 .map_or(counts.tokens, |u| u.output_tokens as usize);
-            let label: SharedString = format!("{words} words · {toks} tok").into();
+            let label: SharedString = format!(
+                "{} · {} tok",
+                count_label(words as u64, "word", "words"),
+                format_number(toks as u64),
+            )
+            .into();
             div()
                 .id(SharedString::from(format!("msg-word-token-badge-{ix}")))
                 .test_support()
@@ -1650,8 +1655,12 @@ pub(super) fn render_message_row(
                         .aria_value(info.text.clone())
                         .test_support()
                         .aria_label(format!(
-                            "{} reasoning matches highlighted",
-                            info.find_matches.len()
+                            "{} highlighted",
+                            count_label(
+                                info.find_matches.len() as u64,
+                                "reasoning match",
+                                "reasoning matches",
+                            )
                         ))
                         .child(StyledText::new(info.text).with_highlights(highlights))
                         .into_any_element()

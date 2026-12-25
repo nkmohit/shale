@@ -14,7 +14,7 @@ use shale_core::mermaid::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutGraph, LayoutPoint, NodeShape,
 };
 
-use crate::theme::{ShalePalette, UiFontScale, tabular_mono_features};
+use crate::theme::{ShalePalette, UiFontScale, count_label, tabular_mono_features};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
 use super::BlockProgress;
@@ -138,11 +138,18 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
         (DiagramKind::Sequence, _) => "sequenceDiagram",
         (DiagramKind::State, _) => "stateDiagram-v2",
     };
-    let mut stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
+    let mut stats_label = format!(
+        "{} · {}",
+        count_label(graph.nodes.len() as u64, "node", "nodes"),
+        count_label(graph.edges.len() as u64, "edge", "edges"),
+    );
     if !graph.groups.is_empty() {
         use std::fmt::Write as _;
-        let plural = if graph.groups.len() == 1 { "" } else { "s" };
-        let _ = write!(stats_label, " · {} group{plural}", graph.groups.len());
+        let _ = write!(
+            stats_label,
+            " · {}",
+            count_label(graph.groups.len() as u64, "group", "groups"),
+        );
     }
     stats_label.push_str(label_suffix);
     let metrics = compute_mermaid_canvas_metrics(graph.width, graph.height, available_width);

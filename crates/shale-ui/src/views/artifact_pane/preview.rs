@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use shale_core::{ArtifactKind, ArtifactRevision};
 
-use crate::theme::ShalePalette;
+use crate::theme::{ShalePalette, count_label};
 use crate::views::ShaleRootView;
 use crate::views::a11y::AccessRole;
 use crate::views::model_markdown::model_markdown;
@@ -210,7 +210,7 @@ impl ShaleRootView {
                 id: "artifact-generic-preview-card",
                 badge: "Preview".into(),
                 summary_title: rev.title.clone(),
-                details: vec![format!("{} lines", rev.line_count)],
+                details: vec![count_label(rev.line_count as u64, "line", "lines")],
                 footer_note: "Native GPUI preview (zero WebView). Switch to Code for full syntax-highlighted source.",
                 action: None,
             },
@@ -312,9 +312,9 @@ fn summarize_html_preview(html: &str) -> (String, String, Vec<String>) {
     }
     let tag_count = html.matches('<').count();
     details.push(format!(
-        "{} lines · ~{} markup tags",
-        html.lines().count(),
-        tag_count / 2
+        "{} · ~{}",
+        count_label(html.lines().count() as u64, "line", "lines"),
+        count_label((tag_count / 2) as u64, "markup tag", "markup tags"),
     ));
     ("HTML".to_owned(), title, details)
 }
@@ -334,7 +334,11 @@ fn summarize_svg_preview(svg: &str) -> (String, String, Vec<String>) {
     let circles = svg.matches("<circle").count();
     let texts = svg.matches("<text").count();
     details.push(format!(
-        "Primitives: {paths} paths, {rects} rects, {circles} circles, {texts} text nodes"
+        "Primitives: {}, {}, {}, {}",
+        count_label(paths as u64, "path", "paths"),
+        count_label(rects as u64, "rect", "rects"),
+        count_label(circles as u64, "circle", "circles"),
+        count_label(texts as u64, "text node", "text nodes"),
     ));
     ("SVG".to_owned(), "SVG Vector Graphic".to_owned(), details)
 }

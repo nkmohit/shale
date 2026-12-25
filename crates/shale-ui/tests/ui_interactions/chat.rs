@@ -3707,7 +3707,7 @@ fn unclosed_math_and_mermaid_cards_stop_streaming_when_the_reply_stops(cx: &mut 
             "```mermaid\nflowchart TD\n    A[Start] --> B[Fin",
             "mermaid-card-r1-b0",
             "Mermaid · streaming",
-            &["flowchart · TD", "2 nodes · 1 edges · unterminated"],
+            &["flowchart · TD", "2 nodes · 1 edge · unterminated"],
         ),
         (
             "```mermaid\ngantt\n    title Pl",

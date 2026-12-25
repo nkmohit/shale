@@ -177,8 +177,12 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
             "No local inference runtimes detected on localhost.".to_owned()
         } else {
             format!(
-                "Detected {count} local inference runtime{}.",
-                if count == 1 { "" } else { "s" }
+                "Detected {}.",
+                shale_ui::theme::count_label(
+                    count as u64,
+                    "local inference runtime",
+                    "local inference runtimes",
+                )
             )
         },
     );

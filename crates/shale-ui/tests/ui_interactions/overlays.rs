@@ -490,6 +490,10 @@ fn in_chat_find_counts_all_occurrences_steps_within_and_across_messages_and_high
             window.find("msg-find-highlights-1").label(),
             Some("4 matches highlighted")
         );
+        assert_eq!(
+            window.find("msg-find-highlights-2").label(),
+            Some("1 match highlighted")
+        );
 
         // Occurrence 1 -> 2 stays inside message 0 at a later byte offset
         let first_match = view
@@ -537,7 +541,7 @@ fn in_chat_find_counts_all_occurrences_steps_within_and_across_messages_and_high
         assert!(view.read(cx).state().expanded_reasoning.contains(&m1_id));
         assert_eq!(
             window.find("msg-reasoning-find-highlights-1").label(),
-            Some("1 reasoning matches highlighted")
+            Some("1 reasoning match highlighted")
         );
 
         // Step prev returns to occurrence 3 in message 0

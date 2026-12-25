@@ -17,12 +17,8 @@ use shale_core::{AppCommand, ConversationId};
 
 use crate::local_models::delete_question;
 use crate::state::{DeleteTarget, PendingDelete};
-use crate::theme::{ShalePalette, popover_shadow};
+use crate::theme::{ShalePalette, count_label, popover_shadow};
 use crate::views::ShaleRootView;
-
-fn count_label(count: usize, singular: &str, plural: &str) -> String {
-    format!("{count} {}", if count == 1 { singular } else { plural })
-}
 
 /// Returns the dialog title, consequence text, and confirm button label for `pending`.
 fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) {
@@ -33,13 +29,13 @@ fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) 
             branch_count,
             ..
         } => {
-            let messages = count_label(*message_count, "message", "messages");
+            let messages = count_label(*message_count as u64, "message", "messages");
             // The branch count of a thread that is not open arrives asynchronously from the engine.
             let contents = match branch_count {
                 Some(branches) if *branches > 0 => {
                     format!(
                         "{messages} across {}",
-                        count_label(*branches, "branch", "branches")
+                        count_label(*branches as u64, "branch", "branches")
                     )
                 }
                 _ => messages,
