@@ -37,7 +37,7 @@ use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, format_tokens_per_sec,
     render_ended_early_notice,
 };
-use crate::views::{ShaleRootView, keyed_focus_handle};
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
 pub(crate) use diff::ArenaDiffCache;
 use diff::render_arena_myers_diff;
@@ -691,7 +691,7 @@ impl ShaleRootView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
                                             .truncate()
-                                            .child(col_model_label),
+                                            .child(col_model_label.clone()),
                                     )
                                     .child(
                                         Icon::new(IconName::ChevronDown)
@@ -700,7 +700,26 @@ impl ShaleRootView {
                                     )
                                     .a11y_disabled(is_arena_streaming),
                             )
-                            .child(
+                            .child({
+                                let is_copied = self.arena_copied_column == Some((sess_id, idx));
+                                let can_copy = !col.content.trim().is_empty();
+                                let copy_target = if col_model_label.is_empty() {
+                                    format!("column {}", idx + 1)
+                                } else {
+                                    format!("column {} ({col_model_label})", idx + 1)
+                                };
+                                let copy_label = if is_copied {
+                                    format!("Copied {copy_target}")
+                                } else {
+                                    format!("Copy {copy_target}")
+                                };
+                                let copy_tooltip = if !can_copy {
+                                    "No response text to copy".to_owned()
+                                } else if is_copied {
+                                    format!("Copied {copy_target}")
+                                } else {
+                                    format!("Copy response from {copy_target}")
+                                };
                                 h_flex()
                                     .gap(px(4.))
                                     .items_center()
@@ -713,6 +732,31 @@ impl ShaleRootView {
                                         )
                                     })
                                     .child(status_badge)
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "arena-copy-col-{idx}"
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .min_w(MIN_POINTER_TARGET)
+                                        .min_h(MIN_POINTER_TARGET)
+                                        .icon(if is_copied {
+                                            Icon::new(IconName::Check).text_color(p.success)
+                                        } else {
+                                            Icon::new(IconName::Copy)
+                                        })
+                                        .when(is_copied && !layout.compact_header_status, |b| {
+                                            b.label("Copied")
+                                        })
+                                        .disabled(!can_copy)
+                                        .accessibility_label(copy_label)
+                                        .tooltip(copy_tooltip)
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.copy_arena_column(sess_id, idx, cx);
+                                            }),
+                                        ),
+                                    )
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "arena-remove-col-{idx}"
@@ -738,8 +782,8 @@ impl ShaleRootView {
                                                 }
                                             }),
                                         ),
-                                    ),
-                            ),
+                                    )
+                            }),
                     )
                     .when_some(next_targets.get(idx), |this, target| {
                         this.child(self.render_arena_params_row(

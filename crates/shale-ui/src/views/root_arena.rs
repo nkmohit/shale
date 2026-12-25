@@ -1,14 +1,20 @@
 //! Arena: send, stop, retry and continue columns, and scroll them together.
 
-use gpui_kit::{Context, Window, point, px};
+use std::time::Duration;
+
+use gpui_kit::{ClipboardItem, Context, Window, point, px};
 use shale_core::{
-    AppCommand, ArenaTarget, MessageId, NotificationLevel, ProviderChoiceError, ProviderId,
+    AppCommand, ArenaSessionId, ArenaTarget, MessageId, NotificationLevel, ProviderChoiceError,
+    ProviderId,
 };
 
 use crate::provider_routing::NOTHING_SENT;
 use crate::state::AppMode;
 
 use super::{PromotedAnswer, ShaleRootView};
+
+/// Duration an Arena column's copy button stays in its "Copied" state before resetting.
+const ARENA_COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
 
 impl ShaleRootView {
     /// Puts an Arena prompt that the engine did not send back into its composer, in front of what
@@ -248,6 +254,10 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+        if self.arena_copied_column == Some((session_id, column_index)) {
+            self.arena_copied_column = None;
+            self.arena_copied_reset_task = None;
+        }
         self.emit_arena_command(AppCommand::RetryArenaColumn {
             window_id: self.state.window_id,
             session_id,
@@ -255,6 +265,49 @@ impl ShaleRootView {
             target,
             may_leave_device: false,
         });
+        cx.notify();
+    }
+
+    /// Copies a column's live response text to the clipboard without changing the picked winner.
+    pub(crate) fn copy_arena_column(
+        &mut self,
+        session_id: ArenaSessionId,
+        column_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((model_id, content)) = self.state.arena_session.as_ref().and_then(|session| {
+            if session.id != session_id {
+                return None;
+            }
+            let col = session.columns.get(column_index)?;
+            if col.content.trim().is_empty() {
+                return None;
+            }
+            Some((col.model_id.clone(), col.content.clone()))
+        }) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(content));
+        self.arena_copied_column = Some((session_id, column_index));
+        let target = if model_id.is_empty() {
+            format!("column {}", column_index + 1)
+        } else {
+            format!("column {} ({model_id})", column_index + 1)
+        };
+        self.state
+            .announce(format!("Copied response from {target}"));
+        self.arena_copied_reset_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(ARENA_COPY_FEEDBACK_DURATION)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.arena_copied_column == Some((session_id, column_index)) {
+                    this.arena_copied_column = None;
+                    this.arena_copied_reset_task = None;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 

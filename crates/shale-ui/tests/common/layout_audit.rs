@@ -632,6 +632,8 @@ pub fn audit_arena_column(
     let column = format!("arena-col-{idx}");
     let model = format!("arena-col-model-{idx}");
     let label = format!("arena-col-model-label-{idx}");
+    let copy = format!("arena-copy-col-{idx}");
+    let remove = format!("arena-remove-col-{idx}");
     let winner = format!("arena-pick-winner-{idx}");
     let proceed = format!("arena-continue-chat-{idx}");
     let strip = format!("arena-col-badges-{idx}");
@@ -639,6 +641,7 @@ pub fn audit_arena_column(
     let parts = [
         model.as_str(),
         label.as_str(),
+        copy.as_str(),
         body.as_str(),
         winner.as_str(),
         proceed.as_str(),
@@ -651,12 +654,17 @@ pub fn audit_arena_column(
     violations.extend(check_horizontal_order_no_overlap(
         window,
         surface,
+        &[&model, &copy, &remove],
+    ));
+    violations.extend(check_horizontal_order_no_overlap(
+        window,
+        surface,
         &[&winner, &proceed],
     ));
     violations.extend(check_accessible_names(
         window,
         surface,
-        &[&model, &winner, &proceed],
+        &[&model, &copy, &winner, &proceed],
     ));
     let rem = f32::from(window.rem_size());
     violations.extend(check_min_size(

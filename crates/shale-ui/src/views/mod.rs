@@ -97,9 +97,9 @@ use gpui_kit::{
     UniformListScrollHandle, WeakFocusHandle, Window, px,
 };
 use shale_core::{
-    AppCommand, ConversationId, CoreEvent, ElicitationId, FolderId, MessageId, PresetId,
-    PresetInstance, PromptCategory, ProviderId, ProviderKind, ReasoningEffort, SavePermission,
-    ToolCallId,
+    AppCommand, ArenaSessionId, ConversationId, CoreEvent, ElicitationId, FolderId, MessageId,
+    PresetId, PresetInstance, PromptCategory, ProviderId, ProviderKind, ReasoningEffort,
+    SavePermission, ToolCallId,
 };
 
 pub use self::approval_keys::{KeyRepeatProbe, set_key_repeat_probe};
@@ -448,6 +448,10 @@ pub struct ShaleRootView {
     toast_timer_task: Option<Task<()>>,
     /// "Copy plain" of a long reply that is still being converted. A newer copy replaces it.
     plain_copy_task: Option<Task<()>>,
+    /// Arena session and column whose copy button currently shows transient "Copied" feedback.
+    arena_copied_column: Option<(ArenaSessionId, usize)>,
+    /// Timer clearing [`Self::arena_copied_column`]; replaced on each copy.
+    arena_copied_reset_task: Option<Task<()>>,
     /// Sends edited preferences after a pause in typing; replaced by each further edit.
     preference_save_task: Option<Task<()>>,
     /// Stored token limit from before the Max tokens edit in progress, from its first valid
