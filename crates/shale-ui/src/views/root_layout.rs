@@ -27,7 +27,7 @@ use crate::views::a11y::AccessRole;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 use super::primary_selection;
-use super::{NewWindowCallback, ShaleRootView};
+use super::{NewWindowCallback, PromoteQuickAskCallback, ShaleRootView};
 
 impl ShaleRootView {
     /// Advances the Arena column entrance generation so columns replay their 40 ms stagger.
@@ -119,6 +119,15 @@ impl ShaleRootView {
     /// Replaces the multi-window host callback after construction.
     pub fn set_new_window_callback(&mut self, callback: NewWindowCallback) {
         self.on_new_window = Some(callback);
+    }
+
+    /// Attaches a host callback invoked after a standalone Quick Ask window saves
+    /// a promoted conversation, allowing the host to open or activate a workspace
+    /// window before closing the panel.
+    #[must_use]
+    pub fn with_promote_to_chat_callback(mut self, callback: PromoteQuickAskCallback) -> Self {
+        self.on_promote_to_chat = Some(callback);
+        self
     }
 
     /// Requests opening a new independent workspace window (optionally focused on `conversation_id`).

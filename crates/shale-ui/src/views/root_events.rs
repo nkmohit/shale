@@ -58,6 +58,12 @@ impl ShaleRootView {
                 .is_none_or(|input| input.read(cx).value().trim().is_empty())
     }
 
+    /// Whether this standalone Quick Ask window is waiting for a promoted chat to save.
+    #[must_use]
+    pub fn is_saving_standalone_quick_ask(&self) -> bool {
+        self.standalone_save.is_some()
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine and synchronizes all widgets.
     pub fn apply_core_event(
         &mut self,
@@ -78,7 +84,14 @@ impl ShaleRootView {
                 // Emitted after the write, so closing the only window (which quits the app)
                 // can no longer cut the save off.
                 CoreEvent::ConversationLoaded { tree } if tree.conversation().id == saving => {
-                    window.remove_window();
+                    if let Some(on_promote) = &self.on_promote_to_chat {
+                        if !self.standalone_promote_dispatched {
+                            self.standalone_promote_dispatched = true;
+                            on_promote(self.window_handle.window_id(), saving);
+                        }
+                    } else {
+                        window.remove_window();
+                    }
                     return;
                 }
                 // This window draws no toasts. Show the failure next to the answer instead.
@@ -88,6 +101,7 @@ impl ShaleRootView {
                     error,
                 } if *conversation_id == saving => {
                     self.standalone_save = None;
+                    self.standalone_promote_dispatched = false;
                     self.standalone_save_failed = self.state.quick_ask.answered_prompt.is_some();
                     self.state.quick_ask.error = Some(format!("Could not save this chat: {error}"));
                     cx.notify();
@@ -433,12 +447,13 @@ impl ShaleRootView {
             self.move_failed_send_to_composer(request_id, window, cx);
         }
         if effect.open_quick_ask {
-            cx.activate(true);
-            window.activate_window();
             if self.state.standalone_quick_ask {
+                window.activate_window();
                 let qa_input = self.ensure_quick_ask_input(window, cx);
                 qa_input.update(cx, |input, cx| input.focus(window, cx));
             } else {
+                cx.activate(true);
+                window.activate_window();
                 self.open_quick_ask(window, cx);
             }
         }

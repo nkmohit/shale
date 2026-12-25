@@ -57,6 +57,12 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Ensures the Quick Ask input exists and gives it keyboard focus inside `window`.
+    pub fn focus_quick_ask_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let qa_input = self.ensure_quick_ask_input(window, cx);
+        qa_input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     /// Toggles the in-window Quick Ask floating overlay without altering the underlying mode.
     pub fn toggle_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.quick_ask_open {
@@ -778,7 +784,7 @@ impl ShaleRootView {
 
     /// Dismisses Quick Ask overlay (or closes the window in standalone `--quick-ask` mode) (#29).
     /// Any active, partial, or completed exchange is archived into history before clearing.
-    pub(crate) fn dismiss_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn dismiss_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (was_streaming, req_id) = self.capture_quick_ask_stream_state();
         self.cancel_quick_ask(cx);
         self.state.quick_ask.model_picker_open = false;
@@ -804,6 +810,26 @@ impl ShaleRootView {
         } else {
             self.focus_handle.focus(window, cx);
         }
+        cx.notify();
+    }
+
+    /// Switches a workspace window to Chat mode, dismisses transient overlays, and loads
+    /// `conversation_id` (used when promoting from the standalone floating Quick Ask panel).
+    pub fn open_conversation_in_chat(
+        &mut self,
+        conversation_id: ConversationId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_command_palette(window, cx);
+        self.close_model_picker(window, cx);
+        self.close_quick_ask_state(cx);
+        self.state.global_search_open = false;
+        self.state.keyboard_cheatsheet_open = false;
+        self.state.notification_history_open = false;
+        self.set_mode(AppMode::Chat, window, cx);
+        self.emit_navigation(AppCommand::SelectConversation { conversation_id });
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 }

@@ -188,7 +188,7 @@ pub enum HotkeyEvent {
 /// Maps a [`HotkeyEvent`] from [`HotkeyDaemon`](super::HotkeyDaemon) into a UI-consumable [`CoreEvent`].
 ///
 /// - [`HotkeyAction::ToggleQuickAsk`] triggers [`CoreEvent::QuickAskTriggered`]
-///   so the UI activates the window and opens/focuses Quick Ask.
+///   so the hotkey router opens or toggles the floating Quick Ask panel.
 /// - [`HotkeyEvent::RegistrationFailed`] surfaces an actionable warning
 ///   notification with fallback instructions.
 /// - [`HotkeyEvent::PortalUnavailable`] is logged at `info` level without

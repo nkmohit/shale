@@ -9,6 +9,7 @@
 extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
+mod cursor_display;
 mod damaged_database_window;
 mod hotkey_router;
 #[cfg(target_os = "macos")]
@@ -52,8 +53,8 @@ use shale_core::{AppCommand, AppPreferences, ConversationId, SecretStore, Window
 use shale_store::Store;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{
-    CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, apply_shale_dark,
-    register_keybindings,
+    CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, PromoteQuickAskCallback,
+    apply_shale_dark, register_keybindings,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -66,9 +67,9 @@ use crate::hotkey_router::HotkeyWindowRouter;
 use crate::session::SessionRecorder;
 use crate::startup_error_window::WindowStartupErrorPresenter;
 use crate::window_bridge::{
-    LAUNCH_CAN_RAISE_WINDOWS, PrimaryWindowBridgeConfig, RssWindowCoordinator,
-    SecondaryWindowBridgeConfig, spawn_hotkey_request_loop, spawn_primary_window_bridge,
-    spawn_rss_fanout_task, spawn_secondary_window_loop,
+    PrimaryWindowBridgeConfig, RssWindowCoordinator, SecondaryWindowBridgeConfig, WindowRequest,
+    spawn_hotkey_request_loop, spawn_primary_window_bridge, spawn_rss_fanout_task,
+    spawn_secondary_window_loop,
 };
 
 /// New windows that can wait to be opened while the UI thread is busy.
@@ -315,7 +316,7 @@ struct PreparedApp {
     event_broadcaster: LazyEventBroadcaster,
     primary_event_rx: CoreEventReceiver,
     notice_rx: Option<mpsc::Receiver<shale_core::Notice>>,
-    new_window_rx: mpsc::Receiver<Option<ConversationId>>,
+    new_window_rx: mpsc::Receiver<WindowRequest>,
     /// Keeps other launches away from the database while the windows are open.
     instance: Arc<RunningInstance>,
     launch_rx: mpsc::Receiver<ForwardedLaunch>,
@@ -323,6 +324,8 @@ struct PreparedApp {
     on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
     refused_commands: watch::Receiver<RefusedCommands>,
     on_new_window: NewWindowCallback,
+    on_open_quick_ask: Arc<dyn Fn() + Send + Sync>,
+    on_promote_to_chat: PromoteQuickAskCallback,
     rss_atomic: Arc<AtomicU64>,
     rss_coordinator: Arc<RssWindowCoordinator>,
     rss_update_rx: watch::Receiver<RssSnapshot>,
@@ -434,13 +437,29 @@ impl PreparedApp {
             }
         });
 
-        let (new_window_tx, new_window_rx) =
-            mpsc::channel::<Option<ConversationId>>(NEW_WINDOW_CAPACITY);
+        let (new_window_tx, new_window_rx) = mpsc::channel::<WindowRequest>(NEW_WINDOW_CAPACITY);
+        let ws_tx = new_window_tx.clone();
         let on_new_window: NewWindowCallback = Arc::new(move |conv_id: Option<ConversationId>| {
-            if let Err(err) = new_window_tx.try_send(conv_id) {
+            if let Err(err) = ws_tx.try_send(WindowRequest::Workspace(conv_id)) {
                 tracing::warn!(error = %err, "could not open another window");
             }
         });
+        let qa_tx = new_window_tx.clone();
+        let on_open_quick_ask: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Err(err) = qa_tx.try_send(WindowRequest::OpenQuickAsk) {
+                tracing::warn!(error = %err, "could not open Quick Ask panel");
+            }
+        });
+        let promote_tx = new_window_tx;
+        let on_promote_to_chat: PromoteQuickAskCallback =
+            Arc::new(move |from_window, conversation_id| {
+                if let Err(err) = promote_tx.try_send(WindowRequest::PromoteQuickAsk {
+                    from_window,
+                    conversation_id,
+                }) {
+                    tracing::warn!(error = %err, "could not open promoted chat window");
+                }
+            });
 
         let rss_atomic = engine_handle.rss_bytes_atomic();
         let rss_coordinator = RssWindowCoordinator::new(engine_handle.rss_telemetry_control());
@@ -500,6 +519,8 @@ impl PreparedApp {
             on_window_command,
             refused_commands,
             on_new_window,
+            on_open_quick_ask,
+            on_promote_to_chat,
             rss_atomic,
             rss_coordinator,
             rss_update_rx,
@@ -547,6 +568,8 @@ impl PreparedApp {
                 on_command: self.on_command,
                 refused_commands: self.refused_commands.clone(),
                 on_new_window: Arc::clone(&self.on_new_window),
+                on_open_quick_ask: self.on_open_quick_ask,
+                on_promote_to_chat: Arc::clone(&self.on_promote_to_chat),
                 event_rx: self.primary_event_rx,
                 primary_opened_tx,
                 notice_rx: self.notice_rx,
@@ -585,11 +608,11 @@ impl PreparedApp {
                 new_window_rx: self.new_window_rx,
                 launch_rx: self.launch_rx,
                 primary_opened_rx,
-                launch_can_raise_windows: LAUNCH_CAN_RAISE_WINDOWS,
                 restore_first_workspace: self.quick_ask,
                 on_window_command: self.on_window_command,
                 refused_commands: self.refused_commands,
                 on_new_window: self.on_new_window,
+                on_promote_to_chat: self.on_promote_to_chat,
                 rss_atomic: self.rss_atomic,
                 rss_coordinator: self.rss_coordinator,
                 deferred_secrets: self.deferred_secrets,
