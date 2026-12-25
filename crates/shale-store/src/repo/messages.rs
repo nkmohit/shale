@@ -10,6 +10,10 @@ use shale_core::{
     ToolCallRecord, UsageRecord,
 };
 
+use crate::attachments::{
+    hydrate_attachments_conn, link_message_attachments_tx, prepare_attachments_tx,
+    store_and_link_attachments_tx,
+};
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
@@ -165,7 +169,9 @@ pub(crate) fn visit_messages(
     let mut statement = conn.prepare_cached(&sql)?;
     let mut rows = statement.query(params![id.to_string()])?;
     while let Some(row) = rows.next()? {
-        visit(MessageRow::read(row)?.into_message()?)?;
+        let mut message = MessageRow::read(row)?.into_message()?;
+        hydrate_attachments_conn(conn, &mut message.attachments)?;
+        visit(message)?;
     }
     Ok(())
 }
@@ -226,6 +232,8 @@ pub(crate) fn insert_message_without_spend_tx(conn: &Connection, m: &Message) ->
 }
 
 fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
+    let message_id = m.id.to_string();
+    let (attachments_json, desired_blobs) = prepare_attachments_tx(conn, &m.attachments)?;
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
     conn.prepare_cached(
@@ -238,7 +246,7 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
     )?
     .execute(params![
-        m.id.to_string(),
+        message_id,
         m.conversation_id.to_string(),
         m.parent_id.map(|p| p.to_string()),
         enum_to_string(&m.role)?,
@@ -246,7 +254,7 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         m.reasoning,
         m.model_id,
         m.provider_id.as_ref().map(enum_to_string).transpose()?,
-        serde_json::to_string(&m.attachments)?,
+        attachments_json,
         serde_json::to_string(&m.tool_calls)?,
         opt_to_json(&m.usage)?,
         opt_to_json(&m.latency)?,
@@ -266,11 +274,14 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         opt_to_json(&m.error_kind)?,
         m.fallback_from_model,
     ])?;
+    link_message_attachments_tx(conn, &message_id, &desired_blobs, false)?;
     Ok(())
 }
 
 /// Overwrites the mutable fields of a message row without touching the usage ledger.
 pub(crate) fn update_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    let message_id = m.id.to_string();
+    let (attachments_json, desired_blobs) = prepare_attachments_tx(conn, &m.attachments)?;
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
     let n = conn
@@ -288,12 +299,12 @@ pub(crate) fn update_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
                      WHERE id = ?1",
         )?
         .execute(params![
-            m.id.to_string(),
+            message_id,
             m.content,
             m.reasoning,
             m.model_id,
             m.provider_id.as_ref().map(enum_to_string).transpose()?,
-            serde_json::to_string(&m.attachments)?,
+            attachments_json,
             serde_json::to_string(&m.tool_calls)?,
             opt_to_json(&m.usage)?,
             opt_to_json(&m.latency)?,
@@ -317,6 +328,7 @@ pub(crate) fn update_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
             m.fallback_from_model,
         ])?;
     expect_one(n, "message", m.id)?;
+    link_message_attachments_tx(conn, &message_id, &desired_blobs, true)?;
     Ok(())
 }
 
@@ -331,11 +343,17 @@ pub(crate) fn imported_message_exists_tx(conn: &Connection, id: MessageId) -> St
 /// Loads one message, or `None` if it does not exist.
 pub(crate) fn message_by_id(conn: &Connection, id: &str) -> StoreResult<Option<Message>> {
     let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
-    conn.prepare_cached(&sql)?
+    let Some(mut message) = conn
+        .prepare_cached(&sql)?
         .query_row(params![id], MessageRow::read)
         .optional()?
         .map(MessageRow::into_message)
-        .transpose()
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    hydrate_attachments_conn(conn, &mut message.attachments)?;
+    Ok(Some(message))
 }
 
 /// Streams every message without holding more than one in memory.
@@ -348,7 +366,9 @@ pub(crate) fn for_each_message(
     ))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        visit(MessageRow::read(row)?.into_message()?)?;
+        let mut message = MessageRow::read(row)?.into_message()?;
+        hydrate_attachments_conn(conn, &mut message.attachments)?;
+        visit(message)?;
     }
     Ok(())
 }
@@ -363,7 +383,9 @@ pub(crate) fn for_each_message_in(
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params![conversation_id])?;
     while let Some(row) = rows.next()? {
-        visit(MessageRow::read(row)?.into_message()?)?;
+        let mut message = MessageRow::read(row)?.into_message()?;
+        hydrate_attachments_conn(conn, &mut message.attachments)?;
+        visit(message)?;
     }
     Ok(())
 }
@@ -488,10 +510,13 @@ impl Store {
     pub fn get_message(&self, id: MessageId) -> StoreResult<Message> {
         self.with_read_conn(|conn| {
             let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
-            conn.query_row(&sql, params![id.to_string()], MessageRow::read)
+            let mut message = conn
+                .query_row(&sql, params![id.to_string()], MessageRow::read)
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("message", id))?
-                .into_message()
+                .into_message()?;
+            hydrate_attachments_conn(conn, &mut message.attachments)?;
+            Ok(message)
         })
     }
 
@@ -538,11 +563,39 @@ impl Store {
     /// each used only when they are longer than what is stored. Attachments of a reply are
     /// images that the model generated, which were paid for.
     pub fn settle_interrupted_message(&self, m: &Message) -> StoreResult<bool> {
-        self.with_conn(|conn| {
+        self.with_tx(|tx| {
             let id = m.id.to_string();
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT status,
+                            COALESCE(CASE WHEN json_valid(attachments_json)
+                                          THEN json_array_length(attachments_json)
+                                          ELSE 0 END, 0)
+                     FROM messages WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((status, existing_att_len)) = existing else {
+                return Err(StoreError::not_found("message", m.id));
+            };
+            if status != "pending" && status != "streaming" {
+                return Ok(false);
+            }
+            let replacement_attachments =
+                if !m.attachments.is_empty() && (m.attachments.len() as i64) > existing_att_len {
+                    Some(store_and_link_attachments_tx(
+                        tx,
+                        &id,
+                        &m.attachments,
+                        true,
+                    )?)
+                } else {
+                    None
+                };
             // Lengths are compared as blobs because `length` of a text value stops
             // at the first NUL character.
-            let updated = conn.execute(
+            let updated = tx.execute(
                 "UPDATE messages
                  SET content = CASE
                          WHEN length(CAST(?2 AS BLOB)) > length(CAST(content AS BLOB))
@@ -554,9 +607,7 @@ impl Store {
                      tool_calls_json = CASE
                          WHEN json_array_length(?4) > json_array_length(tool_calls_json)
                          THEN ?4 ELSE tool_calls_json END,
-                     attachments_json = CASE
-                         WHEN json_array_length(?7) > json_array_length(attachments_json)
-                         THEN ?7 ELSE attachments_json END,
+                     attachments_json = COALESCE(?7, attachments_json),
                      generated_images = MAX(generated_images, ?8),
                      provider_id = COALESCE(?9, provider_id),
                      model_id = COALESCE(?10, model_id),
@@ -574,7 +625,7 @@ impl Store {
                     serde_json::to_string(&m.tool_calls)?,
                     serde_json::to_string(&m.status)?,
                     message_status_kind(&m.status),
-                    serde_json::to_string(&m.attachments)?,
+                    replacement_attachments,
                     m.generated_image_count() as i64,
                     m.provider_id.as_ref().map(enum_to_string).transpose()?,
                     m.model_id,
@@ -582,13 +633,6 @@ impl Store {
                     opt_to_json(&m.pricing)?,
                 ],
             )?;
-            if updated == 0 {
-                conn.query_row("SELECT 1 FROM messages WHERE id = ?1", params![id], |_| {
-                    Ok(())
-                })
-                .optional()?
-                .ok_or_else(|| StoreError::not_found("message", m.id))?;
-            }
             Ok(updated > 0)
         })
     }

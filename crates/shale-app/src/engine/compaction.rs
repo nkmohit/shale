@@ -1053,9 +1053,10 @@ async fn load_branch_snapshot(
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
         let active_leaf = tree.conversation().active_leaf;
         let target_leaf = pivot_message_id.or(active_leaf);
-        let path: Vec<Message> = target_leaf
+        let mut path: Vec<Message> = target_leaf
             .map(|leaf| tree.active_path(leaf).into_iter().cloned().collect())
             .unwrap_or_default();
+        state_for_overlay.store.hydrate_messages(&mut path)?;
         Ok::<_, shale_store::StoreError>(BranchSnapshot {
             path,
             active_leaf,
@@ -2188,6 +2189,7 @@ mod tests {
                 size_bytes: text_payload.len() as u64,
                 path: Some("/private/home/a`b.log".into()),
                 data_base64: Some(encode_base64(text_payload.as_bytes())),
+                blob_sha256: None,
             },
             Attachment {
                 id: AttachmentId::new(),
@@ -2197,6 +2199,7 @@ mod tests {
                 size_bytes: 11,
                 path: Some("/private/home/blob.bin".into()),
                 data_base64: Some(bin_b64.clone()),
+                blob_sha256: None,
             },
             Attachment {
                 id: AttachmentId::new(),
@@ -2206,6 +2209,7 @@ mod tests {
                 size_bytes: 22,
                 path: Some("/private/home/raw.pdf".into()),
                 data_base64: Some(pdf_raw_b64.clone()),
+                blob_sha256: None,
             },
             Attachment {
                 id: AttachmentId::new(),
@@ -2215,6 +2219,7 @@ mod tests {
                 size_bytes: 15,
                 path: Some("/private/home/shot.png".into()),
                 data_base64: Some(img_b64.clone()),
+                blob_sha256: None,
             },
         ];
 
@@ -2319,6 +2324,7 @@ mod tests {
                 size_bytes: 5_000,
                 path: None,
                 data_base64: Some(encode_base64("y".repeat(5_000).as_bytes())),
+                blob_sha256: None,
             })
             .collect();
         let summary = build_offline_compaction_summary(&[user]);

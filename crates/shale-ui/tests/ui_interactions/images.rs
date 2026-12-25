@@ -16,6 +16,7 @@ fn generated_image() -> Attachment {
         size_bytes: 70,
         path: None,
         data_base64: Some(PNG_BASE64.into()),
+        blob_sha256: None,
     }
 }
 

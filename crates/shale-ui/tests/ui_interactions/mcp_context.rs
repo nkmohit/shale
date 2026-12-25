@@ -140,6 +140,7 @@ fn server_prompt_inserts_text_and_attachments_for_its_own_request_only(cx: &mut 
             size_bytes: 1,
             path: None,
             data_base64: Some("YQ==".into()),
+            blob_sha256: None,
         }],
         warnings: vec!["cut".into()],
     };

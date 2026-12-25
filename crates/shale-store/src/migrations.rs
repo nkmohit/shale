@@ -1055,6 +1055,155 @@ BEGIN
 END;
 "#;
 
+/// Schema version 30: content-addressed raw BLOB storage for message attachments.
+///
+/// `messages.attachments_json` retains only attachment metadata and `blob_sha256`,
+/// while raw decoded bytes live once per unique SHA-256 digest in `attachment_blobs`.
+/// Reference tracking lives in `message_attachment_blobs` rather than a mutable
+/// `refcount` column on `attachment_blobs`: SQLite rewrites a row's overflow pages
+/// on `UPDATE`, which would double disk growth and rewrite multi-MB blobs on every
+/// paste or delete. Deleting a message (directly or via `conversations` cascade)
+/// removes its rows from `message_attachment_blobs` and deletes any blob with no
+/// remaining link (zeroed on disk by `PRAGMA secure_delete = ON`).
+///
+/// Replaces `messages_fts_insert` and `messages_fts_update` so textual attachment
+/// bodies are read from `attachment_blobs` (falling back to inline `data_base64`
+/// when present) without touching binary/image/PDF blobs. Existing inline
+/// `data_base64` payloads are migrated in the same transaction by
+/// [`crate::attachments::migrate_legacy_inline_attachments_tx`].
+const V30_ATTACHMENT_BLOBS: &str = r#"
+CREATE TABLE attachment_blobs (
+    sha256 TEXT PRIMARY KEY NOT NULL,
+    mime   TEXT NOT NULL,
+    size   INTEGER NOT NULL,
+    bytes  BLOB NOT NULL
+);
+
+CREATE TABLE message_attachment_blobs (
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    sha256     TEXT NOT NULL REFERENCES attachment_blobs(sha256),
+    PRIMARY KEY (message_id, sha256)
+) WITHOUT ROWID;
+CREATE INDEX idx_message_attachment_blobs_sha256
+    ON message_attachment_blobs(sha256);
+
+CREATE TRIGGER message_attachment_blobs_after_delete
+AFTER DELETE ON message_attachment_blobs BEGIN
+    DELETE FROM attachment_blobs
+    WHERE sha256 = old.sha256
+      AND NOT EXISTS (
+          SELECT 1 FROM message_attachment_blobs WHERE sha256 = old.sha256
+      );
+END;
+
+DROP TRIGGER IF EXISTS messages_fts_insert;
+DROP TRIGGER IF EXISTS messages_fts_update;
+
+CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+BEGIN
+    INSERT INTO messages_fts(rowid, content, reasoning, tool_text, attachment_text, conversation_id, message_id)
+    VALUES (
+        new.seq,
+        shale_fts_text(new.content),
+        shale_fts_text(COALESCE(new.reasoning, '')),
+        shale_fts_text(shale_fts_tool_text(new.tool_calls_json)),
+        CASE WHEN new.attachments_json = '[]' THEN '' ELSE COALESCE((
+            SELECT shale_fts_text(COALESCE(
+                shale_fts_join_bounded(
+                    shale_fts_attachment_entry(
+                        json_extract(j.value, '$.name'),
+                        json_extract(j.value, '$.mime_type'),
+                        json_extract(j.value, '$.kind'),
+                        json_extract(j.value, '$.path'),
+                        json_extract(j.value, '$.data_base64'),
+                        CASE WHEN ab.sha256 IS NOT NULL THEN substr(ab.bytes, 1, 131072) END,
+                        ab.size
+                    )
+                ),
+                ''
+            ))
+            FROM json_each(
+                CASE
+                    WHEN json_valid(new.attachments_json)
+                     AND json_type(new.attachments_json) = 'array'
+                    THEN new.attachments_json
+                    ELSE '[]'
+                END
+            ) j
+            LEFT JOIN attachment_blobs ab
+              ON json_type(j.value) = 'object'
+             AND json_extract(j.value, '$.data_base64') IS NULL
+             AND ab.sha256 = json_extract(j.value, '$.blob_sha256')
+             AND shale_fts_is_textual_attachment(
+                    json_extract(j.value, '$.name'),
+                    json_extract(j.value, '$.mime_type'),
+                    json_extract(j.value, '$.kind')
+                 ) = 1
+        ), '') END,
+        new.conversation_id,
+        new.id
+    );
+END;
+
+CREATE TRIGGER messages_fts_update
+AFTER UPDATE OF content, reasoning, tool_calls_json, attachments_json, conversation_id, status_json ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND (
+    COALESCE(json_extract(old.status_json, '$.status'), '') IN ('pending', 'streaming')
+    OR new.content != old.content
+    OR COALESCE(new.reasoning, '') != COALESCE(old.reasoning, '')
+    OR new.tool_calls_json != old.tool_calls_json
+    OR new.attachments_json != old.attachments_json
+    OR new.conversation_id != old.conversation_id
+ )
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.seq;
+    INSERT INTO messages_fts(rowid, content, reasoning, tool_text, attachment_text, conversation_id, message_id)
+    VALUES (
+        new.seq,
+        shale_fts_text(new.content),
+        shale_fts_text(COALESCE(new.reasoning, '')),
+        shale_fts_text(shale_fts_tool_text(new.tool_calls_json)),
+        CASE WHEN new.attachments_json = '[]' THEN '' ELSE COALESCE((
+            SELECT shale_fts_text(COALESCE(
+                shale_fts_join_bounded(
+                    shale_fts_attachment_entry(
+                        json_extract(j.value, '$.name'),
+                        json_extract(j.value, '$.mime_type'),
+                        json_extract(j.value, '$.kind'),
+                        json_extract(j.value, '$.path'),
+                        json_extract(j.value, '$.data_base64'),
+                        CASE WHEN ab.sha256 IS NOT NULL THEN substr(ab.bytes, 1, 131072) END,
+                        ab.size
+                    )
+                ),
+                ''
+            ))
+            FROM json_each(
+                CASE
+                    WHEN json_valid(new.attachments_json)
+                     AND json_type(new.attachments_json) = 'array'
+                    THEN new.attachments_json
+                    ELSE '[]'
+                END
+            ) j
+            LEFT JOIN attachment_blobs ab
+              ON json_type(j.value) = 'object'
+             AND json_extract(j.value, '$.data_base64') IS NULL
+             AND ab.sha256 = json_extract(j.value, '$.blob_sha256')
+             AND shale_fts_is_textual_attachment(
+                    json_extract(j.value, '$.name'),
+                    json_extract(j.value, '$.mime_type'),
+                    json_extract(j.value, '$.kind')
+                 ) = 1
+        ), '') END,
+        new.conversation_id,
+        new.id
+    );
+END;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1201,6 +1350,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 29,
         name: "message_fallback_from_model",
         sql: V29_MESSAGE_FALLBACK,
+    },
+    Migration {
+        version: 30,
+        name: "attachment_blobs",
+        sql: V30_ATTACHMENT_BLOBS,
     },
 ];
 
@@ -1349,6 +1503,9 @@ pub(crate) fn run_with_migrations(
                         continue;
                     }
                     tx.execute_batch(migration.sql)?;
+                    if migration.version == 30 {
+                        crate::attachments::migrate_legacy_inline_attachments_tx(&tx)?;
+                    }
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                         params![migration.version, migration.name, applied_at],

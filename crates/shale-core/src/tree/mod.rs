@@ -204,6 +204,13 @@ impl ConversationTree {
         self.messages.values()
     }
 
+    /// Visits each message's attachments mutably without exposing tree topology fields.
+    pub fn for_each_attachments_mut(&mut self, mut f: impl FnMut(&mut [Attachment])) {
+        for message in self.messages.values_mut() {
+            f(&mut message.attachments);
+        }
+    }
+
     /// Returns the number of branches, i.e. messages without a reply. Empty trees have none.
     #[must_use]
     pub fn branch_count(&self) -> usize {

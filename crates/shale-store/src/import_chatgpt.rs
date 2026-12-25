@@ -2041,6 +2041,7 @@ fn convert(
                 size_bytes: a.size_bytes,
                 path: None,
                 data_base64: None,
+                blob_sha256: None,
             })
             .collect();
         messages.push(Message {

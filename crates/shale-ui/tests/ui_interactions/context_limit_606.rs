@@ -123,6 +123,7 @@ fn over_context_send_shows_inline_banner_and_supports_cancel_send_anyway_and_com
             size_bytes: b"draft note".len() as u64,
             path: None,
             data_base64: None,
+            blob_sha256: None,
         };
         view.update(cx, |v, cx| {
             v.state_mut().composer_attachments.push(att.clone());

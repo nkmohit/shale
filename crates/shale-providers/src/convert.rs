@@ -1056,6 +1056,7 @@ mod tests {
             mime_type: mime.into(),
             size_bytes: bytes.len() as u64,
             data_base64: Some(encode(bytes)),
+            blob_sha256: None,
         };
         let mut tool = Message::tool(ConversationId::new(), None, "ran");
         tool.attachments = vec![

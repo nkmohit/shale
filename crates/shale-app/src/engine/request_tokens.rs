@@ -129,6 +129,7 @@ mod tests {
             size_bytes: 1,
             path: None,
             data_base64: Some(shale_core::encode_base64(bytes)),
+            blob_sha256: None,
         };
         let mut message = Message::user(conversation.id, None, "Look");
         message.attachments = vec![image(&png), image(b"damaged")];
@@ -208,6 +209,7 @@ mod tests {
             size_bytes: 1,
             path: None,
             data_base64: Some("AAAA".into()),
+            blob_sha256: None,
         });
         measure(&question);
         assert!(events.try_recv().is_err());

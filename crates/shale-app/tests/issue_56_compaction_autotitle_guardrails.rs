@@ -270,6 +270,7 @@ async fn compact_branch_offline_summary_preserves_tools_attachments_and_reasonin
             size_bytes: log_text.len() as u64,
             path: Some("/var/private/app.log".into()),
             data_base64: Some(encode_base64(log_text.as_bytes())),
+            blob_sha256: None,
         },
         Attachment {
             id: AttachmentId::new(),
@@ -279,6 +280,7 @@ async fn compact_branch_offline_summary_preserves_tools_attachments_and_reasonin
             size_bytes: 13,
             path: Some("/var/private/dump.bin".into()),
             data_base64: Some(bin_b64.clone()),
+            blob_sha256: None,
         },
         Attachment {
             id: AttachmentId::new(),
@@ -288,6 +290,7 @@ async fn compact_branch_offline_summary_preserves_tools_attachments_and_reasonin
             size_bytes: 17,
             path: Some("/var/private/graph.png".into()),
             data_base64: Some(img_b64.clone()),
+            blob_sha256: None,
         },
     ];
     store.insert_message(&user).unwrap();

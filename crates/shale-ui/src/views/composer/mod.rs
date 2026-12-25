@@ -34,13 +34,16 @@ use crate::theme::{
     text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
-use crate::views::attachments::{PictureSize, attachment_icon, composer_picture, render_picture};
+use crate::views::attachments::{
+    PictureSize, attachment_icon, composer_picture, composer_text_preview, render_picture,
+};
 use crate::views::provider_setup::ProviderSetupTarget;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
 pub(crate) use attachment_preview::{
     AttachmentPreviewFingerprint, ComposerAttachmentPreviewCache, cached_attachment_preview_body,
+    format_text_preview_body,
 };
 pub(super) use banners::confirm_banner;
 use banners::{
@@ -1688,6 +1691,7 @@ impl ShaleRootView {
                         att,
                         PictureSize::Thumbnail,
                         &view,
+                        &*self.on_command,
                         cx,
                     )
                 });
@@ -1974,11 +1978,22 @@ impl ShaleRootView {
         if let Some(preview_id) = preview_attachment_id
             && let Some(att) = attachments.iter().find(|a| a.id == preview_id)
         {
-            let preview_body =
-                cached_attachment_preview_body(&self.composer_attachment_preview_cache, att);
+            let preview_body = composer_text_preview(
+                &self.attachment_cache,
+                &self.composer_attachment_preview_cache,
+                att,
+                &*self.on_command,
+            );
             let preview_picture = (att.kind == AttachmentKind::Image).then(|| {
                 let view = cx.entity();
-                composer_picture(&self.attachment_cache, att, PictureSize::Preview, &view, cx)
+                composer_picture(
+                    &self.attachment_cache,
+                    att,
+                    PictureSize::Preview,
+                    &view,
+                    &*self.on_command,
+                    cx,
+                )
             });
             let close_focus = keyed_focus_handle("focus-composer-att-preview-close", window, cx);
             extras = extras.child(

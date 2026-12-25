@@ -304,7 +304,21 @@ async fn attaching_a_pdf_reports_text_it_cannot_decode() {
     assert!(!opaque_text.contains("Quarterly revenue grew"));
 
     // Stored message still keeps raw application/pdf bytes for switching back to a native model.
-    let tree = store.load_tree(opaque_conv).expect("load tree");
+    let mut tree = store.load_tree(opaque_conv).expect("load tree");
+    let lazy_user = tree
+        .all_messages()
+        .find(|m| m.role == shale_core::Role::User)
+        .expect("stored user message");
+    assert_eq!(
+        lazy_user.attachments[0].mime_type,
+        shale_core::PDF_MIME_TYPE
+    );
+    assert!(
+        lazy_user.attachments[0].data_base64.is_none()
+            && lazy_user.attachments[0].blob_sha256.is_some(),
+        "loaded blob-backed attachment stays lazy"
+    );
+    store.hydrate_tree(&mut tree).expect("hydrate tree");
     let stored_user = tree
         .all_messages()
         .find(|m| m.role == shale_core::Role::User)

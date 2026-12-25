@@ -187,6 +187,7 @@ async fn image_attachment_oversized_and_malformed_base64_rejected_across_provide
         size_bytes: (MAX_IMAGE_BYTES + 1) as u64,
         path: None,
         data_base64: Some("AAAA".into()),
+        blob_sha256: None,
     };
 
     // Case 2: Actual base64 length > MAX_IMAGE_BASE64_BYTES even if size_bytes lies as 0
@@ -198,6 +199,7 @@ async fn image_attachment_oversized_and_malformed_base64_rejected_across_provide
         size_bytes: 0,
         path: None,
         data_base64: Some("A".repeat(MAX_IMAGE_BASE64_BYTES + 4)),
+        blob_sha256: None,
     };
 
     // Case 3: Invalid base64 characters / control-char injection
@@ -209,6 +211,7 @@ async fn image_attachment_oversized_and_malformed_base64_rejected_across_provide
         size_bytes: 16,
         path: None,
         data_base64: Some("not!valid\r\nbase64".into()),
+        blob_sha256: None,
     };
 
     for att in [huge_meta, huge_b64, bad_b64] {
@@ -295,6 +298,7 @@ async fn text_attachment_fenced_formatting_truncation_and_binary_skip_across_pro
         size_bytes: 0,
         path: None,
         data_base64: Some(format!("a{}", "🦀".repeat(200_000))),
+        blob_sha256: None,
     };
 
     let msg = user_msg_with_attachments(

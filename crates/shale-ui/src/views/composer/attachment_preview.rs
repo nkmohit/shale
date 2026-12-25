@@ -33,6 +33,7 @@ impl AttachmentPreviewFingerprint {
         att.name.hash(&mut hasher);
         att.mime_type.hash(&mut hasher);
         att.size_bytes.hash(&mut hasher);
+        att.blob_sha256.hash(&mut hasher);
         let data_len = att.data_base64.as_deref().map(|raw| {
             let bytes = raw.as_bytes();
             let len = bytes.len();
@@ -76,6 +77,37 @@ pub(crate) struct ComposerAttachmentPreviewCache {
 impl ComposerAttachmentPreviewCache {
     pub(crate) const CAP: usize = ATTACHMENT_PREVIEW_CACHE_CAP;
 
+    /// Returns a cached preview snippet if already computed for `(id, fingerprint)`.
+    #[must_use]
+    pub(crate) fn peek(
+        &self,
+        id: AttachmentId,
+        fingerprint: AttachmentPreviewFingerprint,
+    ) -> Option<SharedString> {
+        self.entries
+            .iter()
+            .rposition(|entry| entry.id == id && entry.fingerprint == fingerprint)
+            .map(|pos| self.entries[pos].preview.clone())
+    }
+
+    /// Inserts a precomputed preview snippet under `(id, fingerprint)`.
+    pub(crate) fn insert_with_fingerprint(
+        &mut self,
+        id: AttachmentId,
+        fingerprint: AttachmentPreviewFingerprint,
+        preview: SharedString,
+    ) {
+        self.entries.retain(|entry| entry.id != id);
+        if self.entries.len() >= Self::CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push(AttachmentPreviewCacheEntry {
+            id,
+            fingerprint,
+            preview,
+        });
+    }
+
     /// Returns a cached preview snippet or decodes and caches it on a miss.
     #[must_use]
     pub(crate) fn get_or_compute(&mut self, att: &Attachment) -> SharedString {
@@ -95,15 +127,7 @@ impl ComposerAttachmentPreviewCache {
 
         let preview = build_attachment_preview_body(att);
         self.computations = self.computations.saturating_add(1);
-        self.entries.retain(|entry| entry.id != att.id);
-        if self.entries.len() >= Self::CAP {
-            self.entries.remove(0);
-        }
-        self.entries.push(AttachmentPreviewCacheEntry {
-            id: att.id,
-            fingerprint,
-            preview: preview.clone(),
-        });
+        self.insert_with_fingerprint(att.id, fingerprint, preview.clone());
         preview
     }
 
@@ -128,36 +152,46 @@ impl ComposerAttachmentPreviewCache {
     }
 }
 
+/// Formats the 4-line / 280-char decoded text snippet preview for a non-image attachment.
+#[must_use]
+pub(crate) fn format_text_preview_body(
+    name: &str,
+    size_bytes: u64,
+    data_base64: Option<&str>,
+) -> SharedString {
+    let body = data_base64
+        .and_then(decode_base64_utf8)
+        .map(|text| {
+            let snippet: String = text.lines().take(4).collect::<Vec<_>>().join("\n");
+            if snippet.chars().count() > 280 {
+                let head: String = snippet.chars().take(279).collect();
+                format!("{head}…")
+            } else {
+                snippet
+            }
+        })
+        .unwrap_or_else(|| format!("{name} ({})", format_bytes(size_bytes)));
+    SharedString::from(body)
+}
+
 /// Builds the 4-line / 280-char decoded preview body for a composer attachment.
 #[must_use]
 fn build_attachment_preview_body(att: &Attachment) -> SharedString {
-    let body = match att.kind {
-        AttachmentKind::Image => format!(
+    match att.kind {
+        AttachmentKind::Image => SharedString::from(format!(
             "Image attachment ({}) · {}",
             att.mime_type,
             format_bytes(att.size_bytes),
-        ),
-        AttachmentKind::File if att.is_pdf() => format!(
+        )),
+        AttachmentKind::File if att.is_pdf() => SharedString::from(format!(
             "PDF document ({}) · {}",
             att.mime_type,
             format_bytes(att.size_bytes),
-        ),
-        AttachmentKind::File | AttachmentKind::TextSnippet => att
-            .data_base64
-            .as_deref()
-            .and_then(decode_base64_utf8)
-            .map(|text| {
-                let snippet: String = text.lines().take(4).collect::<Vec<_>>().join("\n");
-                if snippet.chars().count() > 280 {
-                    let head: String = snippet.chars().take(279).collect();
-                    format!("{head}…")
-                } else {
-                    snippet
-                }
-            })
-            .unwrap_or_else(|| format!("{} ({})", att.name, format_bytes(att.size_bytes))),
-    };
-    SharedString::from(body)
+        )),
+        AttachmentKind::File | AttachmentKind::TextSnippet => {
+            format_text_preview_body(&att.name, att.size_bytes, att.data_base64.as_deref())
+        }
+    }
 }
 
 /// Returns a cached attachment preview snippet backed by `cache` (O(1) refcount clone on hit).

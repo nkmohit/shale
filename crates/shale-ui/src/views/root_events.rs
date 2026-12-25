@@ -206,6 +206,32 @@ impl ShaleRootView {
             }
             return;
         }
+        if let CoreEvent::AttachmentBlobLoaded {
+            sha256,
+            data_base64,
+        } = event
+        {
+            let (previews, next_job, matched_attachment) = self
+                .attachment_cache
+                .get_mut()
+                .on_blob_loaded(&sha256, data_base64.as_deref());
+            if !previews.is_empty() {
+                let mut preview_cache = self.composer_attachment_preview_cache.borrow_mut();
+                for (id, fingerprint, preview) in previews {
+                    preview_cache.insert_with_fingerprint(id, fingerprint, preview);
+                }
+            }
+            if let Some(job) = next_job {
+                let entity = cx.entity();
+                super::attachments::start_decode(&entity, job, cx);
+            }
+            let matched_generated =
+                self.on_generated_image_blob_loaded(&sha256, data_base64.as_deref(), cx);
+            if matched_attachment || matched_generated {
+                cx.notify();
+            }
+            return;
+        }
         let previous_chat = self.state.active_conversation_id();
         let was_confirming_delete = self.state.pending_delete.is_some();
         let Some(event) = self.apply_mcp_context_event(event, window, cx) else {

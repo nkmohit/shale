@@ -659,6 +659,11 @@ pub enum CoreEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_url: Option<String>,
     },
+    /// Response to [`AppCommand::LoadAttachmentBlob`] with base64-encoded bytes, or `None` if missing.
+    AttachmentBlobLoaded {
+        sha256: String,
+        data_base64: Option<String>,
+    },
     /// Manual opt-in release update check completed.
     UpdateCheckCompleted { status: UpdateCheckStatus },
     /// Updated global hotkey daemon status, active backend, and diagnostics.

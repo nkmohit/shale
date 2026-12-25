@@ -89,6 +89,7 @@ mod tests {
             size_bytes: 1,
             path: None,
             data_base64: Some("YQ==".into()),
+            blob_sha256: None,
         };
         let (a, b) = (attachment("a"), attachment("b"));
         let earlier = UnsentDraft {

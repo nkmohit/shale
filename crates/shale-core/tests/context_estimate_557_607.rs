@@ -24,6 +24,7 @@ fn message_with_screenshot() -> Message {
         size_bytes: 1_500_000,
         path: None,
         data_base64: Some(encode_base64(&png)),
+        blob_sha256: None,
     });
     message
 }

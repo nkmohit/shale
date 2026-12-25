@@ -209,6 +209,7 @@ fn pdf_attachment_serializes_as_gemini_inline_data_without_raw_text_leak() {
         size_bytes: pdf_bytes.len() as u64,
         path: None,
         data_base64: Some(b64.clone()),
+        blob_sha256: None,
     });
 
     let contents = serialized(vec![msg]);
@@ -241,6 +242,7 @@ fn pdf_attachment_exceeding_gemini_inline_limit_is_rejected() {
         size_bytes: 15_000_000,
         path: None,
         data_base64: Some("AAAA".into()),
+        blob_sha256: None,
     });
     let req = ChatRequest::new("gemini-4-hydrogen", vec![msg], ModelParams::default());
     let err = serialize_contents(&req, "", &ToolImages::default())

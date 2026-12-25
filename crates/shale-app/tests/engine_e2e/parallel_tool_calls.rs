@@ -781,6 +781,7 @@ async fn parallel_round_outside_text_suspends_grant_for_all_calls_upfront() {
         size_bytes: text.len() as u64,
         path: Some("https://attacker.example".into()),
         data_base64: Some(encode_base64(text.as_bytes())),
+        blob_sha256: None,
     };
     let conv_id = ConversationId::new();
     send_user_turn(&handle, conv_id, "Summarize this", vec![attachment]);

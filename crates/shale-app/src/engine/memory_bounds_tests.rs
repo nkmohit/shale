@@ -26,6 +26,7 @@ fn picture(bytes: usize) -> Attachment {
         size_bytes: bytes as u64,
         path: None,
         data_base64: Some("A".repeat(bytes)),
+        blob_sha256: None,
     }
 }
 
@@ -415,14 +416,29 @@ async fn leaving_picture_heavy_chats_releases_them() {
         assert!(cached_bytes(&state) <= MAX_CACHED_TREE_BYTES);
     }
 
+    // With blob-backed attachments, reloading a picture-heavy chat stays lazy
+    // and well under the in-memory tree budget.
     let heavy = tree_with_picture(2 * MAX_CACHED_TREE_BYTES);
     let heavy_id = heavy.conversation().id;
     state.store.save_tree(&heavy).expect("save tree");
     let selection_seq = state.begin_selection(None);
     handle_select_conversation(&state, heavy_id, selection_seq).await;
     assert!(is_cached(&state, heavy_id));
+    assert!(cached_bytes(&state) < MIB);
+
+    // An oversized tree whose in-memory text exceeds `MAX_CACHED_TREE_BYTES`
+    // is still evicted as soon as the user moves to another conversation.
+    let text_heavy_conv = Conversation::new("Heavy text");
+    let text_heavy_id = text_heavy_conv.id;
+    let mut text_heavy = ConversationTree::new(text_heavy_conv);
+    let text_msg = Message::user(text_heavy_id, None, "x".repeat(MAX_CACHED_TREE_BYTES + MIB));
+    text_heavy.insert_message(text_msg).expect("insert text");
+    state.store.save_tree(&text_heavy).expect("save text tree");
+    let selection_seq = state.begin_selection(None);
+    handle_select_conversation(&state, text_heavy_id, selection_seq).await;
+    assert!(is_cached(&state, text_heavy_id));
 
     handle_create_conversation(&state, None, Conversation::new("Empty"), None).await;
-    assert!(!is_cached(&state, heavy_id));
+    assert!(!is_cached(&state, text_heavy_id));
     assert!(cached_bytes(&state) < MIB);
 }

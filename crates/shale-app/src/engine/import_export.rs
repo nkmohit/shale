@@ -315,7 +315,14 @@ fn render_export(
             export_conversation_markdown(tree),
             RedactionCounts::default(),
         ),
-        ExportFormat::Json => (export_conversation_json(tree)?, RedactionCounts::default()),
+        ExportFormat::Json => {
+            let mut hydrated = tree.clone();
+            store.hydrate_tree(&mut hydrated)?;
+            (
+                export_conversation_json(&hydrated)?,
+                RedactionCounts::default(),
+            )
+        }
         ExportFormat::Html(options) => {
             let export = render_html_export(store, tree, &options)?;
             (export.html, export.redactions)
@@ -422,8 +429,16 @@ fn render_html_export(
     .system_prompt();
     // Older and imported conversations can hold pictures with their original metadata.
     let clean_picture = |data: &str| Ok(clean_base64_image(data)?.map(|image| image.data_base64));
+    let mut hydrated;
+    let export_tree = if options.attachments {
+        hydrated = tree.clone();
+        store.hydrate_tree(&mut hydrated)?;
+        &hydrated
+    } else {
+        tree
+    };
     Ok(export_conversation_html(
-        tree,
+        export_tree,
         system_prompt.as_deref(),
         options,
         &clean_picture,
@@ -1398,6 +1413,7 @@ pub(super) fn dispatch_save_image(state: &Arc<EngineState>, attachment: Box<Atta
     let export_dir_override = state.config.export_dir_override.clone();
     let flatpak_sandbox = state.config.flatpak_sandbox;
     let task_key = super::scheduler::BackgroundTaskKey::SaveImage(attachment.id);
+    let store_for_blob = Arc::clone(&state.store);
     if !state.try_spawn_background_task(task_key, move |_cancel| async move {
         let res = tokio::task::spawn_blocking(move || {
             if flatpak_sandbox {
@@ -1405,13 +1421,20 @@ pub(super) fn dispatch_save_image(state: &Arc<EngineState>, attachment: Box<Atta
                     "the Flatpak version of Shale cannot reach your Downloads folder".to_owned(),
                 );
             }
-            let bytes = attachment
-                .data_base64
-                .as_deref()
-                .filter(|_| attachment.kind == shale_core::AttachmentKind::Image)
-                .and_then(shale_core::decode_base64)
-                .filter(|bytes| !bytes.is_empty())
-                .ok_or_else(|| "the image data is missing or damaged".to_owned())?;
+            let bytes = if attachment.kind != shale_core::AttachmentKind::Image {
+                None
+            } else if let Some(data) = attachment.data_base64.as_deref() {
+                shale_core::decode_base64(data)
+            } else if let Some(sha256) = attachment.blob_sha256.as_deref() {
+                store_for_blob
+                    .get_attachment_blob(sha256)
+                    .map_err(|err| err.to_string())?
+                    .map(|(_mime, raw)| raw)
+            } else {
+                None
+            }
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or_else(|| "the image data is missing or damaged".to_owned())?;
             // The extension follows the image type, never the stored name: imported
             // chats can carry any name.
             let extension = match attachment.mime_type.as_str() {

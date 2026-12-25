@@ -217,6 +217,7 @@ async fn html_export_removes_metadata_from_older_pictures_655() {
             size_bytes: 1,
             path: None,
             data_base64: Some(data.clone()),
+            blob_sha256: None,
         })
         .collect();
     store.insert_message(&message).unwrap();

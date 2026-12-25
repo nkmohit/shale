@@ -1027,6 +1027,41 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         AppCommand::SaveImage { attachment } => {
             dispatch_save_image(state, attachment);
         }
+        AppCommand::LoadAttachmentBlob { sha256 } => {
+            let s = Arc::clone(state);
+            let store = Arc::clone(&state.store);
+            tokio::spawn(async move {
+                let sha256_on_panic = sha256.clone();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let result = store.get_attachment_blob(&sha256);
+                    (sha256, result)
+                })
+                .await;
+                match loaded {
+                    Ok((sha256, Ok(blob))) => {
+                        s.emit(CoreEvent::AttachmentBlobLoaded {
+                            sha256,
+                            data_base64: blob
+                                .map(|(_mime, bytes)| shale_core::encode_base64(&bytes)),
+                        });
+                    }
+                    Ok((sha256, Err(err))) => {
+                        tracing::warn!(error = %err, "failed to load attachment blob");
+                        s.emit(CoreEvent::AttachmentBlobLoaded {
+                            sha256,
+                            data_base64: None,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "attachment blob load task panicked");
+                        s.emit(CoreEvent::AttachmentBlobLoaded {
+                            sha256: sha256_on_panic,
+                            data_base64: None,
+                        });
+                    }
+                }
+            });
+        }
         AppCommand::BackupDatabase => {
             let s = Arc::clone(state);
             if !state

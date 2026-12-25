@@ -65,6 +65,7 @@ fn image(name: &str, mime_type: &str, bytes: &[u8]) -> Attachment {
         size_bytes: bytes.len() as u64,
         path: None,
         data_base64: Some(shale_core::encode_base64(bytes)),
+        blob_sha256: None,
     }
 }
 
@@ -255,7 +256,8 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
     }
 
     // Only the request is adjusted; the stored message keeps the original images.
-    let stored = store.load_tree(conversation.id).expect("tree");
+    let mut stored = store.load_tree(conversation.id).expect("tree");
+    store.hydrate_tree(&mut stored).expect("hydrate tree");
     let stored = stored.get(stuck.id).expect("stuck message");
     assert_eq!(stored.attachments, stuck.attachments);
     engine.shutdown();

@@ -7,7 +7,7 @@
 //! small result is kept in a cache. Each image sits in a box of fixed height, so a finished
 //! decode never changes the height of a virtualized row.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -62,6 +62,8 @@ enum CachedImage {
 #[derive(Default)]
 pub(crate) struct GeneratedImageCache {
     entries: VecDeque<(AttachmentId, CachedImage)>,
+    requested_blobs: HashSet<String>,
+    waiting: Vec<(AttachmentId, String, String)>,
 }
 
 impl GeneratedImageCache {
@@ -77,14 +79,48 @@ impl GeneratedImageCache {
     /// caller must release.
     fn insert(&mut self, id: AttachmentId, image: CachedImage) -> Option<Arc<RenderImage>> {
         self.entries.retain(|(key, _)| *key != id);
+        if !matches!(image, CachedImage::Loading) {
+            self.waiting.retain(|(waiting_id, _, _)| *waiting_id != id);
+        }
         self.entries.push_back((id, image));
         if self.entries.len() <= MAX_CACHED_IMAGES {
             return None;
         }
         match self.entries.pop_front() {
             Some((_, CachedImage::Ready(image))) => Some(image),
+            Some((evicted_id, CachedImage::Loading)) => {
+                self.waiting
+                    .retain(|(waiting_id, _, _)| *waiting_id != evicted_id);
+                None
+            }
             _ => None,
         }
+    }
+
+    pub(crate) fn clear_pending(&mut self) {
+        self.requested_blobs.clear();
+        let waiting_ids: HashSet<AttachmentId> =
+            self.waiting.drain(..).map(|(id, _, _)| id).collect();
+        if !waiting_ids.is_empty() {
+            self.entries.retain(|(id, image)| {
+                !(waiting_ids.contains(id) && matches!(image, CachedImage::Loading))
+            });
+        }
+    }
+
+    fn take_waiting(&mut self, sha256: &str) -> Vec<(AttachmentId, String)> {
+        self.requested_blobs.remove(sha256);
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        for (id, mime_type, waiting_sha) in std::mem::take(&mut self.waiting) {
+            if waiting_sha == sha256 {
+                ready.push((id, mime_type));
+            } else {
+                keep.push((id, mime_type, waiting_sha));
+            }
+        }
+        self.waiting = keep;
+        ready
     }
 }
 
@@ -144,18 +180,13 @@ impl ShaleRootView {
         }
     }
 
-    /// Returns the decoded image, starting a background decode on first use.
-    fn generated_image(&self, att: &Attachment, cx: &mut Context<Self>) -> CachedImage {
-        let cached = self.generated_image_cache.borrow_mut().get(att.id);
-        if let Some(cached) = cached {
-            return cached;
-        }
-        let Some(data) = att.data_base64.clone() else {
-            return CachedImage::Failed;
-        };
-        let id = att.id;
-        let mime_type = att.mime_type.clone();
-        self.cache_generated_image(id, CachedImage::Loading, cx);
+    fn start_generated_image_decode(
+        &self,
+        id: AttachmentId,
+        mime_type: String,
+        data: String,
+        cx: &mut Context<Self>,
+    ) {
         let decode = cx
             .background_executor()
             .spawn(async move { decode_attachment(&mime_type, &data) });
@@ -167,6 +198,56 @@ impl ShaleRootView {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn on_generated_image_blob_loaded(
+        &self,
+        sha256: &str,
+        data_base64: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let waiting = self.generated_image_cache.borrow_mut().take_waiting(sha256);
+        let matched = !waiting.is_empty();
+        for (id, mime_type) in waiting {
+            match data_base64 {
+                Some(data) => {
+                    self.start_generated_image_decode(id, mime_type, data.to_owned(), cx);
+                }
+                None => self.cache_generated_image(id, CachedImage::Failed, cx),
+            }
+        }
+        matched
+    }
+
+    /// Returns the decoded image, starting a background decode on first use.
+    fn generated_image(&self, att: &Attachment, cx: &mut Context<Self>) -> CachedImage {
+        let cached = self.generated_image_cache.borrow_mut().get(att.id);
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let id = att.id;
+        let mime_type = att.mime_type.clone();
+        if let Some(data) = att.data_base64.clone() {
+            self.cache_generated_image(id, CachedImage::Loading, cx);
+            self.start_generated_image_decode(id, mime_type, data, cx);
+            return CachedImage::Loading;
+        }
+        let Some(sha256) = att.blob_sha256.clone().filter(|sha| !sha.trim().is_empty()) else {
+            return CachedImage::Failed;
+        };
+        let should_request = {
+            let mut cache = self.generated_image_cache.borrow_mut();
+            let evicted = cache.insert(id, CachedImage::Loading);
+            if let Some(evicted) = evicted {
+                cx.drop_image(evicted, None);
+            }
+            cache.waiting.retain(|(waiting_id, _, _)| *waiting_id != id);
+            cache.waiting.push((id, mime_type, sha256.clone()));
+            cache.requested_blobs.insert(sha256.clone())
+        };
+        if should_request {
+            (self.on_command)(AppCommand::LoadAttachmentBlob { sha256 });
+        }
         CachedImage::Loading
     }
 

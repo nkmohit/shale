@@ -693,6 +693,7 @@ fn no_secret_reaches_the_folder_or_the_database() {
         size_bytes: 2,
         path: Some("/private/location/notes.txt".into()),
         data_base64: Some("aGk=".into()),
+        blob_sha256: None,
     });
     a.insert_message(&with_file).unwrap();
     sync(&a);
@@ -776,6 +777,7 @@ fn attachments_do_not_reveal_where_they_came_from() {
             size_bytes: 2,
             path: Some((*path).into()),
             data_base64: Some("aGk=".into()),
+            blob_sha256: None,
         })
         .collect();
     a.insert_message(&message).unwrap();
@@ -845,6 +847,7 @@ fn tool_calls_do_not_reveal_the_search_server_or_any_source() {
         size_bytes: 2,
         path: Some("https://files.example.com/s/link-secret".into()),
         data_base64: Some("aGk=".into()),
+        blob_sha256: None,
     };
     let file = Attachment {
         id: AttachmentId::new(),

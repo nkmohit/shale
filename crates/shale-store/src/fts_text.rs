@@ -24,6 +24,12 @@ const FTS_TEXT_SQL_FUNCTION: &str = "shale_fts_text";
 const FTS_TOOL_TEXT_SQL_FUNCTION: &str = "shale_fts_tool_text";
 /// Name of the SQL function that extracts searchable names and decoded plain text from `messages.attachments_json`.
 const FTS_ATTACHMENT_TEXT_SQL_FUNCTION: &str = "shale_fts_attachment_text";
+/// Name of the SQL predicate checking whether attachment metadata denotes a textual attachment.
+const FTS_IS_TEXTUAL_ATTACHMENT_SQL_FUNCTION: &str = "shale_fts_is_textual_attachment";
+/// Name of the SQL function that formats one attachment entry (name + clean text) from inline or blob data.
+const FTS_ATTACHMENT_ENTRY_SQL_FUNCTION: &str = "shale_fts_attachment_entry";
+/// Name of the SQL aggregate that joins non-empty fragments up to `MAX_FTS_FIELD_BYTES`.
+const FTS_JOIN_BOUNDED_SQL_FUNCTION: &str = "shale_fts_join_bounded";
 
 /// Maximum UTF-8 bytes extracted per message for `tool_text` or `attachment_text`.
 const MAX_FTS_FIELD_BYTES: usize = 256 * 1024;
@@ -146,7 +152,95 @@ pub(crate) fn extract_tool_calls_fts_text(raw_json: &str) -> String {
 /// by [`shale_core::tokens::is_textual_attachment`] have their base64 payload decoded and
 /// validated as clean UTF-8 text (bounded by [`MAX_INDEXABLE_ATTACHMENT_TEXT_BYTES`]).
 /// Corrupt JSON yields `""`.
+fn attachment_from_metadata(
+    name: &str,
+    mime_type: &str,
+    kind_raw: Option<&str>,
+    path: Option<String>,
+) -> shale_core::Attachment {
+    let kind = match kind_raw {
+        Some("image") => shale_core::AttachmentKind::Image,
+        Some("text_snippet") => shale_core::AttachmentKind::TextSnippet,
+        _ => shale_core::AttachmentKind::File,
+    };
+    shale_core::Attachment {
+        id: shale_core::AttachmentId::from_uuid(uuid::Uuid::nil()),
+        name: name.to_owned(),
+        mime_type: mime_type.to_owned(),
+        kind,
+        size_bytes: 0,
+        path,
+        data_base64: None,
+        blob_sha256: None,
+    }
+}
+
+fn extract_single_attachment_fts_text(
+    name: &str,
+    mime_type: &str,
+    kind_raw: Option<&str>,
+    path: Option<String>,
+    data_base64: Option<&str>,
+    blob_bytes: Option<&[u8]>,
+    blob_truncated: bool,
+) -> String {
+    let attachment = attachment_from_metadata(name, mime_type, kind_raw, path);
+    let mut out = String::new();
+    let redacted = attachment.redacted_name();
+    if !redacted.is_empty() {
+        push_bounded_fragment(&mut out, &redacted, MAX_FTS_FIELD_BYTES);
+    }
+    if shale_core::tokens::is_textual_attachment(&attachment) {
+        let decoded = if let Some(raw_b64) = data_base64 {
+            decode_clean_attachment_text(raw_b64)
+        } else if let Some(bytes) = blob_bytes {
+            decode_clean_attachment_bytes(bytes, blob_truncated)
+        } else {
+            None
+        };
+        if let Some(decoded) = decoded {
+            push_bounded_fragment(&mut out, &decoded, MAX_FTS_FIELD_BYTES);
+        }
+    }
+    out
+}
+
+struct BlobPrefix {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
 pub(crate) fn extract_attachments_fts_text(raw_json: &str) -> String {
+    extract_attachments_fts_text_with_lookup(raw_json, |_| None)
+}
+
+pub(crate) fn extract_attachments_fts_text_conn(conn: &Connection, raw_json: &str) -> String {
+    extract_attachments_fts_text_with_lookup(raw_json, |sha256| {
+        if !crate::attachments::is_valid_sha256_hex(sha256) {
+            return None;
+        }
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT substr(bytes, 1, ?2), size FROM attachment_blobs WHERE sha256 = ?1",
+            )
+            .ok()?;
+        let row: Option<(Vec<u8>, i64)> = rusqlite::OptionalExtension::optional(stmt.query_row(
+            rusqlite::params![sha256, MAX_INDEXABLE_ATTACHMENT_TEXT_BYTES as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ))
+        .ok()
+        .flatten();
+        row.map(|(bytes, size)| BlobPrefix {
+            bytes,
+            truncated: size > MAX_INDEXABLE_ATTACHMENT_TEXT_BYTES as i64,
+        })
+    })
+}
+
+fn extract_attachments_fts_text_with_lookup(
+    raw_json: &str,
+    lookup_blob: impl Fn(&str) -> Option<BlobPrefix>,
+) -> String {
     let trimmed = raw_json.trim();
     if trimmed.is_empty() || trimmed == "[]" {
         return String::new();
@@ -175,29 +269,32 @@ pub(crate) fn extract_attachments_fts_text(raw_json: &str) -> String {
             .get("path")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        let kind = match obj.get("kind").and_then(serde_json::Value::as_str) {
-            Some("image") => shale_core::AttachmentKind::Image,
-            Some("text_snippet") => shale_core::AttachmentKind::TextSnippet,
-            _ => shale_core::AttachmentKind::File,
+        let kind = obj.get("kind").and_then(serde_json::Value::as_str);
+        let data_base64 = obj.get("data_base64").and_then(serde_json::Value::as_str);
+        let loaded_blob = if data_base64.is_none()
+            && let Some(sha256) = obj.get("blob_sha256").and_then(serde_json::Value::as_str)
+            && shale_core::tokens::is_textual_attachment(&attachment_from_metadata(
+                name, mime_type, kind, None,
+            )) {
+            lookup_blob(sha256)
+        } else {
+            None
         };
-        let attachment = shale_core::Attachment {
-            id: shale_core::AttachmentId::from_uuid(uuid::Uuid::nil()),
-            name: name.to_owned(),
-            mime_type: mime_type.to_owned(),
+        let (blob_bytes, blob_truncated) = match loaded_blob.as_ref() {
+            Some(prefix) => (Some(prefix.bytes.as_slice()), prefix.truncated),
+            None => (None, false),
+        };
+        let entry = extract_single_attachment_fts_text(
+            name,
+            mime_type,
             kind,
-            size_bytes: 0,
             path,
-            data_base64: None,
-        };
-        let redacted = attachment.redacted_name();
-        if !redacted.is_empty() {
-            push_bounded_fragment(&mut out, &redacted, MAX_FTS_FIELD_BYTES);
-        }
-        if shale_core::tokens::is_textual_attachment(&attachment)
-            && let Some(raw_b64) = obj.get("data_base64").and_then(serde_json::Value::as_str)
-            && let Some(decoded) = decode_clean_attachment_text(raw_b64)
-        {
-            push_bounded_fragment(&mut out, &decoded, MAX_FTS_FIELD_BYTES);
+            data_base64,
+            blob_bytes,
+            blob_truncated,
+        );
+        if !entry.is_empty() {
+            push_bounded_fragment(&mut out, &entry, MAX_FTS_FIELD_BYTES);
         }
     }
     out
@@ -216,17 +313,23 @@ fn decode_clean_attachment_text(raw_b64: &str) -> Option<String> {
     } else {
         trimmed
     };
-    let mut bytes = shale_core::mention::decode_base64(slice)?;
-    if bytes.is_empty() || bytes.contains(&0) {
+    let bytes = shale_core::mention::decode_base64(slice)?;
+    decode_clean_attachment_bytes(&bytes, truncated)
+}
+
+fn decode_clean_attachment_bytes(raw: &[u8], truncated: bool) -> Option<String> {
+    let limit = raw.len().min(MAX_INDEXABLE_ATTACHMENT_TEXT_BYTES);
+    let was_truncated = truncated || raw.len() > MAX_INDEXABLE_ATTACHMENT_TEXT_BYTES;
+    let slice = &raw[..limit];
+    if slice.is_empty() || slice.contains(&0) {
         return None;
     }
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
-            let valid_up_to = err.utf8_error().valid_up_to();
-            bytes = err.into_bytes();
-            bytes.truncate(valid_up_to);
-            String::from_utf8(bytes).ok()?
+    let text = match std::str::from_utf8(slice) {
+        Ok(text) => text.to_owned(),
+        Err(err) if was_truncated && err.error_len().is_none() => {
+            std::str::from_utf8(&slice[..err.valid_up_to()])
+                .ok()?
+                .to_owned()
         }
         Err(_) => return None,
     };
@@ -441,7 +544,87 @@ pub(crate) fn register_sql_function(conn: &Connection) -> rusqlite::Result<()> {
         };
         let text = String::from_utf8_lossy(bytes);
         Ok(extract_attachments_fts_text(&text))
-    })
+    })?;
+    conn.create_scalar_function(FTS_IS_TEXTUAL_ATTACHMENT_SQL_FUNCTION, 3, flags, |ctx| {
+        let name = opt_lossy_text(ctx, 0).unwrap_or_default();
+        let mime_type = opt_lossy_text(ctx, 1).unwrap_or_default();
+        let kind = opt_lossy_text(ctx, 2);
+        let attachment = attachment_from_metadata(&name, &mime_type, kind.as_deref(), None);
+        Ok(i64::from(shale_core::tokens::is_textual_attachment(
+            &attachment,
+        )))
+    })?;
+    conn.create_scalar_function(FTS_ATTACHMENT_ENTRY_SQL_FUNCTION, 7, flags, |ctx| {
+        let name = opt_lossy_text(ctx, 0).unwrap_or_default();
+        let mime_type = opt_lossy_text(ctx, 1).unwrap_or_default();
+        let kind = opt_lossy_text(ctx, 2);
+        let path = opt_lossy_text(ctx, 3);
+        let data_base64 = opt_lossy_text(ctx, 4);
+        let blob_bytes = match ctx.get_raw(5) {
+            rusqlite::types::ValueRef::Blob(bytes) => Some(bytes),
+            _ => None,
+        };
+        let blob_truncated = match ctx.get_raw(6) {
+            rusqlite::types::ValueRef::Integer(size) => {
+                size > MAX_INDEXABLE_ATTACHMENT_TEXT_BYTES as i64
+            }
+            _ => false,
+        };
+        Ok(extract_single_attachment_fts_text(
+            &name,
+            &mime_type,
+            kind.as_deref(),
+            path,
+            data_base64.as_deref(),
+            blob_bytes,
+            blob_truncated,
+        ))
+    })?;
+    conn.create_aggregate_function(
+        FTS_JOIN_BOUNDED_SQL_FUNCTION,
+        1,
+        flags,
+        BoundedJoinAggregate,
+    )
+}
+
+fn opt_lossy_text(ctx: &rusqlite::functions::Context<'_>, idx: usize) -> Option<String> {
+    match ctx.get_raw(idx) {
+        rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => {
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+struct BoundedJoinAggregate;
+
+impl rusqlite::functions::Aggregate<String, String> for BoundedJoinAggregate {
+    fn init(&self, _ctx: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<String> {
+        Ok(String::new())
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut String,
+    ) -> rusqlite::Result<()> {
+        if acc.len() >= MAX_FTS_FIELD_BYTES {
+            return Ok(());
+        }
+        if let Some(fragment) = opt_lossy_text(ctx, 0) {
+            push_bounded_fragment(acc, &fragment, MAX_FTS_FIELD_BYTES);
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _ctx: &mut rusqlite::functions::Context<'_>,
+        acc: Option<String>,
+    ) -> rusqlite::Result<String> {
+        Ok(acc.unwrap_or_default())
+    }
 }
 
 #[cfg(test)]

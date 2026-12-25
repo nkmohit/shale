@@ -266,15 +266,20 @@ async fn load_arena_history(
     prompt.id = context.user_message_id;
     history.push(prompt);
     if history.iter().any(|m| !m.attachments.is_empty()) {
-        // Images stored by older versions still hold their metadata, such as the location.
+        // Hydrate lazy attachment blobs for the active path, and strip metadata
+        // left in images stored by older versions or imports.
         let task_state = Arc::clone(state);
         let (cleaned, omitted) = tokio::task::spawn_blocking(move || {
+            task_state
+                .store
+                .hydrate_messages(&mut history)
+                .map_err(|err| format!("Could not load attachments: {err}"))?;
             let omitted = clean_history_images(&mut history);
             task_state.cache_cleaned_images(conversation_id, &history);
-            (history, omitted)
+            Ok::<_, String>((history, omitted))
         })
         .await
-        .map_err(|err| format!("Could not remove image metadata: {err}"))?;
+        .map_err(|err| format!("Could not remove image metadata: {err}"))??;
         state.notify_images_not_sent(&omitted);
         history = cleaned;
     }
@@ -1650,6 +1655,7 @@ mod tests {
             size_bytes: 3,
             path: None,
             data_base64: Some("AAAA".into()),
+            blob_sha256: None,
         });
         let mut completion = ArenaColumnCompletion {
             session_id: ArenaSessionId::new(),

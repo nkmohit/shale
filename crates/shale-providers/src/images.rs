@@ -101,6 +101,7 @@ fn image_attachment(bytes: &[u8], label: &str) -> Result<Attachment, ProviderErr
         size_bytes: bytes.len() as u64,
         path: None,
         data_base64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        blob_sha256: None,
     })
 }
 

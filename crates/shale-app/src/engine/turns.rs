@@ -215,8 +215,10 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         let user_msg = tree.insert_new_message(user_msg)?;
         let user_id = user_msg.id;
 
-        // Snapshot prompt history BEFORE appending the empty assistant placeholder.
-        let history: Vec<Message> = tree.active_path(user_id).into_iter().cloned().collect();
+        // Snapshot prompt history BEFORE appending the empty assistant placeholder,
+        // hydrating attachment blobs only for messages on the active path.
+        let mut history: Vec<Message> = tree.active_path(user_id).into_iter().cloned().collect();
+        store.hydrate_messages(&mut history)?;
 
         let assistant_msg = Message::assistant(
             conversation_id,
@@ -414,7 +416,9 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
         })?;
 
-        let history: Vec<Message> = tree.active_path(branched_id).into_iter().cloned().collect();
+        let mut history: Vec<Message> =
+            tree.active_path(branched_id).into_iter().cloned().collect();
+        store.hydrate_messages(&mut history)?;
 
         let assistant_msg = Message::assistant(
             conversation_id,
@@ -566,10 +570,11 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         })?;
         let parent_id = target.parent_id;
 
-        let history: Vec<Message> = match parent_id {
+        let mut history: Vec<Message> = match parent_id {
             Some(pid) => tree.active_path(pid).into_iter().cloned().collect(),
             None => Vec::new(),
         };
+        store.hydrate_messages(&mut history)?;
 
         let assistant_msg = Message::assistant(
             conversation_id,

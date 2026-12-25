@@ -56,6 +56,7 @@ fn import_markdown_roundtrip_strips_all_shale_trailers_and_is_stable_across_repe
         size_bytes: 1024,
         path: None,
         data_base64: None,
+        blob_sha256: None,
     });
     let u1_id = tree.insert_message(u1).unwrap();
 

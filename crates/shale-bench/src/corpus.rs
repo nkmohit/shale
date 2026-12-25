@@ -432,6 +432,7 @@ pub fn generate_mixed_thread(seed: u64, count: usize) -> Result<ConversationTree
                     size_bytes: 70,
                     path: None,
                     data_base64: Some(PIXEL_PNG_BASE64.to_owned()),
+                    blob_sha256: None,
                 });
             }
             message

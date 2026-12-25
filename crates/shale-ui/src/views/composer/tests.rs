@@ -86,6 +86,7 @@ fn make_text_attachment(id: AttachmentId, name: &str, text: &str) -> Attachment 
         size_bytes: text.len() as u64,
         path: None,
         data_base64: Some(shale_core::encode_base64(text.as_bytes())),
+        blob_sha256: None,
     }
 }
 
@@ -151,6 +152,7 @@ fn attachment_preview_cache_handles_images_invalid_base64_and_enforces_cap() {
         size_bytes: 2048,
         path: None,
         data_base64: None,
+        blob_sha256: None,
     };
     let img_a = cached_attachment_preview_body(&cache, &image);
     let img_b = cached_attachment_preview_body(&cache, &image);
@@ -166,6 +168,7 @@ fn attachment_preview_cache_handles_images_invalid_base64_and_enforces_cap() {
         size_bytes: 512,
         path: None,
         data_base64: Some("!!!not-valid-base64!!!".to_owned()),
+        blob_sha256: None,
     };
     let fallback_a = cached_attachment_preview_body(&cache, &invalid);
     let fallback_b = cached_attachment_preview_body(&cache, &invalid);
@@ -199,6 +202,7 @@ fn attachment_preview_cache_formats_pdf_without_dumping_raw_header() {
         size_bytes: pdf_bytes.len() as u64,
         path: None,
         data_base64: Some(shale_core::encode_base64(pdf_bytes)),
+        blob_sha256: None,
     };
     let body = cached_attachment_preview_body(&cache, &pdf);
     assert!(body.starts_with("PDF document (application/pdf)"));

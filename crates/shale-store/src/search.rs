@@ -9,14 +9,14 @@ use std::ops::Range;
 use std::time::Instant;
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
-use rusqlite::{params, params_from_iter};
+use rusqlite::{Connection, params, params_from_iter};
 use shale_core::{Role, SearchHit, SearchHitSource, SearchOptions, SearchPage, SearchSort};
 pub use shale_core::{SNIPPET_CLOSE, SNIPPET_OPEN};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::fts_text::{
-    REINDEX_BEFORE_SETTING_KEY, extract_attachments_fts_text, extract_tool_calls_fts_text,
+    REINDEX_BEFORE_SETTING_KEY, extract_attachments_fts_text_conn, extract_tool_calls_fts_text,
     is_unspaced_script, separate_unspaced_scripts,
 };
 use crate::repo::{enum_from_string, enum_to_string, from_micros, get_setting_tx, set_setting_tx};
@@ -681,6 +681,7 @@ fn query_message_hits_page(
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(sql_params))?;
     collect_message_hit_rows(
+        conn,
         &mut rows,
         match_finder,
         limit,
@@ -812,7 +813,7 @@ fn fetch_messages_by_rowids(
         let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
         while let Some(row) = rows.next()? {
             let seq: i64 = row.get(11)?;
-            let hit = read_message_hit_row(row, match_finder, false)?;
+            let hit = read_message_hit_row(conn, row, match_finder, false)?;
             let slot_idx = if let Some(map) = &pos_map {
                 map.get(&seq).copied()
             } else {
@@ -955,6 +956,7 @@ fn query_unfiltered_relevance_page(
 }
 
 fn collect_message_hit_rows(
+    conn: &Connection,
     rows: &mut rusqlite::Rows<'_>,
     match_finder: &MatchFinder,
     limit: usize,
@@ -968,6 +970,7 @@ fn collect_message_hit_rows(
             break;
         }
         hits.push(read_message_hit_row(
+            conn,
             row,
             match_finder,
             group_by_conversation,
@@ -977,6 +980,7 @@ fn collect_message_hit_rows(
 }
 
 fn read_message_hit_row(
+    conn: &Connection,
     row: &rusqlite::Row<'_>,
     match_finder: &MatchFinder,
     group_by_conversation: bool,
@@ -987,6 +991,7 @@ fn read_message_hit_row(
     let tool_json = row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?;
     let attachment_json = row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?;
     let (source, snippet) = resolve_hit_source_and_snippet(
+        conn,
         match_finder,
         content,
         reasoning,
@@ -1021,6 +1026,7 @@ fn read_message_hit_row(
 }
 
 fn resolve_hit_source_and_snippet(
+    conn: &Connection,
     match_finder: &MatchFinder,
     content: &str,
     reasoning: &str,
@@ -1059,7 +1065,7 @@ fn resolve_hit_source_and_snippet(
     }
 
     if attachment_json.len() > 2 && attachment_json.trim() != "[]" {
-        let attachment_text = extract_attachments_fts_text(attachment_json);
+        let attachment_text = extract_attachments_fts_text_conn(conn, attachment_json);
         if !attachment_text.is_empty() {
             let attachment_matches = match_finder.find(&attachment_text)?;
             if !attachment_matches.is_empty() {

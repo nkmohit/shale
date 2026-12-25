@@ -38,6 +38,12 @@ pub struct Attachment {
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_base64: Option<String>,
+    /// SHA-256 hex digest of raw bytes stored in the local `attachment_blobs` table.
+    ///
+    /// Set when a message is loaded lazily without hydrating `data_base64`. Never
+    /// sent across export, import, or sync boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_sha256: Option<String>,
 }
 
 /// Most pixels a generated image may have, in any shape. The largest size sold today, 8K,
@@ -56,16 +62,21 @@ pub(crate) fn count_images(attachments: &[Attachment]) -> u64 {
 }
 
 impl Attachment {
-    /// Returns `true` for an image whose data is stored, so that it can be sent to a model.
+    /// Returns `true` for an image whose data is stored (inline or as a content-addressed blob),
+    /// so that it can be sent to a model.
     ///
     /// Imported chats keep image attachments without data. No provider ever receives those.
     #[must_use]
     pub fn has_image_data(&self) -> bool {
         self.kind == AttachmentKind::Image
-            && self
+            && (self
                 .data_base64
                 .as_deref()
                 .is_some_and(|data| !data.trim().is_empty())
+                || self
+                    .blob_sha256
+                    .as_deref()
+                    .is_some_and(|sha| !sha.trim().is_empty()))
     }
 
     /// Returns `true` when this attachment represents a PDF document (`application/pdf`).
@@ -78,14 +89,18 @@ impl Attachment {
             })
     }
 
-    /// Returns `true` for a PDF attachment whose raw bytes are stored inline.
+    /// Returns `true` for a PDF attachment whose raw bytes are stored (inline or as a blob).
     #[must_use]
     pub fn has_pdf_data(&self) -> bool {
         self.is_pdf()
-            && self
+            && (self
                 .data_base64
                 .as_deref()
                 .is_some_and(|data| !data.trim().is_empty())
+                || self
+                    .blob_sha256
+                    .as_deref()
+                    .is_some_and(|sha| !sha.trim().is_empty()))
     }
 
     /// Returns the part of `path` that is safe to save or share.
@@ -171,6 +186,7 @@ impl fmt::Debug for Attachment {
             .field("size_bytes", &self.size_bytes)
             .field("path", &self.path)
             .field("data_base64", &data_summary)
+            .field("blob_sha256", &self.blob_sha256)
             .finish()
     }
 }

@@ -127,6 +127,7 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
         size_bytes: 12,
         path: None,
         data_base64: Some(shale_core::encode_base64(b"\0\0\0\x18ftypheic")),
+        blob_sha256: None,
     };
     let raw_attachment = || Attachment {
         id: AttachmentId::new(),
@@ -136,6 +137,7 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
         size_bytes: photo.len() as u64,
         path: None,
         data_base64: Some(shale_core::encode_base64(&photo)),
+        blob_sha256: None,
     };
 
     // A message stored by an older version, with the metadata still in place.
@@ -243,7 +245,8 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
         assert_clean_and_upright(data);
     }
 
-    let tree = store.load_tree(conversation.id).expect("tree");
+    let mut tree = store.load_tree(conversation.id).expect("tree");
+    store.hydrate_tree(&mut tree).expect("hydrate tree");
     let new_message = tree
         .all_messages()
         .find(|message| message.content.starts_with("And these?"))
@@ -258,8 +261,8 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
         assert_clean_and_upright(attachment.data_base64.as_deref().expect("data"));
     }
 
-    // The cached conversation now holds the cleaned photo, so later turns do not rotate and
-    // encode it again. The stored message and the image that cannot be cleaned are unchanged.
+    // Lazy blob-backed trees stay lightweight in the cache (no base64 pinned in memory),
+    // and the stored message and image that cannot be cleaned are unchanged.
     engine
         .send(AppCommand::SelectConversation {
             conversation_id: conversation.id,
@@ -279,10 +282,13 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
     let cached = cached_tree.get(old_message.id).expect("old message");
     assert_eq!(cached.content, old_message.content);
     assert_eq!(cached.attachments.len(), 2);
-    let cached_photo = cached.attachments[0].data_base64.as_deref().expect("data");
-    assert_clean_and_upright(cached_photo);
-    assert_eq!(sent_images(&body)[0], cached_photo);
-    assert_eq!(cached.attachments[1], old_message.attachments[1]);
+    assert!(
+        cached
+            .attachments
+            .iter()
+            .all(|att| att.data_base64.is_none() && att.blob_sha256.is_some()),
+        "cached blob-backed attachments stay lazy"
+    );
     assert_eq!(
         tree.get(old_message.id).expect("old message").attachments,
         old_message.attachments
@@ -306,7 +312,8 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
     let (body, warnings) = finish_turn(&listener, &mut events).await;
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(sent_images(&body).len(), 1);
-    let tree = store.load_tree(conversation.id).expect("tree");
+    let mut tree = store.load_tree(conversation.id).expect("tree");
+    store.hydrate_tree(&mut tree).expect("hydrate tree");
     let edited = tree
         .all_messages()
         .find(|message| message.content.starts_with("Which town?"))

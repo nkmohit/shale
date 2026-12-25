@@ -128,6 +128,7 @@ fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_th
             size_bytes: 4,
             path: Some(url.into()),
             data_base64: Some("cGFnZQ==".into()),
+            blob_sha256: None,
         },
         source_url: Some(url.into()),
     };
@@ -304,6 +305,7 @@ fn url_fetch_results_apply_only_to_the_requesting_window() {
             size_bytes: 4,
             path: Some(url.clone()),
             data_base64: Some("ZG9jcw==".into()),
+            blob_sha256: None,
         },
         source_url: Some(url.clone()),
     };

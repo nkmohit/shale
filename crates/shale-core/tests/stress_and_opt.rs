@@ -605,6 +605,7 @@ fn token_estimator_accuracy_code_prose_unicode_and_context_budget() {
         size_bytes: 120_000,
         path: Some("diagram.png".into()),
         data_base64: None,
+        blob_sha256: None,
     });
     let mut m2 = Message::assistant(
         conv_id,

@@ -104,6 +104,7 @@ fn conversation_tree_roundtrip_branching_and_fork_preservation() {
         size_bytes: 12,
         path: Some("/tmp/notes.png".into()),
         data_base64: Some("iVBORw0KGgo=".into()),
+        blob_sha256: None,
     });
     let u1_id = tree.insert_message(u1).unwrap();
 
@@ -199,18 +200,35 @@ fn conversation_tree_roundtrip_branching_and_fork_preservation() {
 
     let loaded_u1 = loaded.get(u1_id).unwrap();
     assert_eq!(loaded_u1.attachments.len(), 1);
+    assert!(loaded_u1.attachments[0].data_base64.is_none());
+    let expected_sha = loaded_u1.attachments[0].blob_sha256.clone();
+    assert!(expected_sha.is_some());
     assert_eq!(
-        loaded_u1.attachments[0].data_base64.as_deref(),
+        store.get_message(u1_id).unwrap().attachments[0]
+            .data_base64
+            .as_deref(),
         Some("iVBORw0KGgo=")
     );
 
-    // Fork from a1 and persist the forked tree cleanly.
+    // Fork from a1 using the lazy tree and persist the forked tree cleanly.
     let fork = loaded.fork_from(a1_id, "Forked Chat").unwrap();
     let fork_id = fork.conversation().id;
     store.save_tree(&fork).unwrap();
-    let reloaded_fork = store.load_tree(fork_id).unwrap();
+    let mut reloaded_fork = store.load_tree(fork_id).unwrap();
     assert_eq!(reloaded_fork.len(), 2);
     assert_eq!(reloaded_fork.conversation().title, "Forked Chat");
+    let fork_u1 = reloaded_fork.current_active_path()[0].id;
+    assert_eq!(
+        reloaded_fork.get(fork_u1).unwrap().attachments[0].blob_sha256,
+        expected_sha
+    );
+    store.hydrate_tree(&mut reloaded_fork).unwrap();
+    assert_eq!(
+        reloaded_fork.get(fork_u1).unwrap().attachments[0]
+            .data_base64
+            .as_deref(),
+        Some("iVBORw0KGgo=")
+    );
 
     // Switch sibling in memory and persist new active leaf.
     let switched = loaded.switch_sibling(u1_alt_id, -1).unwrap();
@@ -537,7 +555,7 @@ fn recover_interrupted_messages_rewrites_unfinished_tool_calls_611() {
     );
     store.insert_message(&corrupt_msg).unwrap();
     let conn = Connection::open(&db_path).unwrap();
-    // Register stubs for the SQL functions referenced by the V26 `messages_fts_update`
+    // Register stubs for the SQL functions referenced by the V26/V30 `messages_fts_update`
     // trigger so SQLite can prepare the raw UPDATE; the row stays streaming so the
     // trigger body does not run.
     let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8
@@ -548,6 +566,37 @@ fn recover_interrupted_messages_rewrites_unfinished_tool_calls_611() {
     conn.create_scalar_function("shale_fts_tool_text", 1, flags, |_| Ok(String::new()))
         .unwrap();
     conn.create_scalar_function("shale_fts_attachment_text", 1, flags, |_| Ok(String::new()))
+        .unwrap();
+    conn.create_scalar_function("shale_fts_is_textual_attachment", 3, flags, |_| Ok(0i64))
+        .unwrap();
+    conn.create_scalar_function(
+        "shale_fts_attachment_entry",
+        7,
+        flags,
+        |_| Ok(String::new()),
+    )
+    .unwrap();
+    struct EmptyJoin;
+    impl rusqlite::functions::Aggregate<(), String> for EmptyJoin {
+        fn init(&self, _ctx: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<()> {
+            Ok(())
+        }
+        fn step(
+            &self,
+            _ctx: &mut rusqlite::functions::Context<'_>,
+            _acc: &mut (),
+        ) -> rusqlite::Result<()> {
+            Ok(())
+        }
+        fn finalize(
+            &self,
+            _ctx: &mut rusqlite::functions::Context<'_>,
+            _acc: Option<()>,
+        ) -> rusqlite::Result<String> {
+            Ok(String::new())
+        }
+    }
+    conn.create_aggregate_function("shale_fts_join_bounded", 1, flags, EmptyJoin)
         .unwrap();
     conn.execute(
         "UPDATE messages SET tool_calls_json = 'not-json' WHERE id = ?1",

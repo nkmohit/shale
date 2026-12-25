@@ -550,6 +550,7 @@ mod tests {
                 size_bytes: 0,
                 path: path.map(str::to_owned),
                 data_base64: None,
+                blob_sha256: None,
             });
             message
         };
@@ -778,6 +779,7 @@ mod tests {
             size_bytes: data.len() as u64,
             path: None,
             data_base64: Some(crate::mention::encode_base64(data)),
+            blob_sha256: None,
         };
 
         let exact = make("exact.txt", "text/plain", b"123456");
@@ -822,6 +824,7 @@ mod tests {
                 size_bytes: 2,
                 path: None,
                 data_base64: Some(non_canonical.into()),
+                blob_sha256: None,
             };
             assert!(
                 format_attachment_text_with_limit(&att, 1024).is_none(),

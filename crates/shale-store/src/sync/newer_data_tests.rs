@@ -53,6 +53,7 @@ fn attachment(name: &str, path: Option<&str>) -> Attachment {
         size_bytes: 2,
         path: path.map(str::to_owned),
         data_base64: Some("aGk=".into()),
+        blob_sha256: None,
     }
 }
 

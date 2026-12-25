@@ -149,6 +149,7 @@ fn file() -> Attachment {
         size_bytes: 1,
         path: None,
         data_base64: Some("YQ==".into()),
+        blob_sha256: None,
     }
 }
 
@@ -360,6 +361,7 @@ async fn private_image_metadata_is_not_stored_with_a_draft() {
         kind: AttachmentKind::Image,
         mime_type: "image/gif".into(),
         data_base64: Some(encode_base64(bytes)),
+        blob_sha256: None,
         ..file()
     };
     let photo = image(&gif);

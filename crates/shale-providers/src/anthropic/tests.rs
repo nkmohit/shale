@@ -150,6 +150,7 @@ fn pdf_attachment_serializes_as_native_document_block_before_text() {
         size_bytes: pdf_bytes.len() as u64,
         path: None,
         data_base64: Some(b64.clone()),
+        blob_sha256: None,
     });
 
     let messages = serialized(vec![msg]);
@@ -185,6 +186,7 @@ fn pdf_attachment_enforces_anthropic_platform_size_limit_and_header() {
         size_bytes: 16_000_000,
         path: None,
         data_base64: Some("AAAA".into()),
+        blob_sha256: None,
     });
     let req = ChatRequest::new(
         "claude-sonnet-4-20250514",
@@ -210,6 +212,7 @@ fn pdf_attachment_enforces_anthropic_platform_size_limit_and_header() {
         size_bytes: 5,
         path: None,
         data_base64: Some(shale_core::encode_base64(b"hello")),
+        blob_sha256: None,
     });
     let bad_req = ChatRequest::new(
         "claude-sonnet-4-20250514",

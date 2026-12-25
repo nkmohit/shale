@@ -219,6 +219,7 @@ fn png() -> Attachment {
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
                 .into(),
         ),
+        blob_sha256: None,
     }
 }
 

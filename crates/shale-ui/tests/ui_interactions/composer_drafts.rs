@@ -673,6 +673,7 @@ fn a_file_read_after_the_chat_changed_goes_to_the_chat_it_was_chosen_for(cx: &mu
         size_bytes: 1,
         path: None,
         data_base64: Some("YQ==".into()),
+        blob_sha256: None,
     };
     // Chosen in chat a, or without a chat before chat a was created for the text.
     for starts_without_chat in [false, true] {

@@ -250,6 +250,7 @@ fn state_with_context_chips() -> shale_ui::ShaleUiState {
         size_bytes: 5,
         path: None,
         data_base64: Some("aGVsbG8=".into()),
+        blob_sha256: None,
     };
     state.preview_attachment_id = Some(attachment.id);
     state.composer_attachments = vec![attachment];
@@ -564,6 +565,7 @@ fn notices_have_a_short_name_and_expose_their_text(cx: &mut TestAppContext) {
         size_bytes: 8,
         path: None,
         data_base64: Some("iVBORw0KGgo=".into()),
+        blob_sha256: None,
     }];
     let (handle, view, _) = mount_window(cx, state);
     activate_accessibility(cx, handle);

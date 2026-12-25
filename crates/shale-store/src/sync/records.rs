@@ -699,6 +699,7 @@ fn take_over_origins(known: &[Attachment], incoming: &mut Message) {
         }
         has_unknown_origin |= attachment.path.is_some() && attachment.redacted_path().is_none();
         attachment.redact_source();
+        attachment.blob_sha256 = None;
     }
     if has_unknown_origin {
         incoming.add_outside_origin(TextOrigin::Other);
@@ -822,6 +823,9 @@ pub(crate) fn save_conflict_copy(
             message.latency = None;
             message.pricing = None;
             message.citations.clear();
+            for attachment in &mut message.attachments {
+                attachment.blob_sha256 = None;
+            }
             repo::keep_branch_choices_before_insert_tx(conn, [&message])?;
             repo::insert_message_without_spend_tx(conn, &message)?;
         }

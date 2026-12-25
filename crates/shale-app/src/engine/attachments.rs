@@ -238,6 +238,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
             size_bytes,
             path: None,
             data_base64: Some(data_base64),
+            blob_sha256: None,
         };
         let fitted_size = fit_image_attachment(
             &mut attachment,
@@ -297,6 +298,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
             size_bytes,
             path: None,
             data_base64: Some(data_base64),
+            blob_sha256: None,
         }
         .into());
     }
@@ -345,6 +347,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
         size_bytes,
         path: None,
         data_base64: Some(data_base64),
+        blob_sha256: None,
     };
     Ok(IngestedFile {
         attachment,
@@ -573,6 +576,7 @@ fn extract_pdf_for_fallback(
         size_bytes,
         path: original.path.clone(),
         data_base64: Some(shale_core::encode_base64(extracted.as_bytes())),
+        blob_sha256: None,
     })
 }
 
@@ -608,6 +612,7 @@ fn attachment_from_fetched_url(fetched: shale_providers::FetchedUrlContext) -> A
         size_bytes: fetched.size_bytes,
         path: Some(fetched.url),
         data_base64: Some(shale_core::encode_base64(fetched.content.as_bytes())),
+        blob_sha256: None,
     };
     attachment.redact_source();
     attachment
@@ -798,6 +803,7 @@ mod tests {
                 size_bytes: bytes.len() as u64,
                 path: None,
                 data_base64: Some(shale_core::encode_base64(bytes)),
+                blob_sha256: None,
             });
             msg
         };
@@ -899,6 +905,7 @@ mod tests {
             size_bytes: pdf_bytes.len() as u64,
             path: None,
             data_base64: Some(b64.clone()),
+            blob_sha256: None,
         });
         let assistant = shale_core::Message::assistant(
             conv.id,
