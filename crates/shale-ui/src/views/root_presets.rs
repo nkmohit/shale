@@ -504,6 +504,7 @@ impl ShaleRootView {
             self.state.inspector_collapsed = false;
             self.state.artifact_pane.restore_inspector_on_close = false;
             self.state.inspector_user_pinned_open = true;
+            self.state.inspector_tab = crate::state::InspectorTab::Overview;
             self.state.inspector_system_prompt_open = true;
             self.ensure_max_tokens_input(window, cx);
             let sys_input = self.ensure_inspector_system_prompt_input(window, cx);

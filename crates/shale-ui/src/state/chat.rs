@@ -345,6 +345,7 @@ impl ShaleUiState {
             self.in_chat_find_current = 0;
         }
         self.clear_branch_map_cache();
+        self.clear_inspected_message_state();
     }
 
     pub(super) fn ensure_active_path_cache(&self) {

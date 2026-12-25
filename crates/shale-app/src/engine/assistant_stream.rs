@@ -6,10 +6,10 @@ use std::time::Instant;
 use serde_json::Value;
 use shale_core::{
     AutoContextMode, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, EndpointClass,
-    ImageTokenRule, MAX_FALLBACK_ATTEMPTS, McpToolSpec, Message, MessageId, MessageStatus,
-    ModelParams, NoticeScope, NotificationLevel, ProviderErrorClass, ProviderId, ProviderKind,
-    ReplyPricing, RequestContents, RequestLimits, Role, StopReason, StreamErrorKind, TextOrigin,
-    TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, clean_imported_messages,
+    ImageTokenRule, MAX_FALLBACK_ATTEMPTS, McpToolSpec, Message, MessageId, MessageRequestSnapshot,
+    MessageStatus, ModelParams, NoticeScope, NotificationLevel, ProviderErrorClass, ProviderId,
+    ProviderKind, ReplyPricing, RequestContents, RequestLimits, Role, StopReason, StreamErrorKind,
+    TextOrigin, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, clean_imported_messages,
     clean_outside_text, estimate_message_tokens_for, estimate_tool_schema_tokens,
     hidden_images_note, move_text_to_reasoning, origins_that_suspend_grants, should_fall_back,
     trim_history_to_context_window,
@@ -34,6 +34,10 @@ use super::mcp::{
     record_refused_tool_call,
 };
 use super::notices::with_notice_scope;
+use super::request_snapshots::{
+    build_request_snapshot, capture_round_snapshot, load_existing_request_snapshot,
+    save_request_snapshot,
+};
 use super::resume::{
     ResumePoint, ResumedReply, RunUsage, TurnProgress, only_user_prompt, push_resume_context,
 };
@@ -1104,6 +1108,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             };
 
             let mut replay_state: HashMap<String, Value> = HashMap::new();
+            let mut request_snapshot: Option<MessageRequestSnapshot> = if is_resumed {
+                load_existing_request_snapshot(&state, conversation_id, message_id).await
+            } else {
+                None
+            };
             let mut last_persist = Instant::now();
             let tool_output_budget = state.config.tool_output_budget.unwrap_or_else(|| {
                 ToolOutputBudget::for_context_window(state.cached_context_window(
@@ -1355,8 +1364,41 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     );
                 }
 
+                let capture_round_index =
+                    u32::try_from(resume_point.first_round_index + round).unwrap_or(u32::MAX);
+                match request_snapshot.as_mut() {
+                    None => {
+                        request_snapshot = Some(build_request_snapshot(
+                            provider_kind,
+                            &chat_req,
+                            capture_round_index,
+                        ));
+                    }
+                    Some(snap) => {
+                        snap.append_round(capture_round_snapshot(&chat_req, capture_round_index));
+                    }
+                }
+
                 let round_started = Instant::now();
                 let stream_result = client.stream_chat(chat_req.clone(), cancel.clone()).await;
+                if let Some(snap) = request_snapshot.as_mut()
+                    && chat_req.tools_were_rejected()
+                {
+                    snap.tools_rejected = true;
+                }
+                if stream_result.is_ok()
+                    && let Some(snap) = request_snapshot.as_ref()
+                {
+                    save_request_snapshot(
+                        &state,
+                        conversation_id,
+                        message_id,
+                        snap.clone(),
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
+                }
                 if chat_req.tools_were_rejected() {
                     offer_tools = false;
                     state.remember_tool_refusal(ToolRefusal {
@@ -1508,6 +1550,17 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                                 next_target = Some(target);
                                 continue 'fallback;
                             }
+                            if let Some(snap) = request_snapshot.as_ref() {
+                                save_request_snapshot(
+                                    &state,
+                                    conversation_id,
+                                    message_id,
+                                    snap.clone(),
+                                    &suppress_events,
+                                    &persist_lock,
+                                )
+                                .await;
+                            }
                             let (combined, combined_kind) = fallback
                                 .restore_primary_and_format_error(
                                     &mut assistant_msg,
@@ -1526,6 +1579,17 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             )
                             .await;
                             return;
+                        }
+                        if let Some(snap) = request_snapshot.as_ref() {
+                            save_request_snapshot(
+                                &state,
+                                conversation_id,
+                                message_id,
+                                snap.clone(),
+                                &suppress_events,
+                                &persist_lock,
+                            )
+                            .await;
                         }
                         let (message, final_error_kind) =
                             if fallback.active_from_model.is_some() && round == 0 {

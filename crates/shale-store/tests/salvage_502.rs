@@ -932,3 +932,106 @@ fn a_damaged_index_report_does_not_block_the_folder_list() {
     assert_eq!(folders.len(), 1);
     assert_eq!(folders[0].name, "Notes");
 }
+
+#[test]
+fn request_snapshots_are_kept_only_for_matching_messages() {
+    use chrono::Utc;
+    use shale_core::{
+        MessageRequestSnapshot, ModelParams, ProviderKind, RequestMessageSnapshot,
+        RequestRoundSnapshot, Role,
+    };
+
+    let library = Library::create();
+    let store = open(&library.path);
+    let conv_a = library.conversations[0];
+    let conv_b = library.conversations[1];
+    let replies_a: Vec<MessageId> = store
+        .load_tree(conv_a)
+        .expect("tree a")
+        .current_active_path()
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .map(|m| m.id)
+        .collect();
+    let replies_b: Vec<MessageId> = store
+        .load_tree(conv_b)
+        .expect("tree b")
+        .current_active_path()
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .map(|m| m.id)
+        .collect();
+    let make_snap = || MessageRequestSnapshot {
+        provider: ProviderKind::OpenAi,
+        model: "gpt-4.1".into(),
+        params: ModelParams::default(),
+        system_prompt: Some("sys".into()),
+        native_web_search: false,
+        supports_vision: false,
+        image_output: None,
+        discovered_max_output_tokens: None,
+        num_ctx: None,
+        tools_rejected: false,
+        captured_at: Utc::now(),
+        rounds: vec![RequestRoundSnapshot {
+            round_index: 0,
+            messages: vec![RequestMessageSnapshot {
+                role: Role::User,
+                content: "hello".into(),
+                reasoning: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                truncated: false,
+            }],
+            omitted_messages: 0,
+            tools: Vec::new(),
+            omitted_tools: 0,
+            replay_state_entries: 0,
+            truncated: false,
+        }],
+        omitted_rounds: 0,
+        truncated: false,
+    };
+
+    store
+        .save_message_request_snapshot(replies_a[0], conv_a, &make_snap())
+        .expect("save valid");
+    store
+        .save_message_request_snapshot(replies_b[0], conv_b, &make_snap())
+        .expect("save mismatched");
+    drop(store);
+
+    // Corrupt conversation_id on the second snapshot and insert an orphan snapshot.
+    library.sql(&format!(
+        "PRAGMA foreign_keys = OFF;
+         UPDATE message_request_snapshots SET conversation_id = '{conv_a}' WHERE message_id = '{}';
+         INSERT INTO message_request_snapshots (message_id, conversation_id, payload_json, payload_bytes, captured_at)
+         VALUES ('00000000-0000-4000-8000-00000000dead', '{conv_a}', '{{}}', 2, 1);",
+        replies_b[0]
+    ));
+
+    let (store, report) = library.salvage();
+    assert!(
+        report.incomplete_tables.is_empty(),
+        "unexpected incomplete_tables: {:?}",
+        report.incomplete_tables
+    );
+    assert!(
+        store
+            .get_message_request_snapshot(conv_a, replies_a[0])
+            .expect("load valid")
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .get_message_request_snapshot(conv_a, replies_b[0])
+            .expect("load mismatched"),
+        None
+    );
+    assert_eq!(
+        store
+            .get_message_request_snapshot(conv_b, replies_b[0])
+            .expect("load mismatched under b"),
+        None
+    );
+}

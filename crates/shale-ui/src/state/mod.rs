@@ -127,8 +127,8 @@ pub use sidebar::{SidebarDisplayRow, SidebarEmptyState, SidebarFocusTarget, Side
 pub use spending::{PaidAction, PendingPaidCommand};
 pub(crate) use types::ModelSelection;
 pub use types::{
-    AppMode, CoreEventEffect, DeleteTarget, PendingDelete, PendingOpenConfirm, PendingSend,
-    PreferenceSaveProgress, SettingsTab, UnconfirmedPreference,
+    AppMode, CoreEventEffect, DeleteTarget, InspectedRequestState, InspectorTab, PendingDelete,
+    PendingOpenConfirm, PendingSend, PreferenceSaveProgress, SettingsTab, UnconfirmedPreference,
     next_create_conversation_request_id,
 };
 pub use voice::{DictationPhase, DictationSession, ReadAloudSession};
@@ -150,6 +150,13 @@ pub struct ShaleUiState {
     pub sidebar_focus: Option<SidebarFocusTarget>,
     pub inspector_collapsed: bool,
     pub inspector_user_pinned_open: bool,
+    pub inspector_tab: InspectorTab,
+    pub inspected_message_id: Option<MessageId>,
+    pub inspected_request_state: InspectedRequestState,
+    pub inspected_request_seq: u64,
+    pub inspected_request_round: usize,
+    pub inspected_request_copied_id: Option<MessageId>,
+    pub inspected_request_raw_json: bool,
     pub artifact_pane: ArtifactPaneState,
     pub inspector_system_prompt_open: bool,
     pub reduced_motion: bool,
@@ -654,6 +661,13 @@ impl Default for ShaleUiState {
             sidebar_focus: None,
             inspector_collapsed: true,
             inspector_user_pinned_open: false,
+            inspector_tab: InspectorTab::default(),
+            inspected_message_id: None,
+            inspected_request_state: InspectedRequestState::default(),
+            inspected_request_seq: 0,
+            inspected_request_round: 0,
+            inspected_request_copied_id: None,
+            inspected_request_raw_json: false,
             artifact_pane: ArtifactPaneState::default(),
             inspector_system_prompt_open: false,
             reduced_motion: false,

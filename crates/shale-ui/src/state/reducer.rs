@@ -31,7 +31,10 @@ use super::presets::ChatSettings;
 use super::ratings::RatingNoteEditor;
 use super::settings::format_global_shortcut_display;
 use super::sidebar::sort_conversation_summaries;
-use super::types::{AppMode, CoreEventEffect, DeleteTarget, PendingDelete, PreferenceSaveProgress};
+use super::types::{
+    AppMode, CoreEventEffect, DeleteTarget, InspectedRequestState, InspectorTab, PendingDelete,
+    PreferenceSaveProgress,
+};
 
 impl ShaleUiState {
     fn count_added_message(&mut self, conversation_id: ConversationId) {
@@ -65,6 +68,7 @@ impl ShaleUiState {
         self.unrefreshed_conversation_id = None;
         self.accept_initial_conversation = false;
         self.draft_knowledge_overrides.clear();
+        let prev_effective = self.effective_inspected_message_id();
         self.active_tree = Some(tree);
         self.invalidate_message_text_cache();
         self.rebuild_active_path_cache();
@@ -102,6 +106,22 @@ impl ShaleUiState {
             self.refresh_conversation_selection();
             effect.sync_model_params = self.model_params != previous_params;
             self.reconcile_artifact_pane_for_active_branch();
+            let next_effective = self.effective_inspected_message_id();
+            if next_effective != prev_effective {
+                if self.inspected_request_state.message_id() != next_effective {
+                    self.inspected_request_state = InspectedRequestState::Idle;
+                    self.inspected_request_seq = self.inspected_request_seq.wrapping_add(1);
+                    self.inspected_request_round = 0;
+                }
+                effect.refresh_inspected_request = true;
+            } else if self.inspector_tab == InspectorTab::Request
+                && next_effective.is_some_and(|id| {
+                    self.inspected_request_state.loaded_for(id).is_none()
+                        && !self.inspected_request_state.is_loading(id)
+                })
+            {
+                effect.refresh_inspected_request = true;
+            }
         }
         let count = self.active_message_count();
         let target_row = scroll_target.and_then(|target_id| self.active_row_index(target_id));
@@ -439,6 +459,7 @@ impl ShaleUiState {
                 self.deleting_messages
                     .remove(&(conversation_id, message_id));
                 effect.repeat_global_search = self.drop_search_hits_of(conversation_id);
+                let prev_effective = self.effective_inspected_message_id();
                 let removed = self
                     .active_tree
                     .as_mut()
@@ -484,14 +505,28 @@ impl ShaleUiState {
                         &mut self.copied_plain_message_id,
                         &mut self.highlighted_message_id,
                         &mut self.pending_delete_message_id,
+                        &mut self.inspected_message_id,
+                        &mut self.inspected_request_copied_id,
                     ] {
                         if slot.is_some_and(|id| removed.contains(&id)) {
                             *slot = None;
                         }
                     }
+                    if self
+                        .inspected_request_state
+                        .message_id()
+                        .is_some_and(|id| removed.contains(&id))
+                    {
+                        self.inspected_request_state = InspectedRequestState::Idle;
+                        self.inspected_request_seq = self.inspected_request_seq.wrapping_add(1);
+                        self.inspected_request_round = 0;
+                    }
                     self.invalidate_message_text_cache();
                     self.rebuild_active_path_cache();
                     self.reconcile_artifact_pane_for_active_branch();
+                    if self.effective_inspected_message_id() != prev_effective {
+                        effect.refresh_inspected_request = true;
+                    }
                     if self.in_chat_find_open {
                         self.recompute_in_chat_find_matches();
                     }
@@ -511,6 +546,7 @@ impl ShaleUiState {
                 message,
             } => {
                 let mut added_to_active = false;
+                let prev_effective = self.effective_inspected_message_id();
                 let streaming_reply_id = (message.role == Role::Assistant
                     && message.status.is_in_progress())
                 .then_some(message.id);
@@ -525,6 +561,14 @@ impl ShaleUiState {
                 }
                 if added_to_active {
                     self.rebuild_active_path_cache();
+                    if self.effective_inspected_message_id() != prev_effective {
+                        if self.inspected_request_state.message_id()
+                            != self.effective_inspected_message_id()
+                        {
+                            self.inspected_request_round = 0;
+                        }
+                        effect.refresh_inspected_request = true;
+                    }
                     self.refresh_in_chat_find_matches();
                     effect.reset_scroller = Some(self.active_message_count());
                     effect.scroll_to_end = true;
@@ -656,6 +700,14 @@ impl ShaleUiState {
                 {
                     effect.remeasure_row = Some(ix);
                 }
+                if self.active_conversation_id() == Some(conversation_id)
+                    && self.inspector_tab == InspectorTab::Request
+                    && self.effective_inspected_message_id() == Some(message_id)
+                {
+                    self.inspected_request_state = InspectedRequestState::Idle;
+                    self.inspected_request_seq = self.inspected_request_seq.wrapping_add(1);
+                    effect.refresh_inspected_request = true;
+                }
             }
             CoreEvent::StreamContextTrimmed {
                 conversation_id,
@@ -774,6 +826,11 @@ impl ShaleUiState {
                         effect.remeasure_row = Some(ix);
                     }
                     self.follow_joined_artifact();
+                    if self.effective_inspected_message_id() == Some(message_id) {
+                        self.inspected_request_state = InspectedRequestState::Idle;
+                        self.inspected_request_seq = self.inspected_request_seq.wrapping_add(1);
+                        effect.refresh_inspected_request = true;
+                    }
                 }
             }
             CoreEvent::ReplySaveStateChanged {
@@ -852,6 +909,11 @@ impl ShaleUiState {
                         effect.remeasure_row = Some(ix);
                     }
                     self.follow_joined_artifact();
+                    if self.effective_inspected_message_id() == Some(message_id) {
+                        self.inspected_request_state = InspectedRequestState::Idle;
+                        self.inspected_request_seq = self.inspected_request_seq.wrapping_add(1);
+                        effect.refresh_inspected_request = true;
+                    }
                 }
                 if !self.notices_shown_by_app {
                     self.push_reply_error(conversation_id, error);
@@ -2307,6 +2369,40 @@ impl ShaleUiState {
             CoreEvent::SaveDestinationChecked { .. }
             | CoreEvent::LibraryTransferUpdated { .. }
             | CoreEvent::ExportNeedsReplaceConfirmation { .. } => {}
+            CoreEvent::MessageRequestLoaded {
+                window_id,
+                request_seq,
+                conversation_id,
+                message_id,
+                snapshot,
+            } => {
+                if window_id == self.window_id
+                    && request_seq == self.inspected_request_seq
+                    && self.active_conversation_id() == Some(conversation_id)
+                    && self.effective_inspected_message_id() == Some(message_id)
+                {
+                    let previous_id = self.inspected_request_state.message_id();
+                    let (sanitized_snapshot, pretty_json) = match snapshot {
+                        Some(mut snap) => {
+                            snap.sanitize_and_bound();
+                            let pretty = gpui_kit::SharedString::from(
+                                serde_json::to_string_pretty(&*snap)
+                                    .unwrap_or_else(|_| "{}".to_owned()),
+                            );
+                            (Some(std::sync::Arc::from(*snap)), Some(pretty))
+                        }
+                        None => (None, None),
+                    };
+                    self.inspected_request_state = InspectedRequestState::Loaded {
+                        message_id,
+                        snapshot: sanitized_snapshot,
+                        pretty_json,
+                    };
+                    if previous_id != Some(message_id) {
+                        self.inspected_request_round = 0;
+                    }
+                }
+            }
             CoreEvent::Notification {
                 level,
                 title,

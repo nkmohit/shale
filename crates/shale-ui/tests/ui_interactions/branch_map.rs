@@ -177,14 +177,30 @@ fn branch_map_renders_bounded_rows_and_scrolls_independently(cx: &mut TestAppCon
             assert!(!rows.is_empty() && rows.len() <= 16, "rendered {rows:?}");
             assert!(rows.contains(&(total - 1)), "active leaf is visible");
 
-            // The map rests at its bottom end, so wheeling down is handed to the Inspector.
-            let initial_top = map_top(window);
-            window.scroll("branch-map", wheel(-40.), cx);
-            assert!(map_top(window) < initial_top, "Inspector scrolled");
-            assert_eq!(rendered_rows(window, total), rows, "map stayed put");
+            // The Inspector tab bar pushes the branch map's center below the 900px viewport,
+            // so scroll partway down to hit-test the map center while leaving scroll room below.
+            let bounds = window.find("branch-map").bounds();
+            let viewport_h = window.viewport_size().height;
+            let scroll_down = (bounds.center().y - (viewport_h - px(60.))).max(px(0.));
+            if scroll_down > px(0.) {
+                window.scroll("shale-inspector", wheel(-f32::from(scroll_down)), cx);
+            }
             rows
         })
         .expect("window update");
+
+    // Let the Inspector pre-scroll gesture expire so the next wheel event belongs to the map.
+    cx.executor().advance_clock(Duration::from_secs(1));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The map rests at its bottom end, so wheeling down is handed to the Inspector.
+        let initial_top = map_top(window);
+        window.scroll("branch-map", wheel(-40.), cx);
+        assert!(map_top(window) < initial_top, "Inspector scrolled");
+        assert_eq!(rendered_rows(window, total), rows, "map stayed put");
+    })
+    .expect("window update");
 
     // Let the first gesture's momentum hold expire so that the next wheel event is a new one.
     cx.executor().advance_clock(Duration::from_secs(1));

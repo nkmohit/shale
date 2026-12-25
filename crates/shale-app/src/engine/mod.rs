@@ -38,6 +38,7 @@ mod preferences;
 mod providers;
 mod quick_ask;
 mod ratings;
+mod request_snapshots;
 mod request_tokens;
 mod resume;
 mod scheduler;

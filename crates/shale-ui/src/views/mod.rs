@@ -23,6 +23,7 @@ mod folder_setup;
 mod generated_image;
 mod html_export;
 mod inspector;
+mod inspector_request;
 mod knowledge;
 mod lazy_inputs;
 mod library;
