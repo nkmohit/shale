@@ -452,3 +452,193 @@ fn menu_bar_actions_do_not_change_the_workspace_behind_the_delete_dialog(cx: &mu
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn preset_and_prompt_delete_dialogs_name_the_item_and_close_when_stale(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Presets;
+    let first_preset = state.presets[0].clone();
+    let second_preset = state.presets[1].clone();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Preset delete button exposes its exact accessibility label and opens an AlertDialog
+        // naming the preset; Enter activates Cancel by default, Tab + Enter confirms.
+        assert_eq!(
+            window.find("settings-delete-preset-0").label(),
+            Some(format!("Delete preset {}", first_preset.name).as_str())
+        );
+        window.click("settings-delete-preset-0", cx);
+        let card = window.find("delete-confirm-focus-trap");
+        assert_eq!(card.role(), Some(gpui_kit::Role::AlertDialog));
+        assert_eq!(card.label(), Some("Delete preset?"));
+        assert!(
+            dialog_message(window).contains(&format!("“{}”", first_preset.name)),
+            "{}",
+            dialog_message(window)
+        );
+        window.press("enter", cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
+        assert!(deletes(&commands).is_empty());
+        assert!(
+            view.read(cx)
+                .state()
+                .presets
+                .iter()
+                .any(|p| p.id == first_preset.id)
+        );
+        window.click("settings-delete-preset-0", cx);
+        window.click("delete-confirm-cancel", cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
+        assert!(deletes(&commands).is_empty());
+        window.click("settings-delete-preset-0", cx);
+        window.press("tab", cx);
+        window.press("enter", cx);
+        assert!(
+            !view
+                .read(cx)
+                .state()
+                .presets
+                .iter()
+                .any(|p| p.id == first_preset.id)
+        );
+        assert!(matches!(
+            deletes(&commands).as_slice(),
+            [AppCommand::DeletePreset { preset_id }] if *preset_id == first_preset.id
+        ));
+        commands.lock().unwrap().clear();
+
+        // A preset save still in flight keeps the dialog open when an older snapshot arrives,
+        // whereas genuine removal in another window closes it and restores shortcuts.
+        window.click("settings-edit-preset-0", cx);
+        window.click("settings-save-preset-btn", cx);
+        let saved_preset = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::SavePreset { preset } if preset.id == second_preset.id => {
+                    Some(preset.clone())
+                }
+                _ => None,
+            })
+            .expect("SavePreset emitted for edited second preset");
+        commands.lock().unwrap().clear();
+        window.click("settings-delete-preset-0", cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PresetsUpdated {
+                    presets: vec![],
+                    active_preset_id: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).state().pending_delete.is_some());
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PresetNotSaved {
+                    preset: saved_preset,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::PresetsUpdated {
+                    presets: vec![],
+                    active_preset_id: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
+        assert!(deletes(&commands).is_empty());
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+        window.press("escape", cx);
+
+        // Prompt delete mirrors the same naming, keyboard, and accessibility contract.
+        window.click("settings-nav-Prompts", cx);
+        window.render_frame(cx);
+        let first_prompt = view.read(cx).state().prompt_library.all()[0].clone();
+        let second_prompt = view.read(cx).state().prompt_library.all()[1].clone();
+        assert_eq!(
+            window.find("settings-delete-prompt-0").label(),
+            Some(format!("Delete prompt {}", first_prompt.command).as_str())
+        );
+        window.click("settings-delete-prompt-0", cx);
+        let card = window.find("delete-confirm-focus-trap");
+        assert_eq!(card.role(), Some(gpui_kit::Role::AlertDialog));
+        assert_eq!(card.label(), Some("Delete prompt template?"));
+        assert!(
+            dialog_message(window).contains(&format!("“{}”", first_prompt.command)),
+            "{}",
+            dialog_message(window)
+        );
+        window.press("enter", cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
+        assert!(deletes(&commands).is_empty());
+        assert!(
+            view.read(cx)
+                .state()
+                .prompt_library
+                .get(&first_prompt.command)
+                .is_some()
+        );
+        window.click("settings-delete-prompt-0", cx);
+        window.press("tab", cx);
+        window.press("enter", cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .prompt_library
+                .get(&first_prompt.command)
+                .is_none()
+        );
+        assert!(matches!(
+            deletes(&commands).as_slice(),
+            [AppCommand::DeletePromptTemplate { command }] if *command == first_prompt.command
+        ));
+        commands.lock().unwrap().clear();
+
+        // If another window replaces the command slug with a different template ID while this
+        // dialog is open, close the dialog so confirming cannot delete the replacement template.
+        window.click("settings-delete-prompt-0", cx);
+        let mut replacement = shale_core::PromptTemplate::new(
+            &second_prompt.command,
+            "Replacement",
+            "Do not delete me.",
+        );
+        replacement.id = "custom:replacement".into();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PromptTemplatesUpdated {
+                    templates: vec![replacement.clone()],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
+        assert!(deletes(&commands).is_empty());
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .prompt_library
+                .get(&second_prompt.command)
+                .map(|t| t.id.as_str()),
+            Some("custom:replacement")
+        );
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+    })
+    .unwrap();
+}

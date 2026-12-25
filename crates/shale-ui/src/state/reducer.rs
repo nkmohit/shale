@@ -1537,6 +1537,23 @@ impl ShaleUiState {
             }
             CoreEvent::PromptTemplatesUpdated { templates } => {
                 self.prompt_library = PromptLibrary::from_templates(templates);
+                // Another window may replace a prompt command with a different template while this
+                // dialog is open; confirming would delete the new template by command slug.
+                if matches!(
+                    &self.pending_delete,
+                    Some(PendingDelete {
+                        target: DeleteTarget::PromptTemplate {
+                            template_id,
+                            command,
+                        },
+                        ..
+                    }) if self
+                        .prompt_library
+                        .get(command)
+                        .is_some_and(|tpl| tpl.id != *template_id)
+                ) {
+                    self.pending_delete = None;
+                }
             }
             CoreEvent::PreferencesNotSaved => self.budget_awaiting_confirmation = None,
             CoreEvent::PreferencesLoaded { mut preferences } => {

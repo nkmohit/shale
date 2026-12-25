@@ -274,6 +274,7 @@ impl ShaleRootView {
 
         let card = v_flex()
             .id("delete-confirm-card")
+            .test_support()
             .role(AccessRole::AlertDialog)
             .aria_label(title)
             .w_full()
