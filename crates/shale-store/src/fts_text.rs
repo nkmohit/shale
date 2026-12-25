@@ -287,6 +287,12 @@ fn flatten_json_values(
     }
 }
 
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn is_likely_base64_blob(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.len() < MIN_BASE64_BLOB_BYTES {
@@ -295,32 +301,65 @@ fn is_likely_base64_blob(s: &str) -> bool {
     let mut has_upper = false;
     let mut has_lower = false;
     let mut has_digit = false;
+    let mut has_std_sym = false;
+    let mut has_url_sym = false;
+    let mut has_newline = false;
+    let mut non_ws_len = 0usize;
     for b in trimmed.bytes() {
         if b.is_ascii_uppercase() {
             has_upper = true;
+            non_ws_len += 1;
         } else if b.is_ascii_lowercase() {
             has_lower = true;
+            non_ws_len += 1;
         } else if b.is_ascii_digit() {
             has_digit = true;
-        } else if !matches!(b, b'+' | b'/' | b'=') {
+            non_ws_len += 1;
+        } else if matches!(b, b'+' | b'/') {
+            has_std_sym = true;
+            non_ws_len += 1;
+        } else if matches!(b, b'-' | b'_') {
+            has_url_sym = true;
+            non_ws_len += 1;
+        } else if b == b'=' {
+            non_ws_len += 1;
+        } else if matches!(b, b'\n' | b'\r') {
+            has_newline = true;
+        } else {
             return false;
         }
     }
-    trimmed.len() >= 256 || (has_upper && has_lower && has_digit) || trimmed.ends_with('=')
+    if non_ws_len < MIN_BASE64_BLOB_BYTES {
+        return false;
+    }
+    let has_mixed = has_upper && has_lower && has_digit;
+    if has_newline {
+        // Multi-line wrapped base64 uses long unbroken lines (typically 64 or 76 chars)
+        // rather than a short identifier per line.
+        let mut lines = trimmed.lines().filter(|l| !l.is_empty()).peekable();
+        while let Some(line) = lines.next() {
+            if lines.peek().is_some() && line.len() < 40 {
+                return false;
+            }
+        }
+        return has_mixed || has_std_sym || trimmed.ends_with('=');
+    }
+    has_mixed || trimmed.ends_with('=') || (!has_url_sym && non_ws_len >= 256)
 }
 
 fn strip_inline_data_urls(text: &str) -> Cow<'_, str> {
-    if !text.contains("data:") || !text.contains(";base64,") {
+    let bytes = text.as_bytes();
+    if find_ascii_ci(bytes, b"data:").is_none() || find_ascii_ci(bytes, b";base64,").is_none() {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("data:") {
+    while let Some(start) = find_ascii_ci(rest.as_bytes(), b"data:") {
         out.push_str(&rest[..start]);
         let after_scheme = &rest[start + "data:".len()..];
-        let header_limit = after_scheme.len().min(64);
+        let header_limit = after_scheme.len().min(128);
         let header_region = &after_scheme[..after_scheme.floor_char_boundary(header_limit)];
-        if let Some(marker) = header_region.find(";base64,")
+        if let Some(marker) = find_ascii_ci(header_region.as_bytes(), b";base64,")
             && !header_region[..marker]
                 .bytes()
                 .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\'')
@@ -338,7 +377,7 @@ fn strip_inline_data_urls(text: &str) -> Cow<'_, str> {
             }
             rest = &payload[payload_len..];
         } else {
-            out.push_str("data:");
+            out.push_str(&rest[start..start + "data:".len()]);
             rest = after_scheme;
         }
     }
@@ -554,5 +593,50 @@ mod tests {
     fn strip_inline_data_urls_leaves_plain_text_borrowed() {
         let plain = "no data uri here";
         assert!(matches!(strip_inline_data_urls(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn base64_blob_filter_covers_urlsafe_and_wrapped_payloads() {
+        let url_safe = format!("{}ab-_", "Ab12-_cd".repeat(18));
+        let wrapped = format!(
+            "{}\n{}\n{}=",
+            "Ab12+/cd".repeat(9),
+            "Ef34+/gh".repeat(9),
+            "Ij56"
+        );
+        let long_slug = "alpha-beta-gamma-delta-epsilon-zeta-eta-theta-".repeat(7);
+        let short_lines = (0..20)
+            .map(|i| format!("TokenItem{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let json = serde_json::json!([{
+            "server_id": "srv",
+            "tool_name": "inspect",
+            "arguments": {
+                "url_safe": url_safe,
+                "wrapped": wrapped,
+                "long_slug": long_slug,
+                "short_lines": short_lines,
+            }
+        }])
+        .to_string();
+        let extracted = extract_tool_calls_fts_text(&json);
+        assert!(!extracted.contains("Ab12-_cd"));
+        assert!(!extracted.contains("Ef34+/gh"));
+        assert!(extracted.contains("alpha-beta-gamma"));
+        assert!(extracted.contains("TokenItem0"));
+        assert!(extracted.contains("TokenItem19"));
+    }
+
+    #[test]
+    fn strip_inline_data_urls_is_case_insensitive_with_extended_header() {
+        let upper = "prefix DATA:IMAGE/PNG;BASE64,iVBORw0KGgoAAAANSUhEUg== suffix";
+        assert_eq!(strip_inline_data_urls(upper), "prefix  suffix");
+
+        let long_mime = "start data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;charset=utf-8;base64,UEsDBBQABg== end";
+        assert_eq!(strip_inline_data_urls(long_mime), "start  end");
+
+        let non_base64 = "keep DATA:text/plain,hello and later ;base64,";
+        assert_eq!(strip_inline_data_urls(non_base64), non_base64);
     }
 }
