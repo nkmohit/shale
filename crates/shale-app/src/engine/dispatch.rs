@@ -78,6 +78,7 @@ use super::quick_ask::{
     dispatch_run_quick_ask, handle_promote_quick_ask,
 };
 use super::ratings::handle_rate_reply;
+use super::request_snapshots::dispatch_load_message_request;
 use super::resume::{ContinueReplyParams, handle_continue_reply};
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
@@ -1636,6 +1637,20 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         }
         AppCommand::CancelMcpInstall { proposal_id } => {
             handle_cancel_mcp_install(state, &proposal_id);
+        }
+        AppCommand::LoadMessageRequest {
+            window_id,
+            request_seq,
+            conversation_id,
+            message_id,
+        } => {
+            dispatch_load_message_request(
+                state,
+                window_id,
+                request_seq,
+                conversation_id,
+                message_id,
+            );
         }
     }
 }

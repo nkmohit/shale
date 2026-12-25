@@ -717,3 +717,307 @@ fn usage_table_rows_stay_short_in_the_smallest_window(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn inspector_per_message_selection_request_tab_copy_and_legacy_fallback(cx: &mut TestAppContext) {
+    use chrono::Utc;
+    use serde_json::json;
+    use shale_core::{
+        Conversation, ConversationTree, Message, MessageRequestSnapshot, MessageStatus,
+        ModelParams, RequestMessageSnapshot, RequestRoundSnapshot, RequestToolSnapshot,
+        ResponseLatency, Role,
+    };
+
+    let conv = Conversation::new("Inspector QA");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "First question"))
+        .unwrap();
+    let mut m1 = Message::assistant(
+        conv_id,
+        Some(u1),
+        ProviderKind::OpenAi,
+        "gpt-5.4",
+        "First reply",
+        MessageStatus::Complete,
+    );
+    m1.usage = Some(TokenUsage {
+        input_tokens: 120,
+        output_tokens: 40,
+        reasoning_tokens: 0,
+        cached_tokens: 20,
+        cache_creation_tokens: 0,
+        provider_cost_usd: Some(0.0125),
+    });
+    m1.latency = Some(ResponseLatency::from_metrics(150, 950, 40));
+    let m1_id = tree.insert_message(m1).unwrap();
+
+    let u2 = tree
+        .insert_message(Message::user(conv_id, Some(m1_id), "Second question"))
+        .unwrap();
+    let mut m2 = Message::assistant(
+        conv_id,
+        Some(u2),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        "Second reply",
+        MessageStatus::Complete,
+    );
+    m2.usage = Some(TokenUsage {
+        input_tokens: 500,
+        output_tokens: 100,
+        reasoning_tokens: 0,
+        cached_tokens: 100,
+        cache_creation_tokens: 0,
+        provider_cost_usd: Some(0.05),
+    });
+    m2.latency = Some(ResponseLatency::from_metrics(300, 2100, 100));
+    let m2_id = tree.insert_message(m2).unwrap();
+
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+    state.apply_core_event(CoreEvent::ConversationLoaded {
+        tree: Box::new(tree),
+    });
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Switch to the Message tab; defaults to the latest assistant message (m2: $0.05, 300 ms TTFT, 2.10 s total).
+        window.click("inspector-tab-message", cx);
+        window.render_frame(cx);
+        let latest_cost = window
+            .find("inspector-selected-cost")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(latest_cost.contains("$0.05"), "{latest_cost}");
+        assert!(
+            window
+                .find("inspector-selected-ttft")
+                .label()
+                .unwrap()
+                .contains("300 ms")
+        );
+        assert!(
+            window
+                .find("inspector-selected-latency")
+                .label()
+                .unwrap()
+                .contains("2.10 s")
+        );
+
+        // Selecting the earlier message updates Inspector metrics to m1 ($0.01, 150 ms, 950 ms).
+        window.click("msg-telemetry-1", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().inspected_message_id, Some(m1_id));
+        let m1_cost = window
+            .find("inspector-selected-cost")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(m1_cost.contains("$0.01"), "{m1_cost}");
+        assert!(
+            window
+                .find("inspector-selected-ttft")
+                .label()
+                .unwrap()
+                .contains("150 ms")
+        );
+        assert!(
+            window
+                .find("inspector-selected-latency")
+                .label()
+                .unwrap()
+                .contains("950 ms")
+        );
+
+        // Switching to Request tab emits LoadMessageRequest and shows loading state.
+        window.click("inspector-tab-request", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("inspector-request-loading").is_some());
+
+        // Deliver a snapshot containing a raw secret; UI and Copy must redact it.
+        let snapshot = MessageRequestSnapshot {
+            provider: ProviderKind::OpenAi,
+            model: "gpt-5.4".into(),
+            params: ModelParams {
+                temperature: Some(0.4),
+                system_prompt: Some("You are terse. sk-proj-abcdefghijklmnop1234".into()),
+                ..ModelParams::default()
+            },
+            system_prompt: Some("You are terse. sk-proj-abcdefghijklmnop1234".into()),
+            native_web_search: false,
+            supports_vision: true,
+            image_output: Some(false),
+            discovered_max_output_tokens: Some(4096),
+            num_ctx: None,
+            tools_rejected: false,
+            captured_at: Utc::now(),
+            rounds: vec![RequestRoundSnapshot {
+                round_index: 0,
+                messages: vec![RequestMessageSnapshot {
+                    role: Role::User,
+                    content: "RAG context + Authorization: Bearer my-live-token-888".into(),
+                    reasoning: None,
+                    attachments: Vec::new(),
+                    tool_calls: Vec::new(),
+                    truncated: false,
+                }],
+                omitted_messages: 0,
+                tools: vec![RequestToolSnapshot {
+                    wire_name: "docs__lookup".into(),
+                    server_id: "docs".into(),
+                    name: "lookup".into(),
+                    description: "Search docs".into(),
+                    input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+                    truncated: false,
+                }],
+                omitted_tools: 0,
+                replay_state_entries: 0,
+                truncated: false,
+            }],
+            omitted_rounds: 0,
+            truncated: false,
+        };
+        let win_id = view.read(cx).state().window_id;
+        let seq_m1 = view.read(cx).state().inspected_request_seq;
+        // Stale reply with an outdated request_seq must be ignored.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::MessageRequestLoaded {
+                    window_id: win_id,
+                    request_seq: seq_m1.wrapping_sub(1),
+                    conversation_id: conv_id,
+                    message_id: m1_id,
+                    snapshot: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("inspector-request-loading").is_some());
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::MessageRequestLoaded {
+                    window_id: win_id,
+                    request_seq: seq_m1,
+                    conversation_id: conv_id,
+                    message_id: m1_id,
+                    snapshot: Some(Box::new(snapshot)),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("inspector-request-params").is_some());
+        assert!(window.try_find("inspector-request-system-prompt").is_some());
+        assert!(window.try_find("inspector-request-messages").is_some());
+        assert!(window.try_find("inspector-request-tools").is_some());
+
+        // Formatted view state must store a freshly sanitized snapshot (defense-in-depth).
+        let stored_snap = view
+            .read(cx)
+            .state()
+            .inspected_request_state
+            .loaded_for(m1_id)
+            .flatten()
+            .expect("loaded snapshot");
+        let formatted_sys = stored_snap.system_prompt.as_deref().unwrap_or("");
+        assert!(!formatted_sys.contains("sk-proj-abcdefghijklmnop1234"));
+        assert!(formatted_sys.contains("[REDACTED"));
+        let formatted_msg = &stored_snap.rounds[0].messages[0].content;
+        assert!(!formatted_msg.contains("my-live-token-888"));
+        assert!(formatted_msg.contains("[REDACTED"));
+
+        // Toggle JSON mode and copy redacted payload to clipboard.
+        window.click("inspector-request-mode-json", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("inspector-request-raw-json").is_some());
+        window.click("inspector-request-copy-btn", cx);
+        window.render_frame(cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("copied request json");
+        assert!(copied.contains("docs__lookup"), "{copied}");
+        assert!(!copied.contains("sk-proj-abcdefghijklmnop1234"), "{copied}");
+        assert!(!copied.contains("my-live-token-888"), "{copied}");
+        assert!(copied.contains("[REDACTED"), "{copied}");
+
+        // Follow latest returns to m2, which falls back gracefully when snapshot is None.
+        window.click("inspector-request-follow-latest-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().effective_inspected_message_id(), Some(m2_id));
+        let seq_m2 = view.read(cx).state().inspected_request_seq;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::MessageRequestLoaded {
+                    window_id: win_id,
+                    request_seq: seq_m2,
+                    conversation_id: conv_id,
+                    message_id: m2_id,
+                    snapshot: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("inspector-request-unavailable").is_some());
+
+        // Verify msg-telemetry-1 keeps Button role instead of being overwritten by Label.
+        assert_eq!(
+            window.find("msg-telemetry-1").role(),
+            Some(gpui_kit::Role::Button)
+        );
+
+        // Keyboard ArrowRight wraps from Request tab to Overview tab.
+        tab_to("inspector-tab-request", window, cx);
+        window.press("right", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().inspector_tab,
+            shale_ui::state::InspectorTab::Overview
+        );
+        assert_eq!(window.find("inspector-tab-overview").focused(), Some(true));
+
+        // Deleting m2 drops its loaded slot and refreshes to m1.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::MessageDeleted {
+                    conversation_id: conv_id,
+                    message_id: m2_id,
+                    active_leaf: Some(m1_id),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().inspected_request_state.message_id(),
+            None
+        );
+        assert_eq!(
+            view.read(cx).state().effective_inspected_message_id(),
+            Some(m1_id)
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    let loaded_ids: Vec<shale_core::MessageId> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::LoadMessageRequest { message_id, .. } => Some(*message_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loaded_ids, vec![m1_id, m2_id]);
+}

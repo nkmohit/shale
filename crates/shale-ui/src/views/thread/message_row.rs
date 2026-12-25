@@ -12,7 +12,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, ClipboardItem, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _,
-    ParentElement as _, SharedString, Styled as _, StyledText, Window, div, prelude::*, px,
+    KeyDownEvent, ParentElement as _, SharedString, Styled as _, StyledText, Window, div,
+    prelude::*, px,
 };
 use shale_core::{
     AppCommand, McpToolHint, MessageStatus, NotificationLevel, ProviderKind, RatedReply, Role,
@@ -182,7 +183,15 @@ pub(super) fn render_message_row(
 
     // Create the focus handles first: they need `&mut App`, and the row borrows its message
     // from the view until it is built. Nothing below this point may need `&mut App`.
-    let (msg_id, has_reasoning, citations, calls_with_output, call_images, attachment_strip) = {
+    let (
+        msg_id,
+        has_reasoning,
+        has_telemetry,
+        citations,
+        calls_with_output,
+        call_images,
+        attachment_strip,
+    ) = {
         let root = view.read(cx);
         let state = &root.state;
         let Some(msg) = state
@@ -194,6 +203,7 @@ pub(super) fn render_message_row(
         (
             msg.id,
             msg.reasoning.is_some(),
+            msg.role == Role::Assistant && (msg.latency.is_some() || msg.usage.is_some()),
             state
                 .citations_for_message(msg)
                 .iter()
@@ -211,6 +221,8 @@ pub(super) fn render_message_row(
     };
     let reasoning_focus =
         has_reasoning.then(|| keyed_focus_handle(("focus-reasoning-toggle", ix), window, cx));
+    let telemetry_focus =
+        has_telemetry.then(|| keyed_focus_handle(("focus-msg-telemetry", ix), window, cx));
     let sources_focus = (!citations.is_empty())
         .then(|| keyed_focus_handle(("focus-sources-toggle", ix), window, cx));
     // The pill of each citation, and the open/link control of its drawer row.
@@ -584,16 +596,53 @@ pub(super) fn render_message_row(
                     telemetry_text.push_str(part);
                 }
                 let last_part = part_count - 1;
+                let view_inspect = view.clone();
+                let view_inspect_key = view.clone();
                 telemetry = telemetry.child(
                     h_flex()
                         .id(SharedString::from(format!("msg-telemetry-{ix}")))
                         .test_support()
-                        .a11y_static_text(telemetry_text)
+                        .role(AccessRole::Button)
+                        .aria_label(telemetry_text)
+                        .when_some(telemetry_focus.as_ref(), |this, handle| {
+                            this.track_focus(handle)
+                        })
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .shale_focus_ring(p)
+                        .cursor_pointer()
+                        .tooltip(text_tooltip("Inspect message metrics in Inspector"))
+                        .on_click(move |_, window, cx| {
+                            view_inspect.update(cx, |this, cx| {
+                                this.select_inspected_message(
+                                    msg_id,
+                                    crate::state::InspectorTab::Message,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                && !event.keystroke.modifiers.modified()
+                            {
+                                view_inspect_key.update(cx, |this, cx| {
+                                    this.select_inspected_message(
+                                        msg_id,
+                                        crate::state::InspectorTab::Message,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
                         .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
                         .text_color(p.tertiary)
+                        .hover(|s| s.text_color(p.foreground))
                         .whitespace_nowrap()
                         .min_w_0()
                         // One item per value, so that a narrow row breaks between values.
@@ -1174,9 +1223,9 @@ pub(super) fn render_message_row(
                         .icon(IconName::ChevronLeft)
                         .accessibility_label("Previous branch")
                         .disabled(sib_idx == 0)
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             view_prev.update(cx, |this, cx| {
-                                this.switch_branch(conv_id, msg_id, -1, cx);
+                                this.switch_branch(conv_id, msg_id, -1, window, cx);
                             });
                         }),
                 )
@@ -1205,9 +1254,9 @@ pub(super) fn render_message_row(
                         .icon(IconName::ChevronRight)
                         .accessibility_label("Next branch")
                         .disabled(sib_idx + 1 >= sib_total)
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             view_next.update(cx, |this, cx| {
-                                this.switch_branch(conv_id, msg_id, 1, cx);
+                                this.switch_branch(conv_id, msg_id, 1, window, cx);
                             });
                         }),
                 )
@@ -1370,6 +1419,32 @@ pub(super) fn render_message_row(
                         .on_click(move |_, window, cx| {
                             view_arena.update(cx, |this, cx| {
                                 this.open_arena_from(msg_id, window, cx);
+                            });
+                        }),
+                );
+            }
+
+            {
+                let view_inspect = view.clone();
+                let is_inspected = root.state.is_inspected_message_pinned()
+                    && root.state.effective_inspected_message_id() == Some(msg_id);
+                secondary_left = secondary_left.child(
+                    Button::new(("msg-inspect", ix))
+                        .ghost()
+                        .xsmall()
+                        .when(is_inspected, |b| b.outline())
+                        .icon(IconName::Info)
+                        .label("Inspect")
+                        .accessibility_label("Inspect message and request")
+                        .tooltip("Inspect message metrics and redacted request")
+                        .on_click(move |_, window, cx| {
+                            view_inspect.update(cx, |this, cx| {
+                                this.select_inspected_message(
+                                    msg_id,
+                                    crate::state::InspectorTab::Request,
+                                    window,
+                                    cx,
+                                );
                             });
                         }),
                 );
@@ -2412,7 +2487,8 @@ pub(super) fn render_message_row(
                             .is_some_and(|tree| !tree.children_of(Some(msg_id)).is_empty())
                     })
                     .unwrap_or(false);
-                let view = view.clone();
+                let view_delete = view.clone();
+                let view_inspect = view.clone();
                 menu.item(
                     PopupMenuItem::new(if has_replies {
                         "Delete message and replies…"
@@ -2422,11 +2498,25 @@ pub(super) fn render_message_row(
                     .icon(IconName::Delete)
                     .danger()
                     .on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
+                        let _ = view_delete.update(cx, |this, cx| {
                             this.state.pending_delete_message_id = Some(msg_id);
                             cx.notify();
                         });
                     }),
+                )
+                .item(
+                    PopupMenuItem::new("Inspect message")
+                        .icon(IconName::Info)
+                        .on_click(move |_, window, cx| {
+                            let target_tab = if is_user {
+                                crate::state::InspectorTab::Message
+                            } else {
+                                crate::state::InspectorTab::Request
+                            };
+                            let _ = view_inspect.update(cx, |this, cx| {
+                                this.select_inspected_message(msg_id, target_tab, window, cx);
+                            });
+                        }),
                 )
             }
         })

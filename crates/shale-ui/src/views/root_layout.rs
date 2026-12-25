@@ -72,6 +72,7 @@ impl ShaleRootView {
             if self.state.inspector_system_prompt_open {
                 self.ensure_inspector_system_prompt_input(window, cx);
             }
+            self.maybe_load_inspected_request(window, cx);
         }
         self.persist_preferences();
         cx.notify();
@@ -534,12 +535,12 @@ impl Render for ShaleRootView {
             }))
             .on_action(cx.listener(|this, _: &PrevSiblingBranch, window, cx| {
                 if !this.is_typing_in_input(window, cx) {
-                    this.switch_last_sibling_branch(-1, cx);
+                    this.switch_last_sibling_branch(-1, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NextSiblingBranch, window, cx| {
                 if !this.is_typing_in_input(window, cx) {
-                    this.switch_last_sibling_branch(1, cx);
+                    this.switch_last_sibling_branch(1, window, cx);
                 }
             }))
             .on_action(

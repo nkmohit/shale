@@ -1107,8 +1107,12 @@ impl ShaleRootView {
                     .child("No messages yet."),
             );
         } else {
-            branch_section =
-                branch_section.child(self.render_branch_map_list(branch_rows.len(), p, mono, cx));
+            branch_section = branch_section.child(self.render_branch_map_list(
+                branch_rows.len(),
+                p,
+                mono.clone(),
+                cx,
+            ));
         }
 
         let panel = v_flex()
@@ -1157,6 +1161,7 @@ impl ShaleRootView {
                             })),
                     ),
             )
+            .child(self.render_inspector_tabs(p, window, cx))
             .child(
                 div()
                     .relative()
@@ -1164,8 +1169,32 @@ impl ShaleRootView {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(
-                        v_flex()
+                    .child(match self.state.inspector_tab {
+                        crate::state::InspectorTab::Request => v_flex()
+                            .id("inspector-scroll-request")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(self.render_inspector_request_tab(
+                                p,
+                                mono.clone(),
+                                sec_py,
+                                sec_gap,
+                                cx,
+                            ))
+                            .into_any_element(),
+                        crate::state::InspectorTab::Message => v_flex()
+                            .id("inspector-scroll-message")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(self.render_selected_message_section(
+                                p,
+                                mono.clone(),
+                                sec_py,
+                                sec_gap,
+                                cx,
+                            ))
+                            .into_any_element(),
+                        crate::state::InspectorTab::Overview => v_flex()
                             .id("inspector-scroll")
                             .size_full()
                             .overflow_y_scrollbar()
@@ -1173,8 +1202,9 @@ impl ShaleRootView {
                             .child(usage_section)
                             .child(knowledge_section)
                             .child(mcp_section)
-                            .child(branch_section),
-                    )
+                            .child(branch_section)
+                            .into_any_element(),
+                    })
                     .child(
                         // Subtle bottom scroll edge fade
                         div()
@@ -1368,8 +1398,8 @@ impl ShaleRootView {
                         }),
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_branch_node(conversation_id, node_id, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_branch_node(conversation_id, node_id, window, cx);
             }))
             .child(
                 div()
