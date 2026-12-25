@@ -1312,6 +1312,7 @@ fn zoom_keeps_every_overlay_control_in_view(cx: &mut TestAppContext) {
                 snippet: "The bounds of each control lie inside its visible area.".into(),
                 role: Role::User,
                 created_at: conversation.created_at,
+                has_code: false,
             })
             .collect();
         let (handle, view, _captured) =

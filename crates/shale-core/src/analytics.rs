@@ -29,6 +29,9 @@ pub struct SearchHit {
     pub snippet: String,
     pub role: Role,
     pub created_at: DateTime<Utc>,
+    /// Whether the full backing message contains code markers (`` ` ``).
+    #[serde(default)]
+    pub has_code: bool,
 }
 
 /// Time window for filtering usage and cost analytics.

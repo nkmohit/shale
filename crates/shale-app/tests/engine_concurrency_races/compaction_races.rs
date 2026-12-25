@@ -60,6 +60,8 @@ async fn flush_command_queue_barrier(
             request_seq: 1,
             query: query.to_owned(),
             limit: 1,
+            role: None,
+            has_code: false,
         })
         .expect("send barrier SearchConversations");
     recv_until(rx, Duration::from_secs(3), |ev| match ev {

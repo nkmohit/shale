@@ -122,6 +122,7 @@ fn hit_for(tree: &ConversationTree, message_id: MessageId) -> SearchHit {
         snippet: "\u{E000}original\u{E001} wording".into(),
         role: Role::User,
         created_at: chrono::Utc::now(),
+        has_code: false,
     }
 }
 
@@ -1251,6 +1252,7 @@ fn global_search_multi_window_interleaved_out_of_order_delivery(cx: &mut TestApp
         snippet: snippet.to_owned(),
         role: Role::Assistant,
         created_at: chrono::Utc::now(),
+        has_code: false,
     };
     let hit_a1 = make_hit("Alpha Stale", "alpha stale hit");
     let hit_b1 = make_hit("Beta Current", "beta current hit");
@@ -3126,4 +3128,89 @@ fn command_palette_enter_brings_a_hidden_approve_row_back_before_it_runs(cx: &mu
     .unwrap();
     enter_down(cx);
     assert!(decided_a_tool_call(&commands));
+}
+
+#[gpui_kit::test]
+fn global_search_filter_chips_requery_engine_with_sql_filters(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.active_tree = None;
+    state.search_query = String::new();
+    state.search_hits = vec![SearchHit {
+        conversation_id: shale_core::ConversationId::new(),
+        conversation_title: "Distant Code Chat".into(),
+        message_id: MessageId::new(),
+        snippet: "tokio runtime prose only without backticks…".into(),
+        role: Role::User,
+        created_at: chrono::Utc::now(),
+        has_code: true,
+    }];
+    let (handle, view, commands) = mount_window(cx, state);
+    let search_cmds = || {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::SearchConversations {
+                    query,
+                    limit,
+                    role,
+                    has_code,
+                    ..
+                } => Some((query.clone(), *limit, *role, *has_code)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        window.render_frame(cx);
+
+        // Clicking filters while query is empty updates local state without emitting commands.
+        window.click("search-filter-all", cx);
+        window.click("search-filter-user", cx);
+        assert!(search_cmds().is_empty());
+
+        // Reset filter to All, then type a query so subsequent chip clicks re-query.
+        window.click("search-filter-all", cx);
+        let input = view.read(cx).global_search_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("tokio", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // `InputEvent::Change` is delivered after the update closure above finishes.
+    assert_eq!(search_cmds(), vec![("tokio".to_owned(), 50, None, false)]);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Clicking All while already unfiltered does not emit a redundant query.
+        window.click("search-filter-all", cx);
+        window.click("search-filter-user", cx);
+        window.click("search-filter-has-code", cx);
+        window.render_frame(cx);
+
+        // The distant-code hit (not in active_tree, no backticks in snippet) stays visible.
+        assert_eq!(view.read(cx).state().filtered_search_hits().len(), 1);
+        assert!(window.try_find("search-hit-0").is_some());
+
+        window.click("search-filter-assistant", cx);
+        window.click("search-filter-all", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    assert_eq!(
+        search_cmds(),
+        vec![
+            ("tokio".to_owned(), 50, None, false),
+            ("tokio".to_owned(), 50, Some(Role::User), false),
+            ("tokio".to_owned(), 50, Some(Role::User), true),
+            ("tokio".to_owned(), 50, Some(Role::Assistant), true),
+            ("tokio".to_owned(), 50, None, false),
+        ]
+    );
 }

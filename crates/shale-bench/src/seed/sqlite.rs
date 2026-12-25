@@ -221,6 +221,7 @@ pub fn execute_fts5_search(
             snippet,
             role,
             created_at,
+            has_code: content.contains('`'),
         });
     }
 

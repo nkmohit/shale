@@ -266,6 +266,8 @@ async fn search_conversations_returns_fts5_hits() {
             request_seq: 1,
             query: "Q4_K_M Qwen".into(),
             limit: 10,
+            role: None,
+            has_code: false,
         })
         .unwrap();
 
@@ -1339,4 +1341,76 @@ async fn openai_refusal_stream_renders_and_persists_across_sqlite_reopen() {
 
     handle2.shutdown();
     server_task.abort();
+}
+
+#[tokio::test]
+async fn global_search_filters_flow_through_engine_to_sql() {
+    use shale_core::{Conversation, Message, Role};
+    use shale_ui::ShaleUiState;
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+
+    for i in 0..60 {
+        let conv = Conversation::new(format!("Assistant Noise {i}"));
+        store.create_conversation(&conv).unwrap();
+        let msg = Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            format!("tokio tokio tokio tokio worker note {i}"),
+            MessageStatus::Complete,
+        );
+        store.insert_message(&msg).unwrap();
+    }
+
+    let user_conv = Conversation::new("User Distant Code");
+    store.create_conversation(&user_conv).unwrap();
+    let filler = "prose ".repeat(45);
+    let user_msg = Message::user(
+        user_conv.id,
+        None,
+        format!("tokio question {filler}\n```rust\nasync fn run() {{}}\n```"),
+    );
+    let user_msg_id = user_msg.id;
+    store.insert_message(&user_msg).unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let mut ui = ShaleUiState::default();
+    ui.global_search_role_filter = Some(Role::User);
+    ui.global_search_has_code_only = true;
+    let cmd = ui.begin_global_search("tokio".into(), 50);
+    handle.send(cmd).unwrap();
+
+    let hits = recv_until(&mut rx, Duration::from_secs(3), |ev| {
+        ui.apply_core_event(ev.clone());
+        match ev {
+            CoreEvent::SearchResults {
+                request_seq, hits, ..
+            } if request_seq == ui.search_request_seq => Some(hits),
+            _ => None,
+        }
+    })
+    .await;
+
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].message_id, user_msg_id);
+    assert_eq!(hits[0].role, Role::User);
+    assert!(hits[0].has_code);
+    assert!(
+        !hits[0].snippet.contains('`'),
+        "snippet should exclude the distant code fence: {:?}",
+        hits[0].snippet
+    );
+    assert_eq!(ui.filtered_search_hits(), hits);
+
+    handle.shutdown_and_wait().await;
 }

@@ -491,3 +491,142 @@ fn fts5_search_latency_100k_messages_under_50ms() {
         format_100k_latency_budget_failure(profile, cfg!(debug_assertions), p50, p95, max)
     );
 }
+
+#[test]
+fn search_filters_apply_before_limit_and_check_full_content() {
+    use shale_core::Role;
+
+    let store = mem_store();
+
+    // 60 assistant messages repeating "tokio" heavily so they strictly outrank
+    // the single-mention targets in BM25 ordering.
+    for i in 0..60 {
+        let conv = Conversation::new(format!("Noise {i}"));
+        store.create_conversation(&conv).unwrap();
+        let noise = Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            format!("tokio tokio tokio tokio runtime note {i}"),
+            MessageStatus::Complete,
+        );
+        store.insert_message(&noise).unwrap();
+    }
+
+    // Target 1: user message with no code (outranked beyond unfiltered top 50).
+    let user_plain_conv = Conversation::new("User Plain");
+    store.create_conversation(&user_plain_conv).unwrap();
+    let user_plain = Message::user(user_plain_conv.id, None, "tokio question without code");
+    let user_plain_id = user_plain.id;
+    store.insert_message(&user_plain).unwrap();
+
+    // Target 2: assistant message with a fenced block more than 40 words after "tokio".
+    let fenced_conv = Conversation::new("Distant Fenced Code");
+    store.create_conversation(&fenced_conv).unwrap();
+    let filler = "prose ".repeat(45);
+    let fenced_msg = Message::assistant(
+        fenced_conv.id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        format!("tokio runtime {filler}\n```rust\nfn main() {{}}\n```"),
+        MessageStatus::Complete,
+    );
+    let fenced_id = fenced_msg.id;
+    store.insert_message(&fenced_msg).unwrap();
+
+    // Target 3: user message with inline code after an embedded NUL byte and 45 prose words.
+    let user_code_conv = Conversation::new("User Inline Code");
+    store.create_conversation(&user_code_conv).unwrap();
+    let user_code = Message::user(
+        user_code_conv.id,
+        None,
+        format!("tokio overview\0 {filler}`spawn()`"),
+    );
+    let user_code_id = user_code.id;
+    store.insert_message(&user_code).unwrap();
+
+    // Target 4: system message with code to ensure non-UI roles are filterable too.
+    let sys_conv = Conversation::new("System Prompt");
+    store.create_conversation(&sys_conv).unwrap();
+    let sys_msg = Message::system(sys_conv.id, None, "tokio rules: use `select!`");
+    let sys_id = sys_msg.id;
+    store.insert_message(&sys_msg).unwrap();
+
+    // Baseline: unfiltered top 50 hits are exclusively the plain assistant noise rows.
+    let (unfiltered, _) = store.search_messages("tokio", 50).unwrap();
+    assert_eq!(unfiltered.len(), 50);
+    assert!(unfiltered.iter().all(|h| h.role == Role::Assistant));
+    assert!(unfiltered.iter().all(|h| !h.has_code));
+    assert!(!unfiltered.iter().any(|h| h.message_id == user_plain_id));
+    assert!(!unfiltered.iter().any(|h| h.message_id == fenced_id));
+    assert!(!unfiltered.iter().any(|h| h.message_id == user_code_id));
+
+    // Role filter finds both user messages beyond the unfiltered top 50.
+    let (user_hits, _) = store
+        .search_messages_filtered("tokio", 50, Some(Role::User), false)
+        .unwrap();
+    assert_eq!(user_hits.len(), 2);
+    assert!(user_hits.iter().all(|h| h.role == Role::User));
+    let user_plain_hit = user_hits
+        .iter()
+        .find(|h| h.message_id == user_plain_id)
+        .expect("plain user hit must be returned");
+    assert!(!user_plain_hit.has_code);
+    let user_code_hit = user_hits
+        .iter()
+        .find(|h| h.message_id == user_code_id)
+        .expect("inline-code user hit must be returned");
+    assert!(user_code_hit.has_code);
+    assert!(
+        !user_code_hit.snippet.contains('`'),
+        "code marker must be outside the snippet to prove full-content SQL check: {:?}",
+        user_code_hit.snippet
+    );
+
+    // has_code filter returns distant fenced, inline-after-NUL, and system code hits.
+    let (code_hits, _) = store
+        .search_messages_filtered("tokio", 50, None, true)
+        .unwrap();
+    assert_eq!(code_hits.len(), 3);
+    assert!(code_hits.iter().all(|h| h.has_code));
+    let fenced_hit = code_hits
+        .iter()
+        .find(|h| h.message_id == fenced_id)
+        .expect("distant fenced code hit must be returned");
+    assert!(
+        !fenced_hit.snippet.contains('`'),
+        "fenced block must be outside the snippet to prove full-content SQL check: {:?}",
+        fenced_hit.snippet
+    );
+    assert!(code_hits.iter().any(|h| h.message_id == user_code_id));
+    assert!(code_hits.iter().any(|h| h.message_id == sys_id));
+
+    // Combined role + has_code narrows to exact matches for each role.
+    let (user_code_only, _) = store
+        .search_messages_filtered("tokio", 50, Some(Role::User), true)
+        .unwrap();
+    assert_eq!(user_code_only.len(), 1);
+    assert_eq!(user_code_only[0].message_id, user_code_id);
+    assert!(user_code_only[0].has_code);
+
+    let (assistant_code_only, _) = store
+        .search_messages_filtered("tokio", 50, Some(Role::Assistant), true)
+        .unwrap();
+    assert_eq!(assistant_code_only.len(), 1);
+    assert_eq!(assistant_code_only[0].message_id, fenced_id);
+    assert!(assistant_code_only[0].has_code);
+
+    let (system_only, _) = store
+        .search_messages_filtered("tokio", 50, Some(Role::System), true)
+        .unwrap();
+    assert_eq!(system_only.len(), 1);
+    assert_eq!(system_only[0].message_id, sys_id);
+    assert!(system_only[0].has_code);
+
+    // Unfiltered query with larger limit also accurately sets has_code per hit.
+    let (all_hits, _) = store.search_messages("tokio", 100).unwrap();
+    assert_eq!(all_hits.len(), 64);
+    assert_eq!(all_hits.iter().filter(|h| h.has_code).count(), 3);
+}
