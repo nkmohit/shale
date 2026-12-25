@@ -108,45 +108,6 @@ fn arena_four_column_streaming_pick_winner_and_sync_scroll_toggle(cx: &mut TestA
         assert!(window.try_find("arena-copy-winner").is_some());
         assert!(window.try_find("arena-continue-winner").is_some());
 
-        // Open the model picker from column 1 header and pick a different model.
-        let before_model = view
-            .read(cx)
-            .state()
-            .arena_session
-            .as_ref()
-            .unwrap()
-            .columns[1]
-            .model_id
-            .clone();
-        window.click("arena-col-model-1", cx);
-        window.render_frame(cx);
-        assert!(
-            window.try_find("model-picker-popover").is_some(),
-            "clicking arena-col-model-1 should open the model picker popover"
-        );
-        // Pick an option whose model differs from `before_model`.
-        let options = view.read(cx).state().filtered_model_picker_options("");
-        let target_idx = options
-            .iter()
-            .position(|o| o.model_id != before_model)
-            .expect("at least one alternate model in catalog");
-        window.click(
-            gpui_kit::SharedString::from(format!("model-picker-option-{target_idx}")),
-            cx,
-        );
-        window.render_frame(cx);
-        assert!(window.try_find("model-picker-popover").is_none());
-        let after_model = view
-            .read(cx)
-            .state()
-            .arena_session
-            .as_ref()
-            .unwrap()
-            .columns[1]
-            .model_id
-            .clone();
-        assert_ne!(before_model, after_model);
-
         // Copy winner emits a Success notification toast.
         window.click("arena-copy-winner", cx);
         assert!(
@@ -204,6 +165,152 @@ fn arena_four_column_streaming_pick_winner_and_sync_scroll_toggle(cx: &mut TestA
     assert!(
         cmds.iter()
             .any(|c| matches!(c, AppCommand::PromoteQuickAsk { .. }))
+    );
+}
+
+#[gpui_kit::test]
+fn changing_completed_arena_column_model_resets_session_without_relabeling(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let cols = vec![
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                shale_core::DEFAULT_MODEL_ID,
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(
+                ProviderKind::OpenAi,
+                shale_core::DEFAULT_OPENAI_MODEL_ID,
+                ModelParams::default(),
+            ),
+        ];
+        let session = ArenaSession::new("Compare Rust vs Go", cols).unwrap();
+        let session_id = session.id;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            for (idx, body) in ["ORIGINAL ANSWER 0", "ORIGINAL ANSWER 1"]
+                .into_iter()
+                .enumerate()
+            {
+                v.apply_core_event(
+                    CoreEvent::ArenaDelta {
+                        session_id,
+                        column_index: idx,
+                        text_delta: body.into(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+                v.apply_core_event(
+                    CoreEvent::ArenaColumnFinished {
+                        session_id,
+                        column_index: idx,
+                        usage: None,
+                        latency: None,
+                        cost_usd: None,
+                        status: MessageStatus::Complete,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        window.render_frame(cx);
+
+        window.click("arena-pick-winner-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .arena_session
+                .as_ref()
+                .and_then(|s| s.winner),
+            Some(0)
+        );
+        assert!(window.try_find("arena-copy-winner").is_some());
+        assert!(window.try_find("arena-continue-winner").is_some());
+        assert!(window.try_find("arena-continue-chat-0").is_some());
+
+        // Re-picking the same model keeps the completed session intact.
+        let before_model = view
+            .read(cx)
+            .state()
+            .arena_session
+            .as_ref()
+            .unwrap()
+            .columns[0]
+            .model_id
+            .clone();
+        let options = view.read(cx).state().filtered_model_picker_options("");
+        let same_idx = options
+            .iter()
+            .position(|o| o.provider == ProviderKind::Anthropic && o.model_id == before_model)
+            .expect("current model in catalog");
+        window.click("arena-col-model-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_some());
+        window.click(
+            gpui_kit::SharedString::from(format!("model-picker-option-{same_idx}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(view.read(cx).state().arena_session.is_some());
+
+        // Picking a different model clears the completed session instead of relabeling it.
+        let target_idx = options
+            .iter()
+            .position(|o| o.model_id != before_model)
+            .expect("at least one alternate model in catalog");
+        let chosen_model = options[target_idx].model_id.clone();
+        window.click("arena-col-model-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_some());
+        window.click(
+            gpui_kit::SharedString::from(format!("model-picker-option-{target_idx}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_none());
+
+        let state = view.read(cx).state();
+        assert!(
+            state.arena_session.is_none(),
+            "changing a completed Arena column's model must clear the session"
+        );
+        assert_eq!(state.arena_slots.len(), 2);
+        assert_eq!(state.arena_slots[0].model_id, chosen_model);
+        assert_eq!(
+            state.arena_slots[1].model_id,
+            shale_core::DEFAULT_OPENAI_MODEL_ID
+        );
+        assert!(window.try_find("arena-copy-winner").is_none());
+        assert!(window.try_find("arena-continue-winner").is_none());
+        assert!(window.try_find("arena-continue-chat-0").is_none());
+        assert!(window.try_find("arena-slot-choose-0").is_some());
+        assert!(window.try_find("arena-slot-choose-1").is_some());
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .all(|c| !matches!(c, AppCommand::PromoteQuickAsk { .. })),
+        "no PromoteQuickAsk may be emitted after changing a completed column's model"
     );
 }
 
