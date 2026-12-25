@@ -7,6 +7,7 @@ use shale_core::{
 };
 
 use super::ShaleUiState;
+use super::types::{DeleteTarget, PendingDelete};
 
 /// Provider, model and parameters that a window starts new chats with.
 #[derive(Debug, Clone, PartialEq)]
@@ -281,6 +282,17 @@ impl ShaleUiState {
                 state.repair_active_provider_id()
             })
         });
+        // Another window may remove the preset while this dialog is still open.
+        if matches!(
+            &self.pending_delete,
+            Some(PendingDelete {
+                target: DeleteTarget::Preset { preset_id },
+                ..
+            }) if !self.submitted_presets.iter().any(|p| p.id == *preset_id)
+                && !self.presets.iter().any(|p| p.id == *preset_id)
+        ) {
+            self.pending_delete = None;
+        }
         self.without_choice(Self::adopt_local_promise_of_default);
         self.refresh_conversation_selection();
         self.sync_active_model();

@@ -294,17 +294,76 @@ fn prompts_page_offers_to_restore_deleted_builtins(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.mode = AppMode::Settings;
     state.settings_tab = SettingsTab::Prompts;
-    let (handle, _view, commands) = mount_window(cx, state);
+    let custom = shale_core::PromptTemplate::new("/custom-note", "Custom Note", "Keep me.");
+    state.prompt_library.upsert(custom.clone()).unwrap();
+    let explain_idx = state
+        .prompt_library
+        .all()
+        .iter()
+        .position(|t| t.id == "builtin:explain")
+        .unwrap();
+    let delete_btn = gpui_kit::SharedString::from(format!("settings-delete-prompt-{explain_idx}"));
+    let (handle, view, commands) = mount_window(cx, state);
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        scroll_settings_until_visible(window, delete_btn.clone(), cx);
+        window.click(delete_btn, cx);
+        let msg = window
+            .find("delete-confirm-message")
+            .label()
+            .expect("dialog message exposed to accessibility tree")
+            .to_string();
+        assert!(msg.contains("“/explain”"), "{msg}");
+        window.click("delete-confirm-accept", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .prompt_library
+                .get("/explain")
+                .is_none()
+        );
+        assert!(
+            view.read(cx)
+                .state()
+                .prompt_library
+                .get("/custom-note")
+                .is_some()
+        );
+
+        scroll_settings_until_visible(window, "settings-restore-builtin-prompts-btn", cx);
         window.click("settings-restore-builtin-prompts-btn", cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::RestoreBuiltinPromptTemplates))
+        );
+
+        let mut restored = shale_core::builtin_prompt_templates();
+        restored.push(custom.clone());
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PromptTemplatesUpdated {
+                    templates: restored,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let state = view.read(cx).state();
+        let explain = state.prompt_library.get("/explain").unwrap();
+        assert_eq!(explain.id, "builtin:explain");
+        assert!(explain.is_builtin);
+        assert_eq!(
+            state
+                .prompt_library
+                .get("/custom-note")
+                .map(|t| t.body.as_str()),
+            Some("Keep me.")
+        );
     })
     .unwrap();
-    assert!(
-        commands
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| matches!(c, AppCommand::RestoreBuiltinPromptTemplates))
-    );
 }

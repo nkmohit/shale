@@ -29,7 +29,8 @@ use super::quick_ask::{PromoteQuickAskRequest, handle_promote_quick_ask};
 use super::resume::{ResumedReply, RunUsage, TurnProgress};
 use super::scheduler::BackgroundTaskCancel;
 use super::settings::{
-    handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
+    handle_delete_prompt_template, handle_record_prompt_template_use,
+    handle_restore_builtin_prompt_templates, handle_save_preferences,
     handle_save_preferences_snapshot, handle_save_prompt_template, linux_package_format_for,
 };
 use super::streaming::ActiveStreamGuard;
@@ -1065,6 +1066,107 @@ async fn prompt_template_handlers_persist_and_emit_events() {
             assert!(templates.iter().all(|t| t.command != "/release"));
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn restore_builtin_prompt_templates_restores_missing_and_reports_collisions() {
+    let (state, mut event_rx) = test_engine_state();
+
+    handle_delete_prompt_template(&state, "/explain".into()).await;
+    let _ = event_rx.recv().await.expect("delete /explain");
+    handle_delete_prompt_template(&state, "/commit".into()).await;
+    let _ = event_rx.recv().await.expect("delete /commit");
+
+    let custom_commit = PromptTemplate::new("/commit", "My Commit", "Custom commit body.");
+    handle_save_prompt_template(&state, custom_commit).await;
+    let _ = event_rx.recv().await.expect("save custom /commit");
+
+    let custom_note = PromptTemplate::new("/my-note", "My Note", "Keep custom note.");
+    handle_save_prompt_template(&state, custom_note).await;
+    let _ = event_rx.recv().await.expect("save custom /my-note");
+
+    let mut edited_review = state.store.get_prompt_template("/review").expect("review");
+    edited_review.body = "Edited review body.".into();
+    handle_save_prompt_template(&state, edited_review).await;
+    let _ = event_rx.recv().await.expect("save edited /review");
+
+    // Restores missing /explain with is_builtin = true, leaves edited /review and custom
+    // templates intact, and warns that /commit collided with a custom template.
+    handle_restore_builtin_prompt_templates(&state).await;
+    match event_rx.recv().await.expect("PromptTemplatesUpdated") {
+        CoreEvent::PromptTemplatesUpdated { templates } => {
+            let explain = templates
+                .iter()
+                .find(|t| t.command == "/explain")
+                .expect("/explain restored");
+            assert_eq!(explain.id, "builtin:explain");
+            assert!(explain.is_builtin);
+            let commit = templates
+                .iter()
+                .find(|t| t.command == "/commit")
+                .expect("custom /commit preserved");
+            assert_eq!(commit.body, "Custom commit body.");
+            let note = templates
+                .iter()
+                .find(|t| t.command == "/my-note")
+                .expect("custom /my-note preserved");
+            assert_eq!(note.body, "Keep custom note.");
+            let review = templates
+                .iter()
+                .find(|t| t.command == "/review")
+                .expect("edited /review preserved");
+            assert_eq!(review.body, "Edited review body.");
+        }
+        other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
+    }
+    match event_rx.recv().await.expect("restore warning notification") {
+        CoreEvent::Notification {
+            level,
+            title,
+            message,
+        } => {
+            assert_eq!(level, NotificationLevel::Warning);
+            assert_eq!(title, "Built-in Prompts");
+            assert!(message.contains("Restored 1 built-in prompt."), "{message}");
+            assert!(message.contains("/commit"), "{message}");
+        }
+        other => panic!("expected Notification, got {other:?}"),
+    }
+
+    // Removing the colliding custom template allows restoring /commit cleanly, and a repeat
+    // restore reports nothing missing.
+    handle_delete_prompt_template(&state, "/commit".into()).await;
+    let _ = event_rx.recv().await.expect("delete custom /commit");
+
+    handle_restore_builtin_prompt_templates(&state).await;
+    match event_rx.recv().await.expect("PromptTemplatesUpdated") {
+        CoreEvent::PromptTemplatesUpdated { templates } => {
+            let commit = templates
+                .iter()
+                .find(|t| t.command == "/commit")
+                .expect("/commit restored");
+            assert_eq!(commit.id, "builtin:commit");
+            assert!(commit.is_builtin);
+        }
+        other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
+    }
+    match event_rx.recv().await.expect("restore success notification") {
+        CoreEvent::Notification { level, message, .. } => {
+            assert_eq!(level, NotificationLevel::Success);
+            assert_eq!(message, "Restored 1 built-in prompt.");
+        }
+        other => panic!("expected Notification, got {other:?}"),
+    }
+
+    handle_restore_builtin_prompt_templates(&state).await;
+    let _ = event_rx.recv().await.expect("PromptTemplatesUpdated");
+    match event_rx.recv().await.expect("noop restore notification") {
+        CoreEvent::Notification { level, message, .. } => {
+            assert_eq!(level, NotificationLevel::Success);
+            assert_eq!(message, "No built-in prompts were missing.");
+        }
+        other => panic!("expected Notification, got {other:?}"),
     }
 }
 
