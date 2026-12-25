@@ -17,8 +17,18 @@ pub const MAX_STORED_IMAGE_BYTES: usize = 5_000_000 / 4 * 3;
 /// The engine measures them when it builds the request.
 const COMPOSER_TEXT_RESERVE_BYTES: usize = 1_000_000;
 
+/// Canonical MIME type for PDF document attachments.
+pub const PDF_MIME_TYPE: &str = "application/pdf";
+
+/// Largest raw PDF, in decoded bytes, accepted when attaching a local file.
+/// Matches the highest documented inline file limit (50 MB).
+pub const MAX_PDF_BYTES: usize = 50_000_000;
+
 /// JSON around the data of one image, such as its MIME type and the field names.
 const IMAGE_JSON_BYTES: usize = 256;
+
+/// JSON around one native PDF document part (field names, MIME prefix, filename).
+pub const DOCUMENT_JSON_BYTES: usize = 512;
 
 /// Longest text of an attached file that is sent. Mirrors the cap of the providers crate.
 const MAX_ATTACHED_TEXT_BYTES: usize = 512 * 1024;
@@ -84,6 +94,76 @@ pub fn request_limits(
             max_body_bytes: None,
         },
     }
+}
+
+/// What a provider accepts for inline native PDF input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdfLimits {
+    /// Maximum raw (decoded) PDF size in bytes.
+    pub max_bytes: usize,
+    /// Maximum PDF pages per request (or per file for providers with per-file caps).
+    pub max_pages: usize,
+}
+
+/// Documented native PDF limits for `kind` at `base_url` with `context_window` tokens, if the
+/// provider accepts PDFs natively. Returns `None` for providers that require text extraction.
+/// Checked in December 2026.
+#[must_use]
+pub fn pdf_limits(
+    kind: ProviderKind,
+    base_url: &str,
+    context_window: Option<u32>,
+) -> Option<PdfLimits> {
+    match kind {
+        // https://platform.claude.com/docs/en/build-with-claude/pdf-support
+        // First-party API accepts 128 MB requests; Bedrock and other gateways take 20 MB.
+        // Page limit is 600 when the request's context window is 1M+, otherwise 100.
+        ProviderKind::Anthropic => Some(PdfLimits {
+            max_bytes: if is_first_party_anthropic(base_url) {
+                MAX_PDF_BYTES
+            } else {
+                14_000_000
+            },
+            max_pages: match context_window {
+                Some(tokens) if tokens >= 1_000_000 => 600,
+                _ => 100,
+            },
+        }),
+        // https://openrouter.ai/docs/guides/overview/multimodal/pdfs
+        // OpenRouter picks the upstream itself; cap to the strictest documented limit.
+        ProviderKind::OpenRouter => Some(PdfLimits {
+            max_bytes: 14_000_000,
+            max_pages: 100,
+        }),
+        // https://ai.google.dev/gemini-api/docs/document-processing
+        // Inline generateContent requests are capped at 20 MB total (~14 MB raw PDF).
+        ProviderKind::Google => Some(PdfLimits {
+            max_bytes: 14_000_000,
+            max_pages: 1_000,
+        }),
+        // https://developers.openai.com/api/docs/guides/file-inputs
+        ProviderKind::OpenAi => Some(PdfLimits {
+            max_bytes: MAX_PDF_BYTES,
+            max_pages: 100,
+        }),
+        ProviderKind::OpenAiCompatible | ProviderKind::Ollama | ProviderKind::LmStudio => None,
+    }
+}
+
+/// Whether `kind` and `model_id` accept PDFs as native document parts.
+///
+/// Uses `vision_support` when known from a model catalog or listing, falling back to
+/// [`crate::vision::vision_support_by_name`]. Providers without native PDF support
+/// (`OpenAiCompatible`, `Ollama`, `LmStudio`) always return `false`.
+#[must_use]
+pub fn supports_native_pdf(
+    kind: ProviderKind,
+    model_id: &str,
+    vision_support: Option<bool>,
+) -> bool {
+    pdf_limits(kind, kind.default_base_url(), None).is_some()
+        && vision_support.or_else(|| crate::vision::vision_support_by_name(kind, model_id))
+            != Some(false)
 }
 
 /// Whether `base_url` is the API of Anthropic itself. Amazon Bedrock and other platforms that
@@ -211,9 +291,15 @@ impl RequestLimits {
             .chain([new])
             .filter(|attachment| attachment.kind != AttachmentKind::Image)
             .map(|attachment| {
-                usize::try_from(attachment.size_bytes)
-                    .unwrap_or(usize::MAX)
-                    .min(MAX_ATTACHED_TEXT_BYTES)
+                if attachment.has_pdf_data() {
+                    attachment.data_base64.as_deref().map_or(0, |data| {
+                        data.trim().len().saturating_add(DOCUMENT_JSON_BYTES)
+                    })
+                } else {
+                    usize::try_from(attachment.size_bytes)
+                        .unwrap_or(usize::MAX)
+                        .min(MAX_ATTACHED_TEXT_BYTES)
+                }
             })
             .fold(0, usize::saturating_add);
         match self.exceeded_by(usage, text_bytes) {
@@ -319,5 +405,144 @@ mod tests {
             images: 10_000,
             body_bytes: usize::MAX,
         }));
+    }
+
+    #[test]
+    fn pdf_limits_match_each_provider() {
+        assert_eq!(
+            pdf_limits(
+                ProviderKind::Anthropic,
+                ProviderKind::Anthropic.default_base_url(),
+                Some(1_000_000)
+            ),
+            Some(PdfLimits {
+                max_bytes: MAX_PDF_BYTES,
+                max_pages: 600,
+            })
+        );
+        assert_eq!(
+            pdf_limits(
+                ProviderKind::Anthropic,
+                ProviderKind::Anthropic.default_base_url(),
+                Some(200_000)
+            ),
+            Some(PdfLimits {
+                max_bytes: MAX_PDF_BYTES,
+                max_pages: 100,
+            })
+        );
+        assert_eq!(
+            pdf_limits(
+                ProviderKind::Anthropic,
+                "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1",
+                Some(1_000_000)
+            ),
+            Some(PdfLimits {
+                max_bytes: 14_000_000,
+                max_pages: 600,
+            })
+        );
+        assert_eq!(
+            pdf_limits(ProviderKind::Google, "", None),
+            Some(PdfLimits {
+                max_bytes: 14_000_000,
+                max_pages: 1_000,
+            })
+        );
+        assert_eq!(
+            pdf_limits(ProviderKind::OpenAi, "", None),
+            Some(PdfLimits {
+                max_bytes: MAX_PDF_BYTES,
+                max_pages: 100,
+            })
+        );
+        assert_eq!(
+            pdf_limits(ProviderKind::OpenRouter, "", None),
+            Some(PdfLimits {
+                max_bytes: 14_000_000,
+                max_pages: 100,
+            })
+        );
+        for fallback in [
+            ProviderKind::OpenAiCompatible,
+            ProviderKind::Ollama,
+            ProviderKind::LmStudio,
+        ] {
+            assert_eq!(pdf_limits(fallback, "", None), None, "{fallback}");
+        }
+    }
+
+    #[test]
+    fn supports_native_pdf_respects_provider_and_model_capabilities() {
+        assert!(supports_native_pdf(
+            ProviderKind::Anthropic,
+            "claude-opus-5-5",
+            None
+        ));
+        assert!(supports_native_pdf(
+            ProviderKind::Google,
+            "gemini-4-hydrogen",
+            None
+        ));
+        assert!(supports_native_pdf(ProviderKind::OpenAi, "gpt-4o", None));
+        assert!(supports_native_pdf(
+            ProviderKind::OpenRouter,
+            "anthropic/claude-opus-5.5",
+            None
+        ));
+        assert!(!supports_native_pdf(
+            ProviderKind::OpenAi,
+            "gpt-3.5-turbo",
+            None
+        ));
+        assert!(!supports_native_pdf(
+            ProviderKind::OpenRouter,
+            "deepseek/deepseek-r1",
+            None
+        ));
+        assert!(!supports_native_pdf(
+            ProviderKind::OpenAi,
+            "custom-model",
+            Some(false)
+        ));
+        for fallback in [
+            ProviderKind::OpenAiCompatible,
+            ProviderKind::Ollama,
+            ProviderKind::LmStudio,
+        ] {
+            assert!(!supports_native_pdf(fallback, "gpt-4o", Some(true)));
+        }
+    }
+
+    #[test]
+    fn check_new_attachment_counts_real_pdf_base64_size() {
+        let mut pdf = attachment(AttachmentKind::File, 16_000_000);
+        pdf.name = "paper.pdf".into();
+        pdf.mime_type = PDF_MIME_TYPE.into();
+        // 16 MB raw -> ~21.3 MB base64, exceeding Google's 20 MB body cap
+        // but fitting inside Anthropic's 128 MB first-party cap and OpenAI's 512 MB cap.
+        assert_eq!(
+            request_limits(ProviderKind::Google, "", None).check_new_attachment(&[], &pdf),
+            Err(AttachmentRefusal::RequestTooLarge {
+                max_body_bytes: 20_000_000
+            })
+        );
+        assert_eq!(
+            request_limits(
+                ProviderKind::Anthropic,
+                ProviderKind::Anthropic.default_base_url(),
+                Some(1_000_000)
+            )
+            .check_new_attachment(&[], &pdf),
+            Ok(())
+        );
+        assert_eq!(
+            request_limits(ProviderKind::OpenAi, "", None).check_new_attachment(&[], &pdf),
+            Ok(())
+        );
+        assert_eq!(
+            request_limits(ProviderKind::Ollama, "", None).check_new_attachment(&[], &pdf),
+            Ok(())
+        );
     }
 }

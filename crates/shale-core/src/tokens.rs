@@ -300,6 +300,9 @@ pub fn estimate_attachment_tokens_for(attachment: &Attachment, rule: ImageTokenR
     match attachment.kind {
         AttachmentKind::Image => IMAGE_ATTACHMENT_ESTIMATE_TOKENS,
         AttachmentKind::File | AttachmentKind::TextSnippet => {
+            if attachment.is_pdf() {
+                return 0;
+            }
             if let Some(raw_b64) = attachment.data_base64.as_deref() {
                 return decode_inline_text_prefix(raw_b64).map_or(0, |text| {
                     estimate_tokens(&attachment.name).saturating_add(estimate_tokens(&text))

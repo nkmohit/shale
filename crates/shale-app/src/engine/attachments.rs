@@ -263,61 +263,35 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
         });
     }
 
-    // 2. PDF documents via shale-store's pure-Rust text extractor
+    // 2. PDF documents kept as raw bytes (`application/pdf`) so capable providers receive
+    //    native document parts and fallback providers extract text on send.
     if ext == "pdf" {
-        let max_pdf = shale_store::MAX_INDEXABLE_FILE_BYTES;
+        let max_pdf = shale_core::MAX_PDF_BYTES as u64;
         if meta.len() > max_pdf {
-            return Err(format!(
-                "PDF exceeds the {} MiB extraction limit",
-                max_pdf / (1024 * 1024)
-            ));
+            return Err(format!("PDF exceeds the {} MB limit", max_pdf / 1_000_000));
         }
         let file = std::fs::File::open(path).map_err(|err| format!("unable to open PDF: {err}"))?;
         let mut bytes =
-            Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(512 * 1024));
+            Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
         file.take(max_pdf + 1)
             .read_to_end(&mut bytes)
             .map_err(|err| format!("unable to read PDF: {err}"))?;
         if bytes.len() as u64 > max_pdf {
-            return Err(format!(
-                "PDF exceeds the {} MiB extraction limit",
-                max_pdf / (1024 * 1024)
-            ));
+            return Err(format!("PDF exceeds the {} MB limit", max_pdf / 1_000_000));
         }
-        let pdf = shale_store::read_pdf_text(&bytes).map_err(|err| err.to_string())?;
-        let mut extracted = pdf.text;
-        if extracted.len() > shale_providers::MAX_INLINE_TEXT_BYTES {
-            let mut end = shale_providers::MAX_INLINE_TEXT_BYTES;
-            while end > 0 && !extracted.is_char_boundary(end) {
-                end -= 1;
-            }
-            extracted.truncate(end);
-            extracted.push_str("\n\n[Truncated at 512 KiB limit]");
+        if bytes.is_empty() {
+            return Err("PDF file is empty".into());
         }
-        if pdf.is_incomplete {
-            // Tell the model too, so that it does not treat the gaps as the document.
-            // The notes come first, because the end of a long text is cut off again
-            // when the request is built.
-            let mut notes = String::new();
-            if pdf.undecodable_chars > 0 {
-                notes.push_str(&format!(
-                    "[About {} characters are missing: this PDF uses embedded font encodings Shale can't decode]\n\n",
-                    pdf.undecodable_chars
-                ));
-            }
-            if pdf.exceeds_limits {
-                notes.push_str(
-                    "[Some content may be missing: this PDF unpacks to more data than Shale can read]\n\n",
-                );
-            }
-            extracted.insert_str(0, &notes);
+        let info = shale_store::inspect_pdf(&bytes).map_err(|err| err.to_string())?;
+        if info.is_encrypted {
+            return Err("PDF is encrypted (password-protected PDFs are not supported)".into());
         }
-        let size_bytes = extracted.len() as u64;
-        let data_base64 = shale_core::encode_base64(extracted.as_bytes());
+        let size_bytes = bytes.len() as u64;
+        let data_base64 = shale_core::encode_base64(&bytes);
         return Ok(Attachment {
             id: shale_core::AttachmentId::new(),
             name,
-            mime_type: "text/plain".into(),
+            mime_type: shale_core::PDF_MIME_TYPE.into(),
             kind: shale_core::AttachmentKind::File,
             size_bytes,
             path: None,
@@ -381,6 +355,224 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
 fn is_image_extension(ext: &str) -> bool {
     matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
         || ForeignFormat::from_extension(ext).is_some()
+}
+
+/// Warning surfaced when a PDF attachment falls back to text extraction or cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PdfNotice {
+    pub(super) title: &'static str,
+    pub(super) message: String,
+}
+
+/// Prepares outgoing PDF attachments in `history` for the target provider and model.
+///
+/// Stored messages in SQLite remain untouched so switching back to a native-PDF provider
+/// sends the original document bytes. Walks newest-to-oldest so newer PDFs keep native
+/// fidelity when combined provider limits are reached.
+pub(super) fn prepare_history_pdfs(
+    history: &mut [shale_core::Message],
+    provider_kind: shale_core::ProviderKind,
+    base_url: &str,
+    model_id: &str,
+    context_window: Option<u32>,
+    vision_support: Option<bool>,
+) -> Vec<PdfNotice> {
+    let native_supported = shale_core::supports_native_pdf(provider_kind, model_id, vision_support);
+    let pdf_limits = native_supported
+        .then(|| shale_core::pdf_limits(provider_kind, base_url, context_window))
+        .flatten();
+    let max_body_bytes =
+        shale_core::request_limits(provider_kind, base_url, context_window).max_body_bytes;
+    let mut total_pages: usize = 0;
+    let mut total_raw_bytes: usize = 0;
+    let mut total_encoded_bytes: usize = 0;
+    let mut notices = Vec::new();
+
+    for message in history.iter_mut().rev() {
+        if message.role != shale_core::Role::User {
+            continue;
+        }
+        let mut notes = Vec::new();
+        for att in message.attachments.iter_mut().rev() {
+            if !att.has_pdf_data() {
+                continue;
+            }
+            let Some(raw_b64) = att.data_base64.as_deref() else {
+                continue;
+            };
+            let encoded_len = raw_b64
+                .trim()
+                .len()
+                .saturating_add(shale_core::DOCUMENT_JSON_BYTES);
+            let Some(bytes) = shale_core::decode_base64(raw_b64.trim()) else {
+                let name = att.name.clone();
+                att.data_base64 = None;
+                notes.push(format!(
+                    "[PDF attachment `{name}` has invalid base64 data.]"
+                ));
+                notices.push(PdfNotice {
+                    title: "PDF Not Sent",
+                    message: format!("{name}: PDF data could not be decoded."),
+                });
+                continue;
+            };
+
+            let fallback_reason = if let Some(limits) = pdf_limits {
+                match shale_store::inspect_pdf(&bytes) {
+                    Err(err) => {
+                        let name = att.name.clone();
+                        att.data_base64 = None;
+                        notes.push(format!(
+                            "[PDF attachment `{name}` could not be read: {err}.]"
+                        ));
+                        notices.push(PdfNotice {
+                            title: "PDF Not Sent",
+                            message: format!("{name}: {err}."),
+                        });
+                        continue;
+                    }
+                    Ok(info) if info.is_encrypted => {
+                        let name = att.name.clone();
+                        att.data_base64 = None;
+                        notes.push(format!(
+                            "[PDF attachment `{name}` is encrypted and could not be sent.]"
+                        ));
+                        notices.push(PdfNotice {
+                            title: "PDF Not Sent",
+                            message: format!(
+                                "{name}: PDF is encrypted (password-protected PDFs are not supported)."
+                            ),
+                        });
+                        continue;
+                    }
+                    Ok(info) => {
+                        let next_pages = total_pages.saturating_add(info.page_count);
+                        let next_raw = total_raw_bytes.saturating_add(bytes.len());
+                        let next_encoded = total_encoded_bytes.saturating_add(encoded_len);
+                        let exceeds_combined_raw = provider_kind
+                            == shale_core::ProviderKind::OpenAi
+                            && next_raw > limits.max_bytes;
+                        let exceeds_body = max_body_bytes.is_some_and(|cap| next_encoded > cap);
+                        if bytes.len() > limits.max_bytes || exceeds_combined_raw || exceeds_body {
+                            Some(format!(
+                                "exceeds {}'s {} MB native PDF limit",
+                                provider_kind.display_name(),
+                                limits.max_bytes / 1_000_000
+                            ))
+                        } else if next_pages > limits.max_pages {
+                            Some(format!(
+                                "exceeds {}'s {}-page native PDF limit ({} pages)",
+                                provider_kind.display_name(),
+                                limits.max_pages,
+                                info.page_count
+                            ))
+                        } else {
+                            total_pages = next_pages;
+                            total_raw_bytes = next_raw;
+                            total_encoded_bytes = next_encoded;
+                            None
+                        }
+                    }
+                }
+            } else {
+                Some(String::new())
+            };
+
+            let Some(reason) = fallback_reason else {
+                continue;
+            };
+            match extract_pdf_for_fallback(&bytes, att) {
+                Ok(extracted_att) => {
+                    if !reason.is_empty() {
+                        notices.push(PdfNotice {
+                            title: "PDF Sent as Text Only",
+                            message: format!(
+                                "{}: {reason}; extracted text was sent instead.",
+                                att.name
+                            ),
+                        });
+                    }
+                    *att = extracted_att;
+                }
+                Err(err) => {
+                    let name = att.name.clone();
+                    att.data_base64 = None;
+                    let scanned_hint = if err == shale_store::PdfTextError::NoText {
+                        " Switch to a model with native PDF support (Anthropic, Gemini, or OpenAI) to read scanned PDFs."
+                    } else {
+                        ""
+                    };
+                    let detail = if reason.is_empty() {
+                        format!("{err}.{scanned_hint}")
+                    } else {
+                        format!("{reason}, and text extraction failed: {err}.{scanned_hint}")
+                    };
+                    notes.push(format!(
+                        "[PDF text could not be extracted from {name}: {detail}]"
+                    ));
+                    notices.push(PdfNotice {
+                        title: "PDF Text Extraction Failed",
+                        message: format!("{name}: {detail}"),
+                    });
+                }
+            }
+        }
+        if !notes.is_empty() {
+            notes.reverse();
+            for note in notes {
+                if !message.content.is_empty() {
+                    message.content.push_str("\n\n");
+                }
+                message.content.push_str(&note);
+            }
+        }
+    }
+    notices.reverse();
+    notices
+}
+
+fn extract_pdf_for_fallback(
+    bytes: &[u8],
+    original: &Attachment,
+) -> Result<Attachment, shale_store::PdfTextError> {
+    let pdf = shale_store::read_pdf_text(bytes)?;
+    let mut extracted = pdf.text;
+    if extracted.len() > shale_providers::MAX_INLINE_TEXT_BYTES {
+        let mut end = shale_providers::MAX_INLINE_TEXT_BYTES;
+        while end > 0 && !extracted.is_char_boundary(end) {
+            end -= 1;
+        }
+        extracted.truncate(end);
+        extracted.push_str("\n\n[Truncated at 512 KiB limit]");
+    }
+    if pdf.is_incomplete {
+        // Tell the model too, so that it does not treat the gaps as the document.
+        // The notes come first, because the end of a long text is cut off again
+        // when the request is built.
+        let mut notes = String::new();
+        if pdf.undecodable_chars > 0 {
+            notes.push_str(&format!(
+                "[About {} characters are missing: this PDF uses embedded font encodings Shale can't decode]\n\n",
+                pdf.undecodable_chars
+            ));
+        }
+        if pdf.exceeds_limits {
+            notes.push_str(
+                "[Some content may be missing: this PDF unpacks to more data than Shale can read]\n\n",
+            );
+        }
+        extracted.insert_str(0, &notes);
+    }
+    let size_bytes = extracted.len() as u64;
+    Ok(Attachment {
+        id: original.id,
+        name: original.name.clone(),
+        mime_type: "text/plain".into(),
+        kind: shale_core::AttachmentKind::File,
+        size_bytes,
+        path: original.path.clone(),
+        data_base64: Some(shale_core::encode_base64(extracted.as_bytes())),
+    })
 }
 
 pub(super) fn infer_text_mime_for_extension(ext: &str) -> &'static str {
@@ -526,5 +718,207 @@ mod tests {
             assert_eq!(attachment.path, Some(format!("https://{host}")));
             assert_eq!(attachment.name, format!("{host}/…"));
         }
+    }
+
+    fn pdf_with_pages(page_count: usize) -> Vec<u8> {
+        let mut out =
+            String::from("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let kids: Vec<String> = (0..page_count).map(|i| format!("{} 0 R", i + 3)).collect();
+        out.push_str(&format!(
+            "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {page_count} >>\nendobj\n",
+            kids.join(" ")
+        ));
+        for i in 0..page_count {
+            out.push_str(&format!(
+                "{} 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n",
+                i + 3
+            ));
+        }
+        out.push_str("trailer\n<< /Root 1 0 R >>\n%%EOF\n");
+        out.into_bytes()
+    }
+
+    #[test]
+    fn ingest_pdf_keeps_raw_bytes_over_2_mib_and_allows_scanned_pdfs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Scanned / image-only PDF (no BT..ET text objects).
+        let scanned_pdf = pdf_with_pages(1);
+        let scanned_path = dir.path().join("scanned.pdf");
+        std::fs::write(&scanned_path, &scanned_pdf).unwrap();
+        let scanned = ingest_local_file(&scanned_path.to_string_lossy())
+            .unwrap()
+            .attachment;
+        assert_eq!(scanned.mime_type, shale_core::PDF_MIME_TYPE);
+        assert_eq!(scanned.kind, shale_core::AttachmentKind::File);
+        assert_eq!(scanned.size_bytes, scanned_pdf.len() as u64);
+        assert_eq!(
+            shale_core::decode_base64(scanned.data_base64.as_deref().unwrap()).unwrap(),
+            scanned_pdf
+        );
+
+        // >2 MiB PDF (would previously fail the 2 MiB Knowledge extraction cap).
+        let mut big_pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
+        big_pdf.extend(std::iter::repeat_n(b'%', 3 * 1024 * 1024));
+        big_pdf.extend_from_slice(b"\n%%EOF\n");
+        let big_path = dir.path().join("paper.pdf");
+        std::fs::write(&big_path, &big_pdf).unwrap();
+        let big = ingest_local_file(&big_path.to_string_lossy())
+            .unwrap()
+            .attachment;
+        assert_eq!(big.mime_type, shale_core::PDF_MIME_TYPE);
+        assert_eq!(big.size_bytes, big_pdf.len() as u64);
+
+        // Encrypted PDF is rejected cleanly.
+        let encrypted =
+            b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R /Encrypt 2 0 R >>\n%%EOF\n";
+        let enc_path = dir.path().join("locked.pdf");
+        std::fs::write(&enc_path, encrypted).unwrap();
+        let err = ingest_local_file(&enc_path.to_string_lossy()).unwrap_err();
+        assert!(err.contains("encrypted"), "unexpected error: {err}");
+
+        // Non-PDF file with .pdf extension is rejected.
+        let fake_path = dir.path().join("fake.pdf");
+        std::fs::write(&fake_path, b"not a pdf").unwrap();
+        assert!(ingest_local_file(&fake_path.to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn prepare_history_pdfs_preserves_native_and_falls_back_for_unsupported_or_oversized() {
+        let text_pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 33 >>\nstream\nBT (Quarterly report) Tj ET\nendstream\nendobj\n%%EOF\n";
+        let make_msg = |bytes: &[u8]| {
+            let mut msg =
+                shale_core::Message::user(shale_core::ConversationId::new(), None, "Check.");
+            msg.attachments.push(Attachment {
+                id: shale_core::AttachmentId::new(),
+                name: "report.pdf".into(),
+                mime_type: shale_core::PDF_MIME_TYPE.into(),
+                kind: shale_core::AttachmentKind::File,
+                size_bytes: bytes.len() as u64,
+                path: None,
+                data_base64: Some(shale_core::encode_base64(bytes)),
+            });
+            msg
+        };
+
+        // Native providers keep application/pdf untouched.
+        let mut native_hist = vec![make_msg(text_pdf)];
+        let notices = prepare_history_pdfs(
+            &mut native_hist,
+            shale_core::ProviderKind::Anthropic,
+            shale_core::ProviderKind::Anthropic.default_base_url(),
+            "claude-opus-5-5",
+            Some(1_000_000),
+            Some(true),
+        );
+        assert!(notices.is_empty());
+        assert!(native_hist[0].attachments[0].has_pdf_data());
+
+        // Fallback provider extracts text into text/plain without modifying the original bytes.
+        let mut ollama_hist = vec![make_msg(text_pdf)];
+        let notices = prepare_history_pdfs(
+            &mut ollama_hist,
+            shale_core::ProviderKind::Ollama,
+            shale_core::ProviderKind::Ollama.default_base_url(),
+            "qwen4:35b-a3b",
+            Some(128_000),
+            Some(true),
+        );
+        assert!(notices.is_empty());
+        assert_eq!(ollama_hist[0].attachments[0].mime_type, "text/plain");
+        let extracted = shale_core::decode_base64_utf8(
+            ollama_hist[0].attachments[0]
+                .data_base64
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(extracted.contains("Quarterly report"), "got: {extracted}");
+
+        // Scanned PDF on fallback provider clears binary payload and surfaces a helpful notice.
+        let scanned_pdf = pdf_with_pages(1);
+        let mut scanned_hist = vec![make_msg(&scanned_pdf)];
+        let notices = prepare_history_pdfs(
+            &mut scanned_hist,
+            shale_core::ProviderKind::OpenAiCompatible,
+            "https://example.com/v1",
+            "local-model",
+            None,
+            None,
+        );
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].message.contains("scanned PDFs"));
+        assert!(scanned_hist[0].attachments[0].data_base64.is_none());
+        assert!(scanned_hist[0].content.contains("no extractable text"));
+
+        // Over-page-limit PDF on OpenAI (100-page cap) falls back with warning notice.
+        let long_pdf = pdf_with_pages(101);
+        let mut long_hist = vec![make_msg(&long_pdf)];
+        let notices = prepare_history_pdfs(
+            &mut long_hist,
+            shale_core::ProviderKind::OpenAi,
+            shale_core::ProviderKind::OpenAi.default_base_url(),
+            "gpt-4o",
+            Some(128_000),
+            Some(true),
+        );
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].message.contains("100-page native PDF limit"));
+        assert!(long_hist[0].attachments[0].data_base64.is_none());
+
+        // The same 101-page PDF stays native on Anthropic with a 1M context window (600-page cap).
+        let mut claude_hist = vec![make_msg(&long_pdf)];
+        let notices = prepare_history_pdfs(
+            &mut claude_hist,
+            shale_core::ProviderKind::Anthropic,
+            shale_core::ProviderKind::Anthropic.default_base_url(),
+            "claude-opus-5-5",
+            Some(1_000_000),
+            Some(true),
+        );
+        assert!(notices.is_empty());
+        assert!(claude_hist[0].attachments[0].has_pdf_data());
+    }
+
+    #[test]
+    fn pdf_attachment_round_trips_through_sqlite_store() {
+        let store =
+            shale_store::Store::open_in_memory(Arc::new(shale_store::MemorySecretStore::new()))
+                .unwrap();
+        let conv = shale_core::Conversation::new("PDF Chat");
+        store.create_conversation(&conv).unwrap();
+        let pdf_bytes = pdf_with_pages(2);
+        let b64 = shale_core::encode_base64(&pdf_bytes);
+        let mut user = shale_core::Message::user(conv.id, None, "See attached.");
+        user.attachments.push(Attachment {
+            id: shale_core::AttachmentId::new(),
+            name: "spec.pdf".into(),
+            mime_type: shale_core::PDF_MIME_TYPE.into(),
+            kind: shale_core::AttachmentKind::File,
+            size_bytes: pdf_bytes.len() as u64,
+            path: None,
+            data_base64: Some(b64.clone()),
+        });
+        let assistant = shale_core::Message::assistant(
+            conv.id,
+            Some(user.id),
+            shale_core::ProviderKind::Anthropic,
+            "claude-opus-5-5",
+            "Got it.",
+            shale_core::MessageStatus::Complete,
+        );
+        store.insert_turn(&user, &assistant).unwrap();
+        let loaded_user = store.get_message(user.id).unwrap();
+        assert_eq!(loaded_user.attachments.len(), 1);
+        assert_eq!(loaded_user.attachments[0].mime_type, "application/pdf");
+        assert_eq!(
+            loaded_user.attachments[0].data_base64.as_deref(),
+            Some(b64.as_str())
+        );
+        assert_eq!(
+            shale_core::decode_base64(loaded_user.attachments[0].data_base64.as_deref().unwrap())
+                .unwrap(),
+            pdf_bytes
+        );
     }
 }

@@ -68,6 +68,26 @@ impl Attachment {
                 .is_some_and(|data| !data.trim().is_empty())
     }
 
+    /// Returns `true` when this attachment represents a PDF document (`application/pdf`).
+    #[must_use]
+    pub fn is_pdf(&self) -> bool {
+        self.kind == AttachmentKind::File
+            && self.mime_type.split(';').next().is_some_and(|mime| {
+                mime.trim()
+                    .eq_ignore_ascii_case(crate::request_limits::PDF_MIME_TYPE)
+            })
+    }
+
+    /// Returns `true` for a PDF attachment whose raw bytes are stored inline.
+    #[must_use]
+    pub fn has_pdf_data(&self) -> bool {
+        self.is_pdf()
+            && self
+                .data_base64
+                .as_deref()
+                .is_some_and(|data| !data.trim().is_empty())
+    }
+
     /// Returns the part of `path` that is safe to save or share.
     ///
     /// Only the scheme and host of a web URL are kept. Secret links often carry

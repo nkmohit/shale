@@ -1171,10 +1171,20 @@ fn body_bytes_without_images(request: &ChatRequest) -> usize {
             .attachments
             .iter()
             .filter(|attachment| attachment.kind != AttachmentKind::Image)
-            .filter_map(|attachment| attachment.data_base64.as_ref())
-            // Text is sent as plain JSON text. Its base64 form is a third longer, and escaped
-            // quotes and line breaks can add more than that.
-            .map(|data| data.len().min(MAX_TEXT_BASE64_BYTES) * 2)
+            .filter_map(|attachment| {
+                let data = attachment.data_base64.as_ref()?;
+                if attachment.has_pdf_data() {
+                    Some(
+                        data.trim()
+                            .len()
+                            .saturating_add(shale_core::DOCUMENT_JSON_BYTES),
+                    )
+                } else {
+                    // Text is sent as plain JSON text. Its base64 form is a third longer, and escaped
+                    // quotes and line breaks can add more than that.
+                    Some(data.len().min(MAX_TEXT_BASE64_BYTES) * 2)
+                }
+            })
             .sum();
         MESSAGE_JSON_BYTES
             + json_len(&message.content)

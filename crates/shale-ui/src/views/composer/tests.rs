@@ -186,3 +186,21 @@ fn attachment_preview_cache_handles_images_invalid_base64_and_enforces_cap() {
     cache.borrow_mut().clear();
     assert_eq!(cache.borrow().len(), 0);
 }
+
+#[test]
+fn attachment_preview_cache_formats_pdf_without_dumping_raw_header() {
+    let cache = RefCell::new(ComposerAttachmentPreviewCache::default());
+    let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+    let pdf = Attachment {
+        id: AttachmentId::new(),
+        name: "paper.pdf".to_owned(),
+        mime_type: shale_core::PDF_MIME_TYPE.to_owned(),
+        kind: AttachmentKind::File,
+        size_bytes: pdf_bytes.len() as u64,
+        path: None,
+        data_base64: Some(shale_core::encode_base64(pdf_bytes)),
+    };
+    let body = cached_attachment_preview_body(&cache, &pdf);
+    assert!(body.starts_with("PDF document (application/pdf)"));
+    assert!(!body.contains("%PDF-"));
+}

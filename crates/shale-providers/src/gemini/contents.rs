@@ -1,6 +1,7 @@
 //! Turns the messages of a chat into the request format.
 
 use serde_json::{Map, Value, json};
+use shale_core::PDF_MIME_TYPE;
 use shale_core::outside_text::clean_outside_text;
 use shale_core::provider::{ProviderKind, ReasoningEffort};
 use shale_core::tree::{Message, Role};
@@ -9,9 +10,9 @@ use crate::catalog::is_gemini_3_or_newer;
 use crate::convert::{
     SYNTHETIC_CALL_PREFIX, ToolImageRules, ToolImages, ToolResult, args_object,
     assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
-    frame_tool_text, has_origin, image_limits, inline_image, is_bidi_control, plain_tool_result,
-    sanitize_body_text, tool_image_label, tool_message_as_user, tool_message_is_empty,
-    tool_replay_state, xml_escape_text,
+    frame_tool_text, has_origin, image_limits, inline_image, inline_pdf, is_bidi_control,
+    plain_tool_result, sanitize_body_text, tool_image_label, tool_message_as_user,
+    tool_message_is_empty, tool_replay_state, xml_escape_text,
 };
 use crate::error::ProviderError;
 use crate::traits::ChatRequest;
@@ -115,11 +116,11 @@ pub(super) fn serialize_contents(
                 push_turn(
                     &mut turns,
                     "user",
-                    build_user_parts(&tool_message_as_user(msg))?,
+                    build_user_parts(&tool_message_as_user(msg), &req.model)?,
                 );
             }
             Role::User => {
-                push_turn(&mut turns, "user", build_user_parts(msg)?);
+                push_turn(&mut turns, "user", build_user_parts(msg, &req.model)?);
             }
             Role::Assistant => {
                 if !assistant_has_payload(msg) {
@@ -260,7 +261,7 @@ pub(super) fn serialize_contents(
         .collect())
 }
 
-fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
+fn build_user_parts(msg: &Message, model: &str) -> Result<Vec<Value>, ProviderError> {
     let mut parts = Vec::new();
     let mut text = msg.content.clone();
     for att in &msg.attachments {
@@ -274,8 +275,12 @@ fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     if !text.trim().is_empty() {
         parts.push(json!({ "text": text }));
     }
+    let native_pdf = shale_core::supports_native_pdf(ProviderKind::Google, model, None);
+    let base_url = ProviderKind::Google.default_base_url();
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att, ProviderKind::Google)? {
+        if native_pdf && let Some(pdf) = inline_pdf(att, ProviderKind::Google, base_url)? {
+            parts.push(inline_data_part(PDF_MIME_TYPE, pdf.data_base64));
+        } else if let Some(img) = inline_image(att, ProviderKind::Google)? {
             parts.push(inline_data_part(img.mime_type, img.data_base64));
         }
     }

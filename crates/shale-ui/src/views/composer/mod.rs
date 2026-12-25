@@ -1239,6 +1239,7 @@ impl ShaleRootView {
         }
 
         let images_unsupported = self.state.staged_images_unsupported();
+        let pdf_native_supported = self.state.active_model_supports_native_pdf();
         if self.state.pending_text_only_images_confirm && images_unsupported {
             let has_other_content = !self.composer_input.read(cx).value().trim().is_empty()
                 || attachments.iter().any(|a| !a.has_image_data());
@@ -1524,10 +1525,14 @@ impl ShaleRootView {
                 let name = att.name.clone();
                 let is_snippet =
                     att.kind == AttachmentKind::TextSnippet && att.data_base64.is_some();
+                let is_pdf = att.has_pdf_data();
+                let is_pdf_text_only = !pdf_native_supported && is_pdf;
                 let is_previewed = preview_attachment_id == Some(att_id);
                 let is_unsupported = images_unsupported && att.has_image_data();
                 let chip_label = if is_unsupported {
                     format!("{name} (not supported by this model)")
+                } else if is_pdf_text_only {
+                    format!("{name} (text only)")
                 } else {
                     name.clone()
                 };
@@ -1569,6 +1574,11 @@ impl ShaleRootView {
                         .aria_label(chip_label)
                         .when(is_unsupported, |chip| {
                             chip.tooltip(text_tooltip("The selected model does not accept images"))
+                        })
+                        .when(is_pdf_text_only, |chip| {
+                            chip.tooltip(text_tooltip(
+                                "This provider or model does not support native PDF input; Shale will extract text only (scanned PDFs and charts will not be read).",
+                            ))
                         })
                         .track_focus(&chip_focus)
                         .cursor_pointer()
@@ -1651,14 +1661,22 @@ impl ShaleRootView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono.clone())
                                 .font_features(tabular_mono_features())
-                                .text_color(if is_previewed {
+                                .text_color(if is_pdf_text_only {
+                                    p.warning
+                                } else if is_previewed {
                                     p.muted_foreground
                                 } else {
                                     p.tertiary
                                 })
                                 .min_w_0()
                                 .truncate()
-                                .child(format!("{size_str} · {tok_str}")),
+                                .child(if is_pdf_text_only {
+                                    format!("{size_str} · text only")
+                                } else if is_pdf {
+                                    format!("{size_str} · PDF")
+                                } else {
+                                    format!("{size_str} · {tok_str}")
+                                }),
                         )
                         .when(is_snippet, |this| {
                             this.child(

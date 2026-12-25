@@ -76,11 +76,11 @@ pub use knowledge::{
     BroadRoot, CitedContext, CitedPassage, DEFAULT_KNOWLEDGE_VECTOR_MEMORY_BYTES, EMBEDDING_DIM,
     EmbedError, ExternalText, IndexControl, IndexStats, KnowledgeEmbedder, KnowledgeFolder,
     KnowledgeFolderPreview, KnowledgeRetrievalMode, KnowledgeSearchResult, KnowledgeVectorCoverage,
-    KnowledgeVectorMemory, LineChunk, MAX_INDEXABLE_FILE_BYTES, PdfText, PdfTextError, broad_root,
-    chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
+    KnowledgeVectorMemory, LineChunk, MAX_INDEXABLE_FILE_BYTES, PdfInfo, PdfText, PdfTextError,
+    broad_root, chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
     encode_semantic_vector, extract_pdf_text, format_cited_context, format_external_prompt,
-    format_external_resource, normalize_f32_vector, preview_knowledge_folder, quantize_embedding,
-    read_pdf_text, resolve_knowledge_root,
+    format_external_resource, inspect_pdf, normalize_f32_vector, preview_knowledge_folder,
+    quantize_embedding, read_pdf_text, resolve_knowledge_root,
 };
 pub use library::{
     LIBRARY_FORMAT, LIBRARY_VERSION, LibraryExportOutcome, LibraryImportOutcome,

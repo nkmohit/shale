@@ -591,22 +591,31 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 .filter_map(|call| call.output.as_ref())
                 .any(|output| output.images().next().is_some());
 
-        let request_limits = shale_core::request_limits(
-            resolved_cfg.kind,
-            &resolved_cfg.base_url,
-            state.cached_context_window(Some(resolved_cfg.id), provider_kind, &model_id),
-        );
+        let context_window =
+            state.cached_context_window(Some(resolved_cfg.id), provider_kind, &model_id);
+        let request_limits =
+            shale_core::request_limits(resolved_cfg.kind, &resolved_cfg.base_url, context_window);
         let mut left_out_images = Vec::new();
         let mut smaller_images = Vec::new();
-        // Images are replayed on every turn. Those stored by older versions or imported still hold
-        // their metadata, and this turn may use another provider than the one they were attached
-        // for. Prepare them once, before the tool rounds. The stored messages do not change.
+        // Images and PDFs are replayed on every turn. Prepare them once, before the tool
+        // rounds: images are cleaned/fitted, and PDFs stay native when the target provider
+        // and model support them (falling back to text extraction otherwise). The stored
+        // messages do not change.
         if sends_tool_images || history.iter().any(|msg| !msg.attachments.is_empty()) {
             let fit_cancel = cancel.clone();
             let task_state = Arc::clone(&state);
             let provider_kind = resolved_cfg.kind;
             let base_url = resolved_cfg.base_url.clone();
+            let pdf_model_id = model_id.clone();
             let fit_task = tokio::task::spawn_blocking(move || {
+                let pdf_notices = super::attachments::prepare_history_pdfs(
+                    &mut history,
+                    provider_kind,
+                    &base_url,
+                    &pdf_model_id,
+                    context_window,
+                    vision_support,
+                );
                 // Clean first: this also turns a picture, so that fitting finds it upright.
                 let mut omitted = clean_history_images(&mut history);
                 // The cached tree gets the cleaned images, but none of the changes below. They
@@ -640,7 +649,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         &fit_cancel,
                     ));
                 }
-                (history, omitted, fitted.smaller, left_out)
+                (history, omitted, fitted.smaller, left_out, pdf_notices)
             });
             // Stop ends the turn at once. The task sees the same token and ends soon after.
             let fitted = tokio::select! {
@@ -661,12 +670,15 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 return;
             };
             match fitted {
-                Ok((fitted_history, omitted, smaller, left_out)) => {
+                Ok((fitted_history, omitted, smaller, left_out, pdf_notices)) => {
                     history = fitted_history;
                     left_out_images = left_out;
                     smaller_images = smaller;
                     if !suppress_events.load(Ordering::SeqCst) {
                         state.notify_images_not_sent(&omitted);
+                        for notice in pdf_notices {
+                            state.notify(NotificationLevel::Warning, notice.title, notice.message);
+                        }
                     }
                 }
                 Err(err) => {
