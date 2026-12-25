@@ -31,7 +31,10 @@ pub mod status;
 pub mod theme;
 pub mod views;
 
-pub use actions::{in_app_shortcuts, register_keybindings};
+pub use actions::{
+    KeymapIssue, apply_keybindings, file_keymap_overrides, in_app_shortcuts,
+    in_app_shortcuts_with_overrides, register_keybindings, set_file_keymap_overrides,
+};
 pub use activity::{ActivityEvent, ActivityMark, ActivitySource};
 pub use bench_probe::{
     ActiveScrollStall, ContinuousScrollCapture, DEFAULT_CONTINUOUS_SCROLL_FRAMES,

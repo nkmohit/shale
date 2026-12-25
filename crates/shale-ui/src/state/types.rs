@@ -252,6 +252,7 @@ pub struct CoreEventEffect {
     pub reveal_message: Option<(ConversationId, MessageId)>,
     pub imported_theme: Option<ShaleThemeTokens>,
     pub apply_preferences_theme: bool,
+    pub apply_keybindings: bool,
     pub sync_send_mode: Option<SendMode>,
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,

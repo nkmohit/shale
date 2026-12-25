@@ -2848,3 +2848,439 @@ fn issue_682_editor_labels_fit_cleanly_at_1024x700_and_140_scale(cx: &mut TestAp
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn custom_keybinding_override_rebinds_live_action_and_updates_settings_cheatsheet_and_palette(
+    cx: &mut TestAppContext,
+) {
+    use shale_core::shortcut::KeymapOverrideBlock;
+    use std::collections::BTreeMap;
+
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    state.sidebar_collapsed = false;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    let old_sidebar = mod_shortcut("b");
+    let new_sidebar = if cfg!(target_os = "macos") {
+        "cmd-alt-b"
+    } else {
+        "ctrl-alt-b"
+    };
+    let expected_sidebar_label = if cfg!(target_os = "macos") {
+        "⌘⌥B"
+    } else {
+        "Ctrl+Alt+B"
+    };
+    let new_search = "alt-shift-f";
+    let expected_search_label = if cfg!(target_os = "macos") {
+        "⌥⇧F"
+    } else {
+        "Alt+Shift+F"
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Apply overrides via CoreEvent::PreferencesLoaded (same path as startup/sync).
+        let mut prefs = view.read(cx).state().to_preferences();
+        prefs.keybindings = vec![KeymapOverrideBlock {
+            context: Some("Shale".to_owned()),
+            bindings: BTreeMap::from([
+                (
+                    new_sidebar.to_owned(),
+                    Some("shale::ToggleSidebar".to_owned()),
+                ),
+                (
+                    new_search.to_owned(),
+                    Some("shale::OpenGlobalSearch".to_owned()),
+                ),
+                ("not-a-key".to_owned(), Some("shale::NewChat".to_owned())),
+                (
+                    "ctrl-alt-9".to_owned(),
+                    Some("shale::UnknownAction".to_owned()),
+                ),
+            ]),
+        }];
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Invalid entries surface as warnings without panicking.
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|n| n.level == shale_core::NotificationLevel::Warning
+                    && n.title == "Invalid keybinding override"),
+            "invalid keymap entries must emit warning notifications"
+        );
+
+        // Settings rows reflect the active customized bindings.
+        assert_eq!(
+            window.find("keybinding-chip-shale::ToggleSidebar").label(),
+            Some(format!("Toggle sidebar: {expected_sidebar_label}").as_str())
+        );
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenGlobalSearch")
+                .label(),
+            Some(format!("Search all chats: {expected_search_label}").as_str())
+        );
+
+        // Old default chord no longer toggles sidebar; new chord does.
+        assert!(!view.read(cx).state().sidebar_collapsed);
+        window.press(&old_sidebar, cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().sidebar_collapsed,
+            "old default chord must no longer toggle the sidebar"
+        );
+        window.press(new_sidebar, cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().sidebar_collapsed,
+            "new customized chord must toggle the sidebar"
+        );
+        window.press(new_sidebar, cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().sidebar_collapsed);
+
+        // Rebinding OpenGlobalSearch to a custom chord works live.
+        window.press(new_search, cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().global_search_open);
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // Command Palette badge reflects customized OpenGlobalSearch and ToggleSidebar chords.
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        let palette_input = view.read(cx).palette_input().clone();
+        palette_input.update(cx, |s, cx| s.set_value("Toggle sidebar", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-shortcut-0").label(),
+            Some(expected_sidebar_label),
+            "palette badge must show customized ToggleSidebar binding"
+        );
+        palette_input.update(cx, |s, cx| s.set_value("Search all chats", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-shortcut-0").label(),
+            Some(expected_search_label),
+            "palette badge must show customized OpenGlobalSearch binding"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // Keyboard Cheat-Sheet renders customized rows for both actions.
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().keyboard_cheatsheet_open);
+        assert_eq!(
+            window.find("cheatsheet-row-Toggle sidebar").label(),
+            Some(format!("Toggle sidebar: {expected_sidebar_label}").as_str())
+        );
+        assert_eq!(
+            window.find("cheatsheet-row-Search all chats").label(),
+            Some(format!("Search all chats: {expected_search_label}").as_str())
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // Global shortcut rules now reflect the customized in-app binding.
+        let global_new = if cfg!(target_os = "macos") {
+            "Super+Alt+B"
+        } else {
+            "Ctrl+Alt+B"
+        };
+        let global_old = if cfg!(target_os = "macos") {
+            "Super+B"
+        } else {
+            "Ctrl+B"
+        };
+        assert!(
+            view.read(cx)
+                .state()
+                .validate_global_shortcut(global_new)
+                .is_err()
+        );
+        assert!(
+            view.read(cx)
+                .state()
+                .validate_global_shortcut(global_old)
+                .is_ok()
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn in_app_keybinding_recorder_conflict_detection_reset_and_file_fallback(cx: &mut TestAppContext) {
+    use shale_core::shortcut::KeymapOverrideBlock;
+    use std::collections::BTreeMap;
+
+    let mut state = demo_showcase_state();
+    state.providers_loaded = true;
+    state.presets_loaded = true;
+    state.preferences_hydrated = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    state.global_quick_ask_shortcut = "Alt+Space".into();
+    state.file_keybindings = vec![KeymapOverrideBlock {
+        context: Some("Shale".to_owned()),
+        bindings: BTreeMap::from([(
+            "alt-shift-f".to_owned(),
+            Some("shale::OpenGlobalSearch".to_owned()),
+        )]),
+    }];
+    let (handle, view, commands) = mount_state(cx, state, size(px(1440.), px(900.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Apply startup file_keybindings through the same PreferencesLoaded path.
+        let prefs = view.read(cx).state().to_preferences();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenGlobalSearch")
+                .label(),
+            Some(if cfg!(target_os = "macos") {
+                "Search all chats: ⌥⇧F"
+            } else {
+                "Search all chats: Alt+Shift+F"
+            })
+        );
+
+        // 1. Conflict against another in-app action (Command Palette) is rejected.
+        commands.lock().unwrap().clear();
+        scroll_settings_until_visible(window, "keybinding-record-shale::ToggleSidebar", cx);
+        window.click("keybinding-record-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().recording_in_app_action.as_deref(),
+            Some("shale::ToggleSidebar")
+        );
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().recording_in_app_action.is_none());
+        assert!(
+            view.read(cx)
+                .state()
+                .in_app_shortcut_conflict
+                .as_deref()
+                .is_some_and(|m| m.contains("Command Palette"))
+        );
+        assert!(window.try_find("in-app-hotkey-conflict-banner").is_some());
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SavePreferences { .. })),
+            "conflicting rebind must not emit SavePreferences"
+        );
+
+        // 2. Conflict against the active global Quick Ask hotkey (Alt+Space) is rejected.
+        scroll_settings_until_visible(window, "keybinding-record-shale::ToggleSidebar", cx);
+        window.click("keybinding-record-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        window.press("alt-space", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .in_app_shortcut_conflict
+                .as_deref()
+                .is_some_and(|m| m.contains("global Quick Ask hotkey"))
+        );
+
+        // 3. Escape cancels recording without changing bindings.
+        scroll_settings_until_visible(window, "keybinding-record-shale::ToggleSidebar", cx);
+        window.click("keybinding-record-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().recording_in_app_action.is_none());
+
+        // 4. Valid chord rebinds live, persists preferences, and shows Reset button.
+        let new_sidebar = if cfg!(target_os = "macos") {
+            "cmd-alt-b"
+        } else {
+            "ctrl-alt-b"
+        };
+        commands.lock().unwrap().clear();
+        scroll_settings_until_visible(window, "keybinding-record-shale::ToggleSidebar", cx);
+        window.click("keybinding-record-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        window.press(new_sidebar, cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().in_app_shortcut_conflict.is_none());
+        assert!(
+            window
+                .try_find("keybinding-reset-shale::ToggleSidebar")
+                .is_some()
+        );
+        assert!(window.try_find("keybindings-reset-all-btn").is_some());
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SavePreferences { preferences, .. }
+                    if !preferences.keybindings.is_empty()
+            )),
+            "valid rebind must emit SavePreferences with updated keybindings"
+        );
+        // Verify live action dispatch uses new chord only.
+        assert!(!view.read(cx).state().sidebar_collapsed);
+        window.press(&mod_shortcut("b"), cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().sidebar_collapsed);
+        window.press(new_sidebar, cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().sidebar_collapsed);
+
+        // 5. Override OpenGlobalSearch on top of keymap.json, then reset single action falls back to keymap.json.
+        scroll_settings_until_visible(window, "keybinding-record-shale::OpenGlobalSearch", cx);
+        window.click("keybinding-record-shale::OpenGlobalSearch", cx);
+        window.render_frame(cx);
+        window.press("alt-shift-g", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenGlobalSearch")
+                .label(),
+            Some(if cfg!(target_os = "macos") {
+                "Search all chats: ⌥⇧G"
+            } else {
+                "Search all chats: Alt+Shift+G"
+            })
+        );
+        scroll_settings_until_visible(window, "keybinding-reset-shale::OpenGlobalSearch", cx);
+        window.click("keybinding-reset-shale::OpenGlobalSearch", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenGlobalSearch")
+                .label(),
+            Some(if cfg!(target_os = "macos") {
+                "Search all chats: ⌥⇧F"
+            } else {
+                "Search all chats: Alt+Shift+F"
+            })
+        );
+
+        // 6. Reset all defaults clears remaining user overrides and restores ToggleSidebar.
+        commands.lock().unwrap().clear();
+        scroll_settings_until_visible(window, "keybindings-reset-all-btn", cx);
+        window.click("keybindings-reset-all-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().keybindings.is_empty());
+        assert!(window.try_find("keybindings-reset-all-btn").is_none());
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SavePreferences { preferences, .. }
+                    if preferences.keybindings.is_empty()
+            )),
+            "reset all defaults must persist empty keybindings"
+        );
+        let before = view.read(cx).state().sidebar_collapsed;
+        window.press(&mod_shortcut("b"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().sidebar_collapsed, !before);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_keybindings_compact_1024x700_at_140_zoom_keeps_controls_in_bounds(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.providers_loaded = true;
+    state.presets_loaded = true;
+    state.preferences_hydrated = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    state.in_app_shortcut_conflict = Some(
+        "Ctrl+K is already used by 'Command Palette'. Choose another shortcut or reset 'Command Palette' first.".into(),
+    );
+    shale_core::shortcut::set_action_keybinding(
+        &mut state.keybindings,
+        None,
+        "shale::ToggleSidebar",
+        if cfg!(target_os = "macos") {
+            "cmd-alt-b"
+        } else {
+            "ctrl-alt-b"
+        },
+    );
+    let (handle, view, _commands) = mount_state(cx, state, size(px(1024.), px(700.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let prefs = view.read(cx).state().to_preferences();
+        view.update(cx, |v, cx| {
+            v.set_ui_font_scale(1.40, cx);
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let card_bounds = window.find("in-app-keybindings-card").bounds();
+        let (left, right) = (
+            f32::from(card_bounds.left()),
+            f32::from(card_bounds.right()),
+        );
+        assert_in_horizontal_bounds(
+            window,
+            "keybindings-reset-all-btn",
+            left,
+            right,
+            "1024x700@140%",
+        );
+        assert_in_horizontal_bounds(
+            window,
+            "in-app-hotkey-conflict-banner",
+            left,
+            right,
+            "1024x700@140%",
+        );
+        assert_in_horizontal_bounds(
+            window,
+            "keybinding-row-shale::ToggleSidebar",
+            left,
+            right,
+            "1024x700@140%",
+        );
+        assert_in_horizontal_bounds(
+            window,
+            "keybinding-record-shale::ToggleSidebar",
+            left,
+            right,
+            "1024x700@140%",
+        );
+        assert_in_horizontal_bounds(
+            window,
+            "keybinding-reset-shale::ToggleSidebar",
+            left,
+            right,
+            "1024x700@140%",
+        );
+    })
+    .unwrap();
+}

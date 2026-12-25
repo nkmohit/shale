@@ -35,7 +35,7 @@ use crate::state::{
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, count_label, format_number, format_usd,
-    platform_shortcut, provider_dot, tabular_mono_features, text_tooltip,
+    provider_dot, tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::generated_image::ImageOwner;
@@ -2473,10 +2473,15 @@ impl ShaleRootView {
                                     .icon(IconName::Square)
                                     .label("Stop")
                                     .accessibility_label("Stop Arena")
-                                    .tooltip(format!(
-                                        "Stop Arena ({})",
-                                        platform_shortcut("⌘.", "Ctrl+.")
-                                    ))
+                                    .tooltip(
+                                        match crate::actions::live_shortcut_label(
+                                            cx,
+                                            &crate::actions::StopGeneration,
+                                        ) {
+                                            Some(key) => format!("Stop Arena ({key})"),
+                                            None => "Stop Arena".to_owned(),
+                                        },
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_arena(cx);
                                     })),

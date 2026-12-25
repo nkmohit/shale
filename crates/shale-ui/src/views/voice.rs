@@ -23,9 +23,7 @@ use shale_core::{
 };
 
 use crate::state::{AppMode, DictationPhase, DictationSession, ReadAloudSession, SettingsTab};
-use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, UiFontScale, platform_shortcut, text_tooltip,
-};
+use crate::theme::{ShaleFocusRingExt as _, ShalePalette, UiFontScale, text_tooltip};
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Microphone glyph. The default icon bundle does not include one.
@@ -297,22 +295,24 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let phase = self.state.dictation.as_ref().map(|session| session.phase);
-        let shortcut = platform_shortcut("⌘⇧L", "Ctrl+Shift+L");
+        let shortcut = crate::actions::live_shortcut_label(cx, &crate::actions::ToggleDictation);
+        let suffix = shortcut
+            .as_deref()
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
         let (label, tooltip) = match phase {
-            None => ("Dictate message", format!("Dictate message ({shortcut})")),
+            None => ("Dictate message", format!("Dictate message{suffix}")),
             Some(DictationPhase::Starting) => (
                 "Cancel dictation, opening microphone",
                 "Opening microphone…".into(),
             ),
             Some(DictationPhase::Recording) => (
                 "Stop dictation, recording",
-                format!("Recording. Click to transcribe ({shortcut}), Esc to discard"),
+                format!("Recording. Click to transcribe{suffix}, Esc to discard"),
             ),
             Some(DictationPhase::Interrupted) => (
                 "Transcribe kept recording",
-                format!(
-                    "The recording is kept. Click to transcribe it ({shortcut}), Esc to discard"
-                ),
+                format!("The recording is kept. Click to transcribe it{suffix}, Esc to discard"),
             ),
             Some(DictationPhase::Transcribing) => (
                 "Cancel dictation, transcribing",

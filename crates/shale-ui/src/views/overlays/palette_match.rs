@@ -10,7 +10,7 @@ use crate::actions::{
     EditAndBranch, FocusComposer, NextArtifactVersion, NextDiffHunk, NextSiblingBranch, PasteRaw,
     PrevArtifactVersion, PrevDiffHunk, PrevSiblingBranch, RegenerateLastResponse,
     RenameActiveConversation, SHORTCUTS, ShortcutSection, StopGeneration, ToggleArtifactPane,
-    ToggleContextBudget, ToggleInspector, needs_explicit_choice, shortcut_label,
+    ToggleContextBudget, ToggleInspector, needs_explicit_choice,
 };
 use crate::state::{AppMode, SettingsTab, ShaleUiState, relative_time_short};
 use crate::theme::builtin_all_themes;
@@ -434,13 +434,13 @@ impl ShaleRootView {
                             .map(SharedString::from)
                             .or_else(|| command.subtitle.map(SharedString::new_static)),
                         shortcut: match command.action {
-                            // The user can change this one.
+                            // Both the system-wide and in-app Quick Ask shortcuts can change.
                             PaletteAction::OpenQuickAsk => {
                                 Some(self.state.quick_ask_shortcut_label())
                             }
-                            _ => command
-                                .gpui_action
-                                .and_then(|build| shortcut_label(build().as_ref())),
+                            _ => command.gpui_action.and_then(|build| {
+                                crate::actions::live_shortcut_label(cx, build().as_ref())
+                            }),
                         }
                         .filter(|_| self.palette_key_matches_entry(&command.action)),
                         needs_explicit_choice: command

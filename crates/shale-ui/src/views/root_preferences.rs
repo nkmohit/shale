@@ -123,7 +123,7 @@ impl ShaleRootView {
     /// preference save meanwhile must not store a shortcut that does not work.
     pub(crate) fn apply_global_shortcut_rebind(&mut self, raw: &str, cx: &mut Context<Self>) {
         self.state.recording_global_shortcut = false;
-        match crate::state::validate_global_shortcut_input(raw) {
+        match self.state.validate_global_shortcut(raw) {
             Ok(canonical) => {
                 self.state.global_shortcut_conflict = None;
                 self.emit_command(AppCommand::RebindGlobalShortcut {
@@ -134,6 +134,91 @@ impl ShaleRootView {
                 self.state.global_shortcut_conflict = Some(conflict);
             }
         }
+        cx.notify();
+    }
+
+    /// Rebuilds the live GPUI keymap from defaults, `keymap.json`, and `AppPreferences::keybindings`.
+    /// Surfaces any invalid entries via warning notifications (deduplicated) and notifies the host
+    /// global hotkey daemon of the active in-app shortcut set.
+    pub(crate) fn apply_in_app_keybindings(&mut self, cx: &mut Context<Self>) {
+        let merged = self.state.effective_keybindings();
+        let issues = crate::actions::apply_keybindings(cx, &merged);
+        if let Some(cb) = &self.on_in_app_shortcuts_changed {
+            cb(crate::actions::in_app_shortcuts_from_keymap(cx));
+        }
+        let messages: Vec<String> = issues.into_iter().map(|i| i.message).collect();
+        if !messages.is_empty() && messages != self.state.last_keymap_issues {
+            for message in &messages {
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    "Invalid keybinding override",
+                    message.clone(),
+                );
+            }
+        }
+        self.state.last_keymap_issues = messages;
+    }
+
+    /// Records a new in-app keystroke for `action_name`, checking for conflicts against both other
+    /// in-app actions and the active global Quick Ask hotkey.
+    pub(crate) fn apply_in_app_shortcut_rebind(
+        &mut self,
+        action_name: &str,
+        keystroke: &gpui_kit::Keystroke,
+        held: gpui_kit::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.recording_in_app_action = None;
+        if let Some(problem) = crate::actions::unrecordable_in_app_key(keystroke, held) {
+            self.state.in_app_shortcut_conflict = Some(problem);
+            cx.notify();
+            return;
+        }
+        let token = crate::actions::keystroke_to_token(keystroke);
+        if let Some(conflict) = crate::actions::detect_in_app_shortcut_conflict(
+            cx,
+            action_name,
+            keystroke,
+            &self.state.global_quick_ask_shortcut,
+        ) {
+            self.state.in_app_shortcut_conflict = Some(conflict);
+            cx.notify();
+            return;
+        }
+        self.state.in_app_shortcut_conflict = None;
+        shale_core::shortcut::set_action_keybinding(
+            &mut self.state.keybindings,
+            None,
+            action_name,
+            &token,
+        );
+        self.apply_in_app_keybindings(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Resets a single in-app action back to its `keymap.json` or built-in default binding.
+    pub(crate) fn reset_in_app_shortcut(&mut self, action_name: &str, cx: &mut Context<Self>) {
+        self.state.recording_in_app_action = None;
+        self.state.in_app_shortcut_conflict = None;
+        let was_overridden =
+            crate::actions::action_is_overridden(&self.state.keybindings, action_name);
+        shale_core::shortcut::reset_action_keybinding(&mut self.state.keybindings, action_name);
+        if !was_overridden {
+            crate::actions::clear_action_default_unbinds(&mut self.state.keybindings, action_name);
+        }
+        self.apply_in_app_keybindings(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Clears all in-app keybinding overrides saved in preferences.
+    pub(crate) fn reset_all_in_app_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.state.recording_in_app_action = None;
+        self.state.in_app_shortcut_conflict = None;
+        self.state.keybindings.clear();
+        self.apply_in_app_keybindings(cx);
+        self.persist_preferences();
         cx.notify();
     }
 

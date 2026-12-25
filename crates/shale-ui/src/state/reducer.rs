@@ -1741,6 +1741,7 @@ impl ShaleUiState {
                     self.artifact_pane
                         .set_width(preferences.artifact_pane_width_px);
                 }
+                let first_load = !self.preferences_hydrated;
                 self.preferences_hydrated = true;
                 self.preference_states_before_hydration.clear();
                 self.reduced_motion = preferences.reduced_motion;
@@ -1759,6 +1760,8 @@ impl ShaleUiState {
                 self.system_notifications = preferences.system_notifications;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
+                let keybindings_changed = first_load || self.keybindings != preferences.keybindings;
+                self.keybindings = preferences.keybindings.clone();
                 self.keep_in_tray = preferences.keep_in_tray;
                 self.restore_last_conversation = preferences.restore_last_conversation;
                 // An active backend has reported the shortcut that really works,
@@ -1813,6 +1816,7 @@ impl ShaleUiState {
                 self.preferences_base = self.to_preferences();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = true;
+                effect.apply_keybindings = keybindings_changed;
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 // Older settings can still arrive between the request and its answer.

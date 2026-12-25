@@ -376,7 +376,15 @@ impl ShaleRootView {
                                     )
                                 }),
                         )
-                        .when_some(entry.shortcut, |this, sc| this.child(kbd_chip(sc, cx))),
+                        .when_some(entry.shortcut, |this, sc| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!("palette-shortcut-{idx}")))
+                                    .test_support()
+                                    .a11y_static_text(sc.clone())
+                                    .child(kbd_chip(sc, cx)),
+                            )
+                        }),
                 );
             }
         }

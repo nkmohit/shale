@@ -82,7 +82,7 @@ struct DeferredHotkeyInner {
     /// startup, then the latest rebind that was accepted. A rejected shortcut
     /// is never stored here, so a refresh cannot bind it later.
     configured_shortcut: Mutex<String>,
-    in_app_shortcuts: Vec<InAppShortcut>,
+    in_app_shortcuts: Mutex<Vec<InAppShortcut>>,
 }
 
 impl DeferredHotkeyInner {
@@ -92,8 +92,22 @@ impl DeferredHotkeyInner {
             changed: Condvar::new(),
             init_thread: Mutex::new(None),
             configured_shortcut: Mutex::new(config.shortcut),
-            in_app_shortcuts: config.in_app_shortcuts,
+            in_app_shortcuts: Mutex::new(config.in_app_shortcuts),
         })
+    }
+
+    fn in_app_shortcuts(&self) -> Vec<InAppShortcut> {
+        self.in_app_shortcuts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_in_app_shortcuts(&self, shortcuts: Vec<InAppShortcut>) {
+        *self
+            .in_app_shortcuts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = shortcuts;
     }
 
     fn configured_shortcut(&self) -> String {
@@ -348,8 +362,8 @@ where
     }
 
     let backend = factory();
-    let mut daemon = HotkeyDaemon::with_sink(backend, sink)
-        .with_in_app_shortcuts(inner.in_app_shortcuts.clone());
+    let mut daemon =
+        HotkeyDaemon::with_sink(backend, sink).with_in_app_shortcuts(inner.in_app_shortcuts());
     let mut shortcut = inner.startup_shortcut();
     // Earlier versions saved shortcuts that the rules now refuse. Use the
     // default instead, and tell the user. The saved preference stays as it is,
@@ -624,6 +638,16 @@ impl DeferredHotkeyDaemon {
         let _ = request.reply.send(reply);
     }
 
+    /// Replaces the in-app shortcut set used to detect conflicts with global Quick Ask hotkeys.
+    pub fn set_in_app_shortcuts(&self, shortcuts: Vec<InAppShortcut>) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.set_in_app_shortcuts(shortcuts.clone());
+        if let DeferredHotkeyState::Ready { daemon, .. } = &mut *guard {
+            daemon.rules =
+                ShortcutRules::for_platform(daemon.platform()).with_in_app_shortcuts(shortcuts);
+        }
+    }
+
     /// Rebinds Quick Ask and remembers `shortcut` only if it was accepted.
     ///
     /// A running daemon accepts a shortcut by binding it. Without a working
@@ -632,6 +656,9 @@ impl DeferredHotkeyDaemon {
     fn rebind_quick_ask(&self, shortcut: &str) -> HotkeyReply {
         let mut live_verdict = None;
         let status = self.inner.with_live_daemon(shortcut, |daemon| {
+            let latest = self.inner.in_app_shortcuts();
+            daemon.rules =
+                ShortcutRules::for_platform(daemon.platform()).with_in_app_shortcuts(latest);
             let status = daemon.apply_quick_ask_shortcut(shortcut);
             live_verdict = Some(if daemon.is_degraded() {
                 status.state != GlobalHotkeyState::Error
@@ -642,7 +669,7 @@ impl DeferredHotkeyDaemon {
         });
         let accepted_rebind = live_verdict.unwrap_or_else(|| {
             let rules = ShortcutRules::for_platform(Platform::current())
-                .with_in_app_shortcuts(self.inner.in_app_shortcuts.clone());
+                .with_in_app_shortcuts(self.inner.in_app_shortcuts());
             parse_shortcut(shortcut).is_ok_and(|parsed| rules.check(parsed).is_ok())
         });
         if accepted_rebind {

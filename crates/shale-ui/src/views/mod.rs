@@ -130,6 +130,11 @@ pub type PromoteQuickAskCallback = Arc<dyn Fn(gpui_kit::WindowId, ConversationId
 /// and the performance chip is enabled; `false` otherwise or when dropped).
 pub type RssVisibilityCallback = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// Callback invoked whenever the active in-app keybindings change so the global hotkey
+/// daemon can refresh its conflict rules.
+pub type InAppShortcutsCallback =
+    Arc<dyn Fn(Vec<shale_core::shortcut::InAppShortcut>) + Send + Sync>;
+
 /// Smallest width and height of a pointer target (WCAG 2.2, 2.5.8 Target Size).
 ///
 /// `Button::xsmall()` icon buttons are only 17.5px wide at the app's 14px rem size, so icon-only
@@ -243,6 +248,7 @@ pub struct ShaleRootView {
     on_command: CommandCallback,
     on_new_window: Option<NewWindowCallback>,
     on_promote_to_chat: Option<PromoteQuickAskCallback>,
+    on_in_app_shortcuts_changed: Option<InAppShortcutsCallback>,
     focus_handle: FocusHandle,
     quick_ask_previous_focus: Option<FocusHandle>,
     /// Focus-trap container of the delete confirmation dialog.

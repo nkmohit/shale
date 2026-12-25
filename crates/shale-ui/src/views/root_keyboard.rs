@@ -344,6 +344,31 @@ impl ShaleRootView {
                 return;
             }
         }
+        if let Some(target_action) = self.state.recording_in_app_action.clone() {
+            if self.state.mode != AppMode::Settings
+                || self.state.settings_tab != SettingsTab::Keybindings
+            {
+                self.state.recording_in_app_action = None;
+            } else {
+                let key = ks.key.as_str();
+                if plain && key == "escape" {
+                    self.state.recording_in_app_action = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if matches!(
+                    key,
+                    "control" | "alt" | "shift" | "platform" | "super" | "meta" | "function"
+                ) {
+                    cx.stop_propagation();
+                    return;
+                }
+                self.apply_in_app_shortcut_rebind(&target_action, ks, window.modifiers(), cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         let key = ks.key.as_str();
         // The usual shortcut for a context menu, next to the Menu key.
         let shift_f10 = key == "f10"

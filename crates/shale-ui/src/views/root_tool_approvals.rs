@@ -8,7 +8,6 @@ use shale_core::{AppCommand, ConversationId, MessageId, ToolApprovalState, ToolC
 
 use super::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
 use crate::actions::{ApprovePendingTool, DenyPendingTool};
-use crate::theme::platform_shortcut;
 
 use super::{ShaleRootView, answer_guard};
 
@@ -406,22 +405,21 @@ impl ShaleRootView {
         let context_stack = window.context_stack();
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();
-        let resolves_to = |keystroke: &'static str, action: &dyn Action| {
-            Keystroke::parse(keystroke).is_ok_and(|keystroke| {
+        let resolves_to = |action: &dyn Action| {
+            keymap.bindings_for_action(action).any(|binding| {
+                let keystrokes: Vec<Keystroke> = binding
+                    .keystrokes()
+                    .iter()
+                    .map(|k| k.inner().clone())
+                    .collect();
                 keymap
-                    .bindings_for_input(&[keystroke], &context_stack)
+                    .bindings_for_input(&keystrokes, &context_stack)
                     .0
                     .first()
-                    .is_some_and(|binding| binding.action().partial_eq(action))
+                    .is_some_and(|resolved| resolved.action().partial_eq(action))
             })
         };
-        resolves_to(
-            platform_shortcut("cmd-enter", "ctrl-enter"),
-            &ApprovePendingTool,
-        ) && resolves_to(
-            platform_shortcut("cmd-backspace", "ctrl-backspace"),
-            &DenyPendingTool,
-        )
+        resolves_to(&ApprovePendingTool) && resolves_to(&DenyPendingTool)
     }
 
     /// Updates the approval card's shortcut hints once the current frame is drawn. The keys

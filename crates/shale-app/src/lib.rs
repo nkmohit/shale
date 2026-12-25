@@ -23,6 +23,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod event_channel;
 pub mod hotkey;
+pub mod keymap_file;
 pub mod os_proxy;
 mod recovery;
 pub mod rss;

@@ -216,6 +216,7 @@ impl ShaleUiState {
             system_notifications: self.system_notifications,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
+            keybindings: self.keybindings.clone(),
             keep_in_tray: self.keep_in_tray,
             restore_last_conversation: self.restore_last_conversation,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
@@ -312,19 +313,56 @@ impl ShaleUiState {
     /// change with the system-wide one, so it gets its own row when they differ.
     #[must_use]
     pub fn quick_ask_shortcut_rows(&self) -> Vec<(&'static str, String)> {
+        self.quick_ask_shortcut_rows_with_in_app(Some(format_global_shortcut_display(
+            DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT,
+        )))
+    }
+
+    /// Quick Ask rows using the live in-app `ToggleQuickAsk` label from GPUI's keymap.
+    #[must_use]
+    pub fn quick_ask_shortcut_rows_with_in_app(
+        &self,
+        in_app: Option<String>,
+    ) -> Vec<(&'static str, String)> {
         let configured = self.quick_ask_shortcut_label();
-        let in_app = format_global_shortcut_display(DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT);
         let mut rows = vec![("Quick Ask Spotlight", configured)];
-        if rows[0].1 != in_app {
+        if let Some(in_app) = in_app
+            && rows[0].1 != in_app
+        {
             rows.push(("Quick Ask (inside Shale)", in_app));
         }
         rows
     }
 
+    /// Returns merged keymap overrides (`keymap.json` file overrides under `AppPreferences::keybindings`).
+    #[must_use]
+    pub fn effective_keybindings(&self) -> Vec<shale_core::shortcut::KeymapOverrideBlock> {
+        shale_core::shortcut::merge_keymap_overrides(&self.file_keybindings, &self.keybindings)
+    }
+
+    /// Returns global shortcut validation rules aware of the active in-app keybinding overrides.
+    #[must_use]
+    pub fn global_shortcut_rules(&self) -> shale_core::shortcut::ShortcutRules {
+        let merged = self.effective_keybindings();
+        if merged.is_empty() {
+            global_shortcut_rules().clone()
+        } else {
+            shale_core::shortcut::ShortcutRules::for_platform(Platform::current())
+                .with_in_app_shortcuts(crate::actions::in_app_shortcuts_with_overrides(&merged))
+        }
+    }
+
+    /// Validates a global shortcut accelerator string against the active customized in-app shortcuts.
+    pub fn validate_global_shortcut(&self, raw: &str) -> Result<String, String> {
+        let rules = self.global_shortcut_rules();
+        validate_global_shortcut_input_with(raw, &rules)
+    }
+
     /// Why the saved global shortcut is not used, if the rules refuse it.
     #[must_use]
     pub fn saved_shortcut_problem(&self) -> Option<String> {
-        validate_global_shortcut_input(&self.global_quick_ask_shortcut).err()
+        self.validate_global_shortcut(&self.global_quick_ask_shortcut)
+            .err()
     }
 
     /// Description text shown on the external IDE/app config import card in `Settings → Data & Portability`.
@@ -357,12 +395,19 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
     format!("{stem}.{ext}")
 }
 
-/// Validates a global shortcut accelerator string in the UI before dispatching
-/// [`AppCommand::RebindGlobalShortcut`], with the rules the hotkey daemon uses.
+/// Validates a global shortcut accelerator string in the UI against the default in-app rules.
 /// Returns the canonical form of the shortcut, or the reason to show the user.
 pub fn validate_global_shortcut_input(raw: &str) -> Result<String, String> {
+    validate_global_shortcut_input_with(raw, global_shortcut_rules())
+}
+
+/// Validates a global shortcut accelerator string against `rules`.
+pub fn validate_global_shortcut_input_with(
+    raw: &str,
+    rules: &shale_core::shortcut::ShortcutRules,
+) -> Result<String, String> {
     let shortcut = parse_shortcut(raw).map_err(|err| format!("Invalid shortcut: {err}."))?;
-    global_shortcut_rules()
+    rules
         .check(shortcut)
         .map_err(|rejection| format!("{rejection}."))?;
     Ok(shortcut.canonical_string())

@@ -38,6 +38,12 @@ pub fn register_app_menus(cx: &mut App) {
     cx.set_menus(app_menus());
 }
 
+/// Refreshes the native menu bar's key equivalents after the keymap changes.
+#[cfg(target_os = "macos")]
+pub(crate) fn refresh_app_menus(cx: &mut App) {
+    cx.set_menus(app_menus());
+}
+
 /// Builds the menu bar in macOS order. The first menu is the application menu.
 fn app_menus() -> Vec<Menu> {
     vec![

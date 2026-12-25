@@ -390,6 +390,9 @@ impl ShaleRootView {
                 cx,
             );
         }
+        if effect.apply_keybindings {
+            self.apply_in_app_keybindings(cx);
+        }
         if let Some(mode) = effect.sync_send_mode {
             let submit_on_enter = mode == SendMode::EnterSends;
             self.composer_input

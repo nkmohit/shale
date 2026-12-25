@@ -4,17 +4,19 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    Window, div, prelude::*, px,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::{DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, GlobalHotkeyState};
 
-use crate::actions::ShortcutSection;
+use crate::actions::{
+    SHORTCUTS, ShortcutSection, action_default_unbound_by, action_is_overridden,
+    default_shortcut_label, display_label_for_action, live_action_key_labels,
+};
 use crate::state::format_global_shortcut_display;
 use crate::theme::{ShalePalette, kbd_chip};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
-use crate::views::overlays::shortcut_reference_rows;
 
 use super::settings_page_heading;
 
@@ -78,6 +80,7 @@ impl ShaleRootView {
                                 h_flex()
                                     .gap(px(8.))
                                     .items_center()
+                                    .flex_wrap()
                                     .child(
                                         div()
                                             .text_size(px(13.))
@@ -164,6 +167,7 @@ impl ShaleRootView {
                                 h_flex()
                                     .items_center()
                                     .gap(px(8.))
+                                    .flex_wrap()
                                     .flex_shrink_0()
                                     .child(
                                         div()
@@ -185,6 +189,8 @@ impl ShaleRootView {
                                                 "Record shortcut"
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {
+                                                this.state.recording_in_app_action = None;
+                                                this.state.in_app_shortcut_conflict = None;
                                                 this.state.recording_global_shortcut =
                                                     !this.state.recording_global_shortcut;
                                                 if this.state.recording_global_shortcut {
@@ -250,6 +256,7 @@ impl ShaleRootView {
                             .items_center()
                             .justify_between()
                             .gap(px(12.))
+                            .flex_wrap()
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -272,6 +279,7 @@ impl ShaleRootView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(12.))
+                                .flex_wrap()
                                 .child(
                                     div()
                                         .text_size(px(12.))
@@ -310,17 +318,100 @@ impl ShaleRootView {
                     }),
             );
 
+        let has_overrides = !self.state.keybindings.is_empty();
+        let has_file_keybindings = !self.state.file_keybindings.is_empty();
+        let in_app_conflict = self.state.in_app_shortcut_conflict.clone();
+        let recording_action = self.state.recording_in_app_action.clone();
         let mut card = v_flex()
+            .id("in-app-keybindings-card")
+            .role(AccessRole::Group)
+            .test_support()
+            .aria_label("In-app keyboard shortcuts")
             .w_full()
             .rounded(px(8.))
             .bg(p.surface)
             .border_1()
             .border_color(p.border)
-            .overflow_hidden();
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .p(px(14.))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.foreground)
+                                    .child("In-app shortcuts"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.muted_foreground)
+                                    .child(if recording_action.is_some() {
+                                        "Press a modifier + key combination (or a function key). Esc cancels."
+                                    } else {
+                                        "Click Record to customize any in-app shortcut. Overrides apply immediately and save to your preferences."
+                                    }),
+                            ),
+                    )
+                    .when(has_overrides, |this| {
+                        this.child(
+                            Button::new("keybindings-reset-all-btn")
+                                .ghost()
+                                .small()
+                                .label(if has_file_keybindings {
+                                    "Reset saved overrides"
+                                } else {
+                                    "Reset all defaults"
+                                })
+                                .tooltip(if has_file_keybindings {
+                                    "Clear saved overrides and fall back to keymap.json or default shortcuts"
+                                } else {
+                                    "Restore all built-in default shortcuts"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_all_in_app_shortcuts(cx);
+                                })),
+                        )
+                    }),
+            )
+            .when_some(in_app_conflict, |this, msg| {
+                this.child(
+                    div()
+                        .px(px(14.))
+                        .pb(px(12.))
+                        .child(
+                            div()
+                                .id("in-app-hotkey-conflict-banner")
+                                .role(AccessRole::Group)
+                                .test_support()
+                                .aria_label("In-app shortcut conflict")
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .bg(p.danger.opacity(0.12))
+                                .border_1()
+                                .border_color(p.danger)
+                                .text_size(px(12.))
+                                .text_color(p.danger_on_tint)
+                                .child(msg),
+                        ),
+                )
+            });
 
-        for (section_idx, section) in ShortcutSection::ALL.into_iter().enumerate() {
-            let rows = shortcut_reference_rows(section, &self.state);
-            if rows.is_empty() {
+        for section in ShortcutSection::ALL {
+            if section == ShortcutSection::MacApp && !cfg!(target_os = "macos") {
+                continue;
+            }
+            let shortcuts: Vec<_> = SHORTCUTS.iter().filter(|s| s.section == section).collect();
+            if shortcuts.is_empty() {
                 continue;
             }
             card = card.child(
@@ -328,31 +419,169 @@ impl ShaleRootView {
                     .px(px(14.))
                     .pt(px(12.))
                     .pb(px(6.))
-                    .when(section_idx > 0, |this| {
-                        this.border_t_1().border_color(p.border_subtle)
-                    })
+                    .border_t_1()
+                    .border_color(p.border_subtle)
                     .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.tertiary)
                     .child(section.title().to_uppercase()),
             );
-            for (label, keys) in rows {
-                card = card.child(
-                    h_flex()
-                        .h(px(36.))
-                        .px(px(14.))
-                        .border_t_1()
-                        .border_color(p.border_subtle)
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(p.foreground)
-                                .child(label),
-                        )
-                        .child(kbd_chip(keys, cx)),
-                );
+            for shortcut in shortcuts {
+                for action_keys in shortcut.actions {
+                    let action_name = action_keys.name();
+                    let label = display_label_for_action(shortcut, action_name);
+                    let live_labels = live_action_key_labels(cx, (action_keys.build)().as_ref());
+                    let keys_display = if live_labels.is_empty() {
+                        "Unbound".to_owned()
+                    } else {
+                        live_labels.join(" / ")
+                    };
+                    let default_key = default_shortcut_label(action_name);
+                    let is_custom = action_is_overridden(&self.state.keybindings, action_name);
+                    let is_custom_unbound = !is_custom
+                        && live_labels.is_empty()
+                        && default_key.is_some()
+                        && action_default_unbound_by(&self.state.keybindings, action_name);
+                    let is_file = !is_custom
+                        && !is_custom_unbound
+                        && (action_is_overridden(&self.state.file_keybindings, action_name)
+                            || (live_labels.is_empty()
+                                && default_key.is_some()
+                                && action_default_unbound_by(
+                                    &self.state.file_keybindings,
+                                    action_name,
+                                )));
+                    let has_badge = is_custom || is_custom_unbound || is_file;
+                    let is_recording = recording_action.as_deref() == Some(action_name);
+                    let default_hint = has_badge.then_some(default_key).flatten();
+
+                    let row_id = SharedString::from(format!("keybinding-row-{action_name}"));
+                    let chip_id = SharedString::from(format!("keybinding-chip-{action_name}"));
+                    let record_id = SharedString::from(format!("keybinding-record-{action_name}"));
+                    let reset_id = SharedString::from(format!("keybinding-reset-{action_name}"));
+                    let record_action = action_name.to_owned();
+                    let reset_action = action_name.to_owned();
+                    let record_a11y = if is_recording {
+                        format!("Stop recording shortcut for {label}")
+                    } else {
+                        format!("Record shortcut for {label}")
+                    };
+                    let reset_a11y = format!("Reset shortcut for {label}");
+
+                    card = card.child(
+                        h_flex()
+                            .id(row_id)
+                            .test_support()
+                            .w_full()
+                            .min_h(px(40.))
+                            .px(px(14.))
+                            .py(px(6.))
+                            .gap(px(10.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .text_color(p.foreground)
+                                                    .truncate()
+                                                    .child(label.clone()),
+                                            )
+                                            .when(has_badge, |this| {
+                                                this.child(
+                                                    div()
+                                                        .px(px(6.))
+                                                        .py(px(1.))
+                                                        .rounded(px(999.))
+                                                        .bg(p.elevated)
+                                                        .border_1()
+                                                        .border_color(p.border_subtle)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.muted_foreground)
+                                                        .child(if is_custom || is_custom_unbound {
+                                                            "Custom"
+                                                        } else {
+                                                            "keymap.json"
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(default_hint, |this, default_key| {
+                                        this.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(p.tertiary)
+                                                .child(format!("Default: {default_key}")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .flex_wrap()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id(chip_id)
+                                            .test_support()
+                                            .a11y_static_text(format!("{label}: {keys_display}"))
+                                            .child(kbd_chip(keys_display, cx)),
+                                    )
+                                    .child(
+                                        Button::new(record_id)
+                                            .small()
+                                            .when(is_recording, |btn| btn.primary())
+                                            .when(!is_recording, |btn| btn.outline())
+                                            .label(if is_recording {
+                                                "Press keys… (Esc)"
+                                            } else {
+                                                "Record"
+                                            })
+                                            .accessibility_label(record_a11y)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.state.recording_global_shortcut = false;
+                                                this.state.in_app_shortcut_conflict = None;
+                                                if this.state.recording_in_app_action.as_deref()
+                                                    == Some(record_action.as_str())
+                                                {
+                                                    this.state.recording_in_app_action = None;
+                                                } else {
+                                                    this.state.recording_in_app_action =
+                                                        Some(record_action.clone());
+                                                    this.focus_handle.focus(window, cx);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(is_custom || is_custom_unbound, |this| {
+                                        this.child(
+                                            Button::new(reset_id)
+                                                .ghost()
+                                                .small()
+                                                .label("Reset")
+                                                .accessibility_label(reset_a11y)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.reset_in_app_shortcut(&reset_action, cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
             }
         }
 

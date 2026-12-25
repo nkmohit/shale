@@ -44,6 +44,8 @@ impl ShaleRootView {
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
         self.state.recording_global_shortcut = false;
+        self.state.recording_in_app_action = None;
+        self.state.in_app_shortcut_conflict = None;
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.notification_history_open = false;

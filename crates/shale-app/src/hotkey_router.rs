@@ -436,6 +436,7 @@ mod tests {
                         refused_commands: watch::channel(RefusedCommands::default()).1,
                         on_new_window: Arc::new(|_| {}),
                         on_promote_to_chat,
+                        on_in_app_shortcuts_changed: Arc::new(|_| {}),
                         rss_atomic: Arc::new(AtomicU64::new(0)),
                         rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
                         deferred_secrets: secrets,

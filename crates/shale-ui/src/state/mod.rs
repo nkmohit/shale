@@ -322,6 +322,10 @@ pub struct ShaleUiState {
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
     pub global_quick_ask_shortcut: String,
+    /// User-customized in-app keybinding overrides persisted in `AppPreferences::keybindings`.
+    pub keybindings: Vec<shale_core::shortcut::KeymapOverrideBlock>,
+    /// Optional keymap overrides loaded from `keymap.json` next to the database (not saved to preferences).
+    pub file_keybindings: Vec<shale_core::shortcut::KeymapOverrideBlock>,
     /// Carried through saves unchanged; see [`AppPreferences::keep_in_tray`].
     pub keep_in_tray: bool,
     /// Whether the next launch opens the chat that was used last.
@@ -329,6 +333,11 @@ pub struct ShaleUiState {
     pub global_hotkey_status: GlobalHotkeyStatus,
     pub recording_global_shortcut: bool,
     pub global_shortcut_conflict: Option<String>,
+    /// Fully qualified GPUI action name currently recording a new in-app shortcut (e.g. `shale::ToggleSidebar`).
+    pub recording_in_app_action: Option<String>,
+    pub in_app_shortcut_conflict: Option<String>,
+    /// Deduplicates repeated warning notifications for invalid keymap entries.
+    pub last_keymap_issues: Vec<String>,
     pub conversations: Vec<ConversationSummary>,
     pub folders: Vec<Folder>,
     pub folder_ui: FolderUiState,
@@ -735,11 +744,16 @@ impl Default for ShaleUiState {
             update_check_status: None,
             update_check_result: None,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
+            keybindings: Vec::new(),
+            file_keybindings: Vec::new(),
             keep_in_tray: false,
             restore_last_conversation: true,
             global_hotkey_status: GlobalHotkeyStatus::default(),
             recording_global_shortcut: false,
             global_shortcut_conflict: None,
+            recording_in_app_action: None,
+            in_app_shortcut_conflict: None,
+            last_keymap_issues: Vec::new(),
             conversations: Vec::new(),
             folders: Vec::new(),
             collapsed_folders: HashSet::new(),
