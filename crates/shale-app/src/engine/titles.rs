@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::local_runtime::LocalRuntime;
 use super::notices::with_notice_scope;
 use super::scheduler::BackgroundTaskKey;
-use super::utility_completion::{UtilityCompletion, run_utility_completion};
+use super::utility_completion::{CompletionError, UtilityCompletion, run_utility_completion};
 use super::*;
 
 /// Longest time the provider gets to answer before the heuristic title is used.
@@ -225,8 +225,8 @@ pub(super) struct CompletionRequest {
 
 /// Outcome of [`collect_provider_completion`].
 pub(super) struct ProviderCompletion {
-    /// Collected text, or a user-facing reason why the model produced no usable text.
-    pub(super) text: Result<String, String>,
+    /// Collected text, or a typed failure explaining why the model produced no usable text.
+    pub(super) text: Result<String, CompletionError>,
     /// Usage to record, one entry per billed request. Present even without text if the
     /// provider reported it.
     pub(super) usage: Vec<UsageRecord>,
@@ -240,9 +240,9 @@ pub(super) struct ProviderCompletion {
 /// not to.
 ///
 /// Returns no text as soon as `cancel` fires, on timeout, and if the provider is unavailable. The
-/// same holds if the model refuses or a safety filter stops the reply, even after some text:
-/// callers use the text as data, and neither a refusal nor the fragment before one is a title or
-/// a summary.
+/// same holds on mid-stream errors, replies cut off by `Length` or `ContextWindow`, and if the
+/// model refuses or a safety filter stops the reply, even after some text: callers use the text as
+/// data, and neither a refusal nor a partial fragment is a title or a summary.
 pub(super) async fn collect_provider_completion(
     state: &Arc<EngineState>,
     req: CompletionRequest,
@@ -271,11 +271,14 @@ pub(super) async fn collect_provider_completion(
                 state.resolve_provider_client(provider_id, provider, local_only),
             )
             .await
-            .map_err(|_| "the API key could not be read in time".to_owned())??,
+            .map_err(|_| CompletionError::other("the API key could not be read in time"))?
+            .map_err(CompletionError::other)?,
         };
         // An image model would answer a title or summary prompt with a billed image.
         if state.is_image_output_model(Some(cfg.id), provider, &model_id) {
-            return Err("the selected model only makes images".to_owned());
+            return Err(CompletionError::other(
+                "the selected model only makes images",
+            ));
         }
         resolved_card = Some(cfg.clone());
         // The same context size as the chat, or the server would load the model again.
@@ -301,16 +304,16 @@ pub(super) async fn collect_provider_completion(
         )
         .await
         .unwrap_or_else(|_| {
-            Err(format!(
+            Err(CompletionError::other(format!(
                 "the model did not answer within {} seconds",
                 timeout.as_secs()
-            ))
+            )))
         })
     };
 
     let text = tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err("the request was cancelled".to_owned()),
+        _ = cancel.cancelled() => Err(CompletionError::other("the request was cancelled")),
         result = fut => result,
     };
     let usage = resolved_card.map_or_else(Vec::new, |cfg| {
