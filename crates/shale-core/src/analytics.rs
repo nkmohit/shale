@@ -67,6 +67,58 @@ pub struct SearchHit {
     /// Which indexed field matched the query.
     #[serde(default)]
     pub source: SearchHitSource,
+    /// Additional matching messages in the same conversation when grouped by chat.
+    #[serde(default)]
+    pub more_in_conversation: usize,
+}
+
+/// Sort order for full-text conversation search results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSort {
+    /// FTS5 BM25 relevance (best match first), breaking ties by newest message.
+    #[default]
+    Relevance,
+    /// Most recent matching messages first (`created_at DESC`, then insertion order).
+    Newest,
+}
+
+/// Filter, sort, grouping, and paging options for full-text conversation search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOptions {
+    /// Optional author role constraint applied before paging.
+    #[serde(default)]
+    pub role: Option<Role>,
+    /// When `true`, restrict results to messages containing code markers (`` ` ``).
+    #[serde(default)]
+    pub has_code: bool,
+    /// Sort order for returned hits.
+    #[serde(default)]
+    pub sort: SearchSort,
+    /// When `true`, collapse results to the best hit per conversation and
+    /// populate [`SearchHit::more_in_conversation`].
+    #[serde(default)]
+    pub group_by_conversation: bool,
+    /// Zero-based row offset into the ranked result set.
+    #[serde(default)]
+    pub offset: usize,
+    /// Optional conversation scope used when expanding a grouped chat's hits.
+    #[serde(default)]
+    pub conversation_id: Option<ConversationId>,
+}
+
+/// One page of full-text search results plus paging and truncation metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    /// Whether at least one more result exists past `offset + hits.len()`.
+    #[serde(default)]
+    pub has_more: bool,
+    /// Server-side query latency in milliseconds.
+    pub elapsed_ms: u64,
+    /// Whether trailing query terms or unspaced-script characters were ignored.
+    #[serde(default)]
+    pub query_truncated: bool,
 }
 
 /// Time window for filtering usage and cost analytics.

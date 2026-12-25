@@ -54,9 +54,9 @@ use shale_core::{
     IndexedFileEntry, KnowledgePreviewHit, McpCatalog, McpServerAuth, McpServerConfig,
     McpServerStatus, McpToolSpec, MentionTrigger, MessageId, ModelInfo, ModelParams, ModelRatings,
     NotificationDuration, PresetId, PresetInstance, PromptLibrary, ProviderConfig, ProviderId,
-    ProviderKind, ProviderPrice, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, StoredData,
-    SyncStatus, ToolCallId, ToolRefusal, UiLocale, UpdateCheckStatus, VoiceConfig, WindowId,
-    builtin_model_catalog, builtin_presets,
+    ProviderKind, ProviderPrice, Role, SearchHit, SearchIndexStatus, SearchSort, ShaleThemeTokens,
+    StoredData, SyncStatus, ToolCallId, ToolRefusal, UiLocale, UpdateCheckStatus, VoiceConfig,
+    WindowId, builtin_model_catalog, builtin_presets,
 };
 
 use crate::context_gauge::ContextGauge;
@@ -105,7 +105,8 @@ pub use notifications::{
 };
 use overlays::BranchMapCache;
 pub use overlays::{
-    ARTIFACT_PANE_AUTO_COLLAPSE_WIDTH, INSPECTOR_AUTO_COLLAPSE_WIDTH, search_hit_has_code,
+    ARTIFACT_PANE_AUTO_COLLAPSE_WIDTH, ExpandedSearchGroup, GLOBAL_SEARCH_MAX_REPEAT_LIMIT,
+    GLOBAL_SEARCH_PAGE_SIZE, INSPECTOR_AUTO_COLLAPSE_WIDTH, search_hit_has_code,
 };
 pub use perf::{FrameTimingTracker, PerfMetrics};
 pub use pictures::ComposerImageTotal;
@@ -164,6 +165,8 @@ pub struct ShaleUiState {
     pub global_search_open: bool,
     pub global_search_role_filter: Option<Role>,
     pub global_search_has_code_only: bool,
+    pub global_search_sort: SearchSort,
+    pub global_search_group_by_conversation: bool,
     pub global_search_selected: usize,
     pub keyboard_cheatsheet_open: bool,
     pub notification_history_open: bool,
@@ -209,10 +212,19 @@ pub struct ShaleUiState {
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
     pub search_elapsed_ms: u64,
+    pub search_has_more: bool,
+    pub search_next_offset: usize,
+    pub search_loading_more: bool,
+    pub search_query_truncated: bool,
     /// Monotonic per-window sequence number of the latest Global Search request issued by this window.
     pub search_request_seq: u64,
     /// Highest Global Search request sequence applied to this window's search results.
     pub last_applied_search_seq: u64,
+    /// Monotonic counter incremented when query, filters, sort, or grouping changes.
+    /// Separate from `search_request_seq` so paging keeps expanded groups intact.
+    pub search_group_seq: u64,
+    /// Expanded per-conversation hit lists when grouped by chat.
+    pub expanded_search_groups: HashMap<ConversationId, ExpandedSearchGroup>,
     /// Whether the engine's search index covers every message.
     pub search_index_status: SearchIndexStatus,
     /// Whether `search_hits` can lack messages because the search index was incomplete.
@@ -633,6 +645,8 @@ impl Default for ShaleUiState {
             global_search_open: false,
             global_search_role_filter: None,
             global_search_has_code_only: false,
+            global_search_sort: SearchSort::Relevance,
+            global_search_group_by_conversation: false,
             global_search_selected: 0,
             keyboard_cheatsheet_open: false,
             notification_history_open: false,
@@ -664,8 +678,14 @@ impl Default for ShaleUiState {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_elapsed_ms: 0,
+            search_has_more: false,
+            search_next_offset: 0,
+            search_loading_more: false,
+            search_query_truncated: false,
             search_request_seq: 0,
             last_applied_search_seq: 0,
+            search_group_seq: 0,
+            expanded_search_groups: HashMap::new(),
             search_index_status: SearchIndexStatus::Ready,
             search_results_incomplete: false,
             search_is_repeat: false,

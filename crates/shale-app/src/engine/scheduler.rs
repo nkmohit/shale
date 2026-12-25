@@ -166,6 +166,8 @@ impl KeyedLaneMap {
 
 /// Maximum number of window search slots retained before pruning idle windows.
 const MAX_TRACKED_SEARCH_WINDOWS: usize = 256;
+/// Maximum number of pending grouped-chat expansion requests retained in memory.
+const MAX_PENDING_SEARCH_GROUPS: usize = 32;
 
 pub(super) struct SearchRequest {
     pub(super) window_id: WindowId,
@@ -173,14 +175,28 @@ pub(super) struct SearchRequest {
     pub(super) engine_seq: u64,
     pub(super) query: String,
     limit: usize,
-    role: Option<shale_core::Role>,
-    has_code: bool,
+    options: shale_core::SearchOptions,
+}
+
+pub(super) struct SearchGroupRequest {
+    pub(super) window_id: WindowId,
+    pub(super) request_seq: u64,
+    pub(super) group_seq: u64,
+    pub(super) query: String,
+    limit: usize,
+    options: shale_core::SearchOptions,
+}
+
+enum SearchJob {
+    Main(SearchRequest),
+    Group(SearchGroupRequest),
 }
 
 #[derive(Default)]
 struct WindowSearchSlot {
     latest_client_seq: u64,
     latest_engine_seq: u64,
+    latest_group_seq: u64,
     pending: Option<SearchRequest>,
 }
 
@@ -189,6 +205,8 @@ struct SearchQueueState {
     slots: HashMap<WindowId, WindowSearchSlot>,
     /// Round-robin FIFO queue of windows with a pending search request.
     ready_windows: VecDeque<WindowId>,
+    /// Pending "N more in this chat" expansion queries, run after main searches.
+    pending_groups: VecDeque<SearchGroupRequest>,
     in_flight_window: Option<WindowId>,
     /// Last known search index status, `None` until something has checked it. Kept
     /// under this lock so that status changes and results are sent in order.
@@ -347,62 +365,112 @@ pub(super) async fn run_search_worker(state: Arc<EngineState>) {
             if state.shutdown.is_cancelled() {
                 return;
             }
-            let Some(req) = state.take_next_search() else {
+            let Some(job) = state.take_next_search_job() else {
                 break;
             };
-            let _in_flight_guard = InFlightSearchGuard {
-                state: &state,
-                window_id: req.window_id,
-            };
-            if !state.is_latest_search(req.window_id, req.engine_seq) {
-                continue;
-            }
+            match job {
+                SearchJob::Main(req) => {
+                    let _in_flight_guard = InFlightSearchGuard {
+                        state: &state,
+                        window_id: req.window_id,
+                    };
+                    if !state.is_latest_search(req.window_id, req.engine_seq) {
+                        continue;
+                    }
 
-            let store = Arc::clone(&state.store);
-            let q = req.query.clone();
-            let limit = req.limit;
-            let role = req.role;
-            let has_code = req.has_code;
-            let res = tokio::task::spawn_blocking(move || {
-                let reindex_progress = store.search_reindex_progress()?;
-                let (hits, elapsed_ms) =
-                    store.search_messages_filtered(&q, limit, role, has_code)?;
-                Ok::<_, shale_store::StoreError>((reindex_progress, hits, elapsed_ms))
-            })
-            .await;
+                    let store = Arc::clone(&state.store);
+                    let q = req.query.clone();
+                    let limit = req.limit;
+                    let options = req.options;
+                    let res = tokio::task::spawn_blocking(move || {
+                        let reindex_progress = store.search_reindex_progress()?;
+                        let page = store.search_messages_page(&q, limit, options)?;
+                        Ok::<_, shale_store::StoreError>((reindex_progress, page))
+                    })
+                    .await;
 
-            if state.shutdown.is_cancelled() {
-                return;
-            }
-            if !state.is_latest_search(req.window_id, req.engine_seq) {
-                continue;
-            }
+                    if state.shutdown.is_cancelled() {
+                        return;
+                    }
+                    if !state.is_latest_search(req.window_id, req.engine_seq) {
+                        continue;
+                    }
 
-            match res {
-                Ok(Ok((Some(percent), hits, elapsed_ms))) => {
-                    state.emit_incomplete_search_result(req, percent, hits, elapsed_ms);
+                    match res {
+                        Ok(Ok((Some(percent), page))) => {
+                            state.emit_incomplete_search_result(req, percent, page);
+                        }
+                        Ok(Ok((None, page))) => {
+                            state.search_index_found_complete();
+                            state.emit_search_result_if_latest(
+                                req.window_id,
+                                req.request_seq,
+                                req.engine_seq,
+                                req.query,
+                                req.options.offset,
+                                page,
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            state.emit_search_error_if_latest(
+                                req.window_id,
+                                req.request_seq,
+                                req.engine_seq,
+                                format!("FTS5 query failed: {err}"),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "search task panicked");
+                        }
+                    }
                 }
-                Ok(Ok((None, hits, elapsed_ms))) => {
-                    state.search_index_found_complete();
-                    state.emit_search_result_if_latest(
-                        req.window_id,
-                        req.request_seq,
-                        req.engine_seq,
-                        req.query,
-                        hits,
-                        elapsed_ms,
-                    );
-                }
-                Ok(Err(err)) => {
-                    state.emit_search_error_if_latest(
-                        req.window_id,
-                        req.request_seq,
-                        req.engine_seq,
-                        format!("FTS5 query failed: {err}"),
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "search task panicked");
+                SearchJob::Group(req) => {
+                    let _in_flight_guard = InFlightSearchGuard {
+                        state: &state,
+                        window_id: req.window_id,
+                    };
+                    if !state.is_current_search_group(req.window_id, req.group_seq) {
+                        continue;
+                    }
+                    let Some(conversation_id) = req.options.conversation_id else {
+                        continue;
+                    };
+                    let store = Arc::clone(&state.store);
+                    let q = req.query.clone();
+                    let limit = req.limit;
+                    let options = req.options;
+                    let res = tokio::task::spawn_blocking(move || {
+                        let page = store.search_messages_page(&q, limit, options)?;
+                        Ok::<_, shale_store::StoreError>(page)
+                    })
+                    .await;
+
+                    if state.shutdown.is_cancelled() {
+                        return;
+                    }
+                    match res {
+                        Ok(Ok(page)) => {
+                            state.emit_search_group_result_if_current(
+                                req.window_id,
+                                req.request_seq,
+                                req.group_seq,
+                                conversation_id,
+                                req.options.offset,
+                                page,
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            state.emit_search_group_error_if_current(
+                                req.window_id,
+                                req.request_seq,
+                                req.group_seq,
+                                format!("FTS5 query failed: {err}"),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "search group task panicked");
+                        }
+                    }
                 }
             }
         }
@@ -559,18 +627,14 @@ impl EngineState {
         request_seq: u64,
         query: String,
         limit: usize,
-        role: Option<shale_core::Role>,
-        has_code: bool,
+        options: shale_core::SearchOptions,
     ) {
         let mut should_notify = false;
         if let Ok(mut queue) = self.search.state.lock() {
             if queue.slots.len() >= MAX_TRACKED_SEARCH_WINDOWS
                 && !queue.slots.contains_key(&window_id)
             {
-                let in_flight = queue.in_flight_window;
-                queue
-                    .slots
-                    .retain(|wid, slot| slot.pending.is_some() || in_flight == Some(*wid));
+                prune_idle_search_slots(&mut queue);
             }
             let slot = queue.slots.entry(window_id).or_default();
             if slot.latest_client_seq > 0 && request_seq < slot.latest_client_seq {
@@ -586,12 +650,64 @@ impl EngineState {
                 engine_seq,
                 query,
                 limit,
-                role,
-                has_code,
+                options,
             });
             if was_empty {
                 queue.ready_windows.push_back(window_id);
             }
+            should_notify = true;
+        }
+        if should_notify {
+            self.search.notify.notify_one();
+        }
+    }
+
+    pub(super) fn enqueue_search_group(
+        &self,
+        window_id: WindowId,
+        request_seq: u64,
+        group_seq: u64,
+        query: String,
+        limit: usize,
+        options: shale_core::SearchOptions,
+    ) {
+        let mut should_notify = false;
+        if let Ok(mut queue) = self.search.state.lock() {
+            if queue.slots.len() >= MAX_TRACKED_SEARCH_WINDOWS
+                && !queue.slots.contains_key(&window_id)
+            {
+                prune_idle_search_slots(&mut queue);
+            }
+            let slot = queue.slots.entry(window_id).or_default();
+            if slot.latest_group_seq > 0 && group_seq < slot.latest_group_seq {
+                return;
+            }
+            slot.latest_group_seq = slot.latest_group_seq.max(group_seq);
+            queue
+                .pending_groups
+                .retain(|req| req.window_id != window_id || req.group_seq >= group_seq);
+            if queue.pending_groups.len() >= MAX_PENDING_SEARCH_GROUPS
+                && let Some(evicted) = queue.pending_groups.pop_front()
+                && queue
+                    .slots
+                    .get(&evicted.window_id)
+                    .is_some_and(|s| s.latest_group_seq == evicted.group_seq)
+            {
+                self.emit(CoreEvent::SearchFailed {
+                    window_id: evicted.window_id,
+                    request_seq: evicted.request_seq,
+                    group_seq: Some(evicted.group_seq),
+                    message: "Too many queued chat expansions; please try again.".to_owned(),
+                });
+            }
+            queue.pending_groups.push_back(SearchGroupRequest {
+                window_id,
+                request_seq,
+                group_seq,
+                query,
+                limit,
+                options,
+            });
             should_notify = true;
         }
         if should_notify {
@@ -606,9 +722,13 @@ impl EngineState {
         if let Ok(mut queue) = self.search.state.lock() {
             queue.slots.remove(&window_id);
             queue.ready_windows.retain(|queued| *queued != window_id);
+            queue
+                .pending_groups
+                .retain(|req| req.window_id != window_id);
         }
     }
 
+    #[cfg(test)]
     pub(super) fn take_next_search(&self) -> Option<SearchRequest> {
         let Ok(mut queue) = self.search.state.lock() else {
             return None;
@@ -622,6 +742,32 @@ impl EngineState {
             }
         }
         queue.in_flight_window = None;
+        None
+    }
+
+    fn take_next_search_job(&self) -> Option<SearchJob> {
+        let Ok(mut queue) = self.search.state.lock() else {
+            return None;
+        };
+        while let Some(window_id) = queue.ready_windows.pop_front() {
+            if let Some(slot) = queue.slots.get_mut(&window_id)
+                && let Some(req) = slot.pending.take()
+            {
+                queue.in_flight_window = Some(window_id);
+                return Some(SearchJob::Main(req));
+            }
+        }
+        queue.in_flight_window = None;
+        while let Some(group_req) = queue.pending_groups.pop_front() {
+            if queue
+                .slots
+                .get(&group_req.window_id)
+                .is_some_and(|slot| slot.latest_group_seq == group_req.group_seq)
+            {
+                queue.in_flight_window = Some(group_req.window_id);
+                return Some(SearchJob::Group(group_req));
+            }
+        }
         None
     }
 
@@ -647,14 +793,28 @@ impl EngineState {
             .unwrap_or(false)
     }
 
+    pub(super) fn is_current_search_group(&self, window_id: WindowId, group_seq: u64) -> bool {
+        self.search
+            .state
+            .lock()
+            .ok()
+            .and_then(|queue| {
+                queue
+                    .slots
+                    .get(&window_id)
+                    .map(|slot| slot.latest_group_seq == group_seq)
+            })
+            .unwrap_or(false)
+    }
+
     pub(super) fn emit_search_result_if_latest(
         &self,
         window_id: WindowId,
         request_seq: u64,
         engine_seq: u64,
         query: String,
-        hits: Vec<shale_core::SearchHit>,
-        elapsed_ms: u64,
+        offset: usize,
+        page: shale_core::SearchPage,
     ) {
         let Ok(queue) = self.search.state.lock() else {
             return;
@@ -670,8 +830,66 @@ impl EngineState {
             window_id,
             request_seq,
             query,
-            hits,
-            elapsed_ms,
+            hits: page.hits,
+            elapsed_ms: page.elapsed_ms,
+            offset,
+            has_more: page.has_more,
+            query_truncated: page.query_truncated,
+        });
+    }
+
+    pub(super) fn emit_search_group_result_if_current(
+        &self,
+        window_id: WindowId,
+        request_seq: u64,
+        group_seq: u64,
+        conversation_id: shale_core::ConversationId,
+        offset: usize,
+        page: shale_core::SearchPage,
+    ) {
+        let Ok(queue) = self.search.state.lock() else {
+            return;
+        };
+        let is_current = queue
+            .slots
+            .get(&window_id)
+            .is_some_and(|slot| slot.latest_group_seq == group_seq);
+        if !is_current {
+            return;
+        }
+        self.emit(CoreEvent::SearchConversationHits {
+            window_id,
+            request_seq,
+            group_seq,
+            conversation_id,
+            hits: page.hits,
+            offset,
+            has_more: page.has_more,
+        });
+    }
+
+    pub(super) fn emit_search_group_error_if_current(
+        &self,
+        window_id: WindowId,
+        request_seq: u64,
+        group_seq: u64,
+        message: String,
+    ) {
+        let Ok(queue) = self.search.state.lock() else {
+            return;
+        };
+        let is_current = queue
+            .slots
+            .get(&window_id)
+            .is_some_and(|slot| slot.latest_group_seq == group_seq);
+        if !is_current {
+            return;
+        }
+        self.emit(CoreEvent::SearchFailed {
+            window_id,
+            request_seq,
+            group_seq: Some(group_seq),
+            message,
         });
     }
 
@@ -684,8 +902,7 @@ impl EngineState {
         &self,
         req: SearchRequest,
         percent: u8,
-        hits: Vec<shale_core::SearchHit>,
-        elapsed_ms: u64,
+        page: shale_core::SearchPage,
     ) {
         let Ok(mut guard) = self.search.state.lock() else {
             return;
@@ -720,8 +937,11 @@ impl EngineState {
             window_id,
             request_seq: req.request_seq,
             query: req.query,
-            hits,
-            elapsed_ms,
+            hits: page.hits,
+            elapsed_ms: page.elapsed_ms,
+            offset: req.options.offset,
+            has_more: page.has_more,
+            query_truncated: page.query_truncated,
         });
     }
 
@@ -779,9 +999,22 @@ impl EngineState {
         self.emit(CoreEvent::SearchFailed {
             window_id,
             request_seq,
+            group_seq: None,
             message,
         });
     }
+}
+
+fn prune_idle_search_slots(queue: &mut SearchQueueState) {
+    let in_flight = queue.in_flight_window;
+    let group_windows: std::collections::HashSet<WindowId> = queue
+        .pending_groups
+        .iter()
+        .map(|req| req.window_id)
+        .collect();
+    queue.slots.retain(|wid, slot| {
+        slot.pending.is_some() || in_flight == Some(*wid) || group_windows.contains(wid)
+    });
 }
 
 #[cfg(test)]

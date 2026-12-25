@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use crate::analytics::CostPeriod;
+use crate::analytics::{CostPeriod, SearchSort};
 use crate::artifact::ArtifactRevision;
 use crate::draft::ComposerTarget;
 use crate::elicitation::ElicitationResponse;
@@ -225,10 +225,29 @@ pub enum AppCommand {
         request_seq: u64,
         query: String,
         limit: usize,
-        /// Optional author role constraint applied before `limit`.
+        /// Optional author role constraint applied before `limit` and `offset`.
         role: Option<Role>,
         /// When `true`, restrict results to messages containing code markers (`` ` ``).
         has_code: bool,
+        /// Result ordering (`Relevance` with recency tiebreak, or `Newest`).
+        sort: SearchSort,
+        /// When `true`, collapse to one lead hit per conversation with `more_in_conversation`.
+        group_by_conversation: bool,
+        /// Zero-based row offset into the ranked result set.
+        offset: usize,
+    },
+    /// Loads additional matching hits inside one conversation for a grouped Global Search row.
+    SearchConversationHits {
+        window_id: WindowId,
+        request_seq: u64,
+        group_seq: u64,
+        query: String,
+        conversation_id: ConversationId,
+        limit: usize,
+        offset: usize,
+        role: Option<Role>,
+        has_code: bool,
+        sort: SearchSort,
     },
     /// Keeps the unsent composer contents a window shows for a chat. `None` stands for the
     /// composer while no chat is open.

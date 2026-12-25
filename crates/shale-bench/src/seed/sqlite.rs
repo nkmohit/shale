@@ -223,6 +223,7 @@ pub fn execute_fts5_search(
             created_at,
             has_code: content.contains('`'),
             source: shale_core::SearchHitSource::Content,
+            more_in_conversation: 0,
         });
     }
 

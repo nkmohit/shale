@@ -476,8 +476,52 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             limit,
             role,
             has_code,
+            sort,
+            group_by_conversation,
+            offset,
         } => {
-            state.enqueue_search(window_id, request_seq, query, limit, role, has_code);
+            state.enqueue_search(
+                window_id,
+                request_seq,
+                query,
+                limit,
+                shale_core::SearchOptions {
+                    role,
+                    has_code,
+                    sort,
+                    group_by_conversation,
+                    offset,
+                    conversation_id: None,
+                },
+            );
+        }
+        AppCommand::SearchConversationHits {
+            window_id,
+            request_seq,
+            group_seq,
+            query,
+            conversation_id,
+            limit,
+            offset,
+            role,
+            has_code,
+            sort,
+        } => {
+            state.enqueue_search_group(
+                window_id,
+                request_seq,
+                group_seq,
+                query,
+                limit,
+                shale_core::SearchOptions {
+                    role,
+                    has_code,
+                    sort,
+                    group_by_conversation: false,
+                    offset,
+                    conversation_id: Some(conversation_id),
+                },
+            );
         }
         command @ (AppCommand::SaveComposerDraft { .. }
         | AppCommand::LoadComposerDraft { .. }

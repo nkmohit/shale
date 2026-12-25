@@ -692,6 +692,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             created_at: now - Duration::minutes(38),
             has_code: true,
             source: shale_core::SearchHitSource::Content,
+            more_in_conversation: 0,
         },
         SearchHit {
             conversation_id: active_conv_id,
@@ -702,6 +703,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             created_at: now - Duration::minutes(41),
             has_code: false,
             source: shale_core::SearchHitSource::Content,
+            more_in_conversation: 0,
         },
         SearchHit {
             conversation_id: conversations[1].id,
@@ -712,6 +714,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             created_at: now - Duration::minutes(35),
             has_code: true,
             source: shale_core::SearchHitSource::Content,
+            more_in_conversation: 0,
         },
         SearchHit {
             conversation_id: conversations[2].id,
@@ -722,6 +725,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             created_at: now - Duration::hours(2),
             has_code: false,
             source: shale_core::SearchHitSource::Content,
+            more_in_conversation: 0,
         },
     ];
 

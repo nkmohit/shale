@@ -119,6 +119,7 @@ fn hit_for(tree: &ConversationTree, message_id: MessageId) -> SearchHit {
         created_at: chrono::Utc::now(),
         has_code: false,
         source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 0,
     }
 }
 
@@ -1254,6 +1255,7 @@ fn global_search_multi_window_interleaved_out_of_order_delivery(cx: &mut TestApp
         created_at: chrono::Utc::now(),
         has_code: false,
         source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 0,
     };
     let hit_a1 = make_hit("Alpha Stale", "alpha stale hit");
     let hit_b1 = make_hit("Beta Current", "beta current hit");
@@ -1265,6 +1267,9 @@ fn global_search_multi_window_interleaved_out_of_order_delivery(cx: &mut TestApp
         query: "alpha".into(),
         hits: vec![hit_a1],
         elapsed_ms: 3,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
     let ev_b1 = CoreEvent::SearchResults {
         window_id: win_b_id,
@@ -1272,6 +1277,9 @@ fn global_search_multi_window_interleaved_out_of_order_delivery(cx: &mut TestApp
         query: "beta".into(),
         hits: vec![hit_b1.clone()],
         elapsed_ms: 4,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
     let ev_a2 = CoreEvent::SearchResults {
         window_id: win_a_id,
@@ -1279,6 +1287,9 @@ fn global_search_multi_window_interleaved_out_of_order_delivery(cx: &mut TestApp
         query: "alpha2".into(),
         hits: vec![hit_a2.clone()],
         elapsed_ms: 5,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
 
     // Deliver out of order: A2 -> B1 -> A1 to BOTH windows.
@@ -2798,6 +2809,9 @@ fn global_search_says_when_results_are_incomplete_and_repeats_itself(cx: &mut Te
         query: "编程".into(),
         hits: hits.to_vec(),
         elapsed_ms: 1,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
     let status = |status| CoreEvent::SearchIndexStatusChanged { status };
     let searches = || {
@@ -3142,6 +3156,7 @@ fn global_search_filter_chips_requery_engine_with_sql_filters(cx: &mut TestAppCo
         created_at: chrono::Utc::now(),
         has_code: true,
         source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 0,
     }];
     let (handle, view, commands) = mount_window(cx, state);
     let search_cmds = || {
@@ -3232,6 +3247,7 @@ fn global_search_renders_source_badges_and_title_hit_opens_conversation(cx: &mut
             created_at: chrono::Utc::now(),
             has_code: false,
             source: SearchHitSource::Title,
+            more_in_conversation: 0,
         },
         SearchHit {
             conversation_id: msg_conv_id,
@@ -3242,6 +3258,7 @@ fn global_search_renders_source_badges_and_title_hit_opens_conversation(cx: &mut
             created_at: chrono::Utc::now(),
             has_code: false,
             source: SearchHitSource::Reasoning,
+            more_in_conversation: 0,
         },
         SearchHit {
             conversation_id: msg_conv_id,
@@ -3252,6 +3269,7 @@ fn global_search_renders_source_badges_and_title_hit_opens_conversation(cx: &mut
             created_at: chrono::Utc::now(),
             has_code: false,
             source: SearchHitSource::ToolOutput,
+            more_in_conversation: 0,
         },
         SearchHit {
             conversation_id: msg_conv_id,
@@ -3262,6 +3280,7 @@ fn global_search_renders_source_badges_and_title_hit_opens_conversation(cx: &mut
             created_at: chrono::Utc::now(),
             has_code: false,
             source: SearchHitSource::Attachment,
+            more_in_conversation: 0,
         },
     ];
     let (handle, view, commands) = mount_window(cx, state);
@@ -3338,6 +3357,316 @@ fn in_chat_find_auto_expands_and_collapses_matching_tool_output(cx: &mut TestApp
             root.close_in_chat_find(window, cx);
         });
         assert!(!view.read(cx).state().expanded_tool_outputs.contains(&tc_id));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn global_search_paging_sort_grouping_and_expander_flow(cx: &mut TestAppContext) {
+    use shale_core::{ConversationId, SearchSort};
+
+    let conv_a = ConversationId::new();
+    let make_hit = |conv_id: ConversationId, title: &str, snippet: &str, more: usize| SearchHit {
+        conversation_id: conv_id,
+        conversation_title: title.to_owned(),
+        message_id: Some(MessageId::new()),
+        snippet: snippet.to_owned(),
+        role: Role::Assistant,
+        created_at: chrono::Utc::now(),
+        has_code: false,
+        source: shale_core::SearchHitSource::Content,
+        more_in_conversation: more,
+    };
+
+    let mut state = demo_showcase_state();
+    state.search_query = "python".into();
+    state.search_hits.clear();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        let win_id = view.read(cx).state().window_id;
+        let page1_hits: Vec<SearchHit> = (0..50)
+            .map(|i| {
+                make_hit(
+                    ConversationId::new(),
+                    &format!("Chat {i}"),
+                    &format!("hit {i}"),
+                    0,
+                )
+            })
+            .collect();
+        let page2_hit = make_hit(ConversationId::new(), "Chat 50", "page two hit", 0);
+
+        view.update(cx, |v, cx| {
+            let _ = v.state_mut().begin_global_search("python".into(), 50);
+            let seq = v.state().search_request_seq;
+            v.apply_core_event(
+                CoreEvent::SearchResults {
+                    window_id: win_id,
+                    request_seq: seq,
+                    query: "python".into(),
+                    hits: page1_hits,
+                    elapsed_ms: 4,
+                    offset: 0,
+                    has_more: true,
+                    query_truncated: true,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert_eq!(
+            window.find("global-search-count").label(),
+            Some("50+ hits · 4ms")
+        );
+        assert!(window.try_find("search-truncated-notice").is_some());
+        assert!(window.try_find("global-search-load-more").is_some());
+
+        // Clicking Load more emits offset=50 and ignores a stale page-1 response.
+        window.click("global-search-load-more", cx);
+        window.render_frame(cx);
+        let load_more_seq = view.read(cx).state().search_request_seq;
+        assert!(view.read(cx).state().search_loading_more);
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SearchResults {
+                    window_id: win_id,
+                    request_seq: load_more_seq - 1,
+                    query: "python".into(),
+                    hits: Vec::new(),
+                    elapsed_ms: 1,
+                    offset: 0,
+                    has_more: false,
+                    query_truncated: false,
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(view.read(cx).state().search_hits.len(), 50);
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SearchResults {
+                    window_id: win_id,
+                    request_seq: load_more_seq,
+                    query: "python".into(),
+                    hits: vec![page2_hit],
+                    elapsed_ms: 6,
+                    offset: 50,
+                    has_more: false,
+                    query_truncated: false,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().search_hits.len(), 51);
+        assert_eq!(
+            window.find("global-search-count").label(),
+            Some("51 hits · 6ms")
+        );
+        assert!(window.try_find("global-search-load-more").is_none());
+        assert!(window.try_find("search-truncated-notice").is_none());
+
+        // Switch sort to Newest and toggle Group by chat.
+        window.click("search-sort-newest", cx);
+        window.click("search-group-by-chat", cx);
+        window.render_frame(cx);
+
+        let lead = make_hit(conv_a, "Grouped Chat", "lead python hit", 2);
+        let child = make_hit(conv_a, "Grouped Chat", "extra python hit", 0);
+        let child_id = child.message_id;
+        let group_req_seq = view.read(cx).state().search_request_seq;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SearchResults {
+                    window_id: win_id,
+                    request_seq: group_req_seq,
+                    query: "python".into(),
+                    hits: vec![lead.clone()],
+                    elapsed_ms: 3,
+                    offset: 0,
+                    has_more: false,
+                    query_truncated: false,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("global-search-count").label(),
+            Some("1 chat · 3ms")
+        );
+        assert!(window.try_find("search-hit-expand-0").is_some());
+
+        // Expand "+2 more in this chat" without jumping to the conversation.
+        window.click("search-hit-expand-0", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().global_search_open);
+
+        let group_seq = view.read(cx).state().search_group_seq;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SearchConversationHits {
+                    window_id: win_id,
+                    request_seq: group_req_seq,
+                    group_seq,
+                    conversation_id: conv_a,
+                    hits: vec![lead, child],
+                    offset: 0,
+                    has_more: false,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("search-hit-1").is_some());
+
+        // Selecting down lands on the expanded child hit and Enter jumps to it.
+        window.press("down", cx);
+        assert_eq!(view.read(cx).state().global_search_selected, 1);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().highlighted_message_id, child_id);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SearchConversations {
+            query,
+            limit: 50,
+            offset: 50,
+            ..
+        } if query == "python"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SearchConversations {
+            sort: SearchSort::Newest,
+            group_by_conversation: true,
+            offset: 0,
+            ..
+        }
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SearchConversationHits {
+            conversation_id,
+            offset: 0,
+            ..
+        } if *conversation_id == conv_a
+    )));
+}
+
+#[gpui_kit::test]
+fn global_search_controls_stay_inside_card_at_1024x700_and_140_zoom(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let conv_id = shale_core::ConversationId::new();
+    state.search_query = "python".into();
+    state.global_search_group_by_conversation = true;
+    state.search_has_more = true;
+    state.search_next_offset = 50;
+    state.search_query_truncated = true;
+    state.search_results_incomplete = true;
+    state.search_hits = (0..10)
+        .map(|i| SearchHit {
+            conversation_id: if i == 0 {
+                conv_id
+            } else {
+                shale_core::ConversationId::new()
+            },
+            conversation_title: format!("Compact Zoom Search Result Conversation {i}"),
+            message_id: Some(MessageId::new()),
+            snippet: format!("Discussing \u{E000}python\u{E001} paging and grouping item {i}"),
+            role: if i % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            created_at: chrono::Utc::now(),
+            has_code: i % 3 == 0,
+            source: shale_core::SearchHitSource::Content,
+            more_in_conversation: if i == 0 { 4 } else { 0 },
+        })
+        .collect();
+
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(1024.), px(700.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_ui_font_scale(1.40, cx);
+            v.open_global_search(window, cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let slack = px(1.0);
+        let card = window.find("global-search-card").bounds();
+        assert!(
+            card.left() >= -slack
+                && card.top() >= -slack
+                && card.right() <= px(1024.) + slack
+                && card.bottom() <= px(700.) + slack,
+            "global-search-card {card:?} escaped 1024x700 viewport at 140% zoom"
+        );
+
+        let controls = [
+            "search-filter-all",
+            "search-filter-user",
+            "search-filter-assistant",
+            "search-filter-has-code",
+            "search-sort-relevance",
+            "search-sort-newest",
+            "search-group-by-chat",
+            "global-search-count",
+            "search-truncated-notice",
+            "search-incomplete-notice",
+            "global-search-scroll",
+            "global-search-load-more",
+        ];
+        for id in controls {
+            let b = window.find(id).bounds();
+            assert!(
+                b.left() >= card.left() - slack
+                    && b.right() <= card.right() + slack
+                    && b.top() >= card.top() - slack
+                    && b.bottom() <= card.bottom() + slack,
+                "{id} {b:?} is clipped by global-search-card {card:?} at 140% zoom"
+            );
+        }
+
+        let pills = [
+            "search-filter-all",
+            "search-filter-user",
+            "search-filter-assistant",
+            "search-filter-has-code",
+            "search-sort-relevance",
+            "search-sort-newest",
+            "search-group-by-chat",
+        ];
+        for i in 0..pills.len() {
+            for j in (i + 1)..pills.len() {
+                let a = window.find(pills[i]).bounds();
+                let b = window.find(pills[j]).bounds();
+                assert!(
+                    !a.intersects(&b),
+                    "{} {a:?} overlaps {} {b:?} at 140% zoom",
+                    pills[i],
+                    pills[j]
+                );
+            }
+        }
+
+        assert!(window.try_find("search-hit-expand-0").is_some());
     })
     .unwrap();
 }

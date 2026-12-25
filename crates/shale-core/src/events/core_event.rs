@@ -419,11 +419,35 @@ pub enum CoreEvent {
         query: String,
         hits: Vec<SearchHit>,
         elapsed_ms: u64,
+        /// Zero-based offset this page starts at (`0` replaces shown hits; `> 0` appends).
+        #[serde(default)]
+        offset: usize,
+        /// Whether more matching rows exist past `offset + hits.len()`.
+        #[serde(default)]
+        has_more: bool,
+        /// Whether trailing query terms or unspaced characters past the cap were ignored.
+        #[serde(default)]
+        query_truncated: bool,
+    },
+    /// Expanded hits for a single conversation in grouped Global Search.
+    SearchConversationHits {
+        window_id: WindowId,
+        request_seq: u64,
+        group_seq: u64,
+        conversation_id: ConversationId,
+        hits: Vec<SearchHit>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        has_more: bool,
     },
     /// A full-text search failed. Only the originating window reports it.
     SearchFailed {
         window_id: WindowId,
         request_seq: u64,
+        /// Set when a grouped-chat expansion failed or was evicted; lets the UI match `search_group_seq`.
+        #[serde(default)]
+        group_seq: Option<u64>,
         message: String,
     },
     /// Conversation search started or stopped covering every stored message.

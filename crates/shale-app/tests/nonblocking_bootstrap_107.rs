@@ -190,6 +190,9 @@ async fn commands_process_immediately_while_bootstrap_keychain_probe_blocks() {
             limit: 10,
             role: None,
             has_code: false,
+            sort: shale_core::SearchSort::Relevance,
+            group_by_conversation: false,
+            offset: 0,
         })
         .expect("send SearchConversations");
 

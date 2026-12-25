@@ -3256,12 +3256,19 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
 
     // Interleave A1, B1, A2 before the worker pops any request.
     // A2 must coalesce A1 within Window A, while B1 remains intact for Window B.
-    state.enqueue_search(win_a, 1, "alpha".into(), 50, None, false);
-    state.enqueue_search(win_b, 1, "beta".into(), 50, None, false);
-    state.enqueue_search(win_a, 2, "alpha2".into(), 50, None, false);
+    let opts = shale_core::SearchOptions::default();
+    let page = |elapsed_ms| shale_core::SearchPage {
+        hits: Vec::new(),
+        has_more: false,
+        elapsed_ms,
+        query_truncated: false,
+    };
+    state.enqueue_search(win_a, 1, "alpha".into(), 50, opts);
+    state.enqueue_search(win_b, 1, "beta".into(), 50, opts);
+    state.enqueue_search(win_a, 2, "alpha2".into(), 50, opts);
 
     // An out-of-order stale A1 arriving after A2 must be dropped immediately.
-    state.enqueue_search(win_a, 1, "alpha_stale".into(), 50, None, false);
+    state.enqueue_search(win_a, 1, "alpha_stale".into(), 50, opts);
 
     let first = state.take_next_search().expect("first search");
     assert_eq!(first.window_id, win_a);
@@ -3269,7 +3276,7 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
     assert_eq!(first.query, "alpha2");
 
     // While A2 is in-flight, B2 arriving for Window B must NOT invalidate A2.
-    state.enqueue_search(win_b, 2, "beta2".into(), 50, None, false);
+    state.enqueue_search(win_b, 2, "beta2".into(), 50, opts);
     assert!(
         state.is_latest_search(first.window_id, first.engine_seq),
         "Window B's search must never cancel Window A's in-flight search"
@@ -3279,8 +3286,8 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
         first.request_seq,
         first.engine_seq,
         first.query.clone(),
-        Vec::new(),
-        3,
+        0,
+        page(3),
     );
     state.finish_in_flight_search(first.window_id);
 
@@ -3290,7 +3297,7 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
     assert_eq!(second.query, "beta2");
 
     // A new A3 arriving while B2 is in-flight must NOT invalidate B2.
-    state.enqueue_search(win_a, 3, "alpha3".into(), 50, None, false);
+    state.enqueue_search(win_a, 3, "alpha3".into(), 50, opts);
     assert!(
         state.is_latest_search(second.window_id, second.engine_seq),
         "Window A's newer search must never cancel Window B's in-flight search"
@@ -3300,8 +3307,8 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
         second.request_seq,
         second.engine_seq,
         second.query.clone(),
-        Vec::new(),
-        4,
+        0,
+        page(4),
     );
     state.finish_in_flight_search(second.window_id);
 
@@ -3311,7 +3318,7 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
     assert_eq!(third.query, "alpha3");
 
     // A4 arriving while A3 is in-flight DOES supersede A3 within Window A.
-    state.enqueue_search(win_a, 4, "alpha4".into(), 50, None, false);
+    state.enqueue_search(win_a, 4, "alpha4".into(), 50, opts);
     assert!(
         !state.is_latest_search(third.window_id, third.engine_seq),
         "newer query in the same window must supersede older in-flight query"
@@ -3321,8 +3328,8 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
         third.request_seq,
         third.engine_seq,
         third.query,
-        Vec::new(),
-        5,
+        0,
+        page(5),
     );
     state.finish_in_flight_search(third.window_id);
 
@@ -3335,8 +3342,8 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
         fourth.request_seq,
         fourth.engine_seq,
         fourth.query,
-        Vec::new(),
-        6,
+        0,
+        page(6),
     );
     state.finish_in_flight_search(fourth.window_id);
     assert!(state.take_next_search().is_none());
@@ -3369,12 +3376,13 @@ fn closing_a_window_drops_its_searches_and_errors_stay_in_their_window() {
     let (state, mut event_rx) = test_engine_state();
     let win_a = WindowId::new();
     let win_b = WindowId::new();
+    let opts = shale_core::SearchOptions::default();
 
     // Window A closes with one search running and a newer one queued.
-    state.enqueue_search(win_a, 1, "running".into(), 50, None, false);
+    state.enqueue_search(win_a, 1, "running".into(), 50, opts);
     let running = state.take_next_search().expect("running search");
-    state.enqueue_search(win_a, 2, "queued".into(), 50, None, false);
-    state.enqueue_search(win_b, 7, "beta".into(), 50, None, false);
+    state.enqueue_search(win_a, 2, "queued".into(), 50, opts);
+    state.enqueue_search(win_b, 7, "beta".into(), 50, opts);
     dispatch_from_main_window(&state, AppCommand::WindowClosed { window_id: win_a });
 
     assert!(!state.is_latest_search(win_a, running.engine_seq));
@@ -3383,8 +3391,13 @@ fn closing_a_window_drops_its_searches_and_errors_stay_in_their_window() {
         running.request_seq,
         running.engine_seq,
         running.query,
-        Vec::new(),
-        1,
+        0,
+        shale_core::SearchPage {
+            hits: Vec::new(),
+            has_more: false,
+            elapsed_ms: 1,
+            query_truncated: false,
+        },
     );
     state.finish_in_flight_search(win_a);
 
@@ -3398,7 +3411,7 @@ fn closing_a_window_drops_its_searches_and_errors_stay_in_their_window() {
     // The only event is the failure, addressed to the window that searched.
     assert!(matches!(
         event_rx.try_recv(),
-        Ok(CoreEvent::SearchFailed { window_id, request_seq: 7, message })
+        Ok(CoreEvent::SearchFailed { window_id, request_seq: 7, group_seq: None, message })
             if window_id == win_b && message == "boom"
     ));
     assert!(event_rx.try_recv().is_err());
@@ -3409,6 +3422,13 @@ fn incomplete_search_results_follow_a_status_and_never_come_after_ready() {
     let (state, mut event_rx) = test_engine_state();
     let window_id = WindowId::new();
     let updating = SearchIndexStatus::Updating { percent: 40 };
+    let opts = shale_core::SearchOptions::default();
+    let empty_page = shale_core::SearchPage {
+        hits: Vec::new(),
+        has_more: false,
+        elapsed_ms: 1,
+        query_truncated: false,
+    };
     let mut events = move || {
         std::iter::from_fn(|| event_rx.try_recv().ok())
             .map(|event| match event {
@@ -3420,9 +3440,9 @@ fn incomplete_search_results_follow_a_status_and_never_come_after_ready() {
     };
 
     // The search runs before the update has reported anything.
-    state.enqueue_search(window_id, 1, "first".into(), 50, None, false);
+    state.enqueue_search(window_id, 1, "first".into(), 50, opts);
     let first = state.take_next_search().expect("first search");
-    state.emit_incomplete_search_result(first, 40, Vec::new(), 1);
+    state.emit_incomplete_search_result(first, 40, empty_page.clone());
     assert_eq!(events(), [Some(updating), None]);
 
     // A window opened now asks for the current state.
@@ -3430,10 +3450,10 @@ fn incomplete_search_results_follow_a_status_and_never_come_after_ready() {
     assert_eq!(events(), [Some(updating)]);
 
     // The update finishes while a search is running: it runs again.
-    state.enqueue_search(window_id, 2, "second".into(), 50, None, false);
+    state.enqueue_search(window_id, 2, "second".into(), 50, opts);
     let second = state.take_next_search().expect("second search");
     state.set_search_index_status(SearchIndexStatus::Ready);
-    state.emit_incomplete_search_result(second, 99, Vec::new(), 1);
+    state.emit_incomplete_search_result(second, 99, empty_page);
     assert_eq!(events(), [Some(SearchIndexStatus::Ready)]);
     let again = state.take_next_search().expect("repeated search");
     assert_eq!((again.request_seq, again.query.as_str()), (2, "second"));
@@ -5581,6 +5601,9 @@ fn ordinary_command() -> AppCommand {
         limit: 1,
         role: None,
         has_code: false,
+        sort: shale_core::SearchSort::Relevance,
+        group_by_conversation: false,
+        offset: 0,
     }
 }
 

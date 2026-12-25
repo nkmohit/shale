@@ -474,7 +474,8 @@ impl ShaleRootView {
             self.restore_returned_arena_prompt(prompt, window, cx);
         }
         if effect.repeat_global_search {
-            let cmd = self.state.repeat_global_search(50);
+            let limit = self.state.global_search_repeat_limit();
+            let cmd = self.state.repeat_global_search(limit);
             self.emit_command(cmd);
         }
         if let Some(request_id) = effect.restore_failed_send
@@ -544,7 +545,8 @@ impl ShaleRootView {
     /// asking the engine for the current state with [`AppCommand::SyncWindowState`].
     pub fn forget_after_missed_events(&mut self, cx: &mut Context<Self>) {
         if self.state.forget_after_missed_events() {
-            let cmd = self.state.repeat_global_search(50);
+            let limit = self.state.global_search_repeat_limit();
+            let cmd = self.state.repeat_global_search(limit);
             self.emit_command(cmd);
         }
         cx.notify();

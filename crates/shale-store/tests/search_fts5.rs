@@ -990,3 +990,428 @@ fn v25_to_v26_migration_backfills_extended_fields_and_preserves_streaming_deferr
         SearchHitSource::Reasoning
     );
 }
+
+#[test]
+fn search_paging_covers_all_hits_beyond_50_without_duplicates_or_skips() {
+    use chrono::{Duration, Utc};
+    use shale_core::{SearchOptions, SearchSort};
+    use std::collections::HashSet;
+
+    let store = mem_store();
+    let base_time = Utc::now() - Duration::hours(200);
+    let mut all_expected = HashSet::new();
+
+    // 125 messages across 25 conversations with identical BM25 scores and distinct timestamps.
+    // Titles intentionally omit "python" so this test isolates pure message paging.
+    for c_idx in 0..25 {
+        let conv = Conversation::new(format!("Chat {c_idx}"));
+        store.create_conversation(&conv).unwrap();
+        let mut msgs = Vec::new();
+        for m_idx in 0..5 {
+            let mut msg =
+                Message::user(conv.id, None, format!("python topic item {c_idx} {m_idx}"));
+            msg.created_at = base_time + Duration::minutes((c_idx * 5 + m_idx) as i64);
+            all_expected.insert(Some(msg.id));
+            msgs.push(msg);
+        }
+        store.insert_messages(&msgs).unwrap();
+    }
+
+    for sort in [SearchSort::Relevance, SearchSort::Newest] {
+        let mut seen = Vec::new();
+        let mut offset = 0usize;
+        let mut pages = 0usize;
+        loop {
+            let page = store
+                .search_messages_page(
+                    "python",
+                    50,
+                    SearchOptions {
+                        sort,
+                        offset,
+                        ..SearchOptions::default()
+                    },
+                )
+                .unwrap();
+            pages += 1;
+            assert!(!page.query_truncated);
+            seen.extend(page.hits.iter().map(|h| h.message_id));
+            offset += page.hits.len();
+            if !page.has_more {
+                break;
+            }
+            assert_eq!(page.hits.len(), 50);
+        }
+        assert_eq!(pages, 3, "expected 50 + 50 + 25 pages for {sort:?}");
+        assert_eq!(seen.len(), 125, "expected all 125 hits for {sort:?}");
+        let unique: HashSet<_> = seen.iter().copied().collect();
+        assert_eq!(unique, all_expected, "no duplicates or skips for {sort:?}");
+    }
+
+    // Offset past the end returns empty with has_more = false.
+    let tail = store
+        .search_messages_page(
+            "python",
+            50,
+            SearchOptions {
+                offset: 125,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(tail.hits.is_empty());
+    assert!(!tail.has_more);
+
+    // Exact boundary (125 limit on 125 rows) sets has_more = false.
+    let exact = store
+        .search_messages_page("python", 125, SearchOptions::default())
+        .unwrap();
+    assert_eq!(exact.hits.len(), 125);
+    assert!(!exact.has_more);
+}
+
+#[test]
+fn search_relevance_breaks_ties_by_recency_and_newest_prioritizes_date() {
+    use chrono::{Duration, Utc};
+    use shale_core::{SearchOptions, SearchSort};
+
+    let store = mem_store();
+    let now = Utc::now();
+
+    let conv = Conversation::new("Ranking");
+    store.create_conversation(&conv).unwrap();
+
+    // Older message inserted *after* newer message to prove created_at (not seq) breaks ties.
+    let mut equal_new = Message::user(conv.id, None, "widget alpha note");
+    equal_new.created_at = now - Duration::days(2);
+    let equal_new_id = equal_new.id;
+
+    let mut equal_old = Message::user(conv.id, None, "widget bravo note");
+    equal_old.created_at = now - Duration::days(20);
+    let equal_old_id = equal_old.id;
+
+    // Much older message repeating "widget" heavily -> highest BM25 relevance.
+    let mut dense_oldest = Message::user(
+        conv.id,
+        None,
+        "widget widget widget widget widget widget widget",
+    );
+    dense_oldest.created_at = now - Duration::days(90);
+    let dense_oldest_id = dense_oldest.id;
+
+    // Very recent single-mention message.
+    let mut freshest = Message::user(conv.id, None, "widget delta note");
+    freshest.created_at = now;
+    let freshest_id = freshest.id;
+
+    store
+        .insert_messages(&[equal_new, equal_old, dense_oldest, freshest])
+        .unwrap();
+
+    let rel_hits = store
+        .search_messages_page(
+            "widget",
+            10,
+            SearchOptions {
+                sort: SearchSort::Relevance,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap()
+        .hits;
+    assert_eq!(rel_hits.len(), 4);
+    assert_eq!(rel_hits[0].message_id, Some(dense_oldest_id));
+    // Equal-length single-mention matches break BM25 ties newest-first by created_at.
+    assert_eq!(
+        rel_hits[1..]
+            .iter()
+            .map(|h| h.message_id)
+            .collect::<Vec<_>>(),
+        vec![Some(freshest_id), Some(equal_new_id), Some(equal_old_id)]
+    );
+
+    let newest_hits = store
+        .search_messages_page(
+            "widget",
+            10,
+            SearchOptions {
+                sort: SearchSort::Newest,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap()
+        .hits;
+    assert_eq!(
+        newest_hits.iter().map(|h| h.message_id).collect::<Vec<_>>(),
+        vec![
+            Some(freshest_id),
+            Some(equal_new_id),
+            Some(equal_old_id),
+            Some(dense_oldest_id)
+        ]
+    );
+}
+
+#[test]
+fn search_grouping_filters_expansion_and_cjk_work_together() {
+    use chrono::{Duration, Utc};
+    use shale_core::{Role, SearchOptions, SearchSort};
+
+    let store = mem_store();
+    let now = Utc::now();
+
+    // Titles intentionally omit "python" so grouping assertions isolate message hits.
+    let noisy = Conversation::new("Noisy Chat");
+    let quiet = Conversation::new("Quiet Chat");
+    let cjk = Conversation::new("CJK Chat");
+    store.create_conversation(&noisy).unwrap();
+    store.create_conversation(&quiet).unwrap();
+    store.create_conversation(&cjk).unwrap();
+
+    // 60 matching messages in `noisy` would fill an ungrouped top-50 page and hide `quiet`.
+    let mut noisy_msgs = Vec::new();
+    for i in 0..60 {
+        let mut msg = Message::assistant(
+            noisy.id,
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            format!(
+                "python python python entry {i} {}",
+                if i % 2 == 0 { "`x`" } else { "plain" }
+            ),
+            MessageStatus::Complete,
+        );
+        msg.created_at = now - Duration::minutes(60 - i as i64);
+        noisy_msgs.push(msg);
+    }
+    store.insert_messages(&noisy_msgs).unwrap();
+
+    let mut quiet_user = Message::user(quiet.id, None, "python question `fn main() {}`");
+    quiet_user.created_at = now;
+    let quiet_user_id = quiet_user.id;
+    store.insert_message(&quiet_user).unwrap();
+
+    // CJK conversation with 3 matching hits for grouping verification.
+    let cjk_msgs = [
+        Message::user(cjk.id, None, "我喜欢用Rust编程"),
+        Message::user(cjk.id, None, "每天学习编程技巧"),
+        Message::assistant(
+            cjk.id,
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "编程需要练习 `let x = 1;`",
+            MessageStatus::Complete,
+        ),
+    ];
+    store.insert_messages(&cjk_msgs).unwrap();
+
+    // Ungrouped top 50 is completely filled by `noisy`.
+    let ungrouped = store
+        .search_messages_page("python", 50, SearchOptions::default())
+        .unwrap();
+    assert_eq!(ungrouped.hits.len(), 50);
+    assert!(ungrouped.has_more);
+    assert!(ungrouped.hits.iter().all(|h| h.conversation_id == noisy.id));
+    assert!(ungrouped.hits.iter().all(|h| h.more_in_conversation == 0));
+
+    // Grouped returns both conversations with accurate more_in_conversation counts.
+    let grouped = store
+        .search_messages_page(
+            "python",
+            50,
+            SearchOptions {
+                group_by_conversation: true,
+                sort: SearchSort::Newest,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(grouped.hits.len(), 2);
+    assert!(!grouped.has_more);
+    assert_eq!(grouped.hits[0].conversation_id, quiet.id);
+    assert_eq!(grouped.hits[0].message_id, Some(quiet_user_id));
+    assert_eq!(grouped.hits[0].more_in_conversation, 0);
+    assert_eq!(grouped.hits[1].conversation_id, noisy.id);
+    assert_eq!(grouped.hits[1].more_in_conversation, 59);
+
+    // Expanding `noisy` with `has_code = true` returns exactly the 30 code-bearing hits in pages.
+    let exp1 = store
+        .search_messages_page(
+            "python",
+            20,
+            SearchOptions {
+                has_code: true,
+                sort: SearchSort::Newest,
+                conversation_id: Some(noisy.id),
+                offset: 0,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(exp1.hits.len(), 20);
+    assert!(exp1.has_more);
+    assert!(
+        exp1.hits
+            .iter()
+            .all(|h| h.conversation_id == noisy.id && h.has_code)
+    );
+
+    let exp2 = store
+        .search_messages_page(
+            "python",
+            20,
+            SearchOptions {
+                has_code: true,
+                sort: SearchSort::Newest,
+                conversation_id: Some(noisy.id),
+                offset: 20,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(exp2.hits.len(), 10);
+    assert!(!exp2.has_more);
+
+    // Grouped + role + has_code filters combine before grouping.
+    let cjk_grouped = store
+        .search_messages_page(
+            "编程",
+            10,
+            SearchOptions {
+                group_by_conversation: true,
+                role: Some(Role::User),
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(cjk_grouped.hits.len(), 1);
+    assert_eq!(cjk_grouped.hits[0].conversation_id, cjk.id);
+    assert_eq!(cjk_grouped.hits[0].more_in_conversation, 1);
+}
+
+#[test]
+fn search_paging_preserves_title_hits_and_overflow_without_skips_or_duplicates() {
+    use shale_core::{SearchHitSource, SearchOptions};
+    use std::collections::HashSet;
+
+    let store = mem_store();
+    let mut expected_titles = HashSet::new();
+    let mut expected_msgs = HashSet::new();
+    // 14 title-matching empty chats (> MAX_TITLE_HITS = 10) + 12 message hits.
+    for i in 0..14 {
+        let conv = Conversation::new(format!("Helios Title {i}"));
+        store.create_conversation(&conv).unwrap();
+        expected_titles.insert(conv.id);
+    }
+    let body_conv = Conversation::new("Body Only");
+    store.create_conversation(&body_conv).unwrap();
+    let mut msgs = Vec::new();
+    for i in 0..12 {
+        let msg = Message::user(body_conv.id, None, format!("helios detail entry {i}"));
+        expected_msgs.insert(msg.id);
+        msgs.push(msg);
+    }
+    store.insert_messages(&msgs).unwrap();
+
+    let mut seen_titles = Vec::new();
+    let mut seen_msgs = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let page = store
+            .search_messages_page(
+                "helios",
+                15,
+                SearchOptions {
+                    offset,
+                    ..SearchOptions::default()
+                },
+            )
+            .unwrap();
+        if offset == 0 {
+            // Page 1 reserves 10 title hits first, then fills with message hits.
+            assert_eq!(
+                page.hits
+                    .iter()
+                    .filter(|h| h.source == SearchHitSource::Title)
+                    .count(),
+                10
+            );
+            assert_eq!(
+                page.hits
+                    .iter()
+                    .filter(|h| h.source == SearchHitSource::Content)
+                    .count(),
+                5
+            );
+        }
+        for hit in &page.hits {
+            if let Some(mid) = hit.message_id {
+                seen_msgs.push(mid);
+            } else {
+                seen_titles.push(hit.conversation_id);
+            }
+        }
+        offset += page.hits.len();
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(seen_titles.len(), 14);
+    assert_eq!(
+        seen_titles.into_iter().collect::<HashSet<_>>(),
+        expected_titles
+    );
+    assert_eq!(seen_msgs.len(), 12);
+    assert_eq!(seen_msgs.into_iter().collect::<HashSet<_>>(), expected_msgs);
+}
+
+#[test]
+fn search_reports_query_truncation_for_terms_and_unspaced_scripts() {
+    use shale_core::SearchOptions;
+
+    let store = mem_store();
+    let conv = Conversation::new("Truncation");
+    store.create_conversation(&conv).unwrap();
+    let sixteen_words = (1..=16)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let seventeen_words = format!("{sixteen_words} word17");
+    store
+        .insert_message(&Message::user(conv.id, None, sixteen_words.clone()))
+        .unwrap();
+
+    // Exactly 16 searchable terms (plus trailing punctuation) is NOT truncated.
+    let exact_page = store
+        .search_messages_page(
+            &format!("{sixteen_words} --- !!!"),
+            10,
+            SearchOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(exact_page.hits.len(), 1);
+    assert!(!exact_page.query_truncated);
+
+    // 17 searchable terms drops the 17th and sets query_truncated = true.
+    let over_page = store
+        .search_messages_page(&seventeen_words, 10, SearchOptions::default())
+        .unwrap();
+    assert_eq!(over_page.hits.len(), 1);
+    assert!(over_page.query_truncated);
+
+    // >64 unspaced-script characters sets query_truncated = true.
+    let cjk_65 = "漢".repeat(65);
+    let cjk_page = store
+        .search_messages_page(&cjk_65, 10, SearchOptions::default())
+        .unwrap();
+    assert!(cjk_page.query_truncated);
+
+    // Exactly 64 unspaced-script characters is NOT truncated.
+    let cjk_64 = "漢".repeat(64);
+    let cjk_exact = store
+        .search_messages_page(&cjk_64, 10, SearchOptions::default())
+        .unwrap();
+    assert!(!cjk_exact.query_truncated);
+}

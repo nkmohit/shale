@@ -65,7 +65,7 @@ pub mod web_search;
 
 pub use analytics::{
     CostPeriod, CostSummary, ModelCostBreakdown, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit,
-    SearchHitSource, UsageRecord, UsageSource,
+    SearchHitSource, SearchOptions, SearchPage, SearchSort, UsageRecord, UsageSource,
 };
 pub use arena::{
     ARENA_ELO_K, ARENA_INITIAL_ELO, ArenaAttemptUsage, ArenaColumn, ArenaContext, ArenaHeadToHead,
