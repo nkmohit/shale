@@ -102,7 +102,7 @@ pub(super) fn pending_approval_named(
         ProviderKind::Anthropic,
         "claude-sonnet-4-20250514",
         "Waiting for approval before running the tool.",
-        MessageStatus::Complete,
+        MessageStatus::Streaming,
     );
     msg.tool_calls = vec![ToolCallRecord::pending(server_id, tool_name, arguments)];
     tree.insert_message(msg).expect("insert tool message");

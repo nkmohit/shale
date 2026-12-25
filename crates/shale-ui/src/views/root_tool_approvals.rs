@@ -113,21 +113,26 @@ impl ShaleRootView {
         tool_call_id: ToolCallId,
         cx: &mut Context<Self>,
     ) {
-        let staged = self.state.staged_always_allow.remove(&tool_call_id);
-        let always_allow = staged.is_some();
-        let shown_definition = staged.flatten();
         let mut updated = false;
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
             && let Some(msg) = tree.get_mut(message_id)
+            && msg.status.is_in_progress()
             && let Some(tc) = msg.tool_calls.iter_mut().find(|c| c.id == tool_call_id)
+            && tc.approval == ToolApprovalState::Pending
         {
             tc.approval = ToolApprovalState::Approved;
             updated = true;
         }
-        if updated {
-            self.state.invalidate_active_path_cache();
+        if !updated {
+            self.state.staged_always_allow.remove(&tool_call_id);
+            cx.notify();
+            return;
         }
+        let staged = self.state.staged_always_allow.remove(&tool_call_id);
+        let always_allow = staged.is_some();
+        let shown_definition = staged.flatten();
+        self.state.invalidate_active_path_cache();
         self.emit_command(AppCommand::ApproveToolCall {
             conversation_id,
             message_id,
@@ -151,16 +156,20 @@ impl ShaleRootView {
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
             && let Some(msg) = tree.get_mut(message_id)
+            && msg.status.is_in_progress()
             && let Some(tc) = msg.tool_calls.iter_mut().find(|c| c.id == tool_call_id)
+            && tc.approval == ToolApprovalState::Pending
         {
             tc.approval = ToolApprovalState::Denied {
                 reason: reason.clone(),
             };
             updated = true;
         }
-        if updated {
-            self.state.invalidate_active_path_cache();
+        if !updated {
+            cx.notify();
+            return;
         }
+        self.state.invalidate_active_path_cache();
         self.emit_command(AppCommand::DenyToolCall {
             conversation_id,
             message_id,

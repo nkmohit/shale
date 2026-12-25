@@ -66,6 +66,7 @@ pub(super) fn render_tool_call_card(
         tool_name,
         destination,
         approval,
+        message_in_progress,
         suspended_grant,
         args_preview,
         output,
@@ -75,7 +76,7 @@ pub(super) fn render_tool_call_card(
         auto_approved,
     } = card;
     let output_row = output.zip(out_toggle_focus);
-    let is_pending = approval == ToolApprovalState::Pending;
+    let is_live_pending = approval == ToolApprovalState::Pending && message_in_progress;
     // Only advertise the shortcut keys while they really answer this call. The chips keep their
     // space: a click on a button moves focus, and the button must not shift between mouse down
     // and mouse up.
@@ -96,13 +97,14 @@ pub(super) fn render_tool_call_card(
         );
 
     let state_label = match &approval {
-        ToolApprovalState::Pending => "Pending approval",
+        ToolApprovalState::Pending if message_in_progress => "Pending approval",
+        ToolApprovalState::Pending => "Interrupted",
         ToolApprovalState::Approved => "Approved",
         ToolApprovalState::Denied { .. } => "Denied",
         ToolApprovalState::Cancelled { .. } => "Cancelled",
     };
     let state_tag = match &approval {
-        ToolApprovalState::Pending => Tag::custom(
+        ToolApprovalState::Pending if message_in_progress => Tag::custom(
             p.warning_tint(0.14),
             p.warning_on_tint,
             p.warning.opacity(0.45),
@@ -116,6 +118,16 @@ pub(super) fn render_tool_call_card(
                 .whitespace_nowrap()
                 .child(state_label),
         ),
+        ToolApprovalState::Pending => Tag::custom(p.elevated, p.muted_foreground, p.border)
+            .outline()
+            .small()
+            .child(
+                div()
+                    .text_size(ui.px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .child(state_label),
+            ),
         ToolApprovalState::Approved => {
             Tag::custom(p.success.opacity(0.14), p.success, p.success.opacity(0.45))
                 .outline()
@@ -177,7 +189,7 @@ pub(super) fn render_tool_call_card(
     // advertised now, which says little about a call that already ran.
     // "Always allow" sends the same definition, so that the engine refuses a
     // grant for a tool that has changed since this card was drawn.
-    let (tool_title, tool_hints, shown_definition) = if is_pending {
+    let (tool_title, tool_hints, shown_definition) = if is_live_pending {
         view.read(cx)
             .state
             .mcp_tools
@@ -231,12 +243,12 @@ pub(super) fn render_tool_call_card(
         .rounded(px(8.))
         .bg(p.surface)
         .border_1()
-        .border_color(if is_pending {
+        .border_color(if is_live_pending {
             pending_accent.opacity(0.55)
         } else {
             p.border
         })
-        .when(is_pending, |this| this.border_l_4())
+        .when(is_live_pending, |this| this.border_l_4())
         .overflow_hidden()
         .child(
             // Header strip (36px). In a narrow pane the state tag, and then the tool name, move to
@@ -258,7 +270,7 @@ pub(super) fn render_tool_call_card(
                         .min_w_0()
                         .flex_wrap()
                         .child(Icon::new(IconName::SquareTerminal).small().text_color(
-                            if is_pending {
+                            if is_live_pending {
                                 pending_accent
                             } else {
                                 p.muted_foreground
@@ -418,7 +430,7 @@ pub(super) fn render_tool_call_card(
                         .child(size_label),
                 );
             // Only a waiting call will still be sent. After a denial this line would be wrong.
-            if let Some(destination) = destination.as_ref().filter(|_| is_pending) {
+            if let Some(destination) = destination.as_ref().filter(|_| is_live_pending) {
                 let text = format!(
                     "Sends this query to {}.",
                     approval_args::visible_label(destination)
@@ -436,7 +448,7 @@ pub(super) fn render_tool_call_card(
                         .child(text),
                 );
             }
-            if let Some(reason) = suspended_grant.filter(|_| is_pending) {
+            if let Some(reason) = suspended_grant.filter(|_| is_live_pending) {
                 block = block.child(approval_note(
                     ("mcp-grant-suspended", row_ix * 16 + tc_idx),
                     reason,
@@ -515,7 +527,7 @@ pub(super) fn render_tool_call_card(
             }
             block
         })
-        .when(is_pending, |this| {
+        .when(is_live_pending, |this| {
             this.child(
                 h_flex()
                     .px(px(12.))

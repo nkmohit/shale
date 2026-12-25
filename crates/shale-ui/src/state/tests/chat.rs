@@ -41,7 +41,7 @@ fn first_pending_tool_call_and_active_gate_respect_branch_mode_and_overlays() {
         ProviderKind::Anthropic,
         "claude-sonnet-4-20250514",
         "Branch A",
-        MessageStatus::Complete,
+        MessageStatus::Streaming,
     );
     let branch_a_id = branch_a.id;
     branch_a.tool_calls = vec![approved_tc, pending_tc1, pending_tc2];
@@ -273,18 +273,6 @@ fn active_path_cache_precomputes_siblings_and_invalidates_on_updates() {
     assert_eq!(state.streaming_message_id(), Some(a2_id));
     assert_eq!(state.active_path_cache_rebuilds(), rebuilds_after_load);
 
-    let fin_eff = state.apply_core_event(CoreEvent::StreamFinished {
-        conversation_id: conv_id,
-        message_id: a2_id,
-        usage: None,
-        latency: None,
-        pricing: None,
-        status: MessageStatus::Complete,
-    });
-    assert_eq!(fin_eff.remeasure_row, Some(1));
-    assert!(!state.is_streaming());
-    assert_eq!(state.active_path_cache_rebuilds(), rebuilds_after_load);
-
     // ToolApprovalRequested invalidates the cache so first_pending_tool_call updates accurately.
     let tc = ToolCallRecord::pending("fs", "read_file", json!({"path": "README.md"}));
     let tc_id = tc.id;
@@ -308,6 +296,20 @@ fn active_path_cache_precomputes_siblings_and_invalidates_on_updates() {
         tool_call: approved_tc,
     });
     assert_eq!(state.first_pending_tool_call(), None);
+
+    let rebuilds_before_finish = state.active_path_cache_rebuilds();
+    let fin_eff = state.apply_core_event(CoreEvent::StreamFinished {
+        conversation_id: conv_id,
+        message_id: a2_id,
+        usage: None,
+        latency: None,
+        pricing: None,
+        status: MessageStatus::Complete,
+    });
+    assert_eq!(fin_eff.remeasure_row, Some(1));
+    assert!(!state.is_streaming());
+    assert_eq!(state.streaming_message_id(), None);
+    assert_eq!(state.active_path_cache_rebuilds(), rebuilds_before_finish);
 
     // MessageAdded rebuilds the cache with the new active leaf.
     let u2 = Message::user(conv_id, Some(a2_id), "Follow-up");
@@ -957,7 +959,7 @@ fn tool_approval_requested_stays_pending_when_always_allow_tools_contains_key() 
         ProviderKind::Anthropic,
         "claude-sonnet-4-20250514",
         "Waiting for tool approval",
-        MessageStatus::Complete,
+        MessageStatus::Streaming,
     );
     let msg_id = msg.id;
     tree.insert_message(msg).expect("insert assistant message");
@@ -990,5 +992,83 @@ fn tool_approval_requested_stays_pending_when_always_allow_tools_contains_key() 
     for id in [drifted_id, suspended_id] {
         let call = tool_calls.iter().find(|c| c.id == id).expect("tool call");
         assert_eq!(call.approval, shale_core::ToolApprovalState::Pending);
+    }
+}
+
+#[test]
+fn stale_pending_tool_calls_ignored_on_non_in_progress_messages_611() {
+    for status in [
+        MessageStatus::Complete,
+        MessageStatus::Cancelled,
+        MessageStatus::Error("crash".into()),
+    ] {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Stale approval");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let mut msg = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "partial",
+            status.clone(),
+        );
+        msg.tool_calls = vec![ToolCallRecord::pending("fs", "write", json!({"p": "a"}))];
+        tree.insert_message(msg).expect("insert msg");
+        state.active_tree = Some(tree);
+
+        assert_eq!(state.first_pending_tool_call(), None, "{status:?}");
+        assert!(!state.has_active_pending_approval(), "{status:?}");
+    }
+
+    // StreamFinished (non-in-progress) and StreamError must clear cached
+    // first_pending_tool_call and drop staged Always allow entries.
+    for end_with_error in [false, true] {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Stream ends with pending call");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let mut msg = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "working",
+            MessageStatus::Streaming,
+        );
+        let msg_id = msg.id;
+        let tc = ToolCallRecord::pending("fs", "write", json!({"p": "a"}));
+        let tc_id = tc.id;
+        msg.tool_calls = vec![tc];
+        tree.insert_message(msg).expect("insert msg");
+        state.active_tree = Some(tree);
+        state.staged_always_allow.insert(tc_id, None);
+        assert_eq!(
+            state.first_pending_tool_call(),
+            Some((conv_id, msg_id, tc_id))
+        );
+        assert!(state.has_active_pending_approval());
+
+        if end_with_error {
+            state.apply_core_event(CoreEvent::StreamError {
+                conversation_id: conv_id,
+                message_id: msg_id,
+                error: "lost connection".into(),
+                usage: None,
+            });
+        } else {
+            state.apply_core_event(CoreEvent::StreamFinished {
+                conversation_id: conv_id,
+                message_id: msg_id,
+                usage: None,
+                latency: None,
+                pricing: None,
+                status: MessageStatus::Cancelled,
+            });
+        }
+        assert_eq!(state.first_pending_tool_call(), None);
+        assert!(!state.has_active_pending_approval());
+        assert!(!state.staged_always_allow.contains_key(&tc_id));
     }
 }

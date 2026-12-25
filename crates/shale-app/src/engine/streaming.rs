@@ -651,6 +651,29 @@ impl EngineState {
         true
     }
 
+    pub(super) fn active_tool_call(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        tool_call_id: shale_core::ToolCallId,
+    ) -> Option<ToolCallRecord> {
+        let reg = self.streams.lock().ok()?;
+        if reg.deleted_conversations.contains(&conversation_id)
+            || reg.abandoned_replies.contains(&message_id)
+        {
+            return None;
+        }
+        let active = reg.active.get(&conversation_id)?;
+        if active.message_id != message_id || active.suppress_events.load(Ordering::SeqCst) {
+            return None;
+        }
+        active
+            .tool_calls
+            .iter()
+            .find(|tc| tc.id == tool_call_id)
+            .cloned()
+    }
+
     pub(super) fn stream_persisted_lengths(
         &self,
         conversation_id: ConversationId,

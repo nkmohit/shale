@@ -3,10 +3,11 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use shale_core::{
     ConversationId, KnowledgeCitation, Message, MessageId, MessageStatus, ProviderKind,
-    ResponseLatency, Role, TextOrigin, TokenUsage, ToolCallRecord, UsageRecord,
+    ResponseLatency, Role, TextOrigin, TokenUsage, ToolApprovalState, ToolCallOutput,
+    ToolCallRecord, UsageRecord,
 };
 
 use crate::db::Store;
@@ -766,38 +767,27 @@ impl Store {
         })
     }
 
-    /// Marks every `pending`/`streaming` message as `cancelled`.
+    /// Marks every `pending`/`streaming` message as `cancelled` and rewrites any
+    /// `Pending` or `Approved`-without-output tool calls on those rows to
+    /// `Denied { reason: "interrupted" }` with an error output.
     ///
     /// Call once at startup: such rows can only exist if the previous process
     /// died mid-stream. Uses the partial index `idx_messages_in_progress` on
     /// the real `status` column. Returns the number of repaired messages.
     pub fn recover_interrupted_messages(&self) -> StoreResult<usize> {
-        self.with_conn(|conn| {
-            Ok(conn.execute(
-                "UPDATE messages SET status_json = ?1, status = 'cancelled'
-                 WHERE status IN ('pending', 'streaming')",
-                params![serde_json::to_string(&MessageStatus::Cancelled)?],
-            )?)
-        })
+        self.with_conn(|conn| recover_interrupted_messages_tx(conn, None))
     }
 
-    /// Marks every `pending`/`streaming` message with `seq <= max_seq` as `cancelled`.
+    /// Marks every `pending`/`streaming` message with `seq <= max_seq` as
+    /// `cancelled` and rewrites any `Pending` or `Approved`-without-output tool
+    /// calls on those rows to `Denied { reason: "interrupted" }` with an error
+    /// output.
     ///
     /// Use with a `max_seq` captured via [`Self::max_message_seq`] before the engine begins
     /// processing commands so asynchronous startup recovery repairs orphaned rows from a prior
     /// crash without racing newly inserted live turns.
     pub fn recover_interrupted_messages_up_to(&self, max_seq: i64) -> StoreResult<usize> {
-        if max_seq <= 0 {
-            return Ok(0);
-        }
-        self.with_conn(|conn| {
-            Ok(conn.execute(
-                "UPDATE messages SET status_json = ?1, status = 'cancelled'
-                 WHERE seq <= ?2
-                   AND status IN ('pending', 'streaming')",
-                params![serde_json::to_string(&MessageStatus::Cancelled)?, max_seq],
-            )?)
-        })
+        self.with_conn(|conn| recover_interrupted_messages_tx(conn, Some(max_seq)))
     }
 
     /// Total number of stored messages across every conversation.
@@ -807,4 +797,103 @@ impl Store {
             Ok(u64::try_from(n).unwrap_or(0))
         })
     }
+}
+
+const INTERRUPTED_TOOL_REASON: &str = "interrupted";
+
+fn recover_interrupted_tool_calls(tool_calls: &mut [ToolCallRecord]) -> bool {
+    let mut changed = false;
+    for tc in tool_calls {
+        let error_message = match tc.approval {
+            ToolApprovalState::Pending => {
+                "Tool call was interrupted before approval and was not executed."
+            }
+            ToolApprovalState::Approved if tc.output.is_none() => {
+                "Tool call was interrupted before completion."
+            }
+            ToolApprovalState::Approved
+            | ToolApprovalState::Denied { .. }
+            | ToolApprovalState::Cancelled { .. } => continue,
+        };
+        tc.approval = ToolApprovalState::Denied {
+            reason: INTERRUPTED_TOOL_REASON.to_owned(),
+        };
+        if tc.output.is_none() {
+            tc.output = Some(ToolCallOutput {
+                content: error_message.to_owned(),
+                is_error: true,
+                structured_content: None,
+                parts: Vec::new(),
+            });
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn recover_interrupted_messages_tx(
+    conn: &mut Connection,
+    max_seq: Option<i64>,
+) -> StoreResult<usize> {
+    if max_seq.is_some_and(|cutoff| cutoff <= 0) {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows: Vec<(String, String)> = match max_seq {
+        Some(cutoff) => {
+            let mut stmt = tx.prepare(
+                "SELECT id, tool_calls_json FROM messages
+                 WHERE seq <= ?1
+                   AND status IN ('pending', 'streaming')
+                   AND tool_calls_json != '[]'",
+            )?;
+            let mapped = stmt.query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        }
+        None => {
+            let mut stmt = tx.prepare(
+                "SELECT id, tool_calls_json FROM messages
+                 WHERE status IN ('pending', 'streaming')
+                   AND tool_calls_json != '[]'",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    for (id, tool_calls_json) in rows {
+        let mut tool_calls: Vec<ToolCallRecord> = match serde_json::from_str(&tool_calls_json) {
+            Ok(records) => records,
+            Err(err) => {
+                // Corrupt tool-call JSON must not keep startup recovery from clearing status.
+                tracing::warn!(
+                    message_id = %id,
+                    category = ?err.classify(),
+                    "skipped unreadable tool calls during crash recovery"
+                );
+                continue;
+            }
+        };
+        if recover_interrupted_tool_calls(&mut tool_calls) {
+            tx.execute(
+                "UPDATE messages SET tool_calls_json = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&tool_calls)?],
+            )?;
+        }
+    }
+    let cancelled_json = serde_json::to_string(&MessageStatus::Cancelled)?;
+    let repaired = match max_seq {
+        Some(cutoff) => tx.execute(
+            "UPDATE messages SET status_json = ?1, status = 'cancelled'
+             WHERE seq <= ?2
+               AND status IN ('pending', 'streaming')",
+            params![cancelled_json, cutoff],
+        )?,
+        None => tx.execute(
+            "UPDATE messages SET status_json = ?1, status = 'cancelled'
+             WHERE status IN ('pending', 'streaming')",
+            params![cancelled_json],
+        )?,
+    };
+    tx.commit()?;
+    Ok(repaired)
 }

@@ -249,6 +249,7 @@ impl ActivePathCache {
                         self.first_branched_row = Some(ix);
                     }
                     if self.first_pending_tool_call.is_none()
+                        && msg.status.is_in_progress()
                         && let Some(tc) = msg
                             .tool_calls
                             .iter()
