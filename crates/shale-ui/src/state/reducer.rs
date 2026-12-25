@@ -923,6 +923,7 @@ impl ShaleUiState {
                         count_label(session.columns.len() as u64, "model", "models")
                     ),
                 );
+                self.sync_arena_blind_for_session(&session);
                 self.arena_session = Some(*session);
                 self.arena_param_editor = None;
                 self.arena_history.open = false;
@@ -980,6 +981,7 @@ impl ShaleUiState {
                     self.arena_slots_customized = true;
                     self.arena_session = None;
                     self.expanded_arena_error_details.clear();
+                    self.clear_arena_blind_session_state();
                     self.invalidate_arena_text_cache();
                 }
             }
@@ -1056,6 +1058,9 @@ impl ShaleUiState {
                     }
                     if is_error && session.winner == Some(column_index) {
                         session.winner = None;
+                        session.winner_blind = false;
+                        // Identities were already revealed when the vote was cast.
+                        self.arena_blind_revealed = true;
                     }
                     if was_in_progress {
                         effect.activity = self.track_arena_column_ended();
@@ -1109,6 +1114,9 @@ impl ShaleUiState {
                     self.expanded_arena_error_details.remove(&column_index);
                     if session.winner == Some(column_index) {
                         session.winner = None;
+                        session.winner_blind = false;
+                        // Identities were already revealed when the vote was cast.
+                        self.arena_blind_revealed = true;
                     }
                     self.mark_arena_column_content_dirty(column_index);
                     self.mark_arena_column_model_dirty(column_index);
@@ -1150,11 +1158,12 @@ impl ShaleUiState {
             CoreEvent::ArenaWinnerPicked {
                 session_id,
                 column_index,
+                blind,
             } => {
                 if let Some(session) = &mut self.arena_session
                     && session.id == session_id
                 {
-                    let _ = session.pick_winner(column_index);
+                    let _ = session.pick_winner_with_blind(column_index, blind);
                 }
             }
             CoreEvent::ReplyRated { reply, rating } => {

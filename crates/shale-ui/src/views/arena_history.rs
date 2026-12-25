@@ -196,18 +196,38 @@ impl ShaleRootView {
         };
         // The visible prompt is longer than a name that is read on every focus change should be.
         let name: String = title.chars().take(64).collect();
-        let models = summary
-            .model_ids
-            .iter()
-            .map(|id| short_model_label(id))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let is_active = self
+            .state
+            .arena_session
+            .as_ref()
+            .is_some_and(|s| s.id == session_id);
+        let redact_models = if is_active {
+            self.state.is_arena_blind_hidden()
+        } else {
+            self.state.arena_blind_mode && summary.winner_model_id().is_none()
+        };
+        let models = if redact_models {
+            "models hidden (blind)".to_owned()
+        } else {
+            summary
+                .model_ids
+                .iter()
+                .map(|id| short_model_label(id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let outcome = if summary.is_running {
             "Running".to_owned()
         } else {
             summary.winner_model_id().map_or_else(
                 || "no winner".to_owned(),
-                |id| format!("winner: {}", short_model_label(id)),
+                |id| {
+                    if summary.winner_blind {
+                        format!("winner: {} (blind)", short_model_label(id))
+                    } else {
+                        format!("winner: {}", short_model_label(id))
+                    }
+                },
             )
         };
         let details = format!(

@@ -11,6 +11,7 @@ use shale_core::{
 use super::ShaleUiState;
 use super::models::{ModelPickerOption, short_model_label};
 use super::presets::describe_model_params;
+use crate::theme::count_label;
 
 /// Number of past Arena runs requested per history page.
 pub const ARENA_HISTORY_PAGE_SIZE: usize = 100;
@@ -78,7 +79,144 @@ pub struct PendingArenaLeave {
 /// Minimum number of comparison columns enforced in Arena mode (`2..=MAX_ARENA_COLUMNS`).
 pub const MIN_ARENA_COLUMNS: usize = 2;
 
+/// Anonymous display label for a column at visual position `display_pos` (`Model A`..`Model D`).
+#[must_use]
+pub fn blind_model_label(display_pos: usize) -> String {
+    let letter = (b'A' + (display_pos.min(25) as u8)) as char;
+    format!("Model {letter}")
+}
+
+/// Computes a reproducible, uniformly shuffled column display order for `session_id`.
+///
+/// Deriving the permutation from the session's random UUID keeps position uncorrelated
+/// with model order across runs without needing extra randomness state in `shale-ui`.
+#[must_use]
+pub fn shuffled_arena_order(session_id: ArenaSessionId, len: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    if len <= 1 {
+        return order;
+    }
+    let bytes = session_id.as_uuid().into_bytes();
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    let mix64 = |mut z: u64| -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let mut state = mix64(lo) ^ mix64(hi.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        mix64(state)
+    };
+    for i in (1..len).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        order.swap(i, j);
+    }
+    order
+}
+
+fn is_valid_permutation(order: &[usize], len: usize) -> bool {
+    if order.len() != len {
+        return false;
+    }
+    let mut seen = vec![false; len];
+    for &idx in order {
+        let Some(slot) = seen.get_mut(idx) else {
+            return false;
+        };
+        if *slot {
+            return false;
+        }
+        *slot = true;
+    }
+    true
+}
+
 impl ShaleUiState {
+    /// Returns `true` when Arena model/provider identities must stay hidden right now.
+    ///
+    /// Identities are hidden only while blind mode is on, an active session exists without a
+    /// picked winner, and the user has not explicitly revealed them for this session.
+    #[must_use]
+    pub fn is_arena_blind_hidden(&self) -> bool {
+        self.arena_blind_mode
+            && self
+                .arena_session
+                .as_ref()
+                .is_some_and(|s| s.winner.is_none())
+            && !self.arena_blind_revealed
+    }
+
+    /// Returns the active Arena session's visual column display order (`display_pos -> col_idx`).
+    #[must_use]
+    pub fn arena_display_order(&self) -> Vec<usize> {
+        let Some(len) = self.arena_session.as_ref().map(|s| s.columns.len()) else {
+            return Vec::new();
+        };
+        if is_valid_permutation(&self.arena_display_order, len) {
+            self.arena_display_order.clone()
+        } else {
+            (0..len).collect()
+        }
+    }
+
+    /// Returns the visual position (`0..len`) of underlying column `column_index`.
+    #[must_use]
+    pub fn arena_display_position(&self, column_index: usize) -> Option<usize> {
+        let len = self.arena_session.as_ref()?.columns.len();
+        if is_valid_permutation(&self.arena_display_order, len) {
+            self.arena_display_order
+                .iter()
+                .position(|&idx| idx == column_index)
+        } else {
+            (column_index < len).then_some(column_index)
+        }
+    }
+
+    /// Toggles Arena blind mode.
+    ///
+    /// Turning blind mode on hides identities and shuffles display order for any unvoted active
+    /// session. Turning it off reveals identities and restores natural column order.
+    pub fn toggle_arena_blind_mode(&mut self) {
+        self.arena_blind_mode = !self.arena_blind_mode;
+        self.arena_blind_revealed = false;
+        if self.arena_blind_mode {
+            if let Some(session) = &self.arena_session
+                && session.winner.is_none()
+            {
+                self.arena_param_editor = None;
+                self.arena_display_order = shuffled_arena_order(session.id, session.columns.len());
+            }
+        } else {
+            self.arena_display_order.clear();
+        }
+    }
+
+    /// Reveals model identities and metrics for the current blind session without voting.
+    pub fn reveal_arena_blind_models(&mut self) {
+        self.arena_blind_revealed = true;
+    }
+
+    pub(super) fn sync_arena_blind_for_session(&mut self, session: &ArenaSession) {
+        self.arena_blind_revealed = false;
+        if self.arena_blind_mode && session.winner.is_none() {
+            self.arena_param_editor = None;
+            self.arena_display_order = shuffled_arena_order(session.id, session.columns.len());
+        } else {
+            self.arena_display_order.clear();
+        }
+    }
+
+    pub(super) fn clear_arena_blind_session_state(&mut self) {
+        self.arena_blind_revealed = false;
+        self.arena_display_order.clear();
+    }
+
     /// Cycles the model assigned to an Arena column through the loaded model catalog.
     ///
     /// Follows [`Self::set_arena_slot_model`]: blocked while streaming or loading, and clears a
@@ -383,6 +521,7 @@ impl ShaleUiState {
             });
         self.change_arena_branch_point(point);
         self.pin_arena_params_from_session(&session);
+        self.sync_arena_blind_for_session(&session);
         self.arena_session = Some(session);
         self.arena_slots = self.resolved_arena_targets();
         self.arena_slots_customized = true;
@@ -530,6 +669,7 @@ impl ShaleUiState {
         if self.arena_session.is_some() && !self.is_arena_streaming() {
             self.arena_slots = self.resolved_arena_targets();
             self.arena_session = None;
+            self.clear_arena_blind_session_state();
             self.invalidate_arena_text_cache();
         }
         true
@@ -581,6 +721,40 @@ impl ShaleUiState {
             } => vec![(*column_index, target)],
             _ => Vec::new(),
         };
+        if self.is_arena_blind_hidden() {
+            let target_desc = match &pending.command {
+                AppCommand::RetryArenaColumn { .. } => {
+                    let mut entries: Vec<(usize, String)> = targets
+                        .into_iter()
+                        .filter(|(index, _)| pending.columns.contains(index))
+                        .map(|(index, _)| {
+                            let display_pos = self.arena_display_position(index).unwrap_or(index);
+                            (display_pos, blind_model_label(display_pos))
+                        })
+                        .collect();
+                    entries.sort_by_key(|(pos, _)| *pos);
+                    entries
+                        .into_iter()
+                        .map(|(_, label)| label)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+                _ => {
+                    format!(
+                        "{} (reveal models to inspect providers)",
+                        count_label(
+                            pending.columns.len() as u64,
+                            "hosted model",
+                            "hosted models"
+                        )
+                    )
+                }
+            };
+            return format!(
+                "This chat ran on this computer or your local network, so nothing was sent. \
+                 Sending it gives the whole chat to a hosted provider: {target_desc}. Send anyway?"
+            );
+        }
         let hosted: Vec<String> = targets
             .into_iter()
             .filter(|(index, _)| pending.columns.contains(index))
@@ -643,6 +817,7 @@ impl ShaleUiState {
         slots.push(target);
         self.arena_slots = slots;
         self.arena_session = None;
+        self.clear_arena_blind_session_state();
         self.invalidate_arena_text_cache();
         self.arena_slots_customized = true;
         true
@@ -669,6 +844,7 @@ impl ShaleUiState {
         self.arena_param_editor = None;
         self.arena_slots = slots;
         self.arena_session = None;
+        self.clear_arena_blind_session_state();
         self.invalidate_arena_text_cache();
         self.arena_slots_customized = true;
         true
@@ -715,6 +891,7 @@ impl ShaleUiState {
             slot.model_id = model_id;
             self.arena_slots = slots;
             self.arena_session = None;
+            self.clear_arena_blind_session_state();
             self.pending_arena_over_budget_confirm = false;
             self.pending_arena_retry_column = None;
             self.invalidate_arena_text_cache();

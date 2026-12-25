@@ -859,6 +859,7 @@ fn arena_four_way_narrow_900x600_and_1024x700_keeps_identities_badges_and_contro
             "arena-continue-winner",
             "arena-diff-toggle",
             "arena-sync-scroll",
+            "arena-blind-toggle",
             "arena-add-column",
         ] {
             let b = window.find(top_id).bounds();
@@ -2864,6 +2865,694 @@ fn arena_continue_preserves_usage_latency_and_pricing(cx: &mut TestAppContext) {
                 .and_then(|usage| usage.billed_cost_usd()),
             Some(0.00042),
             "Continuing a reopened Arena session must preserve provider_cost_usd"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_blind_mode_hides_identities_shuffles_and_reveals_on_vote(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    state.reduced_motion = true;
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(1440.0), px(900.0)));
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+    let status_region = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        window.render_frame(cx);
+        let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+        let marker = r#""element_id": "Name(\"shale-status-announcer\")""#;
+        let node = tree.split(marker).nth(1).expect("status region node");
+        node.split("\"accesskit_id\"")
+            .next()
+            .unwrap_or(node)
+            .to_owned()
+    };
+
+    let model_ids = [
+        "claude-sonnet-4-20250514",
+        "gpt-4.1",
+        "gemini-2.5-pro",
+        "llama3.3:70b",
+    ];
+    let provider_tokens = [
+        "anthropic",
+        "openai",
+        "google",
+        "ollama",
+        "claude",
+        "gpt",
+        "gemini",
+        "llama",
+    ];
+    let bodies = [
+        "Unique response from column zero",
+        "Unique response from column one",
+        "Unique response from column two",
+        "Unique response from column three",
+    ];
+
+    // Pick a session ID whose shuffled display order differs from identity [0, 1, 2, 3].
+    let (session, order) = (0..64)
+        .find_map(|_| {
+            let cols = vec![
+                ArenaColumn::new(
+                    ProviderKind::Anthropic,
+                    model_ids[0],
+                    ModelParams::default(),
+                ),
+                ArenaColumn::new(ProviderKind::OpenAi, model_ids[1], ModelParams::default()),
+                ArenaColumn::new(ProviderKind::Google, model_ids[2], ModelParams::default()),
+                ArenaColumn::new(ProviderKind::Ollama, model_ids[3], ModelParams::default()),
+            ];
+            let s = ArenaSession::new("Compare sorting algorithms", cols).unwrap();
+            let ord = shale_ui::state::shuffled_arena_order(s.id, 4);
+            (ord != vec![0, 1, 2, 3]).then_some((s, ord))
+        })
+        .expect("should find a non-identity shuffled session order");
+    let session_id = session.id;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("arena-blind-toggle").is_some());
+        assert!(window.try_find("arena-blind-reveal").is_none());
+
+        // Turn blind mode on before starting the run.
+        window.click("arena-blind-toggle", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().arena_blind_mode);
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            for (col_idx, body) in bodies.iter().enumerate() {
+                v.apply_core_event(
+                    CoreEvent::ArenaDelta {
+                        session_id,
+                        column_index: col_idx,
+                        text_delta: (*body).into(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+                v.apply_core_event(
+                    CoreEvent::ArenaColumnFinished {
+                        session_id,
+                        column_index: col_idx,
+                        usage: Some(TokenUsage {
+                            input_tokens: 100,
+                            output_tokens: 200,
+                            reasoning_tokens: 0,
+                            cached_tokens: 0,
+                            cache_creation_tokens: 0,
+                            provider_cost_usd: None,
+                        }),
+                        latency: Some(ResponseLatency::from_metrics(
+                            120 + (col_idx as u64) * 50,
+                            2000,
+                            180 + (col_idx as u64) * 40,
+                        )),
+                        cost_usd: Some(0.004 + (col_idx as f64) * 0.008),
+                        pricing: None,
+                        status: MessageStatus::Complete,
+                        error_kind: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        window.render_frame(cx);
+
+        assert!(window.try_find("arena-blind-reveal").is_some());
+        assert_eq!(view.read(cx).state().arena_display_order(), order);
+
+        // Visual left-to-right order matches the shuffled order and labels read Model A..D.
+        let mut prev_left = f32::NEG_INFINITY;
+        for (display_pos, &col_idx) in order.iter().enumerate() {
+            let expected_blind = shale_ui::state::blind_model_label(display_pos);
+            let left = f32::from(window.find(format!("arena-col-{col_idx}")).bounds().left());
+            assert!(
+                left > prev_left,
+                "expected visual column {display_pos} (col {col_idx}) to appear right of {prev_left}, got {left}"
+            );
+            prev_left = left;
+
+            let chip_label = window
+                .find(format!("arena-col-model-{col_idx}"))
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            let col_label = window
+                .find(format!("arena-col-{col_idx}"))
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            let copy_label = window
+                .find(format!("arena-copy-col-{col_idx}"))
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            let telemetry_label = window
+                .find(format!("arena-col-telemetry-{col_idx}"))
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            let body_label = window
+                .find(format!("arena-col-body-{col_idx}"))
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            let footer_label = window
+                .find(format!("arena-col-footer-{col_idx}"))
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+
+            assert_eq!(chip_label, expected_blind);
+            assert_eq!(col_label, format!("Arena {expected_blind}"));
+            assert_eq!(copy_label, format!("Copy {expected_blind}"));
+            assert_eq!(
+                telemetry_label,
+                format!("{expected_blind}: metrics hidden until vote or reveal")
+            );
+            assert_eq!(body_label, format!("{expected_blind} response body"));
+            assert_eq!(footer_label, format!("{expected_blind} actions"));
+
+            // No model ID, provider hint, or cost leaks in any accessible label.
+            let combined = format!(
+                "{chip_label} {col_label} {copy_label} {telemetry_label} {body_label} {footer_label}"
+            )
+            .to_ascii_lowercase();
+            for leak in provider_tokens {
+                assert!(
+                    !combined.contains(leak),
+                    "blind mode leaked {leak:?} in {combined:?}"
+                );
+            }
+            assert!(!telemetry_label.contains('$'));
+            assert!(window.try_find(format!("arena-badge-fastest-{col_idx}")).is_none());
+            assert!(window.try_find(format!("arena-badge-cheapest-{col_idx}")).is_none());
+            assert!(window.try_find(format!("arena-badge-tps-{col_idx}")).is_none());
+            assert!(window.try_find(format!("arena-col-params-{col_idx}")).is_none());
+
+            // Clicking the anonymous header chip must not open the model picker.
+            window.click(format!("arena-col-model-{col_idx}"), cx);
+            assert!(view.read(cx).state().model_picker_target.is_none());
+        }
+
+        // Diff mode must label its baseline as Model A rather than a model ID.
+        window.click("arena-diff-toggle", cx);
+        window.render_frame(cx);
+        let non_baseline = order[1];
+        let diff_label = window
+            .find(format!("arena-diff-view-{non_baseline}"))
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            diff_label.starts_with("Myers diff vs Model A:"),
+            "expected blind diff label vs Model A, got {diff_label:?}"
+        );
+        for leak in provider_tokens {
+            assert!(
+                !diff_label.to_ascii_lowercase().contains(leak),
+                "diff label leaked {leak:?}: {diff_label:?}"
+            );
+        }
+
+        // Copy on a shuffled column copies THAT column's response and announces its blind label.
+        let picked_display_pos = 1;
+        let picked_col = order[picked_display_pos];
+        let picked_blind = shale_ui::state::blind_model_label(picked_display_pos);
+        window.click(format!("arena-copy-col-{picked_col}"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(bodies[picked_col].to_owned())
+        );
+        let polite = status_region(window, cx);
+        assert!(
+            polite.contains(&format!("Copied response from {picked_blind}")),
+            "expected blind copy announcement, got {polite:?}"
+        );
+        for leak in provider_tokens {
+            assert!(
+                !polite.to_ascii_lowercase().contains(leak),
+                "copy announcement leaked {leak:?}: {polite:?}"
+            );
+        }
+
+        // Voting on a shuffled column emits the exact underlying column_index with blind: true
+        // and reveals real model names, badges, cost, and diff baseline.
+        commands.lock().expect("commands lock").clear();
+        window.click(format!("arena-pick-winner-{picked_col}"), cx);
+        window.render_frame(cx);
+
+        assert!(window.try_find("arena-blind-reveal").is_none());
+        let sess = view
+            .read(cx)
+            .state()
+            .arena_session
+            .as_ref()
+            .expect("arena session");
+        assert_eq!(sess.winner, Some(picked_col));
+        assert!(sess.winner_blind);
+
+        for (col_idx, expected_id) in model_ids.iter().enumerate() {
+            let label = window
+                .find(format!("arena-col-model-{col_idx}"))
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                label.contains(expected_id),
+                "expected revealed label for col {col_idx} to contain {expected_id:?}, got {label:?}"
+            );
+        }
+        assert!(window.try_find("arena-badge-fastest-0").is_some());
+        assert!(window.try_find("arena-badge-cheapest-0").is_some());
+        assert!(window.try_find("arena-badge-tps-3").is_some());
+        assert!(
+            window
+                .find("arena-col-telemetry-0")
+                .label()
+                .unwrap_or_default()
+                .contains('$')
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().expect("commands lock");
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::PickArenaWinner {
+            session_id: sid,
+            column_index,
+            blind: true,
+        } if *sid == session_id && *column_index == order[1]
+    )));
+}
+
+#[gpui_kit::test]
+fn arena_blind_mode_reveal_button_error_redaction_and_compact_layout(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    state.arena_blind_mode = true;
+    state.reduced_motion = true;
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(1200.0), px(800.0)));
+
+    let cols = vec![
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+        ArenaColumn::new(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            ModelParams::default(),
+        ),
+    ];
+    let session = ArenaSession::new("Test blind reveal and error redaction", cols).unwrap();
+    let session_id = session.id;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaDelta {
+                    session_id,
+                    column_index: 0,
+                    text_delta: "Answer from first column".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 0,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    pricing: None,
+                    status: MessageStatus::Complete,
+                    error_kind: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 1,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    pricing: None,
+                    status: MessageStatus::Error(
+                        "Missing API key for Anthropic (claude-sonnet-4-20250514)".into(),
+                    ),
+                    error_kind: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Error card must not leak provider/model name or offer provider-settings buttons while blind.
+        let redacted = window
+            .find("arena-col-error-msg-1")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(!redacted.to_ascii_lowercase().contains("anthropic"));
+        assert!(!redacted.to_ascii_lowercase().contains("claude"));
+        assert!(window.try_find("arena-col-configure-provider-1").is_none());
+        assert!(window.try_find("arena-col-switch-model-1").is_none());
+        assert!(window.try_find("arena-col-reveal-1").is_some());
+
+        // Clicking Reveal exposes model names and error details without casting a vote.
+        window.click("arena-blind-reveal", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("arena-blind-reveal").is_none());
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .arena_session
+                .as_ref()
+                .and_then(|s| s.winner),
+            None
+        );
+        let revealed_err = window
+            .find("arena-col-error-msg-1")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(revealed_err.contains("Anthropic"));
+        assert!(window.try_find("arena-col-configure-provider-1").is_some());
+
+        // Voting after an explicit Reveal records blind: false.
+        commands.lock().expect("commands lock").clear();
+        window.click("arena-pick-winner-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    assert!(commands.lock().expect("commands lock").iter().any(|c| {
+        matches!(
+            c,
+            AppCommand::PickArenaWinner {
+                session_id: sid,
+                column_index: 0,
+                blind: false,
+            } if *sid == session_id
+        )
+    }));
+
+    // Compact 900x600 at 140% scale: Blind toggle and Reveal button stay contained in viewport.
+    let mut compact_state = demo_showcase_state();
+    compact_state.mode = AppMode::Arena;
+    compact_state.arena_blind_mode = true;
+    compact_state.ui_font_scale = 1.4;
+    compact_state.reduced_motion = true;
+    let (compact_handle, compact_view, _) =
+        mount_window_with_size(cx, compact_state, size(px(900.0), px(600.0)));
+    cx.update_window(compact_handle.into(), |_, window, cx| {
+        let cols = vec![
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::Ollama, "llama3.3:70b", ModelParams::default()),
+        ];
+        let s = ArenaSession::new("Compact blind toolbar check", cols).unwrap();
+        compact_view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(s),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        for id in [
+            "arena-sync-scroll",
+            "arena-blind-toggle",
+            "arena-blind-reveal",
+        ] {
+            let b = window.find(id).bounds();
+            assert!(
+                f32::from(b.left()) >= 238.0 && f32::from(b.right()) <= 900.5,
+                "{id} overflowed compact 900x600 @ 140%: bounds={b:?}"
+            );
+            assert!(
+                f32::from(b.size.width) > 20.0 && f32::from(b.size.height) > 12.0,
+                "{id} collapsed compact 900x600 @ 140%: bounds={b:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_blind_mode_redacts_history_retry_warning_and_blocks_remove(cx: &mut TestAppContext) {
+    use chrono::Utc;
+    use shale_core::{ArenaSessionId, ArenaSessionSummary, ProviderId};
+
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    state.arena_blind_mode = true;
+    state.reduced_motion = true;
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(1440.0), px(900.0)));
+
+    let cols = vec![
+        ArenaColumn::new(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            ModelParams::default(),
+        ),
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+    ];
+    let (session, order) = (0..64)
+        .find_map(|_| {
+            let s = ArenaSession::new("Active blind run", cols.clone()).unwrap();
+            let ord = shale_ui::state::shuffled_arena_order(s.id, 2);
+            (ord != vec![0, 1]).then_some((s, ord))
+        })
+        .expect("should find a non-identity shuffled session order");
+    let session_id = session.id;
+    let retried_display_pos = 1;
+    let retried_col = order[retried_display_pos];
+
+    let unvoted_other_id = ArenaSessionId::new();
+    let voted_other_id = ArenaSessionId::new();
+    let now = Utc::now();
+    let history_rows = vec![
+        ArenaSessionSummary {
+            id: session_id,
+            prompt_preview: "Active blind run".into(),
+            model_ids: vec!["claude-sonnet-4-20250514".into(), "gpt-4.1".into()],
+            winner: None,
+            winner_blind: false,
+            created_at: now,
+            is_running: false,
+        },
+        ArenaSessionSummary {
+            id: unvoted_other_id,
+            prompt_preview: "Past unvoted run".into(),
+            model_ids: vec!["gemini-2.5-pro".into(), "llama3.3:70b".into()],
+            winner: None,
+            winner_blind: false,
+            created_at: now,
+            is_running: false,
+        },
+        ArenaSessionSummary {
+            id: voted_other_id,
+            prompt_preview: "Past voted run".into(),
+            model_ids: vec!["claude-opus-4".into(), "gpt-4o".into()],
+            winner: Some(0),
+            winner_blind: true,
+            created_at: now,
+            is_running: false,
+        },
+    ];
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            for col_idx in 0..2 {
+                if col_idx == retried_col {
+                    v.apply_core_event(
+                        CoreEvent::ArenaColumnFinished {
+                            session_id,
+                            column_index: col_idx,
+                            usage: None,
+                            latency: None,
+                            cost_usd: None,
+                            pricing: None,
+                            status: MessageStatus::Error("HTTP 500".into()),
+                            error_kind: None,
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    v.apply_core_event(
+                        CoreEvent::ArenaDelta {
+                            session_id,
+                            column_index: col_idx,
+                            text_delta: "Blind response text".into(),
+                            reasoning_delta: None,
+                        },
+                        window,
+                        cx,
+                    );
+                    v.apply_core_event(
+                        CoreEvent::ArenaColumnFinished {
+                            session_id,
+                            column_index: col_idx,
+                            usage: None,
+                            latency: None,
+                            cost_usd: None,
+                            pricing: None,
+                            status: MessageStatus::Complete,
+                            error_kind: None,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            v.state_mut().arena_history.sessions = Some(history_rows);
+            // Force request_provider_id to fail on retry for the selected column.
+            if let Some(session) = v.state_mut().arena_session.as_mut() {
+                session.columns[retried_col].provider_id = Some(ProviderId::UNRESOLVED);
+            }
+        });
+        window.render_frame(cx);
+
+        // 1. Clicking remove while blind is disabled and must not clear the blind session.
+        window.click("arena-remove-col-0", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().arena_session.is_some());
+
+        // 2. Retry provider-resolution warning toast uses the blind label and omits model/error details.
+        window.click(format!("arena-retry-col-{retried_col}"), cx);
+        window.render_frame(cx);
+        let toast_msg = view
+            .read(cx)
+            .state()
+            .notifications
+            .last()
+            .expect("retry warning toast")
+            .message
+            .clone();
+        assert!(
+            toast_msg.contains(&shale_ui::state::blind_model_label(retried_display_pos)),
+            "expected blind label in retry toast, got {toast_msg:?}"
+        );
+        assert!(
+            toast_msg.contains("Reveal models"),
+            "expected Reveal models guidance in retry toast, got {toast_msg:?}"
+        );
+        let toast_lower = toast_msg.to_ascii_lowercase();
+        for leak in ["anthropic", "claude", "openai", "gpt"] {
+            assert!(
+                !toast_lower.contains(leak),
+                "retry toast leaked {leak:?}: {toast_msg:?}"
+            );
+        }
+
+        // 3. Arena History redacts the active blind session and other unvoted runs while blind mode is on.
+        window.click("arena-history-toggle", cx);
+        window.render_frame(cx);
+        let row0 = window
+            .find("arena-history-row-0")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        let row1 = window
+            .find("arena-history-row-1")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        let row2 = window
+            .find("arena-history-row-2")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            row0.contains("models hidden (blind)"),
+            "active blind history row should be redacted: {row0:?}"
+        );
+        assert!(
+            row1.contains("models hidden (blind)"),
+            "unvoted history row should be redacted in blind mode: {row1:?}"
+        );
+        for leak in ["claude", "sonnet", "gpt", "gemini", "llama"] {
+            assert!(
+                !row0.to_ascii_lowercase().contains(leak),
+                "active history row leaked {leak:?}: {row0:?}"
+            );
+            assert!(
+                !row1.to_ascii_lowercase().contains(leak),
+                "unvoted history row leaked {leak:?}: {row1:?}"
+            );
+        }
+        assert!(
+            row2.contains("winner:") && row2.contains("(blind)"),
+            "voted blind history row should remain visible with (blind) tag: {row2:?}"
+        );
+
+        // After revealing the active session, row 0 reveals its models while row 1 stays redacted.
+        window.click("arena-blind-reveal", cx);
+        window.render_frame(cx);
+        let row0_after = window
+            .find("arena-history-row-0")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        let row1_after = window
+            .find("arena-history-row-1")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            !row0_after.contains("models hidden (blind)"),
+            "revealed active history row should show models: {row0_after:?}"
+        );
+        assert!(
+            row1_after.contains("models hidden (blind)"),
+            "other unvoted history row should stay redacted while blind mode is on: {row1_after:?}"
         );
     })
     .unwrap();

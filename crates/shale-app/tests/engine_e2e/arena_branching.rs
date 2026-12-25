@@ -228,6 +228,7 @@ impl Harness {
             .send(AppCommand::PickArenaWinner {
                 session_id,
                 column_index,
+                blind: false,
             })
             .unwrap();
     }

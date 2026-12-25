@@ -108,17 +108,19 @@ async fn run_arena_4_models_parallel_and_pick_winner() {
         assert!(latency.is_some(), "column {idx} missing latency");
     }
 
-    // Pick column 2 as winner and verify persisted
+    // Pick column 2 as winner in blind mode and verify persisted
     handle
         .send(AppCommand::PickArenaWinner {
             session_id,
             column_index: 2,
+            blind: true,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
         CoreEvent::ArenaWinnerPicked {
             session_id: sid,
             column_index: 2,
+            blind: true,
         } if sid == session_id => Some(()),
         _ => None,
     })
@@ -126,6 +128,7 @@ async fn run_arena_4_models_parallel_and_pick_winner() {
 
     let saved = store.load_arena_session(session_id).unwrap();
     assert_eq!(saved.winner, Some(2));
+    assert!(saved.winner_blind);
 
     handle.shutdown();
     mock.shutdown().await;
@@ -525,6 +528,7 @@ async fn picking_a_winner_as_the_last_column_finishes_keeps_every_column_termina
         .send(AppCommand::PickArenaWinner {
             session_id,
             column_index: 0,
+            blind: false,
         })
         .unwrap();
     gate.send(true).unwrap();
@@ -1282,6 +1286,7 @@ async fn arena_leaderboard_loads_and_refreshes_on_vote_and_delete() {
         .send(AppCommand::PickArenaWinner {
             session_id: s1.id,
             column_index: 0,
+            blind: false,
         })
         .unwrap();
     let after_vote1 = recv_until(&mut rx, Duration::from_secs(3), lb_event).await;
@@ -1294,6 +1299,7 @@ async fn arena_leaderboard_loads_and_refreshes_on_vote_and_delete() {
         .send(AppCommand::PickArenaWinner {
             session_id: s2.id,
             column_index: 1,
+            blind: false,
         })
         .unwrap();
     let after_vote2 = recv_until(&mut rx, Duration::from_secs(3), lb_event).await;

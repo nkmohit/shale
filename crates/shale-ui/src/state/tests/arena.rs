@@ -479,6 +479,7 @@ fn arena_text_cache_reuses_arc_buffers_across_reads_and_single_column_deltas() {
     state.apply_core_event(CoreEvent::ArenaWinnerPicked {
         session_id,
         column_index: 1,
+        blind: false,
     });
     assert!(Arc::ptr_eq(
         &col1_updated,
@@ -727,4 +728,258 @@ fn changing_completed_arena_column_model_resets_session_instead_of_relabeling() 
     state.cycle_arena_column_model(0);
     assert!(state.arena_session.is_none());
     assert_eq!(state.arena_slots[0].model_id, "gpt-4.1");
+}
+
+#[test]
+fn arena_blind_mode_shuffles_deterministically_and_tracks_reveal_lifecycle() {
+    use crate::state::{blind_model_label, shuffled_arena_order};
+
+    assert_eq!(blind_model_label(0), "Model A");
+    assert_eq!(blind_model_label(1), "Model B");
+    assert_eq!(blind_model_label(2), "Model C");
+    assert_eq!(blind_model_label(3), "Model D");
+
+    // Across 24 distinct sessions, shuffled_arena_order must always be a valid permutation
+    // and must actually permute away from identity.
+    let mut saw_non_identity = false;
+    for _ in 0..24 {
+        let id = shale_core::ArenaSessionId::new();
+        let order = shuffled_arena_order(id, 4);
+        assert_eq!(order.len(), 4);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3]);
+        assert_eq!(order, shuffled_arena_order(id, 4));
+        if order != vec![0, 1, 2, 3] {
+            saw_non_identity = true;
+        }
+    }
+    assert!(
+        saw_non_identity,
+        "expected blind display shuffle to permute column order across session IDs"
+    );
+
+    let mut state = ShaleUiState::default();
+    assert!(!state.arena_blind_mode);
+    assert!(!state.is_arena_blind_hidden());
+
+    state.toggle_arena_blind_mode();
+    assert!(state.arena_blind_mode);
+    // Pre-session slots are not hidden.
+    assert!(!state.is_arena_blind_hidden());
+
+    let cols = vec![
+        ArenaColumn::new(ProviderKind::Anthropic, "claude-a", ModelParams::default()),
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-b", ModelParams::default()),
+        ArenaColumn::new(ProviderKind::Google, "gemini-c", ModelParams::default()),
+        ArenaColumn::new(ProviderKind::Ollama, "llama-d", ModelParams::default()),
+    ];
+    let session = ArenaSession::new("Compare four models", cols).unwrap();
+    let session_id = session.id;
+    state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
+        session: Box::new(session),
+    });
+    assert!(state.is_arena_blind_hidden());
+    let order = state.arena_display_order();
+    assert_eq!(order, shuffled_arena_order(session_id, 4));
+    for (display_pos, &col_idx) in order.iter().enumerate() {
+        assert_eq!(state.arena_display_position(col_idx), Some(display_pos));
+    }
+
+    // Explicit Reveal un-hides without changing display order or setting a winner.
+    state.reveal_arena_blind_models();
+    assert!(!state.is_arena_blind_hidden());
+    assert_eq!(state.arena_display_order(), order);
+
+    // Toggling off restores natural order; toggling back on re-hides and re-shuffles.
+    state.toggle_arena_blind_mode();
+    assert!(!state.arena_blind_mode);
+    assert_eq!(state.arena_display_order(), vec![0, 1, 2, 3]);
+    state.toggle_arena_blind_mode();
+    assert!(state.is_arena_blind_hidden());
+    assert_eq!(state.arena_display_order(), order);
+
+    // Picking a blind winner reveals identities and keeps the shuffled order in place.
+    state.apply_core_event(CoreEvent::ArenaWinnerPicked {
+        session_id,
+        column_index: 2,
+        blind: true,
+    });
+    assert!(!state.is_arena_blind_hidden());
+    assert!(state.arena_session.as_ref().unwrap().winner_blind);
+    assert_eq!(state.arena_display_order(), order);
+
+    // Deleting the session resets blind session state.
+    state.apply_core_event(CoreEvent::ArenaSessionDeleted { session_id });
+    assert!(!state.is_arena_blind_hidden());
+    assert!(state.arena_display_order().is_empty());
+}
+
+#[test]
+fn arena_blind_mode_stays_revealed_if_winning_column_errors_or_restarts() {
+    let mut state = ShaleUiState {
+        arena_blind_mode: true,
+        ..Default::default()
+    };
+
+    let cols = vec![
+        ArenaColumn::new(ProviderKind::Anthropic, "claude-a", ModelParams::default()),
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-b", ModelParams::default()),
+    ];
+    let session = ArenaSession::new("Prompt", cols).unwrap();
+    let session_id = session.id;
+    state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
+        session: Box::new(session),
+    });
+    state.apply_core_event(CoreEvent::ArenaWinnerPicked {
+        session_id,
+        column_index: 0,
+        blind: true,
+    });
+    assert!(!state.is_arena_blind_hidden());
+
+    let mut restarted =
+        ArenaColumn::new(ProviderKind::Anthropic, "claude-a", ModelParams::default());
+    restarted.status = MessageStatus::Streaming;
+    state.apply_core_event(CoreEvent::ArenaColumnRestarted {
+        session_id,
+        column_index: 0,
+        column: Box::new(restarted),
+    });
+    let sess = state.arena_session.as_ref().unwrap();
+    assert_eq!(sess.winner, None);
+    assert!(!sess.winner_blind);
+    assert!(!state.is_arena_blind_hidden());
+}
+
+#[test]
+fn arena_leave_question_redacts_identities_in_blind_mode() {
+    use crate::state::{PendingArenaLeave, blind_model_label, shuffled_arena_order};
+    use shale_core::{AppCommand, ArenaTarget, ConversationId, MessageId};
+
+    let targets = vec![
+        ArenaTarget {
+            provider_id: None,
+            provider_kind: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        },
+        ArenaTarget {
+            provider_id: None,
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+        },
+        ArenaTarget {
+            provider_id: None,
+            provider_kind: ProviderKind::Google,
+            model_id: "gemini-2.5-pro".into(),
+            params: ModelParams::default(),
+        },
+    ];
+    let cols: Vec<ArenaColumn> = targets
+        .iter()
+        .map(|t| ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone()))
+        .collect();
+    let (session, order) = (0..64)
+        .find_map(|_| {
+            let s = ArenaSession::new("Local chat continuation", cols.clone()).unwrap();
+            let ord = shuffled_arena_order(s.id, 3);
+            (ord != vec![0, 1, 2]).then_some((s, ord))
+        })
+        .expect("should find a non-identity shuffled session order");
+    let session_id = session.id;
+    let retried_display_pos = 2;
+    let retried_col = order[retried_display_pos];
+
+    let mut state = ShaleUiState {
+        arena_blind_mode: true,
+        ..Default::default()
+    };
+    state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
+        session: Box::new(session),
+    });
+
+    let retry_pending = PendingArenaLeave {
+        command: AppCommand::RetryArenaColumn {
+            window_id: state.window_id,
+            session_id,
+            column_index: retried_col,
+            target: targets[retried_col].clone(),
+            may_leave_device: false,
+        },
+        columns: vec![retried_col],
+        slots: targets.clone(),
+    };
+    let blind_retry_q = state.arena_leave_question(&retry_pending);
+    assert!(
+        blind_retry_q.contains(&blind_model_label(retried_display_pos)),
+        "expected blind label in {blind_retry_q:?}"
+    );
+    let lower = blind_retry_q.to_ascii_lowercase();
+    for leak in [
+        "anthropic",
+        "claude",
+        "openai",
+        "gpt",
+        "google",
+        "gemini",
+        "column ",
+    ] {
+        assert!(
+            !lower.contains(leak),
+            "blind retry leave question leaked {leak:?}: {blind_retry_q:?}"
+        );
+    }
+
+    let run_pending = PendingArenaLeave {
+        command: AppCommand::RunArenaFromConversation {
+            window_id: state.window_id,
+            conversation_id: ConversationId::new(),
+            leaf_id: MessageId::new(),
+            prompt: "Follow up".into(),
+            targets: targets.clone(),
+            use_knowledge: false,
+            may_leave_device: Vec::new(),
+        },
+        columns: vec![0, 1],
+        slots: targets,
+    };
+    let blind_run_q = state.arena_leave_question(&run_pending);
+    assert!(
+        blind_run_q.contains("2 hosted models"),
+        "expected generic hosted count in {blind_run_q:?}"
+    );
+    let run_lower = blind_run_q.to_ascii_lowercase();
+    for leak in [
+        "anthropic",
+        "claude",
+        "openai",
+        "gpt",
+        "google",
+        "gemini",
+        "column ",
+    ] {
+        assert!(
+            !run_lower.contains(leak),
+            "blind run leave question leaked {leak:?}: {blind_run_q:?}"
+        );
+    }
+
+    // After revealing, the real column index, model ID, and provider name are shown again.
+    state.reveal_arena_blind_models();
+    let revealed_q = state.arena_leave_question(&retry_pending);
+    assert!(revealed_q.contains(&format!("column {}", retried_col + 1)));
+    assert!(revealed_q.contains(targets_model_id(retried_col)));
+}
+
+fn targets_model_id(idx: usize) -> &'static str {
+    match idx {
+        0 => "claude-sonnet-4-20250514",
+        1 => "gpt-4.1",
+        _ => "gemini-2.5-pro",
+    }
 }

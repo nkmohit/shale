@@ -282,6 +282,9 @@ pub enum CoreEvent {
     ArenaWinnerPicked {
         session_id: ArenaSessionId,
         column_index: usize,
+        /// Whether model identities were hidden under blind mode when the vote was cast.
+        #[serde(default)]
+        blind: bool,
     },
     /// Every column of an arena session has ended and its result is stored, so the session
     /// can now be reopened or deleted from any window.

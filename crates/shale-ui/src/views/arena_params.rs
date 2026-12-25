@@ -293,6 +293,9 @@ impl ShaleRootView {
         p: ShalePalette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.state.is_arena_blind_hidden() {
+            return None;
+        }
         let idx = self.state.arena_param_editor?;
         let target = targets.get(idx)?;
         let form = self.arena_param_form.as_ref()?;

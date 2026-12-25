@@ -325,10 +325,11 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         AppCommand::PickArenaWinner {
             session_id,
             column_index,
+            blind,
         } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Arena, async move {
-                handle_pick_arena_winner(&s, session_id, column_index).await;
+                handle_pick_arena_winner(&s, session_id, column_index, blind).await;
             });
         }
         AppCommand::ListArenaSessions { window_id, limit } => {

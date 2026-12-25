@@ -449,6 +449,7 @@ pub(super) fn clean_arena_run(run: &mut ArenaSession) -> Result<(), String> {
         return Err(format!("it has {} columns", run.columns.len()));
     }
     run.winner = run.winner.filter(|winner| *winner < run.columns.len());
+    run.winner_blind &= run.winner.is_some();
     redact_arena_run(run);
     let is_possible = |cost: &f64| (0.0..=MAX_COST_USD).contains(cost);
     for column in &mut run.columns {

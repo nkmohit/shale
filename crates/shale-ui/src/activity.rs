@@ -519,7 +519,13 @@ impl ShaleUiState {
                 );
             }
             ActivityEvent::ArenaEnded { failed: true } => {
-                if let Some((title, message)) = self.arena_session.as_ref().map(arena_failure_text)
+                let blind_order = self
+                    .is_arena_blind_hidden()
+                    .then(|| self.arena_display_order());
+                if let Some((title, message)) = self
+                    .arena_session
+                    .as_ref()
+                    .map(|session| arena_failure_text(session, blind_order.as_deref()))
                 {
                     self.push_linked_notice(
                         ARENA_NOTICE_KEY.to_owned(),
@@ -573,22 +579,41 @@ impl ToastMessage {
     }
 }
 
-fn arena_failure_text(session: &ArenaSession) -> (String, String) {
-    let failures: Vec<String> = session
-        .columns
-        .iter()
-        .filter_map(|column| match &column.status {
-            MessageStatus::Error(error) => {
-                let line = error.lines().next().unwrap_or_default().trim();
-                let mut short: String = line.chars().take(MAX_ARENA_ERROR_CHARS).collect();
-                if short.len() < line.len() {
-                    short.push('…');
+fn arena_failure_text(
+    session: &ArenaSession,
+    blind_display_order: Option<&[usize]>,
+) -> (String, String) {
+    let failures: Vec<String> = if let Some(order) = blind_display_order {
+        order
+            .iter()
+            .enumerate()
+            .filter_map(|(display_pos, &col_idx)| {
+                let column = session.columns.get(col_idx)?;
+                matches!(&column.status, MessageStatus::Error(_)).then(|| {
+                    format!(
+                        "{}: Request failed. Reveal models to inspect provider error details.",
+                        crate::state::blind_model_label(display_pos)
+                    )
+                })
+            })
+            .collect()
+    } else {
+        session
+            .columns
+            .iter()
+            .filter_map(|column| match &column.status {
+                MessageStatus::Error(error) => {
+                    let line = error.lines().next().unwrap_or_default().trim();
+                    let mut short: String = line.chars().take(MAX_ARENA_ERROR_CHARS).collect();
+                    if short.len() < line.len() {
+                        short.push('…');
+                    }
+                    Some(format!("{}: {short}", column.model_id))
                 }
-                Some(format!("{}: {short}", column.model_id))
-            }
-            _ => None,
-        })
-        .collect();
+                _ => None,
+            })
+            .collect()
+    };
     let title = format!(
         "Arena: {} of {} models failed",
         failures.len(),
@@ -788,6 +813,91 @@ mod tests {
         state.push_activity_notice(event);
         assert_eq!(state.notifications[0].title, "Arena: 1 of 2 models failed");
         assert_eq!(state.notifications[0].message, "a: HTTP 429");
+    }
+
+    #[test]
+    fn arena_failure_toast_redacts_identities_and_errors_in_blind_mode() {
+        let cols = vec![
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                ModelParams::default(),
+            ),
+        ];
+        let (session, order) = (0..64)
+            .find_map(|_| {
+                let s = ArenaSession::new("Compare blind errors", cols.clone()).unwrap();
+                let ord = crate::state::shuffled_arena_order(s.id, 3);
+                (ord != vec![0, 1, 2]).then_some((s, ord))
+            })
+            .expect("should find a non-identity shuffled session order");
+        let session_id = session.id;
+        let failed_pos = 1;
+        let failed_col = order[failed_pos];
+        let mut state = ShaleUiState::default();
+        state.arena_blind_mode = true;
+        let _ = state.apply_core_event(CoreEvent::ArenaStarted {
+            window_id: state.window_id,
+            session: Box::new(session),
+        });
+        state.mode = AppMode::Chat;
+
+        let mut last_event = None;
+        for col_idx in 0..3 {
+            let status = if col_idx == failed_col {
+                MessageStatus::Error(
+                    "Missing API key for Anthropic (claude-sonnet-4-20250514)".into(),
+                )
+            } else {
+                MessageStatus::Complete
+            };
+            last_event = state
+                .apply_core_event(CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: col_idx,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    pricing: None,
+                    status,
+                    error_kind: None,
+                })
+                .activity;
+        }
+        let event = last_event.expect("run ended");
+        assert_eq!(event, ActivityEvent::ArenaEnded { failed: true });
+        state.push_activity_notice(event);
+
+        assert_eq!(state.notifications[0].title, "Arena: 1 of 3 models failed");
+        let msg = &state.notifications[0].message;
+        assert_eq!(
+            msg,
+            &format!(
+                "{}: Request failed. Reveal models to inspect provider error details.",
+                crate::state::blind_model_label(failed_pos)
+            )
+        );
+        let lower = msg.to_ascii_lowercase();
+        for leak in [
+            "anthropic",
+            "claude",
+            "openai",
+            "gpt",
+            "google",
+            "gemini",
+            "missing api key",
+        ] {
+            assert!(
+                !lower.contains(leak),
+                "blind toast leaked {leak:?} in {msg:?}"
+            );
+        }
     }
 
     #[test]

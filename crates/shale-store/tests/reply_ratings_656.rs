@@ -225,7 +225,7 @@ fn arena_columns_are_rated_apart_from_the_winner() {
     )
     .unwrap();
     store.save_arena_session(&session).unwrap();
-    store.set_arena_winner(session.id, 0).unwrap();
+    store.set_arena_winner(session.id, 0, false).unwrap();
     assert!(summary(&store, CostPeriod::AllTime).is_empty());
 
     let reply = |column_index| RatedReply::ArenaColumn {
