@@ -360,6 +360,10 @@ impl OpenAiProvider {
         body.insert("stream".into(), Value::Bool(true));
         if opts.include_stream_options {
             body.insert("stream_options".into(), json!({ "include_usage": true }));
+            if self.kind == ProviderKind::OpenRouter {
+                // Older OpenRouter deployments required this flag to emit `usage.cost`.
+                body.insert("usage".into(), json!({ "include": true }));
+            }
         }
 
         let origin = self.reasoning_origin.as_str();

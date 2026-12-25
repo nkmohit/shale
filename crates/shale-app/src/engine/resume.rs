@@ -230,24 +230,26 @@ impl TurnProgress {
         let (usage, provider_kind, model_id) =
             (usage?, message.provider_id?, message.model_id.clone()?);
         let generated_images = message.generated_image_count();
-        let cost_usd = if pricing.is_none() && generated_images > 0 {
-            estimate_cost_with_images_at(
-                provider_kind,
-                &model_id,
-                &usage,
-                generated_images,
-                occurred_at,
-            )
-        } else {
-            reply_cost_usd(
-                pricing,
-                provider_kind,
-                &model_id,
-                &usage,
-                requests,
-                occurred_at,
-            )
-        };
+        let cost_usd = usage.billed_cost_usd().or_else(|| {
+            if pricing.is_none() && generated_images > 0 {
+                estimate_cost_with_images_at(
+                    provider_kind,
+                    &model_id,
+                    &usage,
+                    generated_images,
+                    occurred_at,
+                )
+            } else {
+                reply_cost_usd(
+                    pricing,
+                    provider_kind,
+                    &model_id,
+                    &usage,
+                    requests,
+                    occurred_at,
+                )
+            }
+        });
         Some(UsageRecord {
             source: UsageSource::Chat,
             provider_kind,

@@ -78,6 +78,7 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
         reasoning_tokens: 48,
         cached_tokens: 128,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a1.latency = Some(ResponseLatency::from_metrics(142, 3_920, 318));
     let a1_id = tree
@@ -106,6 +107,7 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
         reasoning_tokens: 0,
         cached_tokens: 412,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a2.latency = Some(ResponseLatency::from_metrics(118, 1_510, 112));
     tree.insert_message(a2)
@@ -134,6 +136,7 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
         reasoning_tokens: 0,
         cached_tokens: 256,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a2_alt.latency = Some(ResponseLatency::from_metrics(164, 1_240, 96));
     tree.insert_message(a2_alt)
@@ -169,6 +172,7 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     la1.latency = Some(ResponseLatency::from_metrics(88, 1_120, 82));
     local_tree

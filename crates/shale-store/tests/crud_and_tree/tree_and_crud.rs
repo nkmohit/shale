@@ -123,6 +123,7 @@ fn conversation_tree_roundtrip_branching_and_fork_preservation() {
         reasoning_tokens: 20,
         cached_tokens: 50,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a1.latency = Some(ResponseLatency::from_metrics(180, 980, 80));
     let mut tc = ToolCallRecord::pending(
@@ -330,6 +331,7 @@ fn conversation_listing_pinning_folders_and_message_updates() {
                 reasoning_tokens: 0,
                 cached_tokens: 0,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             }),
         )
         .unwrap();

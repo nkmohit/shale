@@ -296,6 +296,7 @@ fn opus_4_6_to_4_8_claude_5_fable_gemini_3_and_gpt_5_pro_rates() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     for hosted_id in [
         "llama-3.3-70b-versatile",
@@ -351,6 +352,7 @@ fn opus_4_6_to_4_8_claude_5_fable_gemini_3_and_gpt_5_pro_rates() {
         reasoning_tokens: 0,
         cached_tokens: 200_000,
         cache_creation_tokens: 400_000,
+        provider_cost_usd: None,
     };
     let cost = opus48.estimate_cost_usd(&usage);
     assert!((cost - 4.35).abs() < 1e-9, "got {cost}");
@@ -362,6 +364,7 @@ fn opus_4_6_to_4_8_claude_5_fable_gemini_3_and_gpt_5_pro_rates() {
         reasoning_tokens: 0,
         cached_tokens: 80_000,
         cache_creation_tokens: 50_000,
+        provider_cost_usd: None,
     });
     // 80k cached @ $0.50/M ($0.04) + 20k cache-write @ $6.25/M ($0.125) = $0.165.
     assert!((clamped - 0.165).abs() < 1e-9, "got {clamped}");
@@ -374,6 +377,7 @@ fn opus_4_6_to_4_8_claude_5_fable_gemini_3_and_gpt_5_pro_rates() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 500_000,
+        provider_cost_usd: None,
     });
     assert!((fallback_cost - 2.0).abs() < 1e-9, "got {fallback_cost}");
 
@@ -643,4 +647,81 @@ fn gemini_carbon_and_argon_introductory_rates_end_on_december_1() {
         None
     );
     assert_eq!(default_model_pricing_at(cyber, change), Some(regular));
+}
+
+#[test]
+fn provider_billed_cost_takes_precedence_and_validates() {
+    use crate::reply_pricing::{ReplyPricing, reply_cost_usd};
+    use crate::tree::{Message, MessageStatus};
+    use crate::{ConversationId, ProviderKind};
+
+    let base = TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        ..TokenUsage::default()
+    };
+    let legacy_json = serde_json::to_string(&base).unwrap();
+    assert!(!legacy_json.contains("provider_cost_usd"));
+
+    let billed = TokenUsage {
+        provider_cost_usd: Some(0.00042),
+        ..base
+    };
+    let round_trip: TokenUsage =
+        serde_json::from_str(&serde_json::to_string(&billed).unwrap()).unwrap();
+    assert_eq!(round_trip.provider_cost_usd, Some(0.00042));
+
+    let summed = billed
+        + TokenUsage {
+            provider_cost_usd: Some(0.00058),
+            ..base
+        };
+    assert!((summed.billed_cost_usd().unwrap() - 0.001).abs() < 1e-12);
+    assert_eq!((billed + base).billed_cost_usd(), None);
+
+    let rates = ReplyPricing::Rates(ModelPricing::new(10.0, 20.0));
+    let mut msg = Message::assistant(
+        ConversationId::new(),
+        None,
+        ProviderKind::OpenRouter,
+        "anthropic/claude-sonnet-4.5",
+        "hi",
+        MessageStatus::Complete,
+    );
+    msg.pricing = Some(rates);
+    msg.usage = Some(billed);
+    assert_eq!(msg.estimated_cost_usd(), Some(0.00042));
+    assert_eq!(rates.cost_usd(&billed, 1), Some(0.00042));
+    assert_eq!(ReplyPricing::Unknown.cost_usd(&billed, 1), Some(0.00042));
+    assert_eq!(
+        reply_cost_usd(
+            Some(ReplyPricing::Unknown),
+            ProviderKind::OpenRouter,
+            "unknown/model",
+            &billed,
+            1,
+            Utc::now(),
+        ),
+        Some(0.00042)
+    );
+
+    // Zero cost is authoritative.
+    let free = TokenUsage {
+        provider_cost_usd: Some(0.0),
+        ..base
+    };
+    msg.usage = Some(free);
+    assert_eq!(msg.estimated_cost_usd(), Some(0.0));
+
+    // Absent, NaN, negative, and infinite costs fall back to local pricing estimates ($30.00).
+    for invalid in [None, Some(f64::NAN), Some(-0.5), Some(f64::INFINITY)] {
+        let usage = TokenUsage {
+            provider_cost_usd: invalid,
+            ..base
+        };
+        msg.usage = Some(usage);
+        let cost = msg.estimated_cost_usd().unwrap();
+        assert!((cost - 30.0).abs() < 1e-9, "{invalid:?}: {cost}");
+        assert!((rates.cost_usd(&usage, 1).unwrap() - 30.0).abs() < 1e-9);
+    }
 }

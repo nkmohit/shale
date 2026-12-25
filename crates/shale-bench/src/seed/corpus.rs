@@ -390,6 +390,7 @@ fn make_message(
                 reasoning_tokens,
                 cached_tokens,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             }),
             latency: Some(ResponseLatency::from_metrics(
                 ttft_ms,

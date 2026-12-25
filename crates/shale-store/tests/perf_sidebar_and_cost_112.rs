@@ -67,6 +67,7 @@ fn v5_migration_backfills_denormalized_summary_status_and_usage_columns() {
             reasoning_tokens: 100,
             cached_tokens: 200_000,
             cache_creation_tokens: 50_000,
+            provider_cost_usd: None,
         })
         .unwrap();
 
@@ -215,6 +216,7 @@ fn delete_conversation_keeps_its_spend_in_the_cost_summary() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     let u_b = TokenUsage {
         input_tokens: 1_000_000,
@@ -222,6 +224,7 @@ fn delete_conversation_keeps_its_spend_in_the_cost_summary() {
         reasoning_tokens: 50,
         cached_tokens: 100_000,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
 
     let mut m_a = Message::assistant(

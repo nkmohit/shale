@@ -1174,6 +1174,7 @@ impl ArenaColumnCompletion {
                 && usage.cache_creation_tokens == 0
             {
                 usage.input_tokens = input_tokens;
+                usage.provider_cost_usd = None;
             }
             if resolved != self.usage {
                 self.usage = resolved;
@@ -1187,7 +1188,9 @@ impl ArenaColumnCompletion {
                     .map(|l| ResponseLatency::from_generation(l.ttft_ms, l.total_ms, sample));
             }
         }
-        if let Some(pricing) = self.reply_pricing {
+        if let Some(cost) = self.usage.as_ref().and_then(TokenUsage::billed_cost_usd) {
+            self.cost_usd = Some(cost);
+        } else if let Some(pricing) = self.reply_pricing {
             self.cost_usd = self.usage.and_then(|usage| pricing.cost_usd(&usage, 1));
         } else if self.cost_usd.is_none()
             && let Some(usage) = self.usage
@@ -1859,5 +1862,41 @@ mod tests {
         done.cost_usd = Some(0.5);
         done.account_for_partial_output(&column);
         assert_eq!((done.usage, done.cost_usd), (Some(reported), Some(0.5)));
+    }
+
+    #[test]
+    fn account_for_partial_output_preserves_provider_billed_cost_over_reply_pricing() {
+        let column = ArenaColumn::new(
+            ProviderKind::OpenRouter,
+            "anthropic/claude-sonnet-4.5",
+            ModelParams::default(),
+        );
+        for reply_pricing in [
+            Some(ReplyPricing::Rates(ModelPricing::new(100.0, 200.0))),
+            Some(ReplyPricing::Unknown),
+        ] {
+            let mut done = completion(ArenaSessionId::new(), MessageStatus::Complete);
+            done.reply_pricing = reply_pricing;
+            done.usage = Some(TokenUsage {
+                input_tokens: 1_000_000,
+                output_tokens: 1_000_000,
+                provider_cost_usd: Some(0.00042),
+                ..TokenUsage::default()
+            });
+            done.account_for_partial_output(&column);
+            assert_eq!(done.cost_usd, Some(0.00042));
+        }
+
+        // Invalid billed cost falls back cleanly to `reply_pricing` ($300.00).
+        let mut fallback = completion(ArenaSessionId::new(), MessageStatus::Complete);
+        fallback.reply_pricing = Some(ReplyPricing::Rates(ModelPricing::new(100.0, 200.0)));
+        fallback.usage = Some(TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            provider_cost_usd: Some(f64::NAN),
+            ..TokenUsage::default()
+        });
+        fallback.account_for_partial_output(&column);
+        assert!((fallback.cost_usd.unwrap() - 300.0).abs() < 1e-9);
     }
 }

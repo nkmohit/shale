@@ -705,6 +705,7 @@ fn expanded_pricing_table_prefix_ordering_cached_math_and_local_models() {
         reasoning_tokens: 0,
         cached_tokens: 500_000,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     let clamped_cost = opus45.estimate_cost_usd(&clamped_usage);
     // Clamped to 100k cached tokens at $0.50/1M = $0.05.
@@ -729,6 +730,7 @@ fn expanded_pricing_table_prefix_ordering_cached_math_and_local_models() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     // Bare open-weight ids are free on local providers, and unpriced (None) on cloud providers.
     for bare_open_weight in ["llama3.2:3b", "qwen3:8b"] {

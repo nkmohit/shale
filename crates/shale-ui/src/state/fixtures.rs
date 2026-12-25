@@ -116,6 +116,7 @@ pub fn demo_showcase_state() -> ShaleUiState {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a1_alt1.latency = Some(ResponseLatency::from_metrics(290, 2100, 88));
     let _ = tree.insert_message(a1_alt1);
@@ -154,6 +155,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         reasoning_tokens: 190,
         cached_tokens: 1_200,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a1_main.latency = Some(ResponseLatency::from_metrics(142, 7_280, 612));
     let a1_main_id = tree
@@ -176,6 +178,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         reasoning_tokens: 95,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     let _ = tree.insert_message(a1_alt3);
 
@@ -219,6 +222,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         reasoning_tokens: 112,
         cached_tokens: 1_840,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a2.latency = Some(ResponseLatency::from_metrics(138, 4_120, 348));
     let _ = tree.insert_message(a2);
@@ -381,6 +385,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     arena_cols[0].latency = Some(ResponseLatency::from_metrics(184, 3_620, 312));
     arena_cols[0].cost_usd = estimate_cost_for_model(
@@ -397,6 +402,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     arena_cols[1].latency = Some(ResponseLatency::from_metrics(246, 3_110, 288));
     arena_cols[1].cost_usd = estimate_cost_for_model(
@@ -413,6 +419,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         reasoning_tokens: 140,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     arena_cols[2].latency = Some(ResponseLatency::from_metrics(312, 4_290, 355));
     arena_cols[2].cost_usd = estimate_cost_for_model(
@@ -429,6 +436,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     arena_cols[3].latency = Some(ResponseLatency::from_metrics(118, 2_890, 194));
     arena_cols[3].cost_usd = Some(0.0);
@@ -455,6 +463,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 reasoning_tokens: 24_000,
                 cached_tokens: 196_000,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             },
             cost_usd: 2.41,
         },
@@ -469,6 +478,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 reasoning_tokens: 0,
                 cached_tokens: 84_000,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             },
             cost_usd: 1.37,
         },
@@ -483,6 +493,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 reasoning_tokens: 19_200,
                 cached_tokens: 60_000,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             },
             cost_usd: 0.78,
         },
@@ -497,6 +508,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 reasoning_tokens: 14_800,
                 cached_tokens: 18_000,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             },
             cost_usd: 0.26,
         },
@@ -511,6 +523,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 reasoning_tokens: 0,
                 cached_tokens: 0,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             },
             cost_usd: 0.0,
         },
@@ -917,6 +930,7 @@ flowchart LR
         reasoning_tokens: 0,
         cached_tokens: 480,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a1.latency = Some(ResponseLatency::from_metrics(152, 4_180, 410));
     let _ = tree.insert_message(a1);

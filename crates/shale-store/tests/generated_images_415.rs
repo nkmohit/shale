@@ -18,6 +18,7 @@ const USAGE: TokenUsage = TokenUsage {
     reasoning_tokens: 0,
     cached_tokens: 0,
     cache_creation_tokens: 0,
+    provider_cost_usd: None,
 };
 
 fn image() -> Attachment {

@@ -101,6 +101,7 @@ fn builtin_presets_cover_groq_deepseek_together_and_mistral_with_valid_metadata(
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
         for model in &preset.default_models {
             assert_eq!(model.provider_kind, ProviderKind::OpenAiCompatible);

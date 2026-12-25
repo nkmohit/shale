@@ -920,3 +920,160 @@ fn compat_listing_prices_models_on_a_local_server_at_zero() {
         ]
     );
 }
+
+#[test]
+fn decoder_preserves_openrouter_billed_usage_cost() {
+    let parts = decode_events(
+        false,
+        &[
+            r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.00042}}"#,
+            "[DONE]",
+        ],
+    );
+    assert_eq!(
+        parts.iter().find(|p| matches!(p, StreamPart::Usage(_))),
+        Some(&StreamPart::Usage(TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            provider_cost_usd: Some(0.00042),
+            ..TokenUsage::default()
+        }))
+    );
+
+    // Zero cost (e.g. `:free` models) is valid and preserved as `Some(0.0)`.
+    let free_parts = decode_events(
+        false,
+        &[
+            r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":-0.0}}"#,
+            "[DONE]",
+        ],
+    );
+    assert_eq!(
+        free_parts
+            .iter()
+            .find(|p| matches!(p, StreamPart::Usage(_))),
+        Some(&StreamPart::Usage(TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            provider_cost_usd: Some(0.0),
+            ..TokenUsage::default()
+        }))
+    );
+
+    // Absent, null, negative, or non-numeric costs fall back to `None`
+    // without failing the stream.
+    for raw_usage in [
+        r#"{"prompt_tokens":10,"completion_tokens":5}"#,
+        r#"{"prompt_tokens":10,"completion_tokens":5,"cost":null}"#,
+        r#"{"prompt_tokens":10,"completion_tokens":5,"cost":-0.01}"#,
+        r#"{"prompt_tokens":10,"completion_tokens":5,"cost":"0.00042"}"#,
+        r#"{"prompt_tokens":10,"completion_tokens":5,"cost":{}}"#,
+    ] {
+        let usage_chunk = format!(r#"{{"choices":[],"usage":{raw_usage}}}"#);
+        let parts = decode_events(
+            false,
+            &[
+                r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#,
+                &usage_chunk,
+                "[DONE]",
+            ],
+        );
+        assert_eq!(
+            parts.iter().find(|p| matches!(p, StreamPart::Usage(_))),
+            Some(&StreamPart::Usage(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                provider_cost_usd: None,
+                ..TokenUsage::default()
+            })),
+            "{raw_usage}"
+        );
+    }
+
+    // Non-finite and negative in-memory values are also rejected.
+    for invalid in [Some(f64::NAN), Some(f64::INFINITY), Some(-0.01)] {
+        assert_eq!(super::stream::normalize_cost(invalid), None, "{invalid:?}");
+    }
+}
+
+#[test]
+fn wire_usage_parses_openrouter_cost_details_leniently() {
+    let parsed: WireUsage = serde_json::from_value(json!({
+        "prompt_tokens": 194,
+        "completion_tokens": 2,
+        "cost": 0.95,
+        "cost_details": {
+            "upstream_inference_cost": 0.90,
+            "upstream_inference_prompt_cost": 0.40,
+            "upstream_inference_completions_cost": 0.50
+        }
+    }))
+    .unwrap();
+    assert_eq!(parsed.provider_cost_usd(), Some(0.95));
+    let details = parsed.cost_details().expect("cost_details parsed");
+    assert_eq!(details.upstream_inference_cost, Some(0.90));
+    assert_eq!(details.upstream_inference_prompt_cost, Some(0.40));
+    assert_eq!(details.upstream_inference_completions_cost, Some(0.50));
+
+    let with_nulls: WireUsage = serde_json::from_value(json!({
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "cost": 0.00042,
+        "cost_details": {
+            "upstream_inference_cost": null
+        }
+    }))
+    .unwrap();
+    assert_eq!(with_nulls.provider_cost_usd(), Some(0.00042));
+    assert_eq!(
+        with_nulls
+            .cost_details()
+            .and_then(|d| d.upstream_inference_cost),
+        None
+    );
+
+    // Malformed `cost_details` is ignored without failing SSE decoding.
+    let malformed: WireUsage = serde_json::from_value(json!({
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "cost": 0.00042,
+        "cost_details": "unexpected"
+    }))
+    .unwrap();
+    assert_eq!(malformed.provider_cost_usd(), Some(0.00042));
+    assert!(malformed.cost_details().is_none());
+}
+
+#[test]
+fn openrouter_request_body_includes_usage_flag() {
+    let params = ModelParams::default();
+    let request = ChatRequest::new("anthropic/claude-sonnet-4.5", Vec::new(), params);
+
+    let or_provider =
+        OpenAiProvider::new(&ProviderConfig::for_kind(ProviderKind::OpenRouter), None)
+            .expect("build openrouter");
+    let or_body = or_provider
+        .build_request_body(
+            &request,
+            or_provider.initial_options(&request),
+            &ToolImages::default(),
+        )
+        .expect("openrouter body");
+    assert_eq!(or_body["stream_options"]["include_usage"], true);
+    assert_eq!(or_body["usage"]["include"], true);
+
+    let openai_provider =
+        OpenAiProvider::new(&ProviderConfig::for_kind(ProviderKind::OpenAi), None)
+            .expect("build openai");
+    let openai_body = openai_provider
+        .build_request_body(
+            &request,
+            openai_provider.initial_options(&request),
+            &ToolImages::default(),
+        )
+        .expect("openai body");
+    assert_eq!(openai_body["stream_options"]["include_usage"], true);
+    assert!(openai_body.get("usage").is_none());
+}

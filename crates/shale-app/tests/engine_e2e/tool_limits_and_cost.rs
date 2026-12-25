@@ -30,6 +30,7 @@ async fn fork_and_reimport_do_not_inflate_engine_cost_summary() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a1.latency = Some(shale_core::ResponseLatency::from_metrics(110, 1_400, 100));
     let a1_id = tree.insert_message(a1).expect("insert assistant message");
@@ -901,6 +902,7 @@ async fn engine_cost_summary_filters_real_periods_and_preserves_monthly_summary(
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         });
         store.insert_message(&msg).unwrap();
     }
@@ -922,6 +924,7 @@ async fn engine_cost_summary_filters_real_periods_and_preserves_monthly_summary(
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         },
     )
     .expect("gpt-5.4 has pricing");

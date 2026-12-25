@@ -670,6 +670,8 @@ pub(super) fn resolve_partial_usage(
         Some(mut usage) => {
             if usage.output_tokens == 0 && est_output > 0 {
                 usage.output_tokens = est_output;
+                // Output tokens were estimated locally, so any earlier billed cost is incomplete.
+                usage.provider_cost_usd = None;
                 if usage.reasoning_tokens == 0 && est_reasoning > 0 {
                     usage.reasoning_tokens = est_reasoning;
                 }
@@ -682,6 +684,7 @@ pub(super) fn resolve_partial_usage(
             reasoning_tokens: est_reasoning,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         }),
         None => None,
     }

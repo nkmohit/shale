@@ -529,6 +529,7 @@ mod tests {
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         });
         a1_msg.latency = Some(ResponseLatency::from_metrics(150, 2_400, 120));
         let a1 = tree.insert_message(a1_msg).unwrap();
@@ -574,6 +575,7 @@ mod tests {
             reasoning_tokens: 2_000,
             cached_tokens: 50_000,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
         // Uncached input: 50k * $3.00 / 1M = $0.15
         // Cached input:   50k * $0.30 / 1M = $0.015
@@ -590,6 +592,7 @@ mod tests {
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
         let or_cost = or_pricing.estimate_cost_usd(&simple_usage);
         assert!((or_cost - 0.75).abs() < 1e-9, "got {or_cost}");
@@ -766,6 +769,7 @@ mod tests {
                     reasoning_tokens: 0,
                     cached_tokens: 0,
                     cache_creation_tokens: 0,
+                    provider_cost_usd: None,
                 },
                 cost_usd: 0.006,
             },
@@ -780,6 +784,7 @@ mod tests {
                     reasoning_tokens: 400,
                     cached_tokens: 500,
                     cache_creation_tokens: 0,
+                    provider_cost_usd: None,
                 },
                 cost_usd: 0.10,
             },
@@ -851,6 +856,7 @@ mod tests {
                 reasoning_tokens: 0,
                 cached_tokens: 0,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             });
             let id = tree.insert_message(msg).unwrap();
             if i == 500 {
@@ -911,6 +917,7 @@ mod tests {
             reasoning_tokens: 0,
             cached_tokens: 20_000,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
         let mut a1 = Message::assistant(
             conv_id,
@@ -936,6 +943,7 @@ mod tests {
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
         let mut a2 = Message::assistant(
             conv_id,
@@ -961,6 +969,7 @@ mod tests {
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
         let mut a3 = Message::assistant(
             conv_id,
@@ -984,6 +993,7 @@ mod tests {
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
         let mut a4 = Message::assistant(
             conv_id,
@@ -1004,6 +1014,7 @@ mod tests {
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
         let mut opus_sibling = Message::assistant(
             conv_id,

@@ -406,6 +406,7 @@ async fn cost_summary_coalesces_requests_and_drains_cleanly() {
         cached_tokens: 0,
         cache_creation_tokens: 0,
         reasoning_tokens: 0,
+        provider_cost_usd: None,
     });
     tree.insert_message(asst).expect("insert assistant");
     store.save_tree(&tree).expect("save tree");

@@ -849,6 +849,7 @@ fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tp
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
         let partial_latency = ResponseLatency::from_metrics(136, 3_200, 224);
         view.update(cx, |v, cx| {
