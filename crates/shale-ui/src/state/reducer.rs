@@ -1150,6 +1150,17 @@ impl ShaleUiState {
                             .get_or_insert_with(String::new)
                             .push_str(&delta);
                     }
+                } else if let Some(entry) = self
+                    .quick_ask
+                    .find_stopped_history_entry_mut(window_id, request_id)
+                {
+                    entry.response.push_str(&text_delta);
+                    if let Some(delta) = reasoning_delta.filter(|d| !d.is_empty()) {
+                        entry
+                            .reasoning
+                            .get_or_insert_with(String::new)
+                            .push_str(&delta);
+                    }
                 }
             }
             CoreEvent::QuickAskTextWasReasoning {
@@ -1164,6 +1175,11 @@ impl ShaleUiState {
                         &mut self.quick_ask.reasoning,
                         0,
                     );
+                } else if let Some(entry) = self
+                    .quick_ask
+                    .find_stopped_history_entry_mut(window_id, request_id)
+                {
+                    move_text_to_reasoning(&mut entry.response, &mut entry.reasoning, 0);
                 }
             }
             CoreEvent::QuickAskCompleted {
@@ -1192,6 +1208,24 @@ impl ShaleUiState {
                     if let MessageStatus::Error(err) = status {
                         self.quick_ask.error = Some(err);
                     }
+                } else if let Some(entry) = self
+                    .quick_ask
+                    .find_stopped_history_entry_mut(window_id, request_id)
+                {
+                    entry.stopped_request = None;
+                    if usage.is_some() {
+                        entry.usage = usage;
+                    }
+                    if latency.is_some() {
+                        entry.latency = latency;
+                    }
+                    if pricing.is_some() {
+                        entry.pricing = pricing;
+                    }
+                    if let MessageStatus::Error(err) = &status {
+                        entry.error = Some(err.clone());
+                    }
+                    entry.response_status = Some(status);
                 }
             }
             CoreEvent::QuickAskError {
@@ -1205,6 +1239,11 @@ impl ShaleUiState {
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
                     self.announce_error(format!("Quick Ask error: {error}"));
                     self.quick_ask.error = Some(error);
+                } else if let Some(entry) = self
+                    .quick_ask
+                    .find_stopped_history_entry_mut(window_id, request_id)
+                {
+                    entry.stopped_request = None;
                 }
             }
             CoreEvent::QuickAskTriggered => {

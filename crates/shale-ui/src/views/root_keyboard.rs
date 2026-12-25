@@ -103,16 +103,17 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Takes over new Quick Ask input text. An answer to another question is cleared, unless it
-    /// is still arriving or still has to be saved.
+    /// Takes over new Quick Ask input text. An answer to another question is archived to history
+    /// and cleared, unless it is still arriving or still has to be saved.
     pub(super) fn apply_quick_ask_edit(&mut self, live: String) {
         let needs_answer = self.state.quick_ask.is_streaming
             || self.standalone_save.is_some()
             || self.standalone_save_failed;
+        let window_id = self.state.window_id;
         let quick_ask = &mut self.state.quick_ask;
         quick_ask.prompt = live;
         if !needs_answer && !quick_ask.was_asked(&quick_ask.prompt) {
-            quick_ask.clear_answer();
+            quick_ask.archive_and_clear_answer(window_id);
         }
     }
 
@@ -445,13 +446,51 @@ impl ShaleRootView {
         // The standalone window always shows the card, even after "Open in Arena" clears
         // `quick_ask_open`.
         if self.state.quick_ask_open || self.state.standalone_quick_ask {
+            let input_focused = self
+                .quick_ask_input
+                .as_ref()
+                .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
             match key {
-                "enter"
-                    if self
-                        .quick_ask_input
-                        .as_ref()
-                        .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window)) =>
+                "up" if self.state.quick_ask.history_open => {
+                    self.state.quick_ask.history_selected =
+                        self.state.quick_ask.history_selected.saturating_sub(1);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "down" if self.state.quick_ask.history_open => {
+                    if let Some(last) = self.state.quick_ask.history.len().checked_sub(1) {
+                        self.state.quick_ask.history_selected =
+                            (self.state.quick_ask.history_selected + 1).min(last);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "enter" if self.state.quick_ask.history_open => {
+                    if let Some(entry_id) = self
+                        .state
+                        .quick_ask
+                        .history
+                        .get(self.state.quick_ask.history_selected)
+                        .map(|entry| entry.id)
+                    {
+                        self.recall_quick_ask_history(entry_id, window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                "up" if input_focused
+                    && !self.state.quick_ask.model_picker_open
+                    && self.state.quick_ask.question_on_screen().is_none()
+                    && let Some(front) = self.state.quick_ask.history.front()
+                    && self.quick_ask_input.as_ref().is_some_and(|input| {
+                        let val = input.read(cx).value();
+                        val.trim().is_empty() || val.as_ref() == front.prompt.as_str()
+                    }) =>
                 {
+                    let entry_id = front.id;
+                    self.recall_quick_ask_history(entry_id, window, cx);
+                    cx.stop_propagation();
+                }
+                "enter" if input_focused => {
                     self.submit_quick_ask(window, cx);
                     cx.stop_propagation();
                 }

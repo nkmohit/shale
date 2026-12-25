@@ -2929,3 +2929,546 @@ fn quick_ask_reasoning_collapses_by_default_when_answer_arrives_and_standalone_s
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn quick_ask_esc_dismiss_and_undo_restore_reasoning_provider_and_metadata(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.clear_answer();
+
+    let mut compat_b = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    compat_b.display_name = "Compat B".into();
+    compat_b.base_url = "http://127.0.0.1:10/v1".into();
+    compat_b.enabled = true;
+    let compat_b_id = compat_b.id;
+    state.providers.push(compat_b);
+    state.models_by_provider_id.insert(
+        compat_b_id,
+        vec![shale_core::ModelInfo {
+            id: "reasoner-b".into(),
+            display_name: "Reasoner B".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            context_window: 64_000,
+            max_output_tokens: 8_192,
+            supports_vision: Some(false),
+            supports_tools: false,
+            supports_reasoning: true,
+            supports_image_output: false,
+            pricing: None,
+        }],
+    );
+    state.select_quick_ask_model(
+        Some(compat_b_id),
+        ProviderKind::OpenAiCompatible,
+        "reasoner-b",
+    );
+
+    let usage = shale_core::TokenUsage {
+        input_tokens: 18,
+        output_tokens: 44,
+        cached_tokens: 0,
+        reasoning_tokens: 21,
+        ..shale_core::TokenUsage::default()
+    };
+    let latency = shale_core::ResponseLatency::from_metrics(48, 360, 72);
+    let pricing = shale_core::ReplyPricing::Rates(shale_core::ModelPricing {
+        input_per_million_usd: 2.0,
+        output_per_million_usd: 8.0,
+        cached_input_per_million_usd: None,
+        cache_write_input_per_million_usd: None,
+        long_context: None,
+    });
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-quick-ask", cx);
+        set_quick_ask_input(&view, "Why use WAL mode?", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        let (window_id, request_id) = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::RunQuickAsk {
+                    window_id,
+                    request_id,
+                    ..
+                } => Some((*window_id, *request_id)),
+                _ => None,
+            })
+            .expect("RunQuickAsk emitted");
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id,
+                    text_delta: "Readers keep a consistent snapshot.".into(),
+                    reasoning_delta: Some("Check MVCC snapshot isolation.".into()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    window_id,
+                    request_id,
+                    usage: Some(usage),
+                    latency: Some(latency),
+                    pricing: Some(pricing),
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Dismiss via Esc archives the exchange instead of losing it.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask_open);
+        assert!(view.read(cx).state().quick_ask.response.is_empty());
+        assert_eq!(view.read(cx).state().quick_ask.history.len(), 1);
+
+        // Reopen starts clean (no stale answer) while surfacing Undo & Recent affordances.
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask.response.is_empty());
+        assert_eq!(view.read(cx).state().quick_ask.answered_prompt, None);
+        assert!(window.try_find("quick-ask-undo-banner").is_some());
+        assert!(window.try_find("quick-ask-history-toggle").is_some());
+
+        // Clicking Undo restores prompt, answer, reasoning, provider_id, usage, latency, and pricing.
+        window.click("quick-ask-undo", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-undo-banner").is_none());
+        assert!(window.try_find("quick-ask-reasoning-toggle").is_some());
+        assert_eq!(
+            view.read(cx).quick_ask_input().read(cx).value().as_ref(),
+            "Why use WAL mode?"
+        );
+        let qa = &view.read(cx).state().quick_ask;
+        assert!(qa.history.is_empty());
+        assert_eq!(qa.response, "Readers keep a consistent snapshot.");
+        assert_eq!(
+            qa.visible_reasoning(),
+            Some("Check MVCC snapshot isolation.")
+        );
+        assert_eq!(qa.provider_id, Some(compat_b_id));
+        assert_eq!(qa.usage, Some(usage));
+        assert_eq!(qa.latency, Some(latency));
+        assert_eq!(qa.pricing, Some(pricing));
+
+        // Promoting the recalled answer preserves every metadata field.
+        commands.lock().unwrap().clear();
+        window.click("quick-ask-promote", cx);
+        let cmds = commands.lock().unwrap();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::PromoteQuickAsk {
+                prompt,
+                response,
+                reasoning,
+                provider_id,
+                usage: u,
+                latency: l,
+                pricing: p,
+                ..
+            } if prompt == "Why use WAL mode?"
+                && response == "Readers keep a consistent snapshot."
+                && reasoning.as_deref() == Some("Check MVCC snapshot isolation.")
+                && *provider_id == Some(compat_b_id)
+                && *u == Some(usage)
+                && *l == Some(latency)
+                && *p == Some(pricing)
+        )));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_backdrop_close_mode_switch_and_new_prompt_archive_and_keyboard_navigate(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.clear_answer();
+    let window_id = state.window_id;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-quick-ask", cx);
+
+        // 1. Complete Q1, then submit Q2 -> Q1 is archived cleanly.
+        set_quick_ask_input(&view, "First question", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id: 1,
+                    text_delta: "First answer".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    window_id,
+                    request_id: 1,
+                    usage: None,
+                    latency: None,
+                    pricing: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        set_quick_ask_input(&view, "Second question", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().quick_ask.history.len(), 1);
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].prompt,
+            "First question"
+        );
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id: 2,
+                    text_delta: "Partial second".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 2. Dismiss Q2 mid-stream via backdrop click -> Q2 is archived as Cancelled with partial text.
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    vcx.simulate_mouse_down(
+        point(px(10.), px(10.)),
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    vcx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(!view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().quick_ask.history.len(), 2);
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].prompt,
+            "Second question"
+        );
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].response,
+            "Partial second"
+        );
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].response_status,
+            Some(MessageStatus::Cancelled)
+        );
+
+        // 3. Reopen, start Q3, complete, then switch workspace mode -> close_quick_ask_state archives Q3.
+        window.click("titlebar-quick-ask", cx);
+        set_quick_ask_input(&view, "Third question", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id: 3,
+                    text_delta: "Third answer".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    window_id,
+                    request_id: 3,
+                    usage: None,
+                    latency: None,
+                    pricing: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+            v.set_mode(AppMode::Arena, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().quick_ask.history.len(), 3);
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].prompt,
+            "Third question"
+        );
+
+        // 4. Reopen, open Recent history drawer, test Esc closes drawer before card, then keyboard recall Q2.
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        window.click("quick-ask-history-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-history-panel").is_some());
+        assert!(window.try_find("quick-ask-history-item-0").is_some());
+        assert!(window.try_find("quick-ask-history-item-1").is_some());
+        assert!(window.try_find("quick-ask-history-item-2").is_some());
+
+        // Esc closes only the history panel, keeping Quick Ask open.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert!(window.try_find("quick-ask-history-panel").is_none());
+
+        // Reopen drawer, press Down -> highlights index 1 (Q2), Enter recalls Q2.
+        window.click("quick-ask-history-toggle", cx);
+        window.render_frame(cx);
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| s.focus(window, cx));
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().quick_ask.history_selected, 1);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-history-panel").is_none());
+        assert_eq!(
+            view.read(cx).state().quick_ask.answered_prompt.as_deref(),
+            Some("Second question")
+        );
+        assert_eq!(view.read(cx).state().quick_ask.response, "Partial second");
+        assert_eq!(view.read(cx).state().quick_ask.history.len(), 2);
+
+        // Dismiss Q2 with Esc, reopen with empty input, and press Up to undo.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.click("titlebar-quick-ask", cx);
+        qa_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().quick_ask.answered_prompt.as_deref(),
+            Some("Second question")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_history_direct_promote_remove_clear_and_compact_layout(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let custom_pid = shale_core::ProviderId::new();
+    let usage = shale_core::TokenUsage {
+        input_tokens: 9,
+        output_tokens: 21,
+        cached_tokens: 0,
+        reasoning_tokens: 5,
+        ..shale_core::TokenUsage::default()
+    };
+    let latency = shale_core::ResponseLatency::from_metrics(25, 190, 55);
+    let pricing = shale_core::ReplyPricing::Rates(shale_core::ModelPricing {
+        input_per_million_usd: 1.2,
+        output_per_million_usd: 4.8,
+        cached_input_per_million_usd: None,
+        cache_write_input_per_million_usd: None,
+        long_context: None,
+    });
+    let window_id = state.window_id;
+    state.quick_ask.prompt.clear();
+    state.quick_ask.clear_answer();
+    for (prompt, response, reasoning) in [
+        ("Older prompt", "Older answer", Some("Older reasoning")),
+        ("Newer prompt", "Newer answer", None),
+    ] {
+        state.quick_ask.answered_prompt = Some(prompt.into());
+        state.quick_ask.response = response.into();
+        state.quick_ask.reasoning = reasoning.map(str::to_owned);
+        state.quick_ask.provider_id = Some(custom_pid);
+        state.quick_ask.provider = ProviderKind::OpenAi;
+        state.quick_ask.model_id = "gpt-4.1".into();
+        state.quick_ask.usage = Some(usage);
+        state.quick_ask.latency = Some(latency);
+        state.quick_ask.pricing = Some(pricing);
+        state.quick_ask.response_status = Some(MessageStatus::Complete);
+        assert!(
+            state
+                .quick_ask
+                .archive_and_clear_answer(window_id)
+                .is_some()
+        );
+    }
+
+    let (handle, view, commands) = mount_standalone_quick_ask(cx, 520.0, 320.0, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-undo-banner").is_some());
+        let footer = window.find("quick-ask-footer").bounds();
+        let footer_bottom: f32 = footer.bottom().into();
+        assert!(footer_bottom <= 320.5, "undo banner must not clip footer");
+
+        // Open history drawer at minimum standalone size (520x320) and ensure footer stays visible.
+        window.click("quick-ask-history-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-history-panel").is_some());
+        let footer = window.find("quick-ask-footer").bounds();
+        let footer_bottom: f32 = footer.bottom().into();
+        assert!(
+            footer_bottom <= 320.5,
+            "history drawer must not clip footer"
+        );
+
+        // Remove newest entry (#0) leaves only "Older prompt".
+        window.click("quick-ask-history-remove-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().quick_ask.history.len(), 1);
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].prompt,
+            "Older prompt"
+        );
+
+        // Directly promote the remaining history entry without losing reasoning/provider/pricing.
+        commands.lock().unwrap().clear();
+        window.click("quick-ask-history-promote-0", cx);
+        let cmds = commands.lock().unwrap();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::PromoteQuickAsk {
+                prompt,
+                response,
+                reasoning,
+                provider_id,
+                usage: u,
+                latency: l,
+                pricing: p,
+                ..
+            } if prompt == "Older prompt"
+                && response == "Older answer"
+                && reasoning.as_deref() == Some("Older reasoning")
+                && *provider_id == Some(custom_pid)
+                && *u == Some(usage)
+                && *l == Some(latency)
+                && *p == Some(pricing)
+        )));
+    })
+    .unwrap();
+
+    // Clear history button empties drawer and closes it.
+    let mut clear_state = demo_showcase_state();
+    clear_state.quick_ask.answered_prompt = Some("One item".into());
+    clear_state.quick_ask.response = "One answer".into();
+    clear_state.quick_ask.response_status = Some(MessageStatus::Complete);
+    clear_state
+        .quick_ask
+        .archive_and_clear_answer(clear_state.window_id);
+    clear_state.quick_ask_open = true;
+    let (h2, v2, _) = mount_window(cx, clear_state);
+    cx.update_window(h2.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("quick-ask-history-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-history-panel").is_some());
+        window.click("quick-ask-history-clear", cx);
+        window.render_frame(cx);
+        assert!(v2.read(cx).state().quick_ask.history.is_empty());
+        assert!(window.try_find("quick-ask-history-panel").is_none());
+        assert!(window.try_find("quick-ask-history-toggle").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_prompt_edit_and_arena_handoff_archive_previous_exchange(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.clear_answer();
+    let window_id = state.window_id;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-quick-ask", cx);
+        set_quick_ask_input(&view, "Original Q", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id: 1,
+                    text_delta: "Original A".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    window_id,
+                    request_id: 1,
+                    usage: None,
+                    latency: None,
+                    pricing: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Multiple keystrokes editing away archive Original Q/A only once.
+        set_quick_ask_input(&view, "O", window, cx);
+        window.render_frame(cx);
+        set_quick_ask_input(&view, "Or", window, cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().quick_ask.history.len(), 1);
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].prompt,
+            "Original Q"
+        );
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].response,
+            "Original A"
+        );
+
+        // Recall Original Q/A and hand off to Arena -> Original Q/A is re-archived cleanly.
+        window.click("quick-ask-undo", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask.history.is_empty());
+        assert_eq!(view.read(cx).state().quick_ask.response, "Original A");
+
+        window.click("quick-ask-arena", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
+        assert_eq!(view.read(cx).state().quick_ask.history.len(), 1);
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].prompt,
+            "Original Q"
+        );
+        assert_eq!(
+            view.read(cx).state().quick_ask.history[0].response,
+            "Original A"
+        );
+    })
+    .unwrap();
+}

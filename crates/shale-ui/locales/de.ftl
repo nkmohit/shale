@@ -208,3 +208,16 @@ appearance-motion = Bewegung reduzieren
 appearance-motion-desc = Schaltet Texteinblendung, Sparkline-Animation und federnde Bereiche ab.
 appearance-focus = Fokusrahmen immer anzeigen
 appearance-focus-desc = Zeichnet klare, kontrastreiche 2px-Rahmen um per Tastatur bedienbare Elemente.
+
+## Schnellfrage-Verlauf
+
+quick-ask-recent = Zuletzt
+quick-ask-recent-label = Letzte Schnellfragen
+quick-ask-undo = Rückgängig
+quick-ask-dismissed = Geschlossen: { $prompt }
+quick-ask-clear-history = Leeren
+quick-ask-remove-entry = Aus Verlauf entfernen
+quick-ask-promote-entry = Im vollständigen Chat öffnen
+quick-ask-status-stopped = Gestoppt
+quick-ask-status-error = Fehler
+quick-ask-status-ended-early = Vorzeitig beendet

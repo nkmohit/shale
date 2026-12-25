@@ -48,7 +48,9 @@ impl ShaleRootView {
         self.state.standalone_quick_ask
             && !quick_ask.is_streaming
             && quick_ask.response.is_empty()
+            && quick_ask.visible_reasoning().is_none()
             && quick_ask.error.is_none()
+            && quick_ask.history.is_empty()
             && quick_ask.pending_over_budget_confirm.is_none()
             && self
                 .quick_ask_input

@@ -399,3 +399,315 @@ fn quick_ask_collects_reasoning_deltas_and_moves_provisional_text_to_reasoning()
         Some("DeepSeek question")
     );
 }
+
+#[test]
+fn quick_ask_history_preserves_full_metadata_and_skips_empty_or_unasked() {
+    let mut state = ShaleUiState::loaded();
+    let window_id = state.window_id;
+    let custom_pid = shale_core::ProviderId::new();
+    let preset_id = shale_core::PresetId::new();
+    let params = shale_core::ModelParams {
+        temperature: Some(0.35),
+        max_tokens: Some(512),
+        ..shale_core::ModelParams::default()
+    };
+    let source = crate::selection::AnswerSource {
+        preset_id: Some(preset_id),
+        model: shale_core::ModelBinding {
+            provider_id: Some(custom_pid),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "reasoner-x".into(),
+            endpoint: None,
+            chosen_by_user: true,
+            scanned_url: None,
+        },
+        params,
+    };
+    let usage = shale_core::TokenUsage {
+        input_tokens: 40,
+        output_tokens: 80,
+        cached_tokens: 5,
+        reasoning_tokens: 24,
+        ..shale_core::TokenUsage::default()
+    };
+    let latency = shale_core::ResponseLatency::from_metrics(55, 420, 90);
+    let pricing = shale_core::ReplyPricing::Rates(shale_core::ModelPricing {
+        input_per_million_usd: 1.5,
+        output_per_million_usd: 6.0,
+        cached_input_per_million_usd: None,
+        cache_write_input_per_million_usd: None,
+        long_context: None,
+    });
+
+    // Unasked or whitespace-only prompts are never archived.
+    state.quick_ask.prompt = "Draft not sent".into();
+    assert_eq!(state.quick_ask.archive_and_clear_answer(window_id), None);
+    state.quick_ask.answered_prompt = Some("   ".into());
+    state.quick_ask.response = "ignore".into();
+    assert_eq!(state.quick_ask.archive_and_clear_answer(window_id), None);
+    assert!(state.quick_ask.history.is_empty());
+
+    // Populate a rich completed exchange and archive it.
+    state.quick_ask.prompt = "Explain WAL checkpoints".into();
+    state.quick_ask.answered_prompt = Some("Explain WAL checkpoints".into());
+    state.quick_ask.answered_by = Some(Box::new(source.clone()));
+    state.quick_ask.provider_id = Some(custom_pid);
+    state.quick_ask.provider = ProviderKind::OpenAiCompatible;
+    state.quick_ask.model_id = "reasoner-x".into();
+    state.quick_ask.custom_model_selected = true;
+    state.quick_ask.response = "Checkpoints copy frames back to the main DB.\nSecond line.".into();
+    state.quick_ask.reasoning = Some("Compare passive and truncate modes.".into());
+    state.quick_ask.reasoning_expanded = Some(true);
+    state.quick_ask.usage = Some(usage);
+    state.quick_ask.latency = Some(latency);
+    state.quick_ask.pricing = Some(pricing);
+    state.quick_ask.response_status = Some(shale_core::MessageStatus::Complete);
+
+    let archived_id = state
+        .quick_ask
+        .archive_and_clear_answer(window_id)
+        .expect("completed exchange should archive");
+    // Double archive is a no-op and clear_answer preserves history.
+    assert_eq!(state.quick_ask.archive_and_clear_answer(window_id), None);
+    state.quick_ask.clear_answer();
+    assert_eq!(state.quick_ask.history.len(), 1);
+
+    let entry = &state.quick_ask.history[0];
+    assert_eq!(entry.id, archived_id);
+    assert_eq!(entry.prompt, "Explain WAL checkpoints");
+    assert_eq!(
+        entry.response,
+        "Checkpoints copy frames back to the main DB.\nSecond line."
+    );
+    assert_eq!(
+        entry.reasoning.as_deref(),
+        Some("Compare passive and truncate modes.")
+    );
+    assert_eq!(entry.reasoning_expanded, Some(true));
+    assert_eq!(entry.answered_by.as_deref(), Some(&source));
+    assert_eq!(entry.provider_id, Some(custom_pid));
+    assert_eq!(entry.provider, ProviderKind::OpenAiCompatible);
+    assert_eq!(entry.model_id, "reasoner-x");
+    assert!(entry.custom_model_selected);
+    assert_eq!(entry.usage, Some(usage));
+    assert_eq!(entry.latency, Some(latency));
+    assert_eq!(entry.pricing, Some(pricing));
+    assert_eq!(
+        entry.response_status,
+        Some(shale_core::MessageStatus::Complete)
+    );
+    assert!(entry.has_promotable_answer());
+    assert_eq!(
+        entry.preview_text().as_deref(),
+        Some("Checkpoints copy frames back to the main DB.")
+    );
+
+    // Undo restores all metadata cleanly and removes the entry from history.
+    let restored = state
+        .quick_ask
+        .undo_last_dismiss(window_id)
+        .expect("undo restores archived entry");
+    assert_eq!(restored.id, archived_id);
+    assert!(state.quick_ask.history.is_empty());
+    assert_eq!(state.quick_ask.answered_by.as_deref(), Some(&source));
+    assert_eq!(state.quick_ask.usage, Some(usage));
+    assert_eq!(state.quick_ask.latency, Some(latency));
+    assert_eq!(state.quick_ask.pricing, Some(pricing));
+    assert_eq!(state.quick_ask.reasoning_expanded, Some(true));
+}
+
+#[test]
+fn quick_ask_history_is_bounded_and_restore_swaps_without_evicting() {
+    let mut state = ShaleUiState::default();
+    let window_id = state.window_id;
+    let total = super::super::MAX_QUICK_ASK_HISTORY + 5;
+    for i in 0..total {
+        state.quick_ask.answered_prompt = Some(format!("Question {i}"));
+        state.quick_ask.response = format!("Answer {i}");
+        state.quick_ask.response_status = Some(shale_core::MessageStatus::Complete);
+        assert!(
+            state
+                .quick_ask
+                .archive_and_clear_answer(window_id)
+                .is_some()
+        );
+    }
+    assert_eq!(
+        state.quick_ask.history.len(),
+        super::super::MAX_QUICK_ASK_HISTORY
+    );
+    assert_eq!(
+        state.quick_ask.history.front().map(|e| e.prompt.as_str()),
+        Some("Question 24")
+    );
+    assert_eq!(
+        state.quick_ask.history.back().map(|e| e.prompt.as_str()),
+        Some("Question 5")
+    );
+
+    // Restoring the oldest entry while a new exchange is active swaps without dropping any entry.
+    state.quick_ask.answered_prompt = Some("Active question".into());
+    state.quick_ask.response = "Active answer".into();
+    state.quick_ask.response_status = Some(shale_core::MessageStatus::Complete);
+    let oldest_id = state
+        .quick_ask
+        .history
+        .back()
+        .expect("history populated")
+        .id;
+    let restored = state
+        .quick_ask
+        .restore_history_entry(window_id, oldest_id, false, None)
+        .expect("oldest entry restored");
+    assert_eq!(restored.prompt, "Question 5");
+    assert_eq!(
+        state.quick_ask.answered_prompt.as_deref(),
+        Some("Question 5")
+    );
+    assert_eq!(
+        state.quick_ask.history.len(),
+        super::super::MAX_QUICK_ASK_HISTORY
+    );
+    assert_eq!(
+        state.quick_ask.history.front().map(|e| e.prompt.as_str()),
+        Some("Active question")
+    );
+    assert_eq!(
+        state.quick_ask.history.back().map(|e| e.prompt.as_str()),
+        Some("Question 6")
+    );
+
+    // Removing entries clamps history_selected and closing clears cleanly.
+    state.quick_ask.history_open = true;
+    state.quick_ask.history_selected = state.quick_ask.history.len() - 1;
+    let last_id = state.quick_ask.history.back().expect("non-empty").id;
+    assert!(state.quick_ask.remove_history_entry(last_id));
+    assert_eq!(
+        state.quick_ask.history_selected,
+        state.quick_ask.history.len() - 1
+    );
+    state.quick_ask.clear_history();
+    assert!(state.quick_ask.history.is_empty());
+    assert!(!state.quick_ask.history_open);
+    assert_eq!(state.quick_ask.history_selected, 0);
+}
+
+#[test]
+fn quick_ask_history_receives_late_deltas_and_completion_metadata_after_stop() {
+    let mut state = ShaleUiState::default();
+    let window_id = state.window_id;
+    let other_window = shale_core::WindowId::new();
+
+    state.quick_ask.answered_prompt = Some("Mid-stream dismiss".into());
+    state.quick_ask.active_request_id = Some(7);
+    state.quick_ask.is_streaming = true;
+    state.quick_ask.response = "\nInitial thought".into();
+    let entry_id = state
+        .quick_ask
+        .archive_and_clear_answer_with(window_id, true, Some(7))
+        .expect("mid-stream exchange archived");
+    assert_eq!(
+        state.quick_ask.history[0].response_status,
+        Some(shale_core::MessageStatus::Cancelled)
+    );
+    assert!(state.quick_ask.history[0].was_streaming);
+
+    // Wrong window and wrong request must not touch the entry.
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id: other_window,
+        request_id: 7,
+        text_delta: "WRONG".into(),
+        reasoning_delta: Some("WRONG".into()),
+    });
+    let _ = state.apply_core_event(CoreEvent::QuickAskTextWasReasoning {
+        window_id,
+        request_id: 8,
+    });
+    assert_eq!(state.quick_ask.history[0].response, "\nInitial thought");
+
+    // Matching TextWasReasoning and late deltas attach cleanly.
+    let _ = state.apply_core_event(CoreEvent::QuickAskTextWasReasoning {
+        window_id,
+        request_id: 7,
+    });
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id,
+        request_id: 7,
+        text_delta: "Final partial".into(),
+        reasoning_delta: Some(" + tail".into()),
+    });
+    let entry = &state.quick_ask.history[0];
+    assert_eq!(entry.id, entry_id);
+    assert_eq!(entry.response, "Final partial");
+    assert_eq!(entry.reasoning.as_deref(), Some("Initial thought + tail"));
+
+    // Late completion attaches usage/latency/pricing/status and stops tracking further events.
+    let usage = shale_core::TokenUsage {
+        input_tokens: 12,
+        output_tokens: 19,
+        cached_tokens: 0,
+        reasoning_tokens: 7,
+        ..shale_core::TokenUsage::default()
+    };
+    let latency = shale_core::ResponseLatency::from_metrics(30, 210, 44);
+    let pricing = shale_core::ReplyPricing::Rates(shale_core::ModelPricing {
+        input_per_million_usd: 1.0,
+        output_per_million_usd: 2.0,
+        cached_input_per_million_usd: None,
+        cache_write_input_per_million_usd: None,
+        long_context: None,
+    });
+    let _ = state.apply_core_event(CoreEvent::QuickAskCompleted {
+        window_id,
+        request_id: 7,
+        usage: Some(usage),
+        latency: Some(latency),
+        pricing: Some(pricing),
+        status: shale_core::MessageStatus::Complete,
+    });
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id,
+        request_id: 7,
+        text_delta: " IGNORED AFTER DONE".into(),
+        reasoning_delta: None,
+    });
+    let entry = &state.quick_ask.history[0];
+    assert_eq!(entry.stopped_request, None);
+    assert_eq!(entry.usage, Some(usage));
+    assert_eq!(entry.latency, Some(latency));
+    assert_eq!(entry.pricing, Some(pricing));
+    assert_eq!(entry.response, "Final partial");
+    assert!(entry.has_promotable_answer());
+}
+
+#[test]
+fn quick_ask_sync_model_keeps_visible_recalled_answer_model() {
+    let mut state = ShaleUiState::loaded();
+    let window_id = state.window_id;
+    state.active_provider = ProviderKind::Anthropic;
+    state.active_model_id = "claude-sonnet-4-20250514".into();
+    state.quick_ask.provider = ProviderKind::OpenAi;
+    state.quick_ask.model_id = "gpt-4.1".into();
+    state.quick_ask.custom_model_selected = false;
+    state.quick_ask.answered_prompt = Some("Recalled question".into());
+    state.quick_ask.response = "Recalled answer".into();
+    state.quick_ask.response_status = Some(shale_core::MessageStatus::Complete);
+    assert!(
+        state
+            .quick_ask
+            .archive_and_clear_answer(window_id)
+            .is_some()
+    );
+    assert!(state.quick_ask.undo_last_dismiss(window_id).is_some());
+    assert!(state.quick_ask.showing_recalled_answer);
+
+    state.sync_quick_ask_model();
+    assert_eq!(state.quick_ask.provider, ProviderKind::OpenAi);
+    assert_eq!(state.quick_ask.model_id, "gpt-4.1");
+
+    state.quick_ask.clear_answer();
+    assert!(!state.quick_ask.showing_recalled_answer);
+    state.sync_quick_ask_model();
+    assert_eq!(state.quick_ask.provider, ProviderKind::Anthropic);
+    assert_eq!(state.quick_ask.model_id, "claude-sonnet-4-20250514");
+}

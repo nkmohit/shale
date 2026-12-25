@@ -204,3 +204,16 @@ appearance-motion = 動きを減らす
 appearance-motion-desc = ストリーミング文字のフェード、スパークライン、パネルのばねアニメーションを無効にします。
 appearance-focus = フォーカス枠を常に表示
 appearance-focus-desc = キーボードで操作するコントロールに、くっきりした 2px の高コントラスト枠を表示します。
+
+## クイック質問の履歴
+
+quick-ask-recent = 最近
+quick-ask-recent-label = 最近のクイック質問
+quick-ask-undo = 元に戻す
+quick-ask-dismissed = 閉じました: { $prompt }
+quick-ask-clear-history = 消去
+quick-ask-remove-entry = 履歴から削除
+quick-ask-promote-entry = チャット全体で開く
+quick-ask-status-stopped = 停止
+quick-ask-status-error = エラー
+quick-ask-status-ended-early = 途中終了
