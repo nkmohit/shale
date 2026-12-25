@@ -51,12 +51,12 @@ fn fts5_search_ranking_snippets_stemming_and_trigger_sync() {
     // Porter stemming: "run" matches "running"
     let (stem_hits, _) = store.search_messages("run", 10).unwrap();
     assert_eq!(stem_hits.len(), 1);
-    assert_eq!(stem_hits[0].message_id, m1_id);
+    assert_eq!(stem_hits[0].message_id, Some(m1_id));
 
     // Prefix search
     let (prefix_hits, _) = store.search_messages("concurr*", 10).unwrap();
     assert_eq!(prefix_hits.len(), 1);
-    assert_eq!(prefix_hits[0].message_id, m1_id);
+    assert_eq!(prefix_hits[0].message_id, Some(m1_id));
 
     // UPDATE trigger sync: old term removed, new term indexed.
     store
@@ -69,7 +69,7 @@ fn fts5_search_ranking_snippets_stemming_and_trigger_sync() {
     assert!(store.search_messages("SQLite", 10).unwrap().0.is_empty());
     let (updated_hits, _) = store.search_messages("Vulkan shaders", 10).unwrap();
     assert_eq!(updated_hits.len(), 1);
-    assert_eq!(updated_hits[0].message_id, m3_id);
+    assert_eq!(updated_hits[0].message_id, Some(m3_id));
 
     // DELETE cascade trigger sync: deleting conversation removes FTS rows.
     assert!(store.delete_conversation(c1.id).unwrap());
@@ -559,9 +559,17 @@ fn search_filters_apply_before_limit_and_check_full_content() {
     assert_eq!(unfiltered.len(), 50);
     assert!(unfiltered.iter().all(|h| h.role == Role::Assistant));
     assert!(unfiltered.iter().all(|h| !h.has_code));
-    assert!(!unfiltered.iter().any(|h| h.message_id == user_plain_id));
-    assert!(!unfiltered.iter().any(|h| h.message_id == fenced_id));
-    assert!(!unfiltered.iter().any(|h| h.message_id == user_code_id));
+    assert!(
+        !unfiltered
+            .iter()
+            .any(|h| h.message_id == Some(user_plain_id))
+    );
+    assert!(!unfiltered.iter().any(|h| h.message_id == Some(fenced_id)));
+    assert!(
+        !unfiltered
+            .iter()
+            .any(|h| h.message_id == Some(user_code_id))
+    );
 
     // Role filter finds both user messages beyond the unfiltered top 50.
     let (user_hits, _) = store
@@ -571,12 +579,12 @@ fn search_filters_apply_before_limit_and_check_full_content() {
     assert!(user_hits.iter().all(|h| h.role == Role::User));
     let user_plain_hit = user_hits
         .iter()
-        .find(|h| h.message_id == user_plain_id)
+        .find(|h| h.message_id == Some(user_plain_id))
         .expect("plain user hit must be returned");
     assert!(!user_plain_hit.has_code);
     let user_code_hit = user_hits
         .iter()
-        .find(|h| h.message_id == user_code_id)
+        .find(|h| h.message_id == Some(user_code_id))
         .expect("inline-code user hit must be returned");
     assert!(user_code_hit.has_code);
     assert!(
@@ -593,40 +601,392 @@ fn search_filters_apply_before_limit_and_check_full_content() {
     assert!(code_hits.iter().all(|h| h.has_code));
     let fenced_hit = code_hits
         .iter()
-        .find(|h| h.message_id == fenced_id)
+        .find(|h| h.message_id == Some(fenced_id))
         .expect("distant fenced code hit must be returned");
     assert!(
         !fenced_hit.snippet.contains('`'),
         "fenced block must be outside the snippet to prove full-content SQL check: {:?}",
         fenced_hit.snippet
     );
-    assert!(code_hits.iter().any(|h| h.message_id == user_code_id));
-    assert!(code_hits.iter().any(|h| h.message_id == sys_id));
+    assert!(code_hits.iter().any(|h| h.message_id == Some(user_code_id)));
+    assert!(code_hits.iter().any(|h| h.message_id == Some(sys_id)));
 
     // Combined role + has_code narrows to exact matches for each role.
     let (user_code_only, _) = store
         .search_messages_filtered("tokio", 50, Some(Role::User), true)
         .unwrap();
     assert_eq!(user_code_only.len(), 1);
-    assert_eq!(user_code_only[0].message_id, user_code_id);
+    assert_eq!(user_code_only[0].message_id, Some(user_code_id));
     assert!(user_code_only[0].has_code);
 
     let (assistant_code_only, _) = store
         .search_messages_filtered("tokio", 50, Some(Role::Assistant), true)
         .unwrap();
     assert_eq!(assistant_code_only.len(), 1);
-    assert_eq!(assistant_code_only[0].message_id, fenced_id);
+    assert_eq!(assistant_code_only[0].message_id, Some(fenced_id));
     assert!(assistant_code_only[0].has_code);
 
     let (system_only, _) = store
         .search_messages_filtered("tokio", 50, Some(Role::System), true)
         .unwrap();
     assert_eq!(system_only.len(), 1);
-    assert_eq!(system_only[0].message_id, sys_id);
+    assert_eq!(system_only[0].message_id, Some(sys_id));
     assert!(system_only[0].has_code);
 
     // Unfiltered query with larger limit also accurately sets has_code per hit.
     let (all_hits, _) = store.search_messages("tokio", 100).unwrap();
     assert_eq!(all_hits.len(), 64);
     assert_eq!(all_hits.iter().filter(|h| h.has_code).count(), 3);
+}
+
+#[test]
+fn fts5_searches_titles_including_rename_cjk_empty_and_filters() {
+    use shale_core::{Role, SearchHitSource};
+
+    let store = mem_store();
+    let empty_conv = Conversation::new("Initial Placeholder");
+    store.create_conversation(&empty_conv).unwrap();
+    store
+        .rename_conversation(empty_conv.id, "Quarterly roadmap")
+        .unwrap();
+
+    // Old title removed, new title found even with zero messages.
+    assert!(
+        store
+            .search_messages("Placeholder", 10)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let (hits, _) = store.search_messages("roadmap", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].conversation_id, empty_conv.id);
+    assert_eq!(hits[0].message_id, None);
+    assert_eq!(hits[0].source, SearchHitSource::Title);
+    assert!(
+        hits[0]
+            .snippet
+            .contains(&format!("{SNIPPET_OPEN}roadmap{SNIPPET_CLOSE}"))
+    );
+
+    // Title hits are excluded when role or has_code SQL filters are active.
+    assert!(
+        store
+            .search_messages_filtered("roadmap", 10, Some(Role::User), false)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_messages_filtered("roadmap", 10, None, true)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+
+    // CJK titles match unspaced queries.
+    let cjk_conv = Conversation::new("季度路线图");
+    store.create_conversation(&cjk_conv).unwrap();
+    let (cjk_hits, _) = store.search_messages("路线", 10).unwrap();
+    assert_eq!(cjk_hits.len(), 1);
+    assert_eq!(cjk_hits[0].conversation_id, cjk_conv.id);
+    assert_eq!(cjk_hits[0].source, SearchHitSource::Title);
+
+    // Deleting the conversation removes its title from FTS5 immediately.
+    assert!(store.delete_conversation(empty_conv.id).unwrap());
+    assert!(store.search_messages("roadmap", 10).unwrap().0.is_empty());
+}
+
+#[test]
+fn fts5_searches_reasoning_tool_calls_and_attachments_without_binary_blobs() {
+    use shale_core::{
+        SearchHitSource, ToolApprovalState, ToolCallOutput, ToolCallRecord, ToolImage,
+        ToolOutputPart, mention::encode_base64,
+    };
+
+    let store = mem_store();
+    let conv = Conversation::new("Diagnostics");
+    store.create_conversation(&conv).unwrap();
+
+    let mut msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4",
+        "Check the service logs for auth failures.",
+        MessageStatus::Complete,
+    );
+    msg.reasoning = Some("We should bisect the recent commit range first.".into());
+
+    let mut tc = ToolCallRecord::pending(
+        "postgres-mcp",
+        "inspect_socket_status",
+        serde_json::json!({
+            "endpoint": "db.internal:5432",
+            "data_base64": "TOOL_ARG_RAW_BASE64_SHOULD_NOT_MATCH"
+        }),
+    );
+    tc.approval = ToolApprovalState::Approved;
+    tc.provider_state = Some(serde_json::json!({ "signature": "PROVIDER_REPLAY_SECRET" }));
+    tc.output = Some(ToolCallOutput {
+        content: "connect failed: ECONNREFUSED on replica".into(),
+        is_error: true,
+        structured_content: Some(serde_json::json!({ "errno": "ENETUNREACH" })),
+        parts: vec![ToolOutputPart::Image(ToolImage {
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            size_bytes: 4,
+            data_base64: "TOOL_OUTPUT_PNG_BASE64_SECRET".into(),
+        })],
+    });
+    msg.tool_calls.push(tc);
+
+    let pdf_b64 = encode_base64(b"%PDF-1.4 PDF_BINARY_SECRET_TOKEN");
+    let text_b64 = encode_base64(b"extracted release notes: helios_launch_plan");
+    msg.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "architecture-spec.pdf".into(),
+        mime_type: "application/pdf".into(),
+        kind: AttachmentKind::File,
+        size_bytes: 42,
+        path: Some("/Users/private/secret_local_folder/architecture-spec.pdf".into()),
+        data_base64: Some(pdf_b64.clone()),
+    });
+    msg.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "release-notes.txt".into(),
+        mime_type: "text/plain".into(),
+        kind: AttachmentKind::TextSnippet,
+        size_bytes: 41,
+        path: None,
+        data_base64: Some(text_b64.clone()),
+    });
+    store.insert_message(&msg).unwrap();
+
+    // Reasoning hit with source attribution and highlight.
+    let (hits, _) = store.search_messages("bisect", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].message_id, Some(msg.id));
+    assert_eq!(hits[0].source, SearchHitSource::Reasoning);
+    assert!(
+        hits[0]
+            .snippet
+            .contains(&format!("{SNIPPET_OPEN}bisect{SNIPPET_CLOSE}"))
+    );
+
+    // Tool name, arguments, output.content, and output.structured_content all match.
+    for needle in [
+        "inspect_socket_status",
+        "postgres-mcp",
+        "db.internal",
+        "ECONNREFUSED",
+        "ENETUNREACH",
+    ] {
+        let (hits, _) = store.search_messages(needle, 10).unwrap();
+        assert_eq!(hits.len(), 1, "expected tool hit for {needle}");
+        assert_eq!(hits[0].message_id, Some(msg.id));
+        assert_eq!(hits[0].source, SearchHitSource::ToolOutput);
+    }
+
+    // Cross-field AND query matches content + tool output on the same message.
+    let (cross_hits, _) = store.search_messages("auth ECONNREFUSED", 10).unwrap();
+    assert_eq!(cross_hits.len(), 1);
+    assert_eq!(cross_hits[0].message_id, Some(msg.id));
+
+    // Attachment filenames and decoded plain text match.
+    for needle in [
+        "architecture-spec.pdf",
+        "release-notes.txt",
+        "helios_launch_plan",
+    ] {
+        let (hits, _) = store.search_messages(needle, 10).unwrap();
+        assert_eq!(hits.len(), 1, "expected attachment hit for {needle}");
+        assert_eq!(hits[0].message_id, Some(msg.id));
+        assert_eq!(hits[0].source, SearchHitSource::Attachment);
+    }
+
+    // Base64 blobs, binary PDF payloads, provider replay state, and local paths are NOT indexed.
+    for forbidden in [
+        "TOOL_ARG_RAW_BASE64_SHOULD_NOT_MATCH",
+        "PROVIDER_REPLAY_SECRET",
+        "TOOL_OUTPUT_PNG_BASE64_SECRET",
+        "PDF_BINARY_SECRET_TOKEN",
+        "secret_local_folder",
+        &pdf_b64,
+        &text_b64,
+    ] {
+        assert!(
+            store.search_messages(forbidden, 10).unwrap().0.is_empty(),
+            "forbidden token {forbidden} must not be indexed"
+        );
+    }
+
+    // Tool call updates sync immediately for finalized messages.
+    let mut updated_tc = msg.tool_calls[0].clone();
+    updated_tc.output = Some(ToolCallOutput {
+        content: "resolved: ETIMEDOUT cleared".into(),
+        is_error: false,
+        structured_content: None,
+        parts: Vec::new(),
+    });
+    store
+        .update_message_tool_calls(msg.id, &[updated_tc])
+        .unwrap();
+    assert!(
+        store
+            .search_messages("ECONNREFUSED", 10)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let (hits, _) = store.search_messages("ETIMEDOUT", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source, SearchHitSource::ToolOutput);
+}
+
+#[test]
+fn v25_to_v26_migration_backfills_extended_fields_and_preserves_streaming_deferral() {
+    use rusqlite::functions::FunctionFlags;
+    use rusqlite::{Connection, params};
+    use shale_core::{SearchHitSource, ToolApprovalState, ToolCallOutput, ToolCallRecord};
+    use shale_store::migrations;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("upgrade-v25.db");
+    let conv = Conversation::new("Legacy Roadmap Title");
+    let mut finalized = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Final body text",
+        MessageStatus::Complete,
+    );
+    finalized.reasoning = Some("Hidden legacy_bisect thought".into());
+    let mut tc = ToolCallRecord::pending("svc", "check_db", serde_json::json!({ "host": "alpha" }));
+    tc.approval = ToolApprovalState::Approved;
+    tc.output = Some(ToolCallOutput {
+        content: "legacy_econnrefused output".into(),
+        is_error: true,
+        structured_content: None,
+        parts: Vec::new(),
+    });
+    finalized.tool_calls.push(tc);
+    finalized.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "legacy-design.pdf".into(),
+        mime_type: "application/pdf".into(),
+        kind: AttachmentKind::File,
+        size_bytes: 100,
+        path: None,
+        data_base64: Some("LEGACY_PDF_B64_NEVER_INDEX".into()),
+    });
+
+    let mut streaming = Message::assistant(
+        conv.id,
+        Some(finalized.id),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "In progress body",
+        MessageStatus::Streaming,
+    );
+    streaming.reasoning = Some("streaming_only_reasoning".into());
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.create_scalar_function(
+            "shale_fts_text",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| ctx.get::<String>(0),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version    INTEGER PRIMARY KEY NOT NULL,
+                name       TEXT NOT NULL,
+                applied_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 25) {
+            conn.execute_batch(m.sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",
+                params![m.version, m.name],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?1, ?2, 0, 0)",
+            params![conv.id.to_string(), conv.title],
+        )
+        .unwrap();
+        for m in [&finalized, &streaming] {
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, parent_id, role, content, reasoning, attachments_json, tool_calls_json, status_json, status, created_at)
+                 VALUES (?1, ?2, ?3, 'assistant', ?4, ?5, ?6, ?7, ?8, json_extract(?8, '$.status'), 0)",
+                params![
+                    m.id.to_string(),
+                    conv.id.to_string(),
+                    m.parent_id.map(|id| id.to_string()),
+                    m.content,
+                    m.reasoning,
+                    serde_json::to_string(&m.attachments).unwrap(),
+                    serde_json::to_string(&m.tool_calls).unwrap(),
+                    serde_json::to_string(&m.status).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap(),
+        migrations::latest_version()
+    );
+
+    assert_eq!(
+        store.search_messages("Roadmap", 10).unwrap().0[0].source,
+        SearchHitSource::Title
+    );
+    assert_eq!(
+        store.search_messages("legacy_bisect", 10).unwrap().0[0].source,
+        SearchHitSource::Reasoning
+    );
+    assert_eq!(
+        store.search_messages("legacy_econnrefused", 10).unwrap().0[0].source,
+        SearchHitSource::ToolOutput
+    );
+    assert_eq!(
+        store.search_messages("legacy-design.pdf", 10).unwrap().0[0].source,
+        SearchHitSource::Attachment
+    );
+    assert!(
+        store
+            .search_messages("LEGACY_PDF_B64_NEVER_INDEX", 10)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    // Streaming message stays unindexed across v26 backfill.
+    assert!(
+        store
+            .search_messages("streaming_only_reasoning", 10)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert_eq!(store.recover_interrupted_messages().unwrap(), 1);
+    assert_eq!(
+        store
+            .search_messages("streaming_only_reasoning", 10)
+            .unwrap()
+            .0[0]
+            .source,
+        SearchHitSource::Reasoning
+    );
 }

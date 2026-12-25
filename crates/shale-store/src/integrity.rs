@@ -213,12 +213,12 @@ pub fn quick_check_store(store: &Store) -> StoreResult<()> {
 /// Attempts non-destructive in-place repair of SQLite B-tree and FTS5 indexes.
 ///
 /// Runs `REINDEX` and rebuilds known FTS5 virtual tables (`messages_fts`,
-/// `knowledge_chunks_fts`) when present. Never deletes or quarantines user data.
+/// `conversations_fts`, `knowledge_chunks_fts`) when present. Never deletes or quarantines user data.
 pub fn repair_store_indexes(store: &Store) -> StoreResult<()> {
     store.with_conn(|conn| {
         conn.execute_batch("REINDEX;")?;
 
-        for fts_table in ["messages_fts", "knowledge_chunks_fts"] {
+        for fts_table in ["messages_fts", "conversations_fts", "knowledge_chunks_fts"] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
                 [fts_table],

@@ -312,6 +312,18 @@ fn writes_find_their_rows_by_index() {
     });
     check(
         &store,
+        "rename_conversation",
+        &[
+            CONVERSATION_BY_ID,
+            "SEARCH conversations_fts_keys USING COVERING INDEX sqlite_autoindex_conversations_fts_keys_1 (conversation_id=?)",
+        ],
+        |s| {
+            s.rename_conversation(conversation.id, "Renamed query plans")
+                .unwrap();
+        },
+    );
+    check(
+        &store,
         "delete_conversation",
         &[
             CONVERSATION_BY_ID,

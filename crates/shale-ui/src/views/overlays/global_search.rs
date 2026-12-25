@@ -10,7 +10,7 @@ use gpui_kit::{
     App, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
-use shale_core::{AppCommand, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit};
+use shale_core::{AppCommand, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit, SearchHitSource};
 
 use crate::state::{AppMode, relative_time_short, search_hit_has_code};
 use crate::theme::{
@@ -60,37 +60,43 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         let conv_id = hit.conversation_id;
-        let msg_id = hit.message_id;
         self.state.global_search_open = false;
         self.state.mode = AppMode::Chat;
-        self.state.highlighted_message_id = Some(msg_id);
-        self.state.pending_scroll_message_id = Some(msg_id);
+        self.state.highlighted_message_id = hit.message_id;
+        self.state.pending_scroll_message_id = hit.message_id;
         self.discard_dictation_when_leaving_chat(Some(conv_id));
         self.state.pending_create_request_id = None;
-        // Rows exist only for the active branch, but search also returns messages on inactive
-        // ones. When the conversation is not loaded yet, `ConversationLoaded` settles this.
-        let loaded_tree = self
-            .state
-            .active_tree
-            .as_ref()
-            .filter(|tree| tree.conversation().id == conv_id);
-        let known_message = loaded_tree.is_some_and(|tree| tree.get(msg_id).is_some());
-        let active_row = loaded_tree.and_then(|_| self.state.active_row_index(msg_id));
-        self.state.pending_scroll_may_switch_branch = active_row.is_none();
-        if known_message && active_row.is_none() {
-            self.emit_command(AppCommand::RevealMessage {
-                conversation_id: conv_id,
-                message_id: msg_id,
-            });
+        if let Some(msg_id) = hit.message_id {
+            // Rows exist only for the active branch, but search also returns messages on inactive
+            // ones. When the conversation is not loaded yet, `ConversationLoaded` settles this.
+            let loaded_tree = self
+                .state
+                .active_tree
+                .as_ref()
+                .filter(|tree| tree.conversation().id == conv_id);
+            let known_message = loaded_tree.is_some_and(|tree| tree.get(msg_id).is_some());
+            let active_row = loaded_tree.and_then(|_| self.state.active_row_index(msg_id));
+            self.state.pending_scroll_may_switch_branch = active_row.is_none();
+            if known_message && active_row.is_none() {
+                self.emit_command(AppCommand::RevealMessage {
+                    conversation_id: conv_id,
+                    message_id: msg_id,
+                });
+            } else {
+                self.emit_command(AppCommand::SelectConversation {
+                    conversation_id: conv_id,
+                });
+            }
+            // The scroll target stays pending so that the reload keeps the highlight and position.
+            if let Some(row_ix) = active_row {
+                self.scroller.update(cx, |s, cx| {
+                    s.scroll_to_item(row_ix, cx);
+                });
+            }
         } else {
+            self.state.pending_scroll_may_switch_branch = false;
             self.emit_command(AppCommand::SelectConversation {
                 conversation_id: conv_id,
-            });
-        }
-        // The scroll target stays pending so that the reload keeps the highlight and position.
-        if let Some(row_ix) = active_row {
-            self.scroller.update(cx, |s, cx| {
-                s.scroll_to_item(row_ix, cx);
             });
         }
         self.dialog_overlay_origin = None;
@@ -310,6 +316,8 @@ impl ShaleRootView {
                 let hit_clone = hit.clone();
                 let rel = relative_time_short(hit.created_at);
                 let has_code = search_hit_has_code(hit, self.state.active_tree.as_ref());
+                let is_title = hit.source == SearchHitSource::Title;
+                let source_label = hit.source.badge_label();
                 let role_label = match hit.role {
                     Role::User => "User",
                     Role::Assistant => "Assistant",
@@ -320,7 +328,22 @@ impl ShaleRootView {
                     .into_iter()
                     .map(|(text, _)| text)
                     .collect();
-                let hit_description = format!("{role_label}: {snippet_text}");
+                let hit_description = if is_title {
+                    format!("Title: {snippet_text}")
+                } else if let Some(src) = source_label {
+                    format!("{role_label}, {src}: {snippet_text}")
+                } else {
+                    format!("{role_label}: {snippet_text}")
+                };
+                let (src_bg, src_fg, src_border) = if is_title {
+                    (
+                        p.primary.opacity(0.12),
+                        p.primary_on_tint,
+                        p.primary.opacity(0.32),
+                    )
+                } else {
+                    (p.elevated, p.foreground, p.border)
+                };
                 results = results.child(
                     v_flex()
                         .id(SharedString::from(format!("search-hit-{idx}")))
@@ -379,8 +402,13 @@ impl ShaleRootView {
                                                 .truncate()
                                                 .child(hit.conversation_title.clone()),
                                         )
-                                        .child(
-                                            Tag::custom(p.elevated, p.muted_foreground, p.border)
+                                        .when(!is_title, |this| {
+                                            this.child(
+                                                Tag::custom(
+                                                    p.elevated,
+                                                    p.muted_foreground,
+                                                    p.border,
+                                                )
                                                 .outline()
                                                 .small()
                                                 .child(
@@ -390,8 +418,28 @@ impl ShaleRootView {
                                                         .whitespace_nowrap()
                                                         .child(role_label),
                                                 ),
-                                        )
-                                        .when(has_code, |this| {
+                                            )
+                                        })
+                                        .when_some(source_label, |this, src| {
+                                            this.child(
+                                                div()
+                                                    .id(("search-hit-source", idx))
+                                                    .test_support()
+                                                    .child(
+                                                        Tag::custom(src_bg, src_fg, src_border)
+                                                            .outline()
+                                                            .small()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .whitespace_nowrap()
+                                                                    .child(src),
+                                                            ),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!is_title && has_code, |this| {
                                             this.child(
                                                 Tag::custom(
                                                     p.primary.opacity(0.12),

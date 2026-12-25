@@ -120,7 +120,7 @@ fn streaming_checkpoints_do_not_churn_fts5_and_index_once_on_finalize() {
             1,
             "expected finalized message to match {needle}"
         );
-        assert_eq!(hits[0].message_id, assistant.id);
+        assert_eq!(hits[0].message_id, Some(assistant.id));
     }
 }
 
@@ -155,7 +155,7 @@ fn stop_cancel_and_error_transitions_index_streamed_content_in_fts5() {
         .unwrap();
     let (hits, _) = store.search_messages("quantum_giraffe", 10).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].message_id, cancelled_msg.id);
+    assert_eq!(hits[0].message_id, Some(cancelled_msg.id));
 
     // 2. Streaming -> Error via update_message_status.
     let error_msg = Message::assistant(
@@ -182,7 +182,7 @@ fn stop_cancel_and_error_transitions_index_streamed_content_in_fts5() {
         .unwrap();
     let (hits, _) = store.search_messages("nebula_platypus", 10).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].message_id, error_msg.id);
+    assert_eq!(hits[0].message_id, Some(error_msg.id));
 
     // 3. Pending -> Streaming -> Complete only indexes on Complete.
     let pending_msg = Message::assistant(
@@ -216,7 +216,7 @@ fn stop_cancel_and_error_transitions_index_streamed_content_in_fts5() {
         .unwrap();
     let (hits, _) = store.search_messages("pending_narwhal", 10).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].message_id, pending_msg.id);
+    assert_eq!(hits[0].message_id, Some(pending_msg.id));
 
     // 4. A reply that ended early is searchable, and Continue re-indexes the longer text.
     let ended_early = MessageStatus::EndedEarly(StopReason::OutputLimit);
@@ -250,7 +250,7 @@ fn stop_cancel_and_error_transitions_index_streamed_content_in_fts5() {
     for word in ["truncated_walrus", "resumed_ibex"] {
         let (hits, _) = store.search_messages(word, 10).unwrap();
         assert_eq!(hits.len(), 1, "{word}");
-        assert_eq!(hits[0].message_id, truncated_msg.id);
+        assert_eq!(hits[0].message_id, Some(truncated_msg.id));
     }
 }
 
@@ -313,11 +313,11 @@ fn crash_recovery_indexes_interrupted_pending_and_streaming_messages_in_fts5() {
         .search_messages("checkpointed_albatross_token", 10)
         .unwrap();
     assert_eq!(hits_a.len(), 1);
-    assert_eq!(hits_a[0].message_id, streaming_msg.id);
+    assert_eq!(hits_a[0].message_id, Some(streaming_msg.id));
 
     let (hits_b, _) = store.search_messages("queued_phoenix_token", 10).unwrap();
     assert_eq!(hits_b.len(), 1);
-    assert_eq!(hits_b[0].message_id, pending_msg.id);
+    assert_eq!(hits_b[0].message_id, Some(pending_msg.id));
 }
 
 #[test]

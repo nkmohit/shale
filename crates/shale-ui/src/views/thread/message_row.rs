@@ -65,6 +65,9 @@ pub(super) struct ToolCardData {
     pub(super) always_allow: bool,
     pub(super) always_allow_staged: bool,
     pub(super) auto_approved: bool,
+    pub(super) name_find_matches: Vec<(usize, Range<usize>)>,
+    pub(super) find_query: SharedString,
+    pub(super) active_find_ix: usize,
 }
 
 /// The part of a finished tool call that its card shows.
@@ -73,6 +76,7 @@ pub(super) struct ToolCardOutput {
     pub(super) duration_ms: Option<u64>,
     /// Bounded preview of the output, present while the output is expanded.
     pub(super) expanded_preview: Option<tool_output_preview::ToolOutputPreview>,
+    pub(super) find_matches: Vec<(usize, Range<usize>)>,
 }
 
 /// The images of a finished tool call.
@@ -1458,11 +1462,33 @@ pub(super) fn render_message_row(
                                     &output.content,
                                 )
                             }),
+                            find_matches: if output_open && find_active {
+                                root.state.in_chat_find_matches_for_message(
+                                    msg_id,
+                                    InChatFindField::ToolOutput(tc.id),
+                                )
+                            } else {
+                                Vec::new()
+                            },
                         }),
                         is_primary_pending,
                         always_allow: allowed,
                         always_allow_staged: root.state.staged_always_allow.contains_key(&tc.id),
                         auto_approved: tc.auto_approved,
+                        name_find_matches: if find_active {
+                            root.state.in_chat_find_matches_for_message(
+                                msg_id,
+                                InChatFindField::ToolName(tc.id),
+                            )
+                        } else {
+                            Vec::new()
+                        },
+                        find_query: if find_active {
+                            SharedString::from(root.state.in_chat_find_query.clone())
+                        } else {
+                            SharedString::default()
+                        },
+                        active_find_ix,
                     }
                 })
                 .collect()

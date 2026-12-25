@@ -418,9 +418,22 @@ SET message_count = (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c
         WHERE m.conversation_id = conversations.id
         ORDER BY m.created_at DESC, m.seq DESC LIMIT 1
     );
-INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-SELECT seq, shale_fts_text(content), conversation_id, id FROM messages
+INSERT INTO messages_fts(rowid, content, reasoning, tool_text, attachment_text, conversation_id, message_id)
+SELECT seq,
+       shale_fts_text(content),
+       shale_fts_text(COALESCE(reasoning, '')),
+       shale_fts_text(shale_fts_tool_text(tool_calls_json)),
+       shale_fts_text(shale_fts_attachment_text(attachments_json)),
+       conversation_id,
+       id
+FROM messages
 WHERE status NOT IN ('pending', 'streaming');
+INSERT INTO conversations_fts_keys(conversation_id)
+SELECT id FROM conversations;
+INSERT INTO conversations_fts(rowid, title, conversation_id)
+SELECT k.fts_rowid, shale_fts_text(c.title), c.id
+FROM conversations c
+JOIN conversations_fts_keys k ON k.conversation_id = c.id;
 INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES ('rebuild');
 ";
 
@@ -851,7 +864,7 @@ mod tests {
     #[test]
     fn every_table_is_copied_or_known_to_be_derived() {
         // Written by SQLite and the migrations, or rebuilt from copied rows.
-        const DERIVED: [&str; 6] = [
+        const DERIVED: [&str; 7] = [
             "sqlite_",
             // With these tables, a chat that could not be rescued would look like one that the
             // user deleted, and sync would delete it on the other devices.
@@ -859,6 +872,7 @@ mod tests {
             "fts_purge_queue",
             "schema_migrations",
             "messages_fts",
+            "conversations_fts",
             "knowledge_chunks_fts",
         ];
         let dir = tempfile::tempdir().expect("tempdir");

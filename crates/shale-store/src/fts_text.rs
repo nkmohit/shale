@@ -18,8 +18,23 @@ use std::borrow::Cow;
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 
-/// Name of the SQL function used by the `messages_fts` triggers and migrations.
+/// Name of the SQL function used by the `messages_fts` and `conversations_fts` triggers and migrations.
 const FTS_TEXT_SQL_FUNCTION: &str = "shale_fts_text";
+/// Name of the SQL function that extracts searchable text from `messages.tool_calls_json`.
+const FTS_TOOL_TEXT_SQL_FUNCTION: &str = "shale_fts_tool_text";
+/// Name of the SQL function that extracts searchable names and decoded plain text from `messages.attachments_json`.
+const FTS_ATTACHMENT_TEXT_SQL_FUNCTION: &str = "shale_fts_attachment_text";
+
+/// Maximum UTF-8 bytes extracted per message for `tool_text` or `attachment_text`.
+const MAX_FTS_FIELD_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 bytes decoded from a single textual attachment's `data_base64`.
+const MAX_INDEXABLE_ATTACHMENT_TEXT_BYTES: usize = 128 * 1024;
+/// Maximum base64 bytes passed to the decoder for a single textual attachment.
+const MAX_INDEXABLE_ATTACHMENT_BASE64_BYTES: usize = (MAX_INDEXABLE_ATTACHMENT_TEXT_BYTES / 3) * 4;
+/// Maximum recursion depth when flattening JSON tool arguments or structured outputs.
+const MAX_JSON_FLATTEN_DEPTH: usize = 32;
+/// Minimum length before an unbroken base64-alphabet string in JSON is treated as a blob.
+const MIN_BASE64_BLOB_BYTES: usize = 128;
 
 /// Setting that marks a pending re-index of rows written before schema version 9.
 ///
@@ -79,29 +94,323 @@ pub(crate) fn separate_unspaced_scripts(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Registers the SQL function that the `messages_fts` triggers call.
+/// Extracts searchable text from `messages.tool_calls_json`.
 ///
-/// Every connection that migrates the schema or writes to `messages` needs it.
+/// Includes `server_id`, `tool_name`, flattened `arguments`, `output.content`, and
+/// flattened `output.structured_content`. Explicitly skips `provider_state`,
+/// `output.parts` image base64 payloads, `data_base64` fields, inline
+/// `data:...;base64,...` URIs, and long raw base64 blobs. Corrupt JSON yields `""`.
+pub(crate) fn extract_tool_calls_fts_text(raw_json: &str) -> String {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return String::new();
+    }
+    let Ok(serde_json::Value::Array(calls)) = serde_json::from_str::<serde_json::Value>(trimmed)
+    else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for call in &calls {
+        if out.len() >= MAX_FTS_FIELD_BYTES {
+            break;
+        }
+        let Some(obj) = call.as_object() else {
+            continue;
+        };
+        if let Some(server_id) = obj.get("server_id").and_then(serde_json::Value::as_str) {
+            push_bounded_fragment(&mut out, server_id, MAX_FTS_FIELD_BYTES);
+        }
+        if let Some(tool_name) = obj.get("tool_name").and_then(serde_json::Value::as_str) {
+            push_bounded_fragment(&mut out, tool_name, MAX_FTS_FIELD_BYTES);
+        }
+        if let Some(args) = obj.get("arguments") {
+            flatten_json_values(&mut out, args, 0, MAX_FTS_FIELD_BYTES);
+        }
+        if let Some(output) = obj.get("output").and_then(serde_json::Value::as_object) {
+            if let Some(content) = output.get("content").and_then(serde_json::Value::as_str) {
+                let cleaned = strip_inline_data_urls(content);
+                push_bounded_fragment(&mut out, &cleaned, MAX_FTS_FIELD_BYTES);
+            }
+            if let Some(structured) = output.get("structured_content") {
+                flatten_json_values(&mut out, structured, 0, MAX_FTS_FIELD_BYTES);
+            }
+        }
+    }
+    out
+}
+
+/// Extracts searchable attachment names and decoded plain text from `messages.attachments_json`.
+///
+/// Uses [`shale_core::Attachment::redacted_name`] so URL path secrets are never indexed,
+/// omits `path`, and never indexes raw `data_base64`. Only attachments classified as textual
+/// by [`shale_core::tokens::is_textual_attachment`] have their base64 payload decoded and
+/// validated as clean UTF-8 text (bounded by [`MAX_INDEXABLE_ATTACHMENT_TEXT_BYTES`]).
+/// Corrupt JSON yields `""`.
+pub(crate) fn extract_attachments_fts_text(raw_json: &str) -> String {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return String::new();
+    }
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(trimmed)
+    else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for item in &items {
+        if out.len() >= MAX_FTS_FIELD_BYTES {
+            break;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let mime_type = obj
+            .get("mime_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let path = obj
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let kind = match obj.get("kind").and_then(serde_json::Value::as_str) {
+            Some("image") => shale_core::AttachmentKind::Image,
+            Some("text_snippet") => shale_core::AttachmentKind::TextSnippet,
+            _ => shale_core::AttachmentKind::File,
+        };
+        let attachment = shale_core::Attachment {
+            id: shale_core::AttachmentId::from_uuid(uuid::Uuid::nil()),
+            name: name.to_owned(),
+            mime_type: mime_type.to_owned(),
+            kind,
+            size_bytes: 0,
+            path,
+            data_base64: None,
+        };
+        let redacted = attachment.redacted_name();
+        if !redacted.is_empty() {
+            push_bounded_fragment(&mut out, &redacted, MAX_FTS_FIELD_BYTES);
+        }
+        if shale_core::tokens::is_textual_attachment(&attachment)
+            && let Some(raw_b64) = obj.get("data_base64").and_then(serde_json::Value::as_str)
+            && let Some(decoded) = decode_clean_attachment_text(raw_b64)
+        {
+            push_bounded_fragment(&mut out, &decoded, MAX_FTS_FIELD_BYTES);
+        }
+    }
+    out
+}
+
+fn decode_clean_attachment_text(raw_b64: &str) -> Option<String> {
+    let trimmed = raw_b64.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated = trimmed.len() > MAX_INDEXABLE_ATTACHMENT_BASE64_BYTES;
+    let slice = if truncated {
+        let end =
+            MAX_INDEXABLE_ATTACHMENT_BASE64_BYTES - (MAX_INDEXABLE_ATTACHMENT_BASE64_BYTES % 4);
+        trimmed.get(..end)?
+    } else {
+        trimmed
+    };
+    let mut bytes = shale_core::mention::decode_base64(slice)?;
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            bytes = err.into_bytes();
+            bytes.truncate(valid_up_to);
+            String::from_utf8(bytes).ok()?
+        }
+        Err(_) => return None,
+    };
+    let total_chars = text.chars().count();
+    if total_chars == 0 {
+        return None;
+    }
+    let control_chars = text
+        .chars()
+        .filter(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        .count();
+    if control_chars * 20 > total_chars {
+        return None;
+    }
+    Some(text)
+}
+
+fn flatten_json_values(
+    out: &mut String,
+    value: &serde_json::Value,
+    depth: usize,
+    max_bytes: usize,
+) {
+    if depth >= MAX_JSON_FLATTEN_DEPTH || out.len() >= max_bytes {
+        return;
+    }
+    match value {
+        serde_json::Value::Null => {}
+        serde_json::Value::Bool(b) => {
+            push_bounded_fragment(out, if *b { "true" } else { "false" }, max_bytes)
+        }
+        serde_json::Value::Number(n) => push_bounded_fragment(out, &n.to_string(), max_bytes),
+        serde_json::Value::String(s) => {
+            let cleaned = strip_inline_data_urls(s);
+            if !is_likely_base64_blob(&cleaned) {
+                push_bounded_fragment(out, &cleaned, max_bytes);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if out.len() >= max_bytes {
+                    break;
+                }
+                flatten_json_values(out, item, depth + 1, max_bytes);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                if out.len() >= max_bytes {
+                    break;
+                }
+                if key == "data_base64" || key == "provider_state" {
+                    continue;
+                }
+                flatten_json_values(out, val, depth + 1, max_bytes);
+            }
+        }
+    }
+}
+
+fn is_likely_base64_blob(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < MIN_BASE64_BLOB_BYTES {
+        return false;
+    }
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    for b in trimmed.bytes() {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+        } else if !matches!(b, b'+' | b'/' | b'=') {
+            return false;
+        }
+    }
+    trimmed.len() >= 256 || (has_upper && has_lower && has_digit) || trimmed.ends_with('=')
+}
+
+fn strip_inline_data_urls(text: &str) -> Cow<'_, str> {
+    if !text.contains("data:") || !text.contains(";base64,") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("data:") {
+        out.push_str(&rest[..start]);
+        let after_scheme = &rest[start + "data:".len()..];
+        let header_limit = after_scheme.len().min(64);
+        let header_region = &after_scheme[..after_scheme.floor_char_boundary(header_limit)];
+        if let Some(marker) = header_region.find(";base64,")
+            && !header_region[..marker]
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\'')
+        {
+            let payload_start = marker + ";base64,".len();
+            let payload = &after_scheme[payload_start..];
+            let payload_len = payload
+                .bytes()
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                })
+                .count();
+            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                out.push(' ');
+            }
+            rest = &payload[payload_len..];
+        } else {
+            out.push_str("data:");
+            rest = after_scheme;
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+fn push_bounded_fragment(out: &mut String, fragment: &str, max_bytes: usize) {
+    let trimmed = fragment.trim();
+    if trimmed.is_empty() || out.len() >= max_bytes {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    let remaining = max_bytes.saturating_sub(out.len());
+    if remaining == 0 {
+        return;
+    }
+    if trimmed.len() <= remaining {
+        out.push_str(trimmed);
+        return;
+    }
+    if remaining < 64 {
+        let end = trimmed.floor_char_boundary(remaining);
+        out.push_str(&trimmed[..end]);
+        return;
+    }
+    // Keep both head and tail so stack traces / error codes at the end stay searchable.
+    let head_budget = remaining / 2;
+    let tail_budget = remaining - head_budget - 1;
+    let head_end = trimmed.floor_char_boundary(head_budget);
+    let tail_start = trimmed.ceil_char_boundary(trimmed.len().saturating_sub(tail_budget));
+    out.push_str(&trimmed[..head_end]);
+    out.push(' ');
+    out.push_str(&trimmed[tail_start..]);
+}
+
+/// Registers the SQL functions that the `messages_fts` and `conversations_fts` triggers call.
+///
+/// Every connection that migrates the schema or writes to `messages` or `conversations` needs them.
 pub(crate) fn register_sql_function(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_scalar_function(
-        FTS_TEXT_SQL_FUNCTION,
-        1,
-        // INNOCUOUS: pure, so it may run from triggers even if the connection
-        // does not trust the schema.
-        FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DETERMINISTIC
-            | FunctionFlags::SQLITE_INNOCUOUS,
-        |ctx| {
-            // Lossy, so one damaged row can neither fail a migration nor a write.
-            let text = String::from_utf8_lossy(ctx.get_raw(0).as_bytes()?);
-            Ok(separate_unspaced_scripts(&text).into_owned())
-        },
-    )
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function(FTS_TEXT_SQL_FUNCTION, 1, flags, |ctx| {
+        // Lossy, so one damaged row can neither fail a migration nor a write.
+        let text = String::from_utf8_lossy(ctx.get_raw(0).as_bytes()?);
+        Ok(separate_unspaced_scripts(&text).into_owned())
+    })?;
+    conn.create_scalar_function(FTS_TOOL_TEXT_SQL_FUNCTION, 1, flags, |ctx| {
+        let Ok(bytes) = ctx.get_raw(0).as_bytes() else {
+            return Ok(String::new());
+        };
+        let text = String::from_utf8_lossy(bytes);
+        Ok(extract_tool_calls_fts_text(&text))
+    })?;
+    conn.create_scalar_function(FTS_ATTACHMENT_TEXT_SQL_FUNCTION, 1, flags, |ctx| {
+        let Ok(bytes) = ctx.get_raw(0).as_bytes() else {
+            return Ok(String::new());
+        };
+        let text = String::from_utf8_lossy(bytes);
+        Ok(extract_attachments_fts_text(&text))
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::separate_unspaced_scripts;
+    use super::{
+        extract_attachments_fts_text, extract_tool_calls_fts_text, separate_unspaced_scripts,
+        strip_inline_data_urls,
+    };
     use std::borrow::Cow;
 
     #[test]
@@ -123,5 +432,127 @@ mod tests {
     fn separation_is_idempotent() {
         let once = separate_unspaced_scripts("日本語, the文章\nภาษาไทย").into_owned();
         assert_eq!(separate_unspaced_scripts(&once), once);
+    }
+
+    #[test]
+    fn extracts_tool_text_without_images_or_provider_state() {
+        let json = serde_json::json!([{
+            "server_id": "fs",
+            "tool_name": "read_file",
+            "arguments": {
+                "path": "src/main.rs",
+                "data_base64": "SHOULD_NOT_APPEAR_ARG_B64",
+                "blob": format!("{}=", "Ab12".repeat(40))
+            },
+            "provider_state": { "signature": "OPAQUE_SIG_SECRET" },
+            "output": {
+                "content": "Error: ECONNREFUSED data:image/png;base64,iVBORw0KGgoAAAANSUhEUg== tail",
+                "is_error": true,
+                "structured_content": { "code": "ECONNREFUSED", "port": 5432 },
+                "parts": [{
+                    "type": "image",
+                    "mime_type": "image/png",
+                    "width": 1,
+                    "height": 1,
+                    "size_bytes": 1,
+                    "data_base64": "TOOL_OUTPUT_IMAGE_BASE64_SECRET"
+                }]
+            }
+        }])
+        .to_string();
+        let extracted = extract_tool_calls_fts_text(&json);
+        for expected in [
+            "fs",
+            "read_file",
+            "src/main.rs",
+            "ECONNREFUSED",
+            "5432",
+            "tail",
+        ] {
+            assert!(
+                extracted.contains(expected),
+                "missing {expected} in {extracted}"
+            );
+        }
+        for forbidden in [
+            "SHOULD_NOT_APPEAR_ARG_B64",
+            "OPAQUE_SIG_SECRET",
+            "iVBORw0KGgo",
+            "TOOL_OUTPUT_IMAGE_BASE64_SECRET",
+        ] {
+            assert!(
+                !extracted.contains(forbidden),
+                "leaked {forbidden} in {extracted}"
+            );
+        }
+        assert_eq!(extract_tool_calls_fts_text("corrupt json"), "");
+        assert_eq!(extract_tool_calls_fts_text("[]"), "");
+    }
+
+    #[test]
+    fn extracts_attachment_names_and_clean_text_without_binary_base64() {
+        let b64_text = shale_core::mention::encode_base64(b"quarterly budget projections");
+        let b64_pdf = shale_core::mention::encode_base64(b"%PDF-1.4 SECRET_PDF_BYTES");
+        let json = serde_json::json!([
+            {
+                "name": "diagram.png",
+                "mime_type": "image/png",
+                "kind": "image",
+                "path": "/private/local/path/secret.png",
+                "data_base64": "RAW_IMAGE_BASE64_NEEDLE"
+            },
+            {
+                "name": "report.pdf",
+                "mime_type": "application/pdf",
+                "kind": "file",
+                "data_base64": b64_pdf
+            },
+            {
+                "name": "notes.txt",
+                "mime_type": "text/plain",
+                "kind": "text_snippet",
+                "data_base64": b64_text
+            },
+            {
+                "name": "example.com/private-token/page",
+                "mime_type": "text/html",
+                "kind": "file",
+                "path": "https://example.com/private-token/page"
+            }
+        ])
+        .to_string();
+        let extracted = extract_attachments_fts_text(&json);
+        for expected in [
+            "diagram.png",
+            "report.pdf",
+            "notes.txt",
+            "quarterly budget projections",
+            "example.com/…",
+        ] {
+            assert!(
+                extracted.contains(expected),
+                "missing {expected} in {extracted}"
+            );
+        }
+        for forbidden in [
+            "RAW_IMAGE_BASE64_NEEDLE",
+            "SECRET_PDF_BYTES",
+            "private-token",
+            "/private/local/path",
+            &b64_text,
+            &b64_pdf,
+        ] {
+            assert!(
+                !extracted.contains(forbidden),
+                "leaked {forbidden} in {extracted}"
+            );
+        }
+        assert_eq!(extract_attachments_fts_text("unreadable"), "");
+    }
+
+    #[test]
+    fn strip_inline_data_urls_leaves_plain_text_borrowed() {
+        let plain = "no data uri here";
+        assert!(matches!(strip_inline_data_urls(plain), Cow::Borrowed(_)));
     }
 }

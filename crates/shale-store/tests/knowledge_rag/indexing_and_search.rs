@@ -77,7 +77,7 @@ fn schema_v1_to_v2_migration_preserves_existing_data() {
         );
         let (msg_hits, _) = store.search_messages("preserved migration", 5).unwrap();
         assert_eq!(msg_hits.len(), 1);
-        assert_eq!(msg_hits[0].message_id, msg_id);
+        assert_eq!(msg_hits[0].message_id, Some(msg_id));
 
         // Verify v2 knowledge base works on the upgraded DB.
         let folder = store.add_knowledge_folder("Docs", &docs_dir).unwrap();

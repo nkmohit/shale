@@ -1402,7 +1402,7 @@ async fn global_search_filters_flow_through_engine_to_sql() {
     .await;
 
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].message_id, user_msg_id);
+    assert_eq!(hits[0].message_id, Some(user_msg_id));
     assert_eq!(hits[0].role, Role::User);
     assert!(hits[0].has_code);
     assert!(

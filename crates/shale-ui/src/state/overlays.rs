@@ -5,7 +5,7 @@ use std::sync::Arc;
 use shale_core::late_keychain_note;
 use shale_core::{
     AppCommand, BranchMapRow, ConversationId, ConversationTree, MessageId, SearchHit,
-    SearchIndexStatus,
+    SearchHitSource, SearchIndexStatus,
 };
 
 use super::ShaleUiState;
@@ -215,7 +215,7 @@ impl ShaleUiState {
         let selected = self
             .filtered_search_hits()
             .get(self.global_search_selected)
-            .map(|hit| hit.message_id);
+            .map(|hit| (hit.conversation_id, hit.message_id));
         let shown = self.search_hits.len();
         self.search_hits
             .retain(|hit| hit.conversation_id != conversation_id);
@@ -224,7 +224,7 @@ impl ShaleUiState {
             self.global_search_selected = self
                 .filtered_search_hits()
                 .iter()
-                .position(|hit| Some(hit.message_id) == selected)
+                .position(|hit| Some((hit.conversation_id, hit.message_id)) == selected)
                 .unwrap_or(0);
         }
         // An answer still on its way may have been read before the deletion.
@@ -256,9 +256,12 @@ impl ShaleUiState {
         self.search_hits
             .iter()
             .filter(|hit| {
-                let role_ok = self.global_search_role_filter.is_none_or(|r| hit.role == r);
+                let is_title = hit.source == SearchHitSource::Title;
+                let role_ok = self
+                    .global_search_role_filter
+                    .is_none_or(|r| !is_title && hit.role == r);
                 let code_ok = !self.global_search_has_code_only
-                    || search_hit_has_code(hit, self.active_tree.as_ref());
+                    || (!is_title && search_hit_has_code(hit, self.active_tree.as_ref()));
                 role_ok && code_ok
             })
             .cloned()
@@ -282,11 +285,15 @@ impl ShaleUiState {
 /// Returns `true` if a [`SearchHit`] contains code markers in its backing message or snippet.
 #[must_use]
 pub fn search_hit_has_code(hit: &SearchHit, active_tree: Option<&ConversationTree>) -> bool {
+    if hit.source == SearchHitSource::Title {
+        return false;
+    }
     if hit.has_code || hit.snippet.contains("```") || hit.snippet.contains('`') {
         return true;
     }
-    if let Some(tree) = active_tree
-        && let Some(msg) = tree.get(hit.message_id)
+    if let Some(msg_id) = hit.message_id
+        && let Some(tree) = active_tree
+        && let Some(msg) = tree.get(msg_id)
     {
         return msg.content.contains("```") || msg.content.contains('`');
     }

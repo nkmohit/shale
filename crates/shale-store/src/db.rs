@@ -2268,7 +2268,10 @@ mod tests {
             .unwrap();
         assert_eq!(store.list_conversations().unwrap().len(), 1);
         assert_eq!(store.load_tree(conv.id).unwrap().len(), 1);
-        assert_eq!(store.search_messages("in-memory", 5).unwrap().0.len(), 1);
+        let (hits, _) = store.search_messages("in-memory", 5).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].source, shale_core::SearchHitSource::Title);
+        assert_eq!(hits[1].source, shale_core::SearchHitSource::Content);
         assert_eq!(store.compute_cost_summary().unwrap().total_requests, 0);
     }
 

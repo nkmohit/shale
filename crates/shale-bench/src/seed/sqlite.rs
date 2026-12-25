@@ -217,11 +217,12 @@ pub fn execute_fts5_search(
         hits.push(SearchHit {
             conversation_id,
             conversation_title: conv_title,
-            message_id,
+            message_id: Some(message_id),
             snippet,
             role,
             created_at,
             has_code: content.contains('`'),
+            source: shale_core::SearchHitSource::Content,
         });
     }
 

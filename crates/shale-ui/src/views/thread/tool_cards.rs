@@ -7,12 +7,13 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, ClipboardItem, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, div, prelude::*, px,
+    ParentElement as _, SharedString, Styled as _, StyledText, div, prelude::*, px,
 };
 use shale_core::{
     ConversationId, McpToolAnnotations, McpToolHint, MessageId, ToolApprovalState, ToolCallRecord,
 };
 
+use crate::state::find_case_insensitive_ranges;
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, kbd_chip, platform_shortcut,
     tabular_mono_features, text_tooltip,
@@ -20,6 +21,7 @@ use crate::theme::{
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::{ShaleRootView, approval_args};
 
+use super::find_bar::build_in_chat_highlight_styles;
 use super::message_row::{ToolCardData, ToolCardImages};
 use super::tool_arguments::{
     copy_tool_arguments, copy_tool_output, render_syntax_json_box, render_tool_hints,
@@ -73,6 +75,9 @@ pub(super) fn render_tool_call_card(
         always_allow,
         always_allow_staged,
         auto_approved,
+        name_find_matches,
+        find_query,
+        active_find_ix,
     } = card;
     let output_row = output.zip(out_toggle_focus);
     let is_pending = approval == ToolApprovalState::Pending;
@@ -287,6 +292,33 @@ pub(super) fn render_tool_call_card(
                             } else {
                                 ("mcp-tool-name", row_ix * 16 + tc_idx).into()
                             };
+                            let tool_name_child = if name_find_matches.is_empty() {
+                                tool_label.clone().into_any_element()
+                            } else {
+                                let highlights = if tool_label == tool_name {
+                                    build_in_chat_highlight_styles(
+                                        &name_find_matches,
+                                        active_find_ix,
+                                        &tool_label,
+                                        p,
+                                    )
+                                } else {
+                                    let local: Vec<(usize, std::ops::Range<usize>)> =
+                                        find_case_insensitive_ranges(&tool_label, &find_query)
+                                            .into_iter()
+                                            .enumerate()
+                                            .collect();
+                                    build_in_chat_highlight_styles(
+                                        &local,
+                                        usize::MAX,
+                                        &tool_label,
+                                        p,
+                                    )
+                                };
+                                StyledText::new(tool_label.clone())
+                                    .with_highlights(highlights)
+                                    .into_any_element()
+                            };
                             div()
                                 .id(tool_name_id)
                                 .test_support()
@@ -296,8 +328,8 @@ pub(super) fn render_tool_call_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
                                 .truncate()
-                                .tooltip(text_tooltip(tool_label.clone()))
-                                .child(tool_label)
+                                .tooltip(text_tooltip(tool_label))
+                                .child(tool_name_child)
                         }),
                 )
                 .child(
@@ -722,10 +754,32 @@ pub(super) fn render_tool_call_card(
                         let revealed_note = preview.revealed_label();
                         let differs_from_output = preview.differs_from_output;
                         let preview_text = preview.text;
+                        let out_content = if output.find_matches.is_empty() {
+                            preview_text.clone().into_any_element()
+                        } else {
+                            let highlights = if !differs_from_output {
+                                build_in_chat_highlight_styles(
+                                    &output.find_matches,
+                                    active_find_ix,
+                                    &preview_text,
+                                    p,
+                                )
+                            } else {
+                                let local: Vec<(usize, std::ops::Range<usize>)> =
+                                    find_case_insensitive_ranges(&preview_text, &find_query)
+                                        .into_iter()
+                                        .enumerate()
+                                        .collect();
+                                build_in_chat_highlight_styles(&local, usize::MAX, &preview_text, p)
+                            };
+                            StyledText::new(preview_text.clone())
+                                .with_highlights(highlights)
+                                .into_any_element()
+                        };
                         let out_box = div()
                             .id(("mcp-out-scroll", row_ix * 16 + tc_idx))
                             .test_support()
-                            .a11y_static_text(preview_text.clone())
+                            .a11y_static_text(preview_text)
                             .w_full()
                             .overflow_x_scroll()
                             .px(px(10.))
@@ -741,7 +795,7 @@ pub(super) fn render_tool_call_card(
                             .text_size(ui.px(11.5))
                             .font_family(mono.clone())
                             .text_color(if is_err { p.danger } else { p.muted_foreground })
-                            .child(preview_text);
+                            .child(out_content);
                         el.when_some(revealed_note, |el, note| {
                             el.child(approval_note(
                                 ("mcp-out-hidden-revealed", row_ix * 16 + tc_idx),

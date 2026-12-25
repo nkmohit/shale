@@ -1308,11 +1308,12 @@ fn zoom_keeps_every_overlay_control_in_view(cx: &mut TestAppContext) {
             .map(|_| shale_core::SearchHit {
                 conversation_id: conversation.id,
                 conversation_title: conversation.title.clone(),
-                message_id: shale_core::MessageId::new(),
+                message_id: Some(shale_core::MessageId::new()),
                 snippet: "The bounds of each control lie inside its visible area.".into(),
                 role: Role::User,
                 created_at: conversation.created_at,
                 has_code: false,
+                source: shale_core::SearchHitSource::Content,
             })
             .collect();
         let (handle, view, _captured) =

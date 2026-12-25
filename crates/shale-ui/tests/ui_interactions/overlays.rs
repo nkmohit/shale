@@ -88,10 +88,7 @@ fn global_search_filter_chips_and_enter_jump_to_conversation(cx: &mut TestAppCon
 
         assert!(!view.read(cx).state().global_search_open);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
-        assert_eq!(
-            view.read(cx).state().highlighted_message_id,
-            Some(expected_msg)
-        );
+        assert_eq!(view.read(cx).state().highlighted_message_id, expected_msg);
 
         let cmds = commands.lock().unwrap();
         assert!(cmds.iter().any(|c| matches!(
@@ -118,11 +115,12 @@ fn hit_for(tree: &ConversationTree, message_id: MessageId) -> SearchHit {
     SearchHit {
         conversation_id: tree.conversation().id,
         conversation_title: tree.conversation().title.clone(),
-        message_id,
+        message_id: Some(message_id),
         snippet: "\u{E000}original\u{E001} wording".into(),
         role: Role::User,
         created_at: chrono::Utc::now(),
         has_code: false,
+        source: shale_core::SearchHitSource::Content,
     }
 }
 
@@ -1248,11 +1246,12 @@ fn global_search_multi_window_interleaved_out_of_order_delivery(cx: &mut TestApp
     let make_hit = |title: &str, snippet: &str| shale_core::SearchHit {
         conversation_id: shale_core::ConversationId::new(),
         conversation_title: title.to_owned(),
-        message_id: shale_core::MessageId::new(),
+        message_id: Some(shale_core::MessageId::new()),
         snippet: snippet.to_owned(),
         role: Role::Assistant,
         created_at: chrono::Utc::now(),
         has_code: false,
+        source: shale_core::SearchHitSource::Content,
     };
     let hit_a1 = make_hit("Alpha Stale", "alpha stale hit");
     let hit_b1 = make_hit("Beta Current", "beta current hit");
@@ -3135,11 +3134,12 @@ fn global_search_filter_chips_requery_engine_with_sql_filters(cx: &mut TestAppCo
     state.search_hits = vec![SearchHit {
         conversation_id: shale_core::ConversationId::new(),
         conversation_title: "Distant Code Chat".into(),
-        message_id: MessageId::new(),
+        message_id: Some(MessageId::new()),
         snippet: "tokio runtime prose only without backticks…".into(),
         role: Role::User,
         created_at: chrono::Utc::now(),
         has_code: true,
+        source: shale_core::SearchHitSource::Content,
     }];
     let (handle, view, commands) = mount_window(cx, state);
     let search_cmds = || {
@@ -3210,4 +3210,132 @@ fn global_search_filter_chips_requery_engine_with_sql_filters(cx: &mut TestAppCo
             ("tokio".to_owned(), 50, None, false),
         ]
     );
+}
+
+#[gpui_kit::test]
+fn global_search_renders_source_badges_and_title_hit_opens_conversation(cx: &mut TestAppContext) {
+    use shale_core::SearchHitSource;
+
+    let mut state = demo_showcase_state();
+    let title_conv_id = shale_core::ConversationId::new();
+    let msg_conv_id = shale_core::ConversationId::new();
+    state.search_query = "roadmap".into();
+    state.search_hits = vec![
+        SearchHit {
+            conversation_id: title_conv_id,
+            conversation_title: "Quarterly roadmap".into(),
+            message_id: None,
+            snippet: "Quarterly \u{E000}roadmap\u{E001}".into(),
+            role: Role::System,
+            created_at: chrono::Utc::now(),
+            has_code: false,
+            source: SearchHitSource::Title,
+        },
+        SearchHit {
+            conversation_id: msg_conv_id,
+            conversation_title: "Diagnostics".into(),
+            message_id: Some(MessageId::new()),
+            snippet: "bisect \u{E000}roadmap\u{E001}".into(),
+            role: Role::Assistant,
+            created_at: chrono::Utc::now(),
+            has_code: false,
+            source: SearchHitSource::Reasoning,
+        },
+        SearchHit {
+            conversation_id: msg_conv_id,
+            conversation_title: "Diagnostics".into(),
+            message_id: Some(MessageId::new()),
+            snippet: "ECONNREFUSED \u{E000}roadmap\u{E001}".into(),
+            role: Role::Assistant,
+            created_at: chrono::Utc::now(),
+            has_code: false,
+            source: SearchHitSource::ToolOutput,
+        },
+        SearchHit {
+            conversation_id: msg_conv_id,
+            conversation_title: "Specs".into(),
+            message_id: Some(MessageId::new()),
+            snippet: "\u{E000}roadmap\u{E001}.pdf".into(),
+            role: Role::User,
+            created_at: chrono::Utc::now(),
+            has_code: false,
+            source: SearchHitSource::Attachment,
+        },
+    ];
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |root, cx| {
+            root.state.global_search_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        for idx in 0usize..4 {
+            assert!(
+                window.try_find(("search-hit-source", idx)).is_some(),
+                "expected source badge for hit {idx}"
+            );
+        }
+        window.press("enter", cx);
+        assert!(!view.read(cx).state().global_search_open);
+        assert_eq!(view.read(cx).state().highlighted_message_id, None);
+        assert_eq!(view.read(cx).state().pending_scroll_message_id, None);
+        let cmds = commands.lock().unwrap();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SelectConversation { conversation_id } if *conversation_id == title_conv_id
+        )));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn in_chat_find_auto_expands_and_collapses_matching_tool_output(cx: &mut TestAppContext) {
+    use shale_core::{ToolApprovalState, ToolCallOutput, ToolCallRecord};
+
+    let conv = Conversation::new("Tool output find");
+    let mut msg = Message::assistant(
+        conv.id,
+        None,
+        shale_core::ProviderKind::Anthropic,
+        shale_core::DEFAULT_MODEL_ID,
+        "See tool result above.",
+        shale_core::MessageStatus::Complete,
+    );
+    let mut tc = ToolCallRecord::pending("svc", "fetch_health", serde_json::json!({}));
+    tc.approval = ToolApprovalState::Approved;
+    tc.output = Some(ToolCallOutput {
+        content: "connect error: ECONNREFUSED 127.0.0.1:5432".into(),
+        is_error: true,
+        structured_content: None,
+        parts: Vec::new(),
+    });
+    let tc_id = tc.id;
+    msg.tool_calls.push(tc);
+    let tree = ConversationTree::from_messages(conv, vec![msg]).expect("valid tree");
+
+    let mut state = demo_showcase_state();
+    state.active_tree = Some(tree);
+    state.rebuild_active_path_cache();
+    state.expanded_tool_outputs.clear();
+
+    let (handle, view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press(&mod_shortcut("f"), cx);
+        let find_input = view.read(cx).in_chat_find_input().clone();
+        find_input.update(cx, |s, cx| {
+            s.set_value("ECONNREFUSED", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().in_chat_find_matches.len(), 1);
+        assert_eq!(window.find("in-chat-find-counter").label(), Some("1 / 1"));
+        assert!(view.read(cx).state().expanded_tool_outputs.contains(&tc_id));
+        assert!(window.try_find(("mcp-out-scroll", 0usize)).is_some());
+
+        view.update(cx, |root, cx| {
+            root.close_in_chat_find(window, cx);
+        });
+        assert!(!view.read(cx).state().expanded_tool_outputs.contains(&tc_id));
+    })
+    .unwrap();
 }
