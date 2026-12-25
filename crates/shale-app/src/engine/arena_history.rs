@@ -15,6 +15,33 @@ impl EngineState {
             .lock()
             .is_ok_and(|arenas| arenas.contains_key(&session_id))
     }
+
+    /// Schedules a leaderboard recomputation on `LaneKey::Arena` so updates stay ordered with
+    /// winner picks, deletions, and retries.
+    pub(super) fn dispatch_arena_leaderboard(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        self.enqueue_lane(LaneKey::Arena, async move {
+            state.emit_arena_leaderboard().await;
+        });
+    }
+
+    /// Computes and broadcasts the latest Arena leaderboard snapshot off the async runtime.
+    pub(super) async fn emit_arena_leaderboard(self: &Arc<Self>) {
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || store.arena_leaderboard()).await {
+            Ok(Ok(leaderboard)) => {
+                self.emit(CoreEvent::ArenaLeaderboard { leaderboard });
+            }
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "computing arena leaderboard failed");
+                self.emit(CoreEvent::ArenaLeaderboardFailed);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "arena leaderboard task panicked");
+                self.emit(CoreEvent::ArenaLeaderboardFailed);
+            }
+        }
+    }
 }
 
 pub(super) async fn handle_list_arena_sessions(
@@ -168,10 +195,13 @@ pub(super) async fn handle_delete_arena_session(
     match tokio::task::spawn_blocking(move || store.delete_arena_session(session_id)).await {
         // Also emitted when the row was already gone, so stale history rows disappear.
         // The usage ledger keeps the spend, so the totals do not change.
-        Ok(Ok(_)) => {
+        Ok(Ok(deleted)) => {
             state.emit(CoreEvent::ArenaSessionDeleted { session_id });
             // Its ratings went with it.
             state.dispatch_rating_summary();
+            if deleted {
+                state.emit_arena_leaderboard().await;
+            }
         }
         Ok(Err(err)) => state.notify(
             NotificationLevel::Error,

@@ -632,6 +632,7 @@ impl Render for ShaleRootView {
                         this.state.arena_param_editor = None;
                     } else {
                         this.state.arena_history.open = false;
+                        this.state.arena_leaderboard.open = false;
                     }
                 }
                 if had_dialog_overlay {

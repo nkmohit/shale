@@ -525,6 +525,7 @@ pub(super) async fn handle_retry_arena_column(
         return;
     }
 
+    let cleared_winner = stored.winner == Some(column_index);
     let restarted = {
         let Ok(mut arenas) = state.active_arenas.lock() else {
             return;
@@ -610,6 +611,9 @@ pub(super) async fn handle_retry_arena_column(
         rating: None,
     });
     state.dispatch_rating_summary();
+    if cleared_winner {
+        state.emit_arena_leaderboard().await;
+    }
     tokio::spawn(with_notice_scope(
         NoticeScope::Window(window_id),
         run_arena_column(Arc::clone(state), request, col_cancel),
@@ -1257,6 +1261,7 @@ async fn finish_arena_column(
     let mut saved_ok = false;
     let mut col_cost_meta = None;
     let mut session_has_usage = false;
+    let mut session_has_winner = false;
     // Once a winner is picked, a slower column joins the branches when it completes.
     let late_branch = snapshot.clone().filter(|sess| {
         sess.context.is_some()
@@ -1268,6 +1273,7 @@ async fn finish_arena_column(
     });
     if let Some(sess) = snapshot {
         session_has_usage = sess.columns.iter().any(|c| c.usage.is_some());
+        session_has_winner = sess.winner.is_some();
         col_cost_meta = sess.columns.get(column_index).map(|c| {
             let started_at = c.started_at.unwrap_or(sess.created_at);
             (
@@ -1332,6 +1338,9 @@ async fn finish_arena_column(
         } else if is_last_column && session_has_usage {
             state.emit_cost_summary().await;
         }
+        if is_last_column && session_has_winner {
+            state.dispatch_arena_leaderboard();
+        }
     }
 }
 
@@ -1374,6 +1383,7 @@ pub(super) async fn handle_pick_arena_winner(
                 session_id,
                 column_index,
             });
+            state.emit_arena_leaderboard().await;
             let winner_id = session
                 .columns
                 .get(column_index)

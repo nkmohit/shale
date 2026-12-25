@@ -26,6 +26,8 @@ impl ShaleRootView {
         history.open = !history.open;
         history.confirm_delete = None;
         if history.open {
+            self.state.arena_leaderboard.open = false;
+            let history = &mut self.state.arena_history;
             history.limit = ARENA_HISTORY_PAGE_SIZE;
             history.load_failed = false;
             let limit = history.limit;

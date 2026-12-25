@@ -223,6 +223,7 @@ impl ShaleRootView {
                         )
                     })
                     .child(self.render_arena_history_toggle(cx))
+                    .child(self.render_arena_leaderboard_toggle(compact_topbar, cx))
                     .child(
                         Button::new("arena-diff-toggle")
                             .outline()
@@ -1930,6 +1931,8 @@ impl ShaleRootView {
                     .map(|this| {
                         if self.state.arena_history.open {
                             this.child(self.render_arena_history(p, cx))
+                        } else if self.state.arena_leaderboard.open {
+                            this.child(self.render_arena_leaderboard(p, cx))
                         } else {
                             this.when_some(column_nav, |this, nav| this.child(nav))
                                 .child(cols_viewport)

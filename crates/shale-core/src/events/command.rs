@@ -156,6 +156,8 @@ pub enum AppCommand {
     },
     /// Permanently deletes a persisted arena session.
     DeleteArenaSession { session_id: ArenaSessionId },
+    /// Requests aggregated Arena win/loss, win-rate, Elo, latency, cost, and head-to-head rankings.
+    LoadArenaLeaderboard,
     /// Rates a finished chat reply or Arena column, replacing any earlier rating.
     /// `None` takes the rating back, together with its note.
     RateReply {

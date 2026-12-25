@@ -894,6 +894,7 @@ impl ShaleUiState {
                 self.arena_session = Some(*session);
                 self.arena_param_editor = None;
                 self.arena_history.open = false;
+                self.arena_leaderboard.open = false;
                 self.mark_seen(ActivitySource::Arena);
                 // A late reply to an earlier request must not replace this run.
                 self.arena_history.pending_reopen = None;
@@ -947,6 +948,13 @@ impl ShaleUiState {
                     self.arena_session = None;
                     self.invalidate_arena_text_cache();
                 }
+            }
+            CoreEvent::ArenaLeaderboard { leaderboard } => {
+                self.arena_leaderboard.data = Some(leaderboard);
+                self.arena_leaderboard.load_failed = false;
+            }
+            CoreEvent::ArenaLeaderboardFailed => {
+                self.arena_leaderboard.load_failed = true;
             }
             CoreEvent::ArenaDelta {
                 session_id,

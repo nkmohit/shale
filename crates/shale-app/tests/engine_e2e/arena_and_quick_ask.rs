@@ -1239,6 +1239,82 @@ async fn arena_history_lists_reopens_and_deletes_persisted_sessions() {
 }
 
 #[tokio::test]
+async fn arena_leaderboard_loads_and_refreshes_on_vote_and_delete() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let lb_event = |ev| match ev {
+        CoreEvent::ArenaLeaderboard { leaderboard } => Some(leaderboard),
+        _ => None,
+    };
+
+    // 1. Empty store returns empty standings.
+    handle.send(AppCommand::LoadArenaLeaderboard).unwrap();
+    let empty = recv_until(&mut rx, Duration::from_secs(3), lb_event).await;
+    assert_eq!(empty.total_voted_sessions, 0);
+    assert!(empty.standings.is_empty());
+
+    // 2. Save two completed unvoted sessions; picking a winner broadcasts refreshed leaderboard.
+    let make_completed = |prompt: &str, minutes_ago: i64, m0: &str, m1: &str| {
+        let mut c0 = shale_core::ArenaColumn::new(ProviderKind::OpenAi, m0, ModelParams::default());
+        c0.status = MessageStatus::Complete;
+        c0.content = "A".into();
+        let mut c1 =
+            shale_core::ArenaColumn::new(ProviderKind::Anthropic, m1, ModelParams::default());
+        c1.status = MessageStatus::Complete;
+        c1.content = "B".into();
+        let mut s = shale_core::ArenaSession::new(prompt, vec![c0, c1]).unwrap();
+        s.created_at = chrono::Utc::now() - chrono::Duration::minutes(minutes_ago);
+        store.save_arena_session(&s).unwrap();
+        s
+    };
+    let s1 = make_completed("First", 10, "gpt-4.1", "claude-sonnet-4");
+    let s2 = make_completed("Second", 5, "gpt-4.1", "claude-sonnet-4");
+
+    handle
+        .send(AppCommand::PickArenaWinner {
+            session_id: s1.id,
+            column_index: 0,
+        })
+        .unwrap();
+    let after_vote1 = recv_until(&mut rx, Duration::from_secs(3), lb_event).await;
+    assert_eq!(after_vote1.total_voted_sessions, 1);
+    assert_eq!(after_vote1.unvoted_sessions, 1);
+    assert_eq!(after_vote1.standings[0].model_id, "gpt-4.1");
+    assert_eq!(after_vote1.standings[0].wins, 1);
+
+    handle
+        .send(AppCommand::PickArenaWinner {
+            session_id: s2.id,
+            column_index: 1,
+        })
+        .unwrap();
+    let after_vote2 = recv_until(&mut rx, Duration::from_secs(3), lb_event).await;
+    assert_eq!(after_vote2.total_voted_sessions, 2);
+    assert_eq!(after_vote2.unvoted_sessions, 0);
+    assert_eq!(after_vote2.head_to_head[0].wins_a, 1);
+    assert_eq!(after_vote2.head_to_head[0].wins_b, 1);
+
+    // 3. Deleting a voted session broadcasts refreshed leaderboard without that vote.
+    handle
+        .send(AppCommand::DeleteArenaSession { session_id: s1.id })
+        .unwrap();
+    let after_delete = recv_until(&mut rx, Duration::from_secs(3), lb_event).await;
+    assert_eq!(after_delete.total_voted_sessions, 1);
+    assert_eq!(after_delete.standings[0].model_id, "claude-sonnet-4");
+    assert_eq!(after_delete.standings[0].wins, 1);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
 async fn unreadable_arena_session_is_skipped_with_a_notice() {
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());

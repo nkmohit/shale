@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use shale_core::{ArenaSession, ArenaSessionId, ConversationId, CoreError, Message, MessageId};
+use shale_core::{
+    ArenaLeaderboard, ArenaLeaderboardBuilder, ArenaSession, ArenaSessionId, ConversationId,
+    CoreError, Message, MessageId,
+};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
@@ -159,6 +162,26 @@ impl Store {
                 "DELETE FROM arena_sessions WHERE id = ?1",
                 params![id.to_string()],
             )? > 0)
+        })
+    }
+
+    /// Aggregates persisted voted Arena sessions into per-model standings, Elo ratings,
+    /// average TTFT/throughput/cost, and pairwise head-to-head records.
+    ///
+    /// Streams sessions chronologically (`created_at, id`) one row at a time so memory stays
+    /// proportional to the number of distinct models and pairs rather than all stored responses.
+    /// Unreadable rows are counted in [`ArenaLeaderboard::skipped_sessions`].
+    pub fn arena_leaderboard(&self) -> StoreResult<ArenaLeaderboard> {
+        self.with_read_conn(|conn| {
+            let mut builder = ArenaLeaderboardBuilder::new();
+            visit_arena_sessions(conn, |_prompt, row| {
+                match row {
+                    Ok(session) => builder.record_session(&session),
+                    Err(_) => builder.record_unreadable(),
+                }
+                Ok(())
+            })?;
+            Ok(builder.finish())
         })
     }
 }
