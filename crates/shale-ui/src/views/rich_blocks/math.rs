@@ -529,26 +529,25 @@ fn render_math_node(
                 .into_any_element()
         }
         MathNode::Accent { kind, body } => {
-            let rendered = MathNode::Accent {
-                kind: *kind,
-                body: body.clone(),
-            }
-            .render_unicode();
             let overline = matches!(kind, AccentKind::Overline | AccentKind::Bar);
+            let body_unicode = overline.then(|| body.render_unicode());
+            let use_border = body_unicode
+                .as_deref()
+                .is_some_and(|text| text.chars().count() > 1);
+            let display_text = if use_border {
+                body_unicode.unwrap_or_default()
+            } else {
+                node.render_unicode()
+            };
             div()
-                .when(
-                    overline && body.render_unicode().chars().count() > 1,
-                    |this| this.border_t_1().border_color(p.foreground.opacity(0.75)),
-                )
+                .when(use_border, |this| {
+                    this.border_t_1().border_color(p.foreground.opacity(0.75))
+                })
                 .text_size(ui.px(base_px))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.foreground)
                 .whitespace_nowrap()
-                .child(if overline && body.render_unicode().chars().count() > 1 {
-                    body.render_unicode()
-                } else {
-                    rendered
-                })
+                .child(display_text)
                 .into_any_element()
         }
         MathNode::Matrix { style, rows } => {
@@ -585,12 +584,8 @@ fn render_math_node(
                 .child(grid)
                 .into_any_element()
         }
-        MathNode::Styled { style, body } => {
-            let rendered = MathNode::Styled {
-                style: *style,
-                body: body.clone(),
-            }
-            .render_unicode();
+        MathNode::Styled { style, .. } => {
+            let rendered = node.render_unicode();
             let mut el = div()
                 .text_size(ui.px(base_px))
                 .text_color(p.foreground)

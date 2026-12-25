@@ -236,21 +236,31 @@ impl ShaleRootView {
 
         // A model can have ratings without usage: replies in an imported chat can be
         // rated, but were not paid for here.
-        let mut listed = summary.clone();
-        for rated in ratings {
-            if !summary.by_model.iter().any(|used| {
+        let has_unbilled_ratings = ratings.iter().any(|rated| {
+            !summary.by_model.iter().any(|used| {
                 used.provider_kind == rated.provider_kind && used.model_id == rated.model_id
-            }) {
-                listed.by_model.push(ModelCostBreakdown {
-                    provider_kind: rated.provider_kind,
-                    model_id: rated.model_id.clone(),
-                    request_count: 0,
-                    unpriced_requests: 0,
-                    usage: TokenUsage::default(),
-                    cost_usd: 0.0,
-                });
+            })
+        });
+        let listed = if has_unbilled_ratings {
+            let mut copy = summary.clone();
+            for rated in ratings {
+                if !summary.by_model.iter().any(|used| {
+                    used.provider_kind == rated.provider_kind && used.model_id == rated.model_id
+                }) {
+                    copy.by_model.push(ModelCostBreakdown {
+                        provider_kind: rated.provider_kind,
+                        model_id: rated.model_id.clone(),
+                        request_count: 0,
+                        unpriced_requests: 0,
+                        usage: TokenUsage::default(),
+                        cost_usd: 0.0,
+                    });
+                }
             }
-        }
+            std::borrow::Cow::Owned(copy)
+        } else {
+            std::borrow::Cow::Borrowed(&summary)
+        };
         let providers = listed.by_provider();
         // Approval of one model, or of all models of a provider.
         let approval_of = |kind: ProviderKind, model_id: Option<&str>| {

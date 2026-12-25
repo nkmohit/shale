@@ -1,7 +1,7 @@
 //! Which entries the command palette shows for a query, and in which order.
 
-use gpui_kit::Context;
 use gpui_kit::component::IconName;
+use gpui_kit::{Context, SharedString};
 use shale_core::{ProviderId, ProviderKind, ThemeAppearance};
 
 use crate::actions::{
@@ -60,13 +60,62 @@ pub(super) fn is_fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
     false
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle` must already be lowercase ASCII).
+#[inline]
+fn contains_ascii_lower(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = h.len() - n.len();
+    let mut i = 0usize;
+    while i <= end {
+        let b = h[i];
+        if (b == first || b == first_upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation ASCII case-insensitive fuzzy subsequence check (`needle` must already be lowercase ASCII).
+fn is_fuzzy_subsequence_ascii_lower(needle_lower: &str, haystack: &str) -> bool {
+    let mut needle_bytes = needle_lower
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\t'..=b'\r'))
+        .peekable();
+    if needle_bytes.peek().is_none() {
+        return false;
+    }
+    let mut matched = 0usize;
+    for b in haystack.bytes() {
+        if let Some(&target) = needle_bytes.peek()
+            && b.to_ascii_lowercase() == target
+        {
+            needle_bytes.next();
+            matched += 1;
+            if needle_bytes.peek().is_none() {
+                return matched >= 3;
+            }
+        }
+    }
+    false
+}
+
 /// Label, subtitle, and search text of one model in the Command Palette.
 pub(crate) struct PaletteModelRow {
     pub(super) provider_id: Option<ProviderId>,
     pub(super) provider_kind: ProviderKind,
     pub(super) model_id: String,
-    pub(super) label: String,
-    pub(super) subtitle: String,
+    pub(super) label: SharedString,
+    pub(super) subtitle: SharedString,
     label_lower: String,
     subtitle_lower: String,
     /// Model ID, display name, and provider names.
@@ -100,8 +149,8 @@ fn build_palette_model_rows(state: &ShaleUiState) -> Vec<PaletteModelRow> {
                 provider_id: option.provider_id,
                 provider_kind: option.provider,
                 model_id: option.model_id.clone(),
-                label,
-                subtitle,
+                label: label.into(),
+                subtitle: subtitle.into(),
             }
         })
         .collect()
@@ -116,6 +165,43 @@ pub(super) fn palette_match_score(
 ) -> Option<u8> {
     if query.raw.is_empty() {
         return Some(0);
+    }
+    let subtitle_str = subtitle.unwrap_or("");
+    if query.raw.is_ascii()
+        && group.is_ascii()
+        && label.is_ascii()
+        && subtitle_str.is_ascii()
+        && search_terms.iter().all(|s| s.is_ascii())
+    {
+        if contains_ascii_lower(label, query.raw)
+            || search_terms
+                .iter()
+                .any(|t| contains_ascii_lower(t, query.raw))
+        {
+            return Some(0);
+        }
+        if contains_ascii_lower(subtitle_str, query.raw) || contains_ascii_lower(group, query.raw) {
+            return Some(1);
+        }
+        if query.tokens.len() > 1
+            && query.tokens.iter().all(|tok| {
+                contains_ascii_lower(label, tok)
+                    || contains_ascii_lower(subtitle_str, tok)
+                    || contains_ascii_lower(group, tok)
+                    || search_terms.iter().any(|t| contains_ascii_lower(t, tok))
+            })
+        {
+            return Some(2);
+        }
+        if query.allow_fuzzy
+            && (is_fuzzy_subsequence_ascii_lower(query.raw, label)
+                || search_terms
+                    .iter()
+                    .any(|t| is_fuzzy_subsequence_ascii_lower(query.raw, t)))
+        {
+            return Some(3);
+        }
+        return None;
     }
     let terms_l: Vec<String> = search_terms.iter().map(|s| s.to_lowercase()).collect();
     palette_match_score_lowercase(
@@ -345,7 +431,8 @@ impl ShaleRootView {
                         label: command.label.into(),
                         subtitle: self
                             .tool_call_subtitle(&command.action)
-                            .or_else(|| command.subtitle.map(str::to_owned)),
+                            .map(SharedString::from)
+                            .or_else(|| command.subtitle.map(SharedString::new_static)),
                         shortcut: match command.action {
                             // The user can change this one.
                             PaletteAction::OpenQuickAsk => {
@@ -376,7 +463,7 @@ impl ShaleRootView {
                     PaletteEntry {
                         group: "ACTIONS",
                         icon: settings_tab_icon(tab),
-                        label,
+                        label: label.into(),
                         subtitle: Some(subtitle.into()),
                         shortcut: None,
                         needs_explicit_choice: false,
@@ -424,7 +511,7 @@ impl ShaleRootView {
                         group: "ACTIONS",
                         icon: IconName::Cpu,
                         label: label.into(),
-                        subtitle: Some(subtitle),
+                        subtitle: Some(subtitle.into()),
                         shortcut: None,
                         needs_explicit_choice: false,
                         action: PaletteAction::UnloadActiveModel,
@@ -443,8 +530,8 @@ impl ShaleRootView {
                     PaletteEntry {
                         group: "CHATS",
                         icon: IconName::FileText,
-                        label: conv.title.clone(),
-                        subtitle: Some(relative_time_short(conv.updated_at)),
+                        label: conv.title.as_str().into(),
+                        subtitle: Some(relative_time_short(conv.updated_at).into()),
                         shortcut: None,
                         needs_explicit_choice: false,
                         action: PaletteAction::SelectConversation(conv.id),
@@ -505,8 +592,8 @@ impl ShaleRootView {
                     PaletteEntry {
                         group: "PRESETS",
                         icon: IconName::Cpu,
-                        label,
-                        subtitle: Some(preset.description.clone()),
+                        label: label.into(),
+                        subtitle: Some(preset.description.as_str().into()),
                         shortcut: None,
                         needs_explicit_choice: false,
                         action: PaletteAction::SelectPreset(preset.id),
@@ -568,7 +655,7 @@ impl ShaleRootView {
                             } else {
                                 IconName::Sun
                             },
-                            label,
+                            label: label.into(),
                             subtitle: Some(subtitle.into()),
                             shortcut: None,
                             needs_explicit_choice: false,
@@ -590,7 +677,7 @@ impl ShaleRootView {
                         PaletteEntry {
                             group: "THEMES",
                             icon: IconName::Palette,
-                            label,
+                            label: label.into(),
                             subtitle: Some("Imported Zed theme".into()),
                             shortcut: None,
                             needs_explicit_choice: false,

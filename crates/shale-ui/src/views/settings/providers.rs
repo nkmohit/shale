@@ -48,8 +48,8 @@ impl ShaleRootView {
         let mono = cx.theme().mono_font_family.clone();
         let vw: f32 = window.viewport_size().width.into();
         let single_col = vw < 1160.0;
-        let providers = self.state.providers.clone();
-        let discovered = self.state.discovered_runtimes.clone();
+        let providers = &self.state.providers;
+        let discovered = &self.state.discovered_runtimes;
         let scanning = self.state.local_discovery_in_progress;
 
         // Local Runtime Auto-Discovery panel
@@ -116,8 +116,10 @@ impl ShaleRootView {
 
         if !discovered.is_empty() {
             let mut rt_list = v_flex().w_full().gap(px(6.));
-            for (r_idx, rt) in discovered.into_iter().enumerate() {
+            for (r_idx, rt) in discovered.iter().enumerate() {
                 let preset_id = rt.preset_id.clone();
+                let display_name: SharedString = rt.display_name.as_str().into();
+                let base_url: SharedString = rt.base_url.as_str().into();
                 let online = rt.online;
                 let models_preview = if rt.models.is_empty() {
                     "No loaded models reported".to_owned()
@@ -141,7 +143,7 @@ impl ShaleRootView {
                             .id(SharedString::from(format!("discovered-runtime-{r_idx}")))
                             .role(AccessRole::Group)
                             .test_support()
-                            .aria_label(rt.display_name.clone())
+                            .aria_label(display_name.clone())
                             .px(px(10.))
                             .py(px(8.))
                             .rounded(px(6.))
@@ -174,19 +176,19 @@ impl ShaleRootView {
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(p.foreground)
-                                                    .child(rt.display_name.clone()),
+                                                    .child(display_name),
                                             )
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
                                                         "discovered-runtime-url-{r_idx}"
                                                     )))
-                                                    .a11y_static_text(rt.base_url.clone())
+                                                    .a11y_static_text(base_url.clone())
                                                     .text_size(px(11.))
                                                     .font_family(mono.clone())
                                                     .text_color(p.tertiary)
                                                     .truncate()
-                                                    .child(rt.base_url),
+                                                    .child(base_url),
                                             ),
                                     )
                                     .child(

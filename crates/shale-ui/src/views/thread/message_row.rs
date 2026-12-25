@@ -50,18 +50,18 @@ const CITATION_IDS_PER_ROW: usize = shale_core::KnowledgeCitation::MAX_INDEX + 1
 /// What a tool call card shows. Leaves out the arguments, the output and the provider state of
 /// the [`shale_core::ToolCallRecord`], which can be hundreds of kilobytes, so that drawing a row
 /// never copies them.
-pub(super) struct ToolCardData {
+pub(super) struct ToolCardData<'a> {
     pub(super) id: ToolCallId,
-    pub(super) server_id: String,
-    pub(super) tool_name: String,
+    pub(super) server_id: &'a str,
+    pub(super) tool_name: &'a str,
     /// Service that a web search sends the query to.
-    pub(super) destination: Option<String>,
-    pub(super) approval: ToolApprovalState,
+    pub(super) destination: Option<&'a str>,
+    pub(super) approval: &'a ToolApprovalState,
     /// `true` while the owning assistant message is still pending or streaming.
     pub(super) message_in_progress: bool,
     /// Why Shale asks although the tool is always allowed.
     pub(super) suspended_grant: Option<String>,
-    pub(super) args_preview: approval_args::ApprovalArgsPreview,
+    pub(super) args_preview: Arc<approval_args::ApprovalArgsPreview>,
     pub(super) output: Option<ToolCardOutput>,
     pub(super) is_primary_pending: bool,
     pub(super) always_allow: bool,
@@ -82,6 +82,7 @@ pub(super) struct ToolCardOutput {
 }
 
 /// The images of a finished tool call.
+#[derive(Default)]
 pub(super) struct ToolCardImages {
     pub(super) tiles: Vec<gpui_kit::AnyElement>,
     /// Number of further images, for which there is no tile.
@@ -89,7 +90,7 @@ pub(super) struct ToolCardImages {
 }
 
 struct ReasoningRowData {
-    tok_hint: String,
+    tok_hint: SharedString,
     open: bool,
     /// Empty while the disclosure is closed.
     pub(super) text: SharedString,
@@ -97,8 +98,43 @@ struct ReasoningRowData {
     active_find_ix: usize,
 }
 
+/// Returns `true` when `always_allow_tools` contains `"{server_id}::{tool_name}"` without
+/// allocating a `String` for common key lengths (or when the set is empty).
+fn has_always_allow_tool(
+    allowed: &std::collections::HashSet<String>,
+    server_id: &str,
+    tool_name: &str,
+) -> bool {
+    if allowed.is_empty() {
+        return false;
+    }
+    let sep = shale_core::mcp::SCOPED_TOOL_KEY_SEPARATOR;
+    let total = server_id.len() + sep.len() + tool_name.len();
+    if total <= 256 {
+        let mut buf = [0u8; 256];
+        let s = server_id.as_bytes();
+        let p = sep.as_bytes();
+        let t = tool_name.as_bytes();
+        buf[..s.len()].copy_from_slice(s);
+        buf[s.len()..s.len() + p.len()].copy_from_slice(p);
+        buf[s.len() + p.len()..total].copy_from_slice(t);
+        if let Ok(key) = std::str::from_utf8(&buf[..total]) {
+            return allowed.contains(key);
+        }
+    }
+    allowed.contains(&shale_core::mcp::scoped_tool_key(server_id, tool_name))
+}
+
 /// The images to show for each of `calls`, and how many more it has. Copies share the image data.
 fn shown_tool_images(calls: &[ToolCallRecord]) -> Vec<(ToolCallId, Vec<ToolImage>, usize)> {
+    let has_any_image = calls.iter().any(|call| {
+        call.output
+            .as_ref()
+            .is_some_and(|out| out.images().next().is_some())
+    });
+    if !has_any_image {
+        return Vec::new();
+    }
     let counts: Vec<usize> = calls
         .iter()
         .map(|call| call.output.as_ref().map_or(0, |out| out.images().count()))
@@ -262,7 +298,8 @@ pub(super) fn render_message_row(
         actions_row,
         reasoning_info,
         citations_info,
-        tool_cards_data,
+        has_tool_calls,
+        tool_cards,
         awaiting_image,
     ) = {
         let root = view.read(cx);
@@ -314,8 +351,8 @@ pub(super) fn render_message_row(
             Vec::new()
         };
 
-        let timestamp =
-            show_timestamps.then(|| root.state.format_message_timestamp(msg.created_at));
+        let timestamp: Option<SharedString> = show_timestamps
+            .then(|| SharedString::from(root.state.format_message_timestamp(msg.created_at)));
 
         // Header bar
         let role_glyph = if is_user {
@@ -355,15 +392,15 @@ pub(super) fn render_message_row(
                 .child(provider_short_badge(kind))
         };
 
-        let role_name: String = match msg.role {
-            Role::User => "You".into(),
+        let role_name: SharedString = match msg.role {
+            Role::User => SharedString::new_static("You"),
             Role::Assistant => msg
                 .model_id
                 .as_deref()
-                .map(friendly_model_name)
-                .unwrap_or_else(|| "Assistant".into()),
-            Role::System => "System".into(),
-            Role::Tool => "Tool".into(),
+                .map(|id| SharedString::from(friendly_model_name(id)))
+                .unwrap_or_else(|| SharedString::new_static("Assistant")),
+            Role::System => SharedString::new_static("System"),
+            Role::Tool => SharedString::new_static("Tool"),
         };
 
         let provider_tag = msg.provider_id.map(|kind| {
@@ -410,12 +447,12 @@ pub(super) fn render_message_row(
         if is_assistant && is_streaming {
             let reduced_motion = root.is_reduced_motion(cx);
             // The samples come from earlier text replies. A picture has no speed.
-            let sparkline_samples = if is_image_reply {
-                Vec::new()
+            let sample_slice: &[f32] = if is_image_reply {
+                &[]
             } else {
-                root.state.token_rate_samples.clone()
+                &root.state.token_rate_samples
             };
-            let current_tps = sparkline_samples
+            let current_tps = sample_slice
                 .last()
                 .copied()
                 .filter(|&tps| tps.is_finite() && tps >= 0.5)
@@ -427,6 +464,11 @@ pub(super) fn render_message_row(
             let streaming_label = current_tps
                 .and_then(|tps| format_tokens_per_sec(f64::from(tps)))
                 .unwrap_or_else(|| "Streaming…".into());
+            let sparkline_samples = if !reduced_motion && !is_image_reply {
+                sample_slice.to_vec()
+            } else {
+                Vec::new()
+            };
             telemetry = telemetry.child(
                 h_flex()
                     .id(SharedString::from(format!("streaming-tps-badge-{ix}")))
@@ -462,7 +504,7 @@ pub(super) fn render_message_row(
             if let Some(&(round, max_rounds)) =
                 root.state.tool_round_progress.get(&(conv_id, msg_id))
             {
-                let round_label = format!("Tool round {round}/{max_rounds}");
+                let round_label: SharedString = format!("Tool round {round}/{max_rounds}").into();
                 telemetry = telemetry.child(
                     div()
                         .id(SharedString::from(format!("tool-round-badge-{ix}")))
@@ -487,23 +529,34 @@ pub(super) fn render_message_row(
                 );
             }
         } else if is_assistant {
-            let mut parts: Vec<String> = Vec::new();
+            let mut parts: [Option<String>; 4] = [None, None, None, None];
+            let mut part_count = 0usize;
             if let Some(lat) = msg.latency {
-                parts.push(format!("{}ms", lat.ttft_ms));
+                parts[part_count] = Some(format!("{}ms", lat.ttft_ms));
+                part_count += 1;
                 if let Some(tps_label) = format_tokens_per_sec(lat.tokens_per_sec) {
-                    parts.push(tps_label);
+                    parts[part_count] = Some(tps_label);
+                    part_count += 1;
                 }
             }
             if let Some(usage) = msg.usage {
-                parts.push(format!("{} tok", format_number(usage.total_tokens())));
-                parts.push(
+                parts[part_count] = Some(format!("{} tok", format_number(usage.total_tokens())));
+                part_count += 1;
+                parts[part_count] = Some(
                     msg.estimated_cost_usd()
                         .map_or_else(|| "cost unknown".to_owned(), format_usd),
                 );
+                part_count += 1;
             }
-            if !parts.is_empty() {
-                let telemetry_text = parts.join(" · ");
-                let last_part = parts.len() - 1;
+            if part_count > 0 {
+                let mut telemetry_text = String::new();
+                for part in parts.iter().take(part_count).flatten() {
+                    if !telemetry_text.is_empty() {
+                        telemetry_text.push_str(" · ");
+                    }
+                    telemetry_text.push_str(part);
+                }
+                let last_part = part_count - 1;
                 telemetry = telemetry.child(
                     h_flex()
                         .id(SharedString::from(format!("msg-telemetry-{ix}")))
@@ -519,17 +572,23 @@ pub(super) fn render_message_row(
                         // One item per value, so that a narrow row breaks between values.
                         .flex_wrap()
                         .gap_x(ui.px(6.))
-                        .children(parts.into_iter().enumerate().map(|(part_ix, part)| {
-                            div()
-                                .id(SharedString::from(format!("msg-telemetry-{ix}-{part_ix}")))
-                                .test_support()
-                                .flex_shrink_0()
-                                .child(if part_ix < last_part {
-                                    format!("{part} ·")
-                                } else {
-                                    part
-                                })
-                        })),
+                        .children(parts.into_iter().take(part_count).enumerate().filter_map(
+                            |(part_ix, part)| {
+                                let mut part = part?;
+                                if part_ix < last_part {
+                                    part.push_str(" ·");
+                                }
+                                Some(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "msg-telemetry-{ix}-{part_ix}"
+                                        )))
+                                        .test_support()
+                                        .flex_shrink_0()
+                                        .child(part),
+                                )
+                            },
+                        )),
                 );
             }
         } else if is_user {
@@ -816,83 +875,87 @@ pub(super) fn render_message_row(
 
         // Error banner if message failed
         let error_banner = match &msg.status {
-            MessageStatus::Error(err) => Some(
-                v_flex()
-                    .id(("message-error", ix))
-                    .test_support()
-                    .w_full()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .bg(p.danger.opacity(0.10))
-                    .border_1()
-                    .border_color(p.danger.opacity(0.35))
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap(px(8.))
-                            .items_center()
-                            .child(
-                                Icon::new(IconName::CircleAlert)
-                                    .small()
-                                    .text_color(p.danger),
-                            )
-                            .child(
-                                div()
-                                    .id(("message-error-text", ix))
-                                    .test_support()
-                                    .a11y_static_text(err.clone())
-                                    // Without this the item cannot shrink below its
-                                    // unwrapped text, and the end of the error is cut off.
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(ui.px(12.5))
-                                    .text_color(p.danger_on_tint)
-                                    .child(err.clone()),
-                            ),
-                    )
-                    .when(is_missing_key_error(err), |this| {
-                        let error_provider = msg.provider_id.unwrap_or(root.state.active_provider);
-                        let view_add_key = view.clone();
-                        let view_switch = view.clone();
-                        this.child(
+            MessageStatus::Error(err) => {
+                let err_shared: SharedString = err.as_str().into();
+                Some(
+                    v_flex()
+                        .id(("message-error", ix))
+                        .test_support()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .bg(p.danger.opacity(0.10))
+                        .border_1()
+                        .border_color(p.danger.opacity(0.35))
+                        .gap(px(8.))
+                        .child(
                             h_flex()
-                                .gap(ui.px(6.))
+                                .w_full()
+                                .gap(px(8.))
+                                .items_center()
                                 .child(
-                                    Button::new(("msg-add-api-key", ix))
-                                        .outline()
-                                        .xsmall()
-                                        .label("Add API key")
-                                        .on_click(move |_, window, cx| {
-                                            view_add_key.update(cx, |this, cx| {
-                                                this.open_provider_settings(
-                                                    None,
-                                                    error_provider,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                    Icon::new(IconName::CircleAlert)
+                                        .small()
+                                        .text_color(p.danger),
                                 )
                                 .child(
-                                    Button::new(("msg-switch-model", ix))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Switch model")
-                                        .on_click(move |_, window, cx| {
-                                            view_switch.update(cx, |this, cx| {
-                                                this.open_model_picker(
-                                                    ModelPickerTarget::ActiveChat,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                    div()
+                                        .id(("message-error-text", ix))
+                                        .test_support()
+                                        .a11y_static_text(err_shared.clone())
+                                        // Without this the item cannot shrink below its
+                                        // unwrapped text, and the end of the error is cut off.
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(ui.px(12.5))
+                                        .text_color(p.danger_on_tint)
+                                        .child(err_shared),
                                 ),
                         )
-                    }),
-            ),
+                        .when(is_missing_key_error(err), |this| {
+                            let error_provider =
+                                msg.provider_id.unwrap_or(root.state.active_provider);
+                            let view_add_key = view.clone();
+                            let view_switch = view.clone();
+                            this.child(
+                                h_flex()
+                                    .gap(ui.px(6.))
+                                    .child(
+                                        Button::new(("msg-add-api-key", ix))
+                                            .outline()
+                                            .xsmall()
+                                            .label("Add API key")
+                                            .on_click(move |_, window, cx| {
+                                                view_add_key.update(cx, |this, cx| {
+                                                    this.open_provider_settings(
+                                                        None,
+                                                        error_provider,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(("msg-switch-model", ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Switch model")
+                                            .on_click(move |_, window, cx| {
+                                                view_switch.update(cx, |this, cx| {
+                                                    this.open_model_picker(
+                                                        ModelPickerTarget::ActiveChat,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                            )
+                        }),
+                )
+            }
             _ => None,
         };
 
@@ -1308,7 +1371,7 @@ pub(super) fn render_message_row(
             let toks = msg
                 .usage
                 .map_or(counts.tokens, |u| u.output_tokens as usize);
-            let label = format!("{words} words · {toks} tok");
+            let label: SharedString = format!("{words} words · {toks} tok").into();
             div()
                 .id(SharedString::from(format!("msg-word-token-badge-{ix}")))
                 .test_support()
@@ -1361,12 +1424,12 @@ pub(super) fn render_message_row(
         // Optional sub-blocks, borrowed because their text can be hundreds of KiB.
         let reasoning_info = msg.reasoning.as_ref().map(|reasoning| {
             let open = root.state.expanded_reasoning.contains(&msg_id);
-            let tok_hint = msg
+            let tok_hint: SharedString = msg
                 .usage
                 .map(|u| u.reasoning_tokens)
                 .filter(|&t| t > 0)
-                .map(|t| format!("Thought · {t} tok"))
-                .unwrap_or_else(|| "Thought process".into());
+                .map(|t| SharedString::from(format!("Thought · {t} tok")))
+                .unwrap_or_else(|| SharedString::new_static("Thought process"));
             let find_matches = if open && find_active {
                 root.state
                     .in_chat_find_matches_for_message(msg_id, InChatFindField::Reasoning)
@@ -1408,72 +1471,88 @@ pub(super) fn render_message_row(
         let citations_info =
             (!citations.is_empty()).then_some((citations, sources_open, copy_paths));
 
-        let tool_cards_data = if msg.tool_calls.is_empty() {
-            Vec::new()
-        } else {
+        // Inline MCP Tool Approval Cards, rendered while `msg.tool_calls` stays borrowed.
+        let has_tool_calls = !msg.tool_calls.is_empty();
+        let mut tool_cards = v_flex().w_full().gap(px(10.));
+        if has_tool_calls {
             let message_in_progress = msg.status.is_in_progress();
-            msg.tool_calls
-                .iter()
-                .map(|tc| {
-                    let is_primary_pending = first_pending_call_id == Some(tc.id);
-                    let output_open = root.state.expanded_tool_outputs.contains(&tc.id);
-                    let scoped_key = tc.scoped_tool_key();
-                    let allowed = root.state.always_allow_tools.contains(&scoped_key);
-                    ToolCardData {
-                        id: tc.id,
-                        server_id: tc.server_id.clone(),
-                        tool_name: tc.tool_name.clone(),
-                        destination: tc.destination.clone(),
-                        approval: tc.approval.clone(),
-                        message_in_progress,
-                        suspended_grant: suspended_grant_note(tc),
-                        args_preview: approval_args::cached_preview(
-                            &root.approval_preview_cache,
-                            tc.id,
-                            &tc.arguments,
-                            root.state.expanded_tool_args.contains(&tc.id),
-                        ),
-                        output: tc.output.as_ref().map(|output| ToolCardOutput {
-                            is_error: output.is_error,
-                            duration_ms: tc.duration_ms(),
-                            expanded_preview: output_open.then(|| {
-                                tool_output_preview::cached_preview(
-                                    &root.tool_output_preview_cache,
-                                    tc.id,
-                                    &output.content,
-                                )
-                            }),
-                            find_matches: if output_open && find_active {
-                                root.state.in_chat_find_matches_for_message(
-                                    msg_id,
-                                    InChatFindField::ToolOutput(tc.id),
-                                )
-                            } else {
-                                Vec::new()
-                            },
+            let find_query = if find_active {
+                SharedString::from(root.state.in_chat_find_query.as_str())
+            } else {
+                SharedString::default()
+            };
+            let mut image_iter = tool_card_images.into_iter();
+            for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                let is_primary_pending = first_pending_call_id == Some(tc.id);
+                let output_open = root.state.expanded_tool_outputs.contains(&tc.id);
+                let allowed = has_always_allow_tool(
+                    &root.state.always_allow_tools,
+                    &tc.server_id,
+                    &tc.tool_name,
+                );
+                let card = ToolCardData {
+                    id: tc.id,
+                    server_id: &tc.server_id,
+                    tool_name: &tc.tool_name,
+                    destination: tc.destination.as_deref(),
+                    approval: &tc.approval,
+                    message_in_progress,
+                    suspended_grant: suspended_grant_note(tc),
+                    args_preview: approval_args::cached_preview(
+                        &root.approval_preview_cache,
+                        tc.id,
+                        &tc.arguments,
+                        root.state.expanded_tool_args.contains(&tc.id),
+                    ),
+                    output: tc.output.as_ref().map(|output| ToolCardOutput {
+                        is_error: output.is_error,
+                        duration_ms: tc.duration_ms(),
+                        expanded_preview: output_open.then(|| {
+                            tool_output_preview::cached_preview(
+                                &root.tool_output_preview_cache,
+                                tc.id,
+                                &output.content,
+                            )
                         }),
-                        is_primary_pending,
-                        always_allow: allowed,
-                        always_allow_staged: root.state.staged_always_allow.contains_key(&tc.id),
-                        auto_approved: tc.auto_approved,
-                        name_find_matches: if find_active {
+                        find_matches: if output_open && find_active {
                             root.state.in_chat_find_matches_for_message(
                                 msg_id,
-                                InChatFindField::ToolName(tc.id),
+                                InChatFindField::ToolOutput(tc.id),
                             )
                         } else {
                             Vec::new()
                         },
-                        find_query: if find_active {
-                            SharedString::from(root.state.in_chat_find_query.clone())
-                        } else {
-                            SharedString::default()
-                        },
-                        active_find_ix,
-                    }
-                })
-                .collect()
-        };
+                    }),
+                    is_primary_pending,
+                    always_allow: allowed,
+                    always_allow_staged: root.state.staged_always_allow.contains_key(&tc.id),
+                    auto_approved: tc.auto_approved,
+                    name_find_matches: if find_active {
+                        root.state.in_chat_find_matches_for_message(
+                            msg_id,
+                            InChatFindField::ToolName(tc.id),
+                        )
+                    } else {
+                        Vec::new()
+                    },
+                    find_query: find_query.clone(),
+                    active_find_ix,
+                };
+                tool_cards = tool_cards.child(render_tool_call_card(
+                    view,
+                    ToolCallCardProps {
+                        conv_id,
+                        msg_id,
+                        row_ix: ix,
+                        tc_idx,
+                        card,
+                        images: image_iter.next().unwrap_or_default(),
+                        out_toggle_focus: output_focuses[tc_idx].as_ref(),
+                    },
+                    cx,
+                ));
+            }
+        }
 
         let awaiting_image = is_image_reply && is_streaming && msg.attachments.is_empty();
 
@@ -1491,7 +1570,8 @@ pub(super) fn render_message_row(
             actions_row,
             reasoning_info,
             citations_info,
-            tool_cards_data,
+            has_tool_calls,
+            tool_cards,
             awaiting_image,
         )
     };
@@ -2053,29 +2133,6 @@ pub(super) fn render_message_row(
             }
             drawer
         });
-
-    // Inline MCP Tool Approval Cards
-    let has_tool_calls = !tool_cards_data.is_empty();
-    let mut tool_cards = v_flex().w_full().gap(px(10.));
-    for ((tc_idx, card), images) in tool_cards_data
-        .into_iter()
-        .enumerate()
-        .zip(tool_card_images)
-    {
-        tool_cards = tool_cards.child(render_tool_call_card(
-            view,
-            ToolCallCardProps {
-                conv_id,
-                msg_id,
-                row_ix: ix,
-                tc_idx,
-                card,
-                images,
-                out_toggle_focus: output_focuses[tc_idx].as_ref(),
-            },
-            cx,
-        ));
-    }
 
     let rated_reply = RatedReply::Message {
         conversation_id: conv_id,

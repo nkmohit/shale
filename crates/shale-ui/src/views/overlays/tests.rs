@@ -198,7 +198,7 @@ fn entries_that_need_a_choice_do_not_lift_their_group() {
     ];
     let labels: Vec<String> = rank_and_group_palette_matches(matched, false, 20)
         .into_iter()
-        .map(|entry| entry.label)
+        .map(|entry| entry.label.to_string())
         .collect();
     // The weak ACTIONS match must not outrank the chat only because "Approve" matches well.
     assert_eq!(
@@ -343,7 +343,7 @@ fn entries_with_badges(
                     if let Some(badge) = entry.shortcut
                         && !matches!(entry.action, PaletteAction::Dispatch(_))
                     {
-                        found.push((entry.label, badge, entry.action));
+                        found.push((entry.label.to_string(), badge, entry.action));
                     }
                 }
             });

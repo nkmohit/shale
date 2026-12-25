@@ -18,8 +18,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
 use serde_json::json;
 use shale_core::{
-    Conversation, ConversationTree, Message, MessageStatus, ModelInfo, ProviderConfig,
-    ProviderKind, ToolApprovalState, ToolCallOutput, ToolCallRecord,
+    Conversation, ConversationSummary, ConversationTree, Message, MessageStatus, ModelInfo,
+    ProviderConfig, ProviderKind, ToolApprovalState, ToolCallOutput, ToolCallRecord,
 };
 use shale_ui::{
     CommandCallback, KnowledgeCitation, ShaleRootView, ShaleUiState, register_keybindings,
@@ -271,5 +271,150 @@ fn palette_frame_does_not_allocate_per_model() {
     assert!(
         added < (MANY - FEW) as u64 / 2,
         "a frame made {added} more allocations for models that do not match"
+    );
+}
+
+const MATCHING_CONVERSATIONS: usize = 5;
+
+/// The open palette with a typed query matching the first five of `conversation_count` ASCII
+/// conversations.
+fn palette_conversations_frame(conversation_count: usize) -> AllocationCount {
+    let conversations: Vec<ConversationSummary> = (0..conversation_count)
+        .map(|index| {
+            let title = if index < MATCHING_CONVERSATIONS {
+                format!("Wyvern Discussion {index}")
+            } else {
+                format!("Archived Thread {index}")
+            };
+            let conversation = Conversation::new(title);
+            ConversationSummary {
+                id: conversation.id,
+                title: conversation.title,
+                folder_id: conversation.folder_id,
+                pinned: conversation.pinned,
+                preset_id: conversation.preset_id,
+                created_at: conversation.created_at,
+                updated_at: conversation.updated_at,
+                message_count: 1,
+                preview: None,
+            }
+        })
+        .collect();
+    let mut state = ShaleUiState::default();
+    state.conversations = conversations;
+
+    let mut cx = TestAppContext::single();
+    let (handle, view) = mount(&mut cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |view, cx| view.open_command_palette(window, cx));
+        let input = view.read(cx).palette_input().clone();
+        input.update(cx, |input, cx| input.set_value("wyvern", window, cx));
+        let count = steady_frame(window, cx);
+        let drawn_rows = (0..=MATCHING_CONVERSATIONS)
+            .filter(|row| window.try_find(format!("palette-row-{row}")).is_some())
+            .count();
+        assert_eq!(
+            drawn_rows, MATCHING_CONVERSATIONS,
+            "rows drawn for the query"
+        );
+        count
+    })
+    .expect("draw palette with conversations")
+}
+
+#[test]
+fn palette_frame_does_not_allocate_per_conversation() {
+    // Both lists must overflow the 900px sidebar so both frames draw the same visible rows.
+    const FEW: usize = 40;
+    const MANY: usize = 500;
+    let few = palette_conversations_frame(FEW);
+    let many = palette_conversations_frame(MANY);
+    println!(
+        "palette frame, typed query: {few:?} with {FEW} conversations, \
+         {many:?} with {MANY} conversations"
+    );
+
+    // Lowercasing each non-matching conversation title and group used to allocate 2+ times per row.
+    let added = many.calls.saturating_sub(few.calls);
+    assert!(
+        added < (MANY - FEW) as u64 / 4,
+        "a frame made {added} more allocations for conversations that do not match"
+    );
+}
+
+/// One answer with `TOOL_CALLS` collapsed approved tool calls whose JSON arguments carry a
+/// `hidden_arg_bytes` string payload (plus numeric fields to exercise argument fingerprinting).
+fn thread_frame_with_tool_args(hidden_arg_bytes: usize) -> AllocationCount {
+    let conversation = Conversation::new("Tool args");
+    let conversation_id = conversation.id;
+    let mut tree = ConversationTree::new(conversation);
+    let question = tree
+        .insert_message(Message::user(conversation_id, None, "Run the tool."))
+        .expect("insert question");
+    let mut answer = Message::assistant(
+        conversation_id,
+        Some(question),
+        ProviderKind::Anthropic,
+        "bench-model",
+        "Done.",
+        MessageStatus::Complete,
+    );
+    let payload = "a".repeat(hidden_arg_bytes);
+    answer.tool_calls = (0..TOOL_CALLS)
+        .map(|i| {
+            let mut call = ToolCallRecord::pending(
+                "files",
+                "write_file",
+                json!({"path": "out.txt", "line": i + 1, "content": payload}),
+            );
+            call.approval = ToolApprovalState::Approved;
+            call.finished_at = Some(call.started_at);
+            call.output = Some(ToolCallOutput {
+                content: "ok".into(),
+                is_error: false,
+                structured_content: None,
+                parts: Vec::new(),
+            });
+            call
+        })
+        .collect();
+    tree.insert_message(answer).expect("insert answer");
+
+    let mut state = ShaleUiState::default();
+    state.active_tree = Some(tree);
+
+    let mut cx = TestAppContext::single();
+    let (handle, _view) = mount(&mut cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let count = steady_frame(window, cx);
+        assert!(
+            window.try_find(("mcp-out-toggle", 16usize)).is_some(),
+            "the tool cards must be drawn"
+        );
+        count
+    })
+    .expect("draw thread with tool args")
+}
+
+#[test]
+fn cached_tool_arg_previews_do_not_copy_per_frame() {
+    // Both payloads exceed the 1,440-char collapsed preview budget, so both frames paint the
+    // exact same number of wrapped lines and differ only in the hidden middle bytes.
+    const SMALL: usize = 4 * 1024;
+    const LARGE: usize = 64 * 1024;
+    let small = thread_frame_with_tool_args(SMALL);
+    let large = thread_frame_with_tool_args(LARGE);
+    println!(
+        "thread frame, {TOOL_CALLS} collapsed tool arg payloads: \
+         {small:?} at {SMALL} B each, {large:?} at {LARGE} B each"
+    );
+
+    // Deep-cloning cached previews (ArgLines + visible_text) or copying the hidden middle bytes
+    // would exceed this budget.
+    let added = large.bytes.saturating_sub(small.bytes);
+    assert!(
+        added < 2_048,
+        "a frame allocated {added} more bytes for cached tool argument previews"
     );
 }

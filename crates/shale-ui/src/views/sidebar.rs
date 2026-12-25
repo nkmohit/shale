@@ -171,6 +171,18 @@ impl SidebarMetrics {
 impl ShaleRootView {
     pub(crate) fn sync_sidebar_list_state(&mut self, row_count: usize) {
         let metrics = SidebarMetrics::new(self.state.compact_density, self.state.ui_font_scale);
+        let prev = &self.sidebar_list_sync_key;
+        let unchanged = prev.cache_rebuilds == self.state.sidebar_cache_rebuilds()
+            && prev.row_count == row_count
+            && prev.search_query == self.state.sidebar_search_query
+            && prev.compact_density == self.state.compact_density
+            && prev.ui_font_scale_milli == metrics.scale_milli()
+            && prev.active_thread_menu_id == self.state.active_thread_menu_id
+            && prev.renaming_conversation_id == self.state.renaming_conversation_id
+            && prev.renaming_folder_id == self.state.renaming_folder_id;
+        if unchanged {
+            return;
+        }
         let next_key = SidebarListSyncKey {
             cache_rebuilds: self.state.sidebar_cache_rebuilds(),
             row_count,
@@ -181,13 +193,10 @@ impl ShaleRootView {
             renaming_conversation_id: self.state.renaming_conversation_id,
             renaming_folder_id: self.state.renaming_folder_id,
         };
-        if next_key == self.sidebar_list_sync_key {
-            return;
-        }
 
         let row_h = px(metrics.row_height_px);
         let old_count = self.sidebar_list_state.item_count();
-        let search_changed = next_key.search_query != self.sidebar_list_sync_key.search_query;
+        let search_changed = next_key.search_query != prev.search_query;
 
         if search_changed || old_count == 0 || row_count == 0 {
             self.sidebar_list_state
@@ -669,8 +678,8 @@ impl ShaleRootView {
 
 /// Id of a row's focus handle. It names the item and not its position, so that a focused row
 /// keeps the focus when the list is reordered.
-fn sidebar_focus_id(part: &str, id: impl std::fmt::Display) -> SharedString {
-    format!("focus-sidebar-{part}-{id}").into()
+fn sidebar_focus_id(part: &'static str, id: uuid::Uuid) -> (&'static str, u64) {
+    (part, crate::views::rich_blocks::uuid_element_key(id, 0))
 }
 
 /// Heading of a section in the chosen language. The headings that have no translation yet
@@ -768,19 +777,22 @@ fn render_sidebar_row(
                 )
                 .into_any_element()
         }
-        SidebarDisplayRow::SectionHeader(section) => div()
-            .id(SharedString::from(format!("sidebar-section-header-{ix}")))
-            .test_support()
-            .a11y_static_text(section_heading(l, *section))
-            .px(px(12.))
-            .pt(section_pt)
-            .pb(section_pb)
-            .text_size(px(metrics.meta_font_px))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.tertiary)
-            .whitespace_nowrap()
-            .child(section_heading(l, *section))
-            .into_any_element(),
+        SidebarDisplayRow::SectionHeader(section) => {
+            let heading = section_heading(l, *section);
+            div()
+                .id(SharedString::from(format!("sidebar-section-header-{ix}")))
+                .test_support()
+                .a11y_static_text(heading.clone())
+                .px(px(12.))
+                .pt(section_pt)
+                .pb(section_pb)
+                .text_size(px(metrics.meta_font_px))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.tertiary)
+                .whitespace_nowrap()
+                .child(heading)
+                .into_any_element()
+        }
         SidebarDisplayRow::FoldersHeader => {
             let view_add = view.clone();
             h_flex()
@@ -833,7 +845,7 @@ fn render_sidebar_row(
             let folder_id = *folder_id;
             let count = *item_count;
             let collapsed = *collapsed;
-            let folder_name = name.clone();
+            let folder_name: SharedString = name.as_str().into();
             let is_kbd_focused =
                 root.state.sidebar_focus == Some(SidebarFocusTarget::Folder(folder_id));
             // An open folder shows the marks on its rows.
@@ -883,16 +895,25 @@ fn render_sidebar_row(
             }
 
             let folder_group: SharedString = format!("sidebar-folder-grp-{f_idx}").into();
-            let folder_focus =
-                keyed_focus_handle(sidebar_focus_id("folder", folder_id), window, cx);
-            let rename_focus =
-                keyed_focus_handle(sidebar_focus_id("folder-rename", folder_id), window, cx);
-            let delete_focus =
-                keyed_focus_handle(sidebar_focus_id("folder-delete", folder_id), window, cx);
+            let folder_focus = keyed_focus_handle(
+                sidebar_focus_id("focus-sidebar-folder", folder_id.as_uuid()),
+                window,
+                cx,
+            );
+            let rename_focus = keyed_focus_handle(
+                sidebar_focus_id("focus-sidebar-folder-rename", folder_id.as_uuid()),
+                window,
+                cx,
+            );
+            let delete_focus = keyed_focus_handle(
+                sidebar_focus_id("focus-sidebar-folder-delete", folder_id.as_uuid()),
+                window,
+                cx,
+            );
             let (folder_row_buttons, has_focused_button) = render_folder_row_buttons(
                 view,
                 f_idx,
-                (folder_id, folder_name.as_str()),
+                (folder_id, name.as_str()),
                 &folder_group,
                 px(metrics.folder_action_button_px),
                 window,
@@ -916,7 +937,7 @@ fn render_sidebar_row(
                 .group(folder_group.clone())
                 .test_support()
                 .aria_label(match mark {
-                    Some(mark) => format!("{folder_name}, {}", mark.label()),
+                    Some(mark) => SharedString::from(format!("{folder_name}, {}", mark.label())),
                     None => folder_name.clone(),
                 })
                 .track_focus(&folder_focus)
@@ -1008,7 +1029,7 @@ fn render_sidebar_row(
                                         .test_support()
                                         .aria_label(l.t_with(
                                             "sidebar-rename-folder-index",
-                                            &[("name", folder_name.as_str().into())],
+                                            &[("name", folder_name.as_ref().into())],
                                         ))
                                         .track_focus(&rename_focus)
                                         .tab_index(0)
@@ -1051,7 +1072,7 @@ fn render_sidebar_row(
                                         .test_support()
                                         .aria_label(l.t_with(
                                             "sidebar-delete-folder-index",
-                                            &[("name", folder_name.as_str().into())],
+                                            &[("name", folder_name.as_ref().into())],
                                         ))
                                         .track_focus(&delete_focus)
                                         .tab_index(0)
@@ -1154,13 +1175,14 @@ fn render_sidebar_row(
             let is_renaming = root.state.renaming_conversation_id == Some(conv_id);
             let is_pinned = conv.pinned;
             let current_folder = conv.folder_id;
-            let title = conv.title.clone();
+            let title: SharedString = conv.title.as_str().into();
             let actions_label =
-                l.t_with("sidebar-thread-actions", &[("name", title.as_str().into())]);
+                l.t_with("sidebar-thread-actions", &[("name", title.as_ref().into())]);
             // Taken at render time: a cached label would stay at "now" until the list changes.
             let rel = l.relative_time(conv.updated_at, chrono::Utc::now());
             let row_group: SharedString = format!("sidebar-row-grp-{row_idx}").into();
-            let tray_focus = root.sidebar_tray_focus.clone();
+            let tray_focus =
+                (is_menu_open && !is_renaming).then(|| root.sidebar_tray_focus.clone());
             let folders_snapshot: Vec<(FolderId, String)> = if is_menu_open && !is_renaming {
                 root.state
                     .folders
@@ -1226,9 +1248,16 @@ fn render_sidebar_row(
                     )
                     .into_any_element()
             } else {
-                let row_focus = keyed_focus_handle(sidebar_focus_id("thread", conv_id), window, cx);
-                let menu_focus =
-                    keyed_focus_handle(sidebar_focus_id("thread-menu", conv_id), window, cx);
+                let row_focus = keyed_focus_handle(
+                    sidebar_focus_id("focus-sidebar-thread", conv_id.as_uuid()),
+                    window,
+                    cx,
+                );
+                let menu_focus = keyed_focus_handle(
+                    sidebar_focus_id("focus-sidebar-thread-menu", conv_id.as_uuid()),
+                    window,
+                    cx,
+                );
                 let view_select = view.clone();
                 let view_menu = view.clone();
                 div()
@@ -1244,7 +1273,7 @@ fn render_sidebar_row(
                     .group(row_group.clone())
                     .test_support()
                     .aria_label(match mark {
-                        Some(mark) => format!("{title}, {}", mark.label()),
+                        Some(mark) => SharedString::from(format!("{title}, {}", mark.label())),
                         None => title.clone(),
                     })
                     .track_focus(&row_focus)
@@ -1410,7 +1439,7 @@ fn render_sidebar_row(
                     .role(AccessRole::Group)
                     .test_support()
                     .aria_label(actions_label)
-                    .track_focus(&tray_focus)
+                    .when_some(tray_focus.as_ref(), |this, focus| this.track_focus(focus))
                     .mx(px(8.))
                     .my(px(3.))
                     .p(px(6.))

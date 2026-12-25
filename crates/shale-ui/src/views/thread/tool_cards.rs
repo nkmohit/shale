@@ -38,7 +38,7 @@ pub(super) struct ToolCallCardProps<'a> {
     pub(super) msg_id: MessageId,
     pub(super) row_ix: usize,
     pub(super) tc_idx: usize,
-    pub(super) card: ToolCardData,
+    pub(super) card: ToolCardData<'a>,
     pub(super) images: ToolCardImages,
     /// Set exactly when the call has an output.
     pub(super) out_toggle_focus: Option<&'a FocusHandle>,
@@ -81,12 +81,13 @@ pub(super) fn render_tool_call_card(
         active_find_ix,
     } = card;
     let output_row = output.zip(out_toggle_focus);
-    let is_live_pending = approval == ToolApprovalState::Pending && message_in_progress;
+    let is_live_pending = *approval == ToolApprovalState::Pending && message_in_progress;
     // Only advertise the shortcut keys while they really answer this call. The chips keep their
     // space: a click on a button moves focus, and the button must not shift between mouse down
     // and mouse up.
     let show_shortcut_chips = view.read(cx).approval_hints_visible;
-    let draft_blocks_shortcuts = is_primary_pending && view.read(cx).composer_holds_draft(cx);
+    let draft_blocks_shortcuts =
+        is_live_pending && is_primary_pending && view.read(cx).composer_holds_draft(cx);
     let shortcut_chip = move |id: &'static str, label: &'static str, cx: &App| {
         div()
             .id(id)
@@ -101,14 +102,14 @@ pub(super) fn render_tool_call_card(
             ToolApprovalState::Approved | ToolApprovalState::Cancelled { .. }
         );
 
-    let state_label = match &approval {
+    let state_label = match approval {
         ToolApprovalState::Pending if message_in_progress => "Pending approval",
         ToolApprovalState::Pending => "Interrupted",
         ToolApprovalState::Approved => "Approved",
         ToolApprovalState::Denied { .. } => "Denied",
         ToolApprovalState::Cancelled { .. } => "Cancelled",
     };
-    let state_tag = match &approval {
+    let state_tag = match approval {
         ToolApprovalState::Pending if message_in_progress => Tag::custom(
             p.warning_tint(0.14),
             p.warning_on_tint,
@@ -233,14 +234,10 @@ pub(super) fn render_tool_call_card(
     }
     args_aria.push(' ');
     args_aria.push_str(&args_preview.visible_text);
-    let args_lines = args_preview.lines;
+    let args_lines = &args_preview.lines;
     let show_copy = !args_preview.nesting_truncated;
-    let server_label = approval_args::visible_label(&server_id);
-    let tool_label = approval_args::visible_label(&tool_name);
-    let view_stop_auto_approve = view.clone();
-    let server_id_stop = server_id.clone();
-    let tool_name_stop = tool_name.clone();
-    let stop_auto_approve_label = format!("Stop auto-approving {server_label}/{tool_label}");
+    let server_label: SharedString = approval_args::visible_label(server_id).into();
+    let tool_label: SharedString = approval_args::visible_label(tool_name).into();
 
     v_flex()
         .id(("mcp-card", row_ix * 16 + tc_idx))
@@ -290,7 +287,7 @@ pub(super) fn render_tool_call_card(
                                 .text_color(p.muted_foreground)
                                 .truncate()
                                 .tooltip(text_tooltip(server_label.clone()))
-                                .child(server_label),
+                                .child(server_label.clone()),
                         )
                         .child(
                             div()
@@ -340,7 +337,7 @@ pub(super) fn render_tool_call_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
                                 .truncate()
-                                .tooltip(text_tooltip(tool_label))
+                                .tooltip(text_tooltip(tool_label.clone()))
                                 .child(tool_name_child)
                         }),
                 )
@@ -372,6 +369,11 @@ pub(super) fn render_tool_call_card(
                         // Hidden once the grant is gone: the chip describes this
                         // past call, the button acts on the current grant.
                         .when(ran_auto_approved && always_allow, |this| {
+                            let view_stop_auto_approve = view.clone();
+                            let server_id_stop = server_id.to_owned();
+                            let tool_name_stop = tool_name.to_owned();
+                            let stop_auto_approve_label =
+                                format!("Stop auto-approving {server_label}/{tool_label}");
                             this.child(
                                 Button::new(("mcp-stop-auto-approve", row_ix * 16 + tc_idx))
                                     .ghost()
@@ -462,11 +464,12 @@ pub(super) fn render_tool_call_card(
                         .child(size_label),
                 );
             // Only a waiting call will still be sent. After a denial this line would be wrong.
-            if let Some(destination) = destination.as_ref().filter(|_| is_live_pending) {
-                let text = format!(
+            if let Some(destination) = destination.filter(|_| is_live_pending) {
+                let text: SharedString = format!(
                     "Sends this query to {}.",
                     approval_args::visible_label(destination)
-                );
+                )
+                .into();
                 block = block.child(
                     div()
                         .id(("mcp-destination", row_ix * 16 + tc_idx))
@@ -493,7 +496,7 @@ pub(super) fn render_tool_call_card(
                 block = block.child(approval_note(hidden_id, note, p, ui, mono.clone()));
             }
             block = block.child(render_syntax_json_box(
-                &args_lines,
+                args_lines,
                 args_id,
                 args_aria.into(),
                 p,
@@ -560,6 +563,8 @@ pub(super) fn render_tool_call_card(
             block
         })
         .when(is_live_pending, |this| {
+            let server_id_allow = server_id.to_owned();
+            let tool_name_allow = tool_name.to_owned();
             this.child(
                 h_flex()
                     .px(px(12.))
@@ -574,14 +579,10 @@ pub(super) fn render_tool_call_card(
                             Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
                                 .small()
                                 .checked(always_allow || always_allow_staged)
-                                .label(format!(
-                                    "Always allow {}/{}",
-                                    approval_args::visible_label(&server_id),
-                                    approval_args::visible_label(&tool_name),
-                                ))
+                                .label(format!("Always allow {server_label}/{tool_label}"))
                                 .on_change(move |checked, _, cx| {
-                                    let srv = server_id.clone();
-                                    let tool = tool_name.clone();
+                                    let srv = server_id_allow.clone();
+                                    let tool = tool_name_allow.clone();
                                     view_allow.update(cx, |this, cx| {
                                         if *checked {
                                             this.stage_tool_always_allow(
@@ -676,10 +677,10 @@ pub(super) fn render_tool_call_card(
             )
         })
         .when_some(output_row, |this, (output, out_toggle_focus)| {
-            let duration_label = output
+            let duration_label: SharedString = output
                 .duration_ms
-                .map(|ms| format!("Output · {ms}ms"))
-                .unwrap_or_else(|| "Output".into());
+                .map(|ms| SharedString::from(format!("Output · {ms}ms")))
+                .unwrap_or_else(|| SharedString::new_static("Output"));
             let is_err = output.is_error;
             let expanded_preview = output.expanded_preview;
             let output_open = expanded_preview.is_some();
@@ -749,8 +750,9 @@ pub(super) fn render_tool_call_card(
                         )
                     })
                     .when(hidden_images > 0, |el| {
-                        let note =
-                            format!("More images in this result, not shown: {hidden_images}");
+                        let note: SharedString =
+                            format!("More images in this result, not shown: {hidden_images}")
+                                .into();
                         el.child(
                             div()
                                 .id(("mcp-out-hidden-images", row_ix * 16 + tc_idx))
