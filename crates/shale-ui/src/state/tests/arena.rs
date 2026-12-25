@@ -482,8 +482,16 @@ fn arena_text_cache_reuses_arc_buffers_across_reads_and_single_column_deltas() {
     ));
     assert_eq!(state.arena_content_cache_allocations(), 5);
 
-    // Changing column 2 model refreshes only column 2's cached model_id.
-    assert!(state.set_arena_slot_model(2, None, ProviderKind::OpenAi, "o3-mini"));
+    // Restarting column 2 with another model refreshes only column 2's cached model_id.
+    state.apply_core_event(CoreEvent::ArenaColumnRestarted {
+        session_id,
+        column_index: 2,
+        column: Box::new(ArenaColumn::new(
+            ProviderKind::OpenAi,
+            "o3-mini",
+            ModelParams::default(),
+        )),
+    });
     assert_eq!(
         state
             .arena_column_model_id_shared(2)
@@ -593,4 +601,124 @@ fn arena_history_ignores_replies_to_other_windows_and_unlocks_ended_runs() {
     assert!(running(&state));
     state.apply_core_event(CoreEvent::ArenaRunEnded { session_id: id });
     assert!(!running(&state));
+}
+
+#[test]
+fn changing_completed_arena_column_model_resets_session_instead_of_relabeling() {
+    let mut state = ShaleUiState::loaded();
+    let openai_id = state
+        .providers
+        .iter()
+        .find(|p| p.kind == ProviderKind::OpenAi)
+        .map(|p| p.id)
+        .expect("OpenAI provider");
+    let anthropic_id = state
+        .providers
+        .iter()
+        .find(|p| p.kind == ProviderKind::Anthropic)
+        .map(|p| p.id)
+        .expect("Anthropic provider");
+    let mut second_openai = state
+        .providers
+        .iter()
+        .find(|p| p.id == openai_id)
+        .expect("OpenAI card")
+        .clone();
+    second_openai.id = shale_core::ProviderId::new();
+    second_openai.display_name = "OpenAI Secondary".into();
+    let second_openai_id = second_openai.id;
+    let mut providers = state.providers.clone();
+    providers.push(second_openai);
+    state.apply_core_event(CoreEvent::ProvidersUpdated {
+        providers,
+        configured_keys: vec![ProviderKind::Anthropic, ProviderKind::OpenAi],
+        configured_provider_ids: vec![anthropic_id, openai_id, second_openai_id],
+        session_only_provider_ids: Vec::new(),
+    });
+
+    let completed_session = |winner: Option<usize>| {
+        let mut col0 = ArenaColumn::new(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            ModelParams::default(),
+        );
+        col0.provider_id = Some(anthropic_id);
+        col0.content = "ORIGINAL ANSWER 0".into();
+        col0.status = MessageStatus::Complete;
+
+        let mut col1 = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default());
+        col1.provider_id = Some(openai_id);
+        col1.content = "ORIGINAL ANSWER 1".into();
+        col1.status = MessageStatus::Complete;
+
+        let mut session = ArenaSession::new("Compare", vec![col0, col1]).expect("valid session");
+        session.winner = winner;
+        session
+    };
+
+    // Re-selecting the exact same resolved model and provider keeps the completed session intact.
+    let session = completed_session(Some(0));
+    state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
+        session: Box::new(session),
+    });
+    assert!(state.set_arena_slot_model(
+        0,
+        Some(anthropic_id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514"
+    ));
+    let kept = state.arena_session.as_ref().expect("session kept on no-op");
+    assert_eq!(kept.columns[0].content, "ORIGINAL ANSWER 0");
+    assert_eq!(kept.winner, Some(0));
+
+    // Picking a different model clears arena_session and keeps all slots ready for the next Run.
+    state.pending_arena_over_budget_confirm = true;
+    state.pending_arena_retry_column = Some(0);
+    assert!(state.set_arena_slot_model(0, Some(openai_id), ProviderKind::OpenAi, "gpt-4.1"));
+    assert!(state.arena_session.is_none());
+    assert!(!state.pending_arena_over_budget_confirm);
+    assert_eq!(state.pending_arena_retry_column, None);
+    let next = state.resolved_arena_targets();
+    assert_eq!(next.len(), 2);
+    assert_eq!(next[0].provider_id, Some(openai_id));
+    assert_eq!(next[0].provider_kind, ProviderKind::OpenAi);
+    assert_eq!(next[0].model_id, "gpt-4.1");
+    assert_eq!(next[1].provider_id, Some(openai_id));
+    assert_eq!(next[1].model_id, "gpt-4.1");
+
+    // Switching only the provider card with the same model ID also clears arena_session.
+    state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
+        session: Box::new(completed_session(Some(1))),
+    });
+    assert!(state.set_arena_slot_model(1, Some(second_openai_id), ProviderKind::OpenAi, "gpt-4.1"));
+    assert!(state.arena_session.is_none());
+    assert_eq!(state.arena_slots[1].provider_id, Some(second_openai_id));
+    assert_eq!(state.arena_slots[1].model_id, "gpt-4.1");
+
+    // cycle_arena_column_model obeys the same streaming guard and completed-session reset.
+    let mut streaming = completed_session(None);
+    streaming.columns[0].status = MessageStatus::Streaming;
+    state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
+        session: Box::new(streaming),
+    });
+    state.models = vec![
+        sample_model("claude-sonnet-4-20250514", ProviderKind::Anthropic),
+        sample_model("gpt-4.1", ProviderKind::OpenAi),
+    ];
+    state.cycle_arena_column_model(0);
+    assert_eq!(
+        state.arena_session.as_ref().unwrap().columns[0].model_id,
+        "claude-sonnet-4-20250514"
+    );
+
+    state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
+        session: Box::new(completed_session(Some(0))),
+    });
+    state.cycle_arena_column_model(0);
+    assert!(state.arena_session.is_none());
+    assert_eq!(state.arena_slots[0].model_id, "gpt-4.1");
 }

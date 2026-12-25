@@ -70,6 +70,9 @@ pub const MIN_ARENA_COLUMNS: usize = 2;
 
 impl ShaleUiState {
     /// Cycles the model assigned to an Arena column through the loaded model catalog.
+    ///
+    /// Follows [`Self::set_arena_slot_model`]: blocked while streaming or loading, and clears a
+    /// completed session instead of relabeling its answers.
     pub fn cycle_arena_column_model(&mut self, col_idx: usize) {
         if self.models.is_empty() {
             return;
@@ -87,18 +90,7 @@ impl ShaleUiState {
             .unwrap_or(0);
         let next = &self.models[(current_idx + 1) % self.models.len()];
         let (provider, model_id) = (next.provider_kind, next.id.clone());
-        let provider_id = self.picked_provider_id(None, provider, &model_id);
-        let Some(col) = self
-            .arena_session
-            .as_mut()
-            .and_then(|session| session.columns.get_mut(col_idx))
-        else {
-            return;
-        };
-        col.provider_id = provider_id;
-        col.provider_kind = provider;
-        col.model_id = model_id;
-        self.mark_arena_column_model_dirty(col_idx);
+        self.set_arena_slot_model(col_idx, None, provider, model_id);
     }
 
     /// Returns the models that may fill an Arena column the user did not choose.
@@ -671,8 +663,12 @@ impl ShaleUiState {
         true
     }
 
-    /// Sets the model for Arena slot/column `idx` (works both before and after running a session,
-    /// but is blocked while an Arena session is actively streaming or not everything is loaded).
+    /// Sets the model for Arena slot/column `idx`.
+    ///
+    /// Returns `false` while an Arena session is actively streaming, when not everything is loaded,
+    /// or when `idx` is out of bounds. On a completed session, picking a different model or provider
+    /// clears `arena_session` and keeps the updated `arena_slots` ready for the next Run so
+    /// existing responses, metrics, badges, and promotions are never relabeled under another model.
     pub fn set_arena_slot_model(
         &mut self,
         idx: usize,
@@ -692,21 +688,32 @@ impl ShaleUiState {
         if idx >= current_len {
             return false;
         }
-        if self.arena_slots.len() != current_len {
-            self.arena_slots = self.resolved_arena_targets();
+        if self.arena_session.is_some() {
+            let mut slots = self.resolved_arena_targets();
+            let Some(slot) = slots.get_mut(idx) else {
+                return false;
+            };
+            if slot.provider_id == provider_id
+                && slot.provider_kind == provider
+                && slot.model_id == model_id
+            {
+                return true;
+            }
+            slot.provider_id = provider_id;
+            slot.provider_kind = provider;
+            slot.model_id = model_id;
+            self.arena_slots = slots;
+            self.arena_session = None;
+            self.pending_arena_over_budget_confirm = false;
+            self.pending_arena_retry_column = None;
+            self.invalidate_arena_text_cache();
+            self.arena_slots_customized = true;
+            return true;
         }
         if let Some(slot) = self.arena_slots.get_mut(idx) {
             slot.provider_id = provider_id;
             slot.provider_kind = provider;
-            slot.model_id = model_id.clone();
-        }
-        if let Some(sess) = &mut self.arena_session
-            && let Some(col) = sess.columns.get_mut(idx)
-        {
-            col.provider_id = provider_id;
-            col.provider_kind = provider;
-            col.model_id = model_id;
-            self.mark_arena_column_model_dirty(idx);
+            slot.model_id = model_id;
         }
         self.arena_slots_customized = true;
         true
