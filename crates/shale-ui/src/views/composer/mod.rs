@@ -1525,8 +1525,8 @@ impl ShaleRootView {
                 let name = att.name.clone();
                 let is_snippet =
                     att.kind == AttachmentKind::TextSnippet && att.data_base64.is_some();
-                let is_pdf = att.has_pdf_data();
-                let is_pdf_text_only = !pdf_native_supported && is_pdf;
+                let is_pdf = att.is_pdf();
+                let is_pdf_text_only = !pdf_native_supported && att.has_pdf_data();
                 let is_previewed = preview_attachment_id == Some(att_id);
                 let is_unsupported = images_unsupported && att.has_image_data();
                 let chip_label = if is_unsupported {
