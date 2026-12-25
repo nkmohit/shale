@@ -1343,6 +1343,7 @@ fn arena_keyboard_alone_reaches_every_column_and_keeps_focus_in_view(cx: &mut Te
                         if [
                             "arena-pick-winner",
                             "arena-continue-chat",
+                            "arena-copy-col",
                             "arena-remove-col",
                         ]
                         .iter()
@@ -2289,4 +2290,310 @@ fn arena_columns_stream_and_degrade_incomplete_or_invalid_math_and_mermaid_clean
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_per_column_copy_copies_unvoted_and_losing_answers_with_feedback_and_announcement(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    state.reduced_motion = true;
+    state.arena_session.as_mut().expect("arena session").winner = None;
+    let cols = vec![
+        ArenaColumn::new(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            ModelParams::default(),
+        ),
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+        ArenaColumn::new(
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            ModelParams::default(),
+        ),
+        ArenaColumn::new(ProviderKind::Ollama, "llama3.3:70b", ModelParams::default()),
+    ];
+    let session = ArenaSession::new("Compare sorting algorithms", cols).expect("arena session");
+    let session_id = session.id;
+    let expected_bodies = [
+        "Claude answer: mergesort is stable.",
+        "GPT answer: timsort adapts to runs.",
+        "Gemini answer: heapsort is O(1) space.",
+        "Llama answer: quicksort is cache-friendly.",
+    ];
+    state.arena_session = Some(session);
+    for (idx, body) in expected_bodies.iter().enumerate() {
+        let col = &mut state.arena_session.as_mut().expect("session").columns[idx];
+        col.content = (*body).to_owned();
+        col.status = MessageStatus::Complete;
+    }
+
+    let (handle, view, commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    let status_region = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        window.render_frame(cx);
+        let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+        let marker = r#""element_id": "Name(\"shale-status-announcer\")""#;
+        let node = tree.split(marker).nth(1).expect("status region node");
+        node.split("\"accesskit_id\"")
+            .next()
+            .unwrap_or(node)
+            .to_owned()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("arena-copy-winner").is_none());
+        assert_eq!(
+            window.find("arena-copy-col-1").label(),
+            Some("Copy column 2 (gpt-4.1)")
+        );
+
+        commands.lock().expect("commands lock").clear();
+        window.click("arena-copy-col-1", cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(expected_bodies[1].to_owned())
+        );
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .arena_session
+                .as_ref()
+                .and_then(|s| s.winner),
+            None,
+            "copying an un-voted column must not pick a winner"
+        );
+        assert!(
+            !commands
+                .lock()
+                .expect("commands lock")
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::PickArenaWinner { .. })),
+            "copying an un-voted column must not emit PickArenaWinner"
+        );
+        assert_eq!(
+            window.find("arena-copy-col-1").label(),
+            Some("Copied column 2 (gpt-4.1)")
+        );
+        let polite = status_region(window, cx);
+        assert!(
+            polite.contains("Copied response from column 2 (gpt-4.1)"),
+            "expected LiveRegion announcement, got: {polite}"
+        );
+    })
+    .unwrap();
+
+    // Transient "Copied" feedback resets automatically after the 2-second timeout.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(2050));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("arena-copy-col-1").label(),
+            Some("Copy column 2 (gpt-4.1)")
+        );
+
+        // Pick column 0 as winner and enable Diff mode; copying losing column 2 still copies
+        // its raw answer text and leaves winner unchanged.
+        window.click("arena-pick-winner-0", cx);
+        window.click("arena-diff-toggle", cx);
+        window.render_frame(cx);
+        commands.lock().expect("commands lock").clear();
+
+        window.click("arena-copy-col-2", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(expected_bodies[2].to_owned())
+        );
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .arena_session
+                .as_ref()
+                .and_then(|s| s.winner),
+            Some(0)
+        );
+        assert!(
+            !commands
+                .lock()
+                .expect("commands lock")
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::PickArenaWinner { .. })),
+            "copying a losing column must not emit PickArenaWinner"
+        );
+        assert_eq!(
+            window.find("arena-copy-col-2").label(),
+            Some("Copied column 3 (gemini-2.5-pro)")
+        );
+
+        // Copying another column immediately moves feedback to the newly copied column.
+        window.click("arena-copy-col-3", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(expected_bodies[3].to_owned())
+        );
+        assert_eq!(
+            window.find("arena-copy-col-2").label(),
+            Some("Copy column 3 (gemini-2.5-pro)")
+        );
+        assert_eq!(
+            window.find("arena-copy-col-3").label(),
+            Some("Copied column 4 (llama3.3:70b)")
+        );
+        assert_eq!(
+            view.read(cx).state().arena_session.as_ref().map(|s| s.id),
+            Some(session_id)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_per_column_copy_handles_partial_empty_slots_and_retry(cx: &mut TestAppContext) {
+    // Pre-run empty Arena slots have no session and must not show per-column Copy buttons.
+    let mut empty_state = demo_showcase_state();
+    empty_state.mode = AppMode::Arena;
+    empty_state.reduced_motion = true;
+    empty_state.arena_session = None;
+    let (empty_handle, _, _) = mount_window(cx, empty_state);
+    cx.update_window(empty_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("arena-copy-col-0").is_none());
+        assert!(window.try_find("arena-copy-col-1").is_none());
+    })
+    .unwrap();
+
+    // Mixed session: partial error, ended-early, whitespace-only complete, and empty pending.
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    state.reduced_motion = true;
+    let cols = vec![
+        ArenaColumn::new(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4",
+            ModelParams::default(),
+        ),
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+        ArenaColumn::new(
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            ModelParams::default(),
+        ),
+        ArenaColumn::new(ProviderKind::Ollama, "llama3.3:70b", ModelParams::default()),
+    ];
+    let mut session = ArenaSession::new("Mixed column states", cols).expect("arena session");
+    session.columns[0].content = "Partial reply before timeout".to_owned();
+    session.columns[0].status = MessageStatus::Error("timeout".to_owned());
+    session.columns[1].content = "Cut off at token limit".to_owned();
+    session.columns[1].status = MessageStatus::EndedEarly(StopReason::OutputLimit);
+    session.columns[2].content = "   \n\t ".to_owned();
+    session.columns[2].status = MessageStatus::Complete;
+    session.columns[3].content.clear();
+    session.columns[3].status = MessageStatus::Pending;
+    state.arena_session = Some(session);
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Columns with no answer text keep Copy disabled.
+        assert_eq!(window.find("arena-copy-col-2").disabled(), Some(true));
+        assert_eq!(window.find("arena-copy-col-3").disabled(), Some(true));
+        assert_ne!(window.find("arena-copy-col-0").disabled(), Some(true));
+        assert_ne!(window.find("arena-copy-col-1").disabled(), Some(true));
+
+        // Partial error and ended-early columns copy cleanly without picking a winner.
+        commands.lock().expect("commands lock").clear();
+        window.click("arena-copy-col-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Partial reply before timeout".to_owned())
+        );
+        assert_eq!(
+            window.find("arena-copy-col-0").label(),
+            Some("Copied column 1 (claude-sonnet-4)")
+        );
+
+        // Retrying the copied column clears its transient "Copied" feedback immediately.
+        window.click("arena-retry-col-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("arena-copy-col-0").label(),
+            Some("Copy column 1 (claude-sonnet-4)")
+        );
+
+        window.click("arena-copy-col-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Cut off at token limit".to_owned())
+        );
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .arena_session
+                .as_ref()
+                .and_then(|s| s.winner),
+            None
+        );
+        assert!(
+            !commands
+                .lock()
+                .expect("commands lock")
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::PickArenaWinner { .. }))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_per_column_copy_fits_narrow_four_column_and_compact_layouts(cx: &mut TestAppContext) {
+    for (vw, vh, collapsed) in [(1360.0, 800.0, false), (900.0, 600.0, false)] {
+        let mut state = demo_showcase_state();
+        state.mode = AppMode::Arena;
+        state.sidebar_collapsed = collapsed;
+        state.reduced_motion = true;
+        let (handle, _, _) = mount_window_with_size(cx, state, size(px(vw), px(vh)));
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let scrolls = window.try_find("arena-column-nav").is_some();
+            for idx in 0..4 {
+                if scrolls {
+                    window.click(
+                        gpui_kit::SharedString::from(format!("arena-col-nav-{idx}")),
+                        cx,
+                    );
+                    window.render_frame(cx);
+                }
+                let surface = format!("arena-copy-{vw:.0}x{vh:.0}-idle-col-{idx}");
+                let violations =
+                    super::layout_audit::audit_arena_column(window, &surface, idx, vw, vh);
+                assert!(violations.is_empty(), "{surface}: {violations:#?}");
+
+                // Click Copy and re-audit in the active "Copied" feedback state.
+                let copy_id = gpui_kit::SharedString::from(format!("arena-copy-col-{idx}"));
+                window.click(copy_id, cx);
+                window.render_frame(cx);
+                let copied_surface = format!("arena-copy-{vw:.0}x{vh:.0}-copied-col-{idx}");
+                let copied_violations =
+                    super::layout_audit::audit_arena_column(window, &copied_surface, idx, vw, vh);
+                assert!(
+                    copied_violations.is_empty(),
+                    "{copied_surface}: {copied_violations:#?}"
+                );
+            }
+        })
+        .unwrap();
+    }
 }

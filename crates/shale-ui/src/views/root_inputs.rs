@@ -683,6 +683,8 @@ impl ShaleRootView {
             live_rss_visible: false,
             latency_probe: None,
             plain_copy_task: None,
+            arena_copied_column: None,
+            arena_copied_reset_task: None,
             zed_theme_import_task: None,
             sidebar_day_timer: None,
             preference_save_task: None,
