@@ -1924,3 +1924,369 @@ fn a_chat_from_an_imported_arena_run_counts_as_imported(cx: &mut TestAppContext)
         assert_eq!(id.unwrap().is_foreign(), is_imported);
     }
 }
+
+fn assert_bounds_inside(
+    window: &gpui_kit::Window,
+    outer_id: gpui_kit::SharedString,
+    inner_id: gpui_kit::SharedString,
+) {
+    let outer = window.find(outer_id.clone()).bounds();
+    let inner = window.find(inner_id.clone()).bounds();
+    assert!(
+        inner.origin.x >= outer.origin.x - px(1.0)
+            && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width + px(1.0),
+        "{inner_id} horizontally escaped {outer_id}: inner={inner:?} outer={outer:?}"
+    );
+    assert!(
+        inner.origin.y >= outer.origin.y - px(1.0)
+            && inner.origin.y + inner.size.height <= outer.origin.y + outer.size.height + px(1.0),
+        "{inner_id} vertically escaped {outer_id}: inner={inner:?} outer={outer:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn arena_columns_render_math_and_mermaid_cards_when_complete_and_in_diff_baseline(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, _) = mount_window_with_size(cx, state, size(px(1360.), px(900.)));
+
+    let rich_reply_a =
+        "Intro\n\n$$x^2$$\n\n```mermaid\nflowchart TD\n    A[Start] --> B[Done]\n```\n";
+    let rich_reply_b =
+        "Alt\n\n$$y^2$$\n\n```mermaid\nflowchart LR\n    X[Input] --> Y[Output]\n```\n";
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let cols = vec![
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::Ollama, "llama3.3:70b", ModelParams::default()),
+        ];
+        let session = ArenaSession::new("Compare formulas and flowcharts", cols).unwrap();
+        let session_id = session.id;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            for col_idx in 0..4 {
+                let body = if col_idx % 2 == 0 {
+                    rich_reply_a
+                } else {
+                    rich_reply_b
+                };
+                v.apply_core_event(
+                    CoreEvent::ArenaDelta {
+                        session_id,
+                        column_index: col_idx,
+                        text_delta: body.into(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+                v.apply_core_event(
+                    CoreEvent::ArenaColumnFinished {
+                        session_id,
+                        column_index: col_idx,
+                        usage: None,
+                        latency: Some(ResponseLatency::from_metrics(120, 1200, 120)),
+                        cost_usd: Some(0.002),
+                        status: MessageStatus::Complete,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        window.render_frame(cx);
+
+        for col_idx in 0..4 {
+            let body_id: gpui_kit::SharedString = format!("arena-col-body-{col_idx}").into();
+            let math_card_id: gpui_kit::SharedString =
+                format!("math-card-arena-{}-c{col_idx}-b1", session_id.as_uuid()).into();
+            let math_scroll_id: gpui_kit::SharedString =
+                format!("math-scroll-arena-{}-c{col_idx}-b1", session_id.as_uuid()).into();
+            let copy_latex_id: gpui_kit::SharedString =
+                format!("copy-latex-arena-{}-c{col_idx}-b1", session_id.as_uuid()).into();
+            let mermaid_card_id: gpui_kit::SharedString =
+                format!("mermaid-card-arena-{}-c{col_idx}-b2", session_id.as_uuid()).into();
+            let mermaid_node_id: gpui_kit::SharedString = format!(
+                "mermaid-node-arena-{}-c{col_idx}-b2-0",
+                session_id.as_uuid()
+            )
+            .into();
+            let copy_mermaid_id: gpui_kit::SharedString =
+                format!("copy-mermaid-arena-{}-c{col_idx}-b2", session_id.as_uuid()).into();
+
+            assert!(
+                window.try_find(math_card_id.clone()).is_some(),
+                "missing math card {math_card_id}"
+            );
+            assert!(
+                window.try_find(mermaid_card_id.clone()).is_some(),
+                "missing mermaid card {mermaid_card_id}"
+            );
+            assert!(
+                window.try_find(mermaid_node_id).is_some(),
+                "expected laid-out Mermaid node in column {col_idx}"
+            );
+
+            let formula_label = window
+                .find(math_scroll_id)
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                !formula_label.contains("$$")
+                    && formula_label.contains(if col_idx % 2 == 0 { 'x' } else { 'y' }),
+                "expected typeset math label, got {formula_label:?}"
+            );
+            let mermaid_label = window
+                .find(mermaid_card_id.clone())
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                mermaid_label.contains("2 nodes · 1 edges"),
+                "expected rendered Mermaid stats label, got {mermaid_label:?}"
+            );
+
+            assert_bounds_inside(window, body_id.clone(), math_card_id.clone());
+            assert_bounds_inside(window, body_id, mermaid_card_id.clone());
+            // Copy buttons stay inside the card even in narrow 4-column Arena layout.
+            assert_bounds_inside(window, math_card_id, copy_latex_id);
+            assert_bounds_inside(window, mermaid_card_id, copy_mermaid_id);
+        }
+
+        // Toggle Diff vs Winner: baseline column 0 keeps rendering rich math & Mermaid cards.
+        window.click("arena-diff-toggle", cx);
+        assert!(window.try_find("arena-diff-baseline-0").is_some());
+        let baseline_math: gpui_kit::SharedString =
+            format!("math-card-arena-{}-c0-b1", session_id.as_uuid()).into();
+        let baseline_mermaid: gpui_kit::SharedString =
+            format!("mermaid-card-arena-{}-c0-b2", session_id.as_uuid()).into();
+        assert_bounds_inside(window, "arena-col-body-0".into(), baseline_math);
+        assert_bounds_inside(window, "arena-col-body-0".into(), baseline_mermaid);
+
+        // A new session produces distinct session-keyed element IDs.
+        let next_session = ArenaSession::new(
+            "Second comparison",
+            vec![
+                ArenaColumn::new(
+                    ProviderKind::Anthropic,
+                    "claude-sonnet-4-20250514",
+                    ModelParams::default(),
+                ),
+                ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ],
+        )
+        .unwrap();
+        let next_session_id = next_session.id;
+        assert_ne!(next_session_id, session_id);
+        view.update(cx, |v, cx| {
+            v.state_mut().arena_diff_mode = false;
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(next_session),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaDelta {
+                    session_id: next_session_id,
+                    column_index: 0,
+                    text_delta: rich_reply_a.into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id: next_session_id,
+                    column_index: 0,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let old_math: gpui_kit::SharedString =
+            format!("math-card-arena-{}-c0-b1", session_id.as_uuid()).into();
+        let new_math: gpui_kit::SharedString =
+            format!("math-card-arena-{}-c0-b1", next_session_id.as_uuid()).into();
+        assert!(window.try_find(old_math).is_none());
+        assert!(window.try_find(new_math).is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_columns_stream_and_degrade_incomplete_or_invalid_math_and_mermaid_cleanly(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let cols = vec![
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                ModelParams::default(),
+            ),
+        ];
+        let session = ArenaSession::new("Stream partial rich blocks", cols).unwrap();
+        let session_id = session.id;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaDelta {
+                    session_id,
+                    column_index: 0,
+                    text_delta: "Derivation:\n\n$$\\frac{1}{x".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaDelta {
+                    session_id,
+                    column_index: 1,
+                    text_delta: "Diagram:\n\n```mermaid\nflowchart TD\nA[Start] --> B[End".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaDelta {
+                    session_id,
+                    column_index: 2,
+                    text_delta: "Broken:\n\n```mermaid\nnot_a_valid_diagram ???\n```\n".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 2,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let math_id: gpui_kit::SharedString =
+            format!("math-card-arena-{}-c0-b1", session_id.as_uuid()).into();
+        let mermaid_streaming_id: gpui_kit::SharedString =
+            format!("mermaid-card-arena-{}-c1-b1", session_id.as_uuid()).into();
+        let mermaid_invalid_id: gpui_kit::SharedString =
+            format!("mermaid-card-arena-{}-c2-b1", session_id.as_uuid()).into();
+
+        // While streaming, unclosed blocks show streaming fallback labels.
+        assert_eq!(
+            window.find(math_id.clone()).label(),
+            Some("Math formula · streaming")
+        );
+        assert_eq!(
+            window.find(mermaid_streaming_id.clone()).label(),
+            Some("Mermaid · streaming")
+        );
+        // Completed malformed Mermaid falls back cleanly to a Mermaid source card.
+        assert_eq!(
+            window.find(mermaid_invalid_id).label(),
+            Some("Mermaid source")
+        );
+
+        // Ending column 0 with an error renders the partial reply rich card as unterminated,
+        // and cancelling column 1 stops its Mermaid card from claiming to be streaming.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 0,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    status: MessageStatus::Error("connection reset".into()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 1,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    status: MessageStatus::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert!(window.try_find("arena-col-partial-0").is_some());
+        assert_eq!(
+            window.find(math_id).label(),
+            Some("Math formula · unterminated")
+        );
+        let stopped_mermaid_label = window
+            .find(mermaid_streaming_id)
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            stopped_mermaid_label.contains("unterminated"),
+            "expected unterminated label after cancel, got {stopped_mermaid_label:?}"
+        );
+    })
+    .unwrap();
+}
