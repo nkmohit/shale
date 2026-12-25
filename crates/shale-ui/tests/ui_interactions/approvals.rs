@@ -327,30 +327,218 @@ fn composer_mcp_toggle_and_window_never_approves_a_requested_call(cx: &mut TestA
                 cx,
             );
         });
+        let row_ix = view.read(cx).state().active_messages().len() - 1;
+        let existing_call_id = view.read(cx).state().active_messages()[row_ix].tool_calls[0].id;
+        let tc_idx = view.read(cx).state().active_messages()[row_ix]
+            .tool_calls
+            .iter()
+            .position(|call| call.id == tc_id)
+            .unwrap();
+        let cross_tc_idx = view.read(cx).state().active_messages()[row_ix]
+            .tool_calls
+            .iter()
+            .position(|call| call.id == cross_tc_id)
+            .unwrap();
+
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        // Stay pending across two full renders without emitting any decision.
+        window.render_frame(cx);
         window.render_frame(cx);
 
-        let cmds = commands.lock().unwrap();
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, AppCommand::SetMcpServersPaused { paused: true }))
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, AppCommand::SetMcpServersPaused { paused: false }))
-        );
-        assert!(
-            !cmds
-                .iter()
-                .any(|c| matches!(c, AppCommand::ApproveToolCall { .. }))
-        );
-        let state = view.read(cx).state();
-        let requested = &state.active_messages().last().unwrap().tool_calls;
-        for id in [tc_id, cross_tc_id] {
-            let call = requested.iter().find(|call| call.id == id).unwrap();
-            assert_eq!(call.approval, shale_core::ToolApprovalState::Pending);
+        {
+            let cmds = commands.lock().unwrap();
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, AppCommand::SetMcpServersPaused { paused: true }))
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, AppCommand::SetMcpServersPaused { paused: false }))
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    AppCommand::ApproveToolCall { .. } | AppCommand::DenyToolCall { .. }
+                )),
+                "stale always_allow_tools must never emit an automatic decision"
+            );
         }
+        assert!(
+            window
+                .try_find(("mcp-approve", row_ix * 16 + tc_idx))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(("mcp-approve", row_ix * 16 + cross_tc_idx))
+                .is_some()
+        );
+        {
+            let state = view.read(cx).state();
+            let requested = &state.active_messages()[row_ix].tool_calls;
+            for id in [existing_call_id, tc_id, cross_tc_id] {
+                let call = requested.iter().find(|call| call.id == id).unwrap();
+                assert_eq!(call.approval, shale_core::ToolApprovalState::Pending);
+            }
+        }
+
+        // Approving one request emits exactly one decision for that call and leaves the others pending.
+        window.click(("mcp-approve", row_ix * 16 + tc_idx), cx);
+        window.render_frame(cx);
+        {
+            let cmds = commands.lock().unwrap();
+            let decisions: Vec<_> = cmds
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        AppCommand::ApproveToolCall { .. } | AppCommand::DenyToolCall { .. }
+                    )
+                })
+                .collect();
+            assert_eq!(decisions.len(), 1, "expected exactly one decision");
+            assert!(matches!(
+                decisions[0],
+                AppCommand::ApproveToolCall {
+                    tool_call_id,
+                    always_allow: false,
+                    shown_definition: None,
+                    ..
+                } if *tool_call_id == tc_id
+            ));
+        }
+        {
+            let state = view.read(cx).state();
+            let requested = &state.active_messages()[row_ix].tool_calls;
+            assert_eq!(
+                requested.iter().find(|c| c.id == tc_id).unwrap().approval,
+                shale_core::ToolApprovalState::Approved
+            );
+            for id in [existing_call_id, cross_tc_id] {
+                assert_eq!(
+                    requested.iter().find(|c| c.id == id).unwrap().approval,
+                    shale_core::ToolApprovalState::Pending
+                );
+            }
+        }
+
+        // Denying the cross-server request emits exactly one DenyToolCall for it and leaves the earlier call pending.
+        window.click(("mcp-deny", row_ix * 16 + cross_tc_idx), cx);
+        window.render_frame(cx);
+        {
+            let cmds = commands.lock().unwrap();
+            let decisions: Vec<_> = cmds
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        AppCommand::ApproveToolCall { .. } | AppCommand::DenyToolCall { .. }
+                    )
+                })
+                .collect();
+            assert_eq!(decisions.len(), 2, "expected exactly one added denial");
+            assert!(matches!(
+                decisions[1],
+                AppCommand::DenyToolCall { tool_call_id, .. } if *tool_call_id == cross_tc_id
+            ));
+        }
+        let state = view.read(cx).state();
+        let requested = &state.active_messages()[row_ix].tool_calls;
+        assert!(matches!(
+            requested
+                .iter()
+                .find(|c| c.id == cross_tc_id)
+                .unwrap()
+                .approval,
+            shale_core::ToolApprovalState::Denied { .. }
+        ));
+        assert_eq!(
+            requested
+                .iter()
+                .find(|c| c.id == existing_call_id)
+                .unwrap()
+                .approval,
+            shale_core::ToolApprovalState::Pending
+        );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn suspended_always_allow_request_waits_for_explicit_user_decision(cx: &mut TestAppContext) {
+    for approve in [true, false] {
+        let mut state = pending_approval_state(json!({"cmd": "ls"}));
+        let mut tree = state.active_tree.take().unwrap();
+        let conv_id = tree.conversation().id;
+        let msg_id = tree.conversation().active_leaf.unwrap();
+        let mut message = tree.get(msg_id).unwrap().clone();
+        message.tool_calls.clear();
+        tree = ConversationTree::new(tree.conversation().clone());
+        tree.insert_message(message).unwrap();
+        state.active_tree = Some(tree);
+        state.always_allow_tools.insert("shell::run_command".into());
+
+        let mut tool_call =
+            shale_core::ToolCallRecord::pending("shell", "run_command", json!({"cmd": "ls"}));
+        tool_call.grant_suspended_by = vec![
+            shale_core::TextOrigin::WebPage,
+            shale_core::TextOrigin::ToolResult,
+        ];
+        let tc_id = tool_call.id;
+
+        let (handle, view, commands) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ToolApprovalRequested {
+                        conversation_id: conv_id,
+                        message_id: msg_id,
+                        tool_call,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            assert!(!answered_tool_call(&commands));
+            assert!(window.try_find("mcp-approve-btn").is_some());
+            assert!(window.try_find("mcp-deny-btn").is_some());
+            assert!(window.try_find(("mcp-grant-suspended", 0usize)).is_some());
+            assert_eq!(
+                view.read(cx).state().active_messages()[0].tool_calls[0].approval,
+                shale_core::ToolApprovalState::Pending
+            );
+
+            if approve {
+                window.click("mcp-approve-btn", cx);
+                let cmds = commands.lock().unwrap();
+                assert_eq!(cmds.len(), 1);
+                assert!(matches!(
+                    cmds[0],
+                    AppCommand::ApproveToolCall {
+                        tool_call_id,
+                        always_allow: false,
+                        shown_definition: None,
+                        ..
+                    } if tool_call_id == tc_id
+                ));
+            } else {
+                window.click("mcp-deny-btn", cx);
+                let cmds = commands.lock().unwrap();
+                assert_eq!(cmds.len(), 1);
+                assert!(matches!(
+                    cmds[0],
+                    AppCommand::DenyToolCall { tool_call_id, .. } if tool_call_id == tc_id
+                ));
+            }
+        })
+        .unwrap();
+    }
 }
 
 /// Returns `true` when any approve or deny command was emitted.
