@@ -203,13 +203,14 @@ pub use prompts::{
 pub use provider::{
     DEFAULT_ANTHROPIC_FAST_MODEL_ID, DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_GOOGLE_MODEL_ID,
     DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_FAST_MODEL_ID,
-    DEFAULT_OPENAI_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, LongContextPricing, ModelInfo,
-    ModelParams, ModelPricing, ProviderConfig, ProviderKind, ReasoningEffort, ResponseLatency,
-    SecretKey, SecretStore, SecretTransaction, TokenUsage, builtin_model_catalog,
-    default_image_price_usd, default_model_pricing, default_model_pricing_at,
-    estimate_cost_for_model, estimate_cost_for_model_at, estimate_cost_with_images,
-    estimate_cost_with_images_at, is_image_generation_model, next_image_price_usd,
-    pricing_change_instants, pricing_for_model_at, scheduled_model_pricing_at,
+    DEFAULT_OPENAI_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, LongContextPricing, MAX_FALLBACK_ATTEMPTS,
+    ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderErrorClass, ProviderKind,
+    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, SecretTransaction, TokenUsage,
+    builtin_model_catalog, default_image_price_usd, default_model_pricing,
+    default_model_pricing_at, estimate_cost_for_model, estimate_cost_for_model_at,
+    estimate_cost_with_images, estimate_cost_with_images_at, is_image_generation_model,
+    next_image_price_usd, pricing_change_instants, pricing_for_model_at,
+    scheduled_model_pricing_at, should_fall_back,
 };
 pub use provider_choice::{
     EndpointClass, ProviderChoiceError, endpoint_class, only_card_of_kind, resolve_provider_card,

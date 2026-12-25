@@ -183,6 +183,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::MessageDeleted { .. }
         | CoreEvent::MessageDeleteFailed { .. }
         | CoreEvent::StreamTextWasReasoning { .. }
+        | CoreEvent::StreamFallback { .. }
         | CoreEvent::TokensMeasured(_)
         | CoreEvent::ReplySaveStateChanged { .. }
         | CoreEvent::ArenaTextWasReasoning { .. }
@@ -424,6 +425,11 @@ impl EventQueue {
                 ..
             }
             | CoreEvent::StreamTextWasReasoning {
+                conversation_id,
+                message_id,
+                ..
+            }
+            | CoreEvent::StreamFallback {
                 conversation_id,
                 message_id,
                 ..

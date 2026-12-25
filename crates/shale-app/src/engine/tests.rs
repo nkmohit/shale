@@ -743,6 +743,7 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
         default_model: None,
         default_params: ModelParams::default(),
         enabled_mcp_servers: Vec::new(),
+        fallback: Vec::new(),
         hotkey_slot: None,
     };
     let preset_id = preset.id;
@@ -4976,6 +4977,7 @@ async fn reinstalling_a_preset_keeps_the_users_saved_model_choice() {
         default_model: Some(chosen.into()),
         default_params: ModelParams::default(),
         enabled_mcp_servers: Vec::new(),
+        fallback: Vec::new(),
         hotkey_slot: None,
     };
     state.store.upsert_preset(&saved).expect("save preset");
@@ -6324,5 +6326,94 @@ async fn rejected_approve_and_deny_reconcile_tool_call_state_611() {
                     shale_core::ToolApprovalState::Denied { reason } if reason == "Denied elsewhere"
                 )
     )));
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn panic_after_fallback_preserves_provider_model_origin_and_pricing() {
+    use shale_core::{ReplyPricing, default_model_pricing};
+
+    let app = UnreliableStorage::new().await;
+    let state = Arc::clone(&app.state);
+    let conv = Conversation::new("Fallback panic");
+    state.store.create_conversation(&conv).unwrap();
+
+    let mut reply = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "",
+        MessageStatus::Streaming,
+    );
+    let primary_pricing =
+        ReplyPricing::Rates(default_model_pricing("claude-sonnet-4-20250514").unwrap());
+    let fallback_pricing = ReplyPricing::Rates(default_model_pricing("gpt-4o-mini").unwrap());
+    reply.pricing = Some(primary_pricing);
+    state.store.insert_message(&reply).unwrap();
+
+    let suppress = Arc::new(AtomicBool::new(false));
+    let persist_lock = Arc::new(AsyncMutex::new(()));
+    let (done_tx, mut done_rx) = watch::channel(false);
+    let run = state.register_conversation_stream(
+        conv.id,
+        &reply,
+        CancellationToken::new(),
+        done_tx.clone(),
+        Arc::clone(&suppress),
+        Arc::clone(&persist_lock),
+    );
+    let guard_state = Arc::clone(&state);
+    let guard_reply = reply.clone();
+    let handle = tokio::spawn(async move {
+        let _guard = ActiveStreamGuard {
+            state: Arc::clone(&guard_state),
+            conversation_id: conv.id,
+            run,
+            done_tx,
+            initial_message: guard_reply.clone(),
+            suppress_events: suppress,
+            persist_lock,
+        };
+        guard_state.record_stream_fallback_and_emit(
+            conv.id,
+            guard_reply.id,
+            ProviderKind::OpenAi,
+            "gpt-4o-mini".into(),
+            "claude-sonnet-4-20250514".into(),
+            Some(fallback_pricing),
+        );
+        guard_state.record_stream_delta_and_emit(
+            conv.id,
+            guard_reply.id,
+            "Partial fallback text".into(),
+            None,
+        );
+        panic!("simulated task panic after fallback emitted output");
+    });
+    assert!(handle.await.unwrap_err().is_panic());
+
+    // Wait for finish_after_panic's spawned task to settle the message.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let saved = state.store.get_message(reply.id).unwrap();
+        if saved.status != MessageStatus::Streaming {
+            assert_eq!(saved.content, "Partial fallback text");
+            assert_eq!(saved.provider_id, Some(ProviderKind::OpenAi));
+            assert_eq!(saved.model_id.as_deref(), Some("gpt-4o-mini"));
+            assert_eq!(
+                saved.fallback_from_model.as_deref(),
+                Some("claude-sonnet-4-20250514")
+            );
+            assert_eq!(saved.pricing, Some(fallback_pricing));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for panic recovery to settle message"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let _ = done_rx.changed().await;
     app.state.mcp.shutdown().await;
 }

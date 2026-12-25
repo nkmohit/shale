@@ -446,6 +446,29 @@ pub(super) fn render_message_row(
                 )
         });
 
+        let fallback_badge = msg.fallback_from_model.as_deref().map(|primary| {
+            let tip = format!("Primary model {primary} failed; answered via fallback.");
+            div()
+                .id(SharedString::from(format!("msg-fallback-badge-{ix}")))
+                .test_support()
+                .a11y_static_text(format!("via fallback from {primary}"))
+                .flex_shrink_0()
+                .tooltip(text_tooltip(tip))
+                .child(
+                    Tag::custom(p.muted, p.muted_foreground, p.border)
+                        .outline()
+                        .small()
+                        .child(
+                            div()
+                                .text_size(ui.px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(mono.clone())
+                                .whitespace_nowrap()
+                                .child("via fallback"),
+                        ),
+                )
+        });
+
         // Assistant telemetry strip (tabular mono >= 11px Medium)
         let mut telemetry = h_flex().gap(px(6.)).items_center().min_w_0().flex_wrap();
         if is_assistant && is_streaming {
@@ -702,7 +725,8 @@ pub(super) fn render_message_row(
                             .child(role_name),
                     )
                     .when_some(provider_tag, |this, tag| this.child(tag))
-                    .when_some(stopped_badge, |this, badge| this.child(badge)),
+                    .when_some(stopped_badge, |this, badge| this.child(badge))
+                    .when_some(fallback_badge, |this, badge| this.child(badge)),
             )
             .child(telemetry);
 

@@ -62,6 +62,10 @@ pub struct AssistantPreset {
     /// enabled server. See [`Self::allows_mcp_server`].
     #[serde(default)]
     pub enabled_mcp_servers: Vec<String>,
+    /// Ordered backup targets `(provider card ID, model ID)` tried when a request fails
+    /// before any output is emitted. Empty disables automatic fallback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<(ProviderId, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey_slot: Option<u8>,
 }
@@ -158,6 +162,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
                 ..ModelParams::default()
             },
             enabled_mcp_servers: Vec::new(),
+            fallback: Vec::new(),
             hotkey_slot: Some(1),
         },
         AssistantPreset {
@@ -177,6 +182,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
                 ..ModelParams::default()
             },
             enabled_mcp_servers: Vec::new(),
+            fallback: Vec::new(),
             hotkey_slot: Some(2),
         },
         AssistantPreset {
@@ -195,6 +201,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
                 ..ModelParams::default()
             },
             enabled_mcp_servers: Vec::new(),
+            fallback: Vec::new(),
             hotkey_slot: Some(3),
         },
         AssistantPreset {
@@ -213,6 +220,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
                 ..ModelParams::default()
             },
             enabled_mcp_servers: Vec::new(),
+            fallback: Vec::new(),
             hotkey_slot: Some(4),
         },
         AssistantPreset {
@@ -231,6 +239,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
                 ..ModelParams::default()
             },
             enabled_mcp_servers: Vec::new(),
+            fallback: Vec::new(),
             hotkey_slot: Some(5),
         },
     ]
@@ -264,5 +273,20 @@ mod tests {
                 assert_eq!(preset.stays_local(), can_be_local, "{kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn fallback_defaults_empty_and_roundtrips() {
+        let mut preset = builtin_presets().remove(0);
+        let mut value = serde_json::to_value(&preset).expect("serialize preset");
+        value.as_object_mut().expect("object").remove("fallback");
+        let loaded: AssistantPreset = serde_json::from_value(value).expect("deserialize legacy");
+        assert!(loaded.fallback.is_empty());
+
+        let backup_id = ProviderId::new();
+        preset.fallback = vec![(backup_id, "gpt-4.1".into())];
+        let json = serde_json::to_string(&preset).expect("serialize with fallback");
+        let roundtripped: AssistantPreset = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(roundtripped.fallback, vec![(backup_id, "gpt-4.1".into())]);
     }
 }

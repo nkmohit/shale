@@ -362,6 +362,11 @@ pub struct Message {
     /// Structured error category persisted alongside [`MessageStatus::Error`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<StreamErrorKind>,
+    /// Primary model ID when this reply was answered by a fallback model instead.
+    /// `None` when the requested model answered directly or for messages saved before
+    /// fallback metadata existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from_model: Option<String>,
     /// Origins of text from outside that this message was written from and that
     /// nothing else in it shows: knowledge passages and web results of the provider's
     /// own search for a reply, and everything that a summary covers. `None` for
@@ -445,6 +450,7 @@ impl Message {
             created_at: Utc::now(),
             status: MessageStatus::Complete,
             error_kind: None,
+            fallback_from_model: None,
             outside_origins: None,
         }
     }
@@ -478,6 +484,7 @@ impl Message {
             created_at: Utc::now(),
             status,
             error_kind: None,
+            fallback_from_model: None,
             outside_origins: None,
         }
     }
@@ -508,6 +515,7 @@ impl Message {
             created_at: Utc::now(),
             status: MessageStatus::Complete,
             error_kind: None,
+            fallback_from_model: None,
             outside_origins: None,
         }
     }
@@ -538,6 +546,7 @@ impl Message {
             created_at: Utc::now(),
             status: MessageStatus::Complete,
             error_kind: None,
+            fallback_from_model: None,
             outside_origins: None,
         }
     }

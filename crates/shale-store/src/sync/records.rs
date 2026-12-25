@@ -672,6 +672,14 @@ fn keep_local_details(existing: &Message, incoming: &mut Message) {
         existing.reasoning == incoming.reasoning && existing.tool_calls == incoming.tool_calls
     });
     incoming.pricing = incoming.pricing.or(existing.pricing);
+    if incoming.fallback_from_model.is_none()
+        && existing.provider_id == incoming.provider_id
+        && existing.model_id == incoming.model_id
+    {
+        incoming
+            .fallback_from_model
+            .clone_from(&existing.fallback_from_model);
+    }
     for origin in existing.outside_origins.iter().flatten() {
         incoming.add_outside_origin(*origin);
     }

@@ -813,6 +813,7 @@ mod tests {
             default_model: None,
             default_params: ModelParams::default(),
             enabled_mcp_servers: Vec::new(),
+            fallback: Vec::new(),
             hotkey_slot: None,
         }
     }

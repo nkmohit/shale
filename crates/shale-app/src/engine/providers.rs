@@ -706,6 +706,26 @@ impl EngineState {
         }
     }
 
+    /// Returns the configured provider card with `provider_id`, loading cards if not cached yet.
+    pub(super) async fn lookup_provider_card(
+        &self,
+        provider_id: ProviderId,
+    ) -> Result<Option<ProviderConfig>, String> {
+        loop {
+            let generation = {
+                let cache = self
+                    .provider_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(configs) = cache.configs.as_ref() {
+                    return Ok(configs.iter().find(|c| c.id == provider_id).cloned());
+                }
+                cache.generation
+            };
+            self.load_provider_configs(generation).await?;
+        }
+    }
+
     /// Asks the user to choose a provider for a request that was not sent.
     pub(super) fn ask_for_provider(&self, reason: String) {
         self.notify(NotificationLevel::Warning, "Choose a Provider", reason);
