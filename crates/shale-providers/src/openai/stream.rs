@@ -91,6 +91,45 @@ pub(super) struct WireUsage {
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
     completion_tokens_details: Option<CompletionTokensDetails>,
+    #[serde(default, deserialize_with = "deserialize_opt_cost")]
+    cost: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_cost_details")]
+    #[allow(dead_code)]
+    cost_details: Option<WireCostDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[allow(dead_code)]
+pub(super) struct WireCostDetails {
+    #[serde(default, deserialize_with = "deserialize_opt_cost")]
+    pub(super) upstream_inference_cost: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_cost")]
+    pub(super) upstream_inference_prompt_cost: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_cost")]
+    pub(super) upstream_inference_completions_cost: Option<f64>,
+}
+
+pub(super) fn normalize_cost(cost: Option<f64>) -> Option<f64> {
+    cost.filter(|usd| usd.is_finite() && *usd >= 0.0)
+        .map(|usd| if usd == 0.0 { 0.0 } else { usd })
+}
+
+fn deserialize_opt_cost<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(normalize_cost(value.and_then(|v| v.as_f64())))
+}
+
+fn deserialize_opt_cost_details<'de, D>(
+    deserializer: D,
+) -> Result<Option<WireCostDetails>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value::<WireCostDetails>(v).ok()))
 }
 
 impl WireUsage {
@@ -99,6 +138,15 @@ impl WireUsage {
             .as_ref()
             .and_then(|d| d.reasoning_tokens)
             .unwrap_or(0)
+    }
+
+    pub(super) fn provider_cost_usd(&self) -> Option<f64> {
+        normalize_cost(self.cost)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cost_details(&self) -> Option<&WireCostDetails> {
+        self.cost_details.as_ref()
     }
 
     /// Output tokens including reasoning, as `TokenUsage::output_tokens` requires.
@@ -596,6 +644,7 @@ impl SseDecoder for OpenAiSseDecoder {
                 reasoning_tokens: usage.reasoning_tokens(),
                 cached_tokens,
                 cache_creation_tokens,
+                provider_cost_usd: usage.provider_cost_usd(),
             });
         }
 

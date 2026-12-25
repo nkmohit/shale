@@ -243,6 +243,7 @@ impl SseDecoder for GeminiSseDecoder {
                 reasoning_tokens: reasoning,
                 cached_tokens: usage.cached_content_token_count.unwrap_or(0),
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             });
         }
 

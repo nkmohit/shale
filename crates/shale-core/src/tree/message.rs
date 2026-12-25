@@ -368,6 +368,9 @@ impl Message {
     #[must_use]
     pub fn estimated_cost_usd(&self) -> Option<f64> {
         let usage = self.usage.as_ref()?;
+        if let Some(cost) = usage.billed_cost_usd() {
+            return Some(cost);
+        }
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
         let images = self.generated_image_count();

@@ -329,6 +329,7 @@ fn for_each_cost_group(
             reasoning_tokens: token_count(row, 5)?,
             cached_tokens: token_count(row, 6)?,
             cache_creation_tokens: token_count(row, 7)?,
+            provider_cost_usd: None,
         };
         let turn_requests = token_count(row, 9)?;
         let segment = boundaries.partition_point(|&boundary| boundary <= occurred_at);
@@ -341,25 +342,28 @@ fn for_each_cost_group(
             .and_then(|index| DateTime::from_timestamp_micros(boundaries[index]))
             .unwrap_or(DateTime::<Utc>::MIN_UTC);
         let pricing = stored_pricing(row.get(11)?);
-        let cost = row.get::<_, Option<f64>>(8)?.or_else(|| {
-            if let Some(pricing) = pricing {
-                return pricing.cost_usd(&entry_usage, turn_requests);
-            }
-            if images > 0 {
-                let model_id = &models[model].1;
-                return estimate_cost_with_images_at(
-                    kind,
-                    model_id,
-                    &entry_usage,
-                    images,
-                    priced_at,
-                );
-            }
-            rates
-                .entry((model, segment))
-                .or_insert_with(|| pricing_for_model_at(kind, &models[model].1, priced_at))
-                .map(|pricing| pricing.estimate_turn_cost_usd(&entry_usage, turn_requests))
-        });
+        let cost = row
+            .get::<_, Option<f64>>(8)?
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+            .or_else(|| {
+                if let Some(pricing) = pricing {
+                    return pricing.cost_usd(&entry_usage, turn_requests);
+                }
+                if images > 0 {
+                    let model_id = &models[model].1;
+                    return estimate_cost_with_images_at(
+                        kind,
+                        model_id,
+                        &entry_usage,
+                        images,
+                        priced_at,
+                    );
+                }
+                rates
+                    .entry((model, segment))
+                    .or_insert_with(|| pricing_for_model_at(kind, &models[model].1, priced_at))
+                    .map(|pricing| pricing.estimate_turn_cost_usd(&entry_usage, turn_requests))
+            });
         let key = GroupKey {
             day: day_of(occurred_at),
             model,

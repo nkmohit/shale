@@ -213,6 +213,7 @@ fn resolve_cancelled_usage_estimates_partial_output_and_preserves_provider_usage
         reasoning_tokens: 0,
         cached_tokens: 40,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     let filled = resolve_cancelled_usage(Some(partial_provider), &msg).expect("should fill output");
     assert_eq!(filled.input_tokens, 180);
@@ -227,6 +228,7 @@ fn resolve_cancelled_usage_estimates_partial_output_and_preserves_provider_usage
         reasoning_tokens: 12,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     assert_eq!(
         resolve_cancelled_usage(Some(exact_provider), &msg),

@@ -742,6 +742,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
         cached_tokens: 0,
         cache_creation_tokens: 0,
         reasoning_tokens: 0,
+        provider_cost_usd: None,
     };
     let expected_latency = shale_core::ResponseLatency::from_metrics(55, 420, 42);
     handle

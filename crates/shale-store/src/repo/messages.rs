@@ -202,7 +202,7 @@ pub(super) fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
 pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
     insert_message_row(conn, m)?;
     if m.usage.is_some() {
-        sync_message_usage_tx(conn, m.id)?;
+        sync_message_usage_tx(conn, m.id, m.usage.as_ref())?;
     }
     Ok(())
 }
@@ -439,7 +439,7 @@ impl Store {
         self.with_tx(|conn| {
             update_message_tx(conn, m)?;
             if m.usage.is_some() {
-                sync_message_usage_tx(conn, m.id)?;
+                sync_message_usage_tx(conn, m.id, m.usage.as_ref())?;
             }
             Ok(())
         })
@@ -626,7 +626,7 @@ impl Store {
                 ],
             )?;
             expect_one(n, "message", id)?;
-            sync_message_usage_tx(conn, id)
+            sync_message_usage_tx(conn, id, usage)
         })
     }
 

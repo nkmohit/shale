@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
-use shale_core::{ArenaSession, MAX_ARENA_COLUMNS, MessageId, UsageRecord, UsageSource};
+use shale_core::{
+    ArenaSession, MAX_ARENA_COLUMNS, MessageId, TokenUsage, UsageRecord, UsageSource,
+};
 
 use crate::db::Store;
 use crate::error::StoreResult;
@@ -48,7 +50,10 @@ pub(super) fn insert_entry(conn: &Connection, record: &UsageRecord) -> StoreResu
         reasoning,
         cached,
         cache_creation,
-        valid_cost(record.cost_usd),
+        record
+            .usage
+            .billed_cost_usd()
+            .or_else(|| valid_cost(record.cost_usd)),
         image_count(record.generated_images),
         opt_to_json(&record.pricing)?,
     ])?;
@@ -69,7 +74,12 @@ fn valid_cost(cost_usd: Option<f64>) -> Option<f64> {
 /// The first write that carries usage adds an entry, and later writes correct
 /// that same entry, so a message is never counted twice. Clearing a message's
 /// usage leaves its entry alone because the money was still spent.
-pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreResult<()> {
+pub(super) fn sync_message_usage_tx(
+    conn: &Connection,
+    id: MessageId,
+    usage: Option<&TokenUsage>,
+) -> StoreResult<()> {
+    let billed_cost = usage.and_then(TokenUsage::billed_cost_usd);
     let id = id.to_string();
     let linked: Option<Option<i64>> = conn
         .prepare_cached(
@@ -90,6 +100,7 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
                      reasoning_tokens = COALESCE(m.usage_reasoning_tokens, 0),
                      cached_tokens = COALESCE(m.usage_cached_tokens, 0),
                      cache_creation_tokens = COALESCE(m.usage_cache_creation_tokens, 0),
+                     cost_usd = ?2,
                      generated_images = m.generated_images,
                      pricing_json = m.pricing_json,
                      request_count = CASE WHEN json_valid(m.tool_calls_json) AND json_array_length(m.tool_calls_json) > 0
@@ -100,18 +111,18 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
                  FROM messages m
                  WHERE m.id = ?1 AND usage_ledger.id = m.usage_ledger_id",
             )?
-            .execute(params![id])?;
+            .execute(params![id, billed_cost])?;
             return Ok(());
         }
         Some(None) => {
             conn.prepare_cached(
                 "INSERT INTO usage_ledger (source, provider_id, model_id, occurred_at,
                      input_tokens, output_tokens, reasoning_tokens, cached_tokens,
-                     cache_creation_tokens, generated_images, pricing_json, request_count)
+                     cache_creation_tokens, cost_usd, generated_images, pricing_json, request_count)
                  SELECT 'chat', provider_id, model_id, MIN(created_at, ?2), usage_input_tokens,
                      COALESCE(usage_output_tokens, 0), COALESCE(usage_reasoning_tokens, 0),
                      COALESCE(usage_cached_tokens, 0),
-                     COALESCE(usage_cache_creation_tokens, 0), generated_images, pricing_json,
+                     COALESCE(usage_cache_creation_tokens, 0), ?3, generated_images, pricing_json,
                      CASE WHEN json_valid(tool_calls_json) AND json_array_length(tool_calls_json) > 0
                           THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
                                 FROM json_each(tool_calls_json) call)
@@ -119,7 +130,7 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
                           ELSE 1 END
                  FROM messages WHERE id = ?1",
             )?
-            .execute(params![id, to_micros(Utc::now())])?;
+            .execute(params![id, to_micros(Utc::now()), billed_cost])?;
             conn.last_insert_rowid()
         }
     };
@@ -238,7 +249,10 @@ pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> 
                     reasoning,
                     cached,
                     cache_creation,
-                    valid_cost(entry.cost_usd),
+                    entry
+                        .usage
+                        .billed_cost_usd()
+                        .or_else(|| valid_cost(entry.cost_usd)),
                     image_count(entry.generated_images),
                     opt_to_json(&entry.pricing)?,
                 ])?;

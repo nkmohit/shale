@@ -19,6 +19,7 @@ fn cost_period_filter_7d_30d_all_updates_displayed_metrics(cx: &mut TestAppConte
                 reasoning_tokens: 0,
                 cached_tokens: 0,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             },
             cost_usd,
         }])
@@ -381,6 +382,7 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     let mut a1 = Message::assistant(
         conv_id,
@@ -402,6 +404,7 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     let mut a2 = Message::assistant(
         conv_id,
@@ -423,6 +426,7 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     let mut a3 = Message::assistant(
         conv_id,

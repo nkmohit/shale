@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::throughput::GenerationSample;
 
 /// Token consumption metrics for a model invocation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     /// All generated tokens, including `reasoning_tokens`. Provider clients add reasoning
@@ -20,6 +20,10 @@ pub struct TokenUsage {
     pub cached_tokens: u64,
     #[serde(default)]
     pub cache_creation_tokens: u64,
+    /// Exact USD cost billed directly by the provider (for example OpenRouter's
+    /// `usage.cost`), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_cost_usd: Option<f64>,
 }
 
 impl TokenUsage {
@@ -34,12 +38,24 @@ impl TokenUsage {
     pub const fn visible_output_tokens(&self) -> u64 {
         self.output_tokens.saturating_sub(self.reasoning_tokens)
     }
+
+    /// Provider-reported USD cost when present, finite, and non-negative.
+    #[must_use]
+    pub fn billed_cost_usd(&self) -> Option<f64> {
+        self.provider_cost_usd
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+            .map(|usd| if usd == 0.0 { 0.0 } else { usd })
+    }
 }
 
 impl Add for TokenUsage {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
+        let provider_cost_usd = match (self.billed_cost_usd(), rhs.billed_cost_usd()) {
+            (Some(a), Some(b)) => Some(a + b).filter(|sum| sum.is_finite() && *sum >= 0.0),
+            _ => None,
+        };
         Self {
             input_tokens: self.input_tokens.saturating_add(rhs.input_tokens),
             output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
@@ -48,6 +64,7 @@ impl Add for TokenUsage {
             cache_creation_tokens: self
                 .cache_creation_tokens
                 .saturating_add(rhs.cache_creation_tokens),
+            provider_cost_usd,
         }
     }
 }

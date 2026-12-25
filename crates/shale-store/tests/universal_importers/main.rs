@@ -349,6 +349,7 @@ fn sample_shale_tree_and_json() -> (ConversationTree, String) {
         reasoning_tokens: 30,
         cached_tokens: 40,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a2.tool_calls.push(ToolCallRecord::pending(
         "fs",

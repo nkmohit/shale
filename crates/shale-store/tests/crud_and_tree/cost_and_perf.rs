@@ -12,6 +12,7 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         reasoning_tokens: 0,
         cached_tokens: 20_000,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     let u_claude = TokenUsage {
         input_tokens: 200_000,
@@ -19,6 +20,7 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         reasoning_tokens: 10_000,
         cached_tokens: 50_000,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     let u_local = TokenUsage {
         input_tokens: 500_000,
@@ -26,6 +28,7 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
 
     let mut msgs = Vec::new();
@@ -222,6 +225,7 @@ fn fork_from_does_not_double_count_usage_or_cost() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a1.latency = Some(ResponseLatency::from_metrics(120, 1_500, 90));
     let a1_id = tree.insert_message(a1).unwrap();
@@ -276,6 +280,7 @@ fn fork_from_does_not_double_count_usage_or_cost() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     store.insert_message(&a2).unwrap();
 
@@ -307,6 +312,7 @@ fn compute_cost_summary_tracks_cache_writes_legacy_json_and_unpriced_requests() 
         reasoning_tokens: 0,
         cached_tokens: 200_000,
         cache_creation_tokens: 400_000,
+        provider_cost_usd: None,
     });
     store.insert_message(&opus47).unwrap();
 
@@ -325,6 +331,7 @@ fn compute_cost_summary_tracks_cache_writes_legacy_json_and_unpriced_requests() 
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     store.insert_message(&unpriced).unwrap();
 
@@ -343,6 +350,7 @@ fn compute_cost_summary_tracks_cache_writes_legacy_json_and_unpriced_requests() 
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     store.insert_message(&local).unwrap();
 
@@ -379,6 +387,7 @@ fn compute_cost_summary_tracks_cache_writes_legacy_json_and_unpriced_requests() 
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     store.insert_message(&or_llama).unwrap();
 
@@ -396,6 +405,7 @@ fn compute_cost_summary_tracks_cache_writes_legacy_json_and_unpriced_requests() 
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     store.insert_message(&groq_llama).unwrap();
 
@@ -454,6 +464,7 @@ fn compute_cost_summary_includes_arena_columns_and_merges_with_messages() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     store.insert_message(&chat_msg).unwrap();
 
@@ -471,6 +482,7 @@ fn compute_cost_summary_includes_arena_columns_and_merges_with_messages() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
 
     let mut col1 = ArenaColumn::new(
@@ -486,6 +498,7 @@ fn compute_cost_summary_includes_arena_columns_and_merges_with_messages() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     col1.cost_usd = Some(1.35);
 
@@ -502,6 +515,7 @@ fn compute_cost_summary_includes_arena_columns_and_merges_with_messages() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
 
     let mut col3 = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o-mini", ModelParams::default());
@@ -594,6 +608,7 @@ fn compute_cost_summary_filters_by_7d_30d_and_all_time_periods() {
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         });
         msg
     };
@@ -661,6 +676,7 @@ fn compute_cost_summary_filters_by_7d_30d_and_all_time_periods() {
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         });
         col.cost_usd = Some(cost_usd);
         let mut session = ArenaSession::new("Arena period test", vec![col]).unwrap();
@@ -1008,4 +1024,190 @@ fn compute_cost_summary_prices_usage_at_the_rates_of_its_own_date() {
         .unwrap()
         .total_cost_usd;
     assert!((total - 56.25).abs() < 1e-9, "got {total}");
+}
+
+#[test]
+fn openrouter_billed_cost_persists_and_wins_in_analytics() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("shale.sqlite");
+    let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+    let conv = Conversation::new("OpenRouter Billing");
+    store.create_conversation(&conv).unwrap();
+
+    // 1. Billed cost wins over higher ReplyPricing::Rates on message persistence and analytics.
+    let mut billed_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "anthropic/claude-sonnet-4.5",
+        "billed",
+        MessageStatus::Complete,
+    );
+    billed_msg.pricing = Some(shale_core::ReplyPricing::Rates(
+        shale_core::ModelPricing::new(10.0, 20.0),
+    ));
+    billed_msg.usage = Some(TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        provider_cost_usd: Some(0.00042),
+        ..TokenUsage::default()
+    });
+    store.insert_message(&billed_msg).unwrap();
+    let reloaded = store.get_message(billed_msg.id).unwrap();
+    assert_eq!(reloaded.usage.unwrap().provider_cost_usd, Some(0.00042));
+    assert_eq!(reloaded.estimated_cost_usd(), Some(0.00042));
+
+    // 2. Unpriced model with billed cost is counted at its billed cost, not unpriced.
+    let mut unpriced_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "vendor/custom-unpriced",
+        "unpriced with bill",
+        MessageStatus::Complete,
+    );
+    unpriced_msg.pricing = Some(shale_core::ReplyPricing::Unknown);
+    unpriced_msg.usage = Some(TokenUsage {
+        input_tokens: 500,
+        output_tokens: 200,
+        provider_cost_usd: Some(0.00019),
+        ..TokenUsage::default()
+    });
+    store.insert_message(&unpriced_msg).unwrap();
+
+    // 3. Zero billed cost (`:free`) counts as $0.00 and priced.
+    let mut free_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "deepseek/deepseek-r1:free",
+        "free",
+        MessageStatus::Complete,
+    );
+    free_msg.pricing = Some(shale_core::ReplyPricing::Unknown);
+    free_msg.usage = Some(TokenUsage {
+        input_tokens: 100,
+        output_tokens: 50,
+        provider_cost_usd: Some(0.0),
+        ..TokenUsage::default()
+    });
+    store.insert_message(&free_msg).unwrap();
+
+    // 4. Negative billed cost falls back cleanly to ReplyPricing estimate ($30.00).
+    let mut invalid_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "openai/invalid-cost",
+        "fallback",
+        MessageStatus::Complete,
+    );
+    invalid_msg.pricing = Some(shale_core::ReplyPricing::Rates(
+        shale_core::ModelPricing::new(10.0, 20.0),
+    ));
+    invalid_msg.usage = Some(TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        provider_cost_usd: Some(-1.0),
+        ..TokenUsage::default()
+    });
+    store.insert_message(&invalid_msg).unwrap();
+
+    // 5. Updating usage via update_message_usage updates usage_ledger.cost_usd.
+    let mut updated_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "vendor/updated-model",
+        "updated",
+        MessageStatus::Complete,
+    );
+    updated_msg.pricing = Some(shale_core::ReplyPricing::Rates(
+        shale_core::ModelPricing::new(50.0, 50.0),
+    ));
+    store.insert_message(&updated_msg).unwrap();
+    store
+        .update_message_usage(
+            updated_msg.id,
+            Some(&TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 1_000,
+                provider_cost_usd: None,
+                ..TokenUsage::default()
+            }),
+        )
+        .unwrap();
+    store
+        .update_message_usage(
+            updated_msg.id,
+            Some(&TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 1_000,
+                provider_cost_usd: Some(0.00055),
+                ..TokenUsage::default()
+            }),
+        )
+        .unwrap();
+
+    // 6. Arena session prefers usage.provider_cost_usd over conflicting col.cost_usd.
+    let mut col = ArenaColumn::new(
+        ProviderKind::OpenRouter,
+        "vendor/arena-model",
+        ModelParams::default(),
+    );
+    col.usage = Some(TokenUsage {
+        input_tokens: 1_000,
+        output_tokens: 500,
+        provider_cost_usd: Some(0.00077),
+        ..TokenUsage::default()
+    });
+    col.cost_usd = Some(9.99);
+    let session = ArenaSession::new("Compare", vec![col]).unwrap();
+    store.save_arena_session(&session).unwrap();
+
+    // 7. Direct usage_ledger insert prefers usage.provider_cost_usd over UsageRecord.cost_usd.
+    store
+        .record_usage(&shale_core::UsageRecord {
+            source: shale_core::UsageSource::QuickAsk,
+            provider_kind: ProviderKind::OpenRouter,
+            model_id: "vendor/quick-ask-model".into(),
+            occurred_at: Utc::now(),
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                provider_cost_usd: Some(0.00033),
+                ..TokenUsage::default()
+            },
+            generated_images: 0,
+            cost_usd: Some(9.99),
+            pricing: Some(shale_core::ReplyPricing::Unknown),
+        })
+        .unwrap();
+
+    // 8. A corrupt negative cost_usd already in usage_ledger falls back to pricing_json ($1.00).
+    let corrupt_pricing = serde_json::to_string(&shale_core::ReplyPricing::Rates(
+        shale_core::ModelPricing::new(1.0, 0.0),
+    ))
+    .unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO usage_ledger (source, provider_id, model_id, occurred_at,
+             input_tokens, output_tokens, reasoning_tokens, cached_tokens,
+             cache_creation_tokens, cost_usd, request_count, generated_images, pricing_json)
+         VALUES ('chat', 'open_router', 'vendor/corrupt-ledger', ?1,
+             1000000, 0, 0, 0, 0, -5.0, 1, 0, ?2)",
+        rusqlite::params![Utc::now().timestamp_micros(), corrupt_pricing],
+    )
+    .unwrap();
+
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.total_requests, 8);
+    assert_eq!(summary.unpriced_requests, 0);
+    let expected = 0.00042 + 0.00019 + 0.0 + 30.0 + 0.00055 + 0.00077 + 0.00033 + 1.0;
+    assert!(
+        (summary.total_cost_usd - expected).abs() < 1e-9,
+        "got={} expected={expected} breakdown={:#?}",
+        summary.total_cost_usd,
+        summary.by_model
+    );
 }

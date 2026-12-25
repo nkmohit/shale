@@ -647,6 +647,7 @@ fn default_model_pricing_enforces_delimiter_boundaries_and_prices_o1_pro() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     for local in [
         "llama",

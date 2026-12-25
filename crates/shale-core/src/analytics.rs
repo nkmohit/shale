@@ -267,6 +267,7 @@ impl CostSummary {
                     .usage
                     .cache_creation_tokens
                     .saturating_sub(usage.cache_creation_tokens),
+                provider_cost_usd: None,
             };
             match valid_cost {
                 Some(usd) => {
@@ -313,6 +314,7 @@ mod tests {
             reasoning_tokens: 100,
             cached_tokens: 200,
             cache_creation_tokens: 50,
+            provider_cost_usd: None,
         };
         let u2 = TokenUsage {
             input_tokens: 2_000,
@@ -320,6 +322,7 @@ mod tests {
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         };
 
         summary.add_entry(ProviderKind::OpenAi, "gpt-4o", u1, Some(0.10));

@@ -337,6 +337,7 @@ fn importing_shale_json_never_adds_usage_or_cost() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     a1.latency = Some(shale_core::ResponseLatency::from_metrics(140, 1_800, 110));
     tree.insert_message(a1).unwrap();

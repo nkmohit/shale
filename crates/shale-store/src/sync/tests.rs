@@ -219,6 +219,7 @@ fn spending_on_another_device_never_enters_the_ledger() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     };
     let rig = Rig::new();
     let (a, b) = (rig.device("a"), rig.device("b"));

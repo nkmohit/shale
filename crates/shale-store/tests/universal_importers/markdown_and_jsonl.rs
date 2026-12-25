@@ -79,6 +79,7 @@ fn import_markdown_roundtrip_strips_all_shale_trailers_and_is_stable_across_repe
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     let a1_id = tree.insert_message(a1).unwrap();
 
@@ -101,6 +102,7 @@ fn import_markdown_roundtrip_strips_all_shale_trailers_and_is_stable_across_repe
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     tree.insert_message(a2).unwrap();
 
@@ -188,6 +190,7 @@ fn import_markdown_roundtrip_preserves_user_italic_prose_and_code_fences() {
         reasoning_tokens: 0,
         cached_tokens: 0,
         cache_creation_tokens: 0,
+        provider_cost_usd: None,
     });
     tree.insert_message(a1).unwrap();
 

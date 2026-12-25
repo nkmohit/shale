@@ -21,6 +21,7 @@ const USAGE: TokenUsage = TokenUsage {
     reasoning_tokens: 0,
     cached_tokens: 0,
     cache_creation_tokens: 0,
+    provider_cost_usd: None,
 };
 
 fn mem_store() -> Store {
@@ -248,6 +249,7 @@ fn absurd_token_counts_saturate_instead_of_breaking_totals() {
         reasoning_tokens: u64::MAX,
         cached_tokens: u64::MAX,
         cache_creation_tokens: u64::MAX,
+        provider_cost_usd: None,
     };
     // Stored counts are capped at `i64::MAX`, so three rows exceed `u64::MAX`.
     for usage in [absurd, absurd, absurd, USAGE] {

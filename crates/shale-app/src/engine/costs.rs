@@ -439,8 +439,9 @@ impl EngineState {
             .map(|guard| *guard)
             .unwrap_or_default();
         let priced_at = requested_at.min(Utc::now());
-        let resolved_cost = explicit_cost_usd
-            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+        let resolved_cost = usage
+            .billed_cost_usd()
+            .or_else(|| explicit_cost_usd.filter(|usd| usd.is_finite() && *usd >= 0.0))
             .or_else(|| match pricing {
                 Some(pricing) => pricing.cost_usd(&usage, 1),
                 None => estimate_cost_with_images_at(
@@ -566,8 +567,9 @@ impl EngineState {
         }
     }
 
-    /// Cost from the provider's discovered pricing (e.g. OpenRouter's catalog),
-    /// or `None` to price the tokens from the built-in table.
+    /// Cost from provider-billed usage when reported, else from the provider's
+    /// discovered pricing (e.g. OpenRouter's catalog), or `None` to price the
+    /// tokens from the built-in table.
     pub(super) fn discovered_cost(
         &self,
         config: &ProviderConfig,
@@ -575,8 +577,10 @@ impl EngineState {
         model_id: &str,
         usage: &TokenUsage,
     ) -> Option<f64> {
-        self.cached_pricing(config, provider, model_id)
-            .map(|pricing| pricing.estimate_cost_usd(usage))
+        usage.billed_cost_usd().or_else(|| {
+            self.cached_pricing(config, provider, model_id)
+                .map(|pricing| pricing.estimate_cost_usd(usage))
+        })
     }
 
     /// Cached spend for the current calendar month, or `None` when nothing is

@@ -50,9 +50,12 @@ pub enum ReplyPricing {
 
 impl ReplyPricing {
     /// Returns the cost in USD of `usage`, the sum of `request_count` requests, or `None` if it
-    /// is unknown.
+    /// is unknown. Prefers a valid provider-billed cost reported on `usage`.
     #[must_use]
     pub fn cost_usd(&self, usage: &TokenUsage, request_count: u64) -> Option<f64> {
+        if let Some(cost) = usage.billed_cost_usd() {
+            return Some(cost);
+        }
         match self {
             Self::Unknown => None,
             Self::Rates(rates) => Some(rates.estimate_turn_cost_usd(usage, request_count))
@@ -67,7 +70,8 @@ impl ReplyPricing {
     }
 }
 
-/// Cost of a stored reply: by its own [`ReplyPricing`], or by model name if it has none.
+/// Cost of a stored reply: its provider-billed cost when reported, else its own
+/// [`ReplyPricing`], or by model name if it has none.
 #[must_use]
 pub fn reply_cost_usd(
     pricing: Option<ReplyPricing>,
@@ -77,6 +81,9 @@ pub fn reply_cost_usd(
     request_count: u64,
     created_at: DateTime<Utc>,
 ) -> Option<f64> {
+    if let Some(cost) = usage.billed_cost_usd() {
+        return Some(cost);
+    }
     match pricing {
         Some(pricing) => pricing.cost_usd(usage, request_count),
         None => pricing_for_model_at(provider, model_id, created_at)

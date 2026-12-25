@@ -221,6 +221,9 @@ impl CoalesceState {
 
     fn estimate_cost(&self, usage: Option<TokenUsage>) -> Option<f64> {
         let usage = usage?;
+        if let Some(cost) = usage.billed_cost_usd() {
+            return Some(cost);
+        }
         if self.image_count > 0 {
             // The configured pricing is a text token rate and does not cover images.
             return estimate_cost_with_images(
@@ -478,6 +481,7 @@ mod tests {
                 reasoning_tokens: 100,
                 cached_tokens: 0,
                 cache_creation_tokens: 0,
+                provider_cost_usd: None,
             })),
             Ok(StreamPart::Finish(FinishReason::ToolCalls)),
         ];
@@ -582,5 +586,43 @@ mod tests {
             ]
         );
         assert!(matches!(events[3], CoalescedEvent::Finished(_)));
+    }
+
+    #[tokio::test]
+    async fn coalesce_prefers_provider_billed_cost_over_pricing_estimates() {
+        let pricing = ModelPricing::new(10.0, 20.0);
+        // 1,000 input ($0.01) + 500 output ($0.01) = $0.02 when estimated.
+        for (provider_cost, expected) in [
+            (Some(0.00042), 0.00042),
+            (Some(0.0), 0.0),
+            (None, 0.02),
+            (Some(f64::NAN), 0.02),
+            (Some(-0.25), 0.02),
+            (Some(f64::INFINITY), 0.02),
+        ] {
+            let stream: PartStream = Box::pin(futures::stream::iter([
+                Ok(StreamPart::Usage(TokenUsage {
+                    input_tokens: 1_000,
+                    output_tokens: 500,
+                    provider_cost_usd: provider_cost,
+                    ..TokenUsage::default()
+                })),
+                Ok(StreamPart::Finish(FinishReason::Stop)),
+            ]));
+            let cfg = CoalesceConfig::new(ProviderKind::OpenRouter, "anthropic/claude-sonnet-4.5")
+                .with_pricing(Some(pricing));
+            let events: Vec<CoalescedEvent> = coalesce_stream(stream, cfg)
+                .map(Result::unwrap)
+                .collect()
+                .await;
+            let Some(CoalescedEvent::Finished(summary)) = events.last() else {
+                panic!("expected Finished summary");
+            };
+            let cost = summary.cost_usd.expect("cost_usd");
+            assert!(
+                (cost - expected).abs() < 1e-12,
+                "provider_cost={provider_cost:?} got={cost} expected={expected}"
+            );
+        }
     }
 }

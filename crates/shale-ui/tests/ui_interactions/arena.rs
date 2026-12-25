@@ -65,6 +65,7 @@ fn arena_four_column_streaming_pick_winner_and_sync_scroll_toggle(cx: &mut TestA
                             reasoning_tokens: 0,
                             cached_tokens: 0,
                             cache_creation_tokens: 0,
+                            provider_cost_usd: None,
                         }),
                         latency: Some(ResponseLatency::from_metrics(
                             140 + (col_idx as u64) * 30,
@@ -367,6 +368,7 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
                         reasoning_tokens: 0,
                         cached_tokens: 0,
                         cache_creation_tokens: 0,
+                        provider_cost_usd: None,
                     }),
                     latency: Some(ResponseLatency::from_metrics(180, 1500, 160)),
                     cost_usd: Some(0.005),
@@ -1356,6 +1358,7 @@ fn arena_narrow_wraps_three_badges_without_clipping_and_resets_track_when_widene
             reasoning_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            provider_cost_usd: None,
         });
         col.latency = Some(ResponseLatency::from_metrics(
             if idx == 2 { 85 } else { 220 + idx as u64 * 40 },
