@@ -3418,3 +3418,181 @@ fn knowledge_index_progress_offers_cancel_until_the_index_ends(cx: &mut TestAppC
         .count();
     assert_eq!(cancels, 2);
 }
+
+#[gpui_kit::test]
+fn plain_language_copy_toasts_and_compact_zoom_bounds(cx: &mut TestAppContext) {
+    use shale_ui::i18n::Translate as _;
+
+    let mut state = demo_showcase_state();
+    state.ui_font_scale = 1.40;
+    state.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig::default();
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(1024.), px(700.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Settings > Data: plain-language knowledge labels, toasts, and compact 1024x700 @ 140% bounds.
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Data", cx);
+        window.render_frame(cx);
+
+        let data_card = window.find("settings-knowledge-card");
+        assert_eq!(data_card.label(), Some("Local knowledge"));
+        assert_eq!(
+            window.find("settings-rag-global-toggle").label(),
+            Some("Local knowledge")
+        );
+        let data_b = data_card.bounds();
+        assert!(
+            f32::from(data_b.right()) <= 1024.0 + 0.5,
+            "settings-knowledge-card overflows 1024px at 140% scale: {data_b:?}"
+        );
+
+        window.click("settings-knowledge-semantic-toggle", cx);
+        window.render_frame(cx);
+        window.click("settings-knowledge-embed-save-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|n| n.message == "Using built-in keyword search.")
+        );
+
+        let mut prefs = view.read(cx).state().to_preferences();
+        prefs.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig {
+            enabled: true,
+            endpoint_url: "http://127.0.0.1:11434/v1".into(),
+            model: "nomic-embed-text".into(),
+        };
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("settings-knowledge-embed-save-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().notifications.iter().any(|n| {
+            n.message == "Embedding model set to nomic-embed-text. Reindex your folders to use it."
+        }));
+
+        // Settings > Keybindings: no portal wording on card aria label; check-again button fits.
+        window.click("settings-nav-Keybindings", cx);
+        window.render_frame(cx);
+        let hotkey_card = window.find("global-hotkey-settings-card");
+        assert_eq!(
+            hotkey_card.label(),
+            Some("Global Quick Ask shortcut and status")
+        );
+        let refresh_b = window.find("global-hotkey-refresh-btn").bounds();
+        assert!(
+            f32::from(refresh_b.right()) <= 1024.0 + 0.5,
+            "global-hotkey-refresh-btn overflows 1024px at 140% scale: {refresh_b:?}"
+        );
+
+        // Settings > Prompts: placeholder & empty import toast avoid Rust type name.
+        window.click("settings-nav-Prompts", cx);
+        window.render_frame(cx);
+        let json_io = view.read(cx).prompt_json_io_input().clone();
+        assert_eq!(
+            json_io.read(cx).presentation().placeholder().as_ref(),
+            "Paste an exported prompt library (JSON)…"
+        );
+        window.click("settings-prompt-import-merge-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().notifications.iter().any(|n| {
+                n.message == "Paste an exported prompt library (JSON) before importing."
+            })
+        );
+
+        // Settings > MCP Servers: Local command / Remote URL labels, aria labels, and validation toasts.
+        window.click("settings-nav-MCP Servers", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").label(),
+            Some("MCP local command")
+        );
+        assert_eq!(
+            window.find("settings-mcp-args-input").label(),
+            Some("MCP command arguments")
+        );
+        for id in [
+            "settings-mcp-transport-stdio",
+            "settings-mcp-transport-http",
+        ] {
+            let b = window.find(id).bounds();
+            assert!(
+                f32::from(b.right()) <= 1024.0 + 0.5,
+                "{id} overflows 1024px at 140% scale: {b:?}"
+            );
+        }
+        // Scroll the MCP form button into view at 1024x700 @ 140% scale.
+        for _ in 0..10 {
+            let visible = window
+                .try_find("settings-add-mcp-btn")
+                .is_some_and(|el| f32::from(el.bounds().bottom()) <= 700.0 - 4.0);
+            if visible {
+                break;
+            }
+            window.scroll(
+                "settings-content-pane",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-150.))),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().notifications.iter().any(|n| {
+            n.message == "Enter both a server name and a local command or remote URL."
+        }));
+
+        // Settings > Providers: discovered runtime button says Add and fits at 1024px @ 140%.
+        window.click("settings-nav-Providers", cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::LocalRuntimesDiscovered {
+                    runtimes: vec![shale_core::DiscoveredRuntimeSummary {
+                        preset_id: "lm-studio".into(),
+                        display_name: "LM Studio".into(),
+                        kind: ProviderKind::LmStudio,
+                        base_url: "http://127.0.0.1:1234/v1".into(),
+                        online: true,
+                        models: vec![],
+                        detected_server: Some("LM Studio".into()),
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let add_btn = window.find("discovered-runtime-install-0");
+        assert!(
+            f32::from(add_btn.bounds().right()) <= 1024.0 + 0.5,
+            "discovered-runtime-install-0 overflows 1024px at 140% scale: {:?}",
+            add_btn.bounds()
+        );
+
+        // Settings > Appearance: plain-language subtitle in every locale without WCAG/Zed jargon.
+        window.click("settings-nav-Appearance", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shale_core::UiLocale::En.t("appearance-subtitle"),
+            "Themes, text size, and contrast."
+        );
+        for &locale in shale_core::UiLocale::ALL {
+            let subtitle = locale.t("appearance-subtitle");
+            assert!(
+                !subtitle.contains("WCAG") && !subtitle.contains("Zed"),
+                "locale {locale:?} appearance-subtitle contains jargon: {subtitle}"
+            );
+        }
+    })
+    .unwrap();
+}

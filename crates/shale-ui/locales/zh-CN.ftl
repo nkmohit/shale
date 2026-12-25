@@ -168,7 +168,7 @@ general-updates-release = 版本 { $tag }
 ## Settings: Appearance
 
 appearance-label = 外观和主题
-appearance-subtitle = 内置深色、浅色和 WCAG AAA 高对比度配色，提供排版控制，并可实时导入 Zed 主题 JSON。
+appearance-subtitle = 主题、字号和对比度。
 appearance-theme-tile = 主题 { $name }
 appearance-builtin = 内置主题（{ $count }）
 appearance-imported = 已导入的 ZED 主题

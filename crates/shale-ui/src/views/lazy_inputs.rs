@@ -841,7 +841,7 @@ impl ShaleRootView {
             }),
             json_io: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("Paste PromptLibraryExport JSON or click Export JSON...")
+                    .placeholder("Paste an exported prompt library (JSON)…")
                     .auto_grow(3, 6)
                     .soft_wrap(true)
             }),

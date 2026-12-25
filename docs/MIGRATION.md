@@ -8,7 +8,7 @@ Switching from a browser tab, Electron wrapper, or IDE chat panel to Shale takes
 
 | Migrating From | Chat History | Providers & Keys | MCP Servers | Prompts / Personas | Local Docs / Code | Themes |
 | --- | --- | --- | --- | --- | --- | --- |
-| **ChatGPT** | **Settings → Data → Universal Chat Import** (`conversations.json`, branches preserved) | OpenAI key (`OPENAI_API_KEY` / Keychain) | — | Assistant Presets (`⌘1`–`⌘9`) | **Settings → Data → Local Knowledge Base (RAG)** | 8 built-in + Zed JSON |
+| **ChatGPT** | **Settings → Data → Universal Chat Import** (`conversations.json`, branches preserved) | OpenAI key (`OPENAI_API_KEY` / Keychain) | — | Assistant Presets (`⌘1`–`⌘9`) | **Settings → Data → Local knowledge** | 8 built-in + Zed JSON |
 | **Claude (claude.ai)** | **Settings → Data → Universal Chat Import** (`conversations.json` / Markdown) | Anthropic key (`ANTHROPIC_API_KEY` / Keychain) | — | Projects & Custom Instructions → Presets | Project files → Local Knowledge Base | 8 built-in + Zed JSON |
 | **Cherry Studio** | **Settings → Data → Universal Chat Import** (Cherry Studio JSON / Markdown) | Native + Built-in Presets (Groq, DeepSeek, Together, Mistral, …) | `McpServerConfig` (**Settings → MCP Servers**) | Assistants → `AssistantPreset` | Folders → Local Knowledge Base | 8 built-in + Zed JSON |
 | **Chatbox** | **Settings → Data → Universal Chat Import** (Chatbox ZIP / JSON / Markdown) | Native + OpenAI-Compatible + local runtime auto-detect | `McpServerConfig` (**Settings → MCP Servers**) | Copilots → `AssistantPreset` | Folders → Local Knowledge Base | 8 built-in + Zed JSON |
@@ -50,7 +50,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
    - Artifacts are imported as titled code blocks, and text that Claude extracted from pastes and uploaded files is appended to your message as an "Attached: name" section, so both are searchable. Artifact updates that only replace part of a document keep only the changed text, as a separate block such as `Landing Page (edit 1)`. Other tool calls are not imported. The import card lists both after the import, for each chat. The export does not contain the files themselves, so a message that holds only a file is kept with its name, for example `*[attachment: scan.pdf]*`. When several attached files in one conversation share a name, the later ones get a number, such as `paste.txt (2)`.
 3. **Move Claude Projects to Shale**:
    - **Project Instructions** → Create a sidebar folder, open its settings (hover the folder) and paste them under **Instructions**. Chats started in the folder use them, together with the folder's default preset. To share a persona outside one project, create an `AssistantPreset` in **Settings → Presets** with your system prompt, default Claude model (for example `claude-sonnet-5-5`), temperature, and `ReasoningEffort`. Bind it to a quick-switch slot (`⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`).
-   - **Project Knowledge Files** → Open **Settings → Data → Local Knowledge Base (RAG)**, enter your project directory path, and click **Add folder** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Queries run 100% locally with hybrid BM25 + 256-dim `i8` retrieval and inject exact `[1]` file:line citations.
+   - **Project Knowledge Files** → Open **Settings → Data → Local knowledge**, enter your project directory path, and click **Add folder** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Queries run 100% locally with hybrid BM25 + 256-dim `i8` retrieval and inject exact `[1]` file:line citations.
 
 ---
 
@@ -63,7 +63,7 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
    - Configure **OpenAI**, **Anthropic**, **Google Gemini**, and **OpenRouter** in **Settings → Providers** (keys move out of app config files into your OS Keychain).
    - For **Groq**, **DeepSeek**, **Together AI**, **Mistral**, and 17 other cloud providers and gateways, use Shale's curated [Built-In Provider Presets](PROVIDERS.md#built-in-provider-presets), which list the base URL and environment variable for each one.
    - Local **Ollama** (`:11434`) and **LM Studio** (`:1234`) are auto-detected on startup with a `300 ms` loopback probe. Click **Discover local models** in **Settings → Providers** to find [6 more local runtimes](PROVIDERS.md#local-runtime-discovery-8-runtimes-on-demand).
-3. **Knowledge Bases**: Add your local document folders under **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md))—no separate embedding model download or external vector DB required.
+3. **Knowledge Bases**: Add your local document folders under **Settings → Data → Local knowledge** (see [Local Folder Knowledge Base](KNOWLEDGE.md))—no separate embedding model download or external vector DB required.
 4. **Assistants → Presets**: Copy your Cherry Studio assistant system prompts and temperature/model settings into Shale's `AssistantPreset` profiles (`⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`).
 5. **MCP Servers**: Transfer stdio and HTTP MCP definitions into **Settings → MCP Servers** (see [MCP Guide](MCP.md)). Every secret `env` value or HTTP header is automatically stripped from SQLite and stored in your OS Keychain.
 6. **Multi-Model Comparison**: Replace split chats with Shale's **4-Model Arena** (`⌘⇧A` / `Ctrl+Shift+A`) to race up to 4 providers side-by-side with live TTFT, `tok/s`, and USD cost telemetry.
@@ -94,10 +94,10 @@ If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single nat
 1. **Import Chat History**: Export your Open WebUI conversations as JSON (preserving branching trees) or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, choose the file with **Browse…** or enter its path, and click **Import** (`AppCommand::ImportAuto`). Inline reasoning moves to the Reasoning panel; images and files are imported by name and type only, without their contents.
 2. **Connect Directly to Your Existing Local Runtime**:
    - **Ollama (`:11434`)**: Already auto-detected on startup—no Docker networking (`host.docker.internal`) workarounds needed. For long multi-turn chats, raise **Context size** on the Ollama card in **Settings → Providers**.
-   - **vLLM / llama.cpp**: Click **Discover local models** in **Settings → Providers**, then **Install** next to the detected runtime.
+   - **vLLM / llama.cpp**: Click **Discover local models** in **Settings → Providers**, then **Add** next to the detected runtime.
    - **LiteLLM, or a runtime on a non-default port**: Enter its endpoint (e.g., `http://127.0.0.1:4000/v1`) in the **OpenAI-Compatible** card in **Settings → Providers**.
 3. **Replace Open WebUI Documents / RAG Collections**:
-   - Register the underlying local directories in **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Incremental 128-bit FNV-1a hashing re-indexes only modified files, and hybrid BM25 + 256-dim `i8` RRF search runs directly in SQLite WAL.
+   - Register the underlying local directories in **Settings → Data → Local knowledge** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Incremental 128-bit FNV-1a hashing re-indexes only modified files, and hybrid BM25 + 256-dim `i8` RRF search runs directly in SQLite WAL.
 4. **Modelfile System Prompts → Assistant Presets**: Copy workspace prompts and sampling parameters (`temperature`, `top_p`, `max_tokens`) into `AssistantPreset` profiles; use `⌘5` / `Ctrl+5` (**Local Private**) for instant local Ollama sessions (web search, `@url`, and MCP servers can still go online).
 5. **Keep Credentials Out of `.env` Files**: Move cloud API keys from Open WebUI's Docker environment variables into Shale's OS Keychain (`Settings → Providers`).
 
@@ -163,7 +163,7 @@ Many developers keep Cursor for inline editor edits while moving deep architectu
 1. **Import `.cursor/mcp.json` / `~/.cursor/mcp.json`**:
    - Open **Settings → MCP Servers** and click **Cursor** for one-click import from `~/.cursor/mcp.json`, or enter a project `.cursor/mcp.json` path in **Settings → MCP Servers → Import file** or **Settings → Data → Import External IDE / App Config → Import config** (`AppCommand::ImportExternalConfig`).
    - Stdio servers (`command`, `args`, `env`) map 1-to-1 to Shale's `"transport": { "type": "stdio", ... }`, and remote HTTP servers (`url`, `headers`) map to Shale's Streamable HTTP transport.
-2. **Codebase Q&A with Exact Citations**: Register your project repository folder in **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Shale respects `.gitignore`/`.shaleignore`, skips `.git`, `target`, `node_modules`, `dist`, `build`, and `vendor` automatically, splits code cleanly at symbol boundaries (`fn`, `struct`, `class`, `export function`, `def`), and returns `[1] src/path/file.rs:12-48` citations.
+2. **Codebase Q&A with Exact Citations**: Register your project repository folder in **Settings → Data → Local knowledge** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Shale respects `.gitignore`/`.shaleignore`, skips `.git`, `target`, `node_modules`, `dist`, `build`, and `vendor` automatically, splits code cleanly at symbol boundaries (`fn`, `struct`, `class`, `export function`, `def`), and returns `[1] src/path/file.rs:12-48` citations.
 3. **`.cursorrules` / `.cursor/rules/` → Assistant Presets**: Paste your repository guidelines into a dedicated `AssistantPreset` (or keep `.cursorrules` / architecture Markdown files inside your indexed Knowledge Base folder).
 4. **Side-by-Side Model Benchmarking**: Use **4-Model Arena** (`⌘⇧A` / `Ctrl+Shift+A`) to compare Claude, GPT-4.1/o3, Gemini 2.5 Pro, and local Qwen/Llama on the same design prompt before choosing a model for your sprint.
 
@@ -192,7 +192,7 @@ Many developers keep Cursor for inline editor edits while moving deep architectu
 
 2. **Reuse Cline / Roo Code Provider Keys**: If you already use OpenRouter, Anthropic, OpenAI, Google Gemini, DeepSeek, Groq, or Ollama in Cline or Roo Code, configure the same provider (or [Built-In Preset](PROVIDERS.md#built-in-provider-presets)) in **Settings → Providers**—Shale tracks real-time USD cost per model and cached-token savings in **Settings → Usage & Cost**.
 3. **Custom Instructions → Assistant Presets**: Copy your `.github/copilot-instructions.md` or Cline custom instructions into an `AssistantPreset` bound to a hotkey slot (`⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`).
-4. **Workspace Docs → Local Knowledge Base**: Index your repository folder in **Settings → Data → Local Knowledge Base (RAG)** (24 code/doc extensions + PDF text extraction, `2 MiB` file cap) without loading a separate extension host.
+4. **Workspace Docs → Local Knowledge Base**: Index your repository folder in **Settings → Data → Local knowledge** (24 code/doc extensions + PDF text extraction, `2 MiB` file cap) without loading a separate extension host.
 
 ---
 
@@ -234,7 +234,7 @@ Shale is built on GPUI (`gpui = "=0.3.0"` via `gpui-kit`), so Zed users will fee
 2. **Standalone MCP server files**:
    Import each `.continue/mcpServers/*.yaml` file the same way, one path at a time.
 3. **Continue Rules & Custom Prompts → Assistant Presets**: Move your `.continue/rules/*.md` or custom system prompts into `AssistantPreset` profiles (`⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`).
-4. **`@codebase` / `@folder` → Local Folder Knowledge Base**: Register your repository directory in **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md)) to replace Continue's local embedding index with Shale's zero-dependency 256-dim `i8` + SQLite FTS5 hybrid search and `[1]` inline citations.
+4. **`@codebase` / `@folder` → Local Folder Knowledge Base**: Register your repository directory in **Settings → Data → Local knowledge** (see [Local Folder Knowledge Base](KNOWLEDGE.md)) to replace Continue's local embedding index with Shale's zero-dependency 256-dim `i8` + SQLite FTS5 hybrid search and `[1]` inline citations.
 
 ---
 

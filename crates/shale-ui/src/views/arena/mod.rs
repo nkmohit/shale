@@ -26,7 +26,7 @@ use crate::motion::render_streaming_caret;
 use crate::state::{MIN_ARENA_COLUMNS, ModelPickerTarget, compute_arena_badges, short_model_label};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, format_number, format_usd,
-    platform_shortcut, provider_dot, tabular_mono_features,
+    platform_shortcut, provider_dot, tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::generated_image::ImageOwner;
@@ -587,7 +587,7 @@ impl ShaleRootView {
                 // The strip is painted from separate plain strings, so it is exposed as one text.
                 // Metrics without a value are left out instead of being read as a dash.
                 let known_metrics: Vec<String> = [
-                    col.latency.map(|l| format!("TTFT {}ms", l.ttft_ms)),
+                    col.latency.map(|l| format!("First token {}ms", l.ttft_ms)),
                     col.latency
                         .map(|l| format!("{:.0} tok/s", l.tokens_per_sec)),
                     col.usage
@@ -818,7 +818,8 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-fastest-{idx}")))
                                     .test_support()
-                                    .a11y_static_text("Fastest TTFT")
+                                    .a11y_static_text("Fastest first token")
+                                    .tooltip(text_tooltip("Time to first token"))
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -831,7 +832,7 @@ impl ShaleRootView {
                                     .text_color(p.success_on_tint)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
-                                    .child("Fastest TTFT"),
+                                    .child("Fastest first token"),
                             );
                         }
                         if is_cheapest {
@@ -860,7 +861,8 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-tps-{idx}")))
                                     .test_support()
-                                    .a11y_static_text("Highest tok/s")
+                                    .a11y_static_text("Fastest output")
+                                    .tooltip(text_tooltip("Highest tokens per second"))
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -873,7 +875,7 @@ impl ShaleRootView {
                                     .text_color(p.primary_on_tint)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
-                                    .child("Highest tok/s"),
+                                    .child("Fastest output"),
                             );
                         }
                         if !is_fastest_ttft && !is_cheapest && !is_highest_tps && is_winner {
@@ -1251,6 +1253,8 @@ impl ShaleRootView {
                                 .font_features(tabular_mono_features())
                                 .child(
                                     div()
+                                        .id(("arena-col-ttft", idx))
+                                        .tooltip(text_tooltip("Time to first token"))
                                         .whitespace_nowrap()
                                         .flex_shrink_0()
                                         .text_color(if is_fastest_ttft {
@@ -1261,7 +1265,7 @@ impl ShaleRootView {
                                         .child(if layout.compact_telemetry {
                                             ttft_str
                                         } else {
-                                            format!("TTFT {ttft_str}")
+                                            format!("First token {ttft_str}")
                                         }),
                                 )
                                 .child(div().text_color(p.border).child("·"))

@@ -134,7 +134,7 @@ impl ShaleRootView {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "Folder path required",
-                "Enter a local directory path to index for RAG.",
+                "Enter a local folder path to add to local knowledge.",
             );
             cx.notify();
             return;
@@ -179,7 +179,7 @@ impl ShaleRootView {
             self.state.push_notification(
                 NotificationLevel::Info,
                 "Testing embeddings",
-                format!("Requesting a test vector from {}.", config.model),
+                format!("Testing embedding model {}.", config.model),
             );
             self.emit_command(AppCommand::TestKnowledgeEmbeddings { config });
         } else {
@@ -204,11 +204,11 @@ impl ShaleRootView {
             "Knowledge embedding settings saved",
             if self.state.knowledge_embeddings.is_configured() {
                 format!(
-                    "Semantic embeddings configured ({}). Reindex folders to populate semantic vectors.",
+                    "Embedding model set to {}. Reindex your folders to use it.",
                     self.state.knowledge_embeddings.model
                 )
             } else {
-                "Using built-in lexical BM25 + hashed feature-vector retrieval.".into()
+                "Using built-in keyword search.".into()
             },
         );
         cx.notify();

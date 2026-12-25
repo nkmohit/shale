@@ -55,14 +55,14 @@ impl ShaleRootView {
             .id("global-hotkey-settings-card")
             .role(AccessRole::Group)
             .test_support()
-            .aria_label("Global Quick Ask hotkey and portal diagnostics")
+            .aria_label("Global Quick Ask shortcut and status")
             .w_full()
             .rounded(px(8.))
             .bg(p.surface)
             .border_1()
             .border_color(p.border)
             .overflow_hidden()
-            // Header row: status + re-probe button
+            // Header row: status + check-again button
             .child(
                 h_flex()
                     .p(px(14.))
@@ -105,7 +105,7 @@ impl ShaleRootView {
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
                                     .child(
-                                        "Summon Quick Ask from any app via Wayland XDG GlobalShortcuts portal, X11, macOS, or Windows. Works while Shale is open: closing the last window quits Shale.",
+                                        "Open Quick Ask from any app with a system-wide shortcut. Works while Shale is open: closing the last window quits Shale.",
                                     ),
                             ),
                     )
@@ -114,7 +114,12 @@ impl ShaleRootView {
                             .ghost()
                             .small()
                             .icon(IconName::RefreshCw)
-                            .label("Re-probe portal")
+                            .label("Check again")
+                            .tooltip(if cfg!(target_os = "linux") {
+                                "Check the desktop shortcut service again"
+                            } else {
+                                "Check the system shortcut again"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_global_hotkey_status(cx);
                             })),
@@ -229,7 +234,7 @@ impl ShaleRootView {
                         )
                     }),
             )
-            // Active backend + portal trigger diagnostics
+            // Active backend + trigger diagnostics
             .child(
                 v_flex()
                     .id("global-hotkey-diagnostics-panel")
@@ -256,10 +261,12 @@ impl ShaleRootView {
                                     .text_size(px(12.))
                                     .font_family(mono.clone())
                                     .text_color(p.foreground)
-                                    .child(status.backend),
+                                    .child(status.backend.clone()),
                             ),
                     )
                     .when_some(status.portal_trigger_description, |this, trigger| {
+                        let trigger_label =
+                            hotkey_trigger_label(&status.backend, cfg!(target_os = "linux"));
                         this.child(
                             h_flex()
                                 .items_center()
@@ -269,7 +276,7 @@ impl ShaleRootView {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(p.muted_foreground)
-                                        .child("Portal trigger"),
+                                        .child(trigger_label),
                                 )
                                 .child(
                                     div()
@@ -354,10 +361,45 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "Keybindings",
-                "Global Quick Ask shortcut, Wayland portal diagnostics, and keyboard-first navigation.",
+                "Quick Ask shortcut and keyboard navigation.",
                 p,
             ))
             .child(global_card)
             .child(card)
+    }
+}
+
+/// Returns a platform-appropriate label for the active global shortcut trigger diagnostic.
+pub(crate) fn hotkey_trigger_label(backend: &str, is_linux: bool) -> &'static str {
+    if is_linux && backend.to_ascii_lowercase().contains("portal") {
+        "Portal trigger"
+    } else {
+        "System trigger"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hotkey_trigger_label;
+
+    #[test]
+    fn hotkey_trigger_label_gates_portal_wording_to_linux_portal_backends() {
+        assert_eq!(
+            hotkey_trigger_label("Wayland XDG GlobalShortcuts Portal", true),
+            "Portal trigger"
+        );
+        assert_eq!(hotkey_trigger_label("X11 XGrabKey", true), "System trigger");
+        assert_eq!(
+            hotkey_trigger_label("Wayland XDG GlobalShortcuts Portal", false),
+            "System trigger"
+        );
+        assert_eq!(
+            hotkey_trigger_label("macOS Carbon RegisterEventHotKey", false),
+            "System trigger"
+        );
+        assert_eq!(
+            hotkey_trigger_label("Windows RegisterHotKey", false),
+            "System trigger"
+        );
     }
 }

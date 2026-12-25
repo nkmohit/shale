@@ -1986,7 +1986,7 @@ fn issue_460_folder_mention_changes_only_the_open_conversation(cx: &mut TestAppC
             state
                 .notifications
                 .iter()
-                .any(|n| n.title == "Knowledge RAG Is Off"),
+                .any(|n| n.title == "Local Knowledge Is Off"),
             "the user must learn why the folder is not searched"
         );
         assert_eq!(state.active_knowledge_folders().count(), 2);
@@ -2053,13 +2053,13 @@ fn issue_460_rag_button_shows_the_setting_when_no_folder_is_on(cx: &mut TestAppC
         window.render_frame(cx);
         assert_eq!(
             window.find("composer-knowledge-toggle").label(),
-            Some("Knowledge RAG enabled, no folder on in this chat")
+            Some("Local knowledge enabled, no folder on in this chat")
         );
         window.click("composer-knowledge-toggle", cx);
         window.render_frame(cx);
         assert_eq!(
             window.find("composer-knowledge-toggle").label(),
-            Some("Knowledge RAG disabled")
+            Some("Local knowledge disabled")
         );
     })
     .unwrap();

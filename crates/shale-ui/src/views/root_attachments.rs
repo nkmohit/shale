@@ -155,8 +155,8 @@ impl ShaleRootView {
                 if !self.state.knowledge_rag_enabled {
                     self.state.push_notification(
                         NotificationLevel::Warning,
-                        "Knowledge RAG Is Off",
-                        "This folder is not searched until you turn on Knowledge RAG, which applies to every chat.",
+                        "Local Knowledge Is Off",
+                        "This folder is not searched until you turn on Local knowledge (Use in chats), which applies to every chat.",
                     );
                     self.ensure_toast_timer(cx);
                 }

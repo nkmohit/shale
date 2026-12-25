@@ -498,7 +498,7 @@ fn settings_mcp_transport_toggle_updates_placeholders_and_preserves_inputs(
         );
         assert_eq!(
             window.find("settings-mcp-cmd-input").label(),
-            Some("MCP stdio command")
+            Some("MCP local command")
         );
         assert!(window.try_find("settings-mcp-args-input").is_some());
         assert_eq!(
@@ -532,7 +532,7 @@ fn settings_mcp_transport_toggle_updates_placeholders_and_preserves_inputs(
         );
         assert_eq!(
             window.find("settings-mcp-cmd-input").label(),
-            Some("MCP HTTP endpoint URL")
+            Some("MCP remote URL")
         );
         assert!(window.try_find("settings-mcp-args-input").is_none());
         assert_eq!(

@@ -520,8 +520,8 @@ impl ShaleRootView {
                 let subtitle = match theme.name.as_str() {
                     "Shale Dark" => "Cool slate + Shale Indigo",
                     "Shale Light" => "Unified warm paper stone",
-                    "Shale High-Contrast Dark" => "WCAG AAA high-contrast dark",
-                    "Shale High-Contrast Light" => "WCAG AAA high-contrast light",
+                    "Shale High-Contrast Dark" => "High-contrast dark",
+                    "Shale High-Contrast Light" => "High-contrast light",
                     "Catppuccin Mocha" => "Cozy dark violet-slate",
                     "Gruvbox Dark" => "Warm retro espresso",
                     "Tokyo Night" => "Midnight neon slate",

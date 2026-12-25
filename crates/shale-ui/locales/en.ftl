@@ -173,7 +173,7 @@ general-updates-release = Release { $tag }
 ## Settings: Appearance
 
 appearance-label = Appearance and themes
-appearance-subtitle = Built-in dark, light, and WCAG AAA high-contrast palettes, typography controls, and live Zed theme JSON import.
+appearance-subtitle = Themes, text size, and contrast.
 appearance-theme-tile = Theme { $name }
 appearance-builtin = BUILT-IN THEMES ({ $count })
 appearance-imported = IMPORTED ZED THEMES
