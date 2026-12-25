@@ -148,6 +148,8 @@ impl Chats {
                 title: c.title.clone(),
                 folder_id: None,
                 pinned: false,
+                archived: false,
+                tags: Vec::new(),
                 preset_id: None,
                 created_at: c.created_at,
                 updated_at: c.updated_at,

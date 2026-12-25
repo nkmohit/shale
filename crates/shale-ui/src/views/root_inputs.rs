@@ -604,6 +604,7 @@ impl ShaleRootView {
             arena_entrance_generation: 0,
             sidebar_search_input,
             new_folder_input: None,
+            tag_input: None,
             rename_input: None,
             rating_note_input,
             rating_note_focus,

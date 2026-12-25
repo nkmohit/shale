@@ -292,6 +292,8 @@ fn palette_conversations_frame(conversation_count: usize) -> AllocationCount {
                 title: conversation.title,
                 folder_id: conversation.folder_id,
                 pinned: conversation.pinned,
+                archived: conversation.archived,
+                tags: conversation.tags,
                 preset_id: conversation.preset_id,
                 created_at: conversation.created_at,
                 updated_at: conversation.updated_at,

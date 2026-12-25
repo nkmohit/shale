@@ -126,6 +126,15 @@ impl ShaleRootView {
             .expect("new_folder_input is initialized when creating a sidebar folder")
     }
 
+    /// Returns the Sidebar inline tag [`InputState`] entity.
+    #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
+    pub fn tag_input(&self) -> &Entity<InputState> {
+        self.tag_input
+            .as_ref()
+            .expect("tag_input is initialized when tagging a sidebar conversation")
+    }
+
     /// Returns the Sidebar inline rename [`InputState`] entity.
     #[must_use]
     #[expect(clippy::expect_used, reason = "the message says what creates it")]

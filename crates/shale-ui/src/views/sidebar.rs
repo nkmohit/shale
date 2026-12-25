@@ -12,7 +12,7 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ListOffset,
     ParentElement as _, SharedString, Styled as _, Window, div, list, prelude::*, px, relative,
 };
-use shale_core::{AppCommand, FolderId, UiLocale};
+use shale_core::{AppCommand, ConversationId, ExportFormat, FolderId, UiLocale};
 
 use crate::actions::NewChat;
 use crate::i18n::{LocaleFormat as _, Translate as _};
@@ -21,7 +21,7 @@ use crate::state::{
     AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState, SidebarFocusTarget, SidebarSection,
 };
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, UiFontScale, clamp_ui_font_scale,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, clamp_ui_font_scale, count_label,
     focus_ring_inset_shadow, tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -168,6 +168,39 @@ impl SidebarMetrics {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DraggedConversation {
+    conversation_ids: Vec<ConversationId>,
+    label: SharedString,
+}
+
+#[derive(Clone, Debug)]
+struct DraggedFolder {
+    folder_id: FolderId,
+    label: SharedString,
+}
+
+struct DragGhost {
+    label: SharedString,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = ShalePalette::from_app(cx);
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(p.popover)
+            .border_1()
+            .border_color(p.primary)
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.foreground)
+            .child(self.label.clone())
+    }
+}
+
 impl ShaleRootView {
     pub(crate) fn sync_sidebar_list_state(&mut self, row_count: usize) {
         let metrics = SidebarMetrics::new(self.state.compact_density, self.state.ui_font_scale);
@@ -192,6 +225,9 @@ impl ShaleRootView {
             active_thread_menu_id: self.state.active_thread_menu_id,
             renaming_conversation_id: self.state.renaming_conversation_id,
             renaming_folder_id: self.state.renaming_folder_id,
+            tagging_conversation_id: self.state.tagging_conversation_id,
+            show_archived: self.state.show_archived,
+            active_tag_filter: self.state.active_tag_filter.clone(),
         };
 
         let row_h = px(metrics.row_height_px);
@@ -443,6 +479,8 @@ impl ShaleRootView {
                         Button::new("sidebar-add-folder")
                             .ghost()
                             .xsmall()
+                            .min_w(MIN_POINTER_TARGET)
+                            .min_h(MIN_POINTER_TARGET)
                             .icon(IconName::Folder)
                             .accessibility_label(l.t("new-folder"))
                             .tooltip(l.t("new-folder"))
@@ -455,7 +493,31 @@ impl ShaleRootView {
                                 }
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .child({
+                        let archived_count = self.state.archived_conversation_count();
+                        let show_archived = self.state.show_archived;
+                        let label = if show_archived {
+                            "Hide archived".to_owned()
+                        } else if archived_count > 0 {
+                            format!("Show archived ({archived_count})")
+                        } else {
+                            "Show archived".to_owned()
+                        };
+                        Button::new("sidebar-toggle-archived")
+                            .ghost()
+                            .xsmall()
+                            .min_w(MIN_POINTER_TARGET)
+                            .min_h(MIN_POINTER_TARGET)
+                            .when(show_archived, |b| b.primary())
+                            .icon(IconName::Inbox)
+                            .accessibility_label(label.clone())
+                            .tooltip(label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.toggle_show_archived();
+                                cx.notify();
+                            }))
+                    }),
             )
             .child(
                 // Search input locked to the same 12px left edge. No key chip:
@@ -473,11 +535,13 @@ impl ShaleRootView {
                             .aria_label(l.t("sidebar-filter")),
                     ),
             )
+            .children(self.render_sidebar_filter_strip(metrics, cx))
+            .children(self.render_sidebar_bulk_bar(p, metrics, cx))
             // Sits above the list instead of replacing it: folder rows and the new-folder
             // input can still be present when no conversation is.
             .children(empty_state)
             .child(
-                // Virtualized scrollable conversation list
+                // Virtualized scrollable conversation list (dropping outside a folder unfiles)
                 div()
                     .relative()
                     .flex_1()
@@ -487,10 +551,18 @@ impl ShaleRootView {
                     .child(
                         div()
                             .id("sidebar-thread-scroll")
+                            .test_support()
                             .role(AccessRole::List)
                             .aria_label(l.t("sidebar-list"))
                             .track_focus(&self.sidebar_list_focus)
                             .size_full()
+                            .on_drop(cx.listener(|this, drag: &DraggedConversation, _, cx| {
+                                this.drop_conversations_into_folder(
+                                    drag.conversation_ids.clone(),
+                                    None,
+                                    cx,
+                                );
+                            }))
                             .child(list_el),
                     )
                     .child(
@@ -674,6 +746,381 @@ impl ShaleRootView {
             })
             .into_any_element()
     }
+
+    fn drop_conversations_into_folder(
+        &mut self,
+        conversation_ids: Vec<ConversationId>,
+        folder_id: Option<FolderId>,
+        cx: &mut Context<Self>,
+    ) {
+        if conversation_ids.is_empty() {
+            return;
+        }
+        let ids: std::collections::HashSet<ConversationId> =
+            conversation_ids.iter().copied().collect();
+        let mut changed = false;
+        for c in &mut self.state.conversations {
+            if ids.contains(&c.id) && c.folder_id != folder_id {
+                c.folder_id = folder_id;
+                changed = true;
+            }
+        }
+        if let Some(tree) = &mut self.state.active_tree
+            && ids.contains(&tree.conversation().id)
+            && tree.conversation().folder_id != folder_id
+        {
+            tree.conversation_mut().folder_id = folder_id;
+        }
+        if !changed && conversation_ids.len() == 1 {
+            return;
+        }
+        if let Some(fid) = folder_id {
+            self.state.collapsed_folders.remove(&fid);
+        }
+        self.state.bump_sidebar_generation();
+        if conversation_ids.len() == 1 {
+            self.emit_command(AppCommand::MoveConversationToFolder {
+                conversation_id: conversation_ids[0],
+                folder_id,
+            });
+        } else {
+            self.emit_command(AppCommand::BulkMoveConversationsToFolder {
+                conversation_ids,
+                folder_id,
+            });
+            self.state.clear_conversation_selection();
+        }
+        cx.notify();
+    }
+
+    #[inline(never)]
+    fn render_sidebar_filter_strip(
+        &self,
+        metrics: SidebarMetrics,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tags = self.state.available_sidebar_tags();
+        let archived_count = self.state.archived_conversation_count();
+        let show_archived = self.state.show_archived;
+        let active_tag = self.state.active_tag_filter.clone();
+        if tags.is_empty() && active_tag.is_none() && !show_archived && archived_count == 0 {
+            return None;
+        }
+        let mut strip = h_flex()
+            .id("sidebar-filter-strip")
+            .role(AccessRole::Group)
+            .test_support()
+            .aria_label("Sidebar filters")
+            .w_full()
+            .max_h(px(80.))
+            .overflow_y_scroll()
+            .flex_shrink_0()
+            .flex_wrap()
+            .px(px(12.))
+            .pb(px(6.))
+            .gap(px(4.))
+            .items_center();
+
+        if active_tag.is_some() {
+            strip = strip.child(
+                Button::new("sidebar-tag-filter-all")
+                    .ghost()
+                    .xsmall()
+                    .label("All")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.set_active_tag_filter(None);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        for (idx, (tag, count)) in tags.into_iter().enumerate() {
+            let is_active = active_tag.as_deref() == Some(tag.as_str());
+            let tag_for_click = tag.clone();
+            strip = strip.child(
+                Button::new(SharedString::from(format!("sidebar-tag-filter-{idx}")))
+                    .outline()
+                    .xsmall()
+                    .when(is_active, |b| b.primary())
+                    .label(format!("#{tag} ({count})"))
+                    .accessibility_label(format!("Filter by tag {tag}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = if is_active {
+                            None
+                        } else {
+                            Some(tag_for_click.clone())
+                        };
+                        this.state.set_active_tag_filter(next);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        if show_archived || archived_count > 0 {
+            strip = strip.child(
+                Button::new("sidebar-archived-pill")
+                    .outline()
+                    .xsmall()
+                    .when(show_archived, |b| b.primary())
+                    .label(format!("Archived ({archived_count})"))
+                    .accessibility_label(if show_archived {
+                        "Hide archived chats"
+                    } else {
+                        "Show archived chats"
+                    })
+                    .text_size(px(metrics.meta_font_px))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.toggle_show_archived();
+                        cx.notify();
+                    })),
+            );
+        }
+
+        Some(strip.into_any_element())
+    }
+
+    #[inline(never)]
+    fn render_sidebar_bulk_bar(
+        &self,
+        p: ShalePalette,
+        metrics: SidebarMetrics,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.state.selected_conversation_ids.is_empty() {
+            return None;
+        }
+        // Derive count, labels, and action IDs from the exact same visible selected set so
+        // hidden rows can never create a mismatch between displayed count and mutated chats.
+        let ids: Vec<ConversationId> = self
+            .state
+            .visible_sidebar_conversation_ids()
+            .into_iter()
+            .filter(|id| self.state.selected_conversation_ids.contains(id))
+            .collect();
+        if ids.is_empty() {
+            return None;
+        }
+        let id_set: std::collections::HashSet<ConversationId> = ids.iter().copied().collect();
+        let count = ids.len();
+        let any_unpinned = self
+            .state
+            .conversations
+            .iter()
+            .any(|c| id_set.contains(&c.id) && !c.pinned);
+        let any_unarchived = self
+            .state
+            .conversations
+            .iter()
+            .any(|c| id_set.contains(&c.id) && !c.archived);
+
+        let ids_pin = ids.clone();
+        let ids_archive = ids.clone();
+        let ids_export = ids.clone();
+        let ids_delete = ids.clone();
+        let folders_snapshot: Vec<(FolderId, String)> = self
+            .state
+            .folders
+            .iter()
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
+        let selected_label = count_label(count as u64, "chat", "chats");
+
+        let mut bar = v_flex()
+            .id("sidebar-bulk-bar")
+            .role(AccessRole::Group)
+            .test_support()
+            .aria_label(format!("{selected_label} selected"))
+            .mx(px(8.))
+            .mb(px(6.))
+            .p(px(6.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .bg(p.popover)
+            .border_1()
+            .border_color(p.primary)
+            .flex_shrink_0()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("sidebar-bulk-count")
+                            .test_support()
+                            .text_size(px(metrics.meta_font_px))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child(format!("{count} selected")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(2.))
+                            .items_center()
+                            .child(
+                                Button::new("sidebar-bulk-select-all")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("All")
+                                    .accessibility_label("Select all visible chats")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.select_all_visible_conversations();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sidebar-bulk-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
+                                    .icon(IconName::Close)
+                                    .accessibility_label("Clear selection")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.clear_conversation_selection();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(px(3.))
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        Button::new("sidebar-bulk-move")
+                            .outline()
+                            .xsmall()
+                            .label("Move")
+                            .accessibility_label("Move selected chats to folder")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.bulk_move_picker_open =
+                                    !this.state.bulk_move_picker_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sidebar-bulk-pin")
+                            .outline()
+                            .xsmall()
+                            .label(if any_unpinned { "Pin" } else { "Unpin" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let id_set: std::collections::HashSet<ConversationId> =
+                                    ids_pin.iter().copied().collect();
+                                for c in &mut this.state.conversations {
+                                    if id_set.contains(&c.id) {
+                                        c.pinned = any_unpinned;
+                                    }
+                                }
+                                if let Some(t) = &mut this.state.active_tree
+                                    && id_set.contains(&t.conversation().id)
+                                {
+                                    t.conversation_mut().pinned = any_unpinned;
+                                }
+                                this.state.bump_sidebar_generation();
+                                this.emit_command(AppCommand::BulkPinConversations {
+                                    conversation_ids: ids_pin.clone(),
+                                    pinned: any_unpinned,
+                                });
+                                this.state.clear_conversation_selection();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sidebar-bulk-archive")
+                            .outline()
+                            .xsmall()
+                            .label(if any_unarchived {
+                                "Archive"
+                            } else {
+                                "Unarchive"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let id_set: std::collections::HashSet<ConversationId> =
+                                    ids_archive.iter().copied().collect();
+                                for c in &mut this.state.conversations {
+                                    if id_set.contains(&c.id) {
+                                        c.archived = any_unarchived;
+                                    }
+                                }
+                                if let Some(t) = &mut this.state.active_tree
+                                    && id_set.contains(&t.conversation().id)
+                                {
+                                    t.conversation_mut().archived = any_unarchived;
+                                }
+                                this.state.bump_sidebar_generation();
+                                this.emit_command(AppCommand::BulkArchiveConversations {
+                                    conversation_ids: ids_archive.clone(),
+                                    archived: any_unarchived,
+                                });
+                                this.state.clear_conversation_selection();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sidebar-bulk-export")
+                            .outline()
+                            .xsmall()
+                            .label("Export")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.emit_command(AppCommand::BulkExportConversations {
+                                    conversation_ids: ids_export.clone(),
+                                    format: ExportFormat::Markdown,
+                                });
+                                this.state.clear_conversation_selection();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sidebar-bulk-delete")
+                            .danger()
+                            .xsmall()
+                            .label("Delete")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.request_delete_conversations(ids_delete.clone(), window, cx);
+                            })),
+                    ),
+            );
+
+        if self.state.bulk_move_picker_open {
+            let ids_unfile = ids.clone();
+            let mut picker = h_flex()
+                .id("sidebar-bulk-folder-picker")
+                .max_h(px(96.))
+                .overflow_y_scroll()
+                .gap(px(3.))
+                .flex_wrap()
+                .items_center()
+                .pt(px(2.));
+            for (f_idx, (fid, fname)) in folders_snapshot.into_iter().enumerate() {
+                let ids_move = ids.clone();
+                picker = picker.child(
+                    Button::new(SharedString::from(format!("sidebar-bulk-folder-{f_idx}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Folder)
+                        .label(fname)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.drop_conversations_into_folder(ids_move.clone(), Some(fid), cx);
+                        })),
+                );
+            }
+            picker = picker.child(
+                Button::new("sidebar-bulk-unfile")
+                    .ghost()
+                    .xsmall()
+                    .label("Unfile")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.drop_conversations_into_folder(ids_unfile.clone(), None, cx);
+                    })),
+            );
+            bar = bar.child(picker);
+        }
+
+        Some(bar.into_any_element())
+    }
 }
 
 /// Id of a row's focus handle. It names the item and not its position, so that a focused row
@@ -779,6 +1226,9 @@ fn render_sidebar_row(
         }
         SidebarDisplayRow::SectionHeader(section) => {
             let heading = section_heading(l, *section);
+            let view_unfile = view.clone();
+            let can_unfile =
+                *section != SidebarSection::Pinned && *section != SidebarSection::Archived;
             div()
                 .id(SharedString::from(format!("sidebar-section-header-{ix}")))
                 .test_support()
@@ -790,6 +1240,20 @@ fn render_sidebar_row(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.tertiary)
                 .whitespace_nowrap()
+                .when(can_unfile, |this| {
+                    this.drag_over::<DraggedConversation>(move |style, _, _, _| {
+                        style.bg(p.primary.opacity(0.12)).rounded(px(4.))
+                    })
+                    .on_drop(move |drag: &DraggedConversation, _, cx| {
+                        view_unfile.update(cx, |this, cx| {
+                            this.drop_conversations_into_folder(
+                                drag.conversation_ids.clone(),
+                                None,
+                                cx,
+                            );
+                        });
+                    })
+                })
                 .child(heading)
                 .into_any_element()
         }
@@ -838,11 +1302,14 @@ fn render_sidebar_row(
             folder_index,
             folder_id,
             name,
+            depth,
+            parent_id: _,
             item_count,
             collapsed,
         } => {
             let f_idx = *folder_index;
             let folder_id = *folder_id;
+            let depth = *depth;
             let count = *item_count;
             let collapsed = *collapsed;
             let folder_name: SharedString = name.as_str().into();
@@ -926,6 +1393,12 @@ fn render_sidebar_row(
             let view_toggle = view.clone();
             let view_rename = view.clone();
             let view_delete = view.clone();
+            let view_drop_conv = view.clone();
+            let view_drop_folder = view.clone();
+            let drag_folder_payload = DraggedFolder {
+                folder_id,
+                label: folder_name.clone(),
+            };
 
             let row = div()
                 .id(SharedString::from(format!("sidebar-folder-{f_idx}")))
@@ -946,6 +1419,7 @@ fn render_sidebar_row(
                 .cursor_pointer()
                 .h(folder_h)
                 .mx(px(6.))
+                .ml(px(6. + (depth as f32) * 12.))
                 .px(px(6.))
                 .rounded(px(6.))
                 .border_1()
@@ -959,6 +1433,37 @@ fn render_sidebar_row(
                 })
                 .hover(|s| s.bg(p.sidebar_hover))
                 .shale_focus_ring(p)
+                .on_drag(drag_folder_payload, |drag, _, _, cx| {
+                    cx.new(|_| DragGhost {
+                        label: drag.label.clone(),
+                    })
+                })
+                .drag_over::<DraggedConversation>(move |style, _, _, _| {
+                    style.bg(p.primary.opacity(0.14)).border_color(p.primary)
+                })
+                .on_drop(move |drag: &DraggedConversation, _, cx| {
+                    view_drop_conv.update(cx, |this, cx| {
+                        this.drop_conversations_into_folder(
+                            drag.conversation_ids.clone(),
+                            Some(folder_id),
+                            cx,
+                        );
+                    });
+                })
+                .drag_over::<DraggedFolder>(move |style, _, _, _| {
+                    style.border_t_2().border_color(p.primary)
+                })
+                .on_drop(move |drag: &DraggedFolder, _, cx| {
+                    view_drop_folder.update(cx, |this, cx| {
+                        let cmds = this.state.drop_folder_on_folder(drag.folder_id, folder_id);
+                        if !cmds.is_empty() {
+                            for cmd in cmds {
+                                this.emit_command(cmd);
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1101,6 +1606,11 @@ fn render_sidebar_row(
                                                 // would then reach nothing until the next click.
                                                 this.sidebar_list_focus.focus(window, cx);
                                                 this.state.folders.retain(|f| f.id != folder_id);
+                                                for f in &mut this.state.folders {
+                                                    if f.parent_id == Some(folder_id) {
+                                                        f.parent_id = None;
+                                                    }
+                                                }
                                                 for c in &mut this.state.conversations {
                                                     if c.folder_id == Some(folder_id) {
                                                         c.folder_id = None;
@@ -1146,6 +1656,7 @@ fn render_sidebar_row(
             flat_index,
             is_today,
             in_folder,
+            folder_depth,
         } => {
             let conv = root
                 .state
@@ -1172,14 +1683,40 @@ fn render_sidebar_row(
                 .as_ref()
                 .and_then(|t| t.conversation().active_leaf);
             let is_active = active_id == Some(conv_id);
+            let is_selected = root.state.selected_conversation_ids.contains(&conv_id);
             let is_kbd_focused =
                 root.state.sidebar_focus == Some(SidebarFocusTarget::Conversation(conv_id));
             let mark = root.state.conversation_mark(conv_id);
             let is_menu_open = root.state.active_thread_menu_id == Some(conv_id);
             let is_renaming = root.state.renaming_conversation_id == Some(conv_id);
+            let is_tagging = root.state.tagging_conversation_id == Some(conv_id);
             let is_pinned = conv.pinned;
+            let is_archived = conv.archived;
+            let tags_snapshot: Vec<String> = if is_menu_open && !is_renaming {
+                conv.tags.clone()
+            } else {
+                Vec::new()
+            };
             let current_folder = conv.folder_id;
             let title: SharedString = conv.title.as_str().into();
+            let drag_ids = if is_selected && root.state.selected_conversation_ids.len() > 1 {
+                root.state
+                    .visible_sidebar_conversation_ids()
+                    .into_iter()
+                    .filter(|id| root.state.selected_conversation_ids.contains(id))
+                    .collect()
+            } else {
+                vec![conv_id]
+            };
+            let drag_label: SharedString = if drag_ids.len() > 1 {
+                count_label(drag_ids.len() as u64, "chat", "chats").into()
+            } else {
+                title.clone()
+            };
+            let drag_conv_payload = DraggedConversation {
+                conversation_ids: drag_ids,
+                label: drag_label,
+            };
             let actions_label =
                 l.t_with("sidebar-thread-actions", &[("name", title.as_ref().into())]);
             // Taken at render time: a cached label would stay at "now" until the list changes.
@@ -1197,6 +1734,8 @@ fn render_sidebar_row(
                 Vec::new()
             };
             let menu_title = (is_menu_open && !is_renaming).then(|| title.clone());
+            let tag_input_snapshot =
+                (is_menu_open && !is_renaming && is_tagging).then(|| root.tag_input().clone());
 
             let row_main = if is_renaming {
                 let rename_input = root.rename_input().clone();
@@ -1268,7 +1807,7 @@ fn render_sidebar_row(
                 div()
                     .id(SharedString::from(format!("sidebar-thread-{row_idx}")))
                     .role(AccessRole::ListItem)
-                    .aria_selected(is_active)
+                    .aria_selected(is_active || is_selected)
                     // Arrow keys move a highlight while focus stays on the list, so the
                     // highlighted row is reported as the focused one. A row must not claim this
                     // while it holds focus itself, or while an overlay row can claim it too.
@@ -1291,7 +1830,7 @@ fn render_sidebar_row(
                     .px(px(6.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(if is_kbd_focused {
+                    .border_color(if is_kbd_focused || is_selected {
                         p.primary
                     } else {
                         gpui_kit::transparent_black()
@@ -1300,19 +1839,27 @@ fn render_sidebar_row(
                         this.shadow(focus_ring_inset_shadow(p))
                     })
                     .shale_focus_ring(p)
+                    .on_drag(drag_conv_payload, |drag, _, _, cx| {
+                        cx.new(|_| DragGhost {
+                            label: drag.label.clone(),
+                        })
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(4.))
-                    .when(is_active, |this| {
+                    .when(is_selected, |this| {
+                        this.bg(p.primary.opacity(0.14)).text_color(p.foreground)
+                    })
+                    .when(!is_selected && is_active, |this| {
                         this.bg(p.elevated)
                             .text_color(p.foreground)
                             .font_weight(FontWeight::MEDIUM)
                     })
-                    .when(!is_active && is_kbd_focused, |this| {
+                    .when(!is_selected && !is_active && is_kbd_focused, |this| {
                         this.bg(p.sidebar_hover).text_color(p.foreground)
                     })
-                    .when(!is_active && !is_kbd_focused, |this| {
+                    .when(!is_selected && !is_active && !is_kbd_focused, |this| {
                         this.text_color(if *is_today {
                             p.foreground
                         } else {
@@ -1320,8 +1867,27 @@ fn render_sidebar_row(
                         })
                         .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
                     })
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |event, window, cx| {
+                        let mods = event.modifiers();
                         view_select.update(cx, |this, cx| {
+                            if mods.shift {
+                                this.state.select_conversation_range(conv_id);
+                                this.state
+                                    .focus_sidebar_row(SidebarFocusTarget::Conversation(conv_id));
+                                cx.notify();
+                                return;
+                            }
+                            if mods.platform || mods.control {
+                                this.state.toggle_select_conversation(conv_id);
+                                this.state
+                                    .focus_sidebar_row(SidebarFocusTarget::Conversation(conv_id));
+                                cx.notify();
+                                return;
+                            }
+                            if !this.state.selected_conversation_ids.is_empty() {
+                                this.state.clear_conversation_selection();
+                            }
+                            this.state.last_selected_conversation_id = Some(conv_id);
                             this.state.mode = AppMode::Chat;
                             this.state
                                 .focus_sidebar_row(SidebarFocusTarget::Conversation(conv_id));
@@ -1338,6 +1904,14 @@ fn render_sidebar_row(
                             }
                             cx.notify();
                         });
+                    })
+                    .when(is_selected, |this| {
+                        this.child(
+                            Icon::new(IconName::Check)
+                                .xsmall()
+                                .text_color(p.primary)
+                                .flex_shrink_0(),
+                        )
                     })
                     .when(is_active, |this| {
                         this.child(
@@ -1396,6 +1970,7 @@ fn render_sidebar_row(
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         view_menu.update(cx, |this, cx| {
+                                            this.state.tagging_conversation_id = None;
                                             this.state.active_thread_menu_id = if this
                                                 .state
                                                 .active_thread_menu_id
@@ -1559,6 +2134,40 @@ fn render_sidebar_row(
                 );
 
                 let delete_title = menu_title.as_deref().unwrap_or_default();
+                let view_archive = view.clone();
+                primary_row = primary_row.child(
+                    Button::new("thread-action-archive")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Inbox)
+                        .label(if is_archived { "Unarchive" } else { "Archive" })
+                        .on_click(move |_, window, cx| {
+                            view_archive.update(cx, |this, cx| {
+                                let next_archived = !is_archived;
+                                if let Some(c) = this
+                                    .state
+                                    .conversations
+                                    .iter_mut()
+                                    .find(|c| c.id == conv_id)
+                                {
+                                    c.archived = next_archived;
+                                }
+                                if let Some(t) = &mut this.state.active_tree
+                                    && t.conversation().id == conv_id
+                                {
+                                    t.conversation_mut().archived = next_archived;
+                                }
+                                this.close_sidebar_tray(window, cx);
+                                this.state.bump_sidebar_generation();
+                                this.emit_command(AppCommand::ArchiveConversation {
+                                    conversation_id: conv_id,
+                                    archived: next_archived,
+                                });
+                                cx.notify();
+                            });
+                        }),
+                );
+
                 primary_row = primary_row.child(
                     Button::new("thread-action-delete")
                         .ghost()
@@ -1580,6 +2189,95 @@ fn render_sidebar_row(
                 );
 
                 action_tray = action_tray.child(primary_row);
+
+                // Tags row inside the action tray.
+                let mut tags_row = h_flex().gap(px(4.)).flex_wrap().items_center();
+                for (t_idx, tag) in tags_snapshot.iter().enumerate() {
+                    let view_rm_tag = view.clone();
+                    let tag_clone = tag.clone();
+                    tags_row = tags_row.child(
+                        Button::new(SharedString::from(format!("thread-action-rm-tag-{t_idx}")))
+                            .outline()
+                            .xsmall()
+                            .label(format!("#{tag} ×"))
+                            .accessibility_label(format!("Remove tag {tag}"))
+                            .on_click(move |_, _, cx| {
+                                view_rm_tag.update(cx, |this, cx| {
+                                    this.remove_tag_from_conversation(
+                                        conv_id,
+                                        tag_clone.clone(),
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                }
+                if let Some(tag_input) = tag_input_snapshot {
+                    let view_tag_save = view.clone();
+                    let view_tag_cancel = view.clone();
+                    tags_row = tags_row.child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(3.))
+                            .items_center()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&tag_input)
+                                        .id("sidebar-tag-input")
+                                        .small()
+                                        .aria_label("New tag name"),
+                                ),
+                            )
+                            .child(
+                                Button::new("sidebar-tag-confirm")
+                                    .ghost()
+                                    .xsmall()
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
+                                    .icon(IconName::Check)
+                                    .accessibility_label("Add tag")
+                                    .on_click(move |_, window, cx| {
+                                        view_tag_save.update(cx, |this, cx| {
+                                            this.submit_add_tag(window, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("sidebar-tag-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
+                                    .icon(IconName::Close)
+                                    .accessibility_label("Cancel tag")
+                                    .on_click(move |_, _, cx| {
+                                        view_tag_cancel.update(cx, |this, cx| {
+                                            this.state.tagging_conversation_id = None;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    );
+                } else {
+                    let view_open_tag = view.clone();
+                    tags_row = tags_row.child(
+                        Button::new("thread-action-add-tag")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label("Tag")
+                            .accessibility_label("Add tag to chat")
+                            .on_click(move |_, window, cx| {
+                                view_open_tag.update(cx, |this, cx| {
+                                    this.state.tagging_conversation_id = Some(conv_id);
+                                    let input = this.ensure_tag_input(window, cx);
+                                    input.update(cx, |s, cx| s.focus(window, cx));
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                action_tray = action_tray.child(tags_row);
 
                 if !folders_snapshot.is_empty() || current_folder.is_some() {
                     let mut folder_row = h_flex().gap(px(4.)).flex_wrap().items_center();
@@ -1676,7 +2374,10 @@ fn render_sidebar_row(
             }
 
             if *in_folder {
-                div().pl(px(10.)).child(wrapper).into_any_element()
+                div()
+                    .pl(px(10. + (*folder_depth as f32) * 12.))
+                    .child(wrapper)
+                    .into_any_element()
             } else {
                 wrapper.into_any_element()
             }

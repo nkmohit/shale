@@ -25,6 +25,8 @@ fn summary_for(conv: &Conversation, preview: &str, message_count: usize) -> Conv
         title: conv.title.clone(),
         folder_id: conv.folder_id,
         pinned: conv.pinned,
+        archived: conv.archived,
+        tags: conv.tags.clone(),
         preset_id: conv.preset_id,
         created_at: conv.created_at,
         updated_at: conv.updated_at,

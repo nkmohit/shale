@@ -836,6 +836,19 @@ impl EngineState {
         }
     }
 
+    /// Returns the deduplicated subset of `ids` currently held in the tree cache so bulk updates
+    /// only refresh open/cached conversations instead of issuing N+1 queries for uncached rows.
+    pub(super) fn cached_conversation_ids_in(&self, ids: &[ConversationId]) -> Vec<ConversationId> {
+        let Ok(cache) = self.tree_cache.lock() else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        ids.iter()
+            .copied()
+            .filter(|id| seen.insert(*id) && cache.entries.contains_key(id))
+            .collect()
+    }
+
     pub(super) fn set_cached_active_branch(
         &self,
         conversation_id: ConversationId,

@@ -1601,3 +1601,54 @@ fn chat_import_points_to_the_library_import() {
         .unwrap_err();
     assert!(error.to_string().contains("Import Library"), "{error}");
 }
+
+#[test]
+fn nested_folders_survive_library_round_trip_and_out_of_order_import() {
+    let source = Profile::new();
+    let parent = Folder::new("Work", 1);
+    let mut child = Folder::new("Alpha", 0);
+    child.parent_id = Some(parent.id);
+    source.store.create_folder(&parent).unwrap();
+    source.store.create_folder(&child).unwrap();
+
+    let path = source.export();
+    let lines = lines_of(&path);
+    let folder_names: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["type"] == "folder")
+        .filter_map(|l| l["data"]["name"].as_str())
+        .collect();
+    assert_eq!(
+        folder_names,
+        vec!["Work", "Alpha"],
+        "library export must emit parent folders before child folders"
+    );
+
+    let target = Profile::new();
+    target.import(&path, NO).unwrap();
+    let imported_folders = target.store.list_folders().unwrap();
+    let imported_parent = imported_folders.iter().find(|f| f.name == "Work").unwrap();
+    let imported_child = imported_folders.iter().find(|f| f.name == "Alpha").unwrap();
+    assert_eq!(imported_child.parent_id, Some(imported_parent.id));
+
+    // Also verify a file whose folder records appear child-before-parent links on import.
+    let mut reversed = lines.clone();
+    let first = reversed
+        .iter()
+        .position(|l| l["type"] == "folder" && l["data"]["name"] == "Work")
+        .unwrap();
+    let second = reversed
+        .iter()
+        .position(|l| l["type"] == "folder" && l["data"]["name"] == "Alpha")
+        .unwrap();
+    reversed.swap(first, second);
+    let reversed_path = target.file();
+    write_lines(&reversed_path, &reversed);
+
+    let target2 = Profile::new();
+    target2.import(&reversed_path, NO).unwrap();
+    let folders2 = target2.store.list_folders().unwrap();
+    let p2 = folders2.iter().find(|f| f.name == "Work").unwrap();
+    let c2 = folders2.iter().find(|f| f.name == "Alpha").unwrap();
+    assert_eq!(c2.parent_id, Some(p2.id));
+}

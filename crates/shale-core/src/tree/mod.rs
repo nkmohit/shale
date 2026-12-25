@@ -26,7 +26,10 @@ pub(crate) use attachment::count_images;
 pub use attachment::{
     Attachment, AttachmentKind, MAX_IMAGE_PIXELS, MCP_ATTACHMENT_PATH, web_origin,
 };
-pub use conversation::{Conversation, Folder, ModelBinding};
+pub use conversation::{
+    Conversation, Folder, MAX_FOLDER_DEPTH, MAX_TAG_LENGTH, MAX_TAGS_PER_CONVERSATION,
+    ModelBinding, normalize_tag, normalize_tags,
+};
 use fast_ids::IdMap;
 pub(crate) use fast_ids::IdSet;
 pub use message::{

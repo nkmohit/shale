@@ -8,12 +8,74 @@ use crate::ids::{ConversationId, FolderId, MessageId, PresetId, ProviderId};
 use crate::provider::{ModelParams, ProviderConfig, ProviderKind};
 use crate::provider_choice::{EndpointClass, endpoint_class};
 
+/// Maximum nesting depth for sidebar folders (`1` = top-level, `4` = deepest child level).
+pub const MAX_FOLDER_DEPTH: usize = 4;
+
+/// Maximum number of normalized tags stored on a single conversation.
+pub const MAX_TAGS_PER_CONVERSATION: usize = 20;
+
+/// Maximum UTF-8 character length of a normalized conversation tag.
+pub const MAX_TAG_LENGTH: usize = 48;
+
+/// Normalizes a raw conversation tag (`"  #Project Alpha "` -> `Some("project-alpha")`).
+///
+/// Returns `None` if trimming, stripping leading `#`, lowercasing, and collapsing whitespace
+/// leaves an empty string.
+#[must_use]
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len().min(MAX_TAG_LENGTH));
+    let mut prev_dash = false;
+    let mut chars_written = 0usize;
+    for ch in trimmed.chars().flat_map(char::to_lowercase) {
+        if chars_written >= MAX_TAG_LENGTH {
+            break;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() && !prev_dash {
+                out.push('-');
+                chars_written += 1;
+                prev_dash = true;
+            }
+        } else {
+            out.push(ch);
+            chars_written += 1;
+            prev_dash = ch == '-';
+        }
+    }
+    let cleaned = out.trim_matches('-').to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Normalizes, deduplicates, sorts, and caps a list of raw conversation tags.
+#[must_use]
+pub fn normalize_tags<I, S>(tags: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut normalized: Vec<String> = tags
+        .into_iter()
+        .filter_map(|raw| normalize_tag(raw.as_ref()))
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized.truncate(MAX_TAGS_PER_CONVERSATION);
+    normalized
+}
+
 /// Sidebar folder for organizing conversations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     pub id: FolderId,
     pub name: String,
     pub sort_order: i32,
+    /// Optional parent folder for nested folders (`None` = top-level).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<FolderId>,
     /// Text put in front of the system prompt of chats that start in this folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -30,6 +92,7 @@ impl Folder {
             id: FolderId::new(),
             name: name.into(),
             sort_order,
+            parent_id: None,
             instructions: None,
             default_preset_id: None,
         }
@@ -111,6 +174,12 @@ pub struct Conversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_context: Option<FolderContext>,
     pub pinned: bool,
+    /// Whether the conversation is archived (hidden from the default sidebar and sidebar search).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// Normalized lowercase tags associated with this conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub preset_id: Option<PresetId>,
     /// Model this conversation is bound to; `None` until one is recorded (new,
     /// imported, or pre-binding chats).
@@ -138,6 +207,8 @@ impl Conversation {
             folder_id: None,
             folder_context: None,
             pinned: false,
+            archived: false,
+            tags: Vec::new(),
             preset_id: None,
             model_binding: None,
             model_params: None,
@@ -145,5 +216,31 @@ impl Conversation {
             updated_at: now,
             active_leaf: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_TAG_LENGTH, MAX_TAGS_PER_CONVERSATION, normalize_tag, normalize_tags};
+
+    #[test]
+    fn normalize_tag_trims_strips_hash_lowercases_and_collapses_whitespace() {
+        assert_eq!(normalize_tag("  #Rust  Lang \t "), Some("rust-lang".into()));
+        assert_eq!(normalize_tag("   ###   "), None);
+        assert_eq!(normalize_tag("--foo--"), Some("foo".into()));
+        let long = "a".repeat(MAX_TAG_LENGTH + 20);
+        assert_eq!(normalize_tag(&long).unwrap().len(), MAX_TAG_LENGTH);
+    }
+
+    #[test]
+    fn normalize_tags_dedups_sorts_and_caps() {
+        let raw: Vec<String> = (0..(MAX_TAGS_PER_CONVERSATION + 5))
+            .map(|i| format!("#Tag {i:02}"))
+            .chain(["tag-00".to_owned(), "  ".to_owned()])
+            .collect();
+        let tags = normalize_tags(raw);
+        assert_eq!(tags.len(), MAX_TAGS_PER_CONVERSATION);
+        assert_eq!(tags[0], "tag-00");
+        assert_eq!(tags[1], "tag-01");
     }
 }

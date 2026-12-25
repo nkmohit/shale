@@ -501,6 +501,84 @@ impl ShaleRootView {
                     )
                     .child(heading("Default preset"))
                     .child(presets)
+                    .child(heading("Parent folder"))
+                    .child({
+                        let current_folder_id = editor.folder_id;
+                        let current_parent = self
+                            .state
+                            .folders
+                            .iter()
+                            .find(|f| f.id == current_folder_id)
+                            .and_then(|f| f.parent_id);
+                        let mut parent_row = h_flex().gap(px(6.)).flex_wrap().items_center().child(
+                            Button::new("folder-editor-parent-none")
+                                .outline()
+                                .xsmall()
+                                .when(current_parent.is_none(), |b| b.primary())
+                                .label("Top level")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(f) = this
+                                        .state
+                                        .folders
+                                        .iter_mut()
+                                        .find(|f| f.id == current_folder_id)
+                                    {
+                                        f.parent_id = None;
+                                    }
+                                    this.state.bump_sidebar_generation();
+                                    this.emit_command(AppCommand::MoveFolder {
+                                        folder_id: current_folder_id,
+                                        parent_id: None,
+                                    });
+                                    cx.notify();
+                                })),
+                        );
+                        for (idx, candidate) in self.state.folders.iter().enumerate() {
+                            if candidate.id == current_folder_id
+                                || (current_parent != Some(candidate.id)
+                                    && !self
+                                        .state
+                                        .can_nest_folder(current_folder_id, Some(candidate.id)))
+                            {
+                                continue;
+                            }
+                            let cid = candidate.id;
+                            let is_selected = current_parent == Some(cid);
+                            parent_row =
+                                parent_row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "folder-editor-parent-{idx}"
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .when(is_selected, |b| b.primary())
+                                    .icon(IconName::Folder)
+                                    .label(candidate.name.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.state.can_nest_folder(current_folder_id, Some(cid))
+                                        {
+                                            return;
+                                        }
+                                        if let Some(f) = this
+                                            .state
+                                            .folders
+                                            .iter_mut()
+                                            .find(|f| f.id == current_folder_id)
+                                        {
+                                            f.parent_id = Some(cid);
+                                        }
+                                        this.state.collapsed_folders.remove(&cid);
+                                        this.state.bump_sidebar_generation();
+                                        this.emit_command(AppCommand::MoveFolder {
+                                            folder_id: current_folder_id,
+                                            parent_id: Some(cid),
+                                        });
+                                        cx.notify();
+                                    })),
+                                );
+                        }
+                        parent_row
+                    })
                     .child(
                         div()
                             .text_size(px(11.5))
