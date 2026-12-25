@@ -331,6 +331,7 @@ impl ShaleRootView {
             let is_imported = session_id.is_foreign();
             let answer = PromotedAnswer {
                 text: response,
+                reasoning: None,
                 status: shale_core::MessageStatus::Complete,
                 usage: None,
                 latency: None,

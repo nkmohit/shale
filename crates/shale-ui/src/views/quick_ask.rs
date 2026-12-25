@@ -65,20 +65,36 @@ impl ShaleRootView {
             Vec::new()
         };
         let response_text = qa.response.clone();
+        let reasoning_text = qa.visible_reasoning().map(str::to_owned);
+        let has_reasoning = reasoning_text.is_some();
+        let reasoning_open = qa.is_reasoning_expanded();
         let error_text = qa.error.clone();
+        let ui = UiFontScale::from_app(cx);
         let ended_early = match &qa.response_status {
             Some(MessageStatus::EndedEarly(reason)) => Some(render_ended_early_notice(
                 "quick-ask-ended-early".into(),
                 reason,
                 p,
-                UiFontScale::from_app(cx),
+                ui,
             )),
             _ => None,
         };
         let is_streaming = qa.is_streaming;
+        let reasoning_label = if is_streaming && !has_response {
+            "Thinking…".to_owned()
+        } else {
+            qa.usage
+                .map(|u| u.reasoning_tokens)
+                .filter(|&t| t > 0)
+                .map(|t| format!("Thought · {t} tok"))
+                .unwrap_or_else(|| "Thought process".into())
+        };
         let reduced_motion = self.is_reduced_motion(cx);
-        let show_answer_pane =
-            has_response || is_streaming || error_text.is_some() || ended_early.is_some();
+        let show_answer_pane = has_response
+            || has_reasoning
+            || is_streaming
+            || error_text.is_some()
+            || ended_early.is_some();
         let is_focused = self
             .quick_ask_input()
             .read(cx)
@@ -522,6 +538,75 @@ impl ShaleRootView {
                                             ),
                                     )
                                 })
+                                .when_some(reasoning_text, |el, reasoning| {
+                                    el.child(
+                                        v_flex()
+                                            .id("quick-ask-reasoning")
+                                            .test_support()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id("quick-ask-reasoning-toggle")
+                                                    .role(AccessRole::Button)
+                                                    .aria_expanded(reasoning_open)
+                                                    .test_support()
+                                                    .aria_label(reasoning_label.clone())
+                                                    .tab_index(0)
+                                                    .tab_stop(true)
+                                                    .cursor_pointer()
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(gpui_kit::transparent_black())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .text_size(ui.px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .font_family(mono.clone())
+                                                    .font_features(tabular_mono_features())
+                                                    .text_color(p.muted_foreground)
+                                                    .hover(|s| s.text_color(p.foreground))
+                                                    .shale_focus_ring(p)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let next = !this
+                                                            .state
+                                                            .quick_ask
+                                                            .is_reasoning_expanded();
+                                                        this.state.quick_ask.reasoning_expanded =
+                                                            Some(next);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        Icon::new(if reasoning_open {
+                                                            IconName::ChevronDown
+                                                        } else {
+                                                            IconName::ChevronRight
+                                                        })
+                                                        .xsmall(),
+                                                    )
+                                                    .child(reasoning_label),
+                                            )
+                                            .when(reasoning_open, |box_el| {
+                                                box_el.child(
+                                                    div()
+                                                        .id("quick-ask-reasoning-body")
+                                                        .a11y_static_text(reasoning.clone())
+                                                        .test_support()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .pl(px(12.))
+                                                        .border_l_2()
+                                                        .border_color(p.border)
+                                                        .text_size(ui.px(12.5))
+                                                        .line_height(ui.px(19.))
+                                                        .text_color(p.muted_foreground)
+                                                        .child(reasoning),
+                                                )
+                                            }),
+                                    )
+                                })
                                 .when(has_response, |el| {
                                     el.child(
                                         div()
@@ -535,7 +620,7 @@ impl ShaleRootView {
                                                         p,
                                                         self.state.prose_size_px,
                                                         self.state.line_height,
-                                                        UiFontScale::from_app(cx),
+                                                        ui,
                                                     ))
                                                     .blockquote_style(build_blockquote_style(p))
                                                     .selectable(true)
@@ -545,7 +630,7 @@ impl ShaleRootView {
                                     )
                                 })
                                 .children(ended_early)
-                                .when(is_streaming && !has_response, |el| {
+                                .when(is_streaming && !has_response && !has_reasoning, |el| {
                                     el.child(
                                         div()
                                             .id("quick-ask-streaming-placeholder")

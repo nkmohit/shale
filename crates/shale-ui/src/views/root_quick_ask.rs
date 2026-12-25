@@ -305,7 +305,8 @@ impl ShaleRootView {
         // Saving text that already arrived needs no key, whatever state it ended in.
         let can_save_partial = standalone
             && self.state.quick_ask.was_asked(&prompt)
-            && !self.state.quick_ask.response.trim().is_empty();
+            && (!self.state.quick_ask.response.trim().is_empty()
+                || self.state.quick_ask.visible_reasoning().is_some());
         if !can_promote_answer
             && !can_save_partial
             && self.state.is_quick_ask_provider_missing_key()
@@ -381,6 +382,11 @@ impl ShaleRootView {
         } else {
             String::new()
         };
+        let reasoning = if can_promote_answer {
+            self.state.quick_ask.visible_reasoning().map(str::to_owned)
+        } else {
+            None
+        };
         let usage = if can_promote_answer {
             self.state.quick_ask.usage
         } else {
@@ -441,6 +447,7 @@ impl ShaleRootView {
         } else {
             let answer = PromotedAnswer {
                 text: response,
+                reasoning,
                 status: shale_core::MessageStatus::Complete,
                 usage,
                 latency,
@@ -484,6 +491,8 @@ impl ShaleRootView {
             if quick_ask.answered_prompt.is_none() {
                 quick_ask.answered_prompt = kept.answered_prompt;
                 quick_ask.response = kept.response;
+                quick_ask.reasoning = kept.reasoning;
+                quick_ask.reasoning_expanded = kept.reasoning_expanded;
                 quick_ask.response_status = kept.response_status;
                 quick_ask.usage = kept.usage;
                 quick_ask.latency = kept.latency;
@@ -511,6 +520,7 @@ impl ShaleRootView {
         let quick_ask = &self.state.quick_ask;
         let answer = quick_ask.was_asked(&prompt).then(|| PromotedAnswer {
             text: quick_ask.response.clone(),
+            reasoning: quick_ask.visible_reasoning().map(str::to_owned),
             status: quick_ask
                 .response_status
                 .clone()
@@ -557,21 +567,23 @@ impl ShaleRootView {
             self.discard_dictation_when_leaving_chat(Some(conversation_id));
             self.state.highlighted_message_id = None;
         }
-        let (response, response_status, usage, latency, pricing) = match answer {
+        let (response, reasoning, response_status, usage, latency, pricing) = match answer {
             Some(answer) => (
                 answer.text,
+                answer.reasoning,
                 Some(answer.status),
                 answer.usage,
                 answer.latency,
                 answer.pricing,
             ),
-            None => (String::new(), None, None, None, None),
+            None => (String::new(), None, None, None, None, None),
         };
         self.emit_command(AppCommand::PromoteQuickAsk {
             window_id: self.state.window_id,
             conversation_id: Some(conversation_id),
             prompt,
             response,
+            reasoning,
             response_status,
             unsent_draft,
             provider_id: source.model.provider_id,

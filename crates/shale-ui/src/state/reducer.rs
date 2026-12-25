@@ -1130,25 +1130,40 @@ impl ShaleUiState {
                 window_id,
                 request_id,
                 text_delta,
-                reasoning_delta: _,
+                reasoning_delta,
             } => {
                 if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.response.push_str(&text_delta);
+                    if let Some(delta) = reasoning_delta.filter(|d| !d.is_empty()) {
+                        self.quick_ask
+                            .reasoning
+                            .get_or_insert_with(String::new)
+                            .push_str(&delta);
+                    }
                     self.quick_ask.is_streaming = true;
                     self.quick_ask.error = None;
                 } else if self.stopped_quick_ask_request(window_id, request_id) {
                     self.quick_ask.response.push_str(&text_delta);
+                    if let Some(delta) = reasoning_delta.filter(|d| !d.is_empty()) {
+                        self.quick_ask
+                            .reasoning
+                            .get_or_insert_with(String::new)
+                            .push_str(&delta);
+                    }
                 }
             }
             CoreEvent::QuickAskTextWasReasoning {
                 window_id,
                 request_id,
             } => {
-                // Quick Ask shows no reasoning, as for providers that send it separately.
                 if self.owns_quick_ask_request(window_id, request_id)
                     || self.stopped_quick_ask_request(window_id, request_id)
                 {
-                    self.quick_ask.response.clear();
+                    move_text_to_reasoning(
+                        &mut self.quick_ask.response,
+                        &mut self.quick_ask.reasoning,
+                        0,
+                    );
                 }
             }
             CoreEvent::QuickAskCompleted {

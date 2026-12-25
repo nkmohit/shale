@@ -223,6 +223,7 @@ impl Global for LastActiveWindow {}
 /// A Quick Ask or Arena reply to store with its prompt in a new conversation.
 struct PromotedAnswer {
     text: String,
+    reasoning: Option<String>,
     status: shale_core::MessageStatus,
     usage: Option<shale_core::TokenUsage>,
     latency: Option<shale_core::ResponseLatency>,

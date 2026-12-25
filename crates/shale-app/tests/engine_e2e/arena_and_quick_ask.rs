@@ -149,6 +149,7 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             conversation_id: None,
             prompt: "What is the complexity of Vec::push?".into(),
             response: "Amortized O(1) time.".into(),
+            reasoning: None,
             response_status: None,
             unsent_draft: None,
             provider_id: None,
@@ -750,6 +751,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
             conversation_id: None,
             prompt: "Explain Rust Pin in one sentence.".into(),
             response: streamed.clone(),
+            reasoning: None,
             response_status: None,
             unsent_draft: None,
             provider_id: None,
@@ -874,6 +876,7 @@ async fn quick_asks_in_two_windows_run_independently() {
                         conversation_id: None,
                         prompt: "Earlier question".into(),
                         response: "Earlier answer".into(),
+                        reasoning: None,
                         response_status: None,
                         unsent_draft: None,
                         provider_id: None,
@@ -1614,6 +1617,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             prompt: "Compare lock-free queues and mutex queues".into(),
             response: "Lock-free queues avoid blocking but require careful memory reclamation."
                 .into(),
+            reasoning: None,
             response_status: None,
             unsent_draft: None,
             provider_id: None,
@@ -1689,6 +1693,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             conversation_id: Some(qa_conv_id),
             prompt: "How does SQLite FTS5 tokenize text?".into(),
             response: "FTS5 defaults to the unicode61 tokenizer with prefix indexing.".into(),
+            reasoning: None,
             response_status: None,
             unsent_draft: None,
             provider_id: None,
@@ -1844,6 +1849,7 @@ async fn promote_quick_ask_keeps_the_status_of_an_unfinished_reply() {
                 conversation_id: Some(conversation_id),
                 prompt: "Explain WAL".into(),
                 response: response.into(),
+                reasoning: None,
                 response_status: Some(status.clone()),
                 unsent_draft: None,
                 provider_id: None,
@@ -1895,6 +1901,7 @@ async fn promote_quick_ask_offers_the_unsent_draft_until_a_window_takes_it() {
         conversation_id: Some(conversation_id),
         prompt: "Explain WAL".into(),
         response: "WAL appends frames".into(),
+        reasoning: None,
         response_status: Some(MessageStatus::Complete),
         unsent_draft: Some("And checkpoints?".into()),
         provider_id: None,
@@ -2000,6 +2007,7 @@ async fn failed_quick_ask_promotion_names_the_conversation_it_could_not_save() {
             conversation_id: Some(conversation_id),
             prompt: "Explain WAL".into(),
             response: "WAL appends frames".into(),
+            reasoning: None,
             response_status: Some(MessageStatus::Complete),
             unsent_draft: Some("And checkpoints?".into()),
             provider_id: None,
@@ -2106,6 +2114,7 @@ async fn promoted_arena_winner_answers_the_next_message() {
             conversation_id: None,
             prompt: session.prompt.clone(),
             response: "Winning answer".into(),
+            reasoning: None,
             response_status: None,
             unsent_draft: None,
             provider_id: column.provider_id,
@@ -2374,6 +2383,7 @@ async fn quick_ask_uses_the_parameters_of_its_own_window() {
         pricing: None,
         provider_id: None,
         window_id: WindowId::new(),
+        reasoning: None,
         response_status: None,
         unsent_draft: None,
         conversation_id: None,
@@ -2400,5 +2410,235 @@ async fn quick_ask_uses_the_parameters_of_its_own_window() {
     }
 
     handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn quick_ask_reasoning_stream_promotes_reasoning_and_provider_instance() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn spawn_reasoning_mock() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            loop {
+                if let Some(head_len) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&received[..head_len]);
+                    let body_len = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, len)| len.trim().parse().unwrap_or(0));
+                    if received.len() >= head_len + 4 + body_len {
+                        break;
+                    }
+                }
+                if socket.read_buf(&mut received).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let chunk1 = serde_json::json!({
+                "choices": [{ "index": 0, "delta": { "reasoning_content": "First, compare WAL and rollback. " } }]
+            });
+            let chunk2 = serde_json::json!({
+                "choices": [{ "index": 0, "delta": { "reasoning_content": "WAL allows concurrent readers." } }]
+            });
+            let chunk3 = serde_json::json!({
+                "choices": [{ "index": 0, "delta": { "content": "Readers do not block writers." } }]
+            });
+            let finish = serde_json::json!({
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 24,
+                    "completion_tokens_details": { "reasoning_tokens": 14 }
+                }
+            });
+            let body = format!(
+                "data: {chunk1}\n\ndata: {chunk2}\n\ndata: {chunk3}\n\ndata: {finish}\n\ndata: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}/v1"), task)
+    }
+
+    let (second_url, mock_task) = spawn_reasoning_mock().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // Configure two distinct OpenAI-compatible endpoints; only the second serves reasoning.
+    let mut first = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    first.display_name = "First Endpoint".into();
+    first.base_url = "http://127.0.0.1:9/v1".into();
+    first.enabled = true;
+    let first_id = first.id;
+
+    let mut second = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    second.display_name = "Second Reasoning Endpoint".into();
+    second.base_url = second_url;
+    second.enabled = true;
+    let second_id = second.id;
+
+    for cfg in [first, second] {
+        handle
+            .send(AppCommand::SaveProviderConfig { config: cfg })
+            .unwrap();
+    }
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| p.id == first_id)
+                && providers.iter().any(|p| p.id == second_id) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let mut ui = shale_ui::ShaleUiState::default();
+    ui.quick_ask.answered_prompt = Some("Explain SQLite WAL".into());
+    ui.quick_ask.active_request_id = Some(1);
+    ui.quick_ask.is_streaming = true;
+
+    handle
+        .send(AppCommand::RunQuickAsk {
+            window_id: ui.window_id,
+            request_id: 1,
+            prompt: "Explain SQLite WAL".into(),
+            provider_id: Some(second_id),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "deepseek-r1".into(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(10), |ev| {
+        let done = matches!(
+            &ev,
+            CoreEvent::QuickAskCompleted {
+                status: MessageStatus::Complete,
+                ..
+            }
+        );
+        let err = match &ev {
+            CoreEvent::QuickAskError { error, .. } => Some(error.clone()),
+            _ => None,
+        };
+        if let Some(error) = err {
+            panic!("unexpected Quick Ask error: {error}");
+        }
+        let _ = ui.apply_core_event(ev);
+        done.then_some(())
+    })
+    .await;
+
+    assert_eq!(
+        ui.quick_ask.visible_reasoning(),
+        Some("First, compare WAL and rollback. WAL allows concurrent readers.")
+    );
+    assert_eq!(ui.quick_ask.response, "Readers do not block writers.");
+
+    let promoted_id = shale_core::ConversationId::new();
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            window_id: ui.window_id,
+            conversation_id: Some(promoted_id),
+            prompt: "Explain SQLite WAL".into(),
+            response: ui.quick_ask.response.clone(),
+            reasoning: ui.quick_ask.visible_reasoning().map(str::to_owned),
+            response_status: Some(MessageStatus::Complete),
+            unsent_draft: None,
+            provider_id: Some(second_id),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "deepseek-r1".into(),
+            model_chosen: true,
+            params: ModelParams::default(),
+            usage: ui.quick_ask.usage,
+            latency: ui.quick_ask.latency,
+            pricing: None,
+            preset_id: shale_core::ActivePreset::None,
+        })
+        .unwrap();
+
+    let loaded = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == promoted_id => {
+            Some(*tree)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        loaded
+            .conversation()
+            .model_binding
+            .as_ref()
+            .unwrap()
+            .provider_id,
+        Some(second_id)
+    );
+    assert_eq!(
+        loaded.current_active_path()[1].reasoning.as_deref(),
+        Some("First, compare WAL and rollback. WAL allows concurrent readers.")
+    );
+
+    let stored = store.load_tree(promoted_id).unwrap();
+    assert_eq!(
+        stored
+            .conversation()
+            .model_binding
+            .as_ref()
+            .unwrap()
+            .provider_id,
+        Some(second_id)
+    );
+    assert_eq!(
+        stored.current_active_path()[1].reasoning.as_deref(),
+        Some("First, compare WAL and rollback. WAL allows concurrent readers.")
+    );
+
+    // Blank reasoning strings are normalized away instead of persisting empty disclosures.
+    let blank_id = shale_core::ConversationId::new();
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            window_id: ui.window_id,
+            conversation_id: Some(blank_id),
+            prompt: "No thoughts".into(),
+            response: "Direct answer.".into(),
+            reasoning: Some("   \n\t ".into()),
+            response_status: Some(MessageStatus::Complete),
+            unsent_draft: None,
+            provider_id: Some(second_id),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "deepseek-r1".into(),
+            model_chosen: true,
+            params: ModelParams::default(),
+            usage: None,
+            latency: None,
+            pricing: None,
+            preset_id: shale_core::ActivePreset::None,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == blank_id => Some(()),
+        _ => None,
+    })
+    .await;
+    let stored_blank = store.load_tree(blank_id).unwrap();
+    assert_eq!(stored_blank.current_active_path()[1].reasoning, None);
+
+    handle.shutdown_and_wait().await;
     mock_task.abort();
 }

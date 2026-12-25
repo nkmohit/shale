@@ -345,6 +345,7 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) conversation_id: ConversationId,
     pub(super) prompt: String,
     pub(super) response: String,
+    pub(super) reasoning: Option<String>,
     pub(super) response_status: Option<MessageStatus>,
     pub(super) unsent_draft: Option<String>,
     pub(super) preset_id: Option<PresetId>,
@@ -367,6 +368,7 @@ pub(super) async fn handle_promote_quick_ask(
         conversation_id,
         prompt,
         response,
+        reasoning,
         response_status,
         unsent_draft,
         preset_id,
@@ -378,6 +380,7 @@ pub(super) async fn handle_promote_quick_ask(
         tool_scope,
     } = req;
     let store = Arc::clone(&state.store);
+    let reasoning = reasoning.filter(|r| !r.trim().is_empty());
     // A stopped or failed reply can be empty and still be final, so a known status is
     // kept as it is. Only a prompt without any reply is asked here.
     let answer_status = response_status
@@ -403,6 +406,7 @@ pub(super) async fn handle_promote_quick_ask(
         let stream_payload = if let Some(status) = answer_status {
             let mut assistant_msg =
                 Message::assistant(conv_id, Some(u_id), provider, model_clone, response, status);
+            assistant_msg.reasoning = reasoning;
             assistant_msg.usage = usage;
             assistant_msg.latency = latency;
             assistant_msg.pricing = pricing;

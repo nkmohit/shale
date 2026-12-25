@@ -191,6 +191,8 @@ pub enum AppCommand {
         conversation_id: Option<ConversationId>,
         prompt: String,
         response: String,
+        /// Optional reasoning / thinking trace streamed alongside `response`.
+        reasoning: Option<String>,
         /// Final status of `response`, stored with it. `None` with an empty
         /// `response` means the prompt was never answered, so the engine asks it.
         response_status: Option<MessageStatus>,

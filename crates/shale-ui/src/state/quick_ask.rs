@@ -41,6 +41,11 @@ pub struct QuickAskState {
     /// Card, model, preset and parameters that `response` was requested with.
     pub answered_by: Option<Box<AnswerSource>>,
     pub response: String,
+    /// Reasoning / thinking trace streamed alongside `response`, if any.
+    pub reasoning: Option<String>,
+    /// Override for whether the reasoning disclosure is expanded. `None` follows the default:
+    /// open while reasoning streams before any answer text, collapsed afterwards.
+    pub reasoning_expanded: Option<bool>,
     pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
     pub model_id: String,
@@ -64,17 +69,35 @@ pub struct QuickAskState {
 }
 
 impl QuickAskState {
-    /// Clears the ephemeral in-place answer, error, latency, usage, and provenance.
+    /// Clears the ephemeral in-place answer, reasoning, error, latency, usage, and provenance.
     pub fn clear_answer(&mut self) {
         self.answered_prompt = None;
         self.answered_by = None;
         self.response.clear();
+        self.reasoning = None;
+        self.reasoning_expanded = None;
         self.error = None;
         self.latency = None;
         self.usage = None;
         self.pricing = None;
         self.response_status = None;
         self.stopped_request_id = None;
+    }
+
+    /// Returns the reasoning text when it contains non-whitespace characters.
+    #[must_use]
+    pub fn visible_reasoning(&self) -> Option<&str> {
+        self.reasoning
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    /// Returns whether the reasoning disclosure should render expanded right now.
+    #[must_use]
+    pub fn is_reasoning_expanded(&self) -> bool {
+        let has_response = !self.response.trim().is_empty();
+        self.reasoning_expanded
+            .unwrap_or(self.is_streaming && !has_response)
     }
 
     /// Returns `true` when `prompt` is the question that the current answer state belongs to,
@@ -90,6 +113,7 @@ impl QuickAskState {
     pub fn question_on_screen(&self) -> Option<&str> {
         let shows_answer = self.is_streaming
                 || !self.response.trim().is_empty()
+                || self.visible_reasoning().is_some()
                 || self.error.is_some()
                 // A reply blocked before any text still shows its notice.
                 || matches!(self.response_status, Some(MessageStatus::EndedEarly(_)));
@@ -117,6 +141,8 @@ impl Default for QuickAskState {
             answered_prompt: None,
             answered_by: None,
             response: String::new(),
+            reasoning: None,
+            reasoning_expanded: None,
             provider_id: None,
             provider: ProviderKind::Anthropic,
             model_id: DEFAULT_MODEL_ID.into(),

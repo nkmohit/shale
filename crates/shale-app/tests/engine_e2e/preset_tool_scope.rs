@@ -168,6 +168,7 @@ async fn requests_offer_only_the_tools_of_servers_bound_to_the_active_preset() {
             conversation_id: Some(promoted_id),
             prompt: "Use every tool.".into(),
             response: String::new(),
+            reasoning: None,
             response_status: None,
             unsent_draft: None,
             provider: ProviderKind::OpenAiCompatible,
