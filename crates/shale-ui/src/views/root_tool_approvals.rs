@@ -106,13 +106,12 @@ impl ShaleRootView {
         }
     }
 
-    pub(crate) fn approve_tool_call(
+    fn approve_tool_call_inner(
         &mut self,
         conversation_id: ConversationId,
         message_id: MessageId,
         tool_call_id: ToolCallId,
-        cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let mut updated = false;
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
@@ -126,13 +125,11 @@ impl ShaleRootView {
         }
         if !updated {
             self.state.staged_always_allow.remove(&tool_call_id);
-            cx.notify();
-            return;
+            return false;
         }
         let staged = self.state.staged_always_allow.remove(&tool_call_id);
         let always_allow = staged.is_some();
         let shown_definition = staged.flatten();
-        self.state.invalidate_active_path_cache();
         self.emit_command(AppCommand::ApproveToolCall {
             conversation_id,
             message_id,
@@ -140,17 +137,16 @@ impl ShaleRootView {
             always_allow,
             shown_definition,
         });
-        cx.notify();
+        true
     }
 
-    pub(crate) fn deny_tool_call(
+    fn deny_tool_call_inner(
         &mut self,
         conversation_id: ConversationId,
         message_id: MessageId,
         tool_call_id: ToolCallId,
         reason: String,
-        cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.state.staged_always_allow.remove(&tool_call_id);
         let mut updated = false;
         if let Some(tree) = &mut self.state.active_tree
@@ -166,16 +162,112 @@ impl ShaleRootView {
             updated = true;
         }
         if !updated {
-            cx.notify();
-            return;
+            return false;
         }
-        self.state.invalidate_active_path_cache();
         self.emit_command(AppCommand::DenyToolCall {
             conversation_id,
             message_id,
             tool_call_id,
             reason,
         });
+        true
+    }
+
+    fn pending_tool_call_ids(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) -> Vec<ToolCallId> {
+        let Some(tree) = &self.state.active_tree else {
+            return Vec::new();
+        };
+        if tree.conversation().id != conversation_id {
+            return Vec::new();
+        }
+        let Some(msg) = tree.get(message_id) else {
+            return Vec::new();
+        };
+        if !msg.status.is_in_progress() {
+            return Vec::new();
+        }
+        msg.tool_calls
+            .iter()
+            .filter(|tc| tc.approval == ToolApprovalState::Pending)
+            .map(|tc| tc.id)
+            .collect()
+    }
+
+    pub(crate) fn approve_tool_call(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        tool_call_id: ToolCallId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.approve_tool_call_inner(conversation_id, message_id, tool_call_id) {
+            self.state.invalidate_active_path_cache();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn deny_tool_call(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        tool_call_id: ToolCallId,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deny_tool_call_inner(conversation_id, message_id, tool_call_id, reason) {
+            self.state.invalidate_active_path_cache();
+        }
+        cx.notify();
+    }
+
+    /// Approves every still-pending tool call on `message_id`, emitting one
+    /// per-call [`AppCommand::ApproveToolCall`] so each call keeps its own
+    /// staged `Always allow` setting and schema-drift check.
+    pub(crate) fn approve_all_pending_tool_calls(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        cx: &mut Context<Self>,
+    ) {
+        let pending_ids = self.pending_tool_call_ids(conversation_id, message_id);
+        if pending_ids.is_empty() {
+            return;
+        }
+        let mut updated = false;
+        for tc_id in pending_ids {
+            updated |= self.approve_tool_call_inner(conversation_id, message_id, tc_id);
+        }
+        if updated {
+            self.state.invalidate_active_path_cache();
+        }
+        cx.notify();
+    }
+
+    /// Denies every still-pending tool call on `message_id`, dropping any
+    /// staged `Always allow` choice on each denied call.
+    pub(crate) fn deny_all_pending_tool_calls(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        let pending_ids = self.pending_tool_call_ids(conversation_id, message_id);
+        if pending_ids.is_empty() {
+            return;
+        }
+        let mut updated = false;
+        for tc_id in pending_ids {
+            updated |=
+                self.deny_tool_call_inner(conversation_id, message_id, tc_id, reason.clone());
+        }
+        if updated {
+            self.state.invalidate_active_path_cache();
+        }
         cx.notify();
     }
 

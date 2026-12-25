@@ -195,12 +195,15 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
         .unwrap();
 
     // Wait for the FIRST tool approval request, then immediately stop generation.
-    let first_msg_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+    // All calls in Round 1 are registered and emitted together upfront (#610),
+    // so the sibling call from Round 1 may also arrive before Stop is processed,
+    // but zero tools/call requests or Round 2 approvals may occur.
+    let (first_msg_id, first_tc_id) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::ToolApprovalRequested {
             conversation_id,
             message_id,
-            ..
-        } if conversation_id == conv_id => Some(message_id),
+            tool_call,
+        } if conversation_id == conv_id => Some((message_id, tool_call.id)),
         CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
         _ => None,
     })
@@ -213,12 +216,19 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
         })
         .unwrap();
 
-    let mut extra_approval_requests = 0usize;
+    let mut seen_call_ids = std::collections::HashSet::from([first_tc_id]);
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::ToolApprovalRequested {
-            conversation_id, ..
+            conversation_id,
+            tool_call,
+            ..
         } if conversation_id == conv_id => {
-            extra_approval_requests += 1;
+            assert_eq!(
+                tool_call.round_index,
+                Some(0),
+                "cancelled multi-tool loop must never request approval for a later round"
+            );
+            seen_call_ids.insert(tool_call.id);
             None
         }
         CoreEvent::StreamFinished {
@@ -234,14 +244,22 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
     })
     .await;
 
-    assert_eq!(
-        extra_approval_requests, 0,
-        "cancelled multi-tool loop must never request approval for subsequent tool calls"
+    assert!(
+        seen_call_ids.len() <= 2,
+        "only the 2 calls from Round 1 may have been requested, got {}",
+        seen_call_ids.len()
     );
-    assert_eq!(
-        store.get_message(first_msg_id).unwrap().status,
-        MessageStatus::Cancelled
-    );
+    let persisted = store.get_message(first_msg_id).unwrap();
+    assert_eq!(persisted.status, MessageStatus::Cancelled);
+    for call in &persisted.tool_calls {
+        assert_eq!(
+            call.approval,
+            ToolApprovalState::Denied {
+                reason: "generation stopped".into()
+            },
+            "every unstarted call in a stopped round must be denied"
+        );
+    }
 
     handle.shutdown();
     mock_task.abort();

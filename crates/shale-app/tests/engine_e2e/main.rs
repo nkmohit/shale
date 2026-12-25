@@ -42,6 +42,7 @@ mod new_profile_theme;
 mod openrouter_live_prices;
 mod output_limit;
 mod over_context_compaction;
+mod parallel_tool_calls;
 mod preset_tool_scope;
 mod provider_choice;
 mod ratings;

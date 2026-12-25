@@ -69,7 +69,7 @@ impl Drop for DiscardOnDrop<'_> {
 }
 
 /// Outcome of waiting for the user's decision on one tool call.
-enum DecidedCall<'a> {
+enum DecidedCall<'a, 'b> {
     /// Finalized as denied; nothing may run.
     Denied(Box<ToolCallRecord>),
     /// Cleared to run once. Dropping `guard` cleans up an unfinished call.
@@ -78,6 +78,8 @@ enum DecidedCall<'a> {
         record: Box<ToolCallRecord>,
         /// Schema the `Always allow` grant was bound to, if it was auto-approved.
         auto_approved_schema: Option<Value>,
+        /// Execution slot acquired after approval and held until execution ends.
+        _slot: Option<tokio::sync::SemaphorePermit<'b>>,
     },
 }
 
@@ -488,13 +490,15 @@ impl McpManager {
             .cancel_pending_for_conversation(conversation_id, reason)
     }
 
-    /// Waits for the user's decision and, when approved, runs `permit` and then re-checks
-    /// the authorization under the gate's lock right before dispatch.
-    async fn await_decision(
-        &self,
+    /// Waits for the user's decision and, when approved, acquires an optional
+    /// execution slot, runs `permit`, and then re-checks the authorization under
+    /// the gate's lock right before dispatch.
+    async fn await_decision<'a, 'b>(
+        &'a self,
         tool_call_id: ToolCallId,
         permit: impl Future<Output = Result<(), String>>,
-    ) -> Result<DecidedCall<'_>, ApprovalError> {
+        concurrency: Option<&'b tokio::sync::Semaphore>,
+    ) -> Result<DecidedCall<'a, 'b>, ApprovalError> {
         let gate = &self.inner.gate;
         let receiver = gate.take_receiver(tool_call_id)?;
         let mut guard = DiscardOnDrop {
@@ -513,6 +517,22 @@ impl McpManager {
                 return Ok(DecidedCall::Denied(Box::new(record)));
             }
         }
+        // Acquire the execution slot only after approval so pending calls never
+        // occupy slots while waiting on the user. If dropped while waiting here,
+        // `guard.started` is still false and the call is discarded unstarted.
+        let slot = match concurrency {
+            Some(sem) => match sem.acquire().await {
+                Ok(permit_guard) => Some(permit_guard),
+                Err(_) => {
+                    let record = gate
+                        .finish_refused(tool_call_id, "tool execution limit closed")
+                        .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+                    guard.armed = false;
+                    return Ok(DecidedCall::Denied(Box::new(record)));
+                }
+            },
+            None => None,
+        };
         if let Err(reason) = permit.await {
             let record = gate
                 .finish_refused(tool_call_id, &reason)
@@ -539,6 +559,7 @@ impl McpManager {
             guard,
             record: Box::new(record),
             auto_approved_schema,
+            _slot: slot,
         })
     }
 
@@ -557,10 +578,51 @@ impl McpManager {
         F: FnOnce(ToolCallRecord) -> Fut,
         Fut: Future<Output = ToolCallOutput>,
     {
+        self.await_and_execute_builtin_inner(tool_call_id, timeout, None, execute)
+            .await
+    }
+
+    /// Like [`Self::await_and_execute_builtin`], but acquires a permit from
+    /// `concurrency` after approval and holds it until execution finishes or is
+    /// cancelled.
+    pub async fn await_and_execute_builtin_with_limit<F, Fut>(
+        &self,
+        tool_call_id: ToolCallId,
+        timeout: Duration,
+        concurrency: &tokio::sync::Semaphore,
+        execute: F,
+    ) -> Result<ToolCallRecord, ApprovalError>
+    where
+        F: FnOnce(ToolCallRecord) -> Fut,
+        Fut: Future<Output = ToolCallOutput>,
+    {
+        self.await_and_execute_builtin_inner(tool_call_id, timeout, Some(concurrency), execute)
+            .await
+    }
+
+    async fn await_and_execute_builtin_inner<F, Fut>(
+        &self,
+        tool_call_id: ToolCallId,
+        timeout: Duration,
+        concurrency: Option<&tokio::sync::Semaphore>,
+        execute: F,
+    ) -> Result<ToolCallRecord, ApprovalError>
+    where
+        F: FnOnce(ToolCallRecord) -> Fut,
+        Fut: Future<Output = ToolCallOutput>,
+    {
         let permitted = std::future::ready(Ok(()));
-        let (mut guard, record) = match self.await_decision(tool_call_id, permitted).await? {
+        let (mut guard, record, _slot) = match self
+            .await_decision(tool_call_id, permitted, concurrency)
+            .await?
+        {
             DecidedCall::Denied(record) => return Ok(*record),
-            DecidedCall::Authorized { guard, record, .. } => (guard, *record),
+            DecidedCall::Authorized {
+                guard,
+                record,
+                _slot,
+                ..
+            } => (guard, *record, _slot),
         };
         if !self.inner.is_builtin_server(&record.server_id) {
             return Err(ApprovalError::UnknownServer(record.server_id));
@@ -614,16 +676,52 @@ impl McpManager {
         permit: impl Future<Output = Result<(), String>>,
         on_authorized: impl FnOnce(),
     ) -> Result<ToolCallRecord, ApprovalError> {
+        self.await_and_execute_if_inner(tool_call_id, timeout, None, permit, on_authorized)
+            .await
+    }
+
+    /// Like [`Self::await_and_execute_if`], but acquires a permit from
+    /// `concurrency` after approval and before `permit` and dispatch, holding
+    /// it until execution finishes or is cancelled.
+    pub async fn await_and_execute_if_with_limit(
+        &self,
+        tool_call_id: ToolCallId,
+        timeout: Duration,
+        concurrency: &tokio::sync::Semaphore,
+        permit: impl Future<Output = Result<(), String>>,
+        on_authorized: impl FnOnce(),
+    ) -> Result<ToolCallRecord, ApprovalError> {
+        self.await_and_execute_if_inner(
+            tool_call_id,
+            timeout,
+            Some(concurrency),
+            permit,
+            on_authorized,
+        )
+        .await
+    }
+
+    async fn await_and_execute_if_inner(
+        &self,
+        tool_call_id: ToolCallId,
+        timeout: Duration,
+        concurrency: Option<&tokio::sync::Semaphore>,
+        permit: impl Future<Output = Result<(), String>>,
+        on_authorized: impl FnOnce(),
+    ) -> Result<ToolCallRecord, ApprovalError> {
         let gate = &self.inner.gate;
-        let (mut guard, record, auto_approved_schema) =
-            match self.await_decision(tool_call_id, permit).await? {
-                DecidedCall::Denied(record) => return Ok(*record),
-                DecidedCall::Authorized {
-                    guard,
-                    record,
-                    auto_approved_schema,
-                } => (guard, *record, auto_approved_schema),
-            };
+        let (mut guard, record, auto_approved_schema, _slot) = match self
+            .await_decision(tool_call_id, permit, concurrency)
+            .await?
+        {
+            DecidedCall::Denied(record) => return Ok(*record),
+            DecidedCall::Authorized {
+                guard,
+                record,
+                auto_approved_schema,
+                _slot,
+            } => (guard, *record, auto_approved_schema, _slot),
+        };
         on_authorized();
         let output: ToolCallOutput = match self
             .callable_tool_with_timeout(&record.server_id, &record.tool_name)

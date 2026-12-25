@@ -15,8 +15,8 @@ use gpui_kit::{
     ParentElement as _, SharedString, Styled as _, StyledText, Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, MessageStatus, NotificationLevel, ProviderKind, RatedReply, Role, StopReason,
-    ToolApprovalState, ToolCallId, ToolCallRecord, ToolImage,
+    AppCommand, McpToolHint, MessageStatus, NotificationLevel, ProviderKind, RatedReply, Role,
+    StopReason, ToolApprovalState, ToolCallId, ToolCallRecord, ToolImage,
 };
 
 use crate::fallback::is_missing_key_error;
@@ -41,7 +41,10 @@ use super::find_bar::{
     HighlightedBodyProps, build_in_chat_highlight_styles, render_highlighted_message_body,
 };
 use super::markdown::{format_tokens_per_sec, friendly_model_name, render_sparkline};
-use super::tool_cards::{ToolCallCardProps, render_tool_call_card, suspended_grant_note};
+use super::tool_cards::{
+    PendingRoundHeaderData, ToolCallCardProps, render_pending_round_header, render_tool_call_card,
+    suspended_grant_note,
+};
 use super::{estimate_thread_card_inner_width, render_ended_early_notice};
 
 /// Element id range reserved per message row for its citations.
@@ -1476,6 +1479,53 @@ pub(super) fn render_message_row(
         let mut tool_cards = v_flex().w_full().gap(px(10.));
         if has_tool_calls {
             let message_in_progress = msg.status.is_in_progress();
+            let pending_round_header = if message_in_progress {
+                let mut first_pending_idx = None;
+                let mut pending_count = 0usize;
+                let mut pending_round: Option<Option<u32>> = None;
+                let mut same_round = true;
+                for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                    if tc.approval == ToolApprovalState::Pending {
+                        if first_pending_idx.is_none() {
+                            first_pending_idx = Some(tc_idx);
+                            pending_round = Some(tc.round_index);
+                        } else if pending_round != Some(tc.round_index) {
+                            same_round = false;
+                        }
+                        pending_count += 1;
+                    }
+                }
+                first_pending_idx
+                    .filter(|_| pending_count >= 2)
+                    .map(|start_idx| {
+                        let round_total = match pending_round {
+                            Some(Some(round)) if same_round => msg
+                                .tool_calls
+                                .iter()
+                                .filter(|tc| tc.round_index == Some(round))
+                                .count(),
+                            _ => pending_count,
+                        };
+                        let any_destructive = root.state.mcp_tools.iter().any(|tool| {
+                            tool.annotations
+                                .as_ref()
+                                .is_some_and(|a| a.hints().contains(&McpToolHint::Destructive))
+                                && msg.tool_calls.iter().any(|tc| {
+                                    tc.approval == ToolApprovalState::Pending
+                                        && tc.server_id == tool.server_id
+                                        && tc.tool_name == tool.name
+                                })
+                        });
+                        PendingRoundHeaderData {
+                            start_idx,
+                            pending_count,
+                            round_total,
+                            any_destructive,
+                        }
+                    })
+            } else {
+                None
+            };
             let find_query = if find_active {
                 SharedString::from(root.state.in_chat_find_query.as_str())
             } else {
@@ -1483,6 +1533,14 @@ pub(super) fn render_message_row(
             };
             let mut image_iter = tool_card_images.into_iter();
             for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                if let Some(header) = pending_round_header
+                    .as_ref()
+                    .filter(|h| h.start_idx == tc_idx)
+                {
+                    tool_cards = tool_cards.child(render_pending_round_header(
+                        view, conv_id, msg_id, ix, header, cx,
+                    ));
+                }
                 let is_primary_pending = first_pending_call_id == Some(tc.id);
                 let output_open = root.state.expanded_tool_outputs.contains(&tc.id);
                 let allowed = has_always_allow_tool(
