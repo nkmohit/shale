@@ -183,6 +183,40 @@ fn reads_use_their_indexes() {
         ],
         |s| assert_eq!(s.search_messages("index", 10).unwrap().0.len(), 1),
     );
+    for (label, role, has_code, expected_len) in [
+        (
+            "search_messages_filtered(role)",
+            Some(shale_core::Role::User),
+            false,
+            1,
+        ),
+        ("search_messages_filtered(has_code)", None, true, 0),
+        (
+            "search_messages_filtered(role+has_code)",
+            Some(shale_core::Role::User),
+            true,
+            0,
+        ),
+    ] {
+        check(
+            &store,
+            label,
+            &[
+                "VIRTUAL TABLE INDEX",
+                "SEARCH m USING INTEGER PRIMARY KEY (rowid=?)",
+                CONVERSATION_BY_ID,
+            ],
+            |s| {
+                assert_eq!(
+                    s.search_messages_filtered("index", 10, role, has_code)
+                        .unwrap()
+                        .0
+                        .len(),
+                    expected_len
+                );
+            },
+        );
+    }
     let plan = check(
         &store,
         "list_prompt_templates",

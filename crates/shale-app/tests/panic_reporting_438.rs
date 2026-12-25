@@ -104,6 +104,8 @@ async fn background_panic_is_reported_without_its_message_and_engine_survives() 
             request_seq: 1,
             query: "anything".into(),
             limit: 5,
+            role: None,
+            has_code: false,
         })
         .expect("engine accepts commands");
     wait_for(&mut events, |event| {

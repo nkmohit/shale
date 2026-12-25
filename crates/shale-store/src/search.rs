@@ -9,13 +9,13 @@ use std::ops::Range;
 use std::time::Instant;
 
 use rusqlite::params;
-use shale_core::SearchHit;
+use shale_core::{Role, SearchHit};
 pub use shale_core::{SNIPPET_CLOSE, SNIPPET_OPEN};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::fts_text::{REINDEX_BEFORE_SETTING_KEY, is_unspaced_script, separate_unspaced_scripts};
-use crate::repo::{enum_from_string, from_micros, get_setting_tx, set_setting_tx};
+use crate::repo::{enum_from_string, enum_to_string, from_micros, get_setting_tx, set_setting_tx};
 use crate::search_matches::MatchFinder;
 
 /// Maximum number of terms honoured in a single query.
@@ -34,6 +34,73 @@ const SNIPPET_TOKENS: usize = 18;
 /// Maximum number of Unicode scalar values in [`SearchHit::snippet`],
 /// including ellipses and highlight markers.
 pub const SNIPPET_MAX_CHARS: usize = 240;
+
+const SQL_SEARCH_UNFILTERED: &str = "WITH top_hits AS MATERIALIZED (
+     SELECT rowid AS fts_rowid, rank AS fts_rank
+     FROM messages_fts
+     WHERE messages_fts MATCH ?1
+     ORDER BY rank
+     LIMIT ?2
+ )
+ SELECT m.id, m.conversation_id, c.title,
+        m.content, m.role, m.created_at,
+        instr(m.content, '`') > 0
+ FROM top_hits t
+ JOIN messages m ON m.seq = t.fts_rowid
+ JOIN conversations c ON c.id = m.conversation_id
+ ORDER BY t.fts_rank ASC";
+
+const SQL_SEARCH_BY_ROLE: &str = "WITH top_hits AS MATERIALIZED (
+     SELECT messages_fts.rowid AS fts_rowid, messages_fts.rank AS fts_rank
+     FROM messages_fts
+     JOIN messages m ON m.seq = messages_fts.rowid
+     WHERE messages_fts MATCH ?1
+       AND m.role = ?3
+     ORDER BY messages_fts.rank
+     LIMIT ?2
+ )
+ SELECT m.id, m.conversation_id, c.title,
+        m.content, m.role, m.created_at,
+        instr(m.content, '`') > 0
+ FROM top_hits t
+ JOIN messages m ON m.seq = t.fts_rowid
+ JOIN conversations c ON c.id = m.conversation_id
+ ORDER BY t.fts_rank ASC";
+
+const SQL_SEARCH_HAS_CODE: &str = "WITH top_hits AS MATERIALIZED (
+     SELECT messages_fts.rowid AS fts_rowid, messages_fts.rank AS fts_rank
+     FROM messages_fts
+     JOIN messages m ON m.seq = messages_fts.rowid
+     WHERE messages_fts MATCH ?1
+       AND instr(m.content, '`') > 0
+     ORDER BY messages_fts.rank
+     LIMIT ?2
+ )
+ SELECT m.id, m.conversation_id, c.title,
+        m.content, m.role, m.created_at,
+        1
+ FROM top_hits t
+ JOIN messages m ON m.seq = t.fts_rowid
+ JOIN conversations c ON c.id = m.conversation_id
+ ORDER BY t.fts_rank ASC";
+
+const SQL_SEARCH_BY_ROLE_AND_CODE: &str = "WITH top_hits AS MATERIALIZED (
+     SELECT messages_fts.rowid AS fts_rowid, messages_fts.rank AS fts_rank
+     FROM messages_fts
+     JOIN messages m ON m.seq = messages_fts.rowid
+     WHERE messages_fts MATCH ?1
+       AND m.role = ?3
+       AND instr(m.content, '`') > 0
+     ORDER BY messages_fts.rank
+     LIMIT ?2
+ )
+ SELECT m.id, m.conversation_id, c.title,
+        m.content, m.role, m.created_at,
+        1
+ FROM top_hits t
+ JOIN messages m ON m.seq = t.fts_rowid
+ JOIN conversations c ON c.id = m.conversation_id
+ ORDER BY t.fts_rank ASC";
 
 /// Converts free-form user text into a safe FTS5 `MATCH` expression.
 ///
@@ -114,15 +181,35 @@ pub struct ReindexBatch {
 }
 
 impl Store {
-    /// Searches message content, returning up to `limit` hits ranked by BM25
-    /// (best first) with highlighted snippets, plus the elapsed milliseconds.
+    /// Searches message content without role or code filters, returning up to
+    /// `limit` hits ranked by BM25 (best first) with highlighted snippets, plus
+    /// the elapsed milliseconds.
+    ///
+    /// Equivalent to calling [`Self::search_messages_filtered`] with `role = None`
+    /// and `has_code = false`.
+    pub fn search_messages(&self, query: &str, limit: usize) -> StoreResult<(Vec<SearchHit>, u64)> {
+        self.search_messages_filtered(query, limit, None, false)
+    }
+
+    /// Searches message content with optional `role` and `has_code` constraints
+    /// applied before `LIMIT`, returning up to `limit` hits ranked by BM25 (best
+    /// first) with highlighted snippets, plus the elapsed milliseconds.
+    ///
+    /// When `has_code` is `true`, only messages whose full content contains a
+    /// backtick (`` ` ``, covering both inline and fenced code) are returned.
     ///
     /// Text in scripts written without spaces between words (Chinese, Japanese,
     /// Thai, …) matches at any position inside a sentence. Of such text, only the
     /// first 64 characters of the query are used; anything after is ignored.
     ///
     /// Empty or punctuation-only queries return no hits.
-    pub fn search_messages(&self, query: &str, limit: usize) -> StoreResult<(Vec<SearchHit>, u64)> {
+    pub fn search_messages_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        role: Option<Role>,
+        has_code: bool,
+    ) -> StoreResult<(Vec<SearchHit>, u64)> {
         let started = Instant::now();
         let terms = quoted_terms(truncate_unspaced_query(query));
         if terms.is_empty() || limit == 0 {
@@ -141,29 +228,25 @@ impl Store {
         };
         let match_finder = MatchFinder::new(&terms)?;
         let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
+        let role_sql = role.as_ref().map(enum_to_string).transpose()?;
 
         let hits = self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "WITH top_hits AS MATERIALIZED (
-                     SELECT rowid AS fts_rowid, rank AS fts_rank
-                     FROM messages_fts
-                     WHERE messages_fts MATCH ?1
-                     ORDER BY rank
-                     LIMIT ?2
-                 )
-                 SELECT m.id, m.conversation_id, c.title,
-                        m.content, m.role, m.created_at
-                 FROM top_hits t
-                 JOIN messages m ON m.seq = t.fts_rowid
-                 JOIN conversations c ON c.id = m.conversation_id
-                 ORDER BY t.fts_rank ASC",
-            )?;
-            let mut rows = stmt.query(params![expr, limit_sql])?;
+            let mut stmt = match (role_sql.is_some(), has_code) {
+                (false, false) => conn.prepare_cached(SQL_SEARCH_UNFILTERED)?,
+                (true, false) => conn.prepare_cached(SQL_SEARCH_BY_ROLE)?,
+                (false, true) => conn.prepare_cached(SQL_SEARCH_HAS_CODE)?,
+                (true, true) => conn.prepare_cached(SQL_SEARCH_BY_ROLE_AND_CODE)?,
+            };
+            let mut rows = match role_sql.as_deref() {
+                Some(role_str) => stmt.query(params![expr, limit_sql, role_str])?,
+                None => stmt.query(params![expr, limit_sql])?,
+            };
             let mut hits = Vec::new();
             while let Some(row) = rows.next()? {
                 // Built per row, so only one message's text is held at a time.
                 let content = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
                 let snippet = build_highlighted_snippet(content, &match_finder.find(content)?);
+                let hit_has_code: bool = row.get(6)?;
                 hits.push(SearchHit {
                     conversation_id: row
                         .get::<_, String>(1)?
@@ -177,6 +260,7 @@ impl Store {
                     snippet,
                     role: enum_from_string("search role", &row.get::<_, String>(4)?)?,
                     created_at: from_micros("search created_at", row.get(5)?)?,
+                    has_code: hit_has_code,
                 });
             }
             Ok(hits)

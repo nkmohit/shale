@@ -98,6 +98,14 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    pub(crate) fn requery_global_search(&mut self) {
+        if !self.state.search_query.trim().is_empty() {
+            let query = self.state.search_query.clone();
+            let cmd = self.state.begin_global_search(query, 50);
+            self.emit_command(cmd);
+        }
+    }
+
     pub(crate) fn render_global_search(
         &self,
         window: &mut Window,
@@ -160,9 +168,14 @@ impl ShaleRootView {
             .items_center()
             .text_size(px(11.5))
             .on_click(cx.listener(|this, _, _, cx| {
+                let changed = this.state.global_search_role_filter.is_some()
+                    || this.state.global_search_has_code_only;
                 this.state.global_search_role_filter = None;
                 this.state.global_search_has_code_only = false;
                 this.state.global_search_selected = 0;
+                if changed {
+                    this.requery_global_search();
+                }
                 cx.notify();
             }))
             .child("All");
@@ -213,6 +226,7 @@ impl ShaleRootView {
                             Some(target)
                         };
                     this.state.global_search_selected = 0;
+                    this.requery_global_search();
                     cx.notify();
                 }))
                 .child(label)
@@ -253,6 +267,7 @@ impl ShaleRootView {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.global_search_has_code_only = !this.state.global_search_has_code_only;
                 this.state.global_search_selected = 0;
+                this.requery_global_search();
                 cx.notify();
             }))
             .child(

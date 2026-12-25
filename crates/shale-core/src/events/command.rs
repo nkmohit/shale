@@ -23,7 +23,7 @@ use crate::provider::{
 use crate::rating::{RatedReply, ReplyRating};
 use crate::reply_pricing::ReplyPricing;
 use crate::save::{FileIdentity, SavePermission};
-use crate::tree::{Attachment, MessageStatus, ModelBinding};
+use crate::tree::{Attachment, MessageStatus, ModelBinding, Role};
 use crate::voice::{AudioCapability, VoiceConfig};
 use crate::web_search::WebSearchBackend;
 
@@ -220,6 +220,10 @@ pub enum AppCommand {
         request_seq: u64,
         query: String,
         limit: usize,
+        /// Optional author role constraint applied before `limit`.
+        role: Option<Role>,
+        /// When `true`, restrict results to messages containing code markers (`` ` ``).
+        has_code: bool,
     },
     /// Keeps the unsent composer contents a window shows for a chat. `None` stands for the
     /// composer while no chat is open.

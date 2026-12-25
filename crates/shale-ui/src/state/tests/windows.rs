@@ -460,6 +460,7 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
         snippet: snippet.to_owned(),
         role: Role::User,
         created_at: Utc::now(),
+        has_code: false,
     };
 
     let hit_a1 = make_hit("Alpha Thread 1", "alpha first");
@@ -630,6 +631,7 @@ fn deleted_text_leaves_global_search_in_every_window() {
         snippet: snippet.to_owned(),
         role: Role::User,
         created_at: Utc::now(),
+        has_code: false,
     };
     let other = hit(ConversationId::new(), "another key");
     let answer = |state: &ShaleUiState, hits: Vec<SearchHit>| CoreEvent::SearchResults {
@@ -675,4 +677,64 @@ fn deleted_text_leaves_global_search_in_every_window() {
         assert!(state.forget_after_missed_events());
         assert!(state.search_hits.is_empty());
     }
+}
+
+#[test]
+fn global_search_forwards_filters_and_honors_hit_has_code() {
+    let mut state = ShaleUiState {
+        global_search_role_filter: Some(Role::User),
+        global_search_has_code_only: true,
+        ..ShaleUiState::default()
+    };
+
+    match state.begin_global_search("tokio".into(), 50) {
+        AppCommand::SearchConversations {
+            query,
+            limit,
+            role,
+            has_code,
+            ..
+        } => {
+            assert_eq!(query, "tokio");
+            assert_eq!(limit, 50);
+            assert_eq!(role, Some(Role::User));
+            assert!(has_code);
+        }
+        other => panic!("expected SearchConversations, got {other:?}"),
+    }
+
+    match state.repeat_global_search(50) {
+        AppCommand::SearchConversations {
+            query,
+            role,
+            has_code,
+            ..
+        } => {
+            assert_eq!(query, "tokio");
+            assert_eq!(role, Some(Role::User));
+            assert!(has_code);
+        }
+        other => panic!("expected SearchConversations, got {other:?}"),
+    }
+
+    // A hit from another conversation (not in active_tree) whose 18-token snippet
+    // has no backticks must still pass Has Code filtering when `hit.has_code` is true.
+    let distant_code_hit = SearchHit {
+        conversation_id: ConversationId::new(),
+        conversation_title: "Other Chat".into(),
+        message_id: MessageId::new(),
+        snippet: "tokio runtime explanation with prose only…".into(),
+        role: Role::User,
+        created_at: Utc::now(),
+        has_code: true,
+    };
+    let plain_hit = SearchHit {
+        has_code: false,
+        message_id: MessageId::new(),
+        ..distant_code_hit.clone()
+    };
+    state.active_tree = None;
+    state.search_hits = vec![distant_code_hit.clone(), plain_hit];
+
+    assert_eq!(state.filtered_search_hits(), vec![distant_code_hit]);
 }

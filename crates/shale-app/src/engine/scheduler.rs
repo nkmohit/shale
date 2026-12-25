@@ -173,6 +173,8 @@ pub(super) struct SearchRequest {
     pub(super) engine_seq: u64,
     pub(super) query: String,
     limit: usize,
+    role: Option<shale_core::Role>,
+    has_code: bool,
 }
 
 #[derive(Default)]
@@ -358,9 +360,12 @@ pub(super) async fn run_search_worker(state: Arc<EngineState>) {
             let store = Arc::clone(&state.store);
             let q = req.query.clone();
             let limit = req.limit;
+            let role = req.role;
+            let has_code = req.has_code;
             let res = tokio::task::spawn_blocking(move || {
                 let reindex_progress = store.search_reindex_progress()?;
-                let (hits, elapsed_ms) = store.search_messages(&q, limit)?;
+                let (hits, elapsed_ms) =
+                    store.search_messages_filtered(&q, limit, role, has_code)?;
                 Ok::<_, shale_store::StoreError>((reindex_progress, hits, elapsed_ms))
             })
             .await;
@@ -553,6 +558,8 @@ impl EngineState {
         request_seq: u64,
         query: String,
         limit: usize,
+        role: Option<shale_core::Role>,
+        has_code: bool,
     ) {
         let mut should_notify = false;
         if let Ok(mut queue) = self.search.state.lock() {
@@ -578,6 +585,8 @@ impl EngineState {
                 engine_seq,
                 query,
                 limit,
+                role,
+                has_code,
             });
             if was_empty {
                 queue.ready_windows.push_back(window_id);

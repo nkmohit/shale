@@ -187,6 +187,8 @@ impl ShaleUiState {
             request_seq,
             query,
             limit,
+            role: self.global_search_role_filter,
+            has_code: self.global_search_has_code_only,
         }
     }
 
@@ -277,10 +279,10 @@ impl ShaleUiState {
     }
 }
 
-/// Returns `true` if a [`SearchHit`] contains code markers in its snippet or backing message.
+/// Returns `true` if a [`SearchHit`] contains code markers in its backing message or snippet.
 #[must_use]
 pub fn search_hit_has_code(hit: &SearchHit, active_tree: Option<&ConversationTree>) -> bool {
-    if hit.snippet.contains("```") || hit.snippet.contains('`') {
+    if hit.has_code || hit.snippet.contains("```") || hit.snippet.contains('`') {
         return true;
     }
     if let Some(tree) = active_tree

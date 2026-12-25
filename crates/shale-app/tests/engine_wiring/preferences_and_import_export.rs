@@ -296,6 +296,8 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
             request_seq: 1,
             query: "HyperionRingBuffer".into(),
             limit: 10,
+            role: None,
+            has_code: false,
         })
         .unwrap();
     let hits = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {

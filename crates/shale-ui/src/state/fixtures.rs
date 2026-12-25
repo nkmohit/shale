@@ -672,6 +672,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             snippet: "Use `MessageScroller` backed by GPUI's `ListState` (`FollowMode::Tail`) for 10,000-message \u{E000}virtualized\u{E001} scrolling at 120 FPS...".into(),
             role: Role::Assistant,
             created_at: now - Duration::minutes(38),
+            has_code: true,
         },
         SearchHit {
             conversation_id: active_conv_id,
@@ -680,6 +681,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             snippet: "How should we structure variable-height \u{E000}virtualized\u{E001} message rendering in GPUI without layout jitter during streaming?".into(),
             role: Role::User,
             created_at: now - Duration::minutes(41),
+            has_code: false,
         },
         SearchHit {
             conversation_id: conversations[1].id,
@@ -688,6 +690,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             snippet: "```sql\nSELECT message_id, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH '\u{E000}virtualized\u{E001}' LIMIT 50;\n```".into(),
             role: Role::Assistant,
             created_at: now - Duration::minutes(35),
+            has_code: true,
         },
         SearchHit {
             conversation_id: conversations[2].id,
@@ -696,6 +699,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             snippet: "Can we proportionally sync scroll offsets across all four \u{E000}virtualized\u{E001} Arena columns without feedback loops?".into(),
             role: Role::User,
             created_at: now - Duration::hours(2),
+            has_code: false,
         },
     ];
 

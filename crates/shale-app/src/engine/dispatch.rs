@@ -461,8 +461,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             request_seq,
             query,
             limit,
+            role,
+            has_code,
         } => {
-            state.enqueue_search(window_id, request_seq, query, limit);
+            state.enqueue_search(window_id, request_seq, query, limit, role, has_code);
         }
         command @ (AppCommand::SaveComposerDraft { .. }
         | AppCommand::LoadComposerDraft { .. }
