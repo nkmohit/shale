@@ -34,6 +34,13 @@ pub const MIN_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 30;
 /// Largest accepted [`AppPreferences::response_header_timeout_secs`].
 pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 3600;
 
+/// Default maximum number of consecutive tool-calling rounds per turn.
+pub const DEFAULT_MAX_TOOL_ROUNDS: u32 = 10;
+/// Smallest accepted [`AppPreferences::max_tool_rounds`].
+pub const MIN_MAX_TOOL_ROUNDS: u32 = 1;
+/// Largest accepted [`AppPreferences::max_tool_rounds`].
+pub const MAX_MAX_TOOL_ROUNDS: u32 = 100;
+
 /// Smart auto-titling strategy for new conversations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -254,6 +261,8 @@ pub struct AppPreferences {
     /// Seconds a chat request may wait for response headers before it fails.
     /// Separate from the idle timeout, which only starts once headers arrive.
     pub response_header_timeout_secs: u32,
+    /// Maximum number of consecutive tool-calling rounds per turn (`1..=100`).
+    pub max_tool_rounds: u32,
     /// Context size and residency choices for each Ollama provider card.
     pub ollama: BTreeMap<ProviderId, OllamaSettings>,
     #[serde(default)]
@@ -333,6 +342,7 @@ impl Default for AppPreferences {
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
             response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             ollama: BTreeMap::new(),
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             web_search: WebSearchConfig::default(),
@@ -671,6 +681,9 @@ impl AppPreferences {
             MIN_RESPONSE_HEADER_TIMEOUT_SECS,
             MAX_RESPONSE_HEADER_TIMEOUT_SECS,
         );
+        self.max_tool_rounds = self
+            .max_tool_rounds
+            .clamp(MIN_MAX_TOOL_ROUNDS, MAX_MAX_TOOL_ROUNDS);
         self.knowledge_embeddings.sanitize();
         self.voice.sanitize();
         self.web_search.sanitize();

@@ -1047,6 +1047,121 @@ fn truncated_reply_shows_notice_and_continue_only_while_it_is_the_last_message(
 }
 
 #[gpui_kit::test]
+fn tool_round_progress_and_round_limit_continue_button(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    state.max_tool_rounds = 4;
+    let conv = Conversation::new("Tool loop");
+    let conv_id = conv.id;
+    let user_msg = Message::user(conv_id, None, "Read every file in the directory.");
+    let asst_msg = Message::assistant(
+        conv_id,
+        Some(user_msg.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        "Reading files…",
+        MessageStatus::Streaming,
+    );
+    let asst_id = asst_msg.id;
+    state.active_tree =
+        Some(ConversationTree::from_messages(conv, vec![user_msg, asst_msg]).expect("valid tree"));
+
+    let (handle, view, cmds) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let apply = |event: CoreEvent, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+            window.render_frame(cx);
+        };
+
+        apply(
+            CoreEvent::ToolRoundProgress {
+                conversation_id: conv_id,
+                message_id: asst_id,
+                round: 2,
+                max_rounds: 4,
+            },
+            window,
+            cx,
+        );
+        let badge = window
+            .try_find("tool-round-badge-1")
+            .expect("streaming tool round badge must render");
+        assert_eq!(badge.label(), Some("Tool round 2/4"));
+
+        apply(
+            CoreEvent::StreamFinished {
+                conversation_id: conv_id,
+                message_id: asst_id,
+                usage: None,
+                latency: None,
+                pricing: None,
+                status: MessageStatus::EndedEarly(StopReason::ToolRoundLimit {
+                    limit: 4,
+                    skipped_calls: 2,
+                }),
+            },
+            window,
+            cx,
+        );
+        assert!(window.try_find("tool-round-badge-1").is_none());
+        let notice = window
+            .try_find("msg-ended-early-1")
+            .expect("round limit notice must render");
+        assert_eq!(
+            notice.label(),
+            Some("Stopped: tool round limit reached (4); 2 tool calls were not executed")
+        );
+        let continue_btn = window
+            .try_find("msg-continue-1")
+            .expect("Continue button must render on ToolRoundLimit");
+        assert_eq!(continue_btn.label(), Some("Continue (4 more rounds)"));
+
+        // Singular grammar when the configured batch size is 1.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded {
+                    preferences: shale_core::AppPreferences {
+                        max_tool_rounds: 1,
+                        ..shale_core::AppPreferences::default()
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("msg-continue-1").label(),
+            Some("Continue (1 more round)")
+        );
+
+        cmds.lock().unwrap().clear();
+        window.click("msg-continue-1", cx);
+        assert!(matches!(
+            cmds.lock().unwrap().as_slice(),
+            [AppCommand::ContinueReply { assistant_message_id, .. }]
+                if *assistant_message_id == asst_id
+        ));
+
+        // Empty StreamDelta puts the row back into streaming state without losing text.
+        apply(
+            CoreEvent::StreamDelta {
+                conversation_id: conv_id,
+                message_id: asst_id,
+                text_delta: String::new(),
+                reasoning_delta: None,
+            },
+            window,
+            cx,
+        );
+        assert!(view.read(cx).state().is_streaming());
+        assert!(window.try_find("msg-ended-early-1").is_none());
+        assert!(window.try_find("msg-continue-1").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn active_path_cache_branch_navigation_and_invalidation(cx: &mut TestAppContext) {
     let state = demo_showcase_state();
     let (handle, view, cmds) = mount_window(cx, state);

@@ -14,6 +14,10 @@ fn every_message_status_variant_round_trips_through_json() {
         MessageStatus::Cancelled,
         MessageStatus::EndedEarly(StopReason::OutputLimit),
         MessageStatus::EndedEarly(StopReason::ContextWindow),
+        MessageStatus::EndedEarly(StopReason::ToolRoundLimit {
+            limit: 10,
+            skipped_calls: 2,
+        }),
         MessageStatus::EndedEarly(StopReason::ContentFilter {
             provider_reason: "SAFETY".into(),
         }),
@@ -40,6 +44,40 @@ fn every_message_status_variant_round_trips_through_json() {
     assert_eq!(
         serde_json::to_value(MessageStatus::EndedEarly(StopReason::OutputLimit)).unwrap(),
         serde_json::json!({"status": "ended_early", "message": {"reason": "output_limit"}})
+    );
+    assert_eq!(
+        serde_json::to_value(MessageStatus::EndedEarly(StopReason::ToolRoundLimit {
+            limit: 4,
+            skipped_calls: 1,
+        }))
+        .unwrap(),
+        serde_json::json!({
+            "status": "ended_early",
+            "message": {"reason": "tool_round_limit", "limit": 4, "skipped_calls": 1}
+        })
+    );
+    assert!(
+        MessageStatus::EndedEarly(StopReason::ToolRoundLimit {
+            limit: 4,
+            skipped_calls: 1,
+        })
+        .can_continue()
+    );
+    assert_eq!(
+        StopReason::ToolRoundLimit {
+            limit: 4,
+            skipped_calls: 1,
+        }
+        .notice(),
+        "Stopped: tool round limit reached (4); 1 tool call was not executed"
+    );
+    assert_eq!(
+        StopReason::ToolRoundLimit {
+            limit: 4,
+            skipped_calls: 3,
+        }
+        .notice(),
+        "Stopped: tool round limit reached (4); 3 tool calls were not executed"
     );
     assert_eq!(
         serde_json::to_value(MessageStatus::EndedEarly(StopReason::ContentFilter {

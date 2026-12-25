@@ -125,6 +125,8 @@ async fn fork_and_reimport_do_not_inflate_engine_cost_summary() {
 async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
     let requests = Arc::new(AtomicUsize::new(0));
     let requests_srv = Arc::clone(&requests);
+    let captured_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured_srv = Arc::clone(&captured_bodies);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind max-tool-rounds mock");
@@ -137,6 +139,7 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
                 break;
             };
             let requests = Arc::clone(&requests_srv);
+            let captured = Arc::clone(&captured_srv);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 2048];
@@ -174,6 +177,7 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
                 let body = header_end.map_or(&[][..], |end| &buf[end..]);
                 let req_json: serde_json::Value =
                     serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                captured.lock().await.push(req_json.clone());
                 let wire_name = req_json
                     .get("tools")
                     .and_then(|t| t.as_array())
@@ -187,73 +191,123 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
                     })
                     .unwrap_or_else(|| "write_file".to_owned());
 
-                let sse = if req_num == 0 {
-                    let chunk1 = serde_json::json!({
-                        "id": "chatcmpl-round-0",
-                        "object": "chat.completion.chunk",
-                        "choices": [{
-                            "index": 0,
-                            "delta": {
-                                "content": "Writing step 1...",
-                                "tool_calls": [{
-                                    "index": 0,
-                                    "id": "call_round_0",
-                                    "type": "function",
-                                    "function": {
-                                        "name": wire_name,
-                                        "arguments": serde_json::json!({"path": "step1.txt", "content": "one"}).to_string()
-                                    }
-                                }]
-                            },
-                            "finish_reason": serde_json::Value::Null
-                        }]
-                    });
-                    let chunk2 = serde_json::json!({
-                        "id": "chatcmpl-round-0",
-                        "object": "chat.completion.chunk",
-                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
-                        "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
-                    });
-                    format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
-                } else {
-                    let chunk1 = serde_json::json!({
-                        "id": "chatcmpl-round-1",
-                        "object": "chat.completion.chunk",
-                        "choices": [{
-                            "index": 0,
-                            "delta": {
-                                "content": "Now let me write step 2...",
-                                "tool_calls": [
-                                    {
+                let sse = match req_num {
+                    0 => {
+                        let chunk1 = serde_json::json!({
+                            "id": "chatcmpl-round-0",
+                            "object": "chat.completion.chunk",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "content": "Writing step 1...",
+                                    "tool_calls": [{
                                         "index": 0,
-                                        "id": "call_round_1_a",
+                                        "id": "call_round_0",
+                                        "type": "function",
+                                        "function": {
+                                            "name": wire_name,
+                                            "arguments": serde_json::json!({"path": "step1.txt", "content": "one"}).to_string()
+                                        }
+                                    }]
+                                },
+                                "finish_reason": serde_json::Value::Null
+                            }]
+                        });
+                        let chunk2 = serde_json::json!({
+                            "id": "chatcmpl-round-0",
+                            "object": "chat.completion.chunk",
+                            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                        });
+                        format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+                    }
+                    1 => {
+                        let chunk1 = serde_json::json!({
+                            "id": "chatcmpl-round-1",
+                            "object": "chat.completion.chunk",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "content": "Now let me write step 2...",
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_round_1_a",
+                                            "type": "function",
+                                            "function": {
+                                                "name": wire_name,
+                                                "arguments": serde_json::json!({"path": "step2a.txt", "content": "two-a"}).to_string()
+                                            }
+                                        },
+                                        {
+                                            "index": 1,
+                                            "id": "call_round_1_b",
+                                            "type": "function",
+                                            "function": {
+                                                "name": wire_name,
+                                                "arguments": serde_json::json!({"path": "step2b.txt", "content": "two-b"}).to_string()
+                                            }
+                                        }
+                                    ]
+                                },
+                                "finish_reason": serde_json::Value::Null
+                            }]
+                        });
+                        let chunk2 = serde_json::json!({
+                            "id": "chatcmpl-round-1",
+                            "object": "chat.completion.chunk",
+                            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 7 }
+                        });
+                        format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+                    }
+                    2 => {
+                        let chunk1 = serde_json::json!({
+                            "id": "chatcmpl-round-2",
+                            "object": "chat.completion.chunk",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "content": "Resuming step 2a...",
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_round_2",
                                         "type": "function",
                                         "function": {
                                             "name": wire_name,
                                             "arguments": serde_json::json!({"path": "step2a.txt", "content": "two-a"}).to_string()
                                         }
-                                    },
-                                    {
-                                        "index": 1,
-                                        "id": "call_round_1_b",
-                                        "type": "function",
-                                        "function": {
-                                            "name": wire_name,
-                                            "arguments": serde_json::json!({"path": "step2b.txt", "content": "two-b"}).to_string()
-                                        }
-                                    }
-                                ]
-                            },
-                            "finish_reason": serde_json::Value::Null
-                        }]
-                    });
-                    let chunk2 = serde_json::json!({
-                        "id": "chatcmpl-round-1",
-                        "object": "chat.completion.chunk",
-                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
-                        "usage": { "prompt_tokens": 20, "completion_tokens": 7 }
-                    });
-                    format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+                                    }]
+                                },
+                                "finish_reason": serde_json::Value::Null
+                            }]
+                        });
+                        let chunk2 = serde_json::json!({
+                            "id": "chatcmpl-round-2",
+                            "object": "chat.completion.chunk",
+                            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                            "usage": { "prompt_tokens": 30, "completion_tokens": 8 }
+                        });
+                        format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+                    }
+                    _ => {
+                        let chunk1 = serde_json::json!({
+                            "id": "chatcmpl-round-3",
+                            "object": "chat.completion.chunk",
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "Finished after continue." },
+                                "finish_reason": serde_json::Value::Null
+                            }]
+                        });
+                        let chunk2 = serde_json::json!({
+                            "id": "chatcmpl-round-3",
+                            "object": "chat.completion.chunk",
+                            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                            "usage": { "prompt_tokens": 40, "completion_tokens": 10 }
+                        });
+                        format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+                    }
                 };
 
                 let response = format!(
@@ -317,8 +371,18 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
         .unwrap();
 
     // Round 0 requests approval for call_round_0; approve it so the loop advances to round 1.
+    let mut emitted_rounds = Vec::new();
     let (round0_msg_id, round0_call_id) =
         recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ToolRoundProgress {
+                conversation_id,
+                round,
+                max_rounds,
+                ..
+            } if conversation_id == conv_id => {
+                emitted_rounds.push((round, max_rounds));
+                None
+            }
             CoreEvent::ToolApprovalRequested {
                 conversation_id,
                 message_id,
@@ -344,16 +408,16 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
         })
         .unwrap();
 
-    // Round 1 hits max_tool_rounds (2) with 2 pending calls: must emit StreamError + Warning
-    // notification, never ToolApprovalRequested for round 1 and never StreamFinished.
+    // Round 1 hits max_tool_rounds (2) with 2 pending calls: must emit ToolRoundProgress,
+    // Denied records, StreamFinished(EndedEarly(ToolRoundLimit)), and Warning notification.
     let mut emitted_denied_ids = Vec::new();
-    let mut stream_error_msg_id = None;
+    let mut finished_msg_id = None;
     let mut warning_seen = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while stream_error_msg_id.is_none() || !warning_seen {
+    while finished_msg_id.is_none() || !warning_seen {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
-            .expect("timed out waiting for StreamError and Warning notification");
+            .expect("timed out waiting for StreamFinished and Warning notification");
         let ev = tokio::time::timeout(remaining, rx.recv())
             .await
             .expect("timed out receiving event")
@@ -365,8 +429,16 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
                     tool_call.provider_call_id
                 );
             }
-            CoreEvent::StreamFinished { .. } => {
-                panic!("turn capped by max_tool_rounds must not emit StreamFinished/Complete");
+            CoreEvent::StreamError { error, .. } => {
+                panic!("turn paused by max_tool_rounds must not emit StreamError: {error}");
+            }
+            CoreEvent::ToolRoundProgress {
+                conversation_id,
+                message_id,
+                round,
+                max_rounds,
+            } if conversation_id == conv_id && message_id == round0_msg_id => {
+                emitted_rounds.push((round, max_rounds));
             }
             CoreEvent::ToolCallUpdated {
                 conversation_id,
@@ -382,21 +454,20 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
                     emitted_denied_ids.push(pid);
                 }
             }
-            CoreEvent::StreamError {
+            CoreEvent::StreamFinished {
                 conversation_id,
                 message_id,
-                error,
+                status,
                 ..
             } if conversation_id == conv_id => {
-                assert!(
-                    error.contains("max tool rounds (2) reached"),
-                    "StreamError should mention max tool rounds, got: {error}"
+                assert_eq!(
+                    status,
+                    MessageStatus::EndedEarly(shale_core::StopReason::ToolRoundLimit {
+                        limit: 2,
+                        skipped_calls: 2,
+                    })
                 );
-                assert!(
-                    error.contains("2 tool calls were not executed"),
-                    "StreamError should report skipped call count, got: {error}"
-                );
-                stream_error_msg_id = Some(message_id);
+                finished_msg_id = Some(message_id);
             }
             CoreEvent::Notification {
                 level: NotificationLevel::Warning,
@@ -406,6 +477,10 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
                 assert!(
                     message.contains("max tool rounds (2) reached"),
                     "Warning notification should mention max tool rounds, got: {message}"
+                );
+                assert!(
+                    message.contains("Continue"),
+                    "Warning notification should direct user to Continue, got: {message}"
                 );
                 warning_seen = true;
             }
@@ -418,7 +493,8 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
         }
     }
 
-    let message_id = stream_error_msg_id.expect("StreamError message_id");
+    let message_id = finished_msg_id.expect("StreamFinished message_id");
+    assert_eq!(emitted_rounds, vec![(1, 2), (2, 2)]);
     assert_eq!(
         emitted_denied_ids,
         vec!["call_round_1_a".to_owned(), "call_round_1_b".to_owned()],
@@ -440,15 +516,14 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
     );
 
     let persisted = store.get_message(message_id).unwrap();
-    match &persisted.status {
-        MessageStatus::Error(err) => {
-            assert!(
-                err.contains("max tool rounds (2) reached"),
-                "persisted status should explain max tool rounds, got: {err}"
-            );
-        }
-        other => panic!("expected persisted MessageStatus::Error, got {other:?}"),
-    }
+    assert_eq!(
+        persisted.status,
+        MessageStatus::EndedEarly(shale_core::StopReason::ToolRoundLimit {
+            limit: 2,
+            skipped_calls: 2,
+        })
+    );
+    assert!(persisted.status.can_continue());
     let usage = persisted.usage.expect("combined usage preserved");
     assert_eq!(usage.input_tokens, 30);
     assert_eq!(usage.output_tokens, 12);
@@ -495,6 +570,351 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
         assert!(out.is_error);
         assert_eq!(out.content, "max tool rounds (2) reached");
     }
+
+    // Now click Continue: grants 2 fresh rounds on the same message without replaying step1.txt.
+    handle
+        .send(AppCommand::ContinueReply {
+            conversation_id: conv_id,
+            assistant_message_id: message_id,
+            provider_id: None,
+            params: ModelParams::default(),
+            use_knowledge: false,
+            preset_id: shale_core::ActivePreset::None,
+        })
+        .unwrap();
+
+    let (continued_msg_id, round2_call_id) =
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ToolApprovalRequested {
+                conversation_id,
+                message_id,
+                tool_call,
+            } if conversation_id == conv_id => {
+                assert_eq!(tool_call.provider_call_id.as_deref(), Some("call_round_2"));
+                Some((message_id, tool_call.id))
+            }
+            CoreEvent::StreamError { error, .. } => {
+                panic!("unexpected StreamError on ContinueReply: {error}")
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(continued_msg_id, message_id);
+
+    handle
+        .send(AppCommand::ApproveToolCall {
+            conversation_id: conv_id,
+            message_id,
+            tool_call_id: round2_call_id,
+            always_allow: false,
+            shown_definition: None,
+        })
+        .unwrap();
+
+    let mut continued_rounds = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("timed out waiting for continued StreamFinished");
+        let ev = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out receiving event")
+            .expect("event channel closed");
+        match ev {
+            CoreEvent::ToolRoundProgress {
+                conversation_id,
+                message_id: mid,
+                round,
+                max_rounds,
+            } if conversation_id == conv_id && mid == message_id => {
+                continued_rounds.push((round, max_rounds));
+            }
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id: mid,
+                status,
+                ..
+            } if conversation_id == conv_id && mid == message_id => {
+                assert_eq!(status, MessageStatus::Complete);
+                break;
+            }
+            CoreEvent::StreamError { error, .. } => {
+                panic!("unexpected StreamError finishing continued turn: {error}")
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        continued_rounds.contains(&(2, 2)),
+        "expected fresh round progress (2, 2) after Continue, got {continued_rounds:?}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    let captured = captured_bodies.lock().await;
+    let resume_req = serde_json::to_string(&captured[2]).unwrap();
+    assert!(
+        resume_req.contains("call_round_0")
+            && resume_req.contains("call_round_1_a")
+            && resume_req.contains("max tool rounds (2) reached")
+            && resume_req.contains("2 additional tool rounds"),
+        "continued request must preserve prior results, denied records, and budget note: {resume_req}"
+    );
+
+    let logged_after = std::fs::read_to_string(&call_log).expect("tool call log after continue");
+    assert_eq!(logged_after.matches("step1.txt").count(), 1);
+    assert_eq!(logged_after.matches("step2a.txt").count(), 1);
+    assert_eq!(logged_after.matches("step2b.txt").count(), 0);
+
+    let completed = store.get_message(message_id).unwrap();
+    assert_eq!(completed.status, MessageStatus::Complete);
+    assert!(completed.content.contains("Finished after continue."));
+    assert_eq!(completed.tool_calls.len(), 4);
+    assert_eq!(
+        completed.tool_calls[3].provider_call_id.as_deref(),
+        Some("call_round_2")
+    );
+    assert_eq!(completed.tool_calls[3].round_index, Some(2));
+    assert_eq!(
+        completed.tool_calls[3].approval,
+        shale_core::ToolApprovalState::Approved
+    );
+    let final_usage = completed.usage.expect("combined usage after continue");
+    assert_eq!(final_usage.input_tokens, 100);
+    assert_eq!(final_usage.output_tokens, 30);
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn max_tool_rounds_preference_persists_and_controls_turn_limit() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_srv = Arc::clone(&requests);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind pref-rounds mock");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}/v1");
+    let mock_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = Arc::clone(&requests_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                let req_num = requests.fetch_add(1, Ordering::SeqCst);
+                let body = header_end.map_or(&[][..], |end| &buf[end..]);
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                let wire_name = req_json
+                    .get("tools")
+                    .and_then(|t| t.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find_map(|item| {
+                            item.get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(|n| n.as_str())
+                                .map(str::to_owned)
+                        })
+                    })
+                    .unwrap_or_else(|| "write_file".to_owned());
+
+                let chunk1 = serde_json::json!({
+                    "id": format!("chatcmpl-pref-{req_num}"),
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": format!("call_pref_{req_num}"),
+                                "type": "function",
+                                "function": {
+                                    "name": wire_name,
+                                    "arguments": serde_json::json!({"path": format!("p{req_num}.txt"), "content": "x"}).to_string()
+                                }
+                            }]
+                        },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                });
+                let chunk2 = serde_json::json!({
+                    "id": format!("chatcmpl-pref-{req_num}"),
+                    "object": "chat.completion.chunk",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 5 }
+                });
+                let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let call_log = tmp.path().join("pref-tools.log");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: logging_stdio_mcp_config("mock-fs", &call_log),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Set max_tool_rounds = 3 via preferences (clamping verified separately in shale-core).
+    let prefs = shale_core::AppPreferences {
+        max_tool_rounds: 3,
+        ..shale_core::AppPreferences::default()
+    };
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: prefs,
+            base: None,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } if preferences.max_tool_rounds == 3 => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let conv_id = shale_core::ConversationId::new();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Loop until capped.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+            preset_id: shale_core::ActivePreset::None,
+        })
+        .unwrap();
+
+    let mut seen_rounds = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("timed out waiting for preference-capped turn");
+        let ev = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out receiving event")
+            .expect("event channel closed");
+        match ev {
+            CoreEvent::ToolApprovalRequested {
+                conversation_id,
+                message_id,
+                tool_call,
+            } if conversation_id == conv_id => {
+                handle
+                    .send(AppCommand::ApproveToolCall {
+                        conversation_id,
+                        message_id,
+                        tool_call_id: tool_call.id,
+                        always_allow: false,
+                        shown_definition: None,
+                    })
+                    .unwrap();
+            }
+            CoreEvent::ToolRoundProgress {
+                conversation_id,
+                round,
+                max_rounds,
+                ..
+            } if conversation_id == conv_id => {
+                seen_rounds.push((round, max_rounds));
+            }
+            CoreEvent::StreamFinished {
+                conversation_id,
+                status,
+                ..
+            } if conversation_id == conv_id => {
+                assert_eq!(
+                    status,
+                    MessageStatus::EndedEarly(shale_core::StopReason::ToolRoundLimit {
+                        limit: 3,
+                        skipped_calls: 1,
+                    })
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(seen_rounds, vec![(1, 3), (2, 3), (3, 3)]);
+    let stored = store
+        .get_setting("ui.preferences.v1")
+        .unwrap()
+        .expect("saved preferences");
+    let decoded = shale_core::AppPreferences::decode_stored(&stored);
+    assert_eq!(decoded.preferences.max_tool_rounds, 3);
 
     handle.shutdown();
     mock_task.abort();

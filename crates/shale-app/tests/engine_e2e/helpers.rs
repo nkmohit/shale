@@ -520,8 +520,9 @@ for raw in sys.stdin:
             }
         }
     elif method == "tools/call":
-        with open(log_path, "w", encoding="utf-8") as fh:
+        with open(log_path, "a", encoding="utf-8") as fh:
             json.dump(msg.get("params", {}), fh)
+            fh.write("\n")
         resp = {
             "jsonrpc": "2.0",
             "id": msg_id,

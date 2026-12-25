@@ -746,6 +746,34 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
             Some(AppCommand::SavePreferences { preferences, .. })
                 if preferences.response_header_timeout_secs == 600
         ));
+        scroll_to_update_button(window, cx);
+        window.click("general-max-tool-rounds-25", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SavePreferences { preferences, .. })
+                if preferences.max_tool_rounds == 25
+        ));
+        window.click("general-max-tool-rounds-inc", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SavePreferences { preferences, .. })
+                if preferences.max_tool_rounds == 26
+        ));
+        window.click("general-max-tool-rounds-dec", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SavePreferences { preferences, .. })
+                if preferences.max_tool_rounds == 25
+        ));
+        window.click("general-max-tool-rounds-100", cx);
+        assert_eq!(
+            window.find("general-max-tool-rounds-inc").disabled(),
+            Some(true)
+        );
+        assert_ne!(
+            window.find("general-max-tool-rounds-dec").disabled(),
+            Some(true)
+        );
         window.click("settings-nav-Usage & Cost", cx);
         let budget_input = view.read(cx).monthly_budget_input().clone();
         budget_input.update(cx, |s, cx| s.set_value("75.00", window, cx));
@@ -772,6 +800,7 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
             compact_density: true,
             monthly_budget_usd: 120.0,
             response_header_timeout_secs: 1800,
+            max_tool_rounds: 1,
             knowledge_rag_enabled: false,
             ..Default::default()
         };
@@ -790,6 +819,17 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
         assert_eq!(view.read(cx).state().active_theme_name, "Tokyo Night");
         assert!(view.read(cx).state().compact_density);
         assert_eq!(view.read(cx).state().response_header_timeout_secs, 1800);
+        assert_eq!(view.read(cx).state().max_tool_rounds, 1);
+        window.click("settings-nav-General", cx);
+        scroll_to_update_button(window, cx);
+        assert_eq!(
+            window.find("general-max-tool-rounds-dec").disabled(),
+            Some(true)
+        );
+        assert_ne!(
+            window.find("general-max-tool-rounds-inc").disabled(),
+            Some(true)
+        );
         assert!(!view.read(cx).state().knowledge_rag_enabled);
         assert_eq!(view.read(cx).state().send_mode, shale_core::SendMode::EnterSends);
         assert!((view.read(cx).state().monthly_budget_usd - 120.0).abs() < 1e-6);

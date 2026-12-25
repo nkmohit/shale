@@ -72,6 +72,14 @@ pub enum StopReason {
     /// The conversation filled the model's context window. A continuation would be
     /// longer still, so it cannot help.
     ContextWindow,
+    /// The tool-calling loop hit the configured round cap before finishing.
+    ToolRoundLimit {
+        /// Round budget in effect when the turn paused.
+        limit: u32,
+        /// Number of requested tool calls on the final round that were not executed.
+        #[serde(default)]
+        skipped_calls: u32,
+    },
     /// A safety filter blocked the reply, or the model refused to go on.
     ContentFilter {
         /// The provider's own wording, such as `SAFETY` or `refusal`.
@@ -91,6 +99,20 @@ impl StopReason {
         match self {
             Self::OutputLimit => "Stopped: output limit reached".into(),
             Self::ContextWindow => "Stopped: the model's context window is full".into(),
+            Self::ToolRoundLimit {
+                limit,
+                skipped_calls,
+            } => match *skipped_calls {
+                0 => format!("Stopped: tool round limit reached ({limit})").into(),
+                1 => format!(
+                    "Stopped: tool round limit reached ({limit}); 1 tool call was not executed"
+                )
+                .into(),
+                count => format!(
+                    "Stopped: tool round limit reached ({limit}); {count} tool calls were not executed"
+                )
+                .into(),
+            },
             Self::ContentFilter { provider_reason } => {
                 format!("Stopped by the provider's safety filter ({provider_reason})").into()
             }
@@ -104,7 +126,7 @@ impl StopReason {
     #[must_use]
     pub const fn can_continue(&self) -> bool {
         match self {
-            Self::OutputLimit => true,
+            Self::OutputLimit | Self::ToolRoundLimit { .. } => true,
             Self::ContextWindow | Self::ContentFilter { .. } | Self::Other { .. } => false,
         }
     }
@@ -386,8 +408,14 @@ impl Message {
             .map(|call| call.round_index.unwrap_or(0))
             .max();
         let answered = matches!(
-            self.status,
-            MessageStatus::Complete | MessageStatus::EndedEarly(_)
+            &self.status,
+            MessageStatus::Complete
+                | MessageStatus::EndedEarly(
+                    StopReason::OutputLimit
+                        | StopReason::ContextWindow
+                        | StopReason::ContentFilter { .. }
+                        | StopReason::Other { .. }
+                )
         );
         let requests = turn_request_count(last_tool_round, answered);
         reply_cost_usd(self.pricing, provider, model_id, usage, requests, priced_at)

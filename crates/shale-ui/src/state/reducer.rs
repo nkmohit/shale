@@ -349,6 +349,8 @@ impl ShaleUiState {
                     .remove(&conversation_id);
                 self.deleting_messages
                     .retain(|(id, _)| *id != conversation_id);
+                self.tool_round_progress
+                    .retain(|(id, _), _| *id != conversation_id);
                 self.forget_conversation_activity(conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 if self
@@ -453,6 +455,7 @@ impl ShaleUiState {
                         self.remove_message_citation(id);
                         self.expanded_reasoning.remove(&id);
                         self.unsaved_reply_ids.remove(&id);
+                        self.tool_round_progress.remove(&(conversation_id, id));
                     }
                     self.message_citation_order
                         .retain(|id| !removed.contains(id));
@@ -636,6 +639,20 @@ impl ShaleUiState {
                     effect.remeasure_row = row_ix;
                 }
             }
+            CoreEvent::ToolRoundProgress {
+                conversation_id,
+                message_id,
+                round,
+                max_rounds,
+            } => {
+                self.tool_round_progress
+                    .insert((conversation_id, message_id), (round, max_rounds));
+                if self.active_conversation_id() == Some(conversation_id)
+                    && let Some(ix) = self.active_row_index(message_id)
+                {
+                    effect.remeasure_row = Some(ix);
+                }
+            }
             CoreEvent::StreamFinished {
                 conversation_id,
                 message_id,
@@ -645,6 +662,8 @@ impl ShaleUiState {
                 status,
             } => {
                 self.announced_reply_ids.remove(&message_id);
+                self.tool_round_progress
+                    .remove(&(conversation_id, message_id));
                 effect.activity = self.track_reply_ended(conversation_id, message_id, &status);
                 if self.active_conversation_id() == Some(conversation_id)
                     && let Some(lat) = latency
@@ -715,6 +734,8 @@ impl ShaleUiState {
                 usage,
             } => {
                 self.announced_reply_ids.remove(&message_id);
+                self.tool_round_progress
+                    .remove(&(conversation_id, message_id));
                 effect.activity = self.track_reply_ended(
                     conversation_id,
                     message_id,
@@ -1530,6 +1551,7 @@ impl ShaleUiState {
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
                 self.response_header_timeout_secs = preferences.response_header_timeout_secs;
+                self.max_tool_rounds = preferences.max_tool_rounds;
                 self.ollama = preferences.ollama.clone();
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 effect.sync_provider_prices = self.provider_prices != preferences.provider_prices;

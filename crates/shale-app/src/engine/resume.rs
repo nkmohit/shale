@@ -345,8 +345,21 @@ impl ResumePoint {
     }
 }
 
+/// Request-only user turn sent when continuing a turn paused at the tool-round cap.
+pub(super) fn tool_round_resume_instruction(max_rounds: usize) -> String {
+    format!(
+        "The previous tool-calling loop paused after reaching its round limit. You now have {max_rounds} additional tool {word}. Continue from where you left off. Do not repeat tool calls that already succeeded; tool calls stopped by the previous round limit were not executed.",
+        word = if max_rounds == 1 { "round" } else { "rounds" },
+    )
+}
+
 /// Appends the partial reply to the request history so the model can extend it.
-pub(super) fn push_resume_context(history: &mut Vec<Message>, partial: &Message, mid_text: bool) {
+pub(super) fn push_resume_context(
+    history: &mut Vec<Message>,
+    partial: &Message,
+    mid_text: bool,
+    tool_round_limit_budget: Option<usize>,
+) {
     if partial.content.trim().is_empty() && partial.tool_calls.is_empty() {
         // Stopped before any answer text: the original prompt is enough.
         return;
@@ -355,8 +368,14 @@ pub(super) fn push_resume_context(history: &mut Vec<Message>, partial: &Message,
     partial.status = MessageStatus::Complete;
     let (conversation_id, partial_id) = (partial.conversation_id, partial.id);
     history.push(partial);
-    // After tool results the model simply takes its next turn, as in a tool loop.
-    if mid_text {
+    if let Some(budget) = tool_round_limit_budget {
+        history.push(Message::user(
+            conversation_id,
+            Some(partial_id),
+            tool_round_resume_instruction(budget),
+        ));
+    } else if mid_text {
+        // After tool results the model simply takes its next turn, as in a tool loop.
         history.push(Message::user(
             conversation_id,
             Some(partial_id),
@@ -646,16 +665,34 @@ mod tests {
     #[test]
     fn instruction_is_sent_only_after_unfinished_text() {
         let mut history = Vec::new();
-        push_resume_context(&mut history, &reply(""), false);
+        push_resume_context(&mut history, &reply(""), false, None);
         assert!(history.is_empty());
 
-        push_resume_context(&mut history, &reply_with_tool_round("Look.", 5), false);
+        push_resume_context(
+            &mut history,
+            &reply_with_tool_round("Look.", 5),
+            false,
+            None,
+        );
         assert_eq!(history.len(), 1);
 
         history.clear();
-        push_resume_context(&mut history, &reply("Half"), true);
+        push_resume_context(&mut history, &reply("Half"), true, None);
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].content, RESUME_INSTRUCTION);
+
+        history.clear();
+        push_resume_context(
+            &mut history,
+            &reply_with_tool_round("Look.", 5),
+            false,
+            Some(3),
+        );
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].content, tool_round_resume_instruction(3));
+        assert!(history[1].content.contains("3 additional tool rounds"));
+
+        assert!(tool_round_resume_instruction(1).contains("1 additional tool round."));
     }
 
     #[test]

@@ -7,8 +7,9 @@ use serde_json::Value;
 use shale_core::{
     BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpToolSpec, Message, MessageStatus,
     ModelParams, NoticeScope, NotificationLevel, ProviderId, ProviderKind, RequestLimits, Role,
-    TextOrigin, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, clean_imported_messages,
-    clean_outside_text, hidden_images_note, move_text_to_reasoning, origins_that_suspend_grants,
+    StopReason, TextOrigin, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal,
+    clean_imported_messages, clean_outside_text, hidden_images_note, move_text_to_reasoning,
+    origins_that_suspend_grants,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -684,9 +685,19 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         }
 
+        let max_rounds = state.max_tool_rounds();
+        let resuming_tool_loop = matches!(
+            progress.resumed_status(),
+            Some(MessageStatus::EndedEarly(StopReason::ToolRoundLimit { .. }))
+        );
         // Added after knowledge retrieval, which searches for the user's own question.
         if is_resumed {
-            push_resume_context(&mut history, &assistant_msg, resume_point.mid_text);
+            push_resume_context(
+                &mut history,
+                &assistant_msg,
+                resume_point.mid_text,
+                resuming_tool_loop.then_some(max_rounds),
+            );
         }
         let mut are_tool_images_refused = false;
         let mut has_unsent_image_notice = false;
@@ -736,7 +747,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
-        let max_rounds = state.config.max_tool_rounds.max(1);
         let tool_scope = tokio::select! {
             biased;
             // The cancelled turn is finalized below, before any tool is offered.
@@ -763,6 +773,16 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 )
                 .await;
                 return;
+            }
+            let mut emitted_round_progress = false;
+            if (round > 0 || resuming_tool_loop) && !suppress_events.load(Ordering::SeqCst) {
+                state.emit(CoreEvent::ToolRoundProgress {
+                    conversation_id,
+                    message_id,
+                    round: u32::try_from(round + 1).unwrap_or(u32::MAX),
+                    max_rounds: u32::try_from(max_rounds).unwrap_or(u32::MAX),
+                });
+                emitted_round_progress = true;
             }
 
             let mut req_history = history.clone();
@@ -1070,6 +1090,15 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         arguments,
                         provider_state,
                     }) => {
+                        if !emitted_round_progress && !suppress_events.load(Ordering::SeqCst) {
+                            state.emit(CoreEvent::ToolRoundProgress {
+                                conversation_id,
+                                message_id,
+                                round: u32::try_from(round + 1).unwrap_or(u32::MAX),
+                                max_rounds: u32::try_from(max_rounds).unwrap_or(u32::MAX),
+                            });
+                            emitted_round_progress = true;
+                        }
                         progress.meter.record_tool_call();
                         if let Some(ref ps) = provider_state {
                             replay_state.insert(provider_call_id.clone(), ps.clone());
@@ -1380,7 +1409,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
             // Do not silently drop tool calls requested on the final allowed round
             // or mark the turn Complete: record each unexecuted call as Denied,
-            // surface a stream error, and emit a warning notification.
+            // pause with a continuable EndedEarly status, and emit a warning notification.
             if round + 1 >= max_rounds {
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id)
@@ -1422,37 +1451,70 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 }
 
                 let latency = progress.message_latency();
-
+                let status = MessageStatus::EndedEarly(StopReason::ToolRoundLimit {
+                    limit: u32::try_from(max_rounds).unwrap_or(u32::MAX),
+                    skipped_calls: u32::try_from(skipped_count).unwrap_or(u32::MAX),
+                });
+                let counted =
+                    RunUsage::of(&progress, &assistant_msg, total_usage, round as u64 + 1);
+                assistant_msg.status = status.clone();
+                progress.settle_usage(&mut assistant_msg, total_usage);
                 assistant_msg.latency = Some(latency);
 
-                let error_msg = format!(
-                    "Tool loop stopped: {reason}; {skipped_count} tool {} not executed.",
-                    if skipped_count == 1 {
-                        "call was"
-                    } else {
-                        "calls were"
-                    }
-                );
-                let emitted = persist_and_emit_stream_error(
+                if !save_finished_reply(
                     &state,
-                    &mut assistant_msg,
-                    error_msg.clone(),
-                    total_usage,
-                    &progress,
+                    &assistant_msg,
+                    &counted,
                     &suppress_events,
                     &persist_lock,
                 )
-                .await;
+                .await
+                {
+                    record_discarded_usage(
+                        &state,
+                        &assistant_msg,
+                        &progress,
+                        total_usage,
+                        round as u64 + 1,
+                    )
+                    .await;
+                    return;
+                }
+
+                let emitted = state.finalize_stream_and_emit(
+                    conversation_id,
+                    message_id,
+                    &suppress_events,
+                    &assistant_msg,
+                    CoreEvent::StreamFinished {
+                        conversation_id,
+                        message_id,
+                        usage: assistant_msg.usage,
+                        latency: Some(latency),
+                        pricing: assistant_msg.pricing,
+                        status,
+                    },
+                );
                 if emitted {
+                    let warning_msg = format!(
+                        "Tool loop stopped: {reason}; {skipped_count} tool {} not executed. Use Continue to grant more rounds.",
+                        if skipped_count == 1 {
+                            "call was"
+                        } else {
+                            "calls were"
+                        }
+                    );
                     state.notify(
                         NotificationLevel::Warning,
                         "Tool Round Limit Reached",
-                        error_msg,
+                        warning_msg,
                     );
+                    state.record_message_cost(&assistant_msg, counted).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)
                         .await;
                 }
+                state.retry_unsaved_reply(message_id);
                 return;
             }
 
