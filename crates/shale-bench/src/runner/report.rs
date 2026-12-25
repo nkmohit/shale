@@ -481,14 +481,17 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         md.push_str("| Gate | Bucket | Samples | p50 | p95 | Max | Status |\n");
         md.push_str("| --- | --- | ---: | ---: | ---: | ---: | :---: |\n");
         for bucket in &report.latency_buckets {
+            let p95 = match bucket.p95_limit_ms {
+                Some(_) => format!("{:.3} ms", bucket.stats.p95),
+                None => "—".to_owned(),
+            };
             let _ = writeln!(
                 md,
-                "| `{}` | {} | {} | {:.3} ms | {:.3} ms | {:.3} ms | {} |",
+                "| `{}` | {} | {} | {:.3} ms | {p95} | {:.3} ms | {} |",
                 bucket.gate_id,
                 bucket.name,
                 bucket.stats.count,
                 bucket.stats.p50,
-                bucket.stats.p95,
                 bucket.stats.max,
                 bucket.status_label()
             );

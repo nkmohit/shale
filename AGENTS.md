@@ -58,8 +58,8 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](crates/shale-bench
 
 | Metric | Target |
 | --- | --- |
-| Cold start to first frame | < 150 ms `p50` (hardware GPU; `< 2000 ms` CI Xvfb/Lavapipe ceiling) |
-| Idle memory footprint (empty window, full process tree) | < 50 MiB RSS `p50` (hardware GPU; `< 250 MiB` CI Xvfb/Lavapipe ceiling) |
+| Cold start to first frame | < 150 ms `p50` (hardware GPU; `< 500 ms` CI Xvfb/Lavapipe ceiling) |
+| Idle memory footprint (empty window, full process tree) | < 50 MiB RSS `p50` (hardware GPU; `< 220 MiB` CI Xvfb/Lavapipe ceiling) |
 | Idle CPU (background) | < 1.0% (~0% hardware; `p50 < 2.0%` & `p95 < 5.0%` CI) |
 | Chat timeline scroll (10,000 messages) | 120 FPS (`p50 < 8.3 ms`, `p95 < 12.0 ms` hardware; `p50 < 12.0 ms`, `p95 < 25.0 ms` release headless CI proxy) |
 | Token arrival to pixels (CI: stream delta apply + CPU paint proxy) | < 1 frame (`p95 < 8.3 ms` hardware; `p50 < 8.3 ms`, `p95 < 16.6 ms` release headless CI proxy, enforced for a new reply; 20 KB and 50 KB replies are reported only) |

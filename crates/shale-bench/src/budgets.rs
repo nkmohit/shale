@@ -113,6 +113,19 @@ pub const RELEASE_KEYSTROKE_TO_GLYPH_P50_MS: f64 = 10.0;
 /// Release CI proxy ceiling for headless GPUI keystroke-to-glyph `p95` latency (ms).
 pub const RELEASE_KEYSTROKE_TO_GLYPH_P95_MS: f64 = 16.6;
 
+/// Release CI proxy ceiling for cold start to first frame `p50` latency under Xvfb/Lavapipe (ms).
+///
+/// Fourteen GitHub-hosted Linux runs measured `p50` between `116.9` and `173.9 ms` (median
+/// `157.7 ms`). `500.0 ms` keeps ~2.9× headroom above the slowest observed `p50` while catching
+/// startup regressions of ~350 ms+ (replacing the previous `2_000.0 ms` ceiling).
+pub const RELEASE_COLD_START_HEADLESS_P50_MS: f64 = 500.0;
+/// Release CI proxy ceiling for idle full process-tree RSS `p50` under Xvfb/Lavapipe (MiB).
+///
+/// Fourteen GitHub-hosted Linux runs measured `p50` between `177.4` and `190.1 MiB` (median
+/// `183.0 MiB`). `220.0 MiB` keeps ~30 MiB (~16%) headroom above the highest observed `p50`
+/// while catching RSS regressions of ~40 MiB+ (replacing the previous `250.0 MiB` ceiling).
+pub const RELEASE_IDLE_RSS_HEADLESS_P50_MIB: f64 = 220.0;
+
 const fn default_fts5_100k_p95_ms() -> f64 {
     100.0
 }
@@ -162,11 +175,11 @@ const fn default_keystroke_to_glyph_p95_ms() -> f64 {
 }
 
 const fn default_cold_start_headless_p50_ms() -> f64 {
-    2_000.0
+    RELEASE_COLD_START_HEADLESS_P50_MS
 }
 
 const fn default_idle_rss_headless_p50_mib() -> f64 {
-    250.0
+    RELEASE_IDLE_RSS_HEADLESS_P50_MIB
 }
 
 const fn default_idle_cpu_p50_pct() -> f64 {
@@ -459,6 +472,8 @@ mod tests {
         assert_eq!(budgets.token_to_pixels_p95_ms, 16.6);
         assert_eq!(budgets.keystroke_to_glyph_p50_ms, 10.0);
         assert_eq!(budgets.keystroke_to_glyph_p95_ms, 16.6);
+        assert_eq!(budgets.cold_start_headless_p50_ms, 500.0);
+        assert_eq!(budgets.idle_rss_headless_p50_mib, 220.0);
     }
 
     #[test]
