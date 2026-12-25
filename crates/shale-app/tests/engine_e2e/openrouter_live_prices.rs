@@ -275,6 +275,7 @@ async fn promoted_quick_ask_answer_keeps_its_openrouter_price() {
             conversation_id: None,
             prompt: "price this".into(),
             response: "hi".into(),
+            reasoning: None,
             response_status: Some(MessageStatus::Complete),
             unsent_draft: None,
             provider_id: None,

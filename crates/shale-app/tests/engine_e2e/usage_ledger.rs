@@ -177,6 +177,7 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
             conversation_id: None,
             prompt: "Explain Pin".into(),
             response: "Pin prevents moves.".into(),
+            reasoning: None,
             response_status: None,
             unsent_draft: None,
             provider_id: None,

@@ -710,6 +710,7 @@ fn selection_superseding_commands(
                 conversation_id: None,
                 prompt: "Asked by B".into(),
                 response: "Answer".into(),
+                reasoning: None,
                 response_status: None,
                 unsent_draft: None,
                 provider: ProviderKind::OpenAiCompatible,

@@ -276,3 +276,126 @@ fn quick_ask_hints_name_the_shortcut_that_works() {
     state.apply_core_event(status(GlobalHotkeyState::Degraded, "Super+J"));
     assert_eq!(state.quick_ask_shortcut_label(), default);
 }
+
+#[test]
+fn quick_ask_collects_reasoning_deltas_and_moves_provisional_text_to_reasoning() {
+    let mut state = ShaleUiState::default();
+    let other_window = shale_core::WindowId::new();
+    state.quick_ask.answered_prompt = Some("Think carefully".into());
+    state.quick_ask.active_request_id = Some(1);
+    state.quick_ask.is_streaming = true;
+
+    // Empty reasoning delta must not allocate Some("").
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id: state.window_id,
+        request_id: 1,
+        text_delta: String::new(),
+        reasoning_delta: Some(String::new()),
+    });
+    assert_eq!(state.quick_ask.reasoning, None);
+
+    // Stale window and stale request IDs are ignored.
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id: other_window,
+        request_id: 1,
+        text_delta: String::new(),
+        reasoning_delta: Some("WRONG WINDOW".into()),
+    });
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id: state.window_id,
+        request_id: 99,
+        text_delta: String::new(),
+        reasoning_delta: Some("WRONG REQUEST".into()),
+    });
+    assert_eq!(state.quick_ask.reasoning, None);
+
+    // Live reasoning deltas accumulate and auto-expand while no response text has arrived.
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id: state.window_id,
+        request_id: 1,
+        text_delta: String::new(),
+        reasoning_delta: Some("Step 1. ".into()),
+    });
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id: state.window_id,
+        request_id: 1,
+        text_delta: String::new(),
+        reasoning_delta: Some("Step 2.".into()),
+    });
+    assert_eq!(state.quick_ask.visible_reasoning(), Some("Step 1. Step 2."));
+    assert!(state.quick_ask.is_reasoning_expanded());
+    assert_eq!(
+        state.quick_ask.question_on_screen(),
+        Some("Think carefully")
+    );
+
+    // Explicit collapse overrides the streaming default.
+    state.quick_ask.reasoning_expanded = Some(false);
+    assert!(!state.quick_ask.is_reasoning_expanded());
+
+    // Once answer text arrives, default expansion collapses again.
+    state.quick_ask.reasoning_expanded = None;
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id: state.window_id,
+        request_id: 1,
+        text_delta: "Answer.".into(),
+        reasoning_delta: None,
+    });
+    assert!(!state.quick_ask.is_reasoning_expanded());
+
+    // A stopped request keeps late-arriving reasoning deltas.
+    state.quick_ask.active_request_id = None;
+    state.quick_ask.stopped_request_id = Some(1);
+    state.quick_ask.is_streaming = false;
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id: state.window_id,
+        request_id: 1,
+        text_delta: String::new(),
+        reasoning_delta: Some(" Tail.".into()),
+    });
+    assert_eq!(
+        state.quick_ask.visible_reasoning(),
+        Some("Step 1. Step 2. Tail.")
+    );
+    assert_eq!(
+        state.quick_ask.question_on_screen(),
+        Some("Think carefully")
+    );
+
+    // clear_answer wipes both reasoning text and expansion override.
+    state.quick_ask.reasoning_expanded = Some(true);
+    state.quick_ask.clear_answer();
+    assert_eq!(state.quick_ask.reasoning, None);
+    assert_eq!(state.quick_ask.reasoning_expanded, None);
+
+    // QuickAskTextWasReasoning moves provisional response into reasoning instead of dropping it.
+    state.quick_ask.answered_prompt = Some("DeepSeek question".into());
+    state.quick_ask.active_request_id = Some(2);
+    state.quick_ask.is_streaming = true;
+    let _ = state.apply_core_event(CoreEvent::QuickAskDelta {
+        window_id: state.window_id,
+        request_id: 2,
+        text_delta: "\nProvisional reasoning".into(),
+        reasoning_delta: None,
+    });
+    let _ = state.apply_core_event(CoreEvent::QuickAskTextWasReasoning {
+        window_id: other_window,
+        request_id: 2,
+    });
+    assert_eq!(state.quick_ask.response, "\nProvisional reasoning");
+    assert_eq!(state.quick_ask.reasoning, None);
+
+    let _ = state.apply_core_event(CoreEvent::QuickAskTextWasReasoning {
+        window_id: state.window_id,
+        request_id: 2,
+    });
+    assert_eq!(state.quick_ask.response, "");
+    assert_eq!(
+        state.quick_ask.visible_reasoning(),
+        Some("Provisional reasoning")
+    );
+    assert_eq!(
+        state.quick_ask.question_on_screen(),
+        Some("DeepSeek question")
+    );
+}

@@ -623,6 +623,8 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         answered_prompt: Some("Fastest Rust link and release size flags on Linux?".into()),
         answered_by: None,
         response: "Use `mold` with `clang` in `.cargo/config.toml` for sub-second incremental dev links, and combine `lto = \"thin\"`, `strip = true`, `codegen-units = 1`, and `opt-level = \"z\"` in `[profile.release]` to keep a full GPUI desktop binary well under **30 MB**.\n\n```toml\n[profile.release]\nlto = \"thin\"\nstrip = true\ncodegen-units = 1\nopt-level = \"z\"\n```".into(),
+        reasoning: None,
+        reasoning_expanded: None,
         provider_id: None,
         provider: ProviderKind::OpenAi,
         model_id: "gpt-6-luna".into(),

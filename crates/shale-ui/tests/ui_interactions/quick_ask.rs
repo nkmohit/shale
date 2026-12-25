@@ -2033,6 +2033,8 @@ fn answer_whose_chat_cannot_be_saved_comes_back_to_quick_ask(cx: &mut TestAppCon
         state.quick_ask.prompt = "Explain WAL".into();
         state.quick_ask.answered_prompt = Some("Explain WAL".into());
         state.quick_ask.response = "It is a log.".into();
+        state.quick_ask.reasoning = Some("Compare rollback journal with WAL.".into());
+        state.quick_ask.reasoning_expanded = Some(true);
         state.quick_ask.response_status = Some(MessageStatus::Complete);
         state.quick_ask.error = None;
         // Not what the window has selected now.
@@ -2066,6 +2068,7 @@ fn answer_whose_chat_cannot_be_saved_comes_back_to_quick_ask(cx: &mut TestAppCon
         .unwrap();
         let (conversation_id, _, _) = only_promotion(&commands);
         assert!(cx.update(|cx| view.read(cx).state().quick_ask.response.is_empty()));
+        assert!(cx.update(|cx| view.read(cx).state().quick_ask.reasoning.is_none()));
 
         let event = if saved {
             let mut conversation = Conversation::new("Explain WAL");
@@ -2085,7 +2088,10 @@ fn answer_whose_chat_cannot_be_saved_comes_back_to_quick_ask(cx: &mut TestAppCon
             window.render_frame(cx);
             let quick_ask = &view.read(cx).state().quick_ask;
             let expected = if saved { "" } else { "It is a log." };
+            let expected_reasoning = (!saved).then_some("Compare rollback journal with WAL.");
             assert_eq!(quick_ask.response, expected);
+            assert_eq!(quick_ask.reasoning.as_deref(), expected_reasoning);
+            assert_eq!(quick_ask.reasoning_expanded, (!saved).then_some(true));
             assert_eq!(quick_ask.has_promotable_answer_for("Explain WAL"), !saved);
             if saved {
                 return;
@@ -2096,11 +2102,18 @@ fn answer_whose_chat_cannot_be_saved_comes_back_to_quick_ask(cx: &mut TestAppCon
             let commands = commands.lock().unwrap();
             assert!(commands.iter().any(|c| matches!(
                 c,
-                AppCommand::PromoteQuickAsk { model_id, params, pricing, preset_id, .. }
-                    if *model_id == answered_by.model.model_id
-                        && *params == answered_by.params
-                        && *pricing == Some(price)
-                        && *preset_id == shale_core::ActivePreset::None
+                AppCommand::PromoteQuickAsk {
+                    reasoning,
+                    model_id,
+                    params,
+                    pricing,
+                    preset_id,
+                    ..
+                } if reasoning.as_deref() == Some("Compare rollback journal with WAL.")
+                    && *model_id == answered_by.model.model_id
+                    && *params == answered_by.params
+                    && *pricing == Some(price)
+                    && *preset_id == shale_core::ActivePreset::None
             )));
         })
         .unwrap();
@@ -2609,6 +2622,310 @@ fn a_promoted_quick_ask_answer_keeps_the_preset_prompt_and_model_that_wrote_it(
                 sent
             )
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_streams_reasoning_toggles_disclosure_and_promotes_reasoning_and_provider_id(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.response.clear();
+
+    // Add two OpenAI-compatible endpoints so promoting must keep the second instance ID.
+    let mut compat_a = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    compat_a.display_name = "Compat A".into();
+    compat_a.base_url = "http://127.0.0.1:9/v1".into();
+    compat_a.enabled = true;
+    let compat_a_id = compat_a.id;
+
+    let mut compat_b = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    compat_b.display_name = "Compat B".into();
+    compat_b.base_url = "http://127.0.0.1:10/v1".into();
+    compat_b.enabled = true;
+    let compat_b_id = compat_b.id;
+
+    state.providers.push(compat_a);
+    state.providers.push(compat_b);
+    state.models_by_provider_id.insert(
+        compat_a_id,
+        vec![shale_core::ModelInfo {
+            id: "reasoner-a".into(),
+            display_name: "Reasoner A".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            context_window: 64_000,
+            max_output_tokens: 8_192,
+            supports_vision: Some(false),
+            supports_tools: false,
+            supports_reasoning: true,
+            supports_image_output: false,
+            pricing: None,
+        }],
+    );
+    state.models_by_provider_id.insert(
+        compat_b_id,
+        vec![shale_core::ModelInfo {
+            id: "reasoner-b".into(),
+            display_name: "Reasoner B".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            context_window: 64_000,
+            max_output_tokens: 8_192,
+            supports_vision: Some(false),
+            supports_tools: false,
+            supports_reasoning: true,
+            supports_image_output: false,
+            pricing: None,
+        }],
+    );
+    state.select_quick_ask_model(
+        Some(compat_b_id),
+        ProviderKind::OpenAiCompatible,
+        "reasoner-b",
+    );
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-quick-ask", cx);
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Compare WAL and rollback", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        let (window_id, request_id, run_provider_id) = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::RunQuickAsk {
+                    window_id,
+                    request_id,
+                    provider_id,
+                    ..
+                } => Some((*window_id, *request_id, *provider_id)),
+                _ => None,
+            })
+            .expect("RunQuickAsk emitted");
+        assert_eq!(run_provider_id, Some(compat_b_id));
+
+        // First reasoning delta arrives before any answer text: auto-expanded, no duplicate placeholder.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id,
+                    text_delta: String::new(),
+                    reasoning_delta: Some("First, check WAL checkpoints. ".into()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-reasoning").is_some());
+        assert!(window.try_find("quick-ask-reasoning-body").is_some());
+        assert!(
+            window.try_find("quick-ask-streaming-placeholder").is_none(),
+            "streaming reasoning replaces the blank Thinking placeholder"
+        );
+
+        // User can collapse reasoning even while streaming continues.
+        window.click("quick-ask-reasoning-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().quick_ask.reasoning_expanded,
+            Some(false)
+        );
+        assert!(window.try_find("quick-ask-reasoning-body").is_none());
+
+        // Second reasoning delta, answer delta, and completion with reasoning token count.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id,
+                    text_delta: "Readers never block writers.".into(),
+                    reasoning_delta: Some("Second, compare readers.".into()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    window_id,
+                    request_id,
+                    usage: Some(shale_core::TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 22,
+                        cached_tokens: 0,
+                        reasoning_tokens: 18,
+                        ..shale_core::TokenUsage::default()
+                    }),
+                    latency: None,
+                    pricing: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-reasoning-body").is_none());
+        assert!(
+            window.try_find("quick-ask-reasoning-toggle").is_some(),
+            "reasoning disclosure remains visible after completion"
+        );
+
+        // Re-expanding reveals the accumulated reasoning trace.
+        window.click("quick-ask-reasoning-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().quick_ask.reasoning_expanded,
+            Some(true)
+        );
+        assert!(window.try_find("quick-ask-reasoning-body").is_some());
+
+        // Promoting preserves both reasoning and the exact provider instance ID.
+        window.click("quick-ask-promote", cx);
+        let commands = commands.lock().unwrap();
+        let promoted = commands
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::PromoteQuickAsk {
+                    prompt,
+                    response,
+                    reasoning,
+                    provider_id,
+                    ..
+                } => Some((
+                    prompt.clone(),
+                    response.clone(),
+                    reasoning.clone(),
+                    *provider_id,
+                )),
+                _ => None,
+            })
+            .expect("PromoteQuickAsk emitted");
+        assert_eq!(
+            promoted,
+            (
+                "Compare WAL and rollback".into(),
+                "Readers never block writers.".into(),
+                Some("First, check WAL checkpoints. Second, compare readers.".into()),
+                Some(compat_b_id),
+            )
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_reasoning_collapses_by_default_when_answer_arrives_and_standalone_saves_reasoning(
+    cx: &mut TestAppContext,
+) {
+    // 1. Default (untoggled) disclosure auto-expands during thinking and collapses once answer arrives.
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.response.clear();
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-quick-ask", cx);
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Explain Pin", window, cx);
+            s.focus(window, cx);
+        });
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let (window_id, request_id) = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::RunQuickAsk {
+                    window_id,
+                    request_id,
+                    ..
+                } => Some((*window_id, *request_id)),
+                _ => None,
+            })
+            .expect("RunQuickAsk emitted");
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id,
+                    text_delta: String::new(),
+                    reasoning_delta: Some("Thinking about self-referential structs.".into()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-reasoning-body").is_some());
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id,
+                    text_delta: "Pin stops moves.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-reasoning-toggle").is_some());
+        assert!(window.try_find("quick-ask-reasoning-body").is_none());
+    })
+    .unwrap();
+
+    // 2. Standalone Quick Ask stopped mid-thinking saves reasoning even with no response text or API key.
+    let mut standalone = demo_showcase_state();
+    standalone.configured_keys.clear();
+    standalone.configured_provider_ids.clear();
+    let provider_id = standalone.providers.first().map(|p| p.id);
+    standalone.quick_ask.provider_id = provider_id;
+    let (s_handle, s_view, s_commands) = mount_standalone_quick_ask(cx, 520.0, 320.0, standalone);
+    cx.update_window(s_handle.into(), |_, window, cx| {
+        set_quick_ask_input(&s_view, "Think only", window, cx);
+        s_view.update(cx, |v, cx| {
+            let qa = &mut v.state_mut().quick_ask;
+            qa.prompt = "Think only".into();
+            qa.answered_prompt = Some("Think only".into());
+            qa.response.clear();
+            qa.reasoning = Some("Partial thinking before Stop.".into());
+            qa.response_status = Some(MessageStatus::Cancelled);
+            qa.provider_id = provider_id;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-reasoning-toggle").is_some());
+        window.click("quick-ask-promote", cx);
+        let cmds = s_commands.lock().unwrap();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::PromoteQuickAsk {
+                prompt,
+                response,
+                reasoning,
+                response_status,
+                ..
+            } if prompt == "Think only"
+                && response.is_empty()
+                && reasoning.as_deref() == Some("Partial thinking before Stop.")
+                && *response_status == Some(MessageStatus::Cancelled)
+        )));
     })
     .unwrap();
 }

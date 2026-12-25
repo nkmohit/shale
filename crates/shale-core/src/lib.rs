@@ -291,6 +291,7 @@ mod tests {
             conversation_id: Some(conv_id),
             prompt: "What is WAL?".into(),
             response: "Write-ahead logging.".into(),
+            reasoning: Some("Check SQLite journal modes.".into()),
             response_status: None,
             unsent_draft: None,
             provider_id: None,
@@ -309,8 +310,12 @@ mod tests {
                 conversation_id: Some(id),
                 ref prompt,
                 ref response,
+                ref reasoning,
                 ..
-            } if id == conv_id && prompt == "What is WAL?" && response == "Write-ahead logging."
+            } if id == conv_id
+                && prompt == "What is WAL?"
+                && response == "Write-ahead logging."
+                && reasoning.as_deref() == Some("Check SQLite journal modes.")
         ));
 
         let unallocated = AppCommand::PromoteQuickAsk {
@@ -318,6 +323,7 @@ mod tests {
             conversation_id: None,
             prompt: "Hi".into(),
             response: "Hello".into(),
+            reasoning: None,
             response_status: None,
             unsent_draft: None,
             provider_id: None,
