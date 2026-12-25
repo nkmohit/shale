@@ -925,6 +925,8 @@ struct EngineState {
     cost_cache: Mutex<Option<CostSummaryCache>>,
     /// Set once a failing cost summary was reported, until one succeeds again.
     cost_failure_notified: AtomicBool,
+    /// Set once `CoreEvent::SchemaChangedUnderneath` has been emitted.
+    schema_changed_emitted: AtomicBool,
     /// Held while reading and emitting the knowledge override snapshot so
     /// concurrent conversation lanes cannot deliver an older snapshot last.
     knowledge_override_emit_lock: tokio::sync::Mutex<()>,
@@ -1092,6 +1094,7 @@ impl ShaleEngine {
             rating_queue: self::ratings::RatingQueue::default(),
             cost_cache: Mutex::new(None),
             cost_failure_notified: AtomicBool::new(false),
+            schema_changed_emitted: AtomicBool::new(false),
             knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
             unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
             knowledge_folders_being_removed: Mutex::new(HashSet::new()),
@@ -1271,7 +1274,22 @@ impl EngineState {
         }
     }
 
+    pub(super) fn handle_schema_changed_underneath(&self, found: i64, supported: i64) {
+        if !self.schema_changed_emitted.swap(true, Ordering::AcqRel) {
+            tracing::error!(
+                found,
+                supported,
+                "database schema migrated by a newer Shale version; stopping writes"
+            );
+            self.emit(CoreEvent::SchemaChangedUnderneath { found, supported });
+        }
+    }
+
     fn report_persistence_error(&self, context: &str, err: impl std::fmt::Display) {
+        if let Some((found, supported)) = self.store.schema_changed_underneath() {
+            self.handle_schema_changed_underneath(found, supported);
+            return;
+        }
         tracing::error!(context, error = %err, "SQLite persistence failed");
         self.notify(
             NotificationLevel::Error,

@@ -19,6 +19,8 @@ cask "shale" do
 
   app "Shale.app"
 
+  uninstall quit: "dev.shale.app"
+
   zap trash: [
     "~/Library/Application Support/shale",
     "~/Library/Application Support/dev.shale.app",

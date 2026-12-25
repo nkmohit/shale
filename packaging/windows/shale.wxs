@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package
     Name="Shale"
     Manufacturer="Shale Contributors"
@@ -15,6 +16,17 @@
     <MajorUpgrade
       AllowSameVersionUpgrades="yes"
       DowngradeErrorMessage="A newer version of Shale is already installed." />
+
+    <!-- Keep Restart Manager enabled (MSIRESTARTMANAGERCONTROL left unset) for graceful shutdowns. -->
+    <Property Id="MSIRMSHUTDOWN" Value="0" />
+    <Property Id="MSIDISABLERMRESTART" Value="0" />
+    <util:CloseApplication
+      Id="CloseShale"
+      Target="shale.exe"
+      CloseMessage="yes"
+      EndSessionMessage="yes"
+      Timeout="10"
+      RebootPrompt="no" />
 
     <MediaTemplate EmbedCab="yes" />
 

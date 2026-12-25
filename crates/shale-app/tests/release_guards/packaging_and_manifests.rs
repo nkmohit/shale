@@ -682,3 +682,48 @@ fn windows_start_menu_shortcut_matches_process_app_id() {
         "shale.wxs Start menu shortcut must declare {shortcut_property}"
     );
 }
+
+#[test]
+fn homebrew_cask_quits_running_app_on_upgrade_and_uninstall() {
+    let cask = read_repo_normalized("packaging/homebrew/shale.rb");
+    let expected = format!(r#"uninstall quit: "{}""#, shale_app::APP_ID);
+    assert!(
+        cask.contains(&expected),
+        "packaging/homebrew/shale.rb must contain {expected}:\n{cask}"
+    );
+}
+
+#[test]
+fn windows_msi_closes_running_app_and_configures_restart_manager() {
+    let wxs = read_repo_normalized("packaging/windows/shale.wxs");
+    assert!(
+        wxs.contains(r#"xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util""#),
+        "shale.wxs must declare the WiX Util XML namespace:\n{wxs}"
+    );
+    let close_start = wxs
+        .find("<util:CloseApplication")
+        .expect("shale.wxs missing <util:CloseApplication");
+    let close_end = wxs[close_start..]
+        .find("/>")
+        .expect("shale.wxs <util:CloseApplication not closed");
+    let close = &wxs[close_start..close_start + close_end];
+    for required in [
+        r#"Target="shale.exe""#,
+        r#"CloseMessage="yes""#,
+        r#"EndSessionMessage="yes""#,
+        r#"RebootPrompt="no""#,
+    ] {
+        assert!(
+            close.contains(required),
+            "shale.wxs <util:CloseApplication> must set {required}:\n{close}"
+        );
+    }
+    assert!(
+        wxs.contains(r#"<Property Id="MSIRMSHUTDOWN" Value="0" />"#),
+        "shale.wxs must configure graceful Restart Manager shutdown"
+    );
+    assert!(
+        wxs.contains(r#"<Property Id="MSIDISABLERMRESTART" Value="0" />"#),
+        "shale.wxs must configure MSIDISABLERMRESTART=0"
+    );
+}

@@ -350,6 +350,34 @@ pub(crate) fn quit_on_termination_signal(
     .detach();
 }
 
+/// Quits the application cleanly once a newer Shale launch requests takeover.
+pub(crate) fn quit_on_upgrade_request(
+    cx: &mut App,
+    shutdown: &Arc<ShutdownCoordinator>,
+    windows: &HotkeyWindowRouter,
+    quit_requested: CancellationToken,
+) {
+    let shutdown = Arc::clone(shutdown);
+    let ui_stop = shutdown.ui_stop_token();
+    let windows = windows.clone();
+    cx.spawn(async move |cx| {
+        let requested = tokio::select! {
+            biased;
+            () = ui_stop.cancelled() => false,
+            () = quit_requested.cancelled() => true,
+        };
+        if requested {
+            cx.update(shale_ui::save_open_rating_notes);
+            cx.update(|cx| {
+                shale_ui::flush_composer_drafts(cx);
+                shutdown.begin_shutdown(windows.unsaved_preference_changes(cx));
+                cx.quit();
+            });
+        }
+    })
+    .detach();
+}
+
 fn execute_clean_shutdown(resources: ShutdownResources, unsaved_changes: &[PreferenceChange]) {
     let ShutdownResources {
         engine_handle,

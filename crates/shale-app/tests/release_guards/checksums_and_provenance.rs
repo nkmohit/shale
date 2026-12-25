@@ -147,8 +147,19 @@ fn msi_is_built_with_an_exact_hash_checked_wix_version() {
     );
     let digest = pin("sha512");
     assert!(digest.len() == 128 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    let util_digest = pin("utilExtSha512");
+    assert!(util_digest.len() == 128 && util_digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        windows.contains(r#"-ext "$utilExt""#),
+        "build-windows must pass the pinned WixToolset.Util.wixext.dll via -ext"
+    );
     let verify = installer.find("Get-FileHash").expect("hash check");
+    let extract = installer.find("ExtractToDirectory").expect("extract util");
     let install = installer.find("dotnet tool install").expect("install");
+    assert!(
+        verify < extract,
+        "util extension must be verified before extraction"
+    );
     assert!(verify < install, "the package must be verified before use");
 }
 

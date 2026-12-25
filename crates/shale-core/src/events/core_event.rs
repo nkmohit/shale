@@ -737,6 +737,9 @@ pub enum CoreEvent {
         title: String,
         message: String,
     },
+    /// Another (newer) Shale process migrated the database schema while this
+    /// instance was running. Writes are refused until restart.
+    SchemaChangedUnderneath { found: i64, supported: i64 },
 }
 
 /// What a [`Notice`] is about, which decides the windows that show it.

@@ -138,6 +138,20 @@ impl ShaleRootView {
             cx.notify();
         }
     }
+    fn render_schema_updated_banner(&self, p: &ShalePalette) -> impl IntoElement {
+        div()
+            .id("schema-updated-banner")
+            .role(AccessRole::Alert)
+            .w_full()
+            .px(px(14.))
+            .py(px(8.))
+            .bg(p.danger.opacity(0.12))
+            .border_b_1()
+            .border_color(p.danger.opacity(0.4))
+            .text_sm()
+            .text_color(p.danger_on_tint)
+            .child("Shale was updated, restart to continue.")
+    }
 }
 
 impl Focusable for ShaleRootView {
@@ -212,7 +226,16 @@ impl Render for ShaleRootView {
                         this.dismiss_quick_ask(window, cx);
                     }
                 }))
-                .child(self.render_quick_ask_card(window, cx))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .when_some(self.state.schema_updated_restart_required, |this, _| {
+                            this.child(self.render_schema_updated_banner(&p))
+                        })
+                        .child(self.render_quick_ask_card(window, cx)),
+                )
                 .children(primary_selection_listeners(cx))
                 .children(self.render_live_regions(window, cx))
                 .into_any_element();
@@ -696,6 +719,9 @@ impl Render for ShaleRootView {
                 }),
             )
             .child(self.render_titlebar(window, cx))
+            .when_some(self.state.schema_updated_restart_required, |this, _| {
+                this.child(self.render_schema_updated_banner(&p))
+            })
             .child(
                 div()
                     .flex()

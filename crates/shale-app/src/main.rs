@@ -61,6 +61,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::app_lifecycle::quit_on_termination_signal;
 use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path, install_quit_hooks,
+    quit_on_upgrade_request,
 };
 use crate::hotkey_router::HotkeyWindowRouter;
 use crate::session::SessionRecorder;
@@ -528,6 +529,12 @@ impl PreparedApp {
         install_quit_hooks(cx, &self.shutdown, &hotkey_router);
         #[cfg(unix)]
         quit_on_termination_signal(cx, &self.shutdown, &hotkey_router, self.termination_signal);
+        quit_on_upgrade_request(
+            cx,
+            &self.shutdown,
+            &hotkey_router,
+            self.instance.quit_requested(),
+        );
 
         // Open the primary window before queueing the other tasks, so that they never delay
         // the first rendered frame.

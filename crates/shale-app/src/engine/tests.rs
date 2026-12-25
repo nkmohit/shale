@@ -357,6 +357,7 @@ fn test_engine_state_with_store_and_notices(
         rating_queue: Default::default(),
         cost_cache: Mutex::new(None),
         cost_failure_notified: AtomicBool::new(false),
+        schema_changed_emitted: AtomicBool::new(false),
         knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
         unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
         knowledge_folders_being_removed: Mutex::new(HashSet::new()),

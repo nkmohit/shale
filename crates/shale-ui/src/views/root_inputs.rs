@@ -12,7 +12,7 @@ use gpui_kit::{
     AppContext as _, Context, Focusable, ListAlignment, ListState, ScrollHandle,
     UniformListScrollHandle, Window, prelude::*, px,
 };
-use shale_core::{MAX_ARENA_COLUMNS, PromptCategory, ThemeAppearance};
+use shale_core::{AppCommand, MAX_ARENA_COLUMNS, PromptCategory, ThemeAppearance};
 
 use super::approval_keys::ApprovalKeyGuard;
 use crate::i18n::Translate as _;
@@ -511,6 +511,9 @@ impl ShaleRootView {
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.refresh_sidebar_day(cx);
+                if this.state.schema_updated_restart_required.is_none() {
+                    this.emit_command(AppCommand::CheckDatabaseSchema);
+                }
             }
         }));
 
