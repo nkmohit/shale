@@ -320,6 +320,11 @@ async fn folder_chat_keeps_its_instructions_through_every_kind_of_turn() {
         .await;
     assert_eq!(fx.ask(fork, "in the fork").await, expected);
 
+    // Add enough turns for planned compaction to summarize the older prefix.
+    for i in 0..3 {
+        assert_eq!(fx.ask(chat, &format!("filler {i}")).await, expected);
+    }
+
     // The summary request does not contain them, and the compacted branch still uses them.
     fx.requests.lock().unwrap().clear();
     fx.engine

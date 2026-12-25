@@ -212,16 +212,50 @@ async fn refused_compaction_uses_the_offline_summary_and_keeps_every_message() {
 
 async fn check_refused_compaction(reply: serde_json::Value, refused_text: &str) {
     let (base_url, mut refused, server) = spawn_refusing_server(reply).await;
-    let (handle, mut rx, store, conversation_id) = engine_with_one_turn(base_url).await;
+    let (handle, mut rx, store, _title_conv_id) = engine_with_one_turn(base_url).await;
     // Let the automatic title request finish, so the next refusal is the compaction's.
     wait_for_refusal(&mut refused).await;
+
+    let conv = shale_core::Conversation::new("Refused Compaction");
+    let conversation_id = conv.id;
+    store.create_conversation(&conv).unwrap();
+    let user0 = shale_core::Message::user(conversation_id, None, PROMPT);
+    store.insert_message(&user0).unwrap();
+    let reply0 = shale_core::Message::assistant(
+        conversation_id,
+        Some(user0.id),
+        ProviderKind::OpenAiCompatible,
+        "mock-model",
+        "Track the quote depth.",
+        MessageStatus::Complete,
+    );
+    store.insert_message(&reply0).unwrap();
+    let original_leaf = reply0.id;
+    let mut parent = original_leaf;
+    for i in 0..3 {
+        let user =
+            shale_core::Message::user(conversation_id, Some(parent), format!("Follow-up {i}"));
+        store.insert_message(&user).unwrap();
+        let reply = shale_core::Message::assistant(
+            conversation_id,
+            Some(user.id),
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            format!("Reply {i}"),
+            MessageStatus::Complete,
+        );
+        store.insert_message(&reply).unwrap();
+        parent = reply.id;
+    }
+    store
+        .set_active_leaf(conversation_id, Some(parent))
+        .unwrap();
     let before = store.load_tree(conversation_id).unwrap();
-    let original_leaf = before.conversation().active_leaf.expect("active leaf");
 
     handle
         .send(AppCommand::CompactBranch {
             conversation_id,
-            pivot_message_id: None,
+            pivot_message_id: Some(parent),
             provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "mock-model".into(),

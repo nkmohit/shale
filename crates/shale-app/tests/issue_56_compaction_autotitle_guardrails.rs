@@ -6,10 +6,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use shale_app::engine::InitialConversation;
 use shale_app::{CoreEventReceiver, EngineConfig, EngineHandle, ShaleEngine};
 use shale_core::{
-    AppCommand, AppPreferences, AutoTitleMode, Conversation, CoreEvent, CostPeriod, Message,
-    MessageStatus, ModelParams, ProviderKind, SpendScope, TokenUsage,
+    AppCommand, AppPreferences, AutoTitleMode, Conversation, ConversationId, CoreEvent, CostPeriod,
+    Message, MessageStatus, ModelParams, ProviderKind, SpendScope, TokenUsage,
 };
 use shale_store::{MemorySecretStore, Store};
 
@@ -20,20 +21,33 @@ fn test_engine_config() -> EngineConfig {
         max_tool_rounds: 5,
         coalesce_window: Duration::from_millis(8),
         rss_poll_interval: Duration::from_secs(60),
+        initial_conversation: InitialConversation::NewChat,
         ..EngineConfig::default()
     }
 }
 
-fn spawn_test_engine() -> (EngineHandle, CoreEventReceiver, Arc<Store>) {
+fn new_test_store() -> (Arc<Store>, Arc<MemorySecretStore>) {
     let secrets = Arc::new(MemorySecretStore::new());
     let store =
         Arc::new(Store::open_in_memory(Arc::clone(&secrets) as _).expect("in-memory store"));
-    let (handle, rx) = ShaleEngine::spawn_on(
+    (store, secrets)
+}
+
+fn spawn_test_engine_with(
+    store: Arc<Store>,
+    secrets: Arc<MemorySecretStore>,
+) -> (EngineHandle, CoreEventReceiver) {
+    ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
-        Arc::clone(&store),
+        store,
         secrets,
         test_engine_config(),
-    );
+    )
+}
+
+fn spawn_test_engine() -> (EngineHandle, CoreEventReceiver, Arc<Store>) {
+    let (store, secrets) = new_test_store();
+    let (handle, rx) = spawn_test_engine_with(Arc::clone(&store), secrets);
     (handle, rx, store)
 }
 
@@ -53,9 +67,29 @@ where
     .expect("timed out waiting for expected CoreEvent")
 }
 
+async fn recv_branch_compacted(
+    rx: &mut CoreEventReceiver,
+    conv_id: ConversationId,
+    timeout: Duration,
+) -> CoreEvent {
+    let ev = recv_matching(rx, timeout, |ev| {
+        matches!(
+            ev,
+            CoreEvent::BranchCompacted { conversation_id, .. }
+                | CoreEvent::BranchCompactionFailed { conversation_id, .. }
+                if *conversation_id == conv_id
+        )
+    })
+    .await;
+    if let CoreEvent::BranchCompactionFailed { reason, .. } = ev {
+        panic!("unexpected BranchCompactionFailed for {conv_id}: {reason}");
+    }
+    ev
+}
+
 #[tokio::test]
 async fn compact_branch_preserves_original_branch_and_lowers_active_tokens() {
-    let (handle, mut rx, store) = spawn_test_engine();
+    let (store, secrets) = new_test_store();
 
     let conv = Conversation::new("Long Architecture Thread");
     let conv_id = conv.id;
@@ -94,6 +128,8 @@ async fn compact_branch_preserves_original_branch_and_lowers_active_tokens() {
         .set_active_leaf(conv_id, parent)
         .expect("set active leaf");
 
+    let (handle, mut rx) = spawn_test_engine_with(Arc::clone(&store), secrets);
+
     handle
         .send(AppCommand::CompactBranch {
             conversation_id: conv_id,
@@ -105,10 +141,7 @@ async fn compact_branch_preserves_original_branch_and_lowers_active_tokens() {
         })
         .expect("send CompactBranch");
 
-    let compacted_event = recv_matching(&mut rx, Duration::from_secs(10), |ev| {
-        matches!(ev, CoreEvent::BranchCompacted { conversation_id, .. } if *conversation_id == conv_id)
-    })
-    .await;
+    let compacted_event = recv_branch_compacted(&mut rx, conv_id, Duration::from_secs(10)).await;
 
     let CoreEvent::BranchCompacted {
         summary_message_id,
@@ -121,7 +154,7 @@ async fn compact_branch_preserves_original_branch_and_lowers_active_tokens() {
         unreachable!();
     };
 
-    assert_eq!(compacted_count, 12);
+    assert_eq!(compacted_count, 6);
     assert!(
         tokens_after < tokens_before,
         "compacted branch should reduce estimated tokens ({tokens_before} -> {tokens_after})"
@@ -135,55 +168,80 @@ async fn compact_branch_preserves_original_branch_and_lowers_active_tokens() {
             "original message {orig_id} must remain preserved in SQLite"
         );
     }
-    assert_eq!(
-        reloaded.conversation().active_leaf,
-        Some(summary_message_id)
-    );
-    assert_eq!(reloaded.active_path(summary_message_id).len(), 1);
-    let summary_msg = reloaded
-        .get(summary_message_id)
-        .expect("summary msg exists");
-    assert_eq!(summary_msg.role, shale_core::Role::System);
-    assert!(summary_msg.content.contains("Key Decisions"));
+    let active_path = reloaded.current_active_path();
+    assert_eq!(active_path.len(), 7);
+    assert_eq!(active_path[0].id, summary_message_id);
+    assert_eq!(active_path[0].parent_id, None);
+    assert_eq!(active_path[0].role, shale_core::Role::System);
+    assert!(active_path[0].content.contains("Key Decisions"));
     // The chat holds nothing from outside, and the summary says so.
-    assert_eq!(summary_msg.outside_origins, Some(Vec::new()));
+    assert_eq!(active_path[0].outside_origins, Some(Vec::new()));
+    // Tail copies are new nodes with identical role and content.
+    for (copy, orig_id) in active_path[1..].iter().zip(&original_ids[6..]) {
+        let orig = reloaded.get(*orig_id).expect("original tail message");
+        assert_ne!(copy.id, orig.id);
+        assert_eq!(copy.role, orig.role);
+        assert_eq!(copy.content, orig.content);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn summary_of_an_imported_chat_has_no_hidden_text_and_says_where_it_came_from() {
-    let (handle, mut rx, store) = spawn_test_engine();
+    let (store, secrets) = new_test_store();
     let mut conv = Conversation::new("Imported");
     conv.id = shale_core::ConversationId::new_foreign();
     store.create_conversation(&conv).unwrap();
     let message = Message::user(conv.id, None, "Decided: use SQLite\u{E0041}\u{200B} here.");
     store.insert_message(&message).unwrap();
-    store.set_active_leaf(conv.id, Some(message.id)).unwrap();
+    let mut parent = message.id;
+    for i in 1..8 {
+        let next = if i % 2 == 1 {
+            Message::assistant(
+                conv.id,
+                Some(parent),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                format!("Reply {i}"),
+                MessageStatus::Complete,
+            )
+        } else {
+            Message::user(conv.id, Some(parent), format!("Follow-up {i}"))
+        };
+        store.insert_message(&next).unwrap();
+        parent = next.id;
+    }
+    store.set_active_leaf(conv.id, Some(parent)).unwrap();
+    let (handle, mut rx) = spawn_test_engine_with(Arc::clone(&store), secrets);
     handle
         .send(AppCommand::CompactBranch {
             conversation_id: conv.id,
-            pivot_message_id: Some(message.id),
+            pivot_message_id: Some(parent),
             provider_id: None,
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-20250514".into(),
             params: ModelParams::default(),
         })
         .unwrap();
-    let event = recv_matching(&mut rx, Duration::from_secs(10), |ev| {
-        matches!(ev, CoreEvent::BranchCompacted { .. })
-    })
-    .await;
+    let event = recv_branch_compacted(&mut rx, conv.id, Duration::from_secs(10)).await;
     let CoreEvent::BranchCompacted {
-        summary_message_id, ..
+        summary_message_id,
+        compacted_count,
+        ..
     } = event
     else {
         unreachable!()
     };
+    assert_eq!(compacted_count, 2);
     let summary = store.get_message(summary_message_id).unwrap();
     assert!(summary.content.contains("SQLite here."), "{summary:?}");
     assert_eq!(
         summary.outside_origins,
         Some(vec![shale_core::TextOrigin::ImportedChat])
     );
+    let reloaded = store.load_tree(conv.id).unwrap();
+    for msg in reloaded.current_active_path().into_iter().skip(1) {
+        assert!(msg.is_imported(), "preserved copy must remain imported");
+    }
 }
 
 #[tokio::test]
@@ -578,14 +636,31 @@ async fn compact_branch_emits_failure_event_on_empty_or_missing_and_avoids_conve
     store.create_conversation(&conv).expect("create conv");
     let u1 = Message::user(conv_id, None, "First message to compact.");
     store.insert_message(&u1).expect("insert u1");
+    let mut parent = u1.id;
+    for i in 1..8 {
+        let next = if i % 2 == 1 {
+            Message::assistant(
+                conv_id,
+                Some(parent),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                format!("Reply {i}"),
+                MessageStatus::Complete,
+            )
+        } else {
+            Message::user(conv_id, Some(parent), format!("Follow-up {i}"))
+        };
+        store.insert_message(&next).expect("insert message");
+        parent = next.id;
+    }
     store
-        .set_active_leaf(conv_id, Some(u1.id))
+        .set_active_leaf(conv_id, Some(parent))
         .expect("set leaf");
 
     handle
         .send(AppCommand::CompactBranch {
             conversation_id: conv_id,
-            pivot_message_id: Some(u1.id),
+            pivot_message_id: Some(parent),
             provider_id: None,
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-20250514".into(),
@@ -593,7 +668,8 @@ async fn compact_branch_emits_failure_event_on_empty_or_missing_and_avoids_conve
         })
         .expect("send CompactBranch");
 
-    let mut saw_message_added = false;
+    let mut message_added_count = 0usize;
+    let mut saw_system_summary = false;
     let mut saw_conversation_loaded = false;
     let mut saw_branch_compacted = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -604,23 +680,39 @@ async fn compact_branch_emits_failure_event_on_empty_or_missing_and_avoids_conve
                     conversation_id,
                     message,
                 } if conversation_id == conv_id => {
-                    assert_eq!(message.role, shale_core::Role::System);
-                    saw_message_added = true;
+                    if message_added_count == 0 {
+                        assert_eq!(message.role, shale_core::Role::System);
+                        saw_system_summary = true;
+                    }
+                    message_added_count += 1;
                 }
                 CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => {
                     saw_conversation_loaded = true;
                 }
                 CoreEvent::BranchCompacted {
-                    conversation_id, ..
+                    conversation_id,
+                    compacted_count,
+                    ..
                 } if conversation_id == conv_id => {
+                    assert_eq!(compacted_count, 2);
                     saw_branch_compacted = true;
+                }
+                CoreEvent::BranchCompactionFailed {
+                    conversation_id,
+                    reason,
+                } if conversation_id == conv_id => {
+                    panic!("unexpected BranchCompactionFailed for {conv_id}: {reason}");
                 }
                 _ => {}
             }
         }
     }
     assert!(saw_branch_compacted, "expected BranchCompacted event");
-    assert!(saw_message_added, "expected incremental MessageAdded event");
+    assert!(saw_system_summary, "expected system summary MessageAdded");
+    assert_eq!(
+        message_added_count, 7,
+        "expected summary + 6 preserved MessageAdded events"
+    );
     assert!(
         !saw_conversation_loaded,
         "compaction must not emit ConversationLoaded and hijack active view"
@@ -735,4 +827,268 @@ async fn welcome_screen_auto_title_triggers_background_llm_refinement_and_skips_
     ));
 
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn compact_branch_20_messages_keeps_last_6_verbatim_and_summarizes_14() {
+    let (store, secrets) = new_test_store();
+
+    let conv = Conversation::new("Twenty Message Branch");
+    let conv_id = conv.id;
+    store.create_conversation(&conv).expect("create conv");
+
+    let mut parent = None;
+    let mut originals = Vec::new();
+    for i in 0..20 {
+        let msg = if i % 2 == 0 {
+            Message::user(conv_id, parent, format!("Message {i}: user prompt"))
+        } else {
+            let mut reply = Message::assistant(
+                conv_id,
+                parent,
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                format!("Message {i}: assistant reply with code block"),
+                MessageStatus::Complete,
+            );
+            reply.usage = Some(TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 500,
+                ..TokenUsage::default()
+            });
+            reply
+        };
+        store.insert_message(&msg).expect("insert message");
+        parent = Some(msg.id);
+        originals.push(msg);
+    }
+    store
+        .set_active_leaf(conv_id, parent)
+        .expect("set active leaf");
+
+    let spend_before = store
+        .compute_cost_summary_since(None)
+        .expect("cost summary before");
+
+    let (handle, mut rx) = spawn_test_engine_with(Arc::clone(&store), secrets);
+
+    handle
+        .send(AppCommand::CompactBranch {
+            conversation_id: conv_id,
+            pivot_message_id: parent,
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        })
+        .expect("send CompactBranch");
+
+    let ev = recv_branch_compacted(&mut rx, conv_id, Duration::from_secs(10)).await;
+    let CoreEvent::BranchCompacted {
+        summary_message_id,
+        compacted_count,
+        ..
+    } = ev
+    else {
+        unreachable!();
+    };
+
+    assert_eq!(compacted_count, 14);
+
+    let reloaded = store.load_tree(conv_id).expect("reload tree");
+    let active_path = reloaded.current_active_path();
+    assert_eq!(active_path.len(), 7);
+    assert_eq!(active_path[0].id, summary_message_id);
+    assert_eq!(active_path[0].parent_id, None);
+    assert_eq!(active_path[0].role, shale_core::Role::System);
+    assert!(
+        active_path[0].content.contains("14 earlier messages"),
+        "summary should only cover the 14 older messages, got: {}",
+        active_path[0].content
+    );
+    assert!(!active_path[0].content.contains("Message 19:"));
+
+    for (idx, (copy, orig)) in active_path[1..].iter().zip(&originals[14..]).enumerate() {
+        assert_ne!(copy.id, orig.id, "tail message {idx} must be a new node");
+        assert_eq!(copy.role, orig.role);
+        assert_eq!(copy.content, orig.content);
+        assert_eq!(copy.usage, orig.usage);
+        assert!(
+            reloaded.get(orig.id).is_some(),
+            "original tail message {} must stay in Branch Map",
+            orig.id
+        );
+    }
+
+    let spend_after = store
+        .compute_cost_summary_since(None)
+        .expect("cost summary after");
+    assert_eq!(
+        spend_after.total_requests, spend_before.total_requests,
+        "copying preserved messages must not double-count spend in usage_ledger"
+    );
+    assert!((spend_after.total_cost_usd - spend_before.total_cost_usd).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn compact_branch_reports_nothing_to_compact_when_too_short_or_all_system() {
+    let (store, secrets) = new_test_store();
+
+    // 1. Short branch (6 messages <= keep_recent_turns)
+    let short_conv = Conversation::new("Short Branch");
+    let short_id = short_conv.id;
+    store.create_conversation(&short_conv).expect("create conv");
+    let mut parent = None;
+    for i in 0..6 {
+        let msg = if i % 2 == 0 {
+            Message::user(short_id, parent, format!("Short {i}"))
+        } else {
+            Message::assistant(
+                short_id,
+                parent,
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                format!("Reply {i}"),
+                MessageStatus::Complete,
+            )
+        };
+        store.insert_message(&msg).expect("insert msg");
+        parent = Some(msg.id);
+    }
+    store.set_active_leaf(short_id, parent).expect("set leaf");
+
+    // 2. All-system branch (10 System messages)
+    let sys_conv = Conversation::new("All System Branch");
+    let sys_id = sys_conv.id;
+    store.create_conversation(&sys_conv).expect("create conv");
+    let mut sys_parent = None;
+    for i in 0..10 {
+        let msg = Message::system(sys_id, sys_parent, format!("System note {i}"));
+        store.insert_message(&msg).expect("insert system msg");
+        sys_parent = Some(msg.id);
+    }
+    store.set_active_leaf(sys_id, sys_parent).expect("set leaf");
+
+    let (handle, mut rx) = spawn_test_engine_with(Arc::clone(&store), secrets);
+
+    handle
+        .send(AppCommand::CompactBranch {
+            conversation_id: short_id,
+            pivot_message_id: parent,
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        })
+        .expect("send CompactBranch");
+
+    let _ = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::BranchCompactionFailed { conversation_id, .. } if *conversation_id == short_id)
+    })
+    .await;
+    let _ = recv_matching(
+        &mut rx,
+        Duration::from_secs(5),
+        |ev| matches!(ev, CoreEvent::Notification { title, .. } if title == "Nothing to compact"),
+    )
+    .await;
+    assert_eq!(store.load_tree(short_id).expect("reload").len(), 6);
+
+    handle
+        .send(AppCommand::CompactBranch {
+            conversation_id: sys_id,
+            pivot_message_id: sys_parent,
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        })
+        .expect("send CompactBranch");
+
+    let _ = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::BranchCompactionFailed { conversation_id, .. } if *conversation_id == sys_id)
+    })
+    .await;
+    let _ = recv_matching(
+        &mut rx,
+        Duration::from_secs(5),
+        |ev| matches!(ev, CoreEvent::Notification { title, .. } if title == "Nothing to compact"),
+    )
+    .await;
+    assert_eq!(store.load_tree(sys_id).expect("reload").len(), 10);
+}
+
+#[tokio::test]
+async fn repeated_compaction_preserves_prior_system_summary() {
+    let (store, secrets) = new_test_store();
+
+    let conv = Conversation::new("Repeated Compaction");
+    let conv_id = conv.id;
+    store.create_conversation(&conv).expect("create conv");
+
+    let prior_summary = Message::system(conv_id, None, "Earlier system summary");
+    store
+        .insert_message(&prior_summary)
+        .expect("insert prior summary");
+    let mut parent = Some(prior_summary.id);
+    let mut non_system_contents = Vec::new();
+    for i in 0..20 {
+        let content = format!("Turn message {i}");
+        let msg = if i % 2 == 0 {
+            Message::user(conv_id, parent, content.clone())
+        } else {
+            Message::assistant(
+                conv_id,
+                parent,
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                content.clone(),
+                MessageStatus::Complete,
+            )
+        };
+        store.insert_message(&msg).expect("insert msg");
+        parent = Some(msg.id);
+        non_system_contents.push(content);
+    }
+    store.set_active_leaf(conv_id, parent).expect("set leaf");
+
+    let (handle, mut rx) = spawn_test_engine_with(Arc::clone(&store), secrets);
+
+    handle
+        .send(AppCommand::CompactBranch {
+            conversation_id: conv_id,
+            pivot_message_id: parent,
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        })
+        .expect("send CompactBranch");
+
+    let ev = recv_branch_compacted(&mut rx, conv_id, Duration::from_secs(10)).await;
+    let CoreEvent::BranchCompacted {
+        summary_message_id,
+        compacted_count,
+        ..
+    } = ev
+    else {
+        unreachable!();
+    };
+    assert_eq!(compacted_count, 14);
+
+    let reloaded = store.load_tree(conv_id).expect("reload");
+    let path = reloaded.current_active_path();
+    assert_eq!(path.len(), 8);
+    assert_eq!(path[0].id, summary_message_id);
+    assert_eq!(path[1].role, shale_core::Role::System);
+    assert_eq!(path[1].content, "Earlier system summary");
+    assert_ne!(path[1].id, prior_summary.id);
+    let tail_contents: Vec<&str> = path[2..].iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(
+        tail_contents,
+        non_system_contents[14..]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
 }

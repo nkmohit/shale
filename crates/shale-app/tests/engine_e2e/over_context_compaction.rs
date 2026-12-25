@@ -460,7 +460,7 @@ async fn mid_stream_error_after_partial_text_warns_instead_of_success() {
     })
     .await;
     let (handle, mut rx, store) = start_engine_with_provider(base_url).await;
-    let (conv_id, _) = seed_long_branch(&store, 2, 4);
+    let (conv_id, _) = seed_long_branch(&store, 4, 4);
 
     let (summary_id, level, title, message) = compact_and_collect_notice(
         &handle,
@@ -489,7 +489,7 @@ async fn finish_reason_length_after_text_warns_instead_of_success() {
         spawn_compaction_server(|_, _, _| sse_reply("Truncated half summary", "length", None))
             .await;
     let (handle, mut rx, store) = start_engine_with_provider(base_url).await;
-    let (conv_id, _) = seed_long_branch(&store, 2, 4);
+    let (conv_id, _) = seed_long_branch(&store, 4, 4);
 
     let (summary_id, level, title, message) = compact_and_collect_notice(
         &handle,

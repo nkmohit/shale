@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use shale_app::{EngineConfig, EngineHandle, EngineRegistrySnapshot, ShaleEngine};
 use shale_core::{
-    AppCommand, ArenaTarget, Conversation, ConversationId, ConversationTree, CoreEvent,
+    AppCommand, ArenaTarget, Conversation, ConversationId, ConversationTree, CoreEvent, Message,
     MessageStatus, ModelParams, ProviderConfig, ProviderId, ProviderKind,
 };
 use shale_store::{MemorySecretStore, Store};
@@ -339,8 +339,31 @@ async fn run_against_servers(
     let mut conversations = Vec::with_capacity(CONVERSATION_POOL);
     for index in 0..CONVERSATION_POOL {
         let conversation = Conversation::new(format!("Engine Soak #{index:03}"));
-        conversations.push(conversation.id);
-        store.save_tree(&ConversationTree::new(conversation))?;
+        let conv_id = conversation.id;
+        let mut tree = ConversationTree::new(conversation);
+        let mut parent = None;
+        for turn in 0..3 {
+            let user = tree
+                .insert_message(Message::user(
+                    conv_id,
+                    parent,
+                    format!("Seed prompt {index}:{turn}"),
+                ))
+                .context("insert soak seed user message")?;
+            let reply = tree
+                .insert_message(Message::assistant(
+                    conv_id,
+                    Some(user),
+                    ProviderKind::OpenAiCompatible,
+                    MOCK_ARENA_MODELS[0].0,
+                    format!("Seed reply {index}:{turn}"),
+                    MessageStatus::Complete,
+                ))
+                .context("insert soak seed assistant message")?;
+            parent = Some(reply);
+        }
+        conversations.push(conv_id);
+        store.save_tree(&tree)?;
     }
 
     // A dedicated runtime keeps mock server tasks out of the engine's live task count.

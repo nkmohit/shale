@@ -927,3 +927,34 @@ fn folder_setup_is_copied_on_move_and_survives_folder_changes() {
     let cleared = store.get_conversation(chat.id).unwrap();
     assert_eq!((cleared.folder_context, cleared.preset_id), (None, None));
 }
+
+#[test]
+fn insert_compacted_branch_validates_conversation_and_skips_empty_bump() {
+    let store = mem_store();
+    let conv_a = Conversation::new("Conv A");
+    let conv_b = Conversation::new("Conv B");
+    store.create_conversation(&conv_a).unwrap();
+    store.create_conversation(&conv_b).unwrap();
+
+    // Empty message slice returns existing updated_at without bumping it.
+    let before = store.get_conversation(conv_a.id).unwrap().updated_at;
+    let returned = store.insert_compacted_branch(conv_a.id, &[], None).unwrap();
+    let after = store.get_conversation(conv_a.id).unwrap().updated_at;
+    assert_eq!(returned, before);
+    assert_eq!(after, before);
+
+    // Root message belonging to another conversation is rejected atomically.
+    let foreign_root = Message::system(conv_b.id, None, "Wrong conversation summary");
+    let err = store
+        .insert_compacted_branch(conv_a.id, &[foreign_root], None)
+        .expect_err("expected ConversationMismatch");
+    assert!(matches!(
+        err,
+        shale_store::StoreError::Core(shale_core::CoreError::ConversationMismatch {
+            expected,
+            actual,
+            ..
+        }) if expected == conv_a.id && actual == conv_b.id
+    ));
+    assert_eq!(store.load_tree(conv_a.id).unwrap().len(), 0);
+}
