@@ -216,6 +216,8 @@ impl KnowledgeFolder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeCitation {
     pub index: usize,
+    /// Owning knowledge folder identifier (empty or built-in id for web citations).
+    pub folder_id: String,
     /// Display name of the knowledge folder that `path` is relative to, or
     /// `Web` for web citations.
     pub folder_name: String,
@@ -233,6 +235,7 @@ impl From<shale_core::KnowledgeCitation> for KnowledgeCitation {
     fn from(citation: shale_core::KnowledgeCitation) -> Self {
         Self {
             index: citation.citation_index,
+            folder_id: citation.folder_id,
             folder_name: citation.folder_name,
             path: citation.relative_path,
             start_line: citation.start_line,
@@ -561,5 +564,38 @@ impl ShaleUiState {
             .map(|folder| (folder.name.as_str(), folder.path.as_str()))
             .collect();
         distinct_names(&items)
+    }
+
+    /// Builds the full path to copy for a local citation when its folder is
+    /// registered, or falls back to `relative_path` when the folder was removed.
+    /// Returns `None` for invalid or escaping relative paths.
+    #[must_use]
+    pub fn knowledge_citation_copy_path(
+        &self,
+        folder_id: &str,
+        relative_path: &str,
+    ) -> Option<String> {
+        if !shale_core::is_safe_knowledge_relative_path(relative_path) {
+            return None;
+        }
+        let Some(folder) = self.knowledge_folders.iter().find(|f| f.id == folder_id) else {
+            return Some(relative_path.to_owned());
+        };
+        let sep = if folder.path.contains('\\') {
+            '\\'
+        } else {
+            '/'
+        };
+        let base = folder.path.trim_end_matches(['/', '\\']);
+        let rel = if sep == '\\' {
+            relative_path.replace('/', "\\")
+        } else {
+            relative_path.to_owned()
+        };
+        if base.is_empty() {
+            Some(format!("{sep}{rel}"))
+        } else {
+            Some(format!("{base}{sep}{rel}"))
+        }
     }
 }

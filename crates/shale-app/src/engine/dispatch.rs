@@ -45,6 +45,7 @@ use super::knowledge::{
     handle_set_conversation_knowledge_folder, handle_test_knowledge_embeddings,
     handle_toggle_knowledge_folder,
 };
+use super::knowledge_open::{handle_open_knowledge_source, handle_reveal_knowledge_source};
 use super::library::{LibraryTransfer, dispatch_library_transfer};
 use super::local_models::{
     dispatch_delete_local_model, dispatch_list_local_models, dispatch_pull_local_model,
@@ -1105,6 +1106,25 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         }
         AppCommand::CancelKnowledgeIndex { folder_id } => {
             dispatch_cancel_knowledge_index(state, &folder_id);
+        }
+        AppCommand::OpenKnowledgeSource {
+            folder_id,
+            relative_path,
+            line,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(with_notice_scope(asking_window(window_id), async move {
+                handle_open_knowledge_source(&s, folder_id, relative_path, line).await;
+            }));
+        }
+        AppCommand::RevealKnowledgeSource {
+            folder_id,
+            relative_path,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(with_notice_scope(asking_window(window_id), async move {
+                handle_reveal_knowledge_source(&s, folder_id, relative_path).await;
+            }));
         }
         AppCommand::TestKnowledgeEmbeddings { config } => {
             // Not in the KnowledgeIndex lane: a long reindex must not delay the result.

@@ -171,17 +171,105 @@ fn citations_keep_line_range_and_folder_name() {
         citations: vec![test_core_citation("alpha"), single_line],
     });
 
-    let shown: Vec<(String, &str)> = state.message_citations[&msgs[0]]
+    let shown: Vec<(String, &str, &str)> = state.message_citations[&msgs[0]]
         .iter()
-        .map(|c| (c.location(), c.folder_name.as_str()))
+        .map(|c| (c.location(), c.folder_id.as_str(), c.folder_name.as_str()))
         .collect();
     assert_eq!(
         shown,
         [
-            ("notes/alpha.md:10-24".to_owned(), "docs"),
-            ("notes/beta.md:10".to_owned(), "archive"),
+            ("notes/alpha.md:10-24".to_owned(), "docs", "docs"),
+            ("notes/beta.md:10".to_owned(), "docs", "archive"),
         ]
     );
+}
+
+#[test]
+fn knowledge_citation_copy_path_builds_native_paths_and_rejects_escapes() {
+    let state = ShaleUiState {
+        knowledge_folders: vec![
+            KnowledgeFolder {
+                id: "unix".into(),
+                name: "docs".into(),
+                path: "/Users/sam/docs/".into(),
+                indexed_files: 1,
+                chunk_count: 1,
+                semantic_chunk_count: None,
+                enabled: true,
+                index_report: None,
+                index_state: KnowledgeIndexState::Ready,
+                last_indexed_at: None,
+                storage_bytes: None,
+            },
+            KnowledgeFolder {
+                id: "win".into(),
+                name: "notes".into(),
+                path: r"C:\Users\sam\notes\".into(),
+                indexed_files: 1,
+                chunk_count: 1,
+                semantic_chunk_count: None,
+                enabled: true,
+                index_report: None,
+                index_state: KnowledgeIndexState::Ready,
+                last_indexed_at: None,
+                storage_bytes: None,
+            },
+            KnowledgeFolder {
+                id: "root".into(),
+                name: "root".into(),
+                path: "/".into(),
+                indexed_files: 1,
+                chunk_count: 1,
+                semantic_chunk_count: None,
+                enabled: true,
+                index_report: None,
+                index_state: KnowledgeIndexState::Ready,
+                last_indexed_at: None,
+                storage_bytes: None,
+            },
+        ],
+        ..ShaleUiState::default()
+    };
+
+    assert_eq!(
+        state
+            .knowledge_citation_copy_path("unix", "guides/setup.md")
+            .as_deref(),
+        Some("/Users/sam/docs/guides/setup.md")
+    );
+    assert_eq!(
+        state
+            .knowledge_citation_copy_path("win", "guides/setup.md")
+            .as_deref(),
+        Some(r"C:\Users\sam\notes\guides\setup.md")
+    );
+    assert_eq!(
+        state
+            .knowledge_citation_copy_path("root", "guide.md")
+            .as_deref(),
+        Some("/guide.md")
+    );
+    assert_eq!(
+        state
+            .knowledge_citation_copy_path("removed", "guides/setup.md")
+            .as_deref(),
+        Some("guides/setup.md")
+    );
+    for unsafe_path in [
+        "",
+        "../secret.txt",
+        "guides/../../secret.txt",
+        "/etc/passwd",
+        r"..\secret.txt",
+        "C:/Windows/win.ini",
+        "guides/a\0b.md",
+    ] {
+        assert_eq!(
+            state.knowledge_citation_copy_path("unix", unsafe_path),
+            None,
+            "expected `{unsafe_path}` to be rejected"
+        );
+    }
 }
 
 pub(super) fn build_rag_tree(
@@ -285,6 +373,7 @@ fn message_citations_pruned_on_active_and_inactive_conversation_deletion() {
         msgs_c[0],
         vec![KnowledgeCitation {
             index: 1,
+            folder_id: "docs".into(),
             folder_name: "docs".into(),
             path: "README.md".into(),
             start_line: 1,

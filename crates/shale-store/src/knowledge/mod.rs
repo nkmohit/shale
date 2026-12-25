@@ -58,6 +58,7 @@ pub use embeddings::{
 pub use external::{ExternalText, format_external_prompt, format_external_resource};
 pub use preview::{BroadRoot, KnowledgeFolderPreview, broad_root, preview_knowledge_folder};
 pub use security::{is_sensitive_file_name, redact_secrets};
+pub use source_status::{KnowledgeSourceError, resolve_knowledge_source_within_root};
 pub use vector_memory::{DEFAULT_KNOWLEDGE_VECTOR_MEMORY_BYTES, KnowledgeVectorMemory};
 
 pub(crate) use overrides::copy_conversation_knowledge_overrides_tx;

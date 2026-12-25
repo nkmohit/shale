@@ -125,3 +125,44 @@ fn portable_lists_allow_high_numbers_but_no_repeated_or_impossible_ones() {
     let many: Vec<usize> = (1..=100).collect();
     assert_eq!(numbers(&many), many);
 }
+
+#[test]
+fn safe_knowledge_relative_path_rejects_escapes_and_control_chars() {
+    use super::knowledge::is_safe_knowledge_relative_path;
+
+    for ok in [
+        "guide.md",
+        "docs/guide.md",
+        "docs/sub dir/my guide (v2).md",
+        "docs/日本語.md",
+        "docs/a;rm -rf /;.md",
+    ] {
+        assert!(is_safe_knowledge_relative_path(ok), "should accept `{ok}`");
+    }
+    for bad in [
+        "",
+        ".",
+        "..",
+        "/",
+        "/etc/passwd",
+        "docs/guide.md/",
+        "docs//guide.md",
+        "docs/./guide.md",
+        "../secret.txt",
+        "docs/../secret.txt",
+        r"docs\guide.md",
+        r"..\secret.txt",
+        "~/secret.txt",
+        "C:foo.md",
+        "C:/Windows/win.ini",
+        "docs/C:stream.md",
+        "docs/a\0b.md",
+        "docs/a\nb.md",
+        "docs/a\u{202e}b.md",
+    ] {
+        assert!(
+            !is_safe_knowledge_relative_path(bad),
+            "should reject `{bad}`"
+        );
+    }
+}

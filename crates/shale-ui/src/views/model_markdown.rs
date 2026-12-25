@@ -85,7 +85,7 @@ pub(crate) fn model_markdown(
 }
 
 /// Whether `event` is one that opens links: a primary or middle click, a tap, or a key press.
-fn is_activation(event: &ClickEvent) -> bool {
+pub(crate) fn is_activation(event: &ClickEvent) -> bool {
     match event {
         ClickEvent::Mouse(click) => {
             matches!(click.up.button, MouseButton::Left | MouseButton::Middle)

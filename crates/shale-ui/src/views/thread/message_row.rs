@@ -11,12 +11,12 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _, ParentElement as _,
-    SharedString, Styled as _, StyledText, Window, div, prelude::*, px,
+    App, ClipboardItem, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _,
+    ParentElement as _, SharedString, Styled as _, StyledText, Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, MessageStatus, ProviderKind, RatedReply, Role, StopReason, ToolApprovalState,
-    ToolCallId, ToolCallRecord, ToolImage,
+    AppCommand, MessageStatus, NotificationLevel, ProviderKind, RatedReply, Role, StopReason,
+    ToolApprovalState, ToolCallId, ToolCallRecord, ToolImage,
 };
 
 use crate::fallback::is_missing_key_error;
@@ -31,7 +31,7 @@ use crate::theme::{
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::generated_image::ImageOwner;
-use crate::views::model_markdown::{describe_destination, follow_link};
+use crate::views::model_markdown::{describe_destination, follow_link, is_activation};
 use crate::views::rating::{RatingFocus, render_rating_buttons, render_rating_note};
 use crate::views::{
     ShaleRootView, approval_args, attachments, keyed_focus_handle, tool_images, tool_output_preview,
@@ -167,16 +167,19 @@ pub(super) fn render_message_row(
         has_reasoning.then(|| keyed_focus_handle(("focus-reasoning-toggle", ix), window, cx));
     let sources_focus = (!citations.is_empty())
         .then(|| keyed_focus_handle(("focus-sources-toggle", ix), window, cx));
-    // The pill of each citation, and the link of each one that has a page.
-    let citation_focuses: Vec<(FocusHandle, Option<FocusHandle>)> = citations
+    // The pill of each citation, and the open/link control of its drawer row.
+    let citation_focuses: Vec<(FocusHandle, FocusHandle)> = citations
         .into_iter()
         .enumerate()
         .map(|(c_ix, (cite_idx, has_url))| {
             let first_id = ix * CITATION_IDS_PER_ROW;
             let pill = keyed_focus_handle(("focus-citation-pill", first_id + cite_idx), window, cx);
-            let link = has_url
-                .then(|| keyed_focus_handle(("focus-citation-link", first_id + c_ix), window, cx));
-            (pill, link)
+            let action = if has_url {
+                keyed_focus_handle(("focus-citation-link", first_id + c_ix), window, cx)
+            } else {
+                keyed_focus_handle(("focus-citation-open", first_id + c_ix), window, cx)
+            };
+            (pill, action)
         })
         .collect();
     // One entry per tool call, so that the index of a call is also the index of its handle.
@@ -1422,8 +1425,24 @@ pub(super) fn render_message_row(
         });
 
         let citations = root.state.citations_for_message(msg);
-        let citations_info = (!citations.is_empty())
-            .then(|| (citations, root.state.expanded_sources.contains(&msg_id)));
+        let sources_open = root.state.expanded_sources.contains(&msg_id);
+        let copy_paths: Vec<Option<String>> = if sources_open {
+            citations
+                .iter()
+                .map(|cite| {
+                    if cite.url.is_some() {
+                        None
+                    } else {
+                        root.state
+                            .knowledge_citation_copy_path(&cite.folder_id, &cite.path)
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let citations_info =
+            (!citations.is_empty()).then_some((citations, sources_open, copy_paths));
 
         let tool_cards_data = if msg.tool_calls.is_empty() {
             Vec::new()
@@ -1584,127 +1603,52 @@ pub(super) fn render_message_row(
 
     // Clickable `[1]` citation pills + collapsible `Sources (N)` drawer
     let sources_row = citations_info.zip(sources_focus);
-    let sources_block = sources_row.map(|((citations, sources_open), sources_focus)| {
-        let count = citations.len();
-        let view_toggle = view.clone();
-        let mut pill_row = h_flex().gap(px(6.)).items_center().flex_wrap();
-        pill_row = pill_row.child(
-            div()
-                .id(if ix == 1 {
-                    gpui_kit::ElementId::from("sources-drawer-toggle")
-                } else {
-                    ("sources-drawer-toggle", ix).into()
-                })
-                .role(AccessRole::Button)
-                .aria_expanded(sources_open)
-                .test_support()
-                .aria_label(format!("Sources ({count})"))
-                .track_focus(&sources_focus)
-                .tab_index(0)
-                .tab_stop(true)
-                .cursor_pointer()
-                .h(ui.px(22.))
-                .px(px(8.))
-                .rounded(px(5.))
-                .bg(if sources_open {
-                    p.primary.opacity(0.14)
-                } else {
-                    p.elevated
-                })
-                .border_1()
-                .border_color(if sources_open {
-                    p.primary.opacity(0.45)
-                } else {
-                    p.border_subtle
-                })
-                .hover(|s| s.bg(p.sidebar_hover))
-                .shale_focus_ring(p)
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .whitespace_nowrap()
-                .flex_shrink_0()
-                .on_click(move |_, _, cx| {
-                    view_toggle.update(cx, |this, cx| {
-                        if !this.state.expanded_sources.remove(&msg_id) {
-                            this.state.expanded_sources.insert(msg_id);
-                        }
-                        this.scroller.update(cx, |s, cx| {
-                            s.remeasure_items(ix..ix + 1, cx);
-                        });
-                        cx.notify();
-                    });
-                })
-                .child(
-                    Icon::new(if sources_open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .text_color(if sources_open {
-                        p.primary
-                    } else {
-                        p.muted_foreground
-                    }),
-                )
-                .child(
-                    div()
-                        .text_size(ui.px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .font_family(mono.clone())
-                        .font_features(tabular_mono_features())
-                        .text_color(if sources_open {
-                            p.primary_on_tint
-                        } else {
-                            p.foreground
-                        })
-                        .whitespace_nowrap()
-                        .child(format!("Sources ({count})")),
-                ),
-        );
-
-        for (cite, (cite_focus, _)) in citations.iter().zip(&citation_focuses) {
-            let cite_idx = cite.index;
-            let mut cite_label = format!(
-                "Citation [{cite_idx}] {}, {}",
-                cite.location(),
-                cite.folder_name
-            );
-            if let Some(notice) = cite.status_notice() {
-                cite_label = format!("{cite_label}. {notice}");
-            }
-            let view_pill = view.clone();
+    let sources_block =
+        sources_row.map(|((citations, sources_open, copy_paths), sources_focus)| {
+            let count = citations.len();
+            let view_toggle = view.clone();
+            let mut pill_row = h_flex().gap(px(6.)).items_center().flex_wrap();
             pill_row = pill_row.child(
                 div()
-                    .id(if ix == 1 && cite_idx == 1 {
-                        gpui_kit::ElementId::from("citation-pill-1")
+                    .id(if ix == 1 {
+                        gpui_kit::ElementId::from("sources-drawer-toggle")
                     } else {
-                        ("citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx).into()
+                        ("sources-drawer-toggle", ix).into()
                     })
                     .role(AccessRole::Button)
+                    .aria_expanded(sources_open)
                     .test_support()
-                    .aria_label(cite_label)
-                    .track_focus(cite_focus)
+                    .aria_label(format!("Sources ({count})"))
+                    .track_focus(&sources_focus)
                     .tab_index(0)
                     .tab_stop(true)
                     .cursor_pointer()
-                    .h(ui.px(20.))
-                    .px(px(6.))
-                    .rounded(px(4.))
-                    .bg(p.primary.opacity(0.14))
+                    .h(ui.px(22.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .bg(if sources_open {
+                        p.primary.opacity(0.14)
+                    } else {
+                        p.elevated
+                    })
                     .border_1()
-                    .border_color(p.primary.opacity(0.35))
-                    .hover(|s| s.border_color(p.primary.opacity(0.65)))
+                    .border_color(if sources_open {
+                        p.primary.opacity(0.45)
+                    } else {
+                        p.border_subtle
+                    })
+                    .hover(|s| s.bg(p.sidebar_hover))
                     .shale_focus_ring(p)
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .whitespace_nowrap()
                     .flex_shrink_0()
                     .on_click(move |_, _, cx| {
-                        view_pill.update(cx, |this, cx| {
-                            this.state.expanded_sources.insert(msg_id);
+                        view_toggle.update(cx, |this, cx| {
+                            if !this.state.expanded_sources.remove(&msg_id) {
+                                this.state.expanded_sources.insert(msg_id);
+                            }
                             this.scroller.update(cx, |s, cx| {
                                 s.remeasure_items(ix..ix + 1, cx);
                             });
@@ -1712,91 +1656,298 @@ pub(super) fn render_message_row(
                         });
                     })
                     .child(
-                        div()
-                            .text_size(ui.px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .font_family(mono.clone())
-                            .font_features(tabular_mono_features())
-                            .text_color(p.primary_on_tint)
-                            .child(format!("[{cite_idx}]")),
+                        Icon::new(if sources_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(if sources_open {
+                            p.primary
+                        } else {
+                            p.muted_foreground
+                        }),
                     )
                     .child(
-                        render_citation_location(cite)
+                        div()
                             .text_size(ui.px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
-                            .text_color(p.muted_foreground)
-                            .max_w(ui.px(180.)),
+                            .font_features(tabular_mono_features())
+                            .text_color(if sources_open {
+                                p.primary_on_tint
+                            } else {
+                                p.foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(format!("Sources ({count})")),
                     ),
             );
-        }
 
-        let mut drawer = v_flex().w_full().gap(px(6.)).child(pill_row);
-        if sources_open {
-            let mut list = v_flex()
-                .id(if ix == 1 {
-                    gpui_kit::ElementId::from("sources-drawer-panel")
-                } else {
-                    ("sources-drawer-panel", ix).into()
-                })
-                .role(AccessRole::Group)
-                .test_support()
-                .aria_label("Cited sources")
-                .w_full()
-                .rounded(px(8.))
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.border)
-                .overflow_hidden();
-            let rows = citations.iter().zip(&citation_focuses);
-            for (c_ix, (cite, (_, link_focus))) in rows.enumerate() {
-                list = list.child(
-                    v_flex()
+            for (cite, (cite_focus, _)) in citations.iter().zip(&citation_focuses) {
+                let cite_idx = cite.index;
+                let mut cite_label = format!(
+                    "Citation [{cite_idx}] {}, {}",
+                    cite.location(),
+                    cite.folder_name
+                );
+                if let Some(notice) = cite.status_notice() {
+                    cite_label = format!("{cite_label}. {notice}");
+                }
+                let view_pill = view.clone();
+                pill_row = pill_row.child(
+                    div()
+                        .id(if ix == 1 && cite_idx == 1 {
+                            gpui_kit::ElementId::from("citation-pill-1")
+                        } else {
+                            ("citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx).into()
+                        })
+                        .role(AccessRole::Button)
+                        .test_support()
+                        .aria_label(cite_label)
+                        .track_focus(cite_focus)
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .h(ui.px(20.))
+                        .px(px(6.))
+                        .rounded(px(4.))
+                        .bg(p.primary.opacity(0.14))
+                        .border_1()
+                        .border_color(p.primary.opacity(0.35))
+                        .hover(|s| s.border_color(p.primary.opacity(0.65)))
+                        .shale_focus_ring(p)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .on_click(move |_, _, cx| {
+                            view_pill.update(cx, |this, cx| {
+                                this.state.expanded_sources.insert(msg_id);
+                                this.scroller.update(cx, |s, cx| {
+                                    s.remeasure_items(ix..ix + 1, cx);
+                                });
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_size(ui.px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
+                                .text_color(p.primary_on_tint)
+                                .child(format!("[{cite_idx}]")),
+                        )
+                        .child(
+                            render_citation_location(cite)
+                                .text_size(ui.px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(mono.clone())
+                                .text_color(p.muted_foreground)
+                                .max_w(ui.px(180.)),
+                        ),
+                );
+            }
+
+            let mut drawer = v_flex().w_full().gap(px(6.)).child(pill_row);
+            if sources_open {
+                let mut list = v_flex()
+                    .id(if ix == 1 {
+                        gpui_kit::ElementId::from("sources-drawer-panel")
+                    } else {
+                        ("sources-drawer-panel", ix).into()
+                    })
+                    .role(AccessRole::Group)
+                    .test_support()
+                    .aria_label("Cited sources")
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .overflow_hidden();
+                let rows = citations.iter().zip(&citation_focuses);
+                for (c_ix, (cite, (_, action_focus))) in rows.enumerate() {
+                    let row_key = ix * CITATION_IDS_PER_ROW + c_ix;
+                    let location = cite.location();
+                    let copy_path = copy_paths.get(c_ix).cloned().flatten();
+                    let is_local = cite.url.is_none();
+
+                    let header_row = if is_local {
+                        let folder_id_open = cite.folder_id.clone();
+                        let rel_open = cite.path.clone();
+                        let open_line = cite.start_line;
+                        let view_open = view.clone();
+
+                        let folder_id_reveal = cite.folder_id.clone();
+                        let rel_reveal = cite.path.clone();
+                        let view_reveal = view.clone();
+
+                        let open_tooltip = copy_path.as_deref().map_or_else(
+                            || format!("Open {location}"),
+                            |full| format!("Open {full}{}", cite.line_suffix()),
+                        );
+                        let copy_btn = copy_path.clone().map(|path_to_copy| {
+                            let view_copy = view.clone();
+                            Button::new(("citation-copy-path", row_key))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .tooltip("Copy path")
+                                .accessibility_label(format!("Copy path for {location}"))
+                                .on_click(move |_, _, cx| {
+                                    copy_citation_path(&view_copy, &path_to_copy, cx);
+                                })
+                        });
+
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.primary.opacity(0.14))
+                                    .text_size(ui.px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(p.primary_on_tint)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .child(format!("[{}]", cite.index)),
+                            )
+                            .child(
+                                div()
+                                    .id(("citation-open", row_key))
+                                    .test_support()
+                                    .role(AccessRole::Button)
+                                    .aria_label(format!("Open {location}"))
+                                    .tooltip(text_tooltip(open_tooltip))
+                                    .track_focus(action_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .min_w_0()
+                                    .flex_shrink(1.)
+                                    .px(px(2.))
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(p.sidebar_hover))
+                                    .shale_focus_ring(p)
+                                    .on_click(move |event, _, cx| {
+                                        if !is_activation(event) || event.click_count() > 1 {
+                                            return;
+                                        }
+                                        view_open.update(cx, |this, cx| {
+                                            this.emit_command(AppCommand::OpenKnowledgeSource {
+                                                folder_id: folder_id_open.clone(),
+                                                relative_path: rel_open.clone(),
+                                                line: open_line,
+                                            });
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        render_citation_location(cite)
+                                            .text_size(ui.px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_family(mono.clone())
+                                            .font_features(tabular_mono_features())
+                                            .text_color(p.primary),
+                                    ),
+                            )
+                            // Tells apart equal relative paths in different folders.
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(ui.px(11.))
+                                    .text_color(p.muted_foreground)
+                                    .truncate()
+                                    .child(cite.folder_name.clone()),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                h_flex()
+                                    .gap(px(2.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new(("citation-reveal", row_key))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .tooltip("Reveal in folder")
+                                            .accessibility_label(format!(
+                                                "Reveal {location} in folder"
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                view_reveal.update(cx, |this, cx| {
+                                                    this.emit_command(
+                                                        AppCommand::RevealKnowledgeSource {
+                                                            folder_id: folder_id_reveal.clone(),
+                                                            relative_path: rel_reveal.clone(),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .when_some(copy_btn, |this, btn| this.child(btn)),
+                            )
+                    } else {
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.primary.opacity(0.14))
+                                    .text_size(ui.px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(p.primary_on_tint)
+                                    .whitespace_nowrap()
+                                    .child(format!("[{}]", cite.index)),
+                            )
+                            .child(
+                                render_citation_location(cite)
+                                    .text_size(ui.px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(p.foreground),
+                            )
+                            // Tells apart equal relative paths in different folders.
+                            .child(
+                                div()
+                                    .text_size(ui.px(11.))
+                                    .text_color(p.muted_foreground)
+                                    .truncate()
+                                    .child(cite.folder_name.clone()),
+                            )
+                    };
+
+                    let item_row = v_flex()
+                        .id(("citation-row", row_key))
                         .px(px(12.))
                         .py(px(8.))
                         .gap(px(3.))
                         .when(c_ix > 0, |this| {
                             this.border_t_1().border_color(p.border_subtle)
                         })
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(p.primary.opacity(0.14))
-                                        .text_size(ui.px(11.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .font_family(mono.clone())
-                                        .font_features(tabular_mono_features())
-                                        .text_color(p.primary_on_tint)
-                                        .whitespace_nowrap()
-                                        .child(format!("[{}]", cite.index)),
-                                )
-                                .child(
-                                    render_citation_location(cite)
-                                        .text_size(ui.px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .font_family(mono.clone())
-                                        .font_features(tabular_mono_features())
-                                        .text_color(p.foreground),
-                                )
-                                // Tells apart equal relative paths in different folders.
-                                .child(
-                                    div()
-                                        .text_size(ui.px(11.))
-                                        .text_color(p.muted_foreground)
-                                        .truncate()
-                                        .child(cite.folder_name.clone()),
-                                ),
-                        )
+                        .child(header_row)
                         .when_some(cite.status_notice(), |this, notice| {
                             this.child(
                                 div()
-                                    .id(("citation-status", ix * CITATION_IDS_PER_ROW + c_ix))
+                                    .id(("citation-status", row_key))
                                     .test_support()
                                     .a11y_static_text(notice)
                                     .text_size(ui.px(11.))
@@ -1804,52 +1955,116 @@ pub(super) fn render_message_row(
                                     .child(notice),
                             )
                         })
-                        .when_some(
-                            cite.url.clone().zip(link_focus.as_ref()),
-                            |row, (url, link_focus)| {
-                                // Citation URLs come from search services and providers. The row
-                                // cuts long ones, so the tooltip and the label show the real
-                                // address too.
-                                let destination = describe_destination(&url);
-                                row.child(
-                                    div()
-                                        .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
-                                        .test_support()
-                                        .role(AccessRole::Link)
-                                        .aria_label(format!("Open {destination}"))
-                                        .tooltip(text_tooltip(destination.clone()))
-                                        .track_focus(link_focus)
-                                        .tab_index(0)
-                                        .tab_stop(true)
-                                        .cursor_pointer()
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(gpui_kit::transparent_black())
-                                        .text_size(ui.px(11.5))
-                                        .font_family(mono.clone())
-                                        .text_color(p.primary)
-                                        .truncate()
-                                        .shale_focus_ring(p)
-                                        .child(destination)
-                                        .on_click(move |event, window, cx| {
-                                            follow_link(&url, event, window, cx);
-                                        }),
-                                )
-                            },
-                        )
+                        .when_some(cite.url.clone(), |row, url| {
+                            // Citation URLs come from search services and providers. The row
+                            // cuts long ones, so the tooltip and the label show the real
+                            // address too.
+                            let destination = describe_destination(&url);
+                            row.child(
+                                div()
+                                    .id(("citation-link", row_key))
+                                    .test_support()
+                                    .role(AccessRole::Link)
+                                    .aria_label(format!("Open {destination}"))
+                                    .tooltip(text_tooltip(destination.clone()))
+                                    .track_focus(action_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .text_size(ui.px(11.5))
+                                    .font_family(mono.clone())
+                                    .text_color(p.primary)
+                                    .truncate()
+                                    .shale_focus_ring(p)
+                                    .child(destination)
+                                    .on_click(move |event, window, cx| {
+                                        follow_link(&url, event, window, cx);
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(ui.px(12.))
                                 .line_height(ui.px(17.))
                                 .text_color(p.muted_foreground)
                                 .child(cite.excerpt.clone()),
-                        ),
-                );
+                        );
+
+                    let item_el = if is_local {
+                        let view_menu = view.downgrade();
+                        let folder_id_menu = cite.folder_id.clone();
+                        let rel_menu = cite.path.clone();
+                        let line_menu = cite.start_line;
+                        let copy_path_menu = copy_path;
+                        item_row
+                            .context_menu(move |menu, _, _| {
+                                let view_open = view_menu.clone();
+                                let folder_open = folder_id_menu.clone();
+                                let rel_open = rel_menu.clone();
+                                let view_reveal = view_menu.clone();
+                                let folder_reveal = folder_id_menu.clone();
+                                let rel_reveal = rel_menu.clone();
+                                let menu = menu
+                                    .item(
+                                        PopupMenuItem::new("Open")
+                                            .icon(IconName::ExternalLink)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view_open.update(cx, |this, cx| {
+                                                    this.emit_command(
+                                                        AppCommand::OpenKnowledgeSource {
+                                                            folder_id: folder_open.clone(),
+                                                            relative_path: rel_open.clone(),
+                                                            line: line_menu,
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Reveal in folder")
+                                            .icon(IconName::FolderOpen)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view_reveal.update(cx, |this, cx| {
+                                                    this.emit_command(
+                                                        AppCommand::RevealKnowledgeSource {
+                                                            folder_id: folder_reveal.clone(),
+                                                            relative_path: rel_reveal.clone(),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                if let Some(path_to_copy) = copy_path_menu.clone() {
+                                    let view_copy = view_menu.clone();
+                                    menu.item(
+                                        PopupMenuItem::new("Copy path")
+                                            .icon(IconName::Copy)
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(strong) = view_copy.upgrade() {
+                                                    copy_citation_path(&strong, &path_to_copy, cx);
+                                                }
+                                            }),
+                                    )
+                                } else {
+                                    menu
+                                }
+                            })
+                            .into_any_element()
+                    } else {
+                        item_row.into_any_element()
+                    };
+
+                    list = list.child(item_el);
+                }
+                drawer = drawer.child(list);
             }
-            drawer = drawer.child(list);
-        }
-        drawer
-    });
+            drawer
+        });
 
     // Inline MCP Tool Approval Cards
     let has_tool_calls = !tool_cards_data.is_empty();
@@ -2002,4 +2217,13 @@ fn render_citation_location(cite: &KnowledgeCitation) -> Div {
                 .flex_shrink_0()
                 .child(cite.line_suffix()),
         )
+}
+
+fn copy_citation_path(view: &Entity<ShaleRootView>, path: &str, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(path.to_owned()));
+    view.update(cx, |this, cx| {
+        this.state
+            .push_notification(NotificationLevel::Success, "Copied path", path.to_owned());
+        cx.notify();
+    });
 }

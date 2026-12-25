@@ -646,6 +646,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     let demo_citations = vec![
         KnowledgeCitation {
             index: 1,
+            folder_id: "demo-shale".into(),
             folder_name: "shale".into(),
             path: "crates/shale-ui/src/views/thread.rs".into(),
             start_line: 44,
@@ -656,6 +657,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         },
         KnowledgeCitation {
             index: 2,
+            folder_id: "demo-docs".into(),
             folder_name: "docs".into(),
             path: "architecture.md".into(),
             start_line: 112,

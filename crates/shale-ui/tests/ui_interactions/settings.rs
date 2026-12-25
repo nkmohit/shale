@@ -488,6 +488,98 @@ fn long_citation_paths_and_folder_names_keep_the_line_range_visible(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn local_citation_row_opens_reveals_copies_and_supports_enter(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.knowledge_folders[0].path = "/workspace/docs".into();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| {
+            s.scroll_to_offset(
+                gpui_kit::ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(220.),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("citation-pill-1", cx);
+        window.render_frame(cx);
+
+        let citation_ix = (shale_core::KnowledgeCitation::MAX_INDEX + 1) + 1;
+        let open_id = ("citation-open", citation_ix);
+        let reveal_id = ("citation-reveal", citation_ix);
+        let copy_id = ("citation-copy-path", citation_ix);
+
+        window.click(open_id, cx);
+        let mut reached = false;
+        for _ in 0..200 {
+            window.press("tab", cx);
+            if window.try_find(open_id).and_then(|node| node.focused()) == Some(true) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "citation-open should be reachable with Tab");
+        window.press("enter", cx);
+        window.click(reveal_id, cx);
+        window.click(copy_id, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let emitted: Vec<_> = commands
+        .lock()
+        .expect("commands lock")
+        .iter()
+        .map(|cmd| match cmd {
+            AppCommand::OpenKnowledgeSource {
+                folder_id,
+                relative_path,
+                line,
+            } => (
+                "open",
+                folder_id.clone(),
+                relative_path.clone(),
+                Some(*line),
+            ),
+            AppCommand::RevealKnowledgeSource {
+                folder_id,
+                relative_path,
+            } => ("reveal", folder_id.clone(), relative_path.clone(), None),
+            other => panic!("unexpected command: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        emitted,
+        vec![
+            (
+                "open",
+                "demo-docs".to_owned(),
+                "architecture.md".to_owned(),
+                Some(112),
+            ),
+            (
+                "open",
+                "demo-docs".to_owned(),
+                "architecture.md".to_owned(),
+                Some(112),
+            ),
+            (
+                "reveal",
+                "demo-docs".to_owned(),
+                "architecture.md".to_owned(),
+                None,
+            ),
+        ]
+    );
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("/workspace/docs/architecture.md"));
+}
+
+#[gpui_kit::test]
 fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mut TestAppContext) {
     // Plain-text Markdown stripper verification
     let plain = shale_ui::strip_markdown_plain("### Heading\n> **Bold** `code` text");

@@ -294,9 +294,33 @@ fn test_engine_state_with_store(
     (state, event_rx)
 }
 
+pub(super) fn test_engine_state_with_config(
+    config: EngineConfig,
+) -> (
+    Arc<EngineState>,
+    CoreEventReceiver,
+    mpsc::Receiver<shale_core::Notice>,
+) {
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store");
+    test_engine_state_with_store_config_and_notices(store, secrets, config)
+}
+
 fn test_engine_state_with_store_and_notices(
     store: Store,
     secrets: Arc<dyn SecretStore>,
+) -> (
+    Arc<EngineState>,
+    CoreEventReceiver,
+    mpsc::Receiver<shale_core::Notice>,
+) {
+    test_engine_state_with_store_config_and_notices(store, secrets, EngineConfig::default())
+}
+
+fn test_engine_state_with_store_config_and_notices(
+    store: Store,
+    secrets: Arc<dyn SecretStore>,
+    config: EngineConfig,
 ) -> (
     Arc<EngineState>,
     CoreEventReceiver,
@@ -312,7 +336,7 @@ fn test_engine_state_with_store_and_notices(
         event_tx,
         event_broadcaster: LazyEventBroadcaster::default(),
         notice_tx,
-        config: EngineConfig::default(),
+        config,
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
         tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES, MAX_CACHED_TREE_BYTES)),

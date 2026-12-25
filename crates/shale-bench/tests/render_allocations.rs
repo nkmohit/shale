@@ -161,6 +161,7 @@ fn thread_frame(hidden_bytes: usize) -> AllocationCount {
         (1..=CITATIONS)
             .map(|index| KnowledgeCitation {
                 index,
+                folder_id: "notes".into(),
                 folder_name: "notes".into(),
                 path: "log.md".into(),
                 start_line: 1,
