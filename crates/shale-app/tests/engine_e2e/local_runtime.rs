@@ -438,16 +438,18 @@ async fn a_prompt_that_an_old_server_cut_is_reported() {
 
 #[tokio::test]
 async fn a_summary_of_chinese_text_is_kept_when_only_the_estimate_is_too_high() {
-    // The server reads everything. The estimate has 10,000 tokens and does not fit.
+    // The estimate (~10,000 tokens) fits inside the configured 16,384 window, so compaction sends
+    // one request; the server reports 5,500 real tokens (below the 60% warning threshold of the
+    // estimate, yet above `sent_at_least` ~5,000), so the summary is kept with a warning.
     let (base_url, _requests) = spawn_mock_ollama(Mock {
-        prompt_tokens: 6_000,
+        prompt_tokens: 5_500,
         old_version: true,
         ..Mock::default()
     })
     .await;
     let mut chat = Chat::start(base_url).await;
     chat.save(OllamaSettings {
-        context_tokens: Some(8_192),
+        context_tokens: Some(16_384),
         ..OllamaSettings::default()
     })
     .await;
@@ -461,8 +463,10 @@ async fn a_summary_of_chinese_text_is_kept_when_only_the_estimate_is_too_high() 
 
 #[tokio::test]
 async fn a_summary_of_a_cut_chat_is_replaced_by_the_outline() {
+    // Simulate an old server that silently drops most of a chunked prompt even after proactive
+    // chunking sized each request to the configured 4,096 context.
     let (base_url, _requests) = spawn_mock_ollama(Mock {
-        prompt_tokens: 6_000,
+        prompt_tokens: 500,
         old_version: true,
         ..Mock::default()
     })

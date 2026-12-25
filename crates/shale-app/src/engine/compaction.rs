@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use shale_core::{
-    ConversationId, CoreEvent, ImageTokenRule, Message, MessageId, ModelParams, NoticeScope,
-    NotificationLevel, OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId, ProviderKind, Role, TextOrigin,
-    UsageSource, build_compaction_prompt, clean_imported_messages, clean_outside_text,
-    estimate_message_tokens_for, origins_that_suspend_grants, truncate_graphemes,
+    ConversationId, CoreEvent, ImageTokenRule, MESSAGE_OVERHEAD_TOKENS, Message, MessageId,
+    ModelParams, NoticeScope, NotificationLevel, OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId,
+    ProviderKind, Role, TextOrigin, UsageSource, clean_imported_messages, clean_outside_text,
+    estimate_message_tokens_for, estimate_tokens, max_input_tokens, origins_that_suspend_grants,
+    reserved_output_tokens, truncate_graphemes,
 };
 use shale_mcp::apply_tool_output_budget;
 use tokio::sync::oneshot;
@@ -16,10 +17,43 @@ use tokio_util::sync::CancellationToken;
 use super::notices::with_notice_scope;
 use super::scheduler::{BackgroundTaskKey, BoxedTask};
 use super::titles::{CompletionRequest, collect_provider_completion};
+use super::utility_completion::{CompletionError, REASONING_MAX_TOKENS_FACTOR};
 use super::*;
 
-/// Longest time the provider gets to answer before the offline summary is used.
+/// Longest time the provider gets to answer each compaction request before timing out.
 const COMPACTION_PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default output cap for each compaction summary request.
+const DEFAULT_COMPACTION_MAX_TOKENS: u32 = 1024;
+
+/// Minimum input token budget we will shrink a compaction chunk down to.
+const MIN_CHUNK_INPUT_TOKENS: usize = 128;
+
+/// Maximum number of times we halve the chunk budget after prompt-too-long errors.
+const MAX_BUDGET_SHRINKS: usize = 8;
+
+/// Maximum total provider calls issued for a single branch compaction (map + reduce + retries).
+const MAX_COMPACTION_REQUESTS: usize = 32;
+
+/// Single-pass compaction prompt header (matches [`build_compaction_prompt`]).
+const SINGLE_PASS_PROMPT_HEADER: &str = "Summarize the following earlier conversation turns concisely so work can continue seamlessly. \
+     Organize into three sections: Key Decisions, Open Tasks, and Code/File References.\n\n";
+
+/// Conservative header used when sizing multi-chunk map prompts so chunk numbering never pushes
+/// a chunk over the budget.
+const MAP_SIZING_HEADER: &str = "Summarize part 99 of 99 of the following earlier conversation turns concisely so work can continue seamlessly. \
+     Organize into three sections: Key Decisions, Open Tasks, and Code/File References. \
+     Preserve concrete details, file paths, decisions, and unresolved tasks.\n\n";
+
+/// Conservative header used when sizing reduce prompts so chunk numbering never pushes a batch
+/// over the budget.
+const REDUCE_SIZING_HEADER: &str = "Combine part 99 of 99 of the following partial conversation summaries concisely so work can continue seamlessly. \
+     Organize into three sections: Key Decisions, Open Tasks, and Code/File References. \
+     Remove duplicates while preserving concrete details, file paths, decisions, and unresolved tasks.\n\n";
+
+/// Per-entry framing allowance when packing entries into a chunk (`[assistant]\n` + `\n\n` = 7
+/// tokens; `estimate_tokens` counts each newline as 1 token and `assistant` as 2 tokens).
+const ENTRY_OVERHEAD_TOKENS: usize = 7;
 
 /// Maximum number of tool outputs quoted in the offline compaction summary.
 const MAX_SUMMARY_TOOL_OUTPUTS: usize = 4;
@@ -158,20 +192,269 @@ pub(super) fn build_offline_compaction_summary(path: &[Message]) -> String {
     out
 }
 
-/// Builds the summary request, with imported tool rows held to the same `budget` as in
-/// a chat request.
-fn budgeted_compaction_prompt(path: &[Message], budget: ToolOutputBudget) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryLabel {
+    Role(Role),
+    Part(usize),
+}
+
+impl std::fmt::Display for EntryLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Role(role) => write!(f, "{role}"),
+            Self::Part(number) => write!(f, "Part {number}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromptEntry {
+    label: EntryLabel,
+    content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassMode {
+    Map,
+    Reduce,
+}
+
+impl PassMode {
+    const fn sizing_header(self) -> &'static str {
+        match self {
+            Self::Map => MAP_SIZING_HEADER,
+            Self::Reduce => REDUCE_SIZING_HEADER,
+        }
+    }
+
+    fn render_header(self, index: usize, total: usize, single_pass: bool) -> String {
+        match (self, single_pass, total) {
+            (Self::Map, true, _) => SINGLE_PASS_PROMPT_HEADER.to_owned(),
+            (Self::Map, false, _) => format!(
+                "Summarize part {index} of {total} of the following earlier conversation turns concisely so work can continue seamlessly. \
+                 Organize into three sections: Key Decisions, Open Tasks, and Code/File References. \
+                 Preserve concrete details, file paths, decisions, and unresolved tasks.\n\n"
+            ),
+            (Self::Reduce, _, 1) => {
+                "Combine the following partial conversation summaries into one concise, cohesive summary so work can continue seamlessly. \
+                 Organize into three sections: Key Decisions, Open Tasks, and Code/File References. \
+                 Remove duplicates while preserving concrete details, file paths, decisions, and unresolved tasks.\n\n"
+                    .to_owned()
+            }
+            (Self::Reduce, _, _) => format!(
+                "Combine part {index} of {total} of the following partial conversation summaries concisely so work can continue seamlessly. \
+                 Organize into three sections: Key Decisions, Open Tasks, and Code/File References. \
+                 Remove duplicates while preserving concrete details, file paths, decisions, and unresolved tasks.\n\n"
+            ),
+        }
+    }
+}
+
+fn render_prompt(header: &str, entries: &[PromptEntry]) -> String {
+    let mut out = String::from(header);
+    for entry in entries {
+        out.push('[');
+        out.push_str(&entry.label.to_string());
+        out.push_str("]\n");
+        out.push_str(entry.content.trim());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+/// Computes the per-request input token budget for compaction prompts, reserving space for the
+/// summary output and a safety margin for tokenizer variance. Returns `None` when neither a
+/// context window nor a documented max-input limit is known.
+fn compaction_input_budget_tokens(
+    context_window: Option<u32>,
+    max_input: Option<usize>,
+    provider: ProviderKind,
+    model_id: &str,
+    max_output_tokens: u32,
+    model_max_output: u32,
+    is_reasoning_model: bool,
+) -> Option<usize> {
+    let effective_max_output = if is_reasoning_model {
+        max_output_tokens.saturating_mul(REASONING_MAX_TOKENS_FACTOR)
+    } else {
+        max_output_tokens
+    };
+    let reserved = reserved_output_tokens(
+        provider,
+        model_id,
+        Some(effective_max_output),
+        model_max_output,
+    );
+    let raw_limit = match (context_window.map(|w| w as usize), max_input) {
+        (Some(window), Some(limit)) => window.saturating_sub(reserved).min(limit),
+        (Some(window), None) => window.saturating_sub(reserved),
+        (None, Some(limit)) => limit,
+        (None, None) => return None,
+    };
+    let margin = (raw_limit.saturating_mul(15) / 100)
+        .clamp(256, 32_000)
+        .min(raw_limit / 2);
+    Some(raw_limit.saturating_sub(margin).max(MIN_CHUNK_INPUT_TOKENS))
+}
+
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Splits a single oversized message body into non-empty chunks whose estimated token count fits
+/// within `max_content_tokens`, preferring line and whitespace boundaries without ever splitting
+/// a UTF-8 character.
+fn split_content_to_fit(content: &str, max_content_tokens: usize) -> Vec<String> {
+    let limit = max_content_tokens.max(1);
+    let mut remaining = content.trim();
+    let mut parts = Vec::new();
+    while !remaining.is_empty() {
+        let rem_tokens = estimate_tokens(remaining);
+        if rem_tokens <= limit {
+            parts.push(remaining.to_owned());
+            break;
+        }
+        let mut end = remaining.len().saturating_mul(limit) / rem_tokens.max(1);
+        end = floor_char_boundary(remaining, end.clamp(1, remaining.len()));
+        if end == 0 {
+            end = remaining
+                .chars()
+                .next()
+                .map_or(remaining.len(), char::len_utf8);
+        } else {
+            let nl_floor = floor_char_boundary(remaining, end.saturating_mul(3) / 4);
+            let ws_floor = floor_char_boundary(remaining, end.saturating_mul(9) / 10);
+            if let Some(pos) = remaining[nl_floor..end].rfind('\n') {
+                end = nl_floor + pos + 1;
+            } else if let Some(pos) = remaining[ws_floor..end].rfind(char::is_whitespace) {
+                end = ws_floor + pos;
+            }
+            end = floor_char_boundary(remaining, end);
+            if end == 0 {
+                end = remaining
+                    .chars()
+                    .next()
+                    .map_or(remaining.len(), char::len_utf8);
+            }
+        }
+        while estimate_tokens(&remaining[..end]) > limit {
+            let piece_tokens = estimate_tokens(&remaining[..end]);
+            let next_end = end.saturating_mul(limit) / piece_tokens.max(limit.saturating_add(1));
+            let next_end = floor_char_boundary(remaining, next_end.min(end.saturating_sub(1)));
+            if next_end == 0 {
+                end = remaining
+                    .chars()
+                    .next()
+                    .map_or(remaining.len(), char::len_utf8);
+                break;
+            }
+            end = next_end;
+        }
+        let piece = remaining[..end].trim();
+        if !piece.is_empty() {
+            parts.push(piece.to_owned());
+        }
+        remaining = remaining[end..].trim_start();
+    }
+    parts
+}
+
+fn entry_estimated_tokens(entry: &PromptEntry) -> usize {
+    estimate_tokens(&entry.content).saturating_add(ENTRY_OVERHEAD_TOKENS)
+}
+
+/// Packs `entries` into chronological chunks whose rendered prompt stays within `budget_tokens`.
+/// When `budget_tokens` is `None`, returns all entries in a single chunk.
+fn split_entries_for_budget(
+    entries: &[PromptEntry],
+    budget_tokens: Option<usize>,
+    sizing_header: &str,
+) -> Vec<Vec<PromptEntry>> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let Some(budget) = budget_tokens else {
+        return vec![entries.to_vec()];
+    };
+    let single_header_tokens =
+        estimate_tokens(SINGLE_PASS_PROMPT_HEADER).saturating_add(MESSAGE_OVERHEAD_TOKENS);
+    let total_entry_tokens: usize = entries.iter().fold(0usize, |acc, entry| {
+        acc.saturating_add(entry_estimated_tokens(entry))
+    });
+    if sizing_header == MAP_SIZING_HEADER
+        && total_entry_tokens.saturating_add(single_header_tokens) <= budget
+    {
+        return vec![entries.to_vec()];
+    }
+    let header_tokens = estimate_tokens(sizing_header).saturating_add(MESSAGE_OVERHEAD_TOKENS);
+    let body_budget = budget.saturating_sub(header_tokens).max(1);
+    if total_entry_tokens <= body_budget {
+        return vec![entries.to_vec()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_tokens = 0usize;
+
+    for entry in entries {
+        let tokens = entry_estimated_tokens(entry);
+        let pieces: Vec<PromptEntry> = if tokens > body_budget {
+            let max_content_tokens = body_budget.saturating_sub(ENTRY_OVERHEAD_TOKENS).max(1);
+            split_content_to_fit(&entry.content, max_content_tokens)
+                .into_iter()
+                .map(|content| PromptEntry {
+                    label: entry.label,
+                    content,
+                })
+                .collect()
+        } else {
+            vec![entry.clone()]
+        };
+        for piece in pieces {
+            let piece_tokens = entry_estimated_tokens(&piece);
+            if !current.is_empty() && current_tokens.saturating_add(piece_tokens) > body_budget {
+                chunks.push(std::mem::take(&mut current));
+                current_tokens = 0;
+            }
+            current_tokens = current_tokens.saturating_add(piece_tokens);
+            current.push(piece);
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Converts a branch snapshot into prompt entries, with imported tool rows held to the same
+/// `budget` as in a chat request.
+fn compaction_entries(path: &[Message], budget: ToolOutputBudget) -> Vec<PromptEntry> {
     let mut messages = path.to_vec();
     for msg in &mut messages {
         // The prompt has no native tool outputs, so they must not use up the budget.
         msg.tool_calls.clear();
     }
     apply_tool_output_budget(&mut messages, budget);
-    let sent: Vec<&Message> = messages
-        .iter()
+    messages
+        .into_iter()
         .filter(|msg| msg.role != Role::Tool || !msg.content.is_empty())
-        .collect();
-    build_compaction_prompt(&sent)
+        .map(|msg| PromptEntry {
+            label: EntryLabel::Role(msg.role),
+            content: msg.content.trim().to_owned(),
+        })
+        .collect()
+}
+
+/// Builds the summary request, with imported tool rows held to the same `budget` as in
+/// a chat request.
+#[cfg(test)]
+fn budgeted_compaction_prompt(path: &[Message], budget: ToolOutputBudget) -> String {
+    let entries = compaction_entries(path, budget);
+    render_prompt(SINGLE_PASS_PROMPT_HEADER, &entries)
 }
 
 /// One compaction between its [`AppCommand::CompactBranch`] and its terminal event.
@@ -612,53 +895,69 @@ async fn run_branch_compaction(
     let image_rule = ImageTokenRule::for_model(req.provider, &req.model_id);
     let tokens_before = path_tokens(&snapshot.path, image_rule);
     let compacted_count = snapshot.path.len();
-    let budget = state.config.tool_output_budget.unwrap_or_else(|| {
-        ToolOutputBudget::for_context_window(state.cached_context_window(
-            provider_id,
-            req.provider,
-            &req.model_id,
-        ))
-    });
+    let context_window = state.cached_context_window(provider_id, req.provider, &req.model_id);
+    let model_info =
+        provider_id.and_then(|pid| state.cached_model_info(pid, req.provider, &req.model_id));
+    let is_reasoning_model = model_info
+        .as_ref()
+        .is_some_and(|model| model.supports_reasoning);
+    let model_max_output = model_info.map_or(0, |model| model.max_output_tokens);
+    let budget = state
+        .config
+        .tool_output_budget
+        .unwrap_or_else(|| ToolOutputBudget::for_context_window(context_window));
     // The summary becomes a system message, so nothing hidden may reach it.
     clean_imported_messages(&mut snapshot.path);
-    let compaction_prompt = budgeted_compaction_prompt(&snapshot.path, budget);
+    let entries = compaction_entries(&snapshot.path, budget);
+
+    let max_output_tokens = req
+        .params
+        .max_tokens
+        .unwrap_or(DEFAULT_COMPACTION_MAX_TOKENS)
+        .min(DEFAULT_COMPACTION_MAX_TOKENS);
+    let input_budget = compaction_input_budget_tokens(
+        context_window,
+        max_input_tokens(&req.model_id),
+        req.provider,
+        &req.model_id,
+        max_output_tokens,
+        model_max_output,
+        is_reasoning_model,
+    );
 
     let summary_params = ModelParams {
         temperature: Some(0.2),
-        max_tokens: Some(req.params.max_tokens.unwrap_or(1024).min(1024)),
+        max_tokens: Some(max_output_tokens),
         local_only: req.params.local_only,
         ..ModelParams::default()
     };
 
     let model_id = req.model_id.clone();
-    let completion = collect_provider_completion(
+    let result = summarize_branch(
         &state,
-        CompletionRequest {
-            source: UsageSource::Compaction,
+        &run.cancel,
+        SummarizeTarget {
             provider_id,
-            client: None,
             provider: req.provider,
             model_id: req.model_id,
-            prompt: compaction_prompt,
             params: summary_params,
-            timeout: COMPACTION_PROVIDER_TIMEOUT,
         },
-        &run.cancel,
+        entries,
+        input_budget,
     )
     .await;
-    // Recorded before the stop check below: the request was billed either way.
-    for usage in completion.usage {
-        state.record_ledger_usage(usage).await;
-    }
     // Checked before the offline fallback: a stopped compaction must not write any summary.
     if run.cancel.is_cancelled() {
         return;
     }
-    let (text, fallback) = match completion.text {
+    let (text, fallback) = match result {
         Ok(summary) => (summary, None),
         Err(reason) => (
             build_offline_compaction_summary(&snapshot.path),
-            Some(OutlineFallback { model_id, reason }),
+            Some(OutlineFallback {
+                model_id,
+                reason: reason.to_string(),
+            }),
         ),
     };
     let text = clean_outside_text(&text);
@@ -687,6 +986,177 @@ async fn run_branch_compaction(
     if let Ok(Err(failure)) = persisted {
         run.fail(failure);
     }
+}
+
+struct SummarizeTarget {
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: String,
+    params: ModelParams,
+}
+
+/// Summarizes `entries` in a single pass when they fit the model's input budget, or via
+/// hierarchical map-reduce chunking (with reactive halving on prompt-too-long errors) when the
+/// branch exceeds the window.
+async fn summarize_branch(
+    state: &Arc<EngineState>,
+    cancel: &CancellationToken,
+    target: SummarizeTarget,
+    entries: Vec<PromptEntry>,
+    mut effective_budget: Option<usize>,
+) -> Result<String, CompletionError> {
+    if entries.is_empty() {
+        return Err(CompletionError::other("there was no text to summarize"));
+    }
+    let mut budget_shrinks = 0usize;
+    let mut requests_used = 0usize;
+
+    let mut summaries = run_summary_pass(
+        state,
+        cancel,
+        &target,
+        PassMode::Map,
+        entries,
+        &mut effective_budget,
+        &mut budget_shrinks,
+        &mut requests_used,
+    )
+    .await?;
+
+    while summaries.len() > 1 {
+        let prev_count = summaries.len();
+        let prev_bytes: usize = summaries.iter().map(String::len).sum();
+        let reduce_entries: Vec<PromptEntry> = summaries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, content)| PromptEntry {
+                label: EntryLabel::Part(idx + 1),
+                content,
+            })
+            .collect();
+        let next = run_summary_pass(
+            state,
+            cancel,
+            &target,
+            PassMode::Reduce,
+            reduce_entries,
+            &mut effective_budget,
+            &mut budget_shrinks,
+            &mut requests_used,
+        )
+        .await?;
+        let next_bytes: usize = next.iter().map(String::len).sum();
+        if next.len() >= prev_count && next_bytes >= prev_bytes {
+            return Err(CompletionError::other(
+                "combining the partial summaries did not shorten the branch",
+            ));
+        }
+        summaries = next;
+    }
+
+    summaries
+        .into_iter()
+        .next()
+        .ok_or_else(|| CompletionError::other("the model returned an empty answer"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_summary_pass(
+    state: &Arc<EngineState>,
+    cancel: &CancellationToken,
+    target: &SummarizeTarget,
+    mode: PassMode,
+    entries: Vec<PromptEntry>,
+    effective_budget: &mut Option<usize>,
+    budget_shrinks: &mut usize,
+    requests_used: &mut usize,
+) -> Result<Vec<String>, CompletionError> {
+    let mut pending: VecDeque<Vec<PromptEntry>> =
+        split_entries_for_budget(&entries, *effective_budget, mode.sizing_header()).into();
+    let mut was_split = pending.len() > 1;
+    let mut outputs = Vec::new();
+
+    while let Some(chunk) = pending.pop_front() {
+        if cancel.is_cancelled() {
+            return Err(CompletionError::other("the request was cancelled"));
+        }
+        if *requests_used >= MAX_COMPACTION_REQUESTS {
+            return Err(CompletionError::other(format!(
+                "the branch is too long to summarize within {MAX_COMPACTION_REQUESTS} requests"
+            )));
+        }
+        let total = outputs.len() + 1 + pending.len();
+        let single_pass = mode == PassMode::Map && !was_split && total == 1;
+        let header = mode.render_header(outputs.len() + 1, total, single_pass);
+        let prompt = render_prompt(&header, &chunk);
+
+        *requests_used += 1;
+        let completion = collect_provider_completion(
+            state,
+            CompletionRequest {
+                source: UsageSource::Compaction,
+                provider_id: target.provider_id,
+                client: None,
+                provider: target.provider,
+                model_id: target.model_id.clone(),
+                prompt: prompt.clone(),
+                params: target.params.clone(),
+                timeout: COMPACTION_PROVIDER_TIMEOUT,
+            },
+            cancel,
+        )
+        .await;
+        // Recorded before the stop check below: the request was billed either way.
+        for usage in completion.usage {
+            state.record_ledger_usage(usage).await;
+        }
+        if cancel.is_cancelled() {
+            return Err(CompletionError::other("the request was cancelled"));
+        }
+        match completion.text {
+            Ok(summary) => outputs.push(clean_outside_text(&summary)),
+            Err(err) if err.prompt_too_long => {
+                if *budget_shrinks >= MAX_BUDGET_SHRINKS {
+                    return Err(err);
+                }
+                let prompt_tokens =
+                    estimate_tokens(&prompt).saturating_add(MESSAGE_OVERHEAD_TOKENS);
+                let new_budget = prompt_tokens / 2;
+                let header_tokens =
+                    estimate_tokens(mode.sizing_header()).saturating_add(MESSAGE_OVERHEAD_TOKENS);
+                if new_budget < MIN_CHUNK_INPUT_TOKENS || new_budget <= header_tokens + 8 {
+                    return Err(err);
+                }
+                if effective_budget.is_some_and(|prev| new_budget >= prev) {
+                    return Err(err);
+                }
+                let resplit_chunk =
+                    split_entries_for_budget(&chunk, Some(new_budget), mode.sizing_header());
+                let Some(first) = resplit_chunk.first() else {
+                    return Err(err);
+                };
+                if resplit_chunk.len() == 1
+                    && render_prompt(&mode.render_header(1, 1, false), first).len() >= prompt.len()
+                {
+                    return Err(err);
+                }
+                *effective_budget = Some(new_budget);
+                *budget_shrinks += 1;
+                was_split = true;
+                let remaining_entries: Vec<PromptEntry> = pending.drain(..).flatten().collect();
+                let resplit_rest = split_entries_for_budget(
+                    &remaining_entries,
+                    Some(new_budget),
+                    mode.sizing_header(),
+                );
+                pending.extend(resplit_chunk);
+                pending.extend(resplit_rest);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(outputs)
 }
 
 /// Writes the summary branch and announces it. Runs on the conversation lane.
@@ -924,5 +1394,183 @@ mod tests {
     fn offline_summary_has_no_tool_section_without_tool_rows() {
         let user = Message::user(ConversationId::new(), None, "hello");
         assert!(!build_offline_compaction_summary(&[user]).contains("Tool Outputs"));
+    }
+
+    #[test]
+    fn single_pass_prompt_matches_core_builder() {
+        let conv = ConversationId::new();
+        let u = Message::user(conv, None, "  Evaluate WAL checkpoints  ");
+        let a = Message::assistant(
+            conv,
+            Some(u.id),
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "Keep single-pass accounting.",
+            shale_core::MessageStatus::Complete,
+        );
+        let entries = compaction_entries(
+            &[u.clone(), a.clone()],
+            ToolOutputBudget::for_context_window(Some(8_192)),
+        );
+        assert_eq!(
+            render_prompt(SINGLE_PASS_PROMPT_HEADER, &entries),
+            shale_core::build_compaction_prompt(&[&u, &a])
+        );
+    }
+
+    #[test]
+    fn input_budget_reserves_output_and_margin() {
+        // 200K non-reasoning model reserves 1,024 output + 15% safety margin.
+        let haiku = compaction_input_budget_tokens(
+            Some(200_000),
+            None,
+            ProviderKind::Anthropic,
+            "claude-haiku-4-5",
+            1_024,
+            8_192,
+            false,
+        );
+        assert_eq!(haiku, Some(169_130));
+
+        // Reasoning model reserves 4x output tokens.
+        let reasoning = compaction_input_budget_tokens(
+            Some(200_000),
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-5",
+            1_024,
+            16_384,
+            true,
+        );
+        assert_eq!(reasoning, Some(166_519));
+
+        // Gemini 2.5+ has a separate output budget.
+        let gemini = compaction_input_budget_tokens(
+            Some(1_048_576),
+            None,
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            1_024,
+            65_536,
+            true,
+        );
+        assert_eq!(gemini, Some(1_016_576));
+
+        // max_input caps the usable budget even when the window is larger.
+        let capped = compaction_input_budget_tokens(
+            Some(1_050_000),
+            Some(272_000),
+            ProviderKind::OpenAi,
+            "gpt-5",
+            1_024,
+            16_384,
+            false,
+        );
+        assert_eq!(capped, Some(240_000));
+
+        // Tiny window floors at MIN_CHUNK_INPUT_TOKENS rather than panicking or skipping.
+        let tiny = compaction_input_budget_tokens(
+            Some(500),
+            None,
+            ProviderKind::Ollama,
+            "tiny",
+            1_024,
+            1_024,
+            false,
+        );
+        assert_eq!(tiny, Some(MIN_CHUNK_INPUT_TOKENS));
+
+        // Unknown window with no max_input returns None (single pass + reactive split).
+        assert_eq!(
+            compaction_input_budget_tokens(
+                None,
+                None,
+                ProviderKind::OpenAiCompatible,
+                "custom",
+                1_024,
+                0,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn split_entries_keeps_small_branches_single_pass_and_splits_oversized_ones() {
+        let small = vec![
+            PromptEntry {
+                label: EntryLabel::Role(Role::User),
+                content: "Short question".into(),
+            },
+            PromptEntry {
+                label: EntryLabel::Role(Role::Assistant),
+                content: "Short answer".into(),
+            },
+        ];
+        assert_eq!(
+            split_entries_for_budget(&small, Some(2_000), MAP_SIZING_HEADER).len(),
+            1
+        );
+
+        let large: Vec<PromptEntry> = (0..12)
+            .map(|i| PromptEntry {
+                label: EntryLabel::Role(if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                }),
+                content: format!("Turn {i}: {}", "detailed context words ".repeat(40)),
+            })
+            .collect();
+        let budget = 300;
+        let chunks = split_entries_for_budget(&large, Some(budget), MAP_SIZING_HEADER);
+        assert!(
+            chunks.len() >= 3,
+            "expected multiple chunks, got {}",
+            chunks.len()
+        );
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let prompt = render_prompt(
+                &PassMode::Map.render_header(idx + 1, chunks.len(), false),
+                chunk,
+            );
+            let tokens = estimate_tokens(&prompt).saturating_add(MESSAGE_OVERHEAD_TOKENS);
+            assert!(
+                tokens <= budget,
+                "chunk {idx} exceeded budget: {tokens} > {budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_single_oversized_message_is_utf8_safe_and_bounded() {
+        for body in [
+            "a".repeat(2_000),
+            "line of text\n".repeat(400),
+            "中文日志信息😀".repeat(300),
+        ] {
+            let entries = vec![PromptEntry {
+                label: EntryLabel::Role(Role::User),
+                content: body,
+            }];
+            let budget = 200;
+            let chunks = split_entries_for_budget(&entries, Some(budget), MAP_SIZING_HEADER);
+            assert!(
+                chunks.len() > 1,
+                "expected oversized single message to split"
+            );
+            for (idx, chunk) in chunks.iter().enumerate() {
+                assert!(!chunk.is_empty());
+                let prompt = render_prompt(
+                    &PassMode::Map.render_header(idx + 1, chunks.len(), false),
+                    chunk,
+                );
+                let tokens = estimate_tokens(&prompt).saturating_add(MESSAGE_OVERHEAD_TOKENS);
+                assert!(
+                    tokens <= budget,
+                    "single-message chunk {idx} exceeded budget: {tokens} > {budget}"
+                );
+            }
+        }
     }
 }

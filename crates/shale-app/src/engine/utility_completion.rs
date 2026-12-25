@@ -6,7 +6,9 @@ use futures::StreamExt as _;
 use shale_core::{
     ConversationId, KeepLoaded, Message, ModelParams, NotificationLevel, ProviderConfig, TokenUsage,
 };
-use shale_providers::{ChatRequest, FinishReason, LlmProvider, PromptReuse, StreamPart};
+use shale_providers::{
+    ChatRequest, FinishReason, LlmProvider, PromptReuse, ProviderError, StreamPart,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::EngineState;
@@ -17,7 +19,89 @@ use super::local_runtime::{local_prompt_tokens, possible_overestimate};
 const MIN_REASONING_MAX_TOKENS: u32 = 512;
 
 /// How much larger the output limit is for a model that may think first.
-const REASONING_MAX_TOKENS_FACTOR: u32 = 4;
+pub(super) const REASONING_MAX_TOKENS_FACTOR: u32 = 4;
+
+/// Failure returned by a utility completion, keeping whether the prompt exceeded the model's
+/// input limit so callers such as branch compaction can split and retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CompletionError {
+    pub(super) message: String,
+    pub(super) prompt_too_long: bool,
+}
+
+impl CompletionError {
+    pub(super) fn other(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            prompt_too_long: false,
+        }
+    }
+
+    pub(super) fn prompt_too_long(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            prompt_too_long: true,
+        }
+    }
+
+    pub(super) fn from_provider(err: ProviderError) -> Self {
+        let prompt_too_long = is_context_length_error(&err);
+        Self {
+            message: err.to_string(),
+            prompt_too_long,
+        }
+    }
+}
+
+impl std::fmt::Display for CompletionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Returns `true` when `err` indicates the provider rejected the request because the prompt
+/// exceeded the model's context window or input token limit.
+pub(super) fn is_context_length_error(err: &ProviderError) -> bool {
+    let (status, message) = match err {
+        ProviderError::Http { status, message } if matches!(status, 400 | 413 | 422) => {
+            (*status, message)
+        }
+        _ => return false,
+    };
+    let lower = message.to_ascii_lowercase();
+    if status == 413 && !lower.contains("image") {
+        return true;
+    }
+    const NEEDLES: &[&str] = &[
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "context size",
+        "maximum context",
+        "max context",
+        "prompt is too long",
+        "prompt too long",
+        "prompt too large",
+        "prompt exceeds",
+        "prompt token limit",
+        "prompt tokens limit",
+        "input is too long",
+        "input too long",
+        "input too large",
+        "input token count",
+        "too many tokens",
+        "token limit exceeded",
+        "exceeds the maximum number of tokens",
+        "exceeds maximum token",
+        "exceeds the available context",
+        "exceeds model",
+        "request too large",
+        "request_too_large",
+        "payload too large",
+        "reduce the length of the messages",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
 
 pub(super) struct UtilityCompletion {
     pub(super) model_id: String,
@@ -33,9 +117,9 @@ pub(super) struct UtilityCompletion {
 struct CollectedOutput {
     text: String,
     reasoning: String,
-    hit_token_limit: bool,
+    finish_reason: Option<FinishReason>,
     refused: bool,
-    error: Option<String>,
+    error: Option<ProviderError>,
 }
 
 /// Runs `request` and returns the trimmed answer without any thinking.
@@ -45,7 +129,8 @@ struct CollectedOutput {
 /// added to `reported`, also when it fails or this future is dropped.
 ///
 /// # Errors
-/// Returns a user-facing reason when there is no usable text.
+/// Returns a [`CompletionError`] when there is no complete, usable text — including refusals,
+/// mid-stream errors after partial text, and replies truncated by `Length` or `ContextWindow`.
 pub(super) async fn run_utility_completion(
     state: &Arc<EngineState>,
     cfg: &ProviderConfig,
@@ -53,7 +138,7 @@ pub(super) async fn run_utility_completion(
     request: UtilityCompletion,
     cancel: &CancellationToken,
     reported: &mut Vec<TokenUsage>,
-) -> Result<String, String> {
+) -> Result<String, CompletionError> {
     let mut minimize_reasoning = request.is_reasoning_model;
     loop {
         let output = collect_output(
@@ -66,21 +151,38 @@ pub(super) async fn run_utility_completion(
         )
         .await?;
         if output.refused {
-            return Err("the model refused to answer".to_owned());
+            return Err(CompletionError::other("the model refused to answer"));
+        }
+        // Check mid-stream errors before returning any text so partial replies are never accepted.
+        if let Some(error) = output.error {
+            return Err(CompletionError::from_provider(error));
         }
         if let Some(answer) = answer_without_thinking(&output) {
-            return Ok(answer);
-        }
-        if let Some(error) = output.error {
-            return Err(error);
+            // A reply cut off at the output cap or context window is incomplete and must not
+            // replace a branch as if it were the full summary.
+            return match output.finish_reason {
+                Some(FinishReason::Length) => Err(CompletionError::other(
+                    "the model hit its output limit before finishing",
+                )),
+                Some(FinishReason::ContextWindow) => Err(CompletionError::prompt_too_long(
+                    "the model hit its context window before finishing",
+                )),
+                _ => Ok(answer),
+            };
         }
         // Some providers hide thinking, so an empty answer that hit the limit counts as well.
-        let only_thought = !output.reasoning.trim().is_empty() || output.hit_token_limit;
+        let only_thought = !output.reasoning.trim().is_empty()
+            || matches!(
+                output.finish_reason,
+                Some(FinishReason::Length | FinishReason::ContextWindow)
+            );
         if !only_thought {
-            return Err("the model returned an empty answer".to_owned());
+            return Err(CompletionError::other("the model returned an empty answer"));
         }
         if minimize_reasoning {
-            return Err("the model only returned its thinking, not an answer".to_owned());
+            return Err(CompletionError::other(
+                "the model only returned its thinking, not an answer",
+            ));
         }
         minimize_reasoning = true;
     }
@@ -93,7 +195,7 @@ async fn collect_output(
     minimize_reasoning: bool,
     cancel: &CancellationToken,
     reported: &mut Vec<TokenUsage>,
-) -> Result<CollectedOutput, String> {
+) -> Result<CollectedOutput, CompletionError> {
     let mut params = request.params.clone();
     if minimize_reasoning {
         params.max_tokens = params.max_tokens.map(|limit| {
@@ -113,22 +215,21 @@ async fn collect_output(
     let mut parts = client
         .stream_chat(chat_req, cancel.clone())
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(CompletionError::from_provider)?;
 
     let mut output = CollectedOutput::default();
     let earlier_requests = reported.len();
     while let Some(part) = parts.next().await {
         if cancel.is_cancelled() {
-            return Err("the request was cancelled".to_owned());
+            return Err(CompletionError::other("the request was cancelled"));
         }
         match part {
             Ok(StreamPart::Text(delta)) => output.text.push_str(&delta),
             Ok(StreamPart::Reasoning(delta)) => output.reasoning.push_str(&delta),
             Ok(StreamPart::Finish(reason)) => {
-                output.hit_token_limit =
-                    matches!(reason, FinishReason::Length | FinishReason::ContextWindow);
                 // Also after some text: the fragment before a refusal is no answer.
                 output.refused |= matches!(reason, FinishReason::ContentFilter(_));
+                output.finish_reason = Some(reason);
             }
             Ok(StreamPart::Refusal(_)) => output.refused = true,
             Ok(StreamPart::TextWasReasoning) => {
@@ -140,7 +241,11 @@ async fn collect_output(
                 reported.push(usage);
             }
             Ok(_) => {}
-            Err(err) => output.error = Some(err.to_string()),
+            Err(err) => {
+                if output.error.is_none() {
+                    output.error = Some(err);
+                }
+            }
         }
     }
     // The model stopped after its reasoning, so there is no answer.
@@ -152,7 +257,9 @@ async fn collect_output(
     let usage = reported.get(earlier_requests).copied();
     let was_lost = |sent| state.prompt_was_lost(cfg, client, &request.model_id, sent, usage);
     if was_lost(sent_at_least).await {
-        return Err("the server read only part of the chat".to_owned());
+        return Err(CompletionError::other(
+            "the server read only part of the chat",
+        ));
     }
     // Titles are made from too little text to get here.
     if was_lost(sent_tokens).await {
@@ -251,6 +358,65 @@ mod tests {
             "Example:\n```\n<think>plan</think>\nanswer\n```\nDone",
         ] {
             assert_eq!(answer(text, "").as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn detects_context_length_provider_errors() {
+        for err in [
+            ProviderError::Http {
+                status: 400,
+                message: "OpenAI: This model's maximum context length is 128000 tokens".into(),
+            },
+            ProviderError::Http {
+                status: 400,
+                message: "Anthropic: prompt is too long: 210000 tokens > 200000 maximum".into(),
+            },
+            ProviderError::Http {
+                status: 400,
+                message: "context_length_exceeded".into(),
+            },
+            ProviderError::Http {
+                status: 400,
+                message: "Gemini: The input token count (2000000) exceeds the maximum number of tokens allowed".into(),
+            },
+            ProviderError::Http {
+                status: 413,
+                message: "Request too large".into(),
+            },
+            ProviderError::Http {
+                status: 422,
+                message: "prompt exceeds available context size".into(),
+            },
+        ] {
+            assert!(is_context_length_error(&err), "expected match for {err:?}");
+        }
+
+        for err in [
+            ProviderError::Auth {
+                message: "invalid key".into(),
+            },
+            ProviderError::Http {
+                status: 500,
+                message: "context length error".into(),
+            },
+            ProviderError::Http {
+                status: 400,
+                message: "invalid model id".into(),
+            },
+            ProviderError::Http {
+                status: 413,
+                message: "image payload exceeds limit".into(),
+            },
+            ProviderError::RateLimit {
+                retry_after_secs: Some(5),
+                message: "too many tokens per minute".into(),
+            },
+        ] {
+            assert!(
+                !is_context_length_error(&err),
+                "unexpected match for {err:?}"
+            );
         }
     }
 }
