@@ -3,6 +3,7 @@
 mod support;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -847,4 +848,86 @@ async fn approve_and_grant_always_allow_if_checks_definition_and_pending_state()
     assert!(manager.is_always_allowed("srv", "read_file"));
 
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrency_limit_only_applies_after_approval() {
+    let spec = shale_core::McpToolSpec {
+        server_id: "host_tools".into(),
+        name: "work".into(),
+        description: String::new(),
+        input_schema: json!({ "type": "object" }),
+        ..shale_core::McpToolSpec::default()
+    };
+    let manager = Arc::new(McpManager::with_builtin_tools(vec![spec]));
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let timeout = Duration::from_secs(5);
+
+    let pending_id = manager
+        .request_approval(ToolCallRecord::pending("host_tools", "work", json!({})))
+        .expect("pending call");
+    let approved_id = manager
+        .request_approval(ToolCallRecord::pending("host_tools", "work", json!({})))
+        .expect("approved call");
+    let third_id = manager
+        .request_approval(ToolCallRecord::pending("host_tools", "work", json!({})))
+        .expect("third call");
+
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spawn_call = |id| {
+        let manager = Arc::clone(&manager);
+        let sem = Arc::clone(&sem);
+        let active = Arc::clone(&active);
+        let peak = Arc::clone(&peak);
+        tokio::spawn(async move {
+            manager
+                .await_and_execute_builtin_with_limit(id, timeout, &sem, |_rec| {
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    async move {
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        shale_core::ToolCallOutput {
+                            content: "ok".into(),
+                            is_error: false,
+                            structured_content: None,
+                            parts: Vec::new(),
+                        }
+                    }
+                })
+                .await
+        })
+    };
+
+    // Even with a limit of 1, the still-pending first call must not hold the slot
+    // or block the approved second and third calls from running one at a time.
+    let pending_task = spawn_call(pending_id);
+    let second_task = spawn_call(approved_id);
+    let third_task = spawn_call(third_id);
+    tokio::task::yield_now().await;
+
+    manager.approve(approved_id).unwrap();
+    manager.approve(third_id).unwrap();
+    assert_eq!(
+        second_task.await.unwrap().unwrap().output.unwrap().content,
+        "ok"
+    );
+    assert_eq!(
+        third_task.await.unwrap().unwrap().output.unwrap().content,
+        "ok"
+    );
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "semaphore limit of 1 must serialize approved executions"
+    );
+
+    manager.deny(pending_id, "cancelled").unwrap();
+    assert!(matches!(
+        pending_task.await.unwrap().unwrap().approval,
+        ToolApprovalState::Denied { .. }
+    ));
 }

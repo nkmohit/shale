@@ -1984,8 +1984,9 @@ fn stale_pending_tool_call_cards_render_without_buttons_or_shortcuts_611(cx: &mu
             "partial",
             status.clone(),
         );
-        let tc = ToolCallRecord::pending("shell", "rm_rf", json!({"path": "/tmp/x"}));
-        msg.tool_calls = vec![tc];
+        let tc0 = ToolCallRecord::pending("shell", "rm_rf", json!({"path": "/tmp/x"}));
+        let tc1 = ToolCallRecord::pending("shell", "ls", json!({"path": "/tmp"}));
+        msg.tool_calls = vec![tc0, tc1];
         tree.insert_message(msg).expect("insert msg");
         state.active_tree = Some(tree);
 
@@ -1997,6 +1998,23 @@ fn stale_pending_tool_call_cards_render_without_buttons_or_shortcuts_611(cx: &mu
             assert_eq!(
                 window.find(("mcp-approval-state", 0usize)).label(),
                 Some("Interrupted"),
+                "{status:?}"
+            );
+            assert_eq!(
+                window.find(("mcp-approval-state", 1usize)).label(),
+                Some("Interrupted"),
+                "{status:?}"
+            );
+            assert!(
+                window.try_find(("mcp-round-header", 0usize)).is_none(),
+                "{status:?}"
+            );
+            assert!(
+                window.try_find(("mcp-approve-all", 0usize)).is_none(),
+                "{status:?}"
+            );
+            assert!(
+                window.try_find(("mcp-deny-all", 0usize)).is_none(),
                 "{status:?}"
             );
             assert!(window.try_find("mcp-approve-btn").is_none(), "{status:?}");
@@ -2023,7 +2041,195 @@ fn stale_pending_tool_call_cards_render_without_buttons_or_shortcuts_611(cx: &mu
                 ToolApprovalState::Pending,
                 "{status:?}"
             );
+            assert_eq!(
+                view.read(cx).state().active_messages()[0].tool_calls[1].approval,
+                ToolApprovalState::Pending,
+                "{status:?}"
+            );
         })
         .unwrap();
     }
+}
+
+fn multi_pending_round_state(
+    pending_count: usize,
+    include_finished: bool,
+) -> shale_ui::ShaleUiState {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = Conversation::new("Parallel approval");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let mut msg = Message::assistant(
+        conv_id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Running parallel tools.",
+        MessageStatus::Streaming,
+    );
+    let mut calls = Vec::new();
+    if include_finished {
+        let mut done = ToolCallRecord::pending("filesystem", "read_file", json!({"path": "old"}));
+        done.round_index = Some(0);
+        done.approval = ToolApprovalState::Approved;
+        done.output = Some(shale_core::ToolCallOutput {
+            content: "done".into(),
+            is_error: false,
+            structured_content: None,
+            parts: Vec::new(),
+        });
+        calls.push(done);
+    }
+    let round_index = u32::from(include_finished);
+    for idx in 0..pending_count {
+        let mut tc = ToolCallRecord::pending(
+            "filesystem",
+            "write_file",
+            json!({"path": format!("file-{idx}.txt")}),
+        );
+        tc.round_index = Some(round_index);
+        calls.push(tc);
+    }
+    msg.tool_calls = calls;
+    tree.insert_message(msg)
+        .expect("insert parallel tool message");
+    state.active_tree = Some(tree);
+    state.mcp_tools = vec![McpToolSpec {
+        server_id: "filesystem".into(),
+        name: "write_file".into(),
+        input_schema: json!({"type": "object"}),
+        ..McpToolSpec::default()
+    }];
+    state
+}
+
+#[gpui_kit::test]
+fn parallel_round_header_updates_and_approve_all_keeps_always_allow_per_call(
+    cx: &mut TestAppContext,
+) {
+    let state = multi_pending_round_state(3, false);
+    let (tc0_id, tc1_id, tc2_id) = {
+        let calls = &state.active_messages()[0].tool_calls;
+        (calls[0].id, calls[1].id, calls[2].id)
+    };
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("mcp-round-header", 0usize)).is_some());
+        assert_eq!(
+            window.find(("mcp-round-header-label", 0usize)).label(),
+            Some("Model wants to run 3 tools")
+        );
+        assert!(window.try_find(("mcp-approve-all", 0usize)).is_some());
+        assert!(window.try_find(("mcp-deny-all", 0usize)).is_some());
+
+        // All 3 pending cards are visible at once before approving call 0.
+        assert!(window.try_find("mcp-approve-btn").is_some());
+        assert!(window.try_find(("mcp-approve", 1usize)).is_some());
+        assert!(window.try_find(("mcp-approve", 2usize)).is_some());
+
+        // Stage Always Allow ONLY on call 1, then approve call 0 individually.
+        window.click(("mcp-always-allow", 1usize), cx);
+        window.click("mcp-approve-btn", cx);
+        window.render_frame(cx);
+        // 2 calls remain pending, so the round header stays visible.
+        assert!(window.try_find(("mcp-round-header", 0usize)).is_some());
+        assert_eq!(
+            window.find(("mcp-round-header-label", 0usize)).label(),
+            Some("2 of 3 tools waiting for approval")
+        );
+        assert_eq!(
+            view.read(cx).state().active_messages()[0].tool_calls[0].approval,
+            ToolApprovalState::Approved
+        );
+        assert_eq!(
+            view.read(cx).state().active_messages()[0].tool_calls[1].approval,
+            ToolApprovalState::Pending
+        );
+        assert_eq!(
+            view.read(cx).state().active_messages()[0].tool_calls[2].approval,
+            ToolApprovalState::Pending
+        );
+
+        // Approve all remaining: call 1 keeps its staged grant, call 2 does NOT inherit it.
+        commands.lock().unwrap().clear();
+        window.click(("mcp-approve-all", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("mcp-round-header", 0usize)).is_none());
+        assert!(view.read(cx).state().staged_always_allow.is_empty());
+
+        let cmds = commands.lock().unwrap();
+        let approved: Vec<(shale_core::ToolCallId, bool, bool)> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::ApproveToolCall {
+                    tool_call_id,
+                    always_allow,
+                    shown_definition,
+                    ..
+                } => Some((*tool_call_id, *always_allow, shown_definition.is_some())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            approved,
+            vec![(tc1_id, true, true), (tc2_id, false, false)],
+            "Approve all must only touch remaining calls and preserve per-call Always Allow staging"
+        );
+        assert!(!approved.iter().any(|(id, _, _)| *id == tc0_id));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn parallel_round_deny_all_leaves_finished_calls_untouched_and_drops_staged_grants(
+    cx: &mut TestAppContext,
+) {
+    let state = multi_pending_round_state(2, true);
+    let (done_id, tc1_id, tc2_id) = {
+        let calls = &state.active_messages()[0].tool_calls;
+        (calls[0].id, calls[1].id, calls[2].id)
+    };
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("mcp-round-header", 0usize)).is_some());
+
+        // Stage Always Allow on tc1, then click Deny all.
+        window.click(("mcp-always-allow", 1usize), cx);
+        assert_eq!(view.read(cx).state().staged_always_allow.len(), 1);
+        commands.lock().unwrap().clear();
+        window.click(("mcp-deny-all", 0usize), cx);
+        window.render_frame(cx);
+
+        assert!(window.try_find(("mcp-round-header", 0usize)).is_none());
+        assert!(view.read(cx).state().staged_always_allow.is_empty());
+        let tool_calls = &view.read(cx).state().active_messages()[0].tool_calls;
+        assert_eq!(tool_calls[0].approval, ToolApprovalState::Approved);
+        assert!(matches!(
+            tool_calls[1].approval,
+            ToolApprovalState::Denied { .. }
+        ));
+        assert!(matches!(
+            tool_calls[2].approval,
+            ToolApprovalState::Denied { .. }
+        ));
+
+        let cmds = commands.lock().unwrap();
+        let denied: Vec<shale_core::ToolCallId> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::DenyToolCall { tool_call_id, .. } => Some(*tool_call_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(denied, vec![tc1_id, tc2_id]);
+        assert!(!denied.contains(&done_id));
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::SetToolAlwaysAllow { .. }))
+        );
+    })
+    .unwrap();
 }

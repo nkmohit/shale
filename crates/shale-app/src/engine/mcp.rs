@@ -4,6 +4,8 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::Utc;
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::mcp_credentials::arg_credentials;
@@ -15,7 +17,7 @@ use shale_core::{
 };
 use shale_mcp::{ApprovalError, BrowserLauncher, DEFAULT_CALL_TIMEOUT};
 use shale_providers::{ChatRequest, sha256_hex};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use super::images::prepare_tool_output_images;
@@ -26,7 +28,7 @@ use super::tool_scope::ToolScope;
 use super::web_tools::WebTurn;
 use super::web_tools::builtin_web_tool_specs;
 use super::*;
-use crate::system_activity::RunningWorkGuard;
+use crate::system_activity::{RunningWorkGuard, ToolCallGuard};
 
 /// Opens a URL in a browser. Defaults to the system browser.
 #[derive(Clone)]
@@ -113,13 +115,7 @@ pub(super) struct RefusedToolCallParams<'a> {
     pub(super) reason: &'a str,
 }
 
-pub(super) async fn record_refused_tool_call(
-    state: &Arc<EngineState>,
-    assistant_msg: &mut Message,
-    params: RefusedToolCallParams<'_>,
-    suppress_events: &AtomicBool,
-    persist_lock: &AsyncMutex<()>,
-) -> ToolCallRecord {
+fn build_refused_tool_call_record(params: RefusedToolCallParams<'_>) -> ToolCallRecord {
     let RefusedToolCallParams {
         provider_call_id,
         server_id,
@@ -145,6 +141,17 @@ pub(super) async fn record_refused_tool_call(
         parts: Vec::new(),
     });
     record.finished_at = Some(Utc::now());
+    record
+}
+
+pub(super) async fn record_refused_tool_call(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    params: RefusedToolCallParams<'_>,
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
+) -> ToolCallRecord {
+    let record = build_refused_tool_call_record(params);
     assistant_msg.tool_calls.push(record.clone());
     persist_tool_calls(
         state,
@@ -424,11 +431,114 @@ async fn prepare_result_images(
     }
 }
 
-/// Waits for approval, then runs the call on its MCP server or, for a built-in
-/// web tool, in-process. Calls `on_authorized` between the two.
+/// Maximum number of approved tool calls executed concurrently within one round.
+pub(super) const MAX_PARALLEL_TOOL_CALLS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityPhase {
+    Idle,
+    Waiting,
+    Running,
+}
+
+/// Coordinates the turn's single [`RunningWorkGuard`] across concurrent tool
+/// calls so system sleep stays allowed while all open calls await the user, and
+/// stays inhibited whenever at least one call is executing.
+struct RoundActivity<'a> {
+    running_guard: &'a RunningWorkGuard,
+    phase_guard: Option<ToolCallGuard<'a>>,
+    phase: ActivityPhase,
+    running_count: usize,
+    waiting_count: usize,
+}
+
+impl<'a> RoundActivity<'a> {
+    fn new(running_guard: &'a RunningWorkGuard, waiting_count: usize) -> Self {
+        let mut this = Self {
+            running_guard,
+            phase_guard: None,
+            phase: ActivityPhase::Idle,
+            running_count: 0,
+            waiting_count,
+        };
+        this.sync();
+        this
+    }
+
+    fn sync(&mut self) {
+        let desired = if self.running_count > 0 {
+            ActivityPhase::Running
+        } else if self.waiting_count > 0 {
+            ActivityPhase::Waiting
+        } else {
+            ActivityPhase::Idle
+        };
+        if desired == self.phase {
+            return;
+        }
+        match desired {
+            ActivityPhase::Running => match &self.phase_guard {
+                Some(guard) => guard.started(),
+                None => self.phase_guard = Some(self.running_guard.tool_call(false)),
+            },
+            ActivityPhase::Waiting => {
+                // Drop any prior guard so `tool_call(true)` transitions into
+                // `WaitingForUser` with a fresh wait start timestamp.
+                self.phase_guard = None;
+                self.phase_guard = Some(self.running_guard.tool_call(true));
+            }
+            ActivityPhase::Idle => {
+                self.phase_guard = None;
+            }
+        }
+        self.phase = desired;
+    }
+
+    fn note_started(&mut self, was_waiting: bool) {
+        if was_waiting {
+            self.waiting_count = self.waiting_count.saturating_sub(1);
+        }
+        self.running_count = self.running_count.saturating_add(1);
+        self.sync();
+    }
+
+    fn note_waiting(&mut self) {
+        self.waiting_count = self.waiting_count.saturating_add(1);
+        self.sync();
+    }
+
+    fn note_finished(&mut self, was_started: bool, was_waiting: bool) {
+        if was_started {
+            self.running_count = self.running_count.saturating_sub(1);
+        } else if was_waiting {
+            self.waiting_count = self.waiting_count.saturating_sub(1);
+        }
+        self.sync();
+    }
+}
+
+struct ActiveSlotMeta<'a> {
+    round_pos: usize,
+    msg_idx: usize,
+    tc_id: ToolCallId,
+    server_id: String,
+    builtin_web: Option<&'a WebTurn>,
+}
+
+struct CallOutcome {
+    slot_idx: usize,
+    was_waiting: bool,
+    started: bool,
+    result: Result<ToolCallRecord, ApprovalError>,
+}
+
+/// Waits for approval, acquires an execution slot once approved, then runs the
+/// call on its MCP server or, for a built-in web tool, in-process. Calls
+/// `on_authorized` when the tool is cleared and about to run.
 async fn await_and_execute_tool(
     state: &EngineState,
     ctx: &ToolRoundContext<'_>,
+    concurrency: &Semaphore,
     tool_call_id: ToolCallId,
     server_id: &str,
     builtin_web: Option<&WebTurn>,
@@ -438,10 +548,15 @@ async fn await_and_execute_tool(
         Some(web) => {
             state
                 .mcp
-                .await_and_execute_builtin(tool_call_id, DEFAULT_CALL_TIMEOUT, |record| {
-                    on_authorized();
-                    web.execute(state, record, ctx.suppress_events)
-                })
+                .await_and_execute_builtin_with_limit(
+                    tool_call_id,
+                    DEFAULT_CALL_TIMEOUT,
+                    concurrency,
+                    |record| {
+                        on_authorized();
+                        web.execute(state, record, ctx.suppress_events)
+                    },
+                )
                 .await
         }
         None => {
@@ -450,9 +565,10 @@ async fn await_and_execute_tool(
             let scope_check = ctx.tool_scope.check_call(state, server_id);
             state
                 .mcp
-                .await_and_execute_if(
+                .await_and_execute_if_with_limit(
                     tool_call_id,
                     DEFAULT_CALL_TIMEOUT,
+                    concurrency,
                     scope_check,
                     on_authorized,
                 )
@@ -461,8 +577,85 @@ async fn await_and_execute_tool(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_round_slot(
+    state: &EngineState,
+    ctx: &ToolRoundContext<'_>,
+    concurrency: &Semaphore,
+    activity: &Mutex<RoundActivity<'_>>,
+    slot_idx: usize,
+    tc_id: ToolCallId,
+    server_id: &str,
+    builtin_web: Option<&WebTurn>,
+    was_waiting: bool,
+) -> CallOutcome {
+    let started = AtomicBool::new(false);
+    let result = await_and_execute_tool(
+        state,
+        ctx,
+        concurrency,
+        tc_id,
+        server_id,
+        builtin_web,
+        || {
+            started.store(true, Ordering::SeqCst);
+            if let Ok(mut act) = activity.lock() {
+                act.note_started(was_waiting);
+            }
+        },
+    )
+    .await;
+    CallOutcome {
+        slot_idx,
+        was_waiting,
+        started: started.load(Ordering::SeqCst),
+        result,
+    }
+}
+
+async fn cancel_unstarted_registered_calls(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    active_slots: &[ActiveSlotMeta<'_>],
+    round_records: &mut [Option<ToolCallRecord>],
+    to_emit: &[(usize, bool)],
+    ctx: &ToolRoundContext<'_>,
+) {
+    for slot in active_slots {
+        let _ = state.mcp.deny(slot.tc_id, "generation stopped");
+        state.mcp.discard_unstarted(slot.tc_id);
+        let stopped = generation_stopped_record(&assistant_msg.tool_calls[slot.msg_idx]);
+        assistant_msg.tool_calls[slot.msg_idx] = stopped.clone();
+        round_records[slot.round_pos] = Some(stopped);
+    }
+    if !to_emit.is_empty() {
+        persist_tool_calls(
+            state,
+            ctx.conversation_id,
+            ctx.message_id,
+            &assistant_msg.tool_calls,
+            ctx.suppress_events,
+            ctx.persist_lock,
+        )
+        .await;
+        for &(msg_idx, _) in to_emit {
+            state.record_tool_call_and_emit(
+                ctx.conversation_id,
+                ctx.message_id,
+                assistant_msg.tool_calls[msg_idx].clone(),
+                false,
+            );
+        }
+    }
+}
+
 /// Executes requested MCP and built-in tool calls for one assistant round behind the
 /// explicit Pending -> Approved/Denied approval gate.
+///
+/// All calls of the round are registered, persisted, and emitted together before
+/// any call is polled for execution, so the user sees every call in the round
+/// before deciding. Approved calls then run concurrently (up to
+/// [`MAX_PARALLEL_TOOL_CALLS`]) and are returned in original wire order.
 pub(super) async fn execute_round_tool_calls(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
@@ -472,9 +665,14 @@ pub(super) async fn execute_round_tool_calls(
     let conversation_id = ctx.conversation_id;
     let message_id = ctx.message_id;
     let (round_index, round_content_start, round_content_end) = ctx.round_span;
-    let mut round_records: Vec<ToolCallRecord> = Vec::with_capacity(pending_calls.len());
+    let call_count = pending_calls.len();
+    let mut round_records: Vec<Option<ToolCallRecord>> = vec![None; call_count];
+    let mut active_slots: Vec<ActiveSlotMeta<'_>> = Vec::new();
+    let mut initial_waiting: Vec<bool> = Vec::new();
+    let mut to_emit: Vec<(usize, bool)> = Vec::with_capacity(call_count);
 
-    for call in pending_calls {
+    // Phase 1: Register every call in wire order before executing any call.
+    for (round_pos, call) in pending_calls.into_iter().enumerate() {
         if ctx.cancel.is_cancelled() {
             break;
         }
@@ -490,23 +688,19 @@ pub(super) async fn execute_round_tool_calls(
                 Some(tool_ref) => (tool_ref.server_id.clone(), tool_ref.tool_name.clone()),
                 None => ("unknown".to_owned(), wire_name),
             };
-            let refused = record_refused_tool_call(
-                state,
-                assistant_msg,
-                RefusedToolCallParams {
-                    provider_call_id,
-                    server_id,
-                    tool_name,
-                    arguments,
-                    provider_state,
-                    round_span: ctx.round_span,
-                    reason: INVALID_TOOL_ARGUMENTS_REASON,
-                },
-                ctx.suppress_events,
-                ctx.persist_lock,
-            )
-            .await;
-            round_records.push(refused);
+            let refused = build_refused_tool_call_record(RefusedToolCallParams {
+                provider_call_id,
+                server_id,
+                tool_name,
+                arguments,
+                provider_state,
+                round_span: ctx.round_span,
+                reason: INVALID_TOOL_ARGUMENTS_REASON,
+            });
+            let msg_idx = assistant_msg.tool_calls.len();
+            assistant_msg.tool_calls.push(refused.clone());
+            round_records[round_pos] = Some(refused);
+            to_emit.push((msg_idx, false));
             continue;
         }
 
@@ -527,18 +721,10 @@ pub(super) async fn execute_round_tool_calls(
                 parts: Vec::new(),
             });
             failed.finished_at = Some(Utc::now());
+            let msg_idx = assistant_msg.tool_calls.len();
             assistant_msg.tool_calls.push(failed.clone());
-            persist_tool_calls(
-                state,
-                conversation_id,
-                message_id,
-                &assistant_msg.tool_calls,
-                ctx.suppress_events,
-                ctx.persist_lock,
-            )
-            .await;
-            round_records.push(failed.clone());
-            state.record_tool_call_and_emit(conversation_id, message_id, failed, false);
+            round_records[round_pos] = Some(failed);
+            to_emit.push((msg_idx, false));
             continue;
         };
 
@@ -558,6 +744,9 @@ pub(super) async fn execute_round_tool_calls(
         record.destination = builtin_web.and_then(|web| web.destination(&record.tool_name));
 
         settle_saved_always_allow_for_tool(state, &record.server_id, &record.tool_name).await;
+        if ctx.cancel.is_cancelled() {
+            break;
+        }
         match state.mcp.request_approval_beside_outside_text(
             conversation_id,
             record.clone(),
@@ -575,170 +764,17 @@ pub(super) async fn execute_round_tool_calls(
                 if let Some(registered) = registered {
                     record.grant_suspended_by = registered.grant_suspended_by;
                 }
-                let idx = assistant_msg.tool_calls.len();
-                assistant_msg.tool_calls.push(record.clone());
-                persist_tool_calls(
-                    state,
-                    conversation_id,
-                    message_id,
-                    &assistant_msg.tool_calls,
-                    ctx.suppress_events,
-                    ctx.persist_lock,
-                )
-                .await;
-                state.record_tool_call_and_emit(
-                    conversation_id,
-                    message_id,
-                    record,
-                    !auto_approved,
-                );
-
-                // Stop can land during the persist above. Checking
-                // before `select!` keeps an auto-approved call off the
-                // wire: an unbiased select may poll `await_and_execute`
-                // first and dispatch `tools/call` after Stop.
-                if ctx.cancel.is_cancelled() {
-                    let _ = state.mcp.deny(tc_id, "generation stopped");
-                    state.mcp.discard_unstarted(tc_id);
-                    let stopped = generation_stopped_record(&assistant_msg.tool_calls[idx]);
-                    assistant_msg.tool_calls[idx] = stopped.clone();
-                    persist_tool_calls(
-                        state,
-                        conversation_id,
-                        message_id,
-                        &assistant_msg.tool_calls,
-                        ctx.suppress_events,
-                        ctx.persist_lock,
-                    )
-                    .await;
-                    state.record_tool_call_and_emit(
-                        conversation_id,
-                        message_id,
-                        stopped.clone(),
-                        false,
-                    );
-                    round_records.push(stopped);
-                    break;
-                }
-
-                let mut completed = loop {
-                    // Waiting for an answer is not work, but running the tool is.
-                    let asks_user =
-                        assistant_msg.tool_calls[idx].approval == ToolApprovalState::Pending;
-                    let tool_call = ctx.running.tool_call(asks_user);
-                    break tokio::select! {
-                        _ = ctx.cancel.cancelled() => {
-                            // Dropping `await_and_execute` already ran. If
-                            // `tools/call` was in flight, that drop notified
-                            // the server and stashed a Cancelled record.
-                            // Rewriting it as Denied would hide side effects.
-                            if let Some(cancelled_rec) =
-                                state.mcp.take_cancelled_after_start(tc_id)
-                            {
-                                cancelled_rec
-                            } else {
-                                let _ = state.mcp.deny(tc_id, "generation stopped");
-                                // Stop may win before the call is awaited (again).
-                                state.mcp.discard_unstarted(tc_id);
-                                generation_stopped_record(&assistant_msg.tool_calls[idx])
-                            }
-                        }
-                        res = await_and_execute_tool(
-                            state,
-                            ctx,
-                            tc_id,
-                            &tool_ref.server_id,
-                            builtin_web,
-                            || tool_call.started(),
-                        ) => {
-                            match res {
-                                Ok(finished) => finished,
-                                // The user turned "Always allow" off during the
-                                // persist above. The call was not sent, so ask.
-                                Err(ApprovalError::GrantWithdrawn(_)) => {
-                                    let asking = &mut assistant_msg.tool_calls[idx];
-                                    asking.approval = ToolApprovalState::Pending;
-                                    asking.auto_approved = false;
-                                    let asking = asking.clone();
-                                    persist_tool_calls(
-                                        state,
-                                        conversation_id,
-                                        message_id,
-                                        &assistant_msg.tool_calls,
-                                        ctx.suppress_events,
-                                        ctx.persist_lock,
-                                    )
-                                    .await;
-                                    state.record_tool_call_and_emit(
-                                        conversation_id,
-                                        message_id,
-                                        asking,
-                                        true,
-                                    );
-                                    continue;
-                                }
-                                Err(err) => {
-                                    let mut err_rec = assistant_msg.tool_calls[idx].clone();
-                                    err_rec.output = Some(ToolCallOutput {
-                                        content: format!("Tool execution failed: {err}"),
-                                        is_error: true,
-                                        structured_content: None,
-                                        parts: Vec::new(),
-                                    });
-                                    err_rec.finished_at = Some(Utc::now());
-                                    err_rec
-                                }
-                            }
-                        }
-                    };
-                };
-
-                // Before the record is stored, shown or sent.
-                prepare_result_images(state, &mut completed, ctx).await;
-                if let Some(web) = ctx.web
-                    && web.add_pages_to(assistant_msg)
-                {
-                    save_message_citations(
-                        state,
-                        assistant_msg,
-                        ctx.suppress_events,
-                        ctx.persist_lock,
-                    )
-                    .await;
-                }
-                assistant_msg.tool_calls[idx] = completed.clone();
-                let trimmed = trim_tool_images(
-                    &mut assistant_msg.tool_calls,
-                    MAX_TOOL_IMAGE_BYTES_PER_MESSAGE,
-                );
-                persist_tool_calls(
-                    state,
-                    conversation_id,
-                    message_id,
-                    &assistant_msg.tool_calls,
-                    ctx.suppress_events,
-                    ctx.persist_lock,
-                )
-                .await;
-                state.record_tool_call_and_emit(
-                    conversation_id,
-                    message_id,
-                    assistant_msg.tool_calls[idx].clone(),
-                    false,
-                );
-                // Older calls that lost their images must match what was stored.
-                for older in trimmed.into_iter().filter(|&older| older != idx) {
-                    state.record_tool_call_and_emit(
-                        conversation_id,
-                        message_id,
-                        assistant_msg.tool_calls[older].clone(),
-                        false,
-                    );
-                }
-                round_records.push(completed);
-                if ctx.cancel.is_cancelled() {
-                    break;
-                }
+                let msg_idx = assistant_msg.tool_calls.len();
+                assistant_msg.tool_calls.push(record);
+                active_slots.push(ActiveSlotMeta {
+                    round_pos,
+                    msg_idx,
+                    tc_id,
+                    server_id: tool_ref.server_id.clone(),
+                    builtin_web,
+                });
+                initial_waiting.push(!auto_approved);
+                to_emit.push((msg_idx, !auto_approved));
             }
             Err(err) => {
                 record.approval = ToolApprovalState::Denied {
@@ -751,7 +787,118 @@ pub(super) async fn execute_round_tool_calls(
                     parts: Vec::new(),
                 });
                 record.finished_at = Some(Utc::now());
+                let msg_idx = assistant_msg.tool_calls.len();
                 assistant_msg.tool_calls.push(record.clone());
+                round_records[round_pos] = Some(record);
+                to_emit.push((msg_idx, false));
+            }
+        }
+    }
+
+    if ctx.cancel.is_cancelled() {
+        cancel_unstarted_registered_calls(
+            state,
+            assistant_msg,
+            &active_slots,
+            &mut round_records,
+            &to_emit,
+            ctx,
+        )
+        .await;
+        return round_records.into_iter().flatten().collect();
+    }
+
+    if !to_emit.is_empty() {
+        persist_tool_calls(
+            state,
+            conversation_id,
+            message_id,
+            &assistant_msg.tool_calls,
+            ctx.suppress_events,
+            ctx.persist_lock,
+        )
+        .await;
+    }
+
+    // Stop can land during the persist above. Checking before emitting approval
+    // cards or entering `select!` keeps auto-approved calls off the wire: an
+    // unbiased select could poll `await_and_execute` first and dispatch
+    // `tools/call` after Stop.
+    if ctx.cancel.is_cancelled() {
+        cancel_unstarted_registered_calls(
+            state,
+            assistant_msg,
+            &active_slots,
+            &mut round_records,
+            &to_emit,
+            ctx,
+        )
+        .await;
+        return round_records.into_iter().flatten().collect();
+    }
+
+    for &(msg_idx, is_approval_request) in &to_emit {
+        state.record_tool_call_and_emit(
+            conversation_id,
+            message_id,
+            assistant_msg.tool_calls[msg_idx].clone(),
+            is_approval_request,
+        );
+    }
+
+    if active_slots.is_empty() {
+        return round_records.into_iter().flatten().collect();
+    }
+
+    // Phase 2: Await decisions and execute approved calls concurrently up to
+    // `MAX_PARALLEL_TOOL_CALLS`, recording completions as they arrive while
+    // keeping `round_records` in original wire order.
+    let concurrency = Semaphore::new(MAX_PARALLEL_TOOL_CALLS);
+    let activity = Mutex::new(RoundActivity::new(
+        ctx.running,
+        initial_waiting.iter().filter(|&&w| w).count(),
+    ));
+    let mut slot_done = vec![false; active_slots.len()];
+    let mut in_flight = FuturesUnordered::new();
+    for (slot_idx, meta) in active_slots.iter().enumerate() {
+        in_flight.push(run_round_slot(
+            state,
+            ctx,
+            &concurrency,
+            &activity,
+            slot_idx,
+            meta.tc_id,
+            &meta.server_id,
+            meta.builtin_web,
+            initial_waiting[slot_idx],
+        ));
+    }
+
+    let cancelled = loop {
+        if in_flight.is_empty() || ctx.cancel.is_cancelled() {
+            break ctx.cancel.is_cancelled();
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => break true,
+            next = in_flight.next() => match next {
+                Some(outcome) => outcome,
+                None => break false,
+            },
+        };
+        let meta = &active_slots[outcome.slot_idx];
+        let mut completed = match outcome.result {
+            Ok(finished) => finished,
+            // The user turned "Always allow" off during the persist above (or
+            // while waiting for an execution slot). The call was not sent, so ask.
+            Err(ApprovalError::GrantWithdrawn(_)) => {
+                if let Ok(mut act) = activity.lock() {
+                    act.note_waiting();
+                }
+                let asking = &mut assistant_msg.tool_calls[meta.msg_idx];
+                asking.approval = ToolApprovalState::Pending;
+                asking.auto_approved = false;
+                let asking = asking.clone();
                 persist_tool_calls(
                     state,
                     conversation_id,
@@ -761,16 +908,127 @@ pub(super) async fn execute_round_tool_calls(
                     ctx.persist_lock,
                 )
                 .await;
-                state.record_tool_call_and_emit(conversation_id, message_id, record.clone(), false);
-                round_records.push(record);
                 if ctx.cancel.is_cancelled() {
-                    break;
+                    break true;
                 }
+                state.record_tool_call_and_emit(conversation_id, message_id, asking, true);
+                in_flight.push(run_round_slot(
+                    state,
+                    ctx,
+                    &concurrency,
+                    &activity,
+                    outcome.slot_idx,
+                    meta.tc_id,
+                    &meta.server_id,
+                    meta.builtin_web,
+                    true,
+                ));
+                continue;
+            }
+            Err(err) => {
+                let mut err_rec = assistant_msg.tool_calls[meta.msg_idx].clone();
+                err_rec.output = Some(ToolCallOutput {
+                    content: format!("Tool execution failed: {err}"),
+                    is_error: true,
+                    structured_content: None,
+                    parts: Vec::new(),
+                });
+                err_rec.finished_at = Some(Utc::now());
+                err_rec
+            }
+        };
+
+        if let Ok(mut act) = activity.lock() {
+            act.note_finished(outcome.started, outcome.was_waiting);
+        }
+
+        // Before the record is stored, shown or sent.
+        prepare_result_images(state, &mut completed, ctx).await;
+        if let Some(web) = ctx.web
+            && web.add_pages_to(assistant_msg)
+        {
+            save_message_citations(state, assistant_msg, ctx.suppress_events, ctx.persist_lock)
+                .await;
+        }
+        assistant_msg.tool_calls[meta.msg_idx] = completed.clone();
+        let trimmed = trim_tool_images(
+            &mut assistant_msg.tool_calls,
+            MAX_TOOL_IMAGE_BYTES_PER_MESSAGE,
+        );
+        persist_tool_calls(
+            state,
+            conversation_id,
+            message_id,
+            &assistant_msg.tool_calls,
+            ctx.suppress_events,
+            ctx.persist_lock,
+        )
+        .await;
+        state.record_tool_call_and_emit(
+            conversation_id,
+            message_id,
+            assistant_msg.tool_calls[meta.msg_idx].clone(),
+            false,
+        );
+        // Older calls that lost their images must match what was stored.
+        for older in trimmed.into_iter().filter(|&older| older != meta.msg_idx) {
+            state.record_tool_call_and_emit(
+                conversation_id,
+                message_id,
+                assistant_msg.tool_calls[older].clone(),
+                false,
+            );
+        }
+        round_records[meta.round_pos] = Some(completed);
+        slot_done[outcome.slot_idx] = true;
+    };
+
+    // Dropping `in_flight` runs `DiscardOnDrop` on every unfinished call:
+    // dispatched calls notify the server and stash a `Cancelled` record, while
+    // pending or slot-waiting calls are discarded without contacting the server.
+    drop(in_flight);
+
+    if cancelled {
+        let mut finalized_indices = Vec::new();
+        for (slot_idx, meta) in active_slots.iter().enumerate() {
+            if slot_done[slot_idx] {
+                continue;
+            }
+            let record =
+                if let Some(cancelled_rec) = state.mcp.take_cancelled_after_start(meta.tc_id) {
+                    cancelled_rec
+                } else {
+                    let _ = state.mcp.deny(meta.tc_id, "generation stopped");
+                    state.mcp.discard_unstarted(meta.tc_id);
+                    generation_stopped_record(&assistant_msg.tool_calls[meta.msg_idx])
+                };
+            assistant_msg.tool_calls[meta.msg_idx] = record.clone();
+            round_records[meta.round_pos] = Some(record);
+            slot_done[slot_idx] = true;
+            finalized_indices.push(meta.msg_idx);
+        }
+        if !finalized_indices.is_empty() {
+            persist_tool_calls(
+                state,
+                conversation_id,
+                message_id,
+                &assistant_msg.tool_calls,
+                ctx.suppress_events,
+                ctx.persist_lock,
+            )
+            .await;
+            for msg_idx in finalized_indices {
+                state.record_tool_call_and_emit(
+                    conversation_id,
+                    message_id,
+                    assistant_msg.tool_calls[msg_idx].clone(),
+                    false,
+                );
             }
         }
     }
 
-    round_records
+    round_records.into_iter().flatten().collect()
 }
 
 pub(super) static TOOL_PERSIST_PAUSE: LazyLock<Mutex<HashSet<ConversationId>>> =

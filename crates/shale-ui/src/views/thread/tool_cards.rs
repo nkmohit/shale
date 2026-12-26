@@ -893,6 +893,134 @@ fn approval_note(
         .child(text)
 }
 
+/// Summary shown above the first pending card when multiple calls await approval.
+pub(super) struct PendingRoundHeaderData {
+    pub(super) start_idx: usize,
+    pub(super) pending_count: usize,
+    pub(super) round_total: usize,
+    pub(super) any_destructive: bool,
+}
+
+/// Renders the round header with batch `Approve all` and `Deny all` controls.
+pub(super) fn render_pending_round_header(
+    view: &Entity<ShaleRootView>,
+    conv_id: ConversationId,
+    msg_id: MessageId,
+    row_ix: usize,
+    header: &PendingRoundHeaderData,
+    cx: &App,
+) -> impl IntoElement {
+    let p = ShalePalette::from_app(cx);
+    let ui = UiFontScale::from_app(cx);
+    let pending_count = header.pending_count;
+    let round_total = header.round_total;
+    let label = if pending_count == round_total {
+        format!("Model wants to run {pending_count} tools")
+    } else {
+        format!("{pending_count} of {round_total} tools waiting for approval")
+    };
+    let accent = if header.any_destructive {
+        p.danger
+    } else {
+        p.warning
+    };
+    let icon_color = if header.any_destructive {
+        p.danger_on_tint
+    } else {
+        p.warning_on_tint
+    };
+    let bg = if header.any_destructive {
+        p.danger.opacity(0.10)
+    } else {
+        p.warning_tint(0.10)
+    };
+    let view_deny = view.clone();
+    let view_approve = view.clone();
+
+    h_flex()
+        .id(("mcp-round-header", row_ix))
+        .role(AccessRole::Group)
+        .aria_label(label.clone())
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .px(px(12.))
+        .py(px(8.))
+        .gap(px(8.))
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .rounded(px(8.))
+        .bg(bg)
+        .border_1()
+        .border_color(accent.opacity(0.45))
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    Icon::new(if header.any_destructive {
+                        IconName::TriangleAlert
+                    } else {
+                        IconName::SquareTerminal
+                    })
+                    .small()
+                    .text_color(icon_color),
+                )
+                .child(
+                    div()
+                        .id(("mcp-round-header-label", row_ix))
+                        .test_support()
+                        .a11y_static_text(label.clone())
+                        .min_w_0()
+                        .text_size(ui.px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.foreground)
+                        .whitespace_normal()
+                        .child(label),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    Button::new(("mcp-deny-all", row_ix))
+                        .ghost()
+                        .danger()
+                        .small()
+                        .label("Deny all")
+                        .accessibility_label(format!("Deny all {pending_count} pending tool calls"))
+                        .on_click(move |_, _, cx| {
+                            view_deny.update(cx, |this, cx| {
+                                this.deny_all_pending_tool_calls(
+                                    conv_id,
+                                    msg_id,
+                                    "Denied by user".into(),
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    Button::new(("mcp-approve-all", row_ix))
+                        .primary()
+                        .small()
+                        .label("Approve all")
+                        .accessibility_label(format!(
+                            "Approve all {pending_count} pending tool calls"
+                        ))
+                        .on_click(move |_, _, cx| {
+                            view_approve.update(cx, |this, cx| {
+                                this.approve_all_pending_tool_calls(conv_id, msg_id, cx);
+                            });
+                        }),
+                ),
+        )
+}
+
 /// Says why Shale asks about a call to a tool that is always allowed.
 pub(super) fn suspended_grant_note(tc: &ToolCallRecord) -> Option<String> {
     let (last, others) = tc.grant_suspended_by.split_last()?;
