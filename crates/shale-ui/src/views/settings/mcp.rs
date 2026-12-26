@@ -9,7 +9,7 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, div, prelude::*, px,
+    Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::{AppCommand, ExternalAppKind, McpAuthStatus, McpServerStatus, McpTransport};
 
@@ -19,15 +19,25 @@ use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::model_markdown::open_fixed_page;
 use crate::views::{MIN_POINTER_TARGET, McpFormTransport, ShaleRootView};
 
-use super::{secret_storage_text, secret_visibility_toggle, settings_page_heading};
+use super::{
+    secret_storage_text, secret_visibility_toggle, settings_field_hint, settings_labeled_field,
+    settings_page_heading,
+};
 
 impl ShaleRootView {
-    pub(super) fn render_settings_mcp(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_settings_mcp(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
         let is_editing = self.editing_mcp_server_id.is_some();
         let editing_id = self.editing_mcp_server_id.clone();
         let transport_mode = self.mcp_form_transport;
+        let content_w = self.settings_content_width(window);
+        let effective_w = content_w / self.state.ui_font_scale.max(1.0);
+        let stacked_fields = effective_w < 380.0;
 
         // 1. Server List OR Helpful Empty State
         let servers_section = if self.state.mcp_servers.is_empty() {
@@ -457,52 +467,91 @@ impl ShaleRootView {
             .id("settings-mcp-secrets-list")
             .test_support()
             .w_full()
+            .min_w_0()
             .gap(px(6.));
         for (idx, row) in self.mcp_secret_rows.iter().enumerate() {
-            let key_aria = match transport_mode {
-                McpFormTransport::Stdio => format!("MCP environment variable key {idx}"),
-                McpFormTransport::Http => format!("MCP HTTP header name {idx}"),
+            let (key_label, key_aria, val_label, val_aria) = match transport_mode {
+                McpFormTransport::Stdio => (
+                    "Variable name",
+                    format!("MCP environment variable name {idx}"),
+                    "Secret value",
+                    format!("MCP environment variable secret value {idx}"),
+                ),
+                McpFormTransport::Http => (
+                    "Header name",
+                    format!("MCP HTTP header name {idx}"),
+                    "Secret value",
+                    format!("MCP HTTP header secret value {idx}"),
+                ),
             };
-            let val_aria = match transport_mode {
-                McpFormTransport::Stdio => format!("MCP environment variable secret value {idx}"),
-                McpFormTransport::Http => format!("MCP HTTP header secret value {idx}"),
+            let key_input = Input::new(&row.key_input)
+                .id(SharedString::from(format!("settings-mcp-secret-key-{idx}")))
+                .small()
+                .aria_label(key_aria);
+            let val_input = Input::new(&row.value_input)
+                .id(SharedString::from(format!("settings-mcp-secret-val-{idx}")))
+                .small()
+                .min_h(MIN_POINTER_TARGET)
+                .suffix(secret_visibility_toggle(&row.value_input, cx))
+                .aria_label(val_aria);
+            let show_row_labels = stacked_fields || idx == 0;
+            let key_field = if show_row_labels {
+                settings_labeled_field(
+                    SharedString::from(format!("settings-mcp-secret-key-label-{idx}")),
+                    key_label,
+                    p,
+                    key_input,
+                )
+            } else {
+                div().min_w_0().child(key_input)
             };
-            secret_rows_col = secret_rows_col.child(
+            let val_field = if show_row_labels {
+                settings_labeled_field(
+                    SharedString::from(format!("settings-mcp-secret-val-label-{idx}")),
+                    val_label,
+                    p,
+                    val_input,
+                )
+            } else {
+                div().min_w_0().child(val_input)
+            };
+            let remove_btn = Button::new(SharedString::from(format!(
+                "settings-mcp-secret-remove-{idx}"
+            )))
+            .ghost()
+            .xsmall()
+            .icon(IconName::Close)
+            .tooltip("Remove secret")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.remove_mcp_secret_row(idx, cx);
+            }));
+            secret_rows_col = secret_rows_col.child(if stacked_fields {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(key_field.w_full())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .items_end()
+                            .child(val_field.flex_1())
+                            .child(remove_btn),
+                    )
+                    .into_any_element()
+            } else {
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .gap(px(6.))
-                    .items_center()
-                    .child(
-                        div().w(px(180.)).child(
-                            Input::new(&row.key_input)
-                                .id(SharedString::from(format!("settings-mcp-secret-key-{idx}")))
-                                .small()
-                                .aria_label(key_aria),
-                        ),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&row.value_input)
-                                .id(SharedString::from(format!("settings-mcp-secret-val-{idx}")))
-                                .small()
-                                .min_h(MIN_POINTER_TARGET)
-                                .suffix(secret_visibility_toggle(&row.value_input, cx))
-                                .aria_label(val_aria),
-                        ),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "settings-mcp-secret-remove-{idx}"
-                        )))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip("Remove secret")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_mcp_secret_row(idx, cx);
-                        })),
-                    ),
-            );
+                    .items_end()
+                    .child(key_field.w(px(180.)))
+                    .child(val_field.flex_1())
+                    .child(remove_btn)
+                    .into_any_element()
+            });
         }
 
         let stdio_btn = {
@@ -541,12 +590,73 @@ impl ShaleRootView {
             }))
         };
 
+        let name_field = settings_labeled_field(
+            "settings-mcp-name-label",
+            "Name",
+            p,
+            Input::new(self.new_mcp_name_input())
+                .id("settings-mcp-name-input")
+                .small()
+                .aria_label("MCP server name"),
+        );
+        let (cmd_label, cmd_aria) = match transport_mode {
+            McpFormTransport::Stdio => ("Command", "MCP local command"),
+            McpFormTransport::Http => ("Remote URL", "MCP remote URL"),
+        };
+        let cmd_field = settings_labeled_field(
+            "settings-mcp-cmd-label",
+            cmd_label,
+            p,
+            Input::new(self.new_mcp_cmd_input())
+                .id("settings-mcp-cmd-input")
+                .small()
+                .aria_label(cmd_aria),
+        );
+        let target_fields = if stacked_fields {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(name_field.w_full())
+                .child(cmd_field.w_full())
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .items_start()
+                .child(name_field.w(px(180.)))
+                .child(cmd_field.flex_1())
+                .into_any_element()
+        };
+
+        let client_id_field = settings_labeled_field(
+            "settings-mcp-client-id-label",
+            "OAuth client ID",
+            p,
+            Input::new(self.new_mcp_client_id_input())
+                .id("settings-mcp-client-id-input")
+                .small()
+                .aria_label("OAuth client ID"),
+        );
+        let timeout_field = settings_labeled_field(
+            "settings-mcp-timeout-label",
+            "Timeout (seconds)",
+            p,
+            Input::new(self.new_mcp_timeout_input())
+                .id("settings-mcp-timeout-input")
+                .small()
+                .aria_label("MCP tool timeout (seconds)"),
+        );
+
         let add_card = v_flex()
             .id("settings-mcp-form-card")
             .role(AccessRole::Group)
             .test_support()
             .aria_label(form_title)
             .w_full()
+            .min_w_0()
             .p(px(14.))
             .gap(px(10.))
             .rounded(px(8.))
@@ -556,15 +666,20 @@ impl ShaleRootView {
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
+                    .flex_wrap()
                     .child(
                         h_flex()
+                            .min_w_0()
                             .gap(px(8.))
                             .items_center()
+                            .flex_wrap()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.foreground)
@@ -591,102 +706,92 @@ impl ShaleRootView {
                             .aria_label("MCP transport")
                             .gap(px(6.))
                             .items_center()
+                            .flex_shrink_0()
                             .child(stdio_btn)
                             .child(http_btn),
                     ),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .items_center()
-                    .child(
-                        div().w(px(180.)).child(
-                            Input::new(self.new_mcp_name_input())
-                                .id("settings-mcp-name-input")
-                                .small()
-                                .aria_label("MCP server name"),
-                        ),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(self.new_mcp_cmd_input())
-                                .id("settings-mcp-cmd-input")
-                                .small()
-                                .aria_label(match transport_mode {
-                                    McpFormTransport::Stdio => "MCP local command",
-                                    McpFormTransport::Http => "MCP remote URL",
-                                }),
-                        ),
-                    ),
-            )
+            .child(target_fields)
             .when(transport_mode == McpFormTransport::Stdio, |this| {
                 this.child(
-                    Input::new(self.new_mcp_args_input())
-                        .id("settings-mcp-args-input")
-                        .small()
-                        .aria_label("MCP command arguments"),
+                    settings_labeled_field(
+                        "settings-mcp-args-label",
+                        "Arguments",
+                        p,
+                        Input::new(self.new_mcp_args_input())
+                            .id("settings-mcp-args-input")
+                            .small()
+                            .aria_label("MCP command arguments"),
+                    )
+                    .w_full(),
                 )
             })
             .when(transport_mode == McpFormTransport::Http, |this| {
-                this.child(
+                let hint = settings_field_hint(
+                    "settings-mcp-client-id-hint",
+                    "Optional. Only for servers whose sign-in needs a client ID you registered yourself.",
+                    p,
+                );
+                this.child(if stacked_fields {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(client_id_field.w_full())
+                        .child(hint)
+                        .into_any_element()
+                } else {
                     h_flex()
                         .w_full()
-                        .items_center()
+                        .min_w_0()
+                        .items_end()
                         .gap(px(8.))
-                        .child(
-                            div().w(px(180.)).child(
-                                Input::new(self.new_mcp_client_id_input())
-                                    .id("settings-mcp-client-id-input")
-                                    .small()
-                                    .aria_label("OAuth client ID"),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.))
-                                .text_color(p.tertiary)
-                                .child("Optional. Only for servers whose sign-in needs a client ID you registered yourself."),
-                        ),
-                )
+                        .child(client_id_field.w(px(180.)))
+                        .child(div().flex_1().min_w_0().pb(px(4.)).child(hint))
+                        .into_any_element()
+                })
             })
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .w(px(180.))
-                            .child(
-                                Input::new(self.new_mcp_timeout_input())
-                                    .id("settings-mcp-timeout-input")
-                                    .small()
-                                    .aria_label("MCP tool timeout in seconds"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(11.))
-                            .text_color(p.tertiary)
-                            .child("Optional per-server tool timeout in seconds (1–600; blank uses 60s default)."),
-                    ),
-            )
+            .child({
+                let hint = settings_field_hint(
+                    "settings-mcp-timeout-hint",
+                    "Optional per-server tool timeout in seconds (1–600; blank uses 60s default).",
+                    p,
+                );
+                if stacked_fields {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(timeout_field.w_full())
+                        .child(hint)
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_end()
+                        .gap(px(8.))
+                        .child(timeout_field.w(px(180.)))
+                        .child(div().flex_1().min_w_0().pb(px(4.)).child(hint))
+                        .into_any_element()
+                }
+            })
             .child(
                 v_flex()
                     .w_full()
+                    .min_w_0()
                     .gap(px(6.))
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
+                            .gap(px(6.))
+                            .flex_wrap()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.muted_foreground)
@@ -716,8 +821,10 @@ impl ShaleRootView {
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .justify_end()
                     .gap(px(8.))
+                    .flex_wrap()
                     .when(is_editing, |this| {
                         this.child(
                             Button::new("settings-mcp-cancel-edit-btn")
@@ -836,15 +943,22 @@ impl ShaleRootView {
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .gap(px(8.))
-                    .items_center()
+                    .items_end()
+                    .flex_wrap()
                     .child(
-                        div().flex_1().min_w_0().child(
+                        settings_labeled_field(
+                            "settings-mcp-import-path-label",
+                            "Config file path",
+                            p,
                             Input::new(self.external_config_path_input())
                                 .id("settings-mcp-import-path-input")
                                 .small()
                                 .aria_label("Custom external MCP config file path"),
-                        ),
+                        )
+                        .flex_1()
+                        .min_w(px(160.)),
                     )
                     .child(
                         Button::new("settings-mcp-import-custom-btn")

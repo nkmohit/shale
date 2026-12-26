@@ -85,8 +85,8 @@ fn mcp_placeholders_match_transport_mode() {
 
     let stdio_key = mcp_secret_key_placeholder(McpFormTransport::Stdio);
     let http_key = mcp_secret_key_placeholder(McpFormTransport::Http);
-    assert!(stdio_key.contains("ENV_KEY"));
-    assert!(!stdio_key.contains("Header"));
-    assert!(http_key.contains("Header-Name"));
-    assert!(!http_key.contains("ENV_KEY"));
+    assert!(stdio_key.contains("GITHUB_TOKEN"));
+    assert!(!stdio_key.contains("Authorization"));
+    assert!(http_key.contains("Authorization"));
+    assert!(!http_key.contains("GITHUB_TOKEN"));
 }
