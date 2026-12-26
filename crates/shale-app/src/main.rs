@@ -386,6 +386,8 @@ struct PreparedApp {
     location_notices: Vec<DatabaseLocationNotice>,
     folder_warning: Option<String>,
     startup_preferences: AppPreferences,
+    file_keybindings: Vec<shale_core::shortcut::KeymapOverrideBlock>,
+    keymap_warning: Option<String>,
     startup_appearance: StartupAppearance,
     bench_ready_file: Option<PathBuf>,
     bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
@@ -453,13 +455,23 @@ impl PreparedApp {
             )
         })?;
 
+        let startup_preferences = persisted_startup_preferences(&store);
+        let loaded_keymap = shale_app::keymap_file::keymap_path_for_db(&database.path)
+            .map(|path| shale_app::keymap_file::load_keymap_file(&path))
+            .unwrap_or_default();
+        let file_keybindings = loaded_keymap.blocks;
+        let keymap_warning = loaded_keymap.warning;
+        let merged_keybindings = shale_core::shortcut::merge_keymap_overrides(
+            &file_keybindings,
+            &startup_preferences.keybindings,
+        );
+
         // The UI owns the only global hotkey daemon; the engine reaches it through
         // this channel, drained by `spawn_hotkey_request_loop`.
         let quick_ask_shortcut = QuickAskShortcutConfig {
             shortcut: persisted_quick_ask_shortcut(&store),
-            in_app_shortcuts: shale_ui::in_app_shortcuts(),
+            in_app_shortcuts: shale_ui::in_app_shortcuts_with_overrides(&merged_keybindings),
         };
-        let startup_preferences = persisted_startup_preferences(&store);
         let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
 
         let bench_latency = if let Some(out_path) = shale_app::resolve_bench_latency_out(
@@ -584,6 +596,8 @@ impl PreparedApp {
             location_notices,
             folder_warning,
             startup_preferences,
+            file_keybindings,
+            keymap_warning,
             startup_appearance,
             bench_ready_file,
             bench_latency,
@@ -619,9 +633,22 @@ impl PreparedApp {
 
     /// Opens the first window and keeps the process alive until all are closed.
     fn open_windows(self, cx: &mut gpui::App, open_urls_rx: mpsc::Receiver<String>) {
-        // Only macOS has a system menu bar; it reads the keymap set by `init_ui`.
+        let merged_keybindings = shale_core::shortcut::merge_keymap_overrides(
+            &self.file_keybindings,
+            &self.startup_preferences.keybindings,
+        );
+        shale_ui::set_file_keymap_overrides(cx, self.file_keybindings.clone());
+        let startup_keymap_issues = shale_ui::apply_keybindings(cx, &merged_keybindings);
+
+        // Only macOS has a system menu bar; it reads the keymap set above.
         #[cfg(target_os = "macos")]
         shale_ui::register_app_menus(cx);
+
+        let hotkey_for_callback = Arc::clone(&self.request_hotkey);
+        let on_in_app_shortcuts_changed: shale_ui::views::InAppShortcutsCallback =
+            Arc::new(move |shortcuts| {
+                hotkey_for_callback.set_in_app_shortcuts(shortcuts);
+            });
 
         let hotkey_router = HotkeyWindowRouter::default();
         let (primary_opened_tx, primary_opened_rx) = oneshot::channel();
@@ -646,6 +673,9 @@ impl PreparedApp {
                 restore_notice: self.restore_notice,
                 location_notices: self.location_notices,
                 folder_warning: self.folder_warning,
+                keymap_warning: self.keymap_warning,
+                startup_keymap_issues,
+                file_keybindings: self.file_keybindings,
                 startup_preferences: self.startup_preferences,
                 startup_appearance: self.startup_appearance,
                 bench_ready_file: self.bench_ready_file,
@@ -656,6 +686,7 @@ impl PreparedApp {
                 on_new_window: Arc::clone(&self.on_new_window),
                 on_open_quick_ask: self.on_open_quick_ask,
                 on_promote_to_chat: Arc::clone(&self.on_promote_to_chat),
+                on_in_app_shortcuts_changed: Arc::clone(&on_in_app_shortcuts_changed),
                 event_rx: self.primary_event_rx,
                 primary_opened_tx,
                 notice_rx: self.notice_rx,
@@ -701,6 +732,7 @@ impl PreparedApp {
                 refused_commands: self.refused_commands,
                 on_new_window: self.on_new_window,
                 on_promote_to_chat: self.on_promote_to_chat,
+                on_in_app_shortcuts_changed,
                 rss_atomic: self.rss_atomic,
                 rss_coordinator: self.rss_coordinator,
                 deferred_secrets: self.deferred_secrets,

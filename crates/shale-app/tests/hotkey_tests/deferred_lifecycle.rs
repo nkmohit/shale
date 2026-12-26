@@ -486,6 +486,36 @@ fn deferred_hotkey_saved_shortcut_that_shale_uses_itself_falls_back_and_tells_th
 }
 
 #[test]
+fn deferred_hotkey_updates_conflicts_when_in_app_shortcuts_change() {
+    let old_shortcut = parse_shortcut("Ctrl+Shift+N").expect("shortcut");
+    let new_shortcut = parse_shortcut("Alt+Shift+B").expect("shortcut");
+    let (backend, _controller) = MockHotkeyBackend::new(Platform::Linux);
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending_with_shortcut(QuickAskShortcutConfig {
+        shortcut: "Ctrl+Shift+Space".to_owned(),
+        in_app_shortcuts: vec![InAppShortcut {
+            shortcut: old_shortcut,
+            label: "New Window".to_owned(),
+        }],
+    });
+    daemon.start_inline_with_factory(move || Box::new(backend));
+
+    let blocked_old = serve_request(&daemon, rebind_command("Ctrl+Shift+N"));
+    assert!(!blocked_old.accepted_rebind);
+    let allowed_new = serve_request(&daemon, rebind_command("Alt+Shift+B"));
+    assert!(allowed_new.accepted_rebind);
+
+    // After in-app keybindings move to Alt+Shift+B, Ctrl+Shift+N is freed and Alt+Shift+B conflicts.
+    daemon.set_in_app_shortcuts(vec![InAppShortcut {
+        shortcut: new_shortcut,
+        label: "Toggle Sidebar".to_owned(),
+    }]);
+    let blocked_new = serve_request(&daemon, rebind_command("Alt+Shift+B"));
+    assert!(!blocked_new.accepted_rebind);
+    let freed_old = serve_request(&daemon, rebind_command("Ctrl+Shift+N"));
+    assert!(freed_old.accepted_rebind);
+}
+
+#[test]
 fn hotkey_status_carries_the_alt_gr_warning_on_linux() {
     let (backend, _controller) = MockHotkeyBackend::new(Platform::Linux);
     let (daemon, _rx) = DeferredHotkeyDaemon::pending_with_shortcut("Ctrl+Alt+K");

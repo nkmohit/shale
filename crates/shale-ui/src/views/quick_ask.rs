@@ -17,8 +17,8 @@ use crate::i18n::Translate as _;
 use crate::motion::render_streaming_caret;
 use crate::state::QuickAskPaidAction;
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, UiFontScale, kbd_chip, platform_shortcut, provider_dot,
-    shale_strata_mark, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, kbd_chip, provider_dot, shale_strata_mark,
+    tabular_mono_features,
 };
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -1234,7 +1234,13 @@ impl ShaleRootView {
                                     })),
                             )
                             .when(!compact_footer, |row| {
-                                row.child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
+                                row.children(
+                                    crate::actions::live_shortcut_label(
+                                        cx,
+                                        &crate::actions::SendPrompt,
+                                    )
+                                    .map(|key| kbd_chip(key, cx)),
+                                )
                             })
                             // The standalone window only ever draws this card, so opening Arena
                             // there would discard the answer and show nothing in its place.
@@ -1250,10 +1256,13 @@ impl ShaleRootView {
                                         })),
                                 )
                                 .when(!compact_footer, |row| {
-                                    row.child(kbd_chip(
-                                        platform_shortcut("⌘⇧A", "Ctrl+Shift+A"),
-                                        cx,
-                                    ))
+                                    row.children(
+                                        crate::actions::live_shortcut_label(
+                                            cx,
+                                            &crate::actions::ToggleArenaMode,
+                                        )
+                                        .map(|key| kbd_chip(key, cx)),
+                                    )
                                 })
                             }),
                     )

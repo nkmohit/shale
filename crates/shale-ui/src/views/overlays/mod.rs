@@ -9,7 +9,6 @@ mod palette_match;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cheatsheet::shortcut_reference_rows;
 pub use global_search::parse_highlighted_snippet;
 pub(crate) use model_picker::{
     ModelPickerMark, ModelPickerRowSizes, model_picker_option_top, model_picker_page_len,

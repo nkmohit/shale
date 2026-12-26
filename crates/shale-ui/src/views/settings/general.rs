@@ -18,9 +18,7 @@ use shale_core::{
 
 use crate::i18n::Translate as _;
 use crate::state::SendMode;
-use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, platform_shortcut, tabular_mono_features,
-};
+use crate::theme::{ShaleFocusRingExt as _, ShalePalette, tabular_mono_features};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
@@ -73,9 +71,12 @@ impl ShaleRootView {
         };
 
         let send_mode_btn =
-            |id: &'static str, shortcut: &'static str, mode: SendMode, cx: &mut Context<Self>| {
+            |id: &'static str, shortcut: String, mode: SendMode, cx: &mut Context<Self>| {
                 let active = send_mode == mode;
-                let label = l.t_with("general-send-with", &[("shortcut", shortcut.into())]);
+                let label = l.t_with(
+                    "general-send-with",
+                    &[("shortcut", shortcut.as_str().into())],
+                );
                 div()
                     .id(id)
                     .a11y_radio(active)
@@ -201,13 +202,17 @@ impl ShaleRootView {
                                     .flex_shrink_0()
                                     .child(send_mode_btn(
                                         "send-mode-enter",
-                                        "Enter",
+                                        "Enter".to_owned(),
                                         SendMode::EnterSends,
                                         cx,
                                     ))
                                     .child(send_mode_btn(
                                         "send-mode-mod-enter",
-                                        platform_shortcut("⌘↵", "Ctrl+↵"),
+                                        crate::actions::live_shortcut_label(
+                                            cx,
+                                            &crate::actions::SendPrompt,
+                                        )
+                                        .unwrap_or_else(|| "—".to_owned()),
                                         SendMode::ModEnterSends,
                                         cx,
                                     )),
@@ -242,15 +247,30 @@ impl ShaleRootView {
                                                 &[
                                                     (
                                                         "increase",
-                                                        platform_shortcut("⌘+", "Ctrl++").into(),
+                                                        crate::actions::live_shortcut_label(
+                                                            cx,
+                                                            &crate::actions::ZoomIn,
+                                                        )
+                                                        .unwrap_or_else(|| "—".to_owned())
+                                                        .into(),
                                                     ),
                                                     (
                                                         "decrease",
-                                                        platform_shortcut("⌘-", "Ctrl+-").into(),
+                                                        crate::actions::live_shortcut_label(
+                                                            cx,
+                                                            &crate::actions::ZoomOut,
+                                                        )
+                                                        .unwrap_or_else(|| "—".to_owned())
+                                                        .into(),
                                                     ),
                                                     (
                                                         "reset",
-                                                        platform_shortcut("⌘0", "Ctrl+0").into(),
+                                                        crate::actions::live_shortcut_label(
+                                                            cx,
+                                                            &crate::actions::ZoomReset,
+                                                        )
+                                                        .unwrap_or_else(|| "—".to_owned())
+                                                        .into(),
                                                     ),
                                                 ],
                                             )),

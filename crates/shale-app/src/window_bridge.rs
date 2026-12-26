@@ -308,6 +308,7 @@ pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) refused_commands: watch::Receiver<RefusedCommands>,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) on_promote_to_chat: PromoteQuickAskCallback,
+    pub(crate) on_in_app_shortcuts_changed: shale_ui::views::InAppShortcutsCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) rss_coordinator: Arc<RssWindowCoordinator>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
@@ -323,6 +324,12 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) location_notices: Vec<DatabaseLocationNotice>,
     /// Shown once when other users can write to the database folder.
     pub(crate) folder_warning: Option<String>,
+    /// Warning when `keymap.json` exists but could not be read or parsed.
+    pub(crate) keymap_warning: Option<String>,
+    /// Invalid keymap entries skipped while loading `keymap.json` and saved preferences.
+    pub(crate) startup_keymap_issues: Vec<shale_ui::KeymapIssue>,
+    /// Sanitized override blocks loaded from `keymap.json` at startup.
+    pub(crate) file_keybindings: Vec<shale_core::shortcut::KeymapOverrideBlock>,
     /// Preferences the first frame takes its theme from.
     pub(crate) startup_preferences: AppPreferences,
     /// The system's light or dark setting for the first frame, where GPUI learns it later.
@@ -335,6 +342,7 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) on_open_quick_ask: Arc<dyn Fn() + Send + Sync>,
     pub(crate) on_promote_to_chat: PromoteQuickAskCallback,
+    pub(crate) on_in_app_shortcuts_changed: shale_ui::views::InAppShortcutsCallback,
     pub(crate) event_rx: CoreEventReceiver,
     pub(crate) notice_rx: Option<mpsc::Receiver<Notice>>,
     pub(crate) refused_commands: watch::Receiver<RefusedCommands>,
@@ -586,6 +594,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
         refused_commands,
         on_new_window,
         on_promote_to_chat,
+        on_in_app_shortcuts_changed,
         rss_atomic,
         rss_coordinator,
         deferred_secrets,
@@ -736,6 +745,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_cmd = Arc::clone(&on_command);
             let win_new_win = Arc::clone(&on_new_window);
             let win_promote = Arc::clone(&on_promote_to_chat);
+            let win_shortcuts_cb = Arc::clone(&on_in_app_shortcuts_changed);
             let win_secrets = Arc::clone(&deferred_secrets);
             let win_hotkeys = hotkey_router.clone();
             let win_session = Arc::clone(&session);
@@ -786,7 +796,8 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             ShaleRootView::with_state(win_state, win_cmd, window, cx)
                                 .with_new_window_callback(win_new_win)
                         };
-                        view.with_rss_visibility_callback(sec_rss_cb)
+                        view.with_in_app_shortcuts_callback(win_shortcuts_cb)
+                            .with_rss_visibility_callback(sec_rss_cb)
                     });
                     win_hotkeys.register(&view, window, cx);
                     if !quick_ask {
@@ -1053,6 +1064,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         restore_notice,
         location_notices,
         folder_warning,
+        keymap_warning,
+        startup_keymap_issues,
+        file_keybindings,
         startup_preferences,
         startup_appearance,
         bench_ready_file,
@@ -1062,6 +1076,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         on_new_window,
         on_open_quick_ask,
         on_promote_to_chat,
+        on_in_app_shortcuts_changed,
         event_rx,
         notice_rx,
         refused_commands,
@@ -1088,6 +1103,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     initial_state.multi_window_scoped = true;
     initial_state.notices_shown_by_app = true;
     initial_state.perf.rss_mb = rss_bytes_to_mib(rss_atomic.load(Ordering::Relaxed));
+    initial_state.file_keybindings = file_keybindings;
+    initial_state.keybindings = startup_preferences.keybindings.clone();
     if !quick_ask {
         expect_initial_conversation(&mut initial_state, initial_conversation);
     }
@@ -1118,6 +1135,27 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             "Database Folder Is Shared",
             message,
         );
+    }
+    if let Some(message) = keymap_warning {
+        initial_state.push_notification(
+            NotificationLevel::Warning,
+            "Could Not Load keymap.json",
+            message,
+        );
+    }
+    if !startup_keymap_issues.is_empty() {
+        let messages: Vec<String> = startup_keymap_issues
+            .into_iter()
+            .map(|issue| issue.message)
+            .collect();
+        for message in &messages {
+            initial_state.push_notification(
+                NotificationLevel::Warning,
+                "Invalid keybinding override",
+                message.clone(),
+            );
+        }
+        initial_state.last_keymap_issues = messages;
     }
 
     let resync_cmd = Arc::clone(&on_command);
@@ -1153,7 +1191,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let close_cmd = Arc::clone(&on_command);
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
-            if quick_ask {
+            let view = if quick_ask {
                 ShaleRootView::quick_ask_window(initial_state, on_command, window, cx)
                     .with_new_window_callback(on_new_window)
                     .with_promote_to_chat_callback(on_promote_to_chat)
@@ -1165,7 +1203,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 } else {
                     view
                 }
-            }
+            };
+            view.with_in_app_shortcuts_callback(on_in_app_shortcuts_changed)
         });
         if quick_ask {
             focus_quick_ask_panel(None, window);
@@ -1625,6 +1664,7 @@ mod tests {
                     refused_commands: watch::channel(RefusedCommands::default()).1,
                     on_new_window: Arc::new(|_| {}),
                     on_promote_to_chat: Arc::new(|_, _| {}),
+                    on_in_app_shortcuts_changed: Arc::new(|_| {}),
                     rss_atomic: Arc::new(AtomicU64::new(0)),
                     rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
                     deferred_secrets: memory_secrets(),
@@ -1695,6 +1735,9 @@ mod tests {
                     restore_notice: None,
                     location_notices: Vec::new(),
                     folder_warning: None,
+                    keymap_warning: None,
+                    startup_keymap_issues: Vec::new(),
+                    file_keybindings: Vec::new(),
                     startup_preferences: AppPreferences::default(),
                     startup_appearance: StartupAppearance::request(),
                     bench_ready_file: None,
@@ -1704,6 +1747,7 @@ mod tests {
                     on_new_window: Arc::new(|_| {}),
                     on_open_quick_ask: Arc::new(|| {}),
                     on_promote_to_chat: Arc::new(|_, _| {}),
+                    on_in_app_shortcuts_changed: Arc::new(|_| {}),
                     event_rx,
                     notice_rx: None,
                     refused_commands: watch::channel(RefusedCommands::default()).1,
@@ -1895,6 +1939,7 @@ mod tests {
                     refused_commands: watch::channel(RefusedCommands::default()).1,
                     on_new_window: Arc::new(|_| {}),
                     on_promote_to_chat: Arc::new(|_, _| {}),
+                    on_in_app_shortcuts_changed: Arc::new(|_| {}),
                     rss_atomic: Arc::new(AtomicU64::new(0)),
                     rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
                     deferred_secrets: memory_secrets(),
@@ -1949,6 +1994,7 @@ mod tests {
                     refused_commands: watch::channel(RefusedCommands::default()).1,
                     on_new_window: Arc::new(|_| {}),
                     on_promote_to_chat: Arc::new(|_, _| {}),
+                    on_in_app_shortcuts_changed: Arc::new(|_| {}),
                     rss_atomic: Arc::new(AtomicU64::new(0)),
                     rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
                     deferred_secrets: secrets,
@@ -2302,6 +2348,7 @@ mod tests {
                         refused_commands: watch::channel(RefusedCommands::default()).1,
                         on_new_window: Arc::new(|_| {}),
                         on_promote_to_chat: Arc::new(|_, _| {}),
+                        on_in_app_shortcuts_changed: Arc::new(|_| {}),
                         rss_atomic: Arc::new(AtomicU64::new(0)),
                         rss_coordinator: Arc::clone(&coordinator),
                         deferred_secrets: secrets,

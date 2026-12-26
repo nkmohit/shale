@@ -88,6 +88,8 @@ impl ShaleRootView {
         self.close_quick_ask_state(cx);
         self.state.mode = mode;
         self.state.recording_global_shortcut = false;
+        self.state.recording_in_app_action = None;
+        self.state.in_app_shortcut_conflict = None;
         if self.state.pending_delete.is_some() {
             self.cancel_pending_delete(window, cx);
         }
@@ -130,6 +132,16 @@ impl ShaleRootView {
     #[must_use]
     pub fn with_promote_to_chat_callback(mut self, callback: PromoteQuickAskCallback) -> Self {
         self.on_promote_to_chat = Some(callback);
+        self
+    }
+
+    /// Attaches a callback notified whenever active in-app keybindings change.
+    #[must_use]
+    pub fn with_in_app_shortcuts_callback(
+        mut self,
+        callback: super::InAppShortcutsCallback,
+    ) -> Self {
+        self.on_in_app_shortcuts_changed = Some(callback);
         self
     }
 
@@ -310,10 +322,11 @@ impl Render for ShaleRootView {
             && !(show_artifact_pane
                 && viewport_w < crate::state::ARTIFACT_PANE_AUTO_COLLAPSE_WIDTH);
 
-        let recording_global_shortcut = self.state.recording_global_shortcut
+        let recording_shortcut = (self.state.recording_global_shortcut
+            || self.state.recording_in_app_action.is_some())
             && self.state.mode == AppMode::Settings
             && self.state.settings_tab == SettingsTab::Keybindings;
-        let key_ctx = if recording_global_shortcut {
+        let key_ctx = if recording_shortcut {
             "ShaleRecordingShortcut"
         } else if self.state.pending_delete.is_some()
             || !self.state.pending_open_confirm.is_empty()

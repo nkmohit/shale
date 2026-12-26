@@ -11,8 +11,8 @@ use gpui_kit::{
 use crate::i18n::Translate as _;
 use crate::state::AppMode;
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, UiFontScale, platform_shortcut, shale_strata_mark,
-    tabular_mono_features, text_tooltip,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, shale_strata_mark, tabular_mono_features,
+    text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _, Orientation};
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
@@ -339,13 +339,19 @@ impl ShaleRootView {
                         IconName::Moon
                     })
                     .accessibility_label(l.t("titlebar-toggle-theme"))
-                    .tooltip(l.t_with(
-                        "name-with-hint",
-                        &[
-                            ("name", l.t("titlebar-toggle-theme-tip").as_ref().into()),
-                            ("hint", platform_shortcut("⌘⇧T", "Ctrl+Shift+T").into()),
-                        ],
-                    ))
+                    .tooltip(
+                        match crate::actions::live_shortcut_label(cx, &crate::actions::ToggleTheme)
+                        {
+                            Some(hint) => l.t_with(
+                                "name-with-hint",
+                                &[
+                                    ("name", l.t("titlebar-toggle-theme-tip").as_ref().into()),
+                                    ("hint", hint.into()),
+                                ],
+                            ),
+                            None => l.t("titlebar-toggle-theme-tip"),
+                        },
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next_dark = !this.state.is_dark;
                         this.set_theme_dark(next_dark, cx);
@@ -376,13 +382,19 @@ impl ShaleRootView {
                     .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::Settings)
                     .accessibility_label(l.t("titlebar-open-settings"))
-                    .tooltip(l.t_with(
-                        "name-with-hint",
-                        &[
-                            ("name", l.t("mode-settings").as_ref().into()),
-                            ("hint", platform_shortcut("⌘,", "Ctrl+,").into()),
-                        ],
-                    ))
+                    .tooltip(
+                        match crate::actions::live_shortcut_label(cx, &crate::actions::OpenSettings)
+                        {
+                            Some(hint) => l.t_with(
+                                "name-with-hint",
+                                &[
+                                    ("name", l.t("mode-settings").as_ref().into()),
+                                    ("hint", hint.into()),
+                                ],
+                            ),
+                            None => l.t("mode-settings"),
+                        },
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         let next = if this.state.mode == AppMode::Settings {
                             AppMode::Chat

@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use crate::i18n::Translate as _;
 use crate::state::{AppMode, SettingsTab, short_preset_label};
-use crate::theme::{ShalePalette, UiFontScale, platform_shortcut, shale_strata_mark, text_tooltip};
+use crate::theme::{ShalePalette, UiFontScale, shale_strata_mark, text_tooltip};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
@@ -58,11 +58,11 @@ impl ShaleRootView {
                           icon: IconName,
                           title: SharedString,
                           desc: SharedString,
-                          shortcut: Option<&'static str>,
+                          shortcut: Option<String>,
                           status_dot: bool,
                           on_click: CardClickHandler,
                           cx: &mut Context<Self>| {
-            let hint = match shortcut {
+            let hint: Option<SharedString> = match shortcut {
                 Some(shortcut) => Some(shortcut.into()),
                 None => status_dot.then(|| l.t("empty-local-online-hint")),
             };
@@ -190,7 +190,7 @@ impl ShaleRootView {
             IconName::LayoutDashboard,
             l.t("empty-arena"),
             l.t("empty-arena-desc"),
-            Some(platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
+            crate::actions::live_shortcut_label(cx, &crate::actions::ToggleArenaMode),
             false,
             Box::new(|this, window, cx| {
                 this.set_mode(AppMode::Arena, window, cx);
@@ -202,13 +202,9 @@ impl ShaleRootView {
         for preset in presets.into_iter().take(5) {
             let preset_id = preset.id;
             let is_active = self.state.is_preset_active(preset_id);
-            let slot_label = preset.hotkey_slot.map(|s| {
-                if cfg!(target_os = "macos") {
-                    format!("⌘{s}")
-                } else {
-                    format!("Ctrl+{s}")
-                }
-            });
+            let slot_label = preset
+                .hotkey_slot
+                .and_then(|s| crate::actions::live_preset_slot_label(cx, s));
             let name = short_preset_label(&preset.name);
             let tip = match &slot_label {
                 Some(slot) => format!("{name} ({slot})"),

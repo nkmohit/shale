@@ -12,7 +12,6 @@ use shale_core::{
 use super::approval_keys::ApprovalKeyGuard;
 use super::mcp_context::{ActivePromptVarFill, FillField, FillSource};
 use crate::state::{AppMode, SendMode, SettingsTab, SlashMenuItem};
-use crate::theme::platform_shortcut;
 
 use super::{ShaleRootView, SlashSubmission, composer};
 
@@ -144,7 +143,7 @@ impl ShaleRootView {
 
     /// Describes what sending `draft` does when its first word runs a template, or returns `None`
     /// when `draft` is sent as typed or the command picker already shows the choice.
-    pub(crate) fn template_draft_hint(&self, draft: &str) -> Option<String> {
+    pub(crate) fn template_draft_hint(&self, draft: &str, cx: &gpui_kit::App) -> Option<String> {
         let draft = draft.trim();
         if self.state.slash_menu_open || self.plain_text_draft.as_deref() == Some(draft) {
             return None;
@@ -187,17 +186,23 @@ impl ShaleRootView {
                 defaults.collect::<String>()
             );
         }
-        let send_key = self.send_key_label();
-        Some(format!(
-            "{send_key} {verb} {command}{details}. Esc keeps your line as text."
-        ))
+        Some(match self.send_key_label(cx) {
+            Some(send_key) => {
+                format!("{send_key} {verb} {command}{details}. Esc keeps your line as text.")
+            }
+            None => format!(
+                "Send shortcut is unbound for {command}{details}. Esc keeps your line as text."
+            ),
+        })
     }
 
-    /// Returns the key that sends the composer in the current send mode.
-    pub(crate) fn send_key_label(&self) -> &'static str {
+    /// Returns the key that sends the composer in the current send mode, or `None` if unbound.
+    pub(crate) fn send_key_label(&self, cx: &gpui_kit::App) -> Option<String> {
         match self.state.send_mode {
-            SendMode::EnterSends => "Enter",
-            SendMode::ModEnterSends => platform_shortcut("⌘↵", "Ctrl+Enter"),
+            SendMode::EnterSends => Some("Enter".to_owned()),
+            SendMode::ModEnterSends => {
+                crate::actions::live_shortcut_label(cx, &crate::actions::SendPrompt)
+            }
         }
     }
 

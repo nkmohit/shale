@@ -15,8 +15,7 @@ use shale_core::{AppCommand, NotificationLevel, ShaleThemeTokens, import_zed_the
 
 use crate::i18n::{LocaleFormat as _, Translate as _};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, builtin_all_themes, platform_shortcut,
-    tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, builtin_all_themes, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -417,14 +416,40 @@ impl ShaleRootView {
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.foreground)
-                                    .child(l.t_with(
-                                        "appearance-zoom",
-                                        &[
-                                            ("increase", platform_shortcut("⌘=", "Ctrl+=").into()),
-                                            ("decrease", platform_shortcut("⌘-", "Ctrl+-").into()),
-                                            ("reset", platform_shortcut("⌘0", "Ctrl+0").into()),
-                                        ],
-                                    )),
+                                    .child(
+                                        l.t_with(
+                                            "appearance-zoom",
+                                            &[
+                                                (
+                                                    "increase",
+                                                    crate::actions::live_shortcut_label(
+                                                        cx,
+                                                        &crate::actions::ZoomIn,
+                                                    )
+                                                    .unwrap_or_else(|| "—".to_owned())
+                                                    .into(),
+                                                ),
+                                                (
+                                                    "decrease",
+                                                    crate::actions::live_shortcut_label(
+                                                        cx,
+                                                        &crate::actions::ZoomOut,
+                                                    )
+                                                    .unwrap_or_else(|| "—".to_owned())
+                                                    .into(),
+                                                ),
+                                                (
+                                                    "reset",
+                                                    crate::actions::live_shortcut_label(
+                                                        cx,
+                                                        &crate::actions::ZoomReset,
+                                                    )
+                                                    .unwrap_or_else(|| "—".to_owned())
+                                                    .into(),
+                                                ),
+                                            ],
+                                        ),
+                                    ),
                             )
                             .child(
                                 div()

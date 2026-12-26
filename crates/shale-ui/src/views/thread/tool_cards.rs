@@ -15,8 +15,8 @@ use shale_core::{
 
 use crate::state::find_case_insensitive_ranges;
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, UiFontScale, kbd_chip, platform_shortcut,
-    tabular_mono_features, text_tooltip,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, kbd_chip, tabular_mono_features,
+    text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::{ShaleRootView, approval_args};
@@ -31,6 +31,15 @@ use super::tool_arguments::{
 const SHORTCUTS_OFF_NOTE: &str = "Shortcuts off: unsent draft";
 /// Room for [`SHORTCUTS_OFF_NOTE`] at its 11px text size.
 const SHORTCUTS_OFF_NOTE_MIN_WIDTH: f32 = 170.;
+
+/// Keeps non-macOS approval shortcut chips compact (`Ctrl+Bksp`, `Ctrl+↵`) so the tool card
+/// action row does not wrap on narrower thread widths while still reflecting live keybindings.
+fn compact_approval_chip_label(label: String) -> String {
+    if cfg!(target_os = "macos") || (!label.contains("Backspace") && !label.contains("Enter")) {
+        return label;
+    }
+    label.replace("Backspace", "Bksp").replace("Enter", "↵")
+}
 
 /// One tool call and its place in the thread.
 pub(super) struct ToolCallCardProps<'a> {
@@ -88,7 +97,7 @@ pub(super) fn render_tool_call_card(
     let show_shortcut_chips = view.read(cx).approval_hints_visible;
     let draft_blocks_shortcuts =
         is_live_pending && is_primary_pending && view.read(cx).composer_holds_draft(cx);
-    let shortcut_chip = move |id: &'static str, label: &'static str, cx: &App| {
+    let shortcut_chip = move |id: &'static str, label: String, cx: &App| {
         div()
             .id(id)
             .test_support()
@@ -648,11 +657,19 @@ pub(super) fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(shortcut_chip(
-                                    "mcp-deny-shortcut",
-                                    platform_shortcut("⌘⌫", "Ctrl+Bksp"),
-                                    cx,
-                                ))
+                                this.children(
+                                    crate::actions::live_shortcut_label(
+                                        cx,
+                                        &crate::actions::DenyPendingTool,
+                                    )
+                                    .map(|key| {
+                                        shortcut_chip(
+                                            "mcp-deny-shortcut",
+                                            compact_approval_chip_label(key),
+                                            cx,
+                                        )
+                                    }),
+                                )
                             })
                             .child(
                                 Button::new(approve_id)
@@ -667,11 +684,19 @@ pub(super) fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(shortcut_chip(
-                                    "mcp-approve-shortcut",
-                                    platform_shortcut("⌘↵", "Ctrl+↵"),
-                                    cx,
-                                ))
+                                this.children(
+                                    crate::actions::live_shortcut_label(
+                                        cx,
+                                        &crate::actions::ApprovePendingTool,
+                                    )
+                                    .map(|key| {
+                                        shortcut_chip(
+                                            "mcp-approve-shortcut",
+                                            compact_approval_chip_label(key),
+                                            cx,
+                                        )
+                                    }),
+                                )
                             }),
                     ),
             )

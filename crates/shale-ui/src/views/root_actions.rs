@@ -9,7 +9,6 @@ use super::approval_keys::ApprovalKeyGuard;
 use crate::state::{
     AppMode, ModelSelection, PaidAction, PendingSend, SidebarDisplayRow, SidebarFocusTarget,
 };
-use crate::theme::platform_shortcut;
 
 use super::{ShaleRootView, SlashSubmission};
 
@@ -561,13 +560,16 @@ impl ShaleRootView {
         }
         // The palette and the shortcut reach this even while the compact buttons are disabled.
         if self.state.compaction_in_progress {
+            let stop_hint =
+                crate::actions::live_shortcut_label(cx, &crate::actions::StopGeneration);
+            let message = match stop_hint {
+                Some(key) => format!("This chat is already being compacted. Press {key} to stop."),
+                None => "This chat is already being compacted.".to_owned(),
+            };
             self.state.push_notification(
                 NotificationLevel::Info,
                 "Compaction in progress",
-                format!(
-                    "This chat is already being compacted. Press {} to stop.",
-                    platform_shortcut("⌘.", "Ctrl+.")
-                ),
+                message,
             );
             cx.notify();
             return;

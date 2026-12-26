@@ -439,7 +439,7 @@ impl ShaleRootView {
                 {
                     let composer = this.composer_input.read(cx);
                     if composer.focus_handle(cx).is_focused(window)
-                        && this.template_draft_hint(&composer.value()).is_some()
+                        && this.template_draft_hint(&composer.value(), cx).is_some()
                     {
                         this.keep_draft_as_text(cx);
                         cx.stop_propagation();
@@ -545,11 +545,16 @@ impl ShaleRootView {
         // That happens when a file is opened or the pane width changes, not on every frame.
         let artifact_text_list_state =
             ListState::new(0, ListAlignment::Top, px(240.)).measure_all();
+        let mut state = state;
+        if state.file_keybindings.is_empty() {
+            state.file_keybindings = crate::actions::file_keymap_overrides(cx);
+        }
         let mut view = Self {
             state,
             on_command,
             on_new_window: None,
             on_promote_to_chat: None,
+            on_in_app_shortcuts_changed: None,
             focus_handle,
             quick_ask_previous_focus: None,
             delete_confirm_focus: cx.focus_handle(),

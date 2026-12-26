@@ -2,6 +2,7 @@
 //! which shortcuts Shale may register system-wide ([`ShortcutRules`]).
 
 mod keycode;
+mod keymap;
 mod rules;
 
 use std::error::Error;
@@ -12,6 +13,11 @@ use std::str::FromStr;
 use serde_json::{Value, json};
 
 pub use keycode::KeyCode;
+pub use keymap::{
+    DEFAULT_KEYMAP_CONTEXT, KeymapOverrideBlock, MAX_KEYMAP_BINDINGS_PER_BLOCK, MAX_KEYMAP_BLOCKS,
+    keymap_overrides_action, merge_keymap_overrides, reset_action_keybinding,
+    sanitize_keymap_overrides, set_action_keybinding,
+};
 pub use rules::{InAppShortcut, ShortcutRejection, ShortcutRules};
 
 /// Target desktop operating system for shortcut normalization and formatting.

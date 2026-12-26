@@ -16,6 +16,7 @@ use crate::provider::{
     DEFAULT_OPENAI_FAST_MODEL_ID, ModelParams, ProviderKind,
 };
 use crate::reply_pricing::ProviderPrice;
+use crate::shortcut::{KeymapOverrideBlock, sanitize_keymap_overrides};
 use crate::voice::VoiceConfig;
 use crate::web_search::WebSearchConfig;
 
@@ -291,6 +292,10 @@ pub struct AppPreferences {
     /// Canonical portable accelerator string for the global Quick Ask shortcut
     /// (e.g. `"CmdOrCtrl+Shift+Space"` or `"Alt+Space"`).
     pub global_quick_ask_shortcut: String,
+    /// Optional user overrides for in-app keyboard shortcuts, stored as Zed-compatible
+    /// keymap blocks (`[{ "context": "Shale", "bindings": { ... } }]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybindings: Vec<KeymapOverrideBlock>,
     /// Reserved: nothing acts on it and no control changes it. Shale has no tray or menu
     /// bar item, so staying resident would leave a process the user can neither see nor
     /// quit. The field keeps a value saved by an earlier version from being dropped.
@@ -381,6 +386,7 @@ impl Default for AppPreferences {
             system_notifications: false,
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
+            keybindings: Vec::new(),
             keep_in_tray: false,
             response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
@@ -718,6 +724,7 @@ impl AppPreferences {
         } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
+        sanitize_keymap_overrides(&mut self.keybindings);
         for settings in self.ollama.values_mut() {
             settings.sanitize();
         }

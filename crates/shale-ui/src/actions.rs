@@ -4,12 +4,18 @@
 //! the keyboard cheat sheet, the Command Palette badges, and the generated tables in
 //! `docs/KEYBINDINGS.md` are all derived from it.
 
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use gpui_kit::component::input::Copy;
-use gpui_kit::{Action, App, KeyBinding, Keystroke};
+use gpui_kit::{
+    Action, App, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, Keystroke, NoAction,
+    OperatingSystem,
+};
 use shale_core::shortcut::{
-    GlobalShortcut, InAppShortcut, KeyCode, Modifiers, Platform, ShortcutRules,
+    DEFAULT_KEYMAP_CONTEXT, GlobalShortcut, InAppShortcut, KeyCode, KeymapOverrideBlock, Modifiers,
+    Platform, ShortcutRules, keymap_overrides_action, parse_shortcut, sanitize_keymap_overrides,
 };
 
 gpui_kit::actions!(
@@ -127,12 +133,12 @@ const fn keys<A: Action + Default>(
 }
 
 impl ActionKeys {
-    fn keystrokes(&self, mac: bool) -> &'static [&'static str] {
+    pub(crate) fn keystrokes(&self, mac: bool) -> &'static [&'static str] {
         if mac { self.mac } else { self.other }
     }
 
     /// Fully qualified action name, for example `shale::NewChat`.
-    fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         (self.build)().name()
     }
 }
@@ -699,25 +705,39 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
 ];
 
 /// Formats a GPUI keystroke for display, for example `cmd-shift-k` as `⌘⇧K`, or `ctrl-shift-k` as
-/// `Ctrl+Shift+K` when `mac` is false.
+/// `Ctrl+Shift+K` when `mac` is false. Modifiers are emitted in canonical `cmd`, `ctrl`, `alt`,
+/// `shift`, `fn` order regardless of input ordering.
 pub(crate) fn format_keystroke(keystroke: &str, mac: bool) -> String {
     let mut out = String::new();
     let mut key = keystroke;
+    let (mut cmd, mut ctrl, mut alt, mut shift, mut func) = (false, false, false, false, false);
     // Strip modifiers from the front so that the `-` key itself (`cmd--`) is left intact.
     'modifiers: loop {
-        for (prefix, glyph, text) in [
-            ("cmd-", "⌘", "Cmd+"),
-            ("ctrl-", "⌃", "Ctrl+"),
-            ("alt-", "⌥", "Alt+"),
-            ("shift-", "⇧", "Shift+"),
+        for (prefix, flag) in [
+            ("cmd-", &mut cmd),
+            ("ctrl-", &mut ctrl),
+            ("alt-", &mut alt),
+            ("shift-", &mut shift),
+            ("fn-", &mut func),
         ] {
             if let Some(rest) = key.strip_prefix(prefix) {
-                out.push_str(if mac { glyph } else { text });
+                *flag = true;
                 key = rest;
                 continue 'modifiers;
             }
         }
         break;
+    }
+    for (active, glyph, text) in [
+        (cmd, "⌘", "Cmd+"),
+        (ctrl, "⌃", "Ctrl+"),
+        (alt, "⌥", "Alt+"),
+        (shift, "⇧", "Shift+"),
+        (func, "Fn+", "Fn+"),
+    ] {
+        if active {
+            out.push_str(if mac { glyph } else { text });
+        }
     }
     match key {
         "enter" => out.push_str(if mac { "↵" } else { "Enter" }),
@@ -733,21 +753,261 @@ pub(crate) fn format_keystroke(keystroke: &str, mac: bool) -> String {
     out
 }
 
+/// Marker attached to every binding managed by Shale so reloads preserve `gpui-kit` bindings.
+const SHALE_KEYBINDING_META: KeyBindingMetaIndex = KeyBindingMetaIndex(0x5348_414C);
+
+/// Global storing keymap overrides loaded from an optional `keymap.json` file at startup.
+struct FileKeymapOverrides(Vec<KeymapOverrideBlock>);
+
+impl gpui_kit::Global for FileKeymapOverrides {}
+
+/// Non-fatal problem found while loading a keymap override entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeymapIssue {
+    pub message: String,
+}
+
+const fn current_os() -> OperatingSystem {
+    #[cfg(target_os = "macos")]
+    {
+        OperatingSystem::Mac
+    }
+    #[cfg(target_os = "windows")]
+    {
+        OperatingSystem::Windows
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        OperatingSystem::Linux
+    }
+}
+
+/// Stores the overrides loaded from `keymap.json` so all windows merge them under `AppPreferences::keybindings`.
+pub fn set_file_keymap_overrides(cx: &mut App, overrides: Vec<KeymapOverrideBlock>) {
+    cx.set_global(FileKeymapOverrides(overrides));
+}
+
+/// Returns the overrides loaded from `keymap.json`, if any were installed at startup.
+#[must_use]
+pub fn file_keymap_overrides(cx: &App) -> Vec<KeymapOverrideBlock> {
+    cx.try_global::<FileKeymapOverrides>()
+        .map(|global| global.0.clone())
+        .unwrap_or_default()
+}
+
+/// Returns `true` when `overrides` explicitly overrides `action_name`.
+#[must_use]
+pub(crate) fn action_is_overridden(overrides: &[KeymapOverrideBlock], action_name: &str) -> bool {
+    keymap_overrides_action(overrides, action_name)
+}
+
+fn default_action_keys_and_contexts(
+    action_name: &str,
+) -> Option<(&'static [&'static str], Vec<Keystroke>)> {
+    let is_mac = cfg!(target_os = "macos");
+    let shortcut = SHORTCUTS.iter().find(|s| s.contains(action_name))?;
+    let action_keys = shortcut.actions.iter().find(|a| a.name() == action_name)?;
+    let os = current_os();
+    let default_keys: Vec<_> = action_keys
+        .keystrokes(is_mac)
+        .iter()
+        .filter_map(|raw| Keystroke::parse_with_os(raw, os).ok())
+        .collect();
+    if default_keys.is_empty() {
+        return None;
+    }
+    Some((shortcut.contexts, default_keys))
+}
+
+fn is_unbind_override_for_defaults(
+    raw_key: &str,
+    value: Option<&str>,
+    default_keys: &[Keystroke],
+    os: OperatingSystem,
+    platform: Platform,
+) -> bool {
+    let is_unbind = match value {
+        None => true,
+        Some(name) => is_unbind_action_name(name),
+    };
+    is_unbind
+        && Keystroke::parse_with_os(raw_key, os).is_ok_and(|ks| {
+            default_keys
+                .iter()
+                .any(|dk| keystrokes_equivalent(dk, &ks, platform))
+        })
+}
+
+/// Returns `true` when `overrides` explicitly unbinds one of `action_name`'s default chords.
+#[must_use]
+pub(crate) fn action_default_unbound_by(
+    overrides: &[KeymapOverrideBlock],
+    action_name: &str,
+) -> bool {
+    let Some((contexts, default_keys)) = default_action_keys_and_contexts(action_name) else {
+        return false;
+    };
+    let os = current_os();
+    let platform = Platform::current();
+    overrides.iter().any(|block| {
+        let block_ctx = block.effective_context();
+        let ctx_matches = block_ctx == DEFAULT_KEYMAP_CONTEXT || contexts.contains(&block_ctx);
+        ctx_matches
+            && block.bindings.iter().any(|(raw_key, value)| {
+                is_unbind_override_for_defaults(
+                    raw_key,
+                    value.as_deref(),
+                    &default_keys,
+                    os,
+                    platform,
+                )
+            })
+    })
+}
+
+/// Removes explicit unbind entries matching `action_name`'s default chords in applicable contexts.
+pub(crate) fn clear_action_default_unbinds(
+    overrides: &mut Vec<KeymapOverrideBlock>,
+    action_name: &str,
+) {
+    let Some((contexts, default_keys)) = default_action_keys_and_contexts(action_name) else {
+        return;
+    };
+    let os = current_os();
+    let platform = Platform::current();
+    for block in overrides.iter_mut() {
+        let block_ctx = block.effective_context();
+        if block_ctx == DEFAULT_KEYMAP_CONTEXT || contexts.contains(&block_ctx) {
+            block.bindings.retain(|raw_key, value| {
+                !is_unbind_override_for_defaults(
+                    raw_key,
+                    value.as_deref(),
+                    &default_keys,
+                    os,
+                    platform,
+                )
+            });
+        }
+    }
+    sanitize_keymap_overrides(overrides);
+}
+
+/// Serializes a GPUI `Keystroke` into canonical lowercase GPUI binding syntax (e.g. `cmd-alt-b`
+/// or `ctrl-alt-b`), matching `format_keystroke` modifier order (`cmd`, `ctrl`, `alt`, `shift`, `fn`).
+pub(crate) fn keystroke_to_token(ks: &Keystroke) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(6);
+    if ks.modifiers.platform {
+        parts.push("cmd");
+    }
+    if ks.modifiers.control {
+        parts.push("ctrl");
+    }
+    if ks.modifiers.alt {
+        parts.push("alt");
+    }
+    if ks.modifiers.shift {
+        parts.push("shift");
+    }
+    if ks.modifiers.function {
+        parts.push("fn");
+    }
+    parts.push(&ks.key);
+    parts.join("-")
+}
+
+/// Formats a live `KeyBinding` using Shale's display conventions.
+fn format_binding(binding: &KeyBinding, mac: bool) -> String {
+    binding
+        .keystrokes()
+        .iter()
+        .map(|ks| format_keystroke(&keystroke_to_token(ks.inner()), mac))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Formats `mac` or `other`, whichever applies to the platform Shale was built for.
 pub(crate) fn platform_keystroke_label(mac: &str, other: &str) -> String {
     let is_mac = cfg!(target_os = "macos");
     format_keystroke(if is_mac { mac } else { other }, is_mac)
 }
 
-/// Returns the formatted primary key of `action` on this platform, or `None` if it has none.
-pub(crate) fn shortcut_label(action: &dyn Action) -> Option<String> {
+/// Returns the formatted default primary key for `action_name`, if it has a default binding.
+pub(crate) fn default_shortcut_label(action_name: &str) -> Option<String> {
     let is_mac = cfg!(target_os = "macos");
     SHORTCUTS
         .iter()
         .flat_map(|shortcut| shortcut.actions)
-        .find(|keys| keys.name() == action.name())
+        .find(|keys| keys.name() == action_name)
         .and_then(|keys| keys.keystrokes(is_mac).first())
         .map(|keystroke| format_keystroke(keystroke, is_mac))
+}
+
+/// Returns the highest-precedence active shortcut label for `action` from the live GPUI keymap.
+/// Returns `None` when `action` currently has no active binding.
+pub(crate) fn live_shortcut_label(cx: &App, action: &dyn Action) -> Option<String> {
+    let is_mac = cfg!(target_os = "macos");
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    keymap
+        .bindings_for_action(action)
+        .next_back()
+        .map(|binding| format_binding(binding, is_mac))
+}
+
+/// Returns the live shortcut label for preset slot `1..=9`.
+pub(crate) fn live_preset_slot_label(cx: &App, slot: u8) -> Option<String> {
+    match slot {
+        1 => live_shortcut_label(cx, &SelectPreset1),
+        2 => live_shortcut_label(cx, &SelectPreset2),
+        3 => live_shortcut_label(cx, &SelectPreset3),
+        4 => live_shortcut_label(cx, &SelectPreset4),
+        5 => live_shortcut_label(cx, &SelectPreset5),
+        6 => live_shortcut_label(cx, &SelectPreset6),
+        7 => live_shortcut_label(cx, &SelectPreset7),
+        8 => live_shortcut_label(cx, &SelectPreset8),
+        9 => live_shortcut_label(cx, &SelectPreset9),
+        _ => None,
+    }
+}
+
+/// Returns formatted deduplicated labels for all active bindings of `action` in the live GPUI keymap.
+pub(crate) fn live_action_key_labels(cx: &App, action: &dyn Action) -> Vec<String> {
+    let is_mac = cfg!(target_os = "macos");
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let mut labels = Vec::new();
+    for binding in keymap.bindings_for_action(action) {
+        let label = format_binding(binding, is_mac);
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+/// Returns the formatted live shortcut label for a grouped [`Shortcut`] row in the cheat sheet.
+pub(crate) fn live_shortcut_row_label(cx: &App, shortcut: &Shortcut) -> Option<String> {
+    let mut labels = Vec::new();
+    for action_keys in shortcut.actions {
+        for label in live_action_key_labels(cx, (action_keys.build)().as_ref()) {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+    }
+    match labels.as_slice() {
+        [] => None,
+        // Keep the default preset range compact unless the count/order changed.
+        [first, .., last]
+            if shortcut.actions.len() > 2
+                && labels.len() == shortcut.actions.len()
+                && shortcut.keys_label(cfg!(target_os = "macos"))
+                    == Some(format!("{first} – {last}")) =>
+        {
+            Some(format!("{first} – {last}"))
+        }
+        _ => Some(labels.join(" / ")),
+    }
 }
 
 /// Whether the Command Palette must leave `action` unselected until the user moves to it.
@@ -757,22 +1017,264 @@ pub(crate) fn needs_explicit_choice(action: &dyn Action) -> bool {
         .any(|shortcut| shortcut.needs_explicit_choice && shortcut.contains(action.name()))
 }
 
-/// Registers Shale's full keyboard shortcut map with GPUI.
+/// Returns the display label for an action row in Settings → Keybindings.
+pub(crate) fn display_label_for_action(shortcut: &Shortcut, action_name: &str) -> String {
+    if shortcut.actions.len() == 1 {
+        shortcut.label.to_owned()
+    } else {
+        action_label(action_name)
+    }
+}
+
+/// Registers Shale's default keyboard shortcut map with GPUI.
 ///
 /// Call once during application startup after `gpui_kit::init(cx)`.
 pub fn register_keybindings(cx: &mut App) {
-    cx.bind_keys(key_bindings());
+    let _ = apply_keybindings(cx, &[]);
 }
 
-/// Every key binding of Shale's own window.
-fn key_bindings() -> Vec<KeyBinding> {
+/// Replaces Shale's bindings in GPUI's keymap with defaults plus `overrides`, preserving
+/// all bindings owned by `gpui-kit` or external callers.
+///
+/// Invalid contexts, unknown action names, and unparsable keystrokes never panic; they are
+/// skipped and returned as [`KeymapIssue`]s so callers can surface them as notifications.
+pub fn apply_keybindings(cx: &mut App, overrides: &[KeymapOverrideBlock]) -> Vec<KeymapIssue> {
+    let (shale_bindings, issues) = build_keybindings_with_overrides(cx, overrides);
+    let preserved: Vec<KeyBinding> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| binding.meta() != Some(SHALE_KEYBINDING_META))
+        .cloned()
+        .collect();
+    cx.clear_key_bindings();
+    cx.bind_keys(preserved);
+    cx.bind_keys(shale_bindings);
+    #[cfg(target_os = "macos")]
+    crate::menus::refresh_app_menus(cx);
+    issues
+}
+
+fn is_unbind_action_name(name: &str) -> bool {
+    matches!(name, "NoAction" | "gpui::NoAction" | "shale::NoAction")
+}
+
+fn shortcut_contexts_for_action(action_name: &str) -> Option<&'static [&'static str]> {
+    SHORTCUTS
+        .iter()
+        .find(|shortcut| shortcut.contains(action_name))
+        .map(|shortcut| shortcut.contexts)
+}
+
+fn parse_context_predicate(context: &str) -> Result<Rc<KeyBindingContextPredicate>, KeymapIssue> {
+    KeyBindingContextPredicate::parse(context)
+        .map(Rc::new)
+        .map_err(|err| KeymapIssue {
+            message: format!("Invalid keymap context '{context}': {err}"),
+        })
+}
+
+struct BuiltBinding {
+    binding: KeyBinding,
+    action_name: String,
+    context: String,
+    is_unbind: bool,
+}
+
+fn binding_keystrokes_equivalent(a: &KeyBinding, b: &KeyBinding, platform: Platform) -> bool {
+    let aks = a.keystrokes();
+    let bks = b.keystrokes();
+    aks.len() == bks.len()
+        && aks
+            .iter()
+            .zip(bks.iter())
+            .all(|(ak, bk)| keystrokes_equivalent(ak.inner(), bk.inner(), platform))
+}
+
+/// Ensures `ApprovePendingTool` / `DenyPendingTool` bindings stay ordered after `SendPrompt`
+/// bindings with equivalent keystrokes unless an intervening unbind disables that chord.
+fn enforce_tool_approval_precedence(
+    entries: Vec<BuiltBinding>,
+    platform: Platform,
+) -> Vec<KeyBinding> {
+    let mut move_after: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
+    let mut moved = vec![false; entries.len()];
+    for (i, entry) in entries.iter().enumerate() {
+        if !matches!(
+            entry.action_name.as_str(),
+            "shale::ApprovePendingTool" | "shale::DenyPendingTool"
+        ) {
+            continue;
+        }
+        let mut target: Option<usize> = None;
+        for (j, later) in entries.iter().enumerate().skip(i + 1) {
+            if !binding_keystrokes_equivalent(&entry.binding, &later.binding, platform) {
+                continue;
+            }
+            if later.is_unbind
+                && (later.context == entry.context || later.context == DEFAULT_KEYMAP_CONTEXT)
+            {
+                break;
+            }
+            if later.action_name == "shale::SendPrompt" {
+                target = Some(j);
+            }
+        }
+        if let Some(j) = target {
+            move_after[j].push(i);
+            moved[i] = true;
+        }
+    }
+
+    let mut out = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        if !moved[idx] {
+            out.push(entry.binding.clone());
+        }
+        for &moved_idx in &move_after[idx] {
+            out.push(entries[moved_idx].binding.clone());
+        }
+    }
+    out
+}
+
+fn build_keybindings_with_overrides(
+    cx: &App,
+    overrides: &[KeymapOverrideBlock],
+) -> (Vec<KeyBinding>, Vec<KeymapIssue>) {
+    let mut issues = Vec::new();
+    let mut overridden_actions: HashSet<String> = HashSet::new();
+    let mut override_entries: Vec<BuiltBinding> = Vec::new();
+
+    for block in overrides {
+        let explicit_context = block.context.as_deref();
+        let block_context = block.effective_context();
+        let block_predicate = match parse_context_predicate(block_context) {
+            Ok(predicate) => predicate,
+            Err(issue) => {
+                issues.push(issue);
+                continue;
+            }
+        };
+
+        for (raw_keystroke, maybe_action) in &block.bindings {
+            match maybe_action.as_deref() {
+                None => match KeyBinding::load(
+                    raw_keystroke,
+                    Box::new(NoAction),
+                    Some(Rc::clone(&block_predicate)),
+                    false,
+                    None,
+                    cx,
+                ) {
+                    Ok(binding) => override_entries.push(BuiltBinding {
+                        binding: binding.with_meta(SHALE_KEYBINDING_META),
+                        action_name: "NoAction".to_owned(),
+                        context: block_context.to_owned(),
+                        is_unbind: true,
+                    }),
+                    Err(err) => issues.push(KeymapIssue {
+                        message: format!("Invalid keystroke '{raw_keystroke}': {err}"),
+                    }),
+                },
+                Some(action_name) if is_unbind_action_name(action_name) => {
+                    match KeyBinding::load(
+                        raw_keystroke,
+                        Box::new(NoAction),
+                        Some(Rc::clone(&block_predicate)),
+                        false,
+                        None,
+                        cx,
+                    ) {
+                        Ok(binding) => override_entries.push(BuiltBinding {
+                            binding: binding.with_meta(SHALE_KEYBINDING_META),
+                            action_name: "NoAction".to_owned(),
+                            context: block_context.to_owned(),
+                            is_unbind: true,
+                        }),
+                        Err(err) => issues.push(KeymapIssue {
+                            message: format!("Invalid keystroke '{raw_keystroke}': {err}"),
+                        }),
+                    }
+                }
+                Some(action_name) => {
+                    let action = match cx.build_action(action_name, None) {
+                        Ok(action) => action,
+                        Err(err) => {
+                            issues.push(KeymapIssue {
+                                message: format!("Unknown keymap action '{action_name}': {err}"),
+                            });
+                            continue;
+                        }
+                    };
+                    let contexts: Vec<(String, Rc<KeyBindingContextPredicate>)> =
+                        if explicit_context.is_none()
+                            && let Some(default_contexts) =
+                                shortcut_contexts_for_action(action_name)
+                        {
+                            let mut parsed = Vec::with_capacity(default_contexts.len());
+                            for ctx in default_contexts {
+                                match parse_context_predicate(ctx) {
+                                    Ok(pred) => parsed.push(((*ctx).to_owned(), pred)),
+                                    Err(issue) => issues.push(issue),
+                                }
+                            }
+                            parsed
+                        } else {
+                            vec![(block_context.to_owned(), Rc::clone(&block_predicate))]
+                        };
+                    let mut loaded_any = false;
+                    for (ctx_name, ctx_pred) in contexts {
+                        match KeyBinding::load(
+                            raw_keystroke,
+                            action.boxed_clone(),
+                            Some(ctx_pred),
+                            false,
+                            None,
+                            cx,
+                        ) {
+                            Ok(binding) => {
+                                override_entries.push(BuiltBinding {
+                                    binding: binding.with_meta(SHALE_KEYBINDING_META),
+                                    action_name: action_name.to_owned(),
+                                    context: ctx_name,
+                                    is_unbind: false,
+                                });
+                                loaded_any = true;
+                            }
+                            Err(err) => {
+                                issues.push(KeymapIssue {
+                                    message: format!(
+                                        "Invalid keystroke '{raw_keystroke}' for '{action_name}': {err}"
+                                    ),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    if loaded_any {
+                        overridden_actions.insert(action_name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
     let is_mac = cfg!(target_os = "macos");
-    let mut bindings = Vec::new();
+    let mut entries = Vec::new();
     for shortcut in SHORTCUTS {
         for &context in shortcut.contexts {
             for action in shortcut.actions {
+                if overridden_actions.contains(action.name()) {
+                    continue;
+                }
                 for &keystroke in action.keystrokes(is_mac) {
-                    bindings.push((action.bind)(keystroke, context));
+                    entries.push(BuiltBinding {
+                        binding: (action.bind)(keystroke, context).with_meta(SHALE_KEYBINDING_META),
+                        action_name: action.name().to_owned(),
+                        context: context.to_owned(),
+                        is_unbind: false,
+                    });
                 }
             }
         }
@@ -780,17 +1282,189 @@ fn key_bindings() -> Vec<KeyBinding> {
 
     // Not a Shale action, so it is not in `SHORTCUTS`.
     let copy = if is_mac { "cmd-c" } else { "ctrl-c" };
-    bindings.push(KeyBinding::new(copy, Copy, Some("Shale > ArtifactCode")));
+    entries.push(BuiltBinding {
+        binding: KeyBinding::new(copy, Copy, Some("Shale > ArtifactCode"))
+            .with_meta(SHALE_KEYBINDING_META),
+        action_name: Copy.name().to_owned(),
+        context: "Shale > ArtifactCode".to_owned(),
+        is_unbind: false,
+    });
+    entries.extend(override_entries);
+    (
+        enforce_tool_approval_precedence(entries, Platform::current()),
+        issues,
+    )
+}
+
+/// Every default key binding of Shale's own window.
+fn key_bindings() -> Vec<KeyBinding> {
+    let is_mac = cfg!(target_os = "macos");
+    let mut bindings = Vec::new();
+    for shortcut in SHORTCUTS {
+        for &context in shortcut.contexts {
+            for action in shortcut.actions {
+                for &keystroke in action.keystrokes(is_mac) {
+                    bindings
+                        .push((action.bind)(keystroke, context).with_meta(SHALE_KEYBINDING_META));
+                }
+            }
+        }
+    }
+
+    // Not a Shale action, so it is not in `SHORTCUTS`.
+    let copy = if is_mac { "cmd-c" } else { "ctrl-c" };
+    bindings.push(
+        KeyBinding::new(copy, Copy, Some("Shale > ArtifactCode")).with_meta(SHALE_KEYBINDING_META),
+    );
     bindings
 }
 
 /// Shortcuts of Shale's own window that a global shortcut must not take, read
-/// from the key bindings so that a new binding is covered without a second list.
+/// from the default key bindings.
 ///
 /// Quick Ask is left out, because it is what the global shortcut opens.
 #[must_use]
 pub fn in_app_shortcuts() -> Vec<InAppShortcut> {
-    key_bindings()
+    in_app_shortcuts_from_bindings(&key_bindings())
+}
+
+/// Computes active in-app shortcuts from defaults plus `overrides` without requiring a GPUI `App`.
+#[must_use]
+pub fn in_app_shortcuts_with_overrides(overrides: &[KeymapOverrideBlock]) -> Vec<InAppShortcut> {
+    let os = current_os();
+    let is_mac = cfg!(target_os = "macos");
+    let mut overridden_actions: HashSet<String> = HashSet::new();
+    let mut unbound_pairs: HashSet<(String, GlobalShortcut)> = HashSet::new();
+    let mut extra: Vec<(String, InAppShortcut)> = Vec::new();
+
+    for block in overrides {
+        let block_ctx = block.effective_context();
+        for (raw_keystroke, maybe_action) in &block.bindings {
+            let Ok(parsed_ks) = Keystroke::parse_with_os(raw_keystroke, os) else {
+                continue;
+            };
+            let Some(shortcut) = shortcut_from_keystroke(&parsed_ks) else {
+                continue;
+            };
+            match maybe_action.as_deref() {
+                None => {
+                    extra.retain(|(ctx, existing)| {
+                        !(existing.shortcut == shortcut
+                            && (ctx == block_ctx || block_ctx == DEFAULT_KEYMAP_CONTEXT))
+                    });
+                    unbound_pairs.insert((block_ctx.to_owned(), shortcut));
+                }
+                Some(name) if is_unbind_action_name(name) => {
+                    extra.retain(|(ctx, existing)| {
+                        !(existing.shortcut == shortcut
+                            && (ctx == block_ctx || block_ctx == DEFAULT_KEYMAP_CONTEXT))
+                    });
+                    unbound_pairs.insert((block_ctx.to_owned(), shortcut));
+                }
+                Some(action_name) => {
+                    if action_name != "shale::ToggleQuickAsk" {
+                        extra.push((
+                            block_ctx.to_owned(),
+                            InAppShortcut {
+                                shortcut,
+                                label: action_label(action_name),
+                            },
+                        ));
+                    }
+                    overridden_actions.insert(action_name.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for shortcut in SHORTCUTS {
+        for &context in shortcut.contexts {
+            for action in shortcut.actions {
+                let action_name = action.name();
+                if action_name == "shale::ToggleQuickAsk"
+                    || overridden_actions.contains(action_name)
+                {
+                    continue;
+                }
+                for &raw in action.keystrokes(is_mac) {
+                    let Ok(parsed) = Keystroke::parse_with_os(raw, os) else {
+                        continue;
+                    };
+                    let Some(global_sc) = shortcut_from_keystroke(&parsed) else {
+                        continue;
+                    };
+                    if unbound_pairs.contains(&(context.to_owned(), global_sc))
+                        || unbound_pairs.contains(&(DEFAULT_KEYMAP_CONTEXT.to_owned(), global_sc))
+                    {
+                        continue;
+                    }
+                    out.push(InAppShortcut {
+                        shortcut: global_sc,
+                        label: action_label(action_name),
+                    });
+                }
+            }
+        }
+    }
+    let copy = if is_mac { "cmd-c" } else { "ctrl-c" };
+    if let Ok(parsed) = Keystroke::parse_with_os(copy, os)
+        && let Some(global_sc) = shortcut_from_keystroke(&parsed)
+        && !unbound_pairs.contains(&("Shale > ArtifactCode".to_owned(), global_sc))
+        && !unbound_pairs.contains(&(DEFAULT_KEYMAP_CONTEXT.to_owned(), global_sc))
+    {
+        out.push(InAppShortcut {
+            shortcut: global_sc,
+            label: action_label(Copy.name()),
+        });
+    }
+    out.extend(extra.into_iter().map(|(_, entry)| entry));
+    out
+}
+
+/// Computes active in-app shortcuts directly from the live GPUI keymap, excluding `ToggleQuickAsk`.
+pub(crate) fn in_app_shortcuts_from_keymap(cx: &App) -> Vec<InAppShortcut> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let mut out = Vec::new();
+    for shortcut in SHORTCUTS {
+        for action_keys in shortcut.actions {
+            let action = (action_keys.build)();
+            if action.partial_eq(&ToggleQuickAsk) {
+                continue;
+            }
+            for binding in keymap.bindings_for_action(action.as_ref()) {
+                let [keystroke] = binding.keystrokes() else {
+                    continue;
+                };
+                if let Some(sc) = shortcut_from_keystroke(keystroke.inner()) {
+                    out.push(InAppShortcut {
+                        shortcut: sc,
+                        label: action_label(binding.action().name()),
+                    });
+                }
+            }
+        }
+    }
+    for binding in keymap.bindings_for_action(&Copy) {
+        if binding.meta() != Some(SHALE_KEYBINDING_META) {
+            continue;
+        }
+        let [keystroke] = binding.keystrokes() else {
+            continue;
+        };
+        if let Some(sc) = shortcut_from_keystroke(keystroke.inner()) {
+            out.push(InAppShortcut {
+                shortcut: sc,
+                label: action_label(binding.action().name()),
+            });
+        }
+    }
+    out
+}
+
+fn in_app_shortcuts_from_bindings(bindings: &[KeyBinding]) -> Vec<InAppShortcut> {
+    bindings
         .iter()
         .filter(|binding| !binding.action().partial_eq(&ToggleQuickAsk))
         .filter_map(|binding| {
@@ -805,13 +1479,126 @@ pub fn in_app_shortcuts() -> Vec<InAppShortcut> {
         .collect()
 }
 
-/// The rules for the global shortcut on this platform, shared by Settings and
-/// the shortcut hints.
+/// The default rules for the global shortcut on this platform.
 pub(crate) fn global_shortcut_rules() -> &'static ShortcutRules {
     static RULES: LazyLock<ShortcutRules> = LazyLock::new(|| {
         ShortcutRules::for_platform(Platform::current()).with_in_app_shortcuts(in_app_shortcuts())
     });
     &RULES
+}
+
+/// Returns a human-readable conflict error if recording `ks` for `target_action` collides with
+/// the global Quick Ask hotkey or another active in-app action.
+pub(crate) fn detect_in_app_shortcut_conflict(
+    cx: &App,
+    target_action: &str,
+    ks: &Keystroke,
+    global_quick_ask_shortcut: &str,
+) -> Option<String> {
+    let is_mac = cfg!(target_os = "macos");
+    let platform = Platform::current();
+    let candidate_label = format_keystroke(&keystroke_to_token(ks), is_mac);
+    let candidate_global = shortcut_from_keystroke(ks).map(|s| s.normalize_for_platform(platform));
+
+    // Check against active global Quick Ask hotkey (ToggleQuickAsk may match it).
+    if target_action != "shale::ToggleQuickAsk"
+        && let Some(candidate) = candidate_global
+        && let Ok(parsed_global) = parse_shortcut(global_quick_ask_shortcut)
+        && parsed_global.normalize_for_platform(platform) == candidate
+    {
+        return Some(format!(
+            "{candidate_label} conflicts with the global Quick Ask hotkey ({}). Choose another shortcut.",
+            parsed_global.format_for_platform(platform)
+        ));
+    }
+
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let allow_pair = |a: &str, b: &str| {
+        matches!(
+            (a, b),
+            ("shale::SendPrompt", "shale::ApprovePendingTool")
+                | ("shale::ApprovePendingTool", "shale::SendPrompt")
+        )
+    };
+
+    for shortcut in SHORTCUTS {
+        if shortcut.section == ShortcutSection::MacApp && !is_mac {
+            continue;
+        }
+        for action_keys in shortcut.actions {
+            let other_name = action_keys.name();
+            if other_name == target_action || allow_pair(target_action, other_name) {
+                continue;
+            }
+            for binding in keymap.bindings_for_action((action_keys.build)().as_ref()) {
+                let [existing] = binding.keystrokes() else {
+                    continue;
+                };
+                if keystrokes_equivalent(existing.inner(), ks, platform) {
+                    let other_label = display_label_for_action(shortcut, other_name);
+                    return Some(format!(
+                        "{candidate_label} is already used by '{other_label}'. Choose another shortcut or reset '{other_label}' first."
+                    ));
+                }
+            }
+        }
+    }
+
+    for binding in keymap.bindings_for_action(&Copy) {
+        if binding.meta() != Some(SHALE_KEYBINDING_META) {
+            continue;
+        }
+        let [existing] = binding.keystrokes() else {
+            continue;
+        };
+        if keystrokes_equivalent(existing.inner(), ks, platform) {
+            let other_label = action_label(Copy.name());
+            return Some(format!(
+                "{candidate_label} is already used by '{other_label}' in artifact code. Choose another shortcut."
+            ));
+        }
+    }
+    None
+}
+
+fn keystrokes_equivalent(a: &Keystroke, b: &Keystroke, platform: Platform) -> bool {
+    if let (Some(sa), Some(sb)) = (shortcut_from_keystroke(a), shortcut_from_keystroke(b)) {
+        return sa.normalize_for_platform(platform) == sb.normalize_for_platform(platform);
+    }
+    a.modifiers.control == b.modifiers.control
+        && a.modifiers.alt == b.modifiers.alt
+        && a.modifiers.shift == b.modifiers.shift
+        && a.modifiers.platform == b.modifiers.platform
+        && a.modifiers.function == b.modifiers.function
+        && a.key.eq_ignore_ascii_case(&b.key)
+}
+
+/// Why a pressed key cannot be recorded as an in-app shortcut, if it cannot.
+pub(crate) fn unrecordable_in_app_key(
+    keystroke: &Keystroke,
+    held: gpui_kit::Modifiers,
+) -> Option<String> {
+    let key = &keystroke.key;
+    if held.shift && !keystroke.modifiers.shift {
+        return Some(format!(
+            "On this keyboard layout, Shift turns the key into '{key}', and Shale cannot tell which key that is. Leave out Shift, or use Shift with a letter or a function key."
+        ));
+    }
+    let has_primary_mod =
+        keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform;
+    let is_fn_key = KeyCode::parse_token(key).is_some_and(KeyCode::is_function_key);
+    if !has_primary_mod && !is_fn_key {
+        let mod_hint = match Platform::current() {
+            Platform::MacOs => "⌘, ⌃, or ⌥",
+            Platform::Windows => "Ctrl, Alt, or Win",
+            Platform::Linux => "Ctrl, Alt, or Super",
+        };
+        return Some(format!(
+            "In-app shortcuts need {mod_hint} (or a function key) so normal typing keeps working."
+        ));
+    }
+    None
 }
 
 fn shortcut_from_keystroke(keystroke: &Keystroke) -> Option<GlobalShortcut> {
@@ -835,7 +1622,7 @@ fn shortcut_from_keystroke(keystroke: &Keystroke) -> Option<GlobalShortcut> {
 }
 
 /// Names an action for the user: `shale::ToggleSidebar` becomes "Toggle Sidebar".
-fn action_label(action_name: &str) -> String {
+pub(crate) fn action_label(action_name: &str) -> String {
     let name = action_name.rsplit("::").next().unwrap_or(action_name);
     match name {
         // Called something else in the rest of the interface.
@@ -1006,6 +1793,14 @@ mod tests {
         assert_eq!(format_keystroke("ctrl-backspace", false), "Ctrl+Backspace");
         assert_eq!(format_keystroke("f2", false), "F2");
         assert_eq!(format_keystroke("shift-f6", false), "Shift+F6");
+        assert_eq!(format_keystroke("fn-f1", false), "Fn+F1");
+        assert_eq!(format_keystroke("fn-f1", true), "Fn+F1");
+        assert_eq!(format_keystroke("alt-cmd-b", true), "⌘⌥B");
+        assert_eq!(format_keystroke("shift-alt-ctrl-cmd-b", true), "⌘⌃⌥⇧B");
+        let cmd_alt_b = Keystroke::parse_with_os("alt-cmd-b", OperatingSystem::Mac).unwrap();
+        assert_eq!(keystroke_to_token(&cmd_alt_b), "cmd-alt-b");
+        let ctrl_alt_b = Keystroke::parse_with_os("alt-ctrl-b", OperatingSystem::Linux).unwrap();
+        assert_eq!(keystroke_to_token(&ctrl_alt_b), "ctrl-alt-b");
     }
 
     #[test]
@@ -1035,5 +1830,466 @@ mod tests {
         assert_eq!(action_label("shale::NewWindow"), "New Window");
         assert_eq!(action_label("shale::SelectPreset3"), "Select Preset 3");
         assert_eq!(action_label("shale::ToggleArenaMode"), "Multi-Model Arena");
+    }
+
+    #[gpui_kit::test]
+    fn apply_keybindings_replaces_defaults_preserves_external_and_handles_invalid_entries(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::collections::BTreeMap;
+
+        gpui_kit::actions!(external_test, [ExternalAction]);
+        let external_binding =
+            KeyBinding::new("ctrl-alt-shift-x", ExternalAction, Some("ExternalCtx"));
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([external_binding]);
+            register_keybindings(cx);
+
+            // Invalid entries never panic and leave existing defaults intact.
+            let mut bad_bindings = BTreeMap::new();
+            bad_bindings.insert(
+                "not-a-valid-key".to_owned(),
+                Some("shale::ToggleSidebar".to_owned()),
+            );
+            bad_bindings.insert(
+                "ctrl-alt-b".to_owned(),
+                Some("shale::NoSuchAction".to_owned()),
+            );
+            let issues = apply_keybindings(
+                cx,
+                &[
+                    KeymapOverrideBlock {
+                        context: Some("Shale && (".to_owned()),
+                        bindings: BTreeMap::from([(
+                            "ctrl-alt-z".to_owned(),
+                            Some("shale::NewChat".to_owned()),
+                        )]),
+                    },
+                    KeymapOverrideBlock {
+                        context: Some("Shale".to_owned()),
+                        bindings: bad_bindings,
+                    },
+                ],
+            );
+            assert!(
+                issues.len() >= 3,
+                "expected issues for context, action, and keystroke: {issues:?}"
+            );
+            let default_sidebar = platform_keystroke_label("cmd-b", "ctrl-b");
+            assert_eq!(
+                live_shortcut_label(cx, &ToggleSidebar),
+                Some(default_sidebar)
+            );
+
+            // Valid override replaces the default for ToggleSidebar and adds a chord for OpenGlobalSearch.
+            let custom_sidebar = if cfg!(target_os = "macos") {
+                "cmd-alt-b"
+            } else {
+                "ctrl-alt-b"
+            };
+            let custom_search = if cfg!(target_os = "macos") {
+                "cmd-shift-f"
+            } else {
+                "ctrl-shift-f"
+            };
+            let issues = apply_keybindings(
+                cx,
+                &[KeymapOverrideBlock {
+                    context: Some("Shale".to_owned()),
+                    bindings: BTreeMap::from([
+                        (
+                            custom_sidebar.to_owned(),
+                            Some("shale::ToggleSidebar".to_owned()),
+                        ),
+                        (
+                            custom_search.to_owned(),
+                            Some("shale::OpenGlobalSearch".to_owned()),
+                        ),
+                    ]),
+                }],
+            );
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(
+                live_shortcut_label(cx, &ToggleSidebar),
+                Some(format_keystroke(custom_sidebar, cfg!(target_os = "macos")))
+            );
+            assert_eq!(
+                live_shortcut_label(cx, &OpenGlobalSearch),
+                Some(format_keystroke(custom_search, cfg!(target_os = "macos")))
+            );
+            // External binding without SHALE_KEYBINDING_META must survive reloads.
+            assert!(
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_action(&ExternalAction)
+                    .next()
+                    .is_some()
+            );
+
+            // Explicit null unbind disables the action cleanly.
+            let default_new_chat = if cfg!(target_os = "macos") {
+                "cmd-n"
+            } else {
+                "ctrl-n"
+            };
+            let issues = apply_keybindings(
+                cx,
+                &[KeymapOverrideBlock {
+                    context: Some("Shale".to_owned()),
+                    bindings: BTreeMap::from([(default_new_chat.to_owned(), None)]),
+                }],
+            );
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(live_shortcut_label(cx, &NewChat), None);
+
+            // A later block overrides an earlier block's explicit unbind.
+            let issues = apply_keybindings(
+                cx,
+                &[
+                    KeymapOverrideBlock {
+                        context: Some("Shale".to_owned()),
+                        bindings: BTreeMap::from([(default_new_chat.to_owned(), None)]),
+                    },
+                    KeymapOverrideBlock {
+                        context: Some("Shale".to_owned()),
+                        bindings: BTreeMap::from([(
+                            default_new_chat.to_owned(),
+                            Some("shale::NewChat".to_owned()),
+                        )]),
+                    },
+                ],
+            );
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(
+                live_shortcut_label(cx, &NewChat),
+                Some(format_keystroke(
+                    default_new_chat,
+                    cfg!(target_os = "macos")
+                ))
+            );
+
+            // Clearing overrides restores defaults (including #598's OpenGlobalSearch binding).
+            let issues = apply_keybindings(cx, &[]);
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(
+                live_shortcut_label(cx, &OpenGlobalSearch),
+                Some(platform_keystroke_label("cmd-shift-f", "ctrl-shift-f"))
+            );
+
+            // SendPrompt override sharing a chord with ApprovePendingTool must not shadow ApprovePendingTool.
+            let send_key = if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            };
+            let issues = apply_keybindings(
+                cx,
+                &[KeymapOverrideBlock {
+                    context: Some("Shale".to_owned()),
+                    bindings: BTreeMap::from([(
+                        send_key.to_owned(),
+                        Some("shale::SendPrompt".to_owned()),
+                    )]),
+                }],
+            );
+            assert!(issues.is_empty(), "{issues:?}");
+            let ks = Keystroke::parse(send_key).expect("send_key");
+            let pending_ctx = [
+                gpui_kit::KeyContext::parse("Shale PendingApproval").expect("ctx"),
+            ];
+            let (resolved, _) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(std::slice::from_ref(&ks), &pending_ctx);
+            assert!(
+                resolved
+                    .first()
+                    .is_some_and(|b| b.action().partial_eq(&ApprovePendingTool)),
+                "ApprovePendingTool must still win over SendPrompt override in PendingApproval"
+            );
+
+            // When both are overridden with SendPrompt listed after ApprovePendingTool, ApprovePendingTool still wins.
+            let shared_chord = if cfg!(target_os = "macos") {
+                "cmd-alt-enter"
+            } else {
+                "ctrl-alt-enter"
+            };
+            let issues = apply_keybindings(
+                cx,
+                &[
+                    KeymapOverrideBlock {
+                        context: Some("Shale && PendingApproval".to_owned()),
+                        bindings: BTreeMap::from([(
+                            shared_chord.to_owned(),
+                            Some("shale::ApprovePendingTool".to_owned()),
+                        )]),
+                    },
+                    KeymapOverrideBlock {
+                        context: Some("Shale".to_owned()),
+                        bindings: BTreeMap::from([(
+                            shared_chord.to_owned(),
+                            Some("shale::SendPrompt".to_owned()),
+                        )]),
+                    },
+                ],
+            );
+            assert!(issues.is_empty(), "{issues:?}");
+            let shared_ks = Keystroke::parse(shared_chord).expect("shared_chord");
+            let (resolved, _) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(&[shared_ks], &pending_ctx);
+            assert!(
+                resolved
+                    .first()
+                    .is_some_and(|b| b.action().partial_eq(&ApprovePendingTool)),
+                "ApprovePendingTool override must still win over later SendPrompt override"
+            );
+
+            // An explicit unbind in PendingApproval after ApprovePendingTool must remain effective.
+            let issues = apply_keybindings(
+                cx,
+                &[
+                    KeymapOverrideBlock {
+                        context: Some("Shale && PendingApproval".to_owned()),
+                        bindings: BTreeMap::from([(send_key.to_owned(), None)]),
+                    },
+                    KeymapOverrideBlock {
+                        context: Some("Shale".to_owned()),
+                        bindings: BTreeMap::from([(
+                            send_key.to_owned(),
+                            Some("shale::SendPrompt".to_owned()),
+                        )]),
+                    },
+                ],
+            );
+            assert!(issues.is_empty(), "{issues:?}");
+            let (resolved, _) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(&[ks], &pending_ctx);
+            assert!(
+                resolved
+                    .first()
+                    .is_some_and(|b| b.action().partial_eq(&SendPrompt)),
+                "explicit unbind in PendingApproval before SendPrompt must disable ApprovePendingTool"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn conflict_detection_checks_other_actions_and_global_hotkey(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            register_keybindings(cx);
+
+            let cmd_k = if cfg!(target_os = "macos") {
+                Keystroke::parse("cmd-k").expect("cmd-k")
+            } else {
+                Keystroke::parse("ctrl-k").expect("ctrl-k")
+            };
+            let conflict =
+                detect_in_app_shortcut_conflict(cx, "shale::ToggleSidebar", &cmd_k, "Alt+Space");
+            assert!(
+                conflict
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Command Palette")),
+                "{conflict:?}"
+            );
+
+            let copy_key = if cfg!(target_os = "macos") {
+                Keystroke::parse("cmd-c").expect("cmd-c")
+            } else {
+                Keystroke::parse("ctrl-c").expect("ctrl-c")
+            };
+            let copy_conflict =
+                detect_in_app_shortcut_conflict(cx, "shale::ToggleSidebar", &copy_key, "Alt+Space");
+            assert!(
+                copy_conflict
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Copy") && m.contains("artifact code")),
+                "{copy_conflict:?}"
+            );
+
+            let alt_space = Keystroke::parse("alt-space").expect("alt-space");
+            let global_conflict = detect_in_app_shortcut_conflict(
+                cx,
+                "shale::ToggleSidebar",
+                &alt_space,
+                "Alt+Space",
+            );
+            assert!(
+                global_conflict
+                    .as_deref()
+                    .is_some_and(|m| m.contains("global Quick Ask hotkey")),
+                "{global_conflict:?}"
+            );
+            // ToggleQuickAsk is allowed to share the global Quick Ask hotkey.
+            assert_eq!(
+                detect_in_app_shortcut_conflict(
+                    cx,
+                    "shale::ToggleQuickAsk",
+                    &alt_space,
+                    "Alt+Space"
+                ),
+                None
+            );
+
+            // SendPrompt and ApprovePendingTool may intentionally share a keystroke.
+            let send_key = if cfg!(target_os = "macos") {
+                Keystroke::parse("cmd-enter").expect("cmd-enter")
+            } else {
+                Keystroke::parse("ctrl-enter").expect("ctrl-enter")
+            };
+            assert_eq!(
+                detect_in_app_shortcut_conflict(
+                    cx,
+                    "shale::ApprovePendingTool",
+                    &send_key,
+                    "Alt+Space"
+                ),
+                None
+            );
+
+            // Bare printable keys are refused while function keys and modified chords are allowed.
+            let bare_a = Keystroke::parse("a").expect("a");
+            assert!(unrecordable_in_app_key(&bare_a, gpui_kit::Modifiers::default()).is_some());
+            let f8 = Keystroke::parse("f8").expect("f8");
+            assert_eq!(
+                unrecordable_in_app_key(&f8, gpui_kit::Modifiers::default()),
+                None
+            );
+            let shifted_ambig = Keystroke::parse("alt-/").expect("alt-/");
+            assert!(
+                unrecordable_in_app_key(
+                    &shifted_ambig,
+                    gpui_kit::Modifiers {
+                        alt: true,
+                        shift: true,
+                        ..Default::default()
+                    }
+                )
+                .is_some()
+            );
+        });
+    }
+
+    #[test]
+    fn in_app_shortcuts_with_overrides_tracks_moved_and_unbound_chords() {
+        use std::collections::BTreeMap;
+
+        let old_sidebar = if cfg!(target_os = "macos") {
+            "Super+B"
+        } else {
+            "Ctrl+B"
+        };
+        let new_sidebar = if cfg!(target_os = "macos") {
+            "Super+Alt+B"
+        } else {
+            // Avoid Ctrl+Alt+<letter>, which Windows rejects as an AltGr chord in ShortcutRules::check.
+            "Alt+Shift+B"
+        };
+        let override_key = if cfg!(target_os = "macos") {
+            "cmd-alt-b"
+        } else {
+            "alt-shift-b"
+        };
+        let shortcuts = in_app_shortcuts_with_overrides(&[KeymapOverrideBlock {
+            context: Some("Shale".to_owned()),
+            bindings: BTreeMap::from([(
+                override_key.to_owned(),
+                Some("shale::ToggleSidebar".to_owned()),
+            )]),
+        }]);
+        let rules =
+            ShortcutRules::for_platform(Platform::current()).with_in_app_shortcuts(shortcuts);
+        assert!(
+            rules
+                .check(parse_shortcut(new_sidebar).expect("new"))
+                .is_err()
+        );
+        assert!(
+            rules
+                .check(parse_shortcut(old_sidebar).expect("old"))
+                .is_ok()
+        );
+
+        // A later null unbind cancels an earlier override added to `extra`.
+        let canceled = in_app_shortcuts_with_overrides(&[
+            KeymapOverrideBlock {
+                context: Some("Shale".to_owned()),
+                bindings: BTreeMap::from([(
+                    override_key.to_owned(),
+                    Some("shale::ToggleSidebar".to_owned()),
+                )]),
+            },
+            KeymapOverrideBlock {
+                context: Some("Shale".to_owned()),
+                bindings: BTreeMap::from([(override_key.to_owned(), None)]),
+            },
+        ]);
+        let rules =
+            ShortcutRules::for_platform(Platform::current()).with_in_app_shortcuts(canceled);
+        assert!(
+            rules
+                .check(parse_shortcut(new_sidebar).expect("new"))
+                .is_ok(),
+            "later null unbind must clear earlier extra in-app shortcut"
+        );
+        assert!(
+            rules
+                .check(parse_shortcut(old_sidebar).expect("old"))
+                .is_ok()
+        );
+
+        // Unbinding Copy in DEFAULT_KEYMAP_CONTEXT also removes it from in-app shortcuts.
+        let copy_key = if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        };
+        let copy_shortcut = parse_shortcut(if cfg!(target_os = "macos") {
+            "Super+C"
+        } else {
+            "Ctrl+C"
+        })
+        .expect("copy");
+        let without_copy = in_app_shortcuts_with_overrides(&[KeymapOverrideBlock {
+            context: None,
+            bindings: BTreeMap::from([(copy_key.to_owned(), None)]),
+        }]);
+        assert!(
+            without_copy
+                .iter()
+                .all(|entry| entry.shortcut != copy_shortcut),
+            "DEFAULT_KEYMAP_CONTEXT unbind must also clear ArtifactCode Copy shortcut"
+        );
+
+        // clear_action_default_unbinds removes matching unbind entries so per-row Reset works.
+        let mut unbind_blocks = vec![KeymapOverrideBlock {
+            context: Some("Shale".to_owned()),
+            bindings: BTreeMap::from([(
+                if cfg!(target_os = "macos") {
+                    "cmd-b".to_owned()
+                } else {
+                    "ctrl-b".to_owned()
+                },
+                None,
+            )]),
+        }];
+        assert!(action_default_unbound_by(
+            &unbind_blocks,
+            "shale::ToggleSidebar"
+        ));
+        clear_action_default_unbinds(&mut unbind_blocks, "shale::ToggleSidebar");
+        assert!(!action_default_unbound_by(
+            &unbind_blocks,
+            "shale::ToggleSidebar"
+        ));
+        assert!(unbind_blocks.is_empty());
     }
 }

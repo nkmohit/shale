@@ -10,15 +10,16 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    SHORTCUTS, ShortcutSection, ToggleKeyboardCheatSheet, platform_keystroke_label, shortcut_label,
+    SHORTCUTS, ShortcutSection, ToggleKeyboardCheatSheet, live_shortcut_label,
+    live_shortcut_row_label, platform_keystroke_label,
 };
 use crate::state::{SendMode, ShaleUiState};
 use crate::theme::{ShalePalette, kbd_chip, popover_shadow};
 use crate::views::ShaleRootView;
-use crate::views::a11y::AccessRole;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
 impl ShaleRootView {
-    /// Renders the 2-column Keyboard Cheat-Sheet modal (`Cmd/Ctrl-/`) reflecting active `SendMode`.
+    /// Renders the 2-column Keyboard Cheat-Sheet modal reflecting active `SendMode` and live keymap.
     pub(crate) fn render_keyboard_cheatsheet(
         &self,
         window: &mut Window,
@@ -26,7 +27,7 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let render_section = |section: ShortcutSection, cx: &Context<Self>| {
-            let rows = shortcut_reference_rows(section, &self.state);
+            let rows = shortcut_reference_rows_live(section, &self.state, cx);
             if rows.is_empty() {
                 return None;
             }
@@ -41,6 +42,11 @@ impl ShaleRootView {
             for (label, keys) in rows {
                 col = col.child(
                     h_flex()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "cheatsheet-row-{label}"
+                        )))
+                        .test_support()
+                        .a11y_static_text(format!("{label}: {keys}"))
                         .h(px(26.))
                         .items_center()
                         .justify_between()
@@ -206,7 +212,7 @@ impl ShaleRootView {
                                     }),
                             )
                             .children(
-                                shortcut_label(&ToggleKeyboardCheatSheet)
+                                live_shortcut_label(cx, &ToggleKeyboardCheatSheet)
                                     .map(|keys| kbd_chip(keys, cx)),
                             ),
                     )
@@ -215,11 +221,34 @@ impl ShaleRootView {
     }
 }
 
-/// Returns the `(label, keys)` rows that the cheat sheet and Settings list for `section`, which
-/// can be empty on platforms where nothing in it has a shortcut.
-///
-/// Rows come from [`SHORTCUTS`]. The composer section also covers the keys that the text input
-/// handles itself, which depend on the send mode of `state`.
+/// Returns the `(label, keys)` rows derived from the live GPUI keymap for `section`.
+pub(crate) fn shortcut_reference_rows_live(
+    section: ShortcutSection,
+    state: &ShaleUiState,
+    cx: &gpui_kit::App,
+) -> Vec<(&'static str, String)> {
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    for shortcut in SHORTCUTS.iter().filter(|s| s.section == section) {
+        if shortcut.section == ShortcutSection::MacApp && !cfg!(target_os = "macos") {
+            continue;
+        }
+        if shortcut.label == "Quick Ask" {
+            rows.extend(
+                state.quick_ask_shortcut_rows_with_in_app(live_shortcut_label(
+                    cx,
+                    &crate::actions::ToggleQuickAsk,
+                )),
+            );
+        } else if let Some(keys) = live_shortcut_row_label(cx, shortcut) {
+            rows.push((shortcut.label, keys));
+        }
+    }
+    append_composer_input_rows(section, state, &mut rows);
+    rows
+}
+
+/// Returns the default `(label, keys)` rows that the cheat sheet tests check for `section`.
+#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn shortcut_reference_rows(
     section: ShortcutSection,
     state: &ShaleUiState,
@@ -234,20 +263,31 @@ pub(crate) fn shortcut_reference_rows(
             rows.push((shortcut.label, keys));
         }
     }
+    append_composer_input_rows(section, state, &mut rows);
+    rows
+}
+
+fn append_composer_input_rows(
+    section: ShortcutSection,
+    state: &ShaleUiState,
+    rows: &mut Vec<(&'static str, String)>,
+) {
     if section == ShortcutSection::Composer {
         let enter = platform_keystroke_label("enter", "enter");
         let newline = match state.send_mode {
             SendMode::EnterSends => {
-                // Plain Enter sends in addition to the `SendPrompt` binding, which is listed first.
-                if let Some((_, keys)) = rows.first_mut() {
+                // Plain Enter sends in addition to the `SendPrompt` binding, if bound.
+                if let Some((_, keys)) = rows.iter_mut().find(|(label, _)| *label == "Send prompt")
+                {
                     *keys = format!("{enter} / {keys}");
+                } else {
+                    rows.insert(0, ("Send prompt", enter));
                 }
                 platform_keystroke_label("shift-enter", "shift-enter")
             }
             SendMode::ModEnterSends => enter,
         };
-        rows.insert(1, ("Insert newline", newline));
+        rows.insert(1.min(rows.len()), ("Insert newline", newline));
         rows.push(("Slash commands & prompts", "/".to_owned()));
     }
-    rows
 }

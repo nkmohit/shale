@@ -30,8 +30,8 @@ use crate::state::{
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, count_label, focus_ring_shadow,
-    format_bytes, format_number, kbd_chip, platform_shortcut, popover_shadow, provider_dot,
-    tabular_mono_features, text_tooltip,
+    format_bytes, format_number, kbd_chip, popover_shadow, provider_dot, tabular_mono_features,
+    text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::attachments::{PictureSize, attachment_icon, composer_picture, render_picture};
@@ -399,31 +399,49 @@ impl ShaleRootView {
             .active_preset()
             .filter(|_| self.state.is_active_preset_in_force())
             .and_then(|pr| pr.hotkey_slot)
-            .map(|s| {
-                if cfg!(target_os = "macos") {
-                    format!("⌘{s}")
-                } else {
-                    format!("Ctrl+{s}")
-                }
-            });
+            .and_then(|s| crate::actions::live_preset_slot_label(cx, s));
         let preset_tip: SharedString = match &preset_slot {
             Some(slot) => format!("{preset_name} ({slot})").into(),
             None => preset_name.clone(),
         };
-        let send_hint: &'static str = match (self.state.send_mode, cfg!(target_os = "macos")) {
-            (SendMode::EnterSends, true) => {
-                "↵ send  ·  ⇧↵ newline  ·  / commands  ·  @ context  ·  ⌘. stop  ·  ⌘/ shortcuts"
+        let stop_hint = crate::actions::live_shortcut_label(cx, &crate::actions::StopGeneration);
+        let shortcuts_hint =
+            crate::actions::live_shortcut_label(cx, &crate::actions::ToggleKeyboardCheatSheet);
+        let mut send_hint = String::with_capacity(96);
+        let push_part = |out: &mut String, part: &str| {
+            if !out.is_empty() {
+                out.push_str("  ·  ");
             }
-            (SendMode::EnterSends, false) => {
-                "↵ send  ·  ⇧↵ newline  ·  / commands  ·  @ context  ·  Ctrl+. stop  ·  Ctrl+/ shortcuts"
-            }
-            (SendMode::ModEnterSends, true) => {
-                "⌘↵ send  ·  ↵ newline  ·  / commands  ·  @ context  ·  ⌘. stop  ·  ⌘/ shortcuts"
-            }
-            (SendMode::ModEnterSends, false) => {
-                "Ctrl+↵ send  ·  ↵ newline  ·  / commands  ·  @ context  ·  Ctrl+. stop  ·  Ctrl+/ shortcuts"
-            }
+            out.push_str(part);
         };
+        match self.state.send_mode {
+            SendMode::EnterSends => {
+                push_part(&mut send_hint, "↵ send");
+                push_part(&mut send_hint, "⇧↵ newline");
+            }
+            SendMode::ModEnterSends => {
+                if let Some(send_key) =
+                    crate::actions::live_shortcut_label(cx, &crate::actions::SendPrompt)
+                {
+                    send_hint.push_str(&send_key);
+                    send_hint.push_str(" send");
+                }
+                push_part(&mut send_hint, "↵ newline");
+            }
+        }
+        push_part(&mut send_hint, "/ commands");
+        push_part(&mut send_hint, "@ context");
+        if let Some(key) = &stop_hint {
+            send_hint.push_str("  ·  ");
+            send_hint.push_str(key);
+            send_hint.push_str(" stop");
+        }
+        if let Some(key) = &shortcuts_hint {
+            send_hint.push_str("  ·  ");
+            send_hint.push_str(key);
+            send_hint.push_str(" shortcuts");
+        }
+        let send_hint: SharedString = send_hint.into();
         let mcp_count = self.state.connected_mcp_tool_count();
         let mcp_status = self.state.composer_mcp_status();
         let mcp_enabled = matches!(mcp_status, ComposerMcpStatus::On { .. });
@@ -722,10 +740,14 @@ impl ShaleRootView {
                             Some(item) => {
                                 format!("Enter runs {}. Esc keeps your line as text.", item.name())
                             }
-                            None => format!(
-                                "{} sends your line as text. ↑↓ picks a command.",
-                                self.send_key_label()
-                            ),
+                            None => match self.send_key_label(cx) {
+                                Some(send_key) => {
+                                    format!(
+                                        "{send_key} sends your line as text. ↑↓ picks a command."
+                                    )
+                                }
+                                None => "↑↓ picks a command.".to_owned(),
+                            },
                         }),
                 )
         });
@@ -817,7 +839,9 @@ impl ShaleRootView {
                             IconName::Plus,
                             SharedString::new_static("Browse file…"),
                             SharedString::new_static("Open native OS file picker"),
-                            SharedString::new_static(platform_shortcut("⌘U", "Ctrl+U")),
+                            crate::actions::live_shortcut_label(cx, &crate::actions::AttachFile)
+                                .map(SharedString::from)
+                                .unwrap_or_else(|| SharedString::new_static("")),
                         ),
                         MentionEntry::AttachKnowledgeFolder {
                             name,
@@ -2363,7 +2387,7 @@ impl ShaleRootView {
             }
         }
 
-        let template_hint = self.template_draft_hint(&text_value).map(|hint| {
+        let template_hint = self.template_draft_hint(&text_value, cx).map(|hint| {
             let hint: SharedString = hint.into();
             h_flex()
                 .id("composer-template-hint")
@@ -2433,8 +2457,8 @@ impl ShaleRootView {
                     .min_h(field_padding + field_line)
                     .flex_shrink(1_000_000.)
                     .overflow_hidden()
-                    .aria_label(send_hint)
-                    .tooltip(text_tooltip(send_hint))
+                    .aria_label(send_hint.clone())
+                    .tooltip(text_tooltip(send_hint.clone()))
                     .px_3()
                     .py_2()
                     .child(
@@ -2484,10 +2508,17 @@ impl ShaleRootView {
                                     .role(AccessRole::Button)
                                     .test_support()
                                     .aria_label("Attach file")
-                                    .tooltip(text_tooltip(format!(
-                                        "Attach file ({}) or type @ for context",
-                                        platform_shortcut("⌘U", "Ctrl+U")
-                                    )))
+                                    .tooltip(text_tooltip(
+                                        match crate::actions::live_shortcut_label(
+                                            cx,
+                                            &crate::actions::AttachFile,
+                                        ) {
+                                            Some(key) => format!(
+                                                "Attach file ({key}) or type @ for context"
+                                            ),
+                                            None => "Attach file or type @ for context".to_owned(),
+                                        },
+                                    ))
                                     .track_focus(&attach_btn_focus)
                                     .tab_index(0)
                                     .cursor_pointer()
@@ -2924,10 +2955,19 @@ impl ShaleRootView {
                                         .border_color(gauge_color.opacity(0.42))
                                         .hover(|s| s.bg(gauge_color.opacity(0.14)))
                                         .shale_focus_ring(p)
-                                        .tooltip(text_tooltip(format!(
-                                            "Summarize & compact active branch ({})",
-                                            platform_shortcut("⌘⇧M", "Ctrl+Shift+M")
-                                        )))
+                                        .tooltip(text_tooltip(
+                                            match crate::actions::live_shortcut_label(
+                                                cx,
+                                                &crate::actions::CompactActiveBranch,
+                                            ) {
+                                                Some(key) => format!(
+                                                    "Summarize & compact active branch ({key})"
+                                                ),
+                                                None => {
+                                                    "Summarize & compact active branch".to_owned()
+                                                }
+                                            },
+                                        ))
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
@@ -3059,10 +3099,15 @@ impl ShaleRootView {
                                     .hover(|s| s.opacity(0.88))
                                     .active(|s| s.opacity(0.72))
                                     .shale_focus_ring_shadow_only(p)
-                                    .tooltip(text_tooltip(format!(
-                                        "Stop generation ({})",
-                                        platform_shortcut("⌘.", "Ctrl+.")
-                                    )))
+                                    .tooltip(text_tooltip(
+                                        match crate::actions::live_shortcut_label(
+                                            cx,
+                                            &crate::actions::StopGeneration,
+                                        ) {
+                                            Some(key) => format!("Stop generation ({key})"),
+                                            None => "Stop generation".to_owned(),
+                                        },
+                                    ))
                                     .flex()
                                     .items_center()
                                     .justify_center()

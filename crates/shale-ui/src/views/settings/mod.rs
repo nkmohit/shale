@@ -61,6 +61,8 @@ impl ShaleRootView {
     fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         if self.state.settings_tab != tab {
             self.state.recording_global_shortcut = false;
+            self.state.recording_in_app_action = None;
+            self.state.in_app_shortcut_conflict = None;
         }
         self.state.settings_tab = tab;
         cx.notify();
