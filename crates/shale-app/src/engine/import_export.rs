@@ -136,6 +136,211 @@ pub(super) fn dispatch_export_conversation(
     }
 }
 
+/// Maximum number of chats exported in a single bulk export request.
+const MAX_BULK_EXPORT_CONVERSATIONS: usize = 500;
+
+/// Creates a new private subdirectory under `base` without overwriting existing entries.
+fn create_unique_export_dir(base: &Path, stem: &str) -> shale_store::StoreResult<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    for number in 1u32..=9_999 {
+        let name = if number == 1 {
+            stem.to_owned()
+        } else {
+            format!("{stem} ({number})")
+        };
+        let candidate = base.join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(shale_store::StoreError::Io(err)),
+        }
+    }
+    Err(shale_store::StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free export folder name left in {}", base.display()),
+    )))
+}
+
+/// Starts a tracked, cancellable bulk chat export unless one is already running.
+pub(super) fn dispatch_bulk_export_conversations(
+    state: &Arc<EngineState>,
+    conversation_ids: Vec<ConversationId>,
+    format: ExportFormat,
+) {
+    if conversation_ids.is_empty() {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(conversation_ids.len());
+    let unique_ids: Vec<ConversationId> = conversation_ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    if unique_ids.is_empty() {
+        return;
+    }
+    if unique_ids.len() > MAX_BULK_EXPORT_CONVERSATIONS {
+        state.notify(
+            NotificationLevel::Warning,
+            "Selection too large to export",
+            format!(
+                "Select at most {MAX_BULK_EXPORT_CONVERSATIONS} chats at a time (you selected {}).",
+                unique_ids.len()
+            ),
+        );
+        return;
+    }
+    if state.config.flatpak_sandbox {
+        state.notify(
+            NotificationLevel::Warning,
+            "Export failed",
+            sandbox_refusal(SANDBOX_NEEDS_DIALOG).to_string(),
+        );
+        return;
+    }
+    let s = Arc::clone(state);
+    if !state.try_spawn_background_task_with_release(
+        super::scheduler::BackgroundTaskKey::BulkExportConversations,
+        move |cancel, release| async move {
+            handle_bulk_export_conversations(&s, unique_ids, format, cancel, Some(release)).await;
+        },
+    ) {
+        tracing::debug!("deduplicated in-flight BulkExportConversations request");
+        if !state.shutdown.is_cancelled() {
+            state.notify(
+                NotificationLevel::Warning,
+                "Bulk export already running",
+                "Another bulk export is still running, so the new export was not started. Try again when it finishes.".to_owned(),
+            );
+        }
+    }
+}
+
+pub(super) async fn handle_bulk_export_conversations(
+    state: &Arc<EngineState>,
+    unique_ids: Vec<ConversationId>,
+    format: ExportFormat,
+    cancel: BackgroundTaskCancel,
+    release: Option<super::scheduler::BackgroundTaskRelease>,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    let export_dir_override = state.config.export_dir_override.clone();
+    let task_state = Arc::clone(state);
+    let cancel_flag = cancel.flag();
+    let bridge_cancel = cancel.clone();
+    let bridge = tokio::spawn(async move {
+        bridge_cancel.cancelled().await;
+    });
+    let res = tokio::task::spawn_blocking(move || {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok::<_, shale_store::StoreError>(None);
+        }
+        let base_dir = default_export_dir(export_dir_override.as_deref());
+        let stamp = Utc::now().format("%Y-%m-%d-%H%M%S");
+        let batch_dir = create_unique_export_dir(&base_dir, &format!("shale-export-{stamp}"))?;
+        let mut exported = 0usize;
+        let mut failed = 0usize;
+        let mut first_error: Option<String> = None;
+        for id in unique_ids {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let result = (|| -> shale_store::StoreResult<()> {
+                let mut tree = match task_state.cached_tree_clone(id) {
+                    Some(tree) => tree,
+                    None => task_state.load_tree_blocking(id)?,
+                };
+                task_state.overlay_live_stream_onto_tree(id, &mut tree);
+                if format == ExportFormat::Json
+                    && tree.conversation().model_params.is_none()
+                    && task_state.store.is_local_conversation(id)?
+                {
+                    tree.conversation_mut().model_params = Some(ModelParams {
+                        local_only: true,
+                        ..ModelParams::default()
+                    });
+                }
+                let title = export_title(&tree, format);
+                let target = batch_dir.join(sanitize_export_filename(&title, format));
+                let (payload, _redactions) = render_export(&task_state.store, &tree, format)?;
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                write_generated_file(&target, "conversation", payload.as_bytes(), false)?;
+                Ok(())
+            })();
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            match result {
+                Ok(()) => exported += 1,
+                Err(err) => {
+                    tracing::warn!(%id, error = %err, "bulk export failed for chat");
+                    if first_error.is_none() {
+                        first_error = Some(err.to_string());
+                    }
+                    failed += 1;
+                }
+            }
+        }
+        Ok(Some((batch_dir, exported, failed, first_error)))
+    })
+    .await;
+
+    bridge.abort();
+
+    if cancel.is_cancelled() {
+        return;
+    }
+    if let Some(release) = release {
+        release.release();
+    }
+    match res {
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some((batch_dir, exported, 0, _)))) => {
+            state.notify(
+                NotificationLevel::Success,
+                "Bulk export complete",
+                format!(
+                    "Exported {exported} chat{} to {}.",
+                    if exported == 1 { "" } else { "s" },
+                    shown_path(&batch_dir)
+                ),
+            );
+        }
+        Ok(Ok(Some((batch_dir, exported, failed, first_error)))) => {
+            let detail = first_error
+                .map(|err| format!(" First error: {err}"))
+                .unwrap_or_default();
+            state.notify(
+                NotificationLevel::Warning,
+                "Bulk export finished with errors",
+                format!(
+                    "Exported {exported} chat{} to {}, failed {failed}.{detail}",
+                    if exported == 1 { "" } else { "s" },
+                    shown_path(&batch_dir)
+                ),
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "bulk export failed to prepare folder");
+            state.notify(
+                NotificationLevel::Error,
+                "Bulk export failed",
+                format!("Could not create export folder: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "bulk_export_conversations panicked"),
+    }
+}
+
 async fn handle_export_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,

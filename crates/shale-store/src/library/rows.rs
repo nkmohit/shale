@@ -33,9 +33,9 @@ pub(super) struct LibraryRows {
 impl LibraryRows {
     pub(super) fn load(conn: &Connection) -> StoreResult<Self> {
         let mut unreadable = Vec::new();
-        let folders = load_readable(
+        let folders = crate::repo::topo_sort_folders(load_readable(
             conn,
-            "SELECT id, name, sort_order, instructions, default_preset_id FROM folders
+            "SELECT id, name, sort_order, parent_id, instructions, default_preset_id FROM folders
              ORDER BY sort_order, name, id",
             ("Folder", 1),
             &mut unreadable,
@@ -44,14 +44,18 @@ impl LibraryRows {
                     id: parse_text(&row.get::<_, String>(0)?)?,
                     name: row.get(1)?,
                     sort_order: row.get(2)?,
-                    instructions: row.get(3)?,
+                    parent_id: row
+                        .get::<_, Option<String>>(3)?
+                        .map(|id| parse_text(&id))
+                        .transpose()?,
+                    instructions: row.get(4)?,
                     default_preset_id: row
-                        .get::<_, Option<String>>(4)?
+                        .get::<_, Option<String>>(5)?
                         .map(|id| parse_text(&id))
                         .transpose()?,
                 })
             },
-        )?;
+        )?);
         let servers = load_readable(
             conn,
             "SELECT id, name, transport_json, tool_timeout_secs FROM mcp_servers

@@ -141,6 +141,8 @@ pub(super) fn snapshot(store: &Store) -> BTreeMap<String, String> {
                 ("prompt_templates", records::RecordKind::PromptTemplate),
                 ("conversations", records::RecordKind::ConversationTitle),
                 ("conversations", records::RecordKind::ConversationPinned),
+                ("conversations", records::RecordKind::ConversationArchived),
+                ("conversations", records::RecordKind::ConversationTags),
                 ("conversations", records::RecordKind::ConversationFolder),
                 ("conversations", records::RecordKind::ConversationPreset),
                 ("messages", records::RecordKind::Message),
@@ -1068,4 +1070,138 @@ fn a_failed_upload_still_reports_what_was_merged() {
 
     assert_converged(&[&a, &b]);
     assert!(a.conversation_exists(own.id).unwrap());
+}
+
+#[test]
+fn nested_folders_sync_when_child_sorts_and_orders_before_parent() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+
+    // Force child.id < parent.id AND child.sort_order < parent.sort_order.
+    let child_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(1));
+    let parent_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(2));
+    assert!(child_id.to_string() < parent_id.to_string());
+
+    let parent = Folder {
+        id: parent_id,
+        name: "Parent".to_owned(),
+        sort_order: 10,
+        parent_id: None,
+        instructions: None,
+        default_preset_id: None,
+    };
+    let child = Folder {
+        id: child_id,
+        name: "Child".to_owned(),
+        sort_order: 0,
+        parent_id: Some(parent_id),
+        instructions: None,
+        default_preset_id: None,
+    };
+    a.create_folder(&parent).unwrap();
+    a.create_folder(&child).unwrap();
+    sync(&a);
+
+    let b = rig.device("b");
+    sync(&b);
+
+    let b_folders = b.list_folders().unwrap();
+    let b_child = b_folders.iter().find(|f| f.id == child_id).unwrap();
+    assert_eq!(b_child.parent_id, Some(parent_id));
+
+    // Syncing back from B to A must not flatten nesting on A either.
+    sync(&b);
+    sync(&a);
+    let a_folders = a.list_folders().unwrap();
+    let a_child = a_folders.iter().find(|f| f.id == child_id).unwrap();
+    assert_eq!(a_child.parent_id, Some(parent_id));
+}
+
+#[test]
+fn sync_out_of_order_folder_segment_and_absent_parent_do_not_flatten() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let parent_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(20));
+    let child_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(10));
+    let orphan_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(30));
+    let missing_parent_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(99));
+
+    // Hand-crafted segment placing child before parent AND an orphan whose parent is absent
+    // (not deleted).
+    use super::records::RecordKind;
+    let seg = super::log::Segment {
+        version: 1,
+        device_id: "remote-device".to_owned(),
+        seq: 1,
+        file_id: "seg-out-of-order".to_owned(),
+        causes: super::log::Causes {
+            previous: None,
+            seen: Vec::new(),
+        },
+        restored_from: None,
+        ops: vec![
+            super::state::ChangeOp {
+                kind: RecordKind::Folder,
+                id: child_id.to_string(),
+                hlc: 1,
+                deleted: false,
+                payload: serde_json::json!({
+                    "name": "Child",
+                    "sort_order": 0,
+                    "parent_id": parent_id.to_string(),
+                }),
+            },
+            super::state::ChangeOp {
+                kind: RecordKind::Folder,
+                id: parent_id.to_string(),
+                hlc: 2,
+                deleted: false,
+                payload: serde_json::json!({
+                    "name": "Parent",
+                    "sort_order": 1,
+                    "parent_id": null,
+                }),
+            },
+            super::state::ChangeOp {
+                kind: RecordKind::Folder,
+                id: orphan_id.to_string(),
+                hlc: 3,
+                deleted: false,
+                payload: serde_json::json!({
+                    "name": "Orphan",
+                    "sort_order": 2,
+                    "parent_id": missing_parent_id.to_string(),
+                }),
+            },
+        ],
+    };
+
+    let mut changes = Changes::default();
+    let outcome = a
+        .with_tx(|tx| apply_segment(tx, &seg, &mut changes))
+        .unwrap();
+    assert_eq!(outcome, ApplyOutcome::Applied);
+
+    let folders = a.list_folders().unwrap();
+    assert_eq!(
+        folders.iter().find(|f| f.id == child_id).unwrap().parent_id,
+        Some(parent_id),
+        "child delivered before parent in the same segment must still link to parent"
+    );
+    assert_eq!(
+        folders
+            .iter()
+            .find(|f| f.id == orphan_id)
+            .unwrap()
+            .parent_id,
+        None
+    );
+    // Next capture must NOT treat the absent non-deleted parent as an adjustment to rebroadcast.
+    let unsent = a.with_read_conn(capture::changed_keys).unwrap();
+    assert!(
+        !unsent
+            .iter()
+            .any(|k| k.kind == RecordKind::Folder && k.id == orphan_id.to_string()),
+        "absent non-deleted parent must not queue a flattening broadcast: {unsent:?}"
+    );
 }

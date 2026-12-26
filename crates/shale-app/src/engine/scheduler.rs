@@ -250,6 +250,7 @@ pub(super) enum BackgroundTaskKey {
     ImportChatGpt,
     ImportAuto,
     ExportConversation(ConversationId),
+    BulkExportConversations,
     CountHtmlExportRedactions(ConversationId, HtmlExportOptions),
     /// Export, preview and import of the library, which exclude each other.
     LibraryTransfer,
@@ -350,6 +351,39 @@ pub(super) struct BackgroundTaskGuard {
 impl Drop for BackgroundTaskGuard {
     fn drop(&mut self) {
         self.state.finish_background_task(self.key, self.generation);
+    }
+}
+
+/// One-shot handle allowing a tracked background task to release its registry slot
+/// right before emitting its final completion event, so callers reacting immediately
+/// to that event do not race the task guard drop.
+pub(super) struct BackgroundTaskRelease {
+    state: Arc<EngineState>,
+    key: BackgroundTaskKey,
+    generation: u64,
+    released: Arc<AtomicBool>,
+}
+
+impl BackgroundTaskRelease {
+    pub(super) fn release(self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.state.finish_background_task(self.key, self.generation);
+        }
+    }
+}
+
+struct ReleasableBackgroundTaskGuard {
+    state: Arc<EngineState>,
+    key: BackgroundTaskKey,
+    generation: u64,
+    released: Arc<AtomicBool>,
+}
+
+impl Drop for ReleasableBackgroundTaskGuard {
+    fn drop(&mut self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.state.finish_background_task(self.key, self.generation);
+        }
     }
 }
 
@@ -491,6 +525,21 @@ impl EngineState {
         F: FnOnce(BackgroundTaskCancel) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        self.try_spawn_background_task_with_release(key, |cancel, _release| make_fut(cancel))
+    }
+
+    /// Like [`Self::try_spawn_background_task`], but hands the task a one-shot
+    /// [`BackgroundTaskRelease`] handle so it can free its registry slot immediately
+    /// before emitting a completion event.
+    pub(super) fn try_spawn_background_task_with_release<F, Fut>(
+        self: &Arc<Self>,
+        key: BackgroundTaskKey,
+        make_fut: F,
+    ) -> bool
+    where
+        F: FnOnce(BackgroundTaskCancel, BackgroundTaskRelease) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let Ok(mut reg) = self.background_tasks.lock() else {
             tracing::error!("background task registry mutex poisoned");
             return false;
@@ -505,14 +554,22 @@ impl EngineState {
         let generation = reg.next_generation;
         reg.next_generation = reg.next_generation.wrapping_add(1);
         let cancel = BackgroundTaskCancel::new(&self.shutdown);
-        let fut = make_fut(cancel.clone());
+        let released = Arc::new(AtomicBool::new(false));
+        let release = BackgroundTaskRelease {
+            state: Arc::clone(self),
+            key,
+            generation,
+            released: Arc::clone(&released),
+        };
+        let fut = make_fut(cancel.clone(), release);
         let guard_state = Arc::clone(self);
 
         let handle = tokio::spawn(async move {
-            let _guard = BackgroundTaskGuard {
+            let _guard = ReleasableBackgroundTaskGuard {
                 state: guard_state,
                 key,
                 generation,
+                released,
             };
             fut.await;
         });

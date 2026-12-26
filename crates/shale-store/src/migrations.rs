@@ -1361,6 +1361,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "message_request_snapshots",
         sql: V31_MESSAGE_REQUEST_SNAPSHOTS,
     },
+    Migration {
+        version: 32,
+        name: "sidebar_organization",
+        sql: V32_SIDEBAR_ORGANIZATION,
+    },
 ];
 
 /// Version 27: persist structured provider error categories alongside `MessageStatus::Error`.
@@ -1395,6 +1400,25 @@ CREATE INDEX idx_message_request_snapshots_captured
     ON message_request_snapshots(captured_at, message_id);
 CREATE INDEX idx_message_request_snapshots_conversation
     ON message_request_snapshots(conversation_id);
+"#;
+
+/// Schema version 32: nested folder links (`folders.parent_id`), conversation
+/// archive state (`conversations.archived`), denormalized `conversations.tags_json`,
+/// and normalized `conversation_tags` lookup table for indexed tag filtering.
+const V32_SIDEBAR_ORGANIZATION: &str = r#"
+ALTER TABLE folders ADD COLUMN parent_id TEXT REFERENCES folders(id) ON DELETE SET NULL;
+CREATE INDEX idx_folders_parent ON folders(parent_id);
+
+ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';
+CREATE INDEX idx_conversations_archived ON conversations(archived, pinned DESC, updated_at DESC);
+
+CREATE TABLE conversation_tags (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    tag             TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, tag)
+) WITHOUT ROWID;
+CREATE INDEX idx_conversation_tags_tag ON conversation_tags(tag, conversation_id);
 "#;
 
 /// Latest schema version known to this build.

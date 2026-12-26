@@ -83,7 +83,11 @@ pub(crate) fn changed_keys(conn: &Connection) -> StoreResult<Vec<RecordKey>> {
         .into_iter()
         .collect();
     let presets = ids(conn, "SELECT id FROM presets ORDER BY sort_order, id")?;
-    let folders = ids(conn, "SELECT id FROM folders ORDER BY sort_order, id")?;
+    let folder_rows: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT id, parent_id FROM folders ORDER BY sort_order, id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let folders = repo::topo_sort_folder_ids(&folder_rows);
     let conversations = ids(conn, "SELECT id FROM conversations ORDER BY created_at, id")?;
 
     for id in &folders {

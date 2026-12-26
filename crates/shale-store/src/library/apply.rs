@@ -104,6 +104,8 @@ pub(super) struct Importer<'a> {
     seen: HashSet<(u8, String)>,
     /// Folder in the file to folder here.
     folder_ids: HashMap<FolderId, FolderId>,
+    /// Deferred `(inserted_folder_id, original_parent_id)` links applied after setup records.
+    pending_folder_parents: Vec<(FolderId, FolderId)>,
     /// MCP server in the file to MCP server here.
     server_ids: HashMap<String, String>,
     /// The content of [`IMPORTED_SERVERS_SETTING_KEY`].
@@ -140,6 +142,7 @@ impl<'a> Importer<'a> {
             added_servers: Vec::new(),
             seen: HashSet::new(),
             folder_ids: HashMap::new(),
+            pending_folder_parents: Vec::new(),
             server_ids: HashMap::new(),
             imported_servers,
             chats_without_folder: 0,
@@ -175,11 +178,12 @@ impl<'a> Importer<'a> {
                 Record::Chat(_) | Record::Message(_) | Record::ArenaRun(_) | Record::End(_)
             ) {
                 self.next_record = Some(read);
-                if let Some(tx) = tx
-                    && !self.added_servers.is_empty()
-                {
-                    let ids = serde_json::to_string(&self.imported_servers)?;
-                    set_setting_tx(tx, IMPORTED_SERVERS_SETTING_KEY, &ids)?;
+                if let Some(tx) = tx {
+                    self.link_folder_parents(tx)?;
+                    if !self.added_servers.is_empty() {
+                        let ids = serde_json::to_string(&self.imported_servers)?;
+                        set_setting_tx(tx, IMPORTED_SERVERS_SETTING_KEY, &ids)?;
+                    }
                 }
                 return Ok(());
             }
@@ -373,9 +377,31 @@ impl<'a> Importer<'a> {
         self.report.added.folders += 1;
         if let Some(tx) = tx {
             tx.execute(
-                "INSERT INTO folders (id, name, sort_order) VALUES (?1, ?2, ?3)",
+                "INSERT INTO folders (id, name, sort_order, parent_id) VALUES (?1, ?2, ?3, NULL)",
                 params![folder.id.to_string(), name, folder.sort_order],
             )?;
+            if let Some(parent) = folder.parent_id {
+                self.pending_folder_parents.push((folder.id, parent));
+            }
+        }
+        Ok(())
+    }
+
+    fn link_folder_parents(&mut self, tx: &Transaction<'_>) -> StoreResult<()> {
+        let pending = std::mem::take(&mut self.pending_folder_parents);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = tx.prepare_cached("UPDATE folders SET parent_id = ?2 WHERE id = ?1")?;
+        for (folder_id, orig_parent) in pending {
+            let Some(mapped_parent) = self.folder_ids.get(&orig_parent).copied() else {
+                continue;
+            };
+            if crate::repo::validate_folder_parent_tx(tx, Some(folder_id), Some(mapped_parent))
+                .is_ok()
+            {
+                stmt.execute(params![folder_id.to_string(), mapped_parent.to_string()])?;
+            }
         }
         Ok(())
     }

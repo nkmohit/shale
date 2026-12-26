@@ -34,6 +34,109 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Adds a normalized tag from `tag_input` to `state.tagging_conversation_id`.
+    pub(crate) fn submit_add_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conversation_id) = self.state.tagging_conversation_id else {
+            return;
+        };
+        let Some(input) = self.tag_input.clone() else {
+            return;
+        };
+        let raw = input.read(cx).value().trim().to_owned();
+        input.update(cx, |s, cx| s.set_value("", window, cx));
+        let Some(tag) = shale_core::normalize_tag(&raw) else {
+            return;
+        };
+        let current_tags = self
+            .state
+            .conversations
+            .iter()
+            .find(|c| c.id == conversation_id)
+            .map(|c| c.tags.as_slice())
+            .or_else(|| {
+                self.state
+                    .active_tree
+                    .as_ref()
+                    .filter(|t| t.conversation().id == conversation_id)
+                    .map(|t| t.conversation().tags.as_slice())
+            });
+        if let Some(tags) = current_tags
+            && !tags.contains(&tag)
+            && tags.len() >= shale_core::MAX_TAGS_PER_CONVERSATION
+        {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Tag limit reached",
+                format!(
+                    "A chat can have at most {} tags.",
+                    shale_core::MAX_TAGS_PER_CONVERSATION
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(conv) = self
+            .state
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)
+            && !conv.tags.contains(&tag)
+        {
+            conv.tags.push(tag.clone());
+            conv.tags.sort();
+        }
+        if let Some(tree) = &mut self.state.active_tree
+            && tree.conversation().id == conversation_id
+            && !tree.conversation().tags.contains(&tag)
+        {
+            tree.conversation_mut().tags.push(tag.clone());
+            tree.conversation_mut().tags.sort();
+        }
+        self.state.bump_sidebar_generation();
+        self.emit_command(AppCommand::AddConversationTag {
+            conversation_id,
+            tag,
+        });
+        cx.notify();
+    }
+
+    /// Removes `tag` from `conversation_id` optimistically and persists it via the engine.
+    pub(crate) fn remove_tag_from_conversation(
+        &mut self,
+        conversation_id: shale_core::ConversationId,
+        tag: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(conv) = self
+            .state
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)
+        {
+            conv.tags.retain(|t| t != &tag);
+        }
+        if let Some(tree) = &mut self.state.active_tree
+            && tree.conversation().id == conversation_id
+        {
+            tree.conversation_mut().tags.retain(|t| t != &tag);
+        }
+        if self.state.active_tag_filter.as_deref() == Some(tag.as_str())
+            && !self
+                .state
+                .conversations
+                .iter()
+                .any(|c| c.tags.contains(&tag))
+        {
+            self.state.active_tag_filter = None;
+        }
+        self.state.bump_sidebar_generation();
+        self.emit_command(AppCommand::RemoveConversationTag {
+            conversation_id,
+            tag,
+        });
+        cx.notify();
+    }
+
     /// Clears the sidebar filter and returns focus to its input so the user can type again.
     pub(crate) fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // `sync_live_input_values` copies the cleared value into the state on the next render.

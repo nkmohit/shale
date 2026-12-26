@@ -428,7 +428,11 @@ SET message_count = (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c
         SELECT substr(m.content, 1, 160) FROM messages m
         WHERE m.conversation_id = conversations.id
         ORDER BY m.created_at DESC, m.seq DESC LIMIT 1
-    );
+    ),
+    tags_json = COALESCE((
+        SELECT json_group_array(tag)
+        FROM (SELECT tag FROM conversation_tags ct WHERE ct.conversation_id = conversations.id ORDER BY ct.tag)
+    ), '[]');
 INSERT INTO messages_fts(rowid, content, reasoning, tool_text, attachment_text, conversation_id, message_id)
 SELECT seq,
        shale_fts_text(content),
@@ -488,6 +492,7 @@ fn is_initial_table(table: &str) -> bool {
         "reply_ratings",
         "attachment_blobs",
         "message_request_snapshots",
+        "conversation_tags",
     ]
     .contains(&table)
         && !table.starts_with("knowledge_")
@@ -780,11 +785,54 @@ fn repair_conversations(dest: &Transaction<'_>) -> StoreResult<()> {
         [RECOVERED_CONVERSATION_TITLE],
     )?;
     dest.execute_batch(
-        "UPDATE conversations SET folder_id = NULL
+        "UPDATE folders SET parent_id = NULL
+         WHERE parent_id IS NOT NULL
+           AND (parent_id = id OR parent_id NOT IN (SELECT id FROM folders));
+         UPDATE conversations SET folder_id = NULL
          WHERE folder_id NOT IN (SELECT id FROM folders);
+         DELETE FROM conversation_tags
+         WHERE conversation_id NOT IN (SELECT id FROM conversations);
          UPDATE conversations SET active_leaf = NULL
          WHERE active_leaf NOT IN (SELECT id FROM messages);",
     )?;
+    // Break any surviving multi-node folder cycles so tree walks always terminate.
+    // Only clear `parent_id` on an actual cycle member and update `parents` in-loop so
+    // non-cycle ancestors leading into a cycle keep their valid parent link.
+    let links: Vec<(String, Option<String>)> = dest
+        .prepare("SELECT id, parent_id FROM folders WHERE parent_id IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut parents: HashMap<&str, &str> = links
+        .iter()
+        .filter_map(|(id, parent)| Some((id.as_str(), parent.as_deref()?)))
+        .collect();
+    let mut verified_acyclic: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (id, _) in &links {
+        let mut path = Vec::new();
+        let mut in_path: HashMap<&str, usize> = HashMap::new();
+        let mut cursor = id.as_str();
+        loop {
+            if verified_acyclic.contains(cursor) {
+                break;
+            }
+            let Some(&parent) = parents.get(cursor) else {
+                break;
+            };
+            in_path.insert(cursor, path.len());
+            path.push(cursor);
+            if in_path.contains_key(parent) {
+                // `cursor -> parent -> ... -> cursor` is a cycle; break `cursor`'s outgoing edge.
+                dest.execute(
+                    "UPDATE folders SET parent_id = NULL WHERE id = ?1",
+                    [cursor],
+                )?;
+                parents.remove(cursor);
+                break;
+            }
+            cursor = parent;
+        }
+        verified_acyclic.extend(path);
+    }
     Ok(())
 }
 
