@@ -1240,7 +1240,9 @@ pub(super) fn left_out_images_notice(
         names.push(format!("{} more", omitted.len() - MAX_NAMED));
     }
     let allowed: Vec<String> = [
-        limits.max_images.map(|count| format!("{count} images")),
+        limits
+            .max_images
+            .map(|count| shale_ui::theme::count_label(count as u64, "image", "images")),
         limits
             .max_body_bytes
             .map(|bytes| format!("{} MB", bytes / 1_000_000)),
@@ -2259,7 +2261,7 @@ mod tests {
         let limits = shale_core::request_limits(ProviderKind::Google, "", None);
         let notice = left_out_images_notice(&omitted, limits, ProviderKind::Google);
         assert!(
-            notice.starts_with("Shale sends at most 3600 images and 20 MB in one request to"),
+            notice.starts_with("Shale sends at most 3,600 images and 20 MB in one request to"),
             "{notice}"
         );
         assert!(

@@ -247,7 +247,12 @@ impl ShaleRootView {
             NotificationLevel::Success,
             "Built-in presets restored",
             format!(
-                "Restored {restored_count} default presets. Bound MCP servers and shortcuts were not changed."
+                "Restored {}. Bound MCP servers and shortcuts were not changed.",
+                crate::theme::count_label(
+                    restored_count as u64,
+                    "default preset",
+                    "default presets"
+                ),
             ),
         );
         cx.notify();

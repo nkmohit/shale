@@ -108,6 +108,51 @@ fn knowledge_index_events_surface_semantic_coverage_and_failures() {
     );
 }
 
+#[test]
+fn knowledge_folder_stats_and_skipped_pluralize_counts() {
+    let make = |indexed_files, chunk_count, semantic_chunk_count| KnowledgeFolder {
+        id: "kb".into(),
+        name: "docs".into(),
+        path: "docs".into(),
+        indexed_files,
+        chunk_count,
+        semantic_chunk_count,
+        enabled: true,
+        index_report: None,
+        index_state: KnowledgeIndexState::Ready,
+        last_indexed_at: None,
+        storage_bytes: None,
+    };
+
+    assert_eq!(make(0, 0, None).stats_label(), "0 files");
+    assert_eq!(make(1, 1, None).stats_label(), "1 file · 1 chunk");
+    assert_eq!(make(2, 42, None).stats_label(), "2 files · 42 chunks");
+    assert_eq!(
+        make(1_000, 1_234, Some(42)).stats_label(),
+        "1,000 files · 1,234 chunks · 42/1,234 semantic"
+    );
+
+    let with_report = |failed_count, online_only_count| {
+        let mut folder = make(1, 1, None);
+        folder.index_report = Some(shale_core::KnowledgeIndexReport {
+            failed_count,
+            online_only_count,
+            eligible_files: 1,
+            ..shale_core::KnowledgeIndexReport::default()
+        });
+        folder
+    };
+    assert_eq!(with_report(0, 0).skipped_files_summary(), None);
+    assert_eq!(
+        with_report(1, 1).skipped_files_summary().as_deref(),
+        Some("1 file could not be indexed · 1 online-only file skipped")
+    );
+    assert_eq!(
+        with_report(2, 1_000).skipped_files_summary().as_deref(),
+        Some("2 files could not be indexed · 1,000 online-only files skipped")
+    );
+}
+
 pub(super) fn test_core_citation(tag: &str) -> shale_core::KnowledgeCitation {
     shale_core::KnowledgeCitation {
         citation_index: 1,

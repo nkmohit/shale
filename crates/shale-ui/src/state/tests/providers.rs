@@ -17,6 +17,8 @@ fn format_model_count_uses_exact_singular_and_plural() {
     assert_eq!(format_model_count(1), "1 model");
     assert_eq!(format_model_count(2), "2 models");
     assert_eq!(format_model_count(4), "4 models");
+    assert_eq!(format_model_count(42), "42 models");
+    assert_eq!(format_model_count(1_000), "1,000 models");
 }
 
 #[test]

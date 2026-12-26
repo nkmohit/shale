@@ -11,7 +11,7 @@ use gpui_kit::{
 use shale_core::{ArtifactHistory, ArtifactKind, ArtifactRevision};
 
 use crate::state::ArtifactViewMode;
-use crate::theme::{ShaleFocusRingExt as _, ShalePalette};
+use crate::theme::{ShaleFocusRingExt as _, ShalePalette, count_label};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
@@ -51,7 +51,12 @@ impl ShaleRootView {
             Some((history, rev)) => {
                 let bytes = format_byte_size(rev.byte_len);
                 let live = self.artifact_progress(rev).label_suffix();
-                let meta = format!("{} lines · {}{}", rev.line_count, bytes, live);
+                let meta = format!(
+                    "{} · {}{}",
+                    count_label(rev.line_count as u64, "line", "lines"),
+                    bytes,
+                    live
+                );
                 (
                     rev.title.clone(),
                     meta,

@@ -20,8 +20,8 @@ use shale_core::{AppCommand, BranchMapRow, McpServerStatus, ReasoningEffort, Rol
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{AppMode, DeleteTarget, SettingsTab, ShaleUiState, format_branch_preview};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, format_known_usd, format_number, tabular_mono_features,
-    text_tooltip,
+    ShaleFocusRingExt as _, ShalePalette, count_label, format_known_usd, format_number,
+    tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::{MIN_POINTER_TARGET, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
@@ -669,7 +669,8 @@ impl ShaleRootView {
             .border_color(p.border_subtle)
             .child(section_header(
                 "LOCAL KNOWLEDGE",
-                (!self.state.knowledge_folders.is_empty()).then(|| format!("{total_files} files")),
+                (!self.state.knowledge_folders.is_empty())
+                    .then(|| count_label(total_files as u64, "file", "files")),
             ));
         if self.state.knowledge_folders.is_empty() {
             knowledge_section = knowledge_section.child(
@@ -877,8 +878,13 @@ impl ShaleRootView {
             .border_color(p.border_subtle)
             .child(section_header(
                 "MCP SERVERS",
-                (!self.state.mcp_servers.is_empty())
-                    .then(|| format!("{} tools", self.state.connected_mcp_tool_count())),
+                (!self.state.mcp_servers.is_empty()).then(|| {
+                    count_label(
+                        self.state.connected_mcp_tool_count() as u64,
+                        "tool",
+                        "tools",
+                    )
+                }),
             ));
 
         if self.state.mcp_servers.is_empty() {
@@ -970,9 +976,14 @@ impl ShaleRootView {
             };
             let tool_text = match status {
                 McpServerStatus::Connected { tool_count } if list_failure.is_some() => {
-                    format!("{tool_count} tools · list error")
+                    format!(
+                        "{} · list error",
+                        count_label(*tool_count as u64, "tool", "tools")
+                    )
                 }
-                McpServerStatus::Connected { tool_count } => format!("{tool_count} tools"),
+                McpServerStatus::Connected { tool_count } => {
+                    count_label(*tool_count as u64, "tool", "tools")
+                }
                 McpServerStatus::Connecting => "connecting".into(),
                 McpServerStatus::Error(_) => "error".into(),
                 McpServerStatus::Disconnected => "off".into(),
@@ -1058,11 +1069,7 @@ impl ShaleRootView {
             .gap(px(2.))
             .child(section_header(
                 "BRANCH MAP",
-                Some(if fork_count == 1 {
-                    "1 branch".into()
-                } else {
-                    format!("{fork_count} branches")
-                }),
+                Some(count_label(fork_count as u64, "branch", "branches")),
             ));
 
         if branch_rows.is_empty() {

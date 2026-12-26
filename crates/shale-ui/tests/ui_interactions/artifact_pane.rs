@@ -1191,7 +1191,7 @@ fn artifact_pane_unclosed_mermaid_preview_stops_streaming_with_its_message(
         (MessageStatus::Streaming, "Mermaid · streaming"),
         (
             MessageStatus::Cancelled,
-            "Mermaid flowchart · TD (2 nodes · 1 edges · unterminated)",
+            "Mermaid flowchart · TD (2 nodes · 1 edge · unterminated)",
         ),
     ] {
         let mut tree = ConversationTree::new(Conversation::new("Stopped diagram"));

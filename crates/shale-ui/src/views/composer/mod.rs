@@ -29,8 +29,8 @@ use crate::state::{
     SlashMenuItem,
 };
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, UiFontScale, focus_ring_shadow, format_bytes,
-    format_number, kbd_chip, platform_shortcut, popover_shadow, provider_dot,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, count_label, focus_ring_shadow,
+    format_bytes, format_number, kbd_chip, platform_shortcut, popover_shadow, provider_dot,
     tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -826,7 +826,8 @@ impl ShaleRootView {
                         } => (
                             IconName::FolderOpen,
                             format!("{name}/").into(),
-                            format!("{indexed_files} indexed files").into(),
+                            count_label(*indexed_files as u64, "indexed file", "indexed files")
+                                .into(),
                             SharedString::new_static(if *enabled { "Active" } else { "Folder" }),
                         ),
                         MentionEntry::AddLocalFolder => (
@@ -1432,8 +1433,12 @@ impl ShaleRootView {
                 let folder_active = self.state.is_knowledge_folder_active(folder);
                 let enabled = folder_active && rag_enabled;
                 let folder_id = folder.id.clone();
-                let pill_text: SharedString =
-                    format!("{}/ · {} files", folder.name, folder.indexed_files).into();
+                let pill_text: SharedString = format!(
+                    "{}/ · {}",
+                    folder.name,
+                    count_label(folder.indexed_files as u64, "file", "files"),
+                )
+                .into();
                 let chip_focus = keyed_focus_handle(("focus-composer-knowledge", idx), window, cx);
                 chip_row = chip_row.child(
                     h_flex()
@@ -1782,9 +1787,8 @@ impl ShaleRootView {
                     SharedString::new_static("Oldest images will not be sent")
                 } else {
                     format!(
-                        "{} image{} · {}{}",
-                        total.count,
-                        if total.count == 1 { "" } else { "s" },
+                        "{} · {}{}",
+                        count_label(total.count as u64, "image", "images"),
                         format_bytes(total.size_bytes),
                         if total.is_over_limit {
                             " · oldest images will not be sent"

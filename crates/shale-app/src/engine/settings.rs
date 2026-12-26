@@ -412,8 +412,14 @@ pub(super) async fn handle_restore_builtin_prompt_templates(state: &Arc<EngineSt
             state.emit_prompt_templates_updated().await;
             let mut message = match restored {
                 0 => "No built-in prompts were missing.".to_owned(),
-                1 => "Restored 1 built-in prompt.".to_owned(),
-                count => format!("Restored {count} built-in prompts."),
+                count => format!(
+                    "Restored {}.",
+                    shale_ui::theme::count_label(
+                        count as u64,
+                        "built-in prompt",
+                        "built-in prompts",
+                    )
+                ),
             };
             let level = if skipped.is_empty() {
                 NotificationLevel::Success
@@ -565,7 +571,10 @@ pub(super) async fn handle_import_zed_theme(state: &Arc<EngineState>, json: Stri
 fn theme_import_notice(imported: &[ImportedZedTheme]) -> (NotificationLevel, String) {
     const MAX_DESCRIBED_THEMES: usize = 3;
 
-    let mut message = format!("Imported {} Zed theme(s).", imported.len());
+    let mut message = format!(
+        "Imported {}.",
+        shale_ui::theme::count_label(imported.len() as u64, "Zed theme", "Zed themes"),
+    );
     let notes: Vec<String> = imported
         .iter()
         .filter_map(|theme| {

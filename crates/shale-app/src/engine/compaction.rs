@@ -267,8 +267,8 @@ pub(super) fn build_offline_compaction_summary(path: &[Message]) -> String {
     }
 
     let mut out = format!(
-        "### Compacted Branch Summary ({} earlier messages preserved in Branch Map)\n\n",
-        path.len()
+        "### Compacted Branch Summary ({} preserved in Branch Map)\n\n",
+        shale_ui::theme::count_label(path.len() as u64, "earlier message", "earlier messages"),
     );
     out.push_str("## Key Decisions\n");
     if decisions.is_empty() {
@@ -1535,14 +1535,18 @@ async fn persist_summary(
             NotificationLevel::Warning,
             "Branch Compacted Without AI Summary",
             format!(
-                "{model_id} did not write a summary: {}. Shale used a basic outline of {compacted_count} messages instead{kept_suffix}",
-                reason.trim_end_matches('.')
+                "{model_id} did not write a summary: {}. Shale used a basic outline of {} instead{kept_suffix}",
+                reason.trim_end_matches('.'),
+                shale_ui::theme::count_label(compacted_count as u64, "message", "messages"),
             ),
         ),
         None => (
             NotificationLevel::Success,
             "Branch Compacted",
-            format!("Summarized {compacted_count} messages{kept_suffix}"),
+            format!(
+                "Summarized {}{kept_suffix}",
+                shale_ui::theme::count_label(compacted_count as u64, "message", "messages"),
+            ),
         ),
     };
     let message = if activated {

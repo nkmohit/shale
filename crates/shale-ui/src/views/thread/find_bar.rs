@@ -17,7 +17,7 @@ use shale_core::markdown::{
     ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
 };
 
-use crate::theme::{ShalePalette, UiFontScale, popover_shadow, tabular_mono_features};
+use crate::theme::{ShalePalette, UiFontScale, count_label, popover_shadow, tabular_mono_features};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::model_markdown::model_markdown;
 use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
@@ -373,7 +373,10 @@ pub(super) fn render_highlighted_message_body(
             .role(AccessRole::Label)
             .aria_value(content.to_owned())
             .test_support()
-            .aria_label(format!("{} matches highlighted", matches.len()))
+            .aria_label(format!(
+                "{} highlighted",
+                count_label(matches.len() as u64, "match", "matches")
+            ))
             .w_full()
             .min_w_0()
             .whitespace_normal()
@@ -585,7 +588,10 @@ pub(super) fn render_highlighted_message_body(
         .id(SharedString::from(format!("msg-find-highlights-{row_ix}")))
         .role(AccessRole::Group)
         .test_support()
-        .aria_label(format!("{} matches highlighted", matches.len()))
+        .aria_label(format!(
+            "{} highlighted",
+            count_label(matches.len() as u64, "match", "matches")
+        ))
         .w_full()
         .min_w_0()
         .gap(px(8.))

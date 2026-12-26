@@ -6,6 +6,8 @@ use shale_core::{
     TokenMeasurement, is_image_generation_model, request_limits,
 };
 
+use crate::theme::count_label;
+
 use super::ShaleUiState;
 use super::notifications::default_toast_duration_ms;
 
@@ -248,8 +250,10 @@ impl ShaleUiState {
             .map_or(model_id.as_str(), |m| m.display_name.as_str());
         let attached = match self.composer_attachments.len() {
             0 => String::new(),
-            1 => " and 1 attachment".to_owned(),
-            n => format!(" and {n} attachments"),
+            n => format!(
+                " and {}",
+                count_label(n as u64, "attachment", "attachments")
+            ),
         };
         Some(format!(
             "Sends only this prompt{attached} to {provider_label} ({model_label}), not the rest of the chat."

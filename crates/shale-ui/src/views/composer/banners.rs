@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 use crate::state::{PendingSend, SlashMenuItem};
-use crate::theme::{ShalePalette, UiFontScale, format_number, format_usd};
+use crate::theme::{ShalePalette, UiFontScale, count_label, format_usd};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
@@ -19,13 +19,17 @@ fn folder_proposal_message(
     proposal: &shale_core::KnowledgeFolderProposal,
     embedding_host: Option<&str>,
 ) -> String {
-    let count = format_number(u64::try_from(proposal.file_count).unwrap_or(u64::MAX));
+    let count = count_label(
+        u64::try_from(proposal.file_count).unwrap_or(u64::MAX),
+        "file",
+        "files",
+    );
     let scope = if proposal.file_limit_reached {
-        format!("This folder is very large. Only the first {count} files")
+        format!("This folder is very large. Only the first {count}")
     } else if proposal.file_count == 1 {
-        "1 file".to_owned()
+        count
     } else {
-        format!("Up to {count} files")
+        format!("Up to {count}")
     };
     let upload = embedding_host
         .map(|host| format!(" and sent to {host} for embeddings"))

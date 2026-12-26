@@ -122,7 +122,8 @@ fn notify_doubtful_attachments(
             let count = files.len();
             let names: Vec<String> = files.into_iter().map(|(name, _)| name).collect();
             format!(
-                "Some characters may be wrong in {count} files, because the text encoding was guessed or the text is damaged: {}.",
+                "Some characters may be wrong in {}, because the text encoding was guessed or the text is damaged: {}.",
+                shale_ui::theme::count_label(count as u64, "file", "files"),
                 summarize_file_names(&names)
             )
         }

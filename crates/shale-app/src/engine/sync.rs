@@ -251,8 +251,9 @@ fn notify_result(
         }
         None if requested_by_user => {
             let mut message = format!(
-                "Sent {} and received {} changes.",
-                report.changes_sent, report.changes_received
+                "Sent {} and received {}.",
+                shale_ui::theme::count_label(report.changes_sent as u64, "change", "changes"),
+                shale_ui::theme::count_label(report.changes_received as u64, "change", "changes"),
             );
             if report.waiting_devices > 0 {
                 message.push_str(

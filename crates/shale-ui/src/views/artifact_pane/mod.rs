@@ -34,7 +34,7 @@ use shale_core::{
 };
 
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
-use crate::theme::ShalePalette;
+use crate::theme::{ShalePalette, count_label};
 use crate::views::a11y::{AccessRole, Orientation};
 use crate::views::rich_blocks::BlockProgress;
 use crate::views::{ArtifactCodeScrollKey, ShaleRootView};
@@ -241,8 +241,9 @@ impl ShaleRootView {
             NotificationLevel::Success,
             "Copied artifact",
             format!(
-                "Copied {} ({} lines) to clipboard.",
-                rev.title, rev.line_count
+                "Copied {} ({}) to clipboard.",
+                rev.title,
+                count_label(rev.line_count as u64, "line", "lines"),
             ),
         );
         cx.notify();

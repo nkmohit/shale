@@ -719,3 +719,40 @@ fn derived_text_colors_are_stored_once_per_theme(cx: &mut gpui_kit::TestAppConte
         assert_eq!(p.warning_on_tint, expected.warning_on_tint);
     });
 }
+
+#[test]
+fn count_label_pluralizes_and_formats_thousands() {
+    use super::format::count_label;
+
+    for (count, expected) in [
+        (0, "0 files"),
+        (1, "1 file"),
+        (2, "2 files"),
+        (42, "42 files"),
+        (1_000, "1,000 files"),
+        (12_480, "12,480 files"),
+    ] {
+        assert_eq!(count_label(count, "file", "files"), expected);
+    }
+
+    assert_eq!(count_label(0, "match", "matches"), "0 matches");
+    assert_eq!(count_label(1, "match", "matches"), "1 match");
+    assert_eq!(count_label(2, "match", "matches"), "2 matches");
+    assert_eq!(count_label(1_000, "match", "matches"), "1,000 matches");
+
+    assert_eq!(count_label(1, "branch", "branches"), "1 branch");
+    assert_eq!(count_label(2, "branch", "branches"), "2 branches");
+    assert_eq!(count_label(1, "MCP server", "MCP servers"), "1 MCP server");
+    assert_eq!(
+        count_label(1_000, "MCP server", "MCP servers"),
+        "1,000 MCP servers"
+    );
+    assert_eq!(
+        count_label(1, "reasoning match", "reasoning matches"),
+        "1 reasoning match"
+    );
+    assert_eq!(
+        count_label(42, "reasoning match", "reasoning matches"),
+        "42 reasoning matches"
+    );
+}

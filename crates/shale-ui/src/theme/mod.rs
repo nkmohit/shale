@@ -32,8 +32,9 @@ pub use fonts::{
     SYSTEM_UI_FONT_FAMILY, resolve_mono_font_family, resolve_sans_font_family,
     tabular_mono_features,
 };
-pub(crate) use format::format_count;
-pub use format::{format_bytes, format_cost, format_known_usd, format_number, format_usd};
+pub use format::{
+    count_label, format_bytes, format_cost, format_known_usd, format_number, format_usd,
+};
 pub use palette::{
     ShalePalette, TEXT_TINT_MAX_OPACITY, TintedRowColors, core_rgba_to_hsla,
     hsla_contrast_ratio_over, hsla_to_core_rgba,

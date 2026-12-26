@@ -1188,27 +1188,37 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                 tracing::warn!(source_app = %source_app, warning = %warning, "external config import warning");
             }
             let mut message = format!(
-                "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
-                if mcp_servers_imported == 1 { "" } else { "s" },
-                if providers_imported == 1 { "" } else { "s" },
+                "Imported {} and {}.",
+                shale_ui::theme::count_label(
+                    mcp_servers_imported as u64,
+                    "MCP server",
+                    "MCP servers",
+                ),
+                shale_ui::theme::count_label(providers_imported as u64, "provider", "providers"),
             );
             if servers_turned_off > 0 {
                 message.push_str(&format!(
-                    " {servers_turned_off} added MCP server{} turned off; check what a server runs before you enable it in Settings.",
-                    if servers_turned_off == 1 {
-                        " is"
-                    } else {
-                        "s are"
-                    },
+                    " {} {} turned off; check what a server runs before you enable it in Settings.",
+                    shale_ui::theme::count_label(
+                        servers_turned_off as u64,
+                        "added MCP server",
+                        "added MCP servers",
+                    ),
+                    if servers_turned_off == 1 { "is" } else { "are" },
                 ));
             }
             if unchanged_servers > 0 {
                 message.push_str(&format!(
-                    " {unchanged_servers} MCP server{} already configured and left unchanged.",
+                    " {} {} already configured and left unchanged.",
+                    shale_ui::theme::count_label(
+                        unchanged_servers as u64,
+                        "MCP server",
+                        "MCP servers",
+                    ),
                     if unchanged_servers == 1 {
-                        " was"
+                        "was"
                     } else {
-                        "s were"
+                        "were"
                     },
                 ));
             }

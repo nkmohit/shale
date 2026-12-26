@@ -13,7 +13,9 @@ use gpui_kit::{
 };
 use shale_core::{ArtifactKind, ArtifactRevision};
 
-use crate::theme::{ShaleFocusRingExt as _, ShalePalette, tabular_mono_features};
+use crate::theme::{
+    ShaleFocusRingExt as _, ShalePalette, count_label, format_number, tabular_mono_features,
+};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
@@ -191,7 +193,9 @@ impl ShaleRootView {
                     .text_size(px(11.5))
                     .text_color(p.muted_foreground)
                     .child(format!(
-                        "Showing first {shown} of {total} lines. Use Copy or Save… for the full file."
+                        "Showing first {} of {}. Use Copy or Save… for the full file.",
+                        format_number(shown as u64),
+                        count_label(total as u64, "line", "lines"),
                     )),
             );
         }

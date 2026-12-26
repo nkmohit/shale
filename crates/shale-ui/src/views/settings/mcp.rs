@@ -14,7 +14,7 @@ use gpui_kit::{
 use shale_core::{AppCommand, ExternalAppKind, McpAuthStatus, McpServerStatus, McpTransport};
 
 use crate::state::DeleteTarget;
-use crate::theme::{ShalePalette, tabular_mono_features, text_tooltip};
+use crate::theme::{ShalePalette, count_label, tabular_mono_features, text_tooltip};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::model_markdown::open_fixed_page;
 use crate::views::{MIN_POINTER_TARGET, McpFormTransport, ShaleRootView};
@@ -169,9 +169,14 @@ impl ShaleRootView {
                     };
                 let status_label = match status {
                     McpServerStatus::Connected { tool_count } if list_failure.is_some() => {
-                        format!("{tool_count} tools · list error")
+                        format!(
+                            "{} · list error",
+                            count_label(*tool_count as u64, "tool", "tools")
+                        )
                     }
-                    McpServerStatus::Connected { tool_count } => format!("{tool_count} tools"),
+                    McpServerStatus::Connected { tool_count } => {
+                        count_label(*tool_count as u64, "tool", "tools")
+                    }
                     McpServerStatus::Connecting => "connecting".into(),
                     McpServerStatus::Error(_) => "error".into(),
                     McpServerStatus::Disconnected => "disconnected".into(),
@@ -980,12 +985,6 @@ impl ShaleRootView {
                     ),
             )
             .when_some(last_ext, |this, (app, mcp_n, prov_n)| {
-                let mcp_word = if mcp_n == 1 {
-                    "MCP server"
-                } else {
-                    "MCP servers"
-                };
-                let prov_word = if prov_n == 1 { "provider" } else { "providers" };
                 this.child(
                     div()
                         .id("settings-mcp-import-summary")
@@ -1001,7 +1000,9 @@ impl ShaleRootView {
                         .font_family(mono.clone())
                         .text_color(p.success_on_tint)
                         .child(format!(
-                            "{app}: imported {mcp_n} {mcp_word} & {prov_n} {prov_word}"
+                            "{app}: imported {} & {}",
+                            count_label(mcp_n as u64, "MCP server", "MCP servers"),
+                            count_label(prov_n as u64, "provider", "providers"),
                         )),
                 )
             });

@@ -14,7 +14,7 @@ use shale_core::{CostPeriod, ModelCostBreakdown, ProviderKind, TokenUsage};
 
 use crate::state::format_model_count;
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, format_cost, format_count, format_number, format_usd,
+    ShaleFocusRingExt as _, ShalePalette, count_label, format_cost, format_number, format_usd,
     provider_dot, provider_dot_color, tabular_mono_features,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -463,7 +463,7 @@ impl ShaleRootView {
                         totals.request_count,
                         totals.unpriced_requests
                     ),
-                    format_count(totals.request_count, "request"),
+                    count_label(totals.request_count, "request", "requests"),
                     format_model_count(provider.models.len()),
                 ))
                 .track_focus(&focus)
@@ -640,7 +640,7 @@ impl ShaleRootView {
                         "cost-tokens-value",
                         "Total tokens",
                         format_number(total_tokens),
-                        format_count(summary.total_requests, "request"),
+                        count_label(summary.total_requests, "request", "requests"),
                     ))
                     .child(stat_tile(
                         "cost-avg-value",
