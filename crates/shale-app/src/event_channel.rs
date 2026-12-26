@@ -211,6 +211,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::KnowledgeIndexesRunning { .. }
         | CoreEvent::ConversationKnowledgeOverridesUpdated { .. }
         | CoreEvent::KnowledgeDisclosureRequired { .. }
+        | CoreEvent::SchemaChangedUnderneath { .. }
         | CoreEvent::DatabaseRestoreChanged { .. }
         | CoreEvent::UsageByDayUpdated { .. }
         | CoreEvent::UsageByDayFailed { .. }

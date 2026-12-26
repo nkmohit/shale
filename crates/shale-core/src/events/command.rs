@@ -833,6 +833,9 @@ pub enum AppCommand {
     DisableSync,
     /// Runs one sync now. Ignored while sync is off.
     SyncNow,
+    /// Checks cheaply (via `PRAGMA data_version`) whether another process
+    /// migrated the database to a newer schema version while Shale was running.
+    CheckDatabaseSchema,
 }
 
 impl AppCommand {

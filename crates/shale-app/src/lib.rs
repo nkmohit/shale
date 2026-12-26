@@ -66,8 +66,9 @@ pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
 pub use rss_sampler::{RssDemandTracker, RssSnapshot, RssTelemetryControl, rss_bytes_to_mib};
 pub use shale_mcp::ToolOutputBudget;
 pub use single_instance::{
-    ActivationToken, DEFAULT_CLAIM_TIMEOUT, ForwardedLaunch, InstanceLock, LaunchClaim, LaunchKind,
-    LaunchRequest, RunningInstance, claim_or_forward, forward_to_running,
+    ActivationToken, DEFAULT_CLAIM_TIMEOUT, ForwardedLaunch, InstanceLock, InstanceVersion,
+    LaunchClaim, LaunchKind, LaunchRequest, RunningInstance, claim_or_forward,
+    claim_or_forward_with_version, forward_to_running, forward_to_running_with_version,
 };
 pub use startup_trace::{
     SHALE_STARTUP_TRACE_ENV, StartupPhaseSample, StartupTracer, startup_trace_enabled_from_env,

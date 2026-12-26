@@ -266,3 +266,33 @@ fn refresh_models_progress_toast_resolves_on_models_updated_and_on_error() {
     );
     assert_eq!(state.notifications[0].key, None);
 }
+
+#[test]
+fn schema_changed_underneath_sets_restart_flag_and_keeps_sticky_error_toast() {
+    let mut state = ShaleUiState::default();
+    assert_eq!(state.schema_updated_restart_required, None);
+
+    let _ = state.apply_core_event(CoreEvent::SchemaChangedUnderneath {
+        found: 26,
+        supported: 25,
+    });
+    assert_eq!(state.schema_updated_restart_required, Some((26, 25)));
+    assert_eq!(state.notifications.len(), 1);
+    assert_eq!(state.notifications[0].level, NotificationLevel::Error);
+    assert_eq!(
+        state.notifications[0].message,
+        "Shale was updated, restart to continue."
+    );
+    assert_eq!(state.notifications[0].remaining_ms, None);
+
+    for i in 0..5 {
+        state.push_notification(NotificationLevel::Info, format!("Notice {i}"), "ok");
+    }
+    assert!(
+        state
+            .notifications
+            .iter()
+            .any(|t| t.message == "Shale was updated, restart to continue."),
+        "sticky schema-updated toast must not be evicted by newer notifications"
+    );
+}

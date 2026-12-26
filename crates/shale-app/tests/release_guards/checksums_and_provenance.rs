@@ -147,8 +147,28 @@ fn msi_is_built_with_an_exact_hash_checked_wix_version() {
     );
     let digest = pin("sha512");
     assert!(digest.len() == 128 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    let util_digest = pin("utilExtSha512");
+    assert!(util_digest.len() == 128 && util_digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        windows.contains(r#"-ext "$utilExt""#),
+        "build-windows must pass the pinned WixToolset.Util.wixext.dll via -ext"
+    );
     let verify = installer.find("Get-FileHash").expect("hash check");
+    let util_start = installer.find("$utilPackage = ").expect("util package");
+    let verify_util = installer[util_start..]
+        .find("Get-FileHash -LiteralPath $utilPackage -Algorithm SHA512")
+        .map(|offset| util_start + offset)
+        .expect("util hash check");
+    let verify_util_digest = installer[verify_util..]
+        .find("$utilExtSha512")
+        .map(|offset| verify_util + offset)
+        .expect("util digest comparison");
+    let extract = installer.find("ExtractToDirectory").expect("extract util");
     let install = installer.find("dotnet tool install").expect("install");
+    assert!(
+        verify_util < verify_util_digest && verify_util_digest < extract,
+        "util extension must be verified before extraction"
+    );
     assert!(verify < install, "the package must be verified before use");
 }
 

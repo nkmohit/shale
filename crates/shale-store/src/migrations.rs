@@ -1080,13 +1080,20 @@ fn is_transient_busy(err: &rusqlite::Error) -> bool {
 /// thread. Never call directly on a Tokio multi-threaded async worker thread;
 /// run on a dedicated blocking thread or inside `tokio::task::spawn_blocking`.
 pub fn run(conn: &mut Connection) -> StoreResult<()> {
+    run_with_migrations(conn, MIGRATIONS)
+}
+
+pub(crate) fn run_with_migrations(
+    conn: &mut Connection,
+    migrations: &[Migration],
+) -> StoreResult<()> {
     const MAX_BUSY_RETRIES: usize = 100;
     const BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(15);
 
     crate::db::assert_not_tokio_async_worker("migrations::run");
     fts_text::register_sql_function(conn)?;
 
-    let latest = latest_version();
+    let latest = migrations.last().map_or(0, |m| m.version);
     let applied = {
         let mut attempt = 0;
         loop {
@@ -1129,7 +1136,7 @@ pub fn run(conn: &mut Connection) -> StoreResult<()> {
                     return Ok(());
                 }
                 let applied_at = chrono::Utc::now().timestamp_micros();
-                for migration in MIGRATIONS {
+                for migration in migrations {
                     if migration.version <= current {
                         continue;
                     }

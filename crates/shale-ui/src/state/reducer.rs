@@ -23,8 +23,8 @@ use super::chat::append_delta_text;
 use super::composer_menus::IndexedFileMatchKeys;
 use super::knowledge::{KnowledgeCitation, KnowledgeFolder, KnowledgeIndexProgress};
 use super::notifications::{
-    IMPORT_PROGRESS_TOAST_KEY, KNOWLEDGE_DISCLOSURE_TOAST_KEY, is_import_progress_title,
-    is_import_result_title,
+    IMPORT_PROGRESS_TOAST_KEY, KNOWLEDGE_DISCLOSURE_TOAST_KEY, SCHEMA_UPDATED_TOAST_KEY,
+    is_import_progress_title, is_import_result_title,
 };
 use super::presets::ChatSettings;
 use super::ratings::RatingNoteEditor;
@@ -1805,6 +1805,16 @@ impl ShaleUiState {
                     format!(
                         "Matching excerpts from the knowledge folders that are on in a chat are sent to {provider_name} with your messages. To stop this in every chat, turn off Local knowledge. The composer changes folders only for the open chat. Settings > Data sets the default for all chats."
                     ),
+                    None,
+                );
+            }
+            CoreEvent::SchemaChangedUnderneath { found, supported } => {
+                self.schema_updated_restart_required = Some((found, supported));
+                self.upsert_keyed_notification(
+                    SCHEMA_UPDATED_TOAST_KEY,
+                    NotificationLevel::Error,
+                    "Shale Updated",
+                    "Shale was updated, restart to continue.",
                     None,
                 );
             }

@@ -2,7 +2,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -996,9 +996,14 @@ fn set_checkpointing(conn: &Connection, enabled: bool) -> StoreResult<()> {
 /// connection. When all open connections are busy (for example during a slow
 /// FTS5 or vector scan), a concurrent read opens another slot without blocking,
 /// falling back to a round-robin blocking `lock` only if every slot is busy.
+struct ReadPoolSlot {
+    conn: Option<Connection>,
+    checked_data_version: Option<i64>,
+}
+
 struct ReadPool {
     path: PathBuf,
-    slots: Vec<Mutex<Option<Connection>>>,
+    slots: Vec<Mutex<ReadPoolSlot>>,
     open_count: AtomicUsize,
     next: AtomicUsize,
 }
@@ -1008,7 +1013,10 @@ impl ReadPool {
         let count = size.max(1);
         let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
-            slots.push(Mutex::new(None));
+            slots.push(Mutex::new(ReadPoolSlot {
+                conn: None,
+                checked_data_version: None,
+            }));
         }
         Self {
             path,
@@ -1034,6 +1042,16 @@ impl ReadPool {
     }
 
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> StoreResult<T>) -> StoreResult<T> {
+        self.with_slot_mut(|slot| {
+            let conn = slot.conn.as_ref().ok_or(StoreError::LockPoisoned)?;
+            f(conn)
+        })
+    }
+
+    fn with_slot_mut<T>(
+        &self,
+        f: impl FnOnce(&mut ReadPoolSlot) -> StoreResult<T>,
+    ) -> StoreResult<T> {
         // Pass 1: prefer an already-open uncontended connection so light read
         // workloads do not open unnecessary SQLite handles.
         // Pass 2: open a connection in an uncontended empty slot.
@@ -1044,8 +1062,9 @@ impl ReadPool {
                     Err(TryLockError::WouldBlock) => continue,
                     Err(TryLockError::Poisoned(poisoned)) => recover_connection(slot, poisoned)?,
                 };
-                if guard.is_some() || may_open {
-                    return f(self.connection_in(&mut guard)?);
+                if guard.conn.is_some() || may_open {
+                    self.ensure_connection_in(&mut guard)?;
+                    return f(&mut guard);
                 }
             }
         }
@@ -1053,16 +1072,18 @@ impl ReadPool {
         // Pass 3: all slots are busy; wait for one of them.
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         let mut guard = lock_connection(&self.slots[idx])?;
-        f(self.connection_in(&mut guard)?)
+        self.ensure_connection_in(&mut guard)?;
+        f(&mut guard)
     }
 
-    /// Returns the connection of a locked slot and opens it first if needed.
-    fn connection_in<'a>(&self, slot: &'a mut Option<Connection>) -> StoreResult<&'a Connection> {
-        if slot.is_none() {
-            *slot = Some(self.open_connection()?);
+    /// Opens the connection inside a locked slot if needed.
+    fn ensure_connection_in(&self, slot: &mut ReadPoolSlot) -> StoreResult<()> {
+        if slot.conn.is_none() {
+            slot.conn = Some(self.open_connection()?);
+            slot.checked_data_version = None;
             self.open_count.fetch_add(1, Ordering::Relaxed);
         }
-        slot.as_ref().ok_or(StoreError::LockPoisoned)
+        Ok(())
     }
 
     fn shrink_memory(&self) -> StoreResult<()> {
@@ -1223,9 +1244,9 @@ impl ConnectionSlot for Connection {
     }
 }
 
-impl ConnectionSlot for Option<Connection> {
+impl ConnectionSlot for ReadPoolSlot {
     fn connection(&self) -> Option<&Connection> {
-        self.as_ref()
+        self.conn.as_ref()
     }
 }
 
@@ -1309,6 +1330,15 @@ pub struct Store {
     pub(crate) knowledge_vectors: VectorMemory,
     /// State of the database in which sync last found nothing to send.
     synced_state: Mutex<Option<DatabaseState>>,
+    /// Last `PRAGMA data_version` verified on the writer connection against `schema_migrations`.
+    /// Only accessed while holding `conn`.
+    writer_data_version: AtomicI64,
+    /// Latched schema version when another process migrates the DB above `latest_version()` (`0` = healthy).
+    schema_changed_underneath: AtomicI64,
+}
+
+fn read_data_version(conn: &Connection) -> StoreResult<i64> {
+    Ok(conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
 }
 
 /// Changes with every write to the database: rows written through the primary
@@ -1320,11 +1350,15 @@ pub(crate) struct DatabaseState {
 }
 
 impl DatabaseState {
-    fn read(conn: &Connection) -> StoreResult<Self> {
-        Ok(Self {
+    fn from_data_version(conn: &Connection, data_version: i64) -> Self {
+        Self {
             own_changes: conn.total_changes(),
-            data_version: conn.query_row("PRAGMA data_version", [], |r| r.get(0))?,
-        })
+            data_version,
+        }
+    }
+
+    fn read(conn: &Connection) -> StoreResult<Self> {
+        Ok(Self::from_data_version(conn, read_data_version(conn)?))
     }
 }
 
@@ -1474,6 +1508,7 @@ impl Store {
     ) -> StoreResult<Self> {
         set_checkpointing(&conn, false)?;
         apply_connection_pragmas(&conn)?;
+        let initial_data_version = read_data_version(&conn)?;
         migrations::run(&mut conn)?;
         seed_defaults_on_conn(&mut conn)?;
         // On every earlier failure `conn`, which must not checkpoint, is the only
@@ -1492,6 +1527,8 @@ impl Store {
             load_tree_calls: AtomicU64::new(0),
             knowledge_vectors: VectorMemory::default(),
             synced_state: Mutex::new(None),
+            writer_data_version: AtomicI64::new(initial_data_version),
+            schema_changed_underneath: AtomicI64::new(0),
         };
         // Has to happen before anything new is written. A problem with it must
         // not keep the user from their chats: every sync run tries it again.
@@ -1533,22 +1570,22 @@ impl Store {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> StoreResult<T>,
     ) -> StoreResult<T> {
-        self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            // Nothing else can write between these two reads.
-            let before = DatabaseState::read(&tx)?;
-            let out = f(&tx)?;
-            let after = DatabaseState::read(&tx)?;
-            tx.commit()?;
-            let mut synced = self
-                .synced_state
-                .lock()
-                .map_err(|_| StoreError::LockPoisoned)?;
-            if *synced == Some(before) {
-                *synced = Some(after);
-            }
-            Ok(out)
-        })
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let data_version = self.ensure_schema_current(&tx)?;
+        // Nothing else can write between these two reads.
+        let before = DatabaseState::from_data_version(&tx, data_version);
+        let out = f(&tx)?;
+        let after = DatabaseState::read(&tx)?;
+        tx.commit()?;
+        let mut synced = self
+            .synced_state
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        if *synced == Some(before) {
+            *synced = Some(after);
+        }
+        Ok(out)
     }
 
     /// Tells this database file from a copy of it. A backup that is restored, or
@@ -1603,6 +1640,68 @@ impl Store {
         self.with_read_conn(migrations::current_version)
     }
 
+    /// Returns `(found, supported)` once this handle has detected that another
+    /// (newer) process migrated the database above [`migrations::latest_version`].
+    #[must_use]
+    pub fn schema_changed_underneath(&self) -> Option<(i64, i64)> {
+        let found = self.schema_changed_underneath.load(Ordering::Acquire);
+        (found > 0).then(|| (found, migrations::latest_version()))
+    }
+
+    /// Cheaply checks whether another process has migrated this database to a
+    /// newer schema version. Uses `PRAGMA data_version` to skip querying
+    /// `schema_migrations` when no other connection has committed since the
+    /// last check, and latches the error for subsequent writes.
+    pub fn check_schema_version(&self) -> StoreResult<()> {
+        if let Some((found, supported)) = self.schema_changed_underneath() {
+            return Err(StoreError::SchemaChangedUnderneath { found, supported });
+        }
+        if let Some(pool) = &self.read_pool {
+            pool.with_slot_mut(|slot| {
+                let conn = slot.conn.as_ref().ok_or(StoreError::LockPoisoned)?;
+                let data_version = read_data_version(conn)?;
+                if slot.checked_data_version == Some(data_version) {
+                    return Ok(());
+                }
+                let supported = migrations::latest_version();
+                let found = migrations::current_version(conn)?;
+                if found > supported {
+                    self.schema_changed_underneath
+                        .store(found, Ordering::Release);
+                    return Err(StoreError::SchemaChangedUnderneath { found, supported });
+                }
+                slot.checked_data_version = Some(data_version);
+                Ok(())
+            })
+        } else {
+            let guard = self.lock()?;
+            self.ensure_schema_current(&guard).map(|_| ())
+        }
+    }
+
+    /// Verifies that the database schema has not advanced past
+    /// [`migrations::latest_version`], returning the verified `PRAGMA data_version`.
+    /// Caller must hold `self.conn`.
+    fn ensure_schema_current(&self, conn: &Connection) -> StoreResult<i64> {
+        if let Some((found, supported)) = self.schema_changed_underneath() {
+            return Err(StoreError::SchemaChangedUnderneath { found, supported });
+        }
+        let data_version = read_data_version(conn)?;
+        if data_version == self.writer_data_version.load(Ordering::Relaxed) {
+            return Ok(data_version);
+        }
+        let supported = migrations::latest_version();
+        let found = migrations::current_version(conn)?;
+        if found > supported {
+            self.schema_changed_underneath
+                .store(found, Ordering::Release);
+            return Err(StoreError::SchemaChangedUnderneath { found, supported });
+        }
+        self.writer_data_version
+            .store(data_version, Ordering::Relaxed);
+        Ok(data_version)
+    }
+
     /// Asks SQLite to release clean cached pages across the primary writer
     /// connection and every currently idle read-pool connection via
     /// `PRAGMA shrink_memory`. Busy connections are skipped without blocking.
@@ -1627,7 +1726,7 @@ impl Store {
     }
 
     /// Slots of the read pool, some of which may not hold a connection yet.
-    fn read_slots(&self) -> impl Iterator<Item = &Mutex<Option<Connection>>> {
+    fn read_slots(&self) -> impl Iterator<Item = &Mutex<ReadPoolSlot>> {
         self.read_pool.iter().flat_map(|pool| &pool.slots)
     }
 
@@ -1642,6 +1741,7 @@ impl Store {
         f: impl FnOnce(&mut Connection) -> StoreResult<T>,
     ) -> StoreResult<T> {
         let mut guard = self.lock()?;
+        self.ensure_schema_current(&guard)?;
         f(&mut guard)
     }
 
@@ -1685,12 +1785,12 @@ impl Store {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> StoreResult<T>,
     ) -> StoreResult<T> {
-        self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let out = f(&tx)?;
-            tx.commit()?;
-            Ok(out)
-        })
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.ensure_schema_current(&tx)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
     }
 }
 
@@ -2612,5 +2712,112 @@ mod tests {
             crate::migrations::latest_version()
         );
         assert_eq!(reopened.open_read_pool_connections(), 1);
+    }
+
+    #[test]
+    fn writes_fail_with_schema_changed_underneath_after_synthetic_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("schema_underneath.db");
+        let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        let conv = Conversation::new("Before upgrade");
+        store.create_conversation(&conv).unwrap();
+
+        let supported = crate::migrations::latest_version();
+        let found = supported + 1;
+        let mut synthetic = Vec::with_capacity(crate::migrations::MIGRATIONS.len() + 1);
+        for m in crate::migrations::MIGRATIONS {
+            synthetic.push(crate::migrations::Migration {
+                version: m.version,
+                name: m.name,
+                sql: m.sql,
+            });
+        }
+        synthetic.push(crate::migrations::Migration {
+            version: found,
+            name: "synthetic_future_650",
+            sql: "CREATE TABLE synthetic_future_650 (id INTEGER PRIMARY KEY);",
+        });
+
+        let mut conn_b = rusqlite::Connection::open(&db_path).unwrap();
+        crate::migrations::run_with_migrations(&mut conn_b, &synthetic).unwrap();
+        drop(conn_b);
+
+        let err = store
+            .insert_message(&Message::user(conv.id, None, "Must be refused"))
+            .expect_err("write after newer migration must fail");
+        assert!(
+            matches!(
+                err,
+                StoreError::SchemaChangedUnderneath {
+                    found: f,
+                    supported: s,
+                } if f == found && s == supported
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(!crate::integrity::is_corrupt_store_error(&err));
+        assert_eq!(store.schema_changed_underneath(), Some((found, supported)));
+        assert!(store.load_tree(conv.id).unwrap().is_empty());
+
+        // Subsequent writes via `with_conn` and focus checks remain latched.
+        let setting_err = store
+            .set_setting("after_upgrade", "1")
+            .expect_err("with_conn write must also fail once latched");
+        assert!(matches!(
+            setting_err,
+            StoreError::SchemaChangedUnderneath { .. }
+        ));
+        let check_err = store
+            .check_schema_version()
+            .expect_err("check_schema_version must remain latched");
+        assert!(matches!(
+            check_err,
+            StoreError::SchemaChangedUnderneath { .. }
+        ));
+    }
+
+    #[test]
+    fn check_schema_version_ignores_non_migration_writes_and_catches_upgrades() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("schema_check.db");
+        let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        store.check_schema_version().unwrap();
+
+        let conn_b = rusqlite::Connection::open(&db_path).unwrap();
+        conn_b
+            .execute(
+                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('peer_write', '1')",
+                [],
+            )
+            .unwrap();
+        store.check_schema_version().unwrap();
+        store.set_setting("still_allowed", "yes").unwrap();
+        assert_eq!(
+            store.get_setting("still_allowed").unwrap().as_deref(),
+            Some("yes")
+        );
+
+        let supported = crate::migrations::latest_version();
+        let found = supported + 1;
+        conn_b
+            .execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, 'future', 0)",
+                [found],
+            )
+            .unwrap();
+        let err = store
+            .check_schema_version()
+            .expect_err("check_schema_version must detect newer schema");
+        assert!(matches!(
+            err,
+            StoreError::SchemaChangedUnderneath {
+                found: f,
+                supported: s,
+            } if f == found && s == supported
+        ));
+        assert!(matches!(
+            store.set_setting("blocked", "no"),
+            Err(StoreError::SchemaChangedUnderneath { .. })
+        ));
     }
 }

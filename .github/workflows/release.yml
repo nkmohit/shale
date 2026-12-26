@@ -599,11 +599,15 @@ jobs:
           $ErrorActionPreference = "Stop"
           $version = $env:VERSION
           $msiVersion = $env:MSI_VERSION
-          $wix = & packaging/scripts/install-pinned-wix.ps1 -Destination (Join-Path $env:RUNNER_TEMP "wix-pinned")
+          $wixDir = Join-Path $env:RUNNER_TEMP "wix-pinned"
+          $wix = & packaging/scripts/install-pinned-wix.ps1 -Destination $wixDir
+          $utilExt = Join-Path $wixDir "util-ext/wixext5/WixToolset.Util.wixext.dll"
+          if (-not (Test-Path -LiteralPath $utilExt)) { throw "WixToolset.Util.wixext.dll missing at $utilExt" }
           $wixVersion = ([string](& $wix --version)).Trim()
           "version=$wixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           & $wix build packaging/windows/shale.wxs `
             -arch "$env:WIX_ARCH" `
+            -ext "$utilExt" `
             -d Version="$msiVersion" `
             -d BinaryPath="target/$env:RUST_TARGET/release/shale.exe" `
             -d LicensePath="LICENSE" `

@@ -27,6 +27,9 @@ const STARTUP_NOTICE_KEY_PREFIX: &str = "startup-notice:";
 /// Correlation key of the sticky notice that knowledge excerpts leave this device.
 pub(super) const KNOWLEDGE_DISCLOSURE_TOAST_KEY: &str = "knowledge-disclosure";
 
+/// Correlation key of the sticky error shown when another build migrated the database schema.
+pub(super) const SCHEMA_UPDATED_TOAST_KEY: &str = "schema-updated-restart-required";
+
 /// Returns the default auto-dismiss duration in milliseconds for a notification level.
 #[must_use]
 pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
@@ -208,7 +211,10 @@ impl ShaleUiState {
         while self.notifications.len() >= 3
             && let Some(oldest) = self.notifications.iter().position(|toast| {
                 !toast.is_startup_notice()
-                    && toast.key.as_deref() != Some(KNOWLEDGE_DISCLOSURE_TOAST_KEY)
+                    && !matches!(
+                        toast.key.as_deref(),
+                        Some(KNOWLEDGE_DISCLOSURE_TOAST_KEY | SCHEMA_UPDATED_TOAST_KEY)
+                    )
             })
         {
             self.notifications.remove(oldest);

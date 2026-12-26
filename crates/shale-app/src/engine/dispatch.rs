@@ -1147,6 +1147,34 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_check_for_updates(&s).await;
             });
         }
+        AppCommand::CheckDatabaseSchema => {
+            if let Some((found, supported)) = state.store.schema_changed_underneath() {
+                state.handle_schema_changed_underneath(found, supported);
+                return;
+            }
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                if s.shutdown.is_cancelled() {
+                    return;
+                }
+                let store = Arc::clone(&s.store);
+                match tokio::task::spawn_blocking(move || store.check_schema_version()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(shale_store::StoreError::SchemaChangedUnderneath {
+                        found,
+                        supported,
+                    })) => {
+                        s.handle_schema_changed_underneath(found, supported);
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "failed to check database schema version");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "database schema check task panicked");
+                    }
+                }
+            });
+        }
         AppCommand::SaveWebSearchKey { backend, api_key } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Secrets, async move {

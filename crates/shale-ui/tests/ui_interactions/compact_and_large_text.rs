@@ -694,6 +694,36 @@ fn issue_350_standalone_quick_ask_680x420_long_response_keeps_footer_in_viewport
 }
 
 #[gpui_kit::test]
+fn issue_650_standalone_quick_ask_schema_banner_keeps_footer_in_viewport(cx: &mut TestAppContext) {
+    for scale in [1.0_f32, 1.4_f32] {
+        let mut state = long_response_quick_ask_state(scale);
+        state.schema_updated_restart_required = Some((26, 25));
+        let (handle, _view, _commands) = mount_standalone_quick_ask(cx, 680.0, 420.0, state);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let banner = Rect::from_bounds(window.find("schema-updated-banner").bounds());
+            let card = Rect::from_bounds(window.find("shale-quick-ask-card").bounds());
+            assert!(
+                banner.top >= 0.0 && banner.bottom <= card.top + 0.5,
+                "banner ({banner:?}) must sit above card ({card:?}) at {}%",
+                (scale * 100.0) as u32
+            );
+            assert!(
+                card.bottom <= 420.0,
+                "card ({card:?}) must stay inside 680x420 at {}%",
+                (scale * 100.0) as u32
+            );
+            let surface = format!("issue-650-qa-banner-680x420-{}%", (scale * 100.0) as u32);
+            let violations = audit_quick_ask_footer(window, &surface, 680.0, 420.0);
+            assert_no_violations(&violations);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn issue_352_compact_900x600_composer_toolbar_keeps_mcp_and_rag_unclipped(cx: &mut TestAppContext) {
     let mut violations = Vec::new();
     for scale in [1.0_f32, 1.4_f32] {

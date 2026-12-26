@@ -779,6 +779,9 @@ async fn reindex_unspaced_text(state: &Arc<EngineState>) {
 }
 
 pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
+    if let Some((found, supported)) = state.store.schema_changed_underneath() {
+        state.emit(CoreEvent::SchemaChangedUnderneath { found, supported });
+    }
     // On the Preferences lane, so that a change made in the new window meanwhile cannot be
     // followed by an event that still shows the older settings.
     let preference_state = Arc::clone(state);

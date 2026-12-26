@@ -573,6 +573,9 @@ pub struct ShaleUiState {
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
+    /// Set to `(found, supported)` when a newer Shale build migrated the database
+    /// schema underneath this running instance.
+    pub schema_updated_restart_required: Option<(i64, i64)>,
     /// First messages whose conversation is being created, matched by `request_id`. The engine
     /// has them already. They are kept to give the text back if the create fails.
     pub pending_sends: Vec<PendingSend>,
@@ -861,6 +864,7 @@ impl Default for ShaleUiState {
             standalone_quick_ask: false,
             local_ollama_detected: false,
             secret_store_volatile: false,
+            schema_updated_restart_required: None,
             pending_sends: Vec::new(),
             failed_sends: Vec::new(),
             next_toast_id: 1,
