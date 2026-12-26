@@ -476,12 +476,21 @@ impl ShaleRootView {
 
         // 2. Context Budget & Session Usage
         let next_budget = self.composer_turn.estimate.budget;
+        let next_context_known = self.composer_turn.estimate.context_window_known;
         let next_ctx_pct = next_budget.utilization_pct;
-        let next_bar_ratio = (next_ctx_pct / 100.0).clamp(0.0, 1.0) as f32;
-        let next_bar_color = match next_budget.status {
-            shale_core::BudgetStatus::Healthy => p.primary,
-            shale_core::BudgetStatus::Warning => p.warning,
-            shale_core::BudgetStatus::Critical => p.danger,
+        let next_bar_ratio = if next_context_known {
+            (next_ctx_pct / 100.0).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let next_bar_color = if !next_context_known {
+            p.muted_foreground
+        } else {
+            match next_budget.status {
+                shale_core::BudgetStatus::Healthy => p.primary,
+                shale_core::BudgetStatus::Warning => p.warning,
+                shale_core::BudgetStatus::Critical => p.danger,
+            }
         };
         let has_branch_messages = self
             .state
@@ -511,22 +520,33 @@ impl ShaleRootView {
             .border_color(p.border_subtle)
             .child(section_header(
                 "NEXT-TURN CONTEXT",
-                Some(format!(
-                    "{next_ctx_pct:.0}% of {}k",
-                    (next_budget.limit_tokens / 1000).max(1)
-                )),
+                Some(if next_context_known {
+                    format!(
+                        "{next_ctx_pct:.0}% of {}k",
+                        (next_budget.limit_tokens / 1000).max(1)
+                    )
+                } else {
+                    "Unknown window".to_owned()
+                }),
             ))
             .child(
                 v_flex()
                     .id("inspector-context-budget")
                     .test_support()
-                    .a11y_static_text(format!(
-                        "Next-turn context fill {:.0}% ({} / {} tokens, {})",
-                        next_ctx_pct,
-                        format_number(next_budget.used_tokens as u64),
-                        format_number(next_budget.limit_tokens as u64),
-                        ShaleUiState::budget_status_label(next_budget.status),
-                    ))
+                    .a11y_static_text(if next_context_known {
+                        format!(
+                            "Next-turn context fill {:.0}% ({} / {} tokens, {})",
+                            next_ctx_pct,
+                            format_number(next_budget.used_tokens as u64),
+                            format_number(next_budget.limit_tokens as u64),
+                            ShaleUiState::budget_status_label(next_budget.status),
+                        )
+                    } else {
+                        format!(
+                            "Next-turn context {} tokens (context window unknown)",
+                            format_number(next_budget.used_tokens as u64),
+                        )
+                    })
                     .gap(px(4.))
                     .child(
                         h_flex()
@@ -546,11 +566,18 @@ impl ShaleRootView {
                                         },
                                     )
                                     .whitespace_nowrap()
-                                    .child(format!(
-                                        "{} / {} tok",
-                                        format_number(next_budget.used_tokens as u64),
-                                        format_number(next_budget.limit_tokens as u64),
-                                    )),
+                                    .child(if next_context_known {
+                                        format!(
+                                            "{} / {} tok",
+                                            format_number(next_budget.used_tokens as u64),
+                                            format_number(next_budget.limit_tokens as u64),
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} / ? tok",
+                                            format_number(next_budget.used_tokens as u64),
+                                        )
+                                    }),
                             )
                             .when(has_branch_messages, |this| {
                                 let compacting = self.state.compaction_in_progress;

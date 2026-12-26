@@ -11,7 +11,8 @@ use gpui_kit::{
     Styled as _, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, AutoTitleMode, MAX_MAX_TOOL_ROUNDS, MIN_MAX_TOOL_ROUNDS, NotificationDuration,
+    AppCommand, AutoContextMode, AutoTitleMode, MAX_AUTO_COMPACT_THRESHOLD_PCT,
+    MAX_MAX_TOOL_ROUNDS, MIN_AUTO_COMPACT_THRESHOLD_PCT, MIN_MAX_TOOL_ROUNDS, NotificationDuration,
     UpdateCheckStatus,
 };
 
@@ -703,6 +704,170 @@ impl ShaleRootView {
                                             ),
                                     )
                             }),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .flex_wrap()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child(l.t("general-auto-context")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(l.t("general-auto-context-desc")),
+                                    ),
+                            )
+                            .child({
+                                let mode = self.state.auto_context_mode;
+                                let mode_btn =
+                                    |target: AutoContextMode,
+                                     id: &'static str,
+                                     label_key: &'static str,
+                                     cx: &mut Context<Self>| {
+                                        let active = mode == target;
+                                        let btn = Button::new(id).xsmall().label(l.t(label_key));
+                                        let btn = if active {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        }
+                                        .role(AccessRole::RadioButton)
+                                        .toggled(active);
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.auto_context_mode = target;
+                                            if target != AutoContextMode::Off {
+                                                this.state.clear_over_context_confirm();
+                                            }
+                                            this.persist_preferences();
+                                            cx.notify();
+                                        }))
+                                    };
+                                h_flex()
+                                    .id("general-auto-context-mode")
+                                    .role(AccessRole::RadioGroup)
+                                    .aria_label(l.t("general-auto-context"))
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .flex_wrap()
+                                    .flex_shrink_0()
+                                    .child(mode_btn(
+                                        AutoContextMode::Off,
+                                        "general-auto-context-off",
+                                        "general-auto-context-off",
+                                        cx,
+                                    ))
+                                    .child(mode_btn(
+                                        AutoContextMode::AutoCompact,
+                                        "general-auto-context-compact",
+                                        "general-auto-context-compact",
+                                        cx,
+                                    ))
+                                    .child(mode_btn(
+                                        AutoContextMode::DropOldest,
+                                        "general-auto-context-drop",
+                                        "general-auto-context-drop",
+                                        cx,
+                                    ))
+                            }),
+                    )
+                    .when(
+                        self.state.auto_context_mode == AutoContextMode::AutoCompact,
+                        |this| {
+                            let current = self.state.auto_compact_threshold_pct.clamp(
+                                MIN_AUTO_COMPACT_THRESHOLD_PCT,
+                                MAX_AUTO_COMPACT_THRESHOLD_PCT,
+                            );
+                            let pct_btn = |pct: u8, id: &'static str, cx: &mut Context<Self>| {
+                                let active = current == pct;
+                                let btn = Button::new(id).xsmall().label(format!("{pct}%"));
+                                let btn = if active { btn.primary() } else { btn.outline() }
+                                    .role(AccessRole::RadioButton)
+                                    .toggled(active);
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.auto_compact_threshold_pct = pct.clamp(
+                                        MIN_AUTO_COMPACT_THRESHOLD_PCT,
+                                        MAX_AUTO_COMPACT_THRESHOLD_PCT,
+                                    );
+                                    this.persist_preferences();
+                                    cx.notify();
+                                }))
+                            };
+                            this.child(
+                                h_flex()
+                                    .p(px(14.))
+                                    .border_t_1()
+                                    .border_color(p.border_subtle)
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .flex_wrap()
+                                    .child(
+                                        v_flex()
+                                            .gap(px(2.))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.foreground)
+                                                    .child(l.t("general-auto-compact-threshold")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(p.muted_foreground)
+                                                    .child(l.t(
+                                                        "general-auto-compact-threshold-desc",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("general-auto-compact-threshold")
+                                            .role(AccessRole::RadioGroup)
+                                            .aria_label(l.t("general-auto-compact-threshold"))
+                                            .gap(px(4.))
+                                            .items_center()
+                                            .flex_wrap()
+                                            .flex_shrink_0()
+                                            .child(pct_btn(
+                                                75,
+                                                "general-auto-compact-threshold-75",
+                                                cx,
+                                            ))
+                                            .child(pct_btn(
+                                                85,
+                                                "general-auto-compact-threshold-85",
+                                                cx,
+                                            ))
+                                            .child(pct_btn(
+                                                90,
+                                                "general-auto-compact-threshold-90",
+                                                cx,
+                                            ))
+                                            .child(pct_btn(
+                                                95,
+                                                "general-auto-compact-threshold-95",
+                                                cx,
+                                            )),
+                                    ),
+                            )
+                        },
                     )
                     .child(
                         h_flex()

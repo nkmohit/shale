@@ -7,14 +7,15 @@ use chrono::{DateTime, Utc};
 use shale_core::{
     AttachmentKind, COMPACTION_PROMPT_HEADER, CompactionConfig, ConversationId, CoreEvent,
     ImageTokenRule, MESSAGE_OVERHEAD_TOKENS, Message, MessageId, MessageStatus, ModelParams,
-    NoticeScope, NotificationLevel, OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId, ProviderKind, Role,
-    TextOrigin, UsageSource, clean_imported_messages, clean_json_strings, clean_outside_text,
-    decode_inline_attachment_text, estimate_message_tokens_for, estimate_tokens,
-    format_compaction_message_body, format_tool_call_label, max_input_tokens,
-    origins_that_suspend_grants, plan_branch_compaction_for_budget, reserved_output_tokens,
-    sanitize_attachment_label, truncate_graphemes,
+    NoticeScope, NotificationLevel, OUTSIDE_TEXT_SUMMARY_NOTE, ProviderConfig, ProviderId,
+    ProviderKind, Role, TextOrigin, UsageSource, clean_imported_messages, clean_json_strings,
+    clean_outside_text, decode_inline_attachment_text, estimate_message_tokens_for,
+    estimate_tokens, format_compaction_message_body, format_tool_call_label, max_input_tokens,
+    origins_that_suspend_grants, plan_branch_compaction, plan_branch_compaction_for_budget,
+    reserved_output_tokens, sanitize_attachment_label, truncate_graphemes,
 };
 use shale_mcp::apply_tool_output_budget;
+use shale_providers::LlmProvider;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -623,6 +624,9 @@ struct InFlightCompaction {
 pub(super) struct CompactionRegistry {
     next_run_id: u64,
     runs: HashMap<ConversationId, InFlightCompaction>,
+    /// Summary root written for a compaction that had parked turns waiting behind it, consumed
+    /// once by the next turn so `AutoCompact` does not compact twice on the same send.
+    recent_parked_summaries: HashMap<ConversationId, MessageId>,
 }
 
 /// Why a compaction ended without a summary, and the toast to show for it, if any.
@@ -788,6 +792,7 @@ impl EngineState {
     /// afterwards would create the conversation again.
     pub(super) fn discard_compaction(&self, conversation_id: ConversationId) {
         let mut registry = self.lock_compactions();
+        registry.recent_parked_summaries.remove(&conversation_id);
         let Some(run) = registry.runs.get_mut(&conversation_id) else {
             return;
         };
@@ -818,6 +823,38 @@ impl EngineState {
             }
             _ => false,
         }
+    }
+
+    /// Records the summary root when turns are parked behind this compaction so the next turn
+    /// skips a second pre-request auto-compaction on the same send.
+    fn mark_compacted_for_parked_turns(
+        &self,
+        conversation_id: ConversationId,
+        run_id: u64,
+        summary_message_id: MessageId,
+    ) {
+        let mut registry = self.lock_compactions();
+        if let Some(run) = registry.runs.get(&conversation_id)
+            && run.run_id == run_id
+            && !run.parked.is_empty()
+        {
+            registry
+                .recent_parked_summaries
+                .insert(conversation_id, summary_message_id);
+        }
+    }
+
+    /// Consumes a recorded parked-turn compaction summary marker, returning `true` when it
+    /// matches the branch root of the turn that just started.
+    pub(super) fn consume_recent_parked_summary(
+        &self,
+        conversation_id: ConversationId,
+        root_message_id: Option<MessageId>,
+    ) -> bool {
+        self.lock_compactions()
+            .recent_parked_summaries
+            .remove(&conversation_id)
+            .is_some_and(|summary_id| root_message_id == Some(summary_id))
     }
 
     /// Ends the run and queues its parked turns. Returns `false` if it had already ended.
@@ -1162,6 +1199,7 @@ async fn run_branch_compaction(
         &run.cancel,
         SummarizeTarget {
             provider_id,
+            client: None,
             provider: req.provider,
             model_id: req.model_id,
             params: summary_params,
@@ -1216,6 +1254,7 @@ async fn run_branch_compaction(
 
 struct SummarizeTarget {
     provider_id: Option<ProviderId>,
+    client: Option<(ProviderConfig, Arc<dyn LlmProvider>)>,
     provider: ProviderKind,
     model_id: String,
     params: ModelParams,
@@ -1322,7 +1361,7 @@ async fn run_summary_pass(
             CompletionRequest {
                 source: UsageSource::Compaction,
                 provider_id: target.provider_id,
-                client: None,
+                client: target.client.clone(),
                 provider: target.provider,
                 model_id: target.model_id.clone(),
                 prompt: prompt.clone(),
@@ -1514,6 +1553,9 @@ async fn persist_summary(
     });
     // End the run before announcing it, so that another compaction requested in response to the
     // event is accepted. Parked turns are queued behind this step and start after it.
+    if activated {
+        state.mark_compacted_for_parked_turns(conversation_id, run_id, summary_message_id);
+    }
     state.release_compaction(conversation_id, run_id);
     state.emit(CoreEvent::BranchCompacted {
         conversation_id,
@@ -1560,6 +1602,196 @@ async fn persist_summary(
     };
     state.notify(level, title, message);
     Ok(())
+}
+
+pub(super) struct InTurnCompactionParams<'a> {
+    pub(super) conversation_id: ConversationId,
+    pub(super) history: &'a [Message],
+    pub(super) resolved_cfg: &'a ProviderConfig,
+    pub(super) client: &'a Arc<dyn LlmProvider>,
+    pub(super) provider_kind: ProviderKind,
+    pub(super) model_id: &'a str,
+    pub(super) params: &'a ModelParams,
+    pub(super) target_limit_tokens: usize,
+    pub(super) image_rule: ImageTokenRule,
+    pub(super) tool_output_budget: ToolOutputBudget,
+    pub(super) cancel: &'a CancellationToken,
+}
+
+pub(super) struct InTurnCompactionResult {
+    pub(super) history: Vec<Message>,
+    pub(super) compacted_count: usize,
+    pub(super) tokens_before: usize,
+    pub(super) tokens_after: usize,
+    pub(super) used_offline_fallback: bool,
+}
+
+/// Plans and executes a non-destructive in-memory compaction of earlier turns for an active
+/// send or bounded `context_length_exceeded` retry.
+///
+/// Always preserves the active tail verbatim (the user's current turn, or the latest assistant
+/// message plus its trailing `Role::Tool` rows), keeps trailing `Role::Tool` rows grouped with
+/// any summarized assistant message, reuses [`summarize_branch`] for chunked map-reduce
+/// compaction and truncation rejection, respects `cancel`, records billed summarization usage,
+/// and returns `None` when nothing can be compacted or compaction would not reduce estimated
+/// token count.
+pub(super) async fn compact_history_in_turn(
+    state: &Arc<EngineState>,
+    req: InTurnCompactionParams<'_>,
+) -> Option<InTurnCompactionResult> {
+    if req.history.len() < 2 || req.cancel.is_cancelled() {
+        return None;
+    }
+
+    let mut tail_start = req.history.len() - 1;
+    if req.history[tail_start].role == Role::Tool {
+        while tail_start > 0 && req.history[tail_start - 1].role == Role::Tool {
+            tail_start -= 1;
+        }
+        if tail_start > 0 && req.history[tail_start - 1].role == Role::Assistant {
+            tail_start -= 1;
+        }
+    }
+    if tail_start == 0 {
+        return None;
+    }
+    let (earlier, tail) = req.history.split_at(tail_start);
+    let earlier_refs: Vec<&Message> = earlier.iter().collect();
+    let config = CompactionConfig::default();
+    let mut plan =
+        plan_branch_compaction_for_budget(&earlier_refs, &[], req.target_limit_tokens, &config);
+    if !plan.should_compact() && !earlier_refs.is_empty() {
+        let aggressive = CompactionConfig {
+            keep_recent_turns: 0,
+            min_compact_messages: 1,
+            ..config
+        };
+        plan = plan_branch_compaction(&earlier_refs, &[], &aggressive);
+    }
+    if !plan.should_compact() {
+        return None;
+    }
+
+    let summarize_ids = expand_summarize_ids_for_tool_rows(earlier, &plan.messages_to_summarize);
+    let mut to_summarize: Vec<Message> = Vec::with_capacity(summarize_ids.len());
+    let mut preserved_system: Vec<Message> = Vec::new();
+    let mut preserved_other: Vec<Message> = Vec::new();
+    for msg in earlier {
+        if summarize_ids.contains(&msg.id) {
+            to_summarize.push(msg.clone());
+        } else if msg.role == Role::System {
+            preserved_system.push(msg.clone());
+        } else {
+            preserved_other.push(msg.clone());
+        }
+    }
+    if to_summarize.is_empty() {
+        return None;
+    }
+
+    let compacted_count = to_summarize.len();
+    let tokens_before = path_tokens(req.history, req.image_rule);
+    clean_imported_messages(&mut to_summarize);
+    let entries = compaction_entries(&to_summarize, req.tool_output_budget);
+
+    let context_window =
+        state.cached_context_window(Some(req.resolved_cfg.id), req.provider_kind, req.model_id);
+    let model_info = state.cached_model_info(req.resolved_cfg.id, req.provider_kind, req.model_id);
+    let is_reasoning_model = model_info
+        .as_ref()
+        .is_some_and(|model| model.supports_reasoning);
+    let model_max_output = model_info.map_or(0, |model| model.max_output_tokens);
+    let max_output_tokens = req
+        .params
+        .max_tokens
+        .unwrap_or(DEFAULT_COMPACTION_MAX_TOKENS)
+        .min(DEFAULT_COMPACTION_MAX_TOKENS);
+    let input_budget = compaction_input_budget_tokens(
+        context_window,
+        max_input_tokens(req.model_id),
+        req.provider_kind,
+        req.model_id,
+        max_output_tokens,
+        model_max_output,
+        is_reasoning_model,
+    );
+    let summary_params = ModelParams {
+        temperature: Some(0.2),
+        max_tokens: Some(max_output_tokens),
+        local_only: req.params.local_only,
+        ..ModelParams::default()
+    };
+
+    let result = summarize_branch(
+        state,
+        req.cancel,
+        SummarizeTarget {
+            provider_id: Some(req.resolved_cfg.id),
+            client: Some((req.resolved_cfg.clone(), Arc::clone(req.client))),
+            provider: req.provider_kind,
+            model_id: req.model_id.to_owned(),
+            params: summary_params,
+        },
+        entries,
+        input_budget,
+    )
+    .await;
+    if req.cancel.is_cancelled() {
+        return None;
+    }
+
+    let (text, used_offline_fallback) = match result {
+        Ok(summary) => (summary, false),
+        Err(_) => (build_offline_compaction_summary(&to_summarize), true),
+    };
+    let text = clean_outside_text(&text);
+    let outside_origins = origins_that_suspend_grants(&to_summarize);
+    let text = if outside_origins.is_empty() {
+        text
+    } else {
+        format!("{text}\n\n{OUTSIDE_TEXT_SUMMARY_NOTE}")
+    };
+
+    let mut summary_msg = Message::system(req.conversation_id, None, text);
+    summary_msg.outside_origins = Some(outside_origins);
+
+    let mut rebuilt =
+        Vec::with_capacity(preserved_system.len() + 1 + preserved_other.len() + tail.len());
+    rebuilt.extend(preserved_system);
+    rebuilt.push(summary_msg);
+    rebuilt.extend(preserved_other);
+    rebuilt.extend_from_slice(tail);
+
+    let tokens_after = path_tokens(&rebuilt, req.image_rule);
+    if tokens_after >= tokens_before {
+        return None;
+    }
+
+    Some(InTurnCompactionResult {
+        history: rebuilt,
+        compacted_count,
+        tokens_before,
+        tokens_after,
+        used_offline_fallback,
+    })
+}
+
+/// Extends a compaction prefix selection so trailing `Role::Tool` rows are always summarized
+/// together with their preceding `Role::Assistant` message instead of being orphaned.
+fn expand_summarize_ids_for_tool_rows(
+    earlier: &[Message],
+    planned_ids: &[MessageId],
+) -> HashSet<MessageId> {
+    let mut summarize_ids: HashSet<MessageId> = planned_ids.iter().copied().collect();
+    let mut summarizing_assistant = false;
+    for msg in earlier {
+        if msg.role == Role::Tool && summarizing_assistant {
+            summarize_ids.insert(msg.id);
+        } else if msg.role != Role::System {
+            summarizing_assistant = msg.role == Role::Assistant && summarize_ids.contains(&msg.id);
+        }
+    }
+    summarize_ids
 }
 
 #[cfg(test)]
@@ -2152,5 +2384,50 @@ mod tests {
             summary.contains("db::fail(\"{}\") [error]: (empty output)"),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn expand_summarize_ids_keeps_trailing_tool_rows_with_assistant() {
+        let conv = ConversationId::new();
+        let u1 = Message::user(conv, None, "run tool");
+        let a1 = Message::assistant(
+            conv,
+            Some(u1.id),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "calling",
+            MessageStatus::Complete,
+        );
+        let t1 = Message::tool(conv, Some(a1.id), "tool output 1");
+        let t2 = Message::tool(conv, Some(t1.id), "tool output 2");
+        let u2 = Message::user(conv, Some(t2.id), "next turn");
+        let a2 = Message::assistant(
+            conv,
+            Some(u2.id),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "reply",
+            MessageStatus::Complete,
+        );
+        let t3 = Message::tool(conv, Some(a2.id), "preserved tool output");
+        let earlier = vec![
+            u1.clone(),
+            a1.clone(),
+            t1.clone(),
+            t2.clone(),
+            u2.clone(),
+            a2.clone(),
+            t3.clone(),
+        ];
+        // Cut right between `a1` and `t1`: both `t1` and `t2` must be pulled into the summary set,
+        // while `a2` and `t3` stay preserved together.
+        let ids = expand_summarize_ids_for_tool_rows(&earlier, &[u1.id, a1.id]);
+        assert!(ids.contains(&u1.id));
+        assert!(ids.contains(&a1.id));
+        assert!(ids.contains(&t1.id));
+        assert!(ids.contains(&t2.id));
+        assert!(!ids.contains(&u2.id));
+        assert!(!ids.contains(&a2.id));
+        assert!(!ids.contains(&t3.id));
     }
 }

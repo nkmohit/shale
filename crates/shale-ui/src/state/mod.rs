@@ -551,8 +551,14 @@ pub struct ShaleUiState {
     pub response_header_timeout_secs: u32,
     /// Maximum number of consecutive tool-calling rounds per turn (`1..=100`).
     pub max_tool_rounds: u32,
+    /// Automatic context-window handling when a branch exceeds the model's limit.
+    pub auto_context_mode: shale_core::AutoContextMode,
+    /// Utilization percentage (`50..=100`) at which auto-compaction triggers.
+    pub auto_compact_threshold_pct: u8,
     /// Latest `(round, max_rounds)` reported for active tool-calling replies.
     pub tool_round_progress: HashMap<(ConversationId, MessageId), (u32, u32)>,
+    /// Number of earlier messages omitted from the outgoing request for a reply.
+    pub context_trimmed_counts: HashMap<(ConversationId, MessageId), usize>,
     /// Context size and residency choices for each Ollama provider card.
     pub ollama: BTreeMap<ProviderId, OllamaSettings>,
     pub confirm_over_budget_send: bool,
@@ -560,6 +566,10 @@ pub struct ShaleUiState {
     pub provider_prices: Vec<ProviderPrice>,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
+    /// A send was held because the prompt exceeds the active model's known context window.
+    pub pending_over_context_confirm: bool,
+    /// Preserves a prior over-budget confirmation across an over-context confirmation prompt.
+    pub pending_over_context_bypass_budget: bool,
     /// Price of the picture that the held draft asks for, or 0.
     pub(crate) held_draft_cost_usd: f64,
     /// A send was held because the active model is known not to accept the staged images.
@@ -875,12 +885,17 @@ impl Default for ShaleUiState {
             budget_warning_pct: 80.0,
             response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             max_tool_rounds: shale_core::DEFAULT_MAX_TOOL_ROUNDS,
+            auto_context_mode: shale_core::AutoContextMode::Off,
+            auto_compact_threshold_pct: shale_core::DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             tool_round_progress: HashMap::new(),
+            context_trimmed_counts: HashMap::new(),
             ollama: BTreeMap::new(),
             confirm_over_budget_send: false,
             provider_prices: Vec::new(),
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
+            pending_over_context_confirm: false,
+            pending_over_context_bypass_budget: false,
             held_draft_cost_usd: 0.0,
             pending_text_only_images_confirm: false,
             pending_arena_over_budget_confirm: false,

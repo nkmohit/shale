@@ -13,6 +13,13 @@ use crate::theme::platform_shortcut;
 
 use super::{ShaleRootView, SlashSubmission};
 
+#[derive(Default, Clone, Copy)]
+struct SendOverrides {
+    bypass_budget: bool,
+    bypass_context: bool,
+    compact_first: bool,
+}
+
 impl ShaleRootView {
     pub(crate) fn cancel_edit_and_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.state.end_message_edit() {
@@ -55,7 +62,7 @@ impl ShaleRootView {
     }
 
     pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_composer_inner(false, window, cx);
+        self.submit_composer_inner(SendOverrides::default(), window, cx);
     }
 
     /// Confirms the composer banner: replays the held command, or sends the draft.
@@ -63,8 +70,49 @@ impl ShaleRootView {
         if self.state.pending_paid_command.is_some() {
             self.confirm_paid_command(window, cx);
         } else if std::mem::take(&mut self.state.pending_over_budget_confirm) {
-            self.submit_composer_inner(true, window, cx);
+            self.submit_composer_inner(
+                SendOverrides {
+                    bypass_budget: true,
+                    ..SendOverrides::default()
+                },
+                window,
+                cx,
+            );
         }
+    }
+
+    /// Sends the held draft even though it exceeds the active model's known context window.
+    pub(crate) fn send_over_context_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bypass_budget = self.state.pending_over_context_bypass_budget;
+        self.state.clear_over_context_confirm();
+        self.submit_composer_inner(
+            SendOverrides {
+                bypass_budget,
+                bypass_context: true,
+                ..SendOverrides::default()
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Compacts the active branch first and then queues the held draft behind the compaction run.
+    pub(crate) fn compact_and_send_over_context(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bypass_budget = self.state.pending_over_context_bypass_budget;
+        self.state.clear_over_context_confirm();
+        self.submit_composer_inner(
+            SendOverrides {
+                bypass_budget,
+                bypass_context: true,
+                compact_first: true,
+            },
+            window,
+            cx,
+        );
     }
 
     /// Replays the held command, unless what it was built from changed since it was held.
@@ -137,13 +185,13 @@ impl ShaleRootView {
             .composer_attachments
             .retain(|a| !a.has_image_data());
         self.state.preview_attachment_id = None;
-        self.submit_composer_inner(false, window, cx);
+        self.submit_composer_inner(SendOverrides::default(), window, cx);
         cx.notify();
     }
 
     fn submit_composer_inner(
         &mut self,
-        bypass_budget_confirm: bool,
+        overrides: SendOverrides,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -286,17 +334,74 @@ impl ShaleRootView {
             !self
                 .state
                 .is_free_request(model.provider_id, model.provider, &model.model_id);
-        if !bypass_budget_confirm
+        if !overrides.bypass_budget
             && self
                 .state
                 .requires_over_budget_confirm_for(may_cost_money, image_cost)
         {
+            self.state.clear_over_context_confirm();
             self.state.held_draft_cost_usd = image_cost;
             self.state.pending_over_budget_confirm = true;
             cx.notify();
             return;
         }
         self.state.pending_over_budget_confirm = false;
+
+        let mut should_compact_first = overrides.compact_first;
+        if !makes_image {
+            let estimate = self.state.next_turn_estimate(&content);
+            let has_branch_messages = self
+                .state
+                .active_tree
+                .as_ref()
+                .and_then(|tree| tree.conversation().active_leaf)
+                .is_some();
+            if !overrides.bypass_context
+                && self.state.auto_context_mode == shale_core::AutoContextMode::Off
+                && estimate.context_window_known
+                && estimate.budget.is_over_budget()
+            {
+                self.state.pending_over_context_confirm = true;
+                self.state.pending_over_context_bypass_budget = overrides.bypass_budget;
+                cx.notify();
+                return;
+            }
+            if !overrides.bypass_context
+                && self.state.auto_context_mode == shale_core::AutoContextMode::AutoCompact
+                && has_branch_messages
+                && estimate.context_window_known
+                && estimate.budget.limit_tokens > 0
+            {
+                let threshold = f64::from(self.state.auto_compact_threshold_pct.clamp(
+                    shale_core::MIN_AUTO_COMPACT_THRESHOLD_PCT,
+                    shale_core::MAX_AUTO_COMPACT_THRESHOLD_PCT,
+                ));
+                if estimate.budget.utilization_pct >= threshold || estimate.budget.is_over_budget()
+                {
+                    should_compact_first = true;
+                }
+            }
+        }
+        self.state.clear_over_context_confirm();
+
+        if should_compact_first
+            && self.state.editing_message_id.is_none()
+            && !self.state.compaction_in_progress
+            && !self.state.is_streaming()
+            && let Some(tree) = &self.state.active_tree
+            && let Some(pivot_message_id) = tree.conversation().active_leaf
+        {
+            let conv_id = tree.conversation().id;
+            self.state.begin_compaction(conv_id);
+            self.emit_command(AppCommand::CompactBranch {
+                conversation_id: conv_id,
+                pivot_message_id: Some(pivot_message_id),
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id.clone(),
+                params: self.state.model_params.clone(),
+            });
+        }
         if let Some(command) = self.state.bind_conversation_for_turn() {
             self.emit_command(command);
         }

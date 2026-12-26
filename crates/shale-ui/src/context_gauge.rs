@@ -26,7 +26,7 @@ pub(crate) struct NextRequest<'a> {
     pub(crate) path_rows: &'a HashMap<MessageId, usize>,
     pub(crate) provider: ProviderKind,
     pub(crate) model_id: &'a str,
-    pub(crate) context_window: usize,
+    pub(crate) context_window: Option<usize>,
     pub(crate) reserved_output_tokens: usize,
     pub(crate) system_prompt: Option<&'a str>,
     /// History without its images, which cost a different amount on each model.
@@ -45,6 +45,8 @@ pub(crate) struct NextRequest<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NextTurnEstimate {
     pub(crate) budget: ContextWindowBudget,
+    /// `true` when the model's context window (or provider input cap) is known.
+    pub(crate) context_window_known: bool,
     /// One entry per staged attachment, adding up to `budget.breakdown.attachment_tokens`.
     pub(crate) attachment_tokens: Vec<usize>,
     /// The draft and its attachments. Unlike the "Current draft" row this leaves out the few
@@ -190,13 +192,34 @@ impl ContextGauge {
                 total.saturating_add(self.image_tokens(id, rule))
             });
 
+        let (budget, context_window_known) =
+            match (next.context_window, max_input_tokens(next.model_id)) {
+                (Some(window), max_in) => (
+                    ContextWindowBudget::for_request(
+                        breakdown,
+                        window,
+                        next.reserved_output_tokens,
+                        max_in,
+                    ),
+                    true,
+                ),
+                (None, Some(max_in)) => {
+                    let mut budget = ContextWindowBudget::from_breakdown(
+                        breakdown,
+                        max_in,
+                        shale_core::BudgetThresholds::default(),
+                    );
+                    budget.reserved_output_tokens = next.reserved_output_tokens;
+                    (budget, true)
+                }
+                (None, None) => (
+                    ContextWindowBudget::for_unknown_window(breakdown, next.reserved_output_tokens),
+                    false,
+                ),
+            };
         let estimate = Arc::new(NextTurnEstimate {
-            budget: ContextWindowBudget::for_request(
-                breakdown,
-                next.context_window,
-                next.reserved_output_tokens,
-                max_input_tokens(next.model_id),
-            ),
+            budget,
+            context_window_known,
             draft_readout_tokens: scale_tokens(
                 text.draft_tokens.saturating_sub(MESSAGE_OVERHEAD_TOKENS),
                 new_text_factor,

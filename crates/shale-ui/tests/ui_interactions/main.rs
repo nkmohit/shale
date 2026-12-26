@@ -50,6 +50,7 @@ mod cold_start;
 mod compact_and_large_text;
 mod composer;
 mod composer_drafts;
+mod context_limit_606;
 mod cost_and_inspector;
 mod damaged_database;
 mod delete_confirm;

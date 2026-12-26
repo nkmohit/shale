@@ -649,6 +649,7 @@ impl Render for ShaleRootView {
                     || this.state.preview_attachment_id.is_some()
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
+                    || this.state.pending_over_context_confirm
                     || this.state.pending_text_only_images_confirm
                     || this.state.pending_arena_over_budget_confirm
                     || this.state.pending_arena_leave.is_some()
@@ -683,6 +684,7 @@ impl Render for ShaleRootView {
                 let preview_opener = this.close_attachment_preview();
                 this.state.context_budget_popover_open = false;
                 this.state.clear_over_budget_confirms();
+                this.state.clear_over_context_confirm();
                 this.state.pending_text_only_images_confirm = false;
                 if declines_folder_prompt {
                     this.state.pending_folder_proposals.remove(0);

@@ -196,6 +196,12 @@ pub enum CoreEvent {
         pricing: Option<ReplyPricing>,
         status: MessageStatus,
     },
+    /// Older messages were omitted from the outgoing request to fit the model's context window.
+    StreamContextTrimmed {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        dropped_count: usize,
+    },
     /// Streaming failed with an actionable, secret-free error message.
     StreamError {
         conversation_id: ConversationId,

@@ -435,6 +435,7 @@ impl ShaleRootView {
                 if key == "escape"
                     && this.state.mode == AppMode::Chat
                     && !this.state.pending_over_budget_confirm
+                    && !this.state.pending_over_context_confirm
                 {
                     let composer = this.composer_input.read(cx);
                     if composer.focus_handle(cx).is_focused(window)

@@ -134,6 +134,14 @@ impl ShaleUiState {
         self.next_turn_estimate(draft_text).budget
     }
 
+    /// Returns `true` when the active model's context window is known and the next turn
+    /// exceeds it (including reserved output tokens and documented provider input caps).
+    #[must_use]
+    pub fn is_next_turn_over_context(&self, draft_text: &str) -> bool {
+        let estimate = self.next_turn_estimate(draft_text);
+        estimate.context_window_known && estimate.budget.is_over_budget()
+    }
+
     /// Every token count that the composer and the inspector show for the next request.
     pub(crate) fn next_turn_estimate(&self, draft_text: &str) -> Arc<NextTurnEstimate> {
         let system_prompt = self.next_turn_instructions().system_prompt();
@@ -147,7 +155,7 @@ impl ShaleUiState {
             path_rows: &path_cache.row_index_by_id,
             provider: model.provider,
             model_id: &model.model_id,
-            context_window: self.context_window_of(&model),
+            context_window: self.known_context_window_of(&model),
             reserved_output_tokens: reserved_output_tokens(
                 model.provider,
                 &model.model_id,
@@ -399,9 +407,16 @@ impl ShaleUiState {
         }
     }
 
+    /// Drops any pending over-context confirmation and its carried over-budget approval.
+    pub fn clear_over_context_confirm(&mut self) {
+        self.pending_over_context_confirm = false;
+        self.pending_over_context_bypass_budget = false;
+    }
+
     /// Drops every request that is waiting for an over-budget confirmation.
     pub fn clear_over_budget_confirms(&mut self) {
         self.pending_over_budget_confirm = false;
+        self.pending_over_context_bypass_budget = false;
         self.pending_arena_over_budget_confirm = false;
         self.pending_arena_retry_column = None;
         self.pending_arena_leave = None;

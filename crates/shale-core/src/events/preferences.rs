@@ -41,6 +41,43 @@ pub const MIN_MAX_TOOL_ROUNDS: u32 = 1;
 /// Largest accepted [`AppPreferences::max_tool_rounds`].
 pub const MAX_MAX_TOOL_ROUNDS: u32 = 100;
 
+/// Default context utilization percentage at which automatic compaction runs.
+pub const DEFAULT_AUTO_COMPACT_THRESHOLD_PCT: u8 = 90;
+/// Smallest accepted [`AppPreferences::auto_compact_threshold_pct`].
+pub const MIN_AUTO_COMPACT_THRESHOLD_PCT: u8 = 50;
+/// Largest accepted [`AppPreferences::auto_compact_threshold_pct`].
+pub const MAX_AUTO_COMPACT_THRESHOLD_PCT: u8 = 100;
+
+/// How Shale handles a conversation when the active branch exceeds the model's context window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoContextMode {
+    /// Ask before sending when the prompt exceeds a known context window.
+    #[default]
+    Off,
+    /// Automatically compact older turns at `auto_compact_threshold_pct` and retry once
+    /// if the provider rejects a request for exceeding its context limit.
+    AutoCompact,
+    /// Drop the oldest non-system, non-first-user, non-pinned turns from the outgoing request
+    /// so it fits the model's context window.
+    DropOldest,
+}
+
+impl AutoContextMode {
+    /// Every option, in settings display order.
+    pub const ALL: [Self; 3] = [Self::Off, Self::AutoCompact, Self::DropOldest];
+
+    /// Human-readable display label for settings pickers.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Ask first",
+            Self::AutoCompact => "Auto-compact",
+            Self::DropOldest => "Drop oldest",
+        }
+    }
+}
+
 /// Smart auto-titling strategy for new conversations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -263,6 +300,10 @@ pub struct AppPreferences {
     pub response_header_timeout_secs: u32,
     /// Maximum number of consecutive tool-calling rounds per turn (`1..=100`).
     pub max_tool_rounds: u32,
+    /// Automatic context-window handling when a branch exceeds the model's limit.
+    pub auto_context_mode: AutoContextMode,
+    /// Context utilization percentage (`50..=100`) at which [`AutoContextMode::AutoCompact`] runs.
+    pub auto_compact_threshold_pct: u8,
     /// Context size and residency choices for each Ollama provider card.
     pub ollama: BTreeMap<ProviderId, OllamaSettings>,
     #[serde(default)]
@@ -343,6 +384,8 @@ impl Default for AppPreferences {
             keep_in_tray: false,
             response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            auto_context_mode: AutoContextMode::Off,
+            auto_compact_threshold_pct: DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             ollama: BTreeMap::new(),
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             web_search: WebSearchConfig::default(),
@@ -600,7 +643,9 @@ impl AppPreferences {
             monthly_budget_usd,
             budget_warning_pct,
             confirm_over_budget_send,
-            auto_title_mode
+            auto_title_mode,
+            auto_context_mode,
+            auto_compact_threshold_pct
         );
     }
 
@@ -684,6 +729,10 @@ impl AppPreferences {
         self.max_tool_rounds = self
             .max_tool_rounds
             .clamp(MIN_MAX_TOOL_ROUNDS, MAX_MAX_TOOL_ROUNDS);
+        self.auto_compact_threshold_pct = self.auto_compact_threshold_pct.clamp(
+            MIN_AUTO_COMPACT_THRESHOLD_PCT,
+            MAX_AUTO_COMPACT_THRESHOLD_PCT,
+        );
         self.knowledge_embeddings.sanitize();
         self.voice.sanitize();
         self.web_search.sanitize();

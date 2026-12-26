@@ -207,6 +207,8 @@ impl ShaleUiState {
             budget_warning_pct: self.budget_warning_pct,
             response_header_timeout_secs: self.response_header_timeout_secs,
             max_tool_rounds: self.max_tool_rounds,
+            auto_context_mode: self.auto_context_mode,
+            auto_compact_threshold_pct: self.auto_compact_threshold_pct,
             ollama: self.ollama.clone(),
             confirm_over_budget_send: self.confirm_over_budget_send,
             // Owned by the engine, which keeps its own copy when saving.

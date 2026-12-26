@@ -5,11 +5,12 @@ use std::time::Instant;
 
 use serde_json::Value;
 use shale_core::{
-    BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpToolSpec, Message, MessageStatus,
-    ModelParams, NoticeScope, NotificationLevel, ProviderId, ProviderKind, RequestLimits, Role,
-    StopReason, TextOrigin, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal,
-    clean_imported_messages, clean_outside_text, hidden_images_note, move_text_to_reasoning,
-    origins_that_suspend_grants,
+    AutoContextMode, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, ImageTokenRule, McpToolSpec,
+    Message, MessageStatus, ModelParams, NoticeScope, NotificationLevel, ProviderId, ProviderKind,
+    RequestContents, RequestLimits, Role, StopReason, TextOrigin, TokenUsage, ToolCallId,
+    ToolCallRecord, ToolRefusal, clean_imported_messages, clean_outside_text,
+    estimate_message_tokens_for, estimate_tool_schema_tokens, hidden_images_note,
+    move_text_to_reasoning, origins_that_suspend_grants, trim_history_to_context_window,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -18,6 +19,7 @@ use shale_providers::{
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use super::compaction::{InTurnCompactionParams, compact_history_in_turn};
 use super::image_metadata::clean_history_images;
 use super::images::{
     OmittedImage, SmallerImage, fit_history_images, fit_request, left_out_images_notice,
@@ -778,8 +780,43 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 &model_id,
             ))
         });
+        let prefs = state.current_preferences();
+        let auto_context_mode = if image_output {
+            AutoContextMode::Off
+        } else {
+            prefs.auto_context_mode
+        };
+        let auto_compact_threshold_pct = prefs.auto_compact_threshold_pct.clamp(
+            shale_core::MIN_AUTO_COMPACT_THRESHOLD_PCT,
+            shale_core::MAX_AUTO_COMPACT_THRESHOLD_PCT,
+        );
+        let image_rule = ImageTokenRule::for_model(provider_kind, &model_id);
+        let known_window = state
+            .cached_context_window(effective_provider_id, provider_kind, &model_id)
+            .filter(|&w| w > 0)
+            .map(|w| w as usize);
+        let discovered_max_output =
+            state.cached_max_output_tokens(effective_provider_id, provider_kind, &model_id);
+        let reserved_output = shale_core::reserved_output_tokens(
+            provider_kind,
+            &model_id,
+            params.max_tokens,
+            discovered_max_output.unwrap_or(0),
+        );
+        let effective_context_limit = match (known_window, shale_core::max_input_tokens(&model_id))
+        {
+            (Some(window), Some(max_in)) => {
+                Some(window.saturating_sub(reserved_output).min(max_in))
+            }
+            (Some(window), None) => Some(window.saturating_sub(reserved_output)),
+            (None, Some(max_in)) => Some(max_in),
+            (None, None) => None,
+        };
+        let mut auto_compacted_this_turn = false;
+        let mut last_trimmed_count = 0usize;
+        let mut round = 0usize;
 
-        for round in 0..max_rounds {
+        while round < max_rounds {
             if cancel.is_cancelled() {
                 finalize_cancelled(
                     &state,
@@ -803,6 +840,106 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 emitted_round_progress = true;
             }
 
+            let mut tools = Vec::new();
+            if offer_tools {
+                tools = state.mcp.tools();
+                if !tools.is_empty() {
+                    tools = tool_scope.filter(&state, tools).await;
+                }
+                for tool in &mut tools {
+                    mark_tool_description(tool, &state.mcp.server_label(&tool.server_id));
+                }
+                // Added after the preset filter: the built-in web tools are not an MCP server
+                // that a preset can bind, and they have their own switch.
+                if let Some(web) = &web {
+                    tools.extend(web.tool_specs());
+                }
+            }
+
+            let knowledge_tokens = if knowledge.has_passages() {
+                shale_core::KNOWLEDGE_RESERVE_TOKENS
+            } else {
+                0
+            };
+            let fixed_tokens = RequestContents {
+                system_prompt: params.system_prompt.as_deref(),
+                tools_tokens: estimate_tool_schema_tokens(&tools),
+                retrieval_tokens: knowledge_tokens,
+                ..RequestContents::default()
+            }
+            .breakdown()
+            .total();
+
+            let skipped_recent_compact = round == 0
+                && state
+                    .consume_recent_parked_summary(conversation_id, history.first().map(|m| m.id));
+            if round == 0
+                && !auto_compacted_this_turn
+                && !skipped_recent_compact
+                && auto_context_mode == AutoContextMode::AutoCompact
+                && let Some(limit) = effective_context_limit.filter(|&l| l > 0)
+            {
+                let history_tokens = history.iter().fold(0usize, |acc, msg| {
+                    acc.saturating_add(estimate_message_tokens_for(msg, image_rule))
+                });
+                let total_est = fixed_tokens.saturating_add(history_tokens);
+                let utilization_pct = (total_est as f64 / limit as f64) * 100.0;
+                if utilization_pct >= f64::from(auto_compact_threshold_pct) || total_est > limit {
+                    auto_compacted_this_turn = true;
+                    let compacted = compact_history_in_turn(
+                        &state,
+                        InTurnCompactionParams {
+                            conversation_id,
+                            history: &history,
+                            resolved_cfg: &resolved_cfg,
+                            client: &client,
+                            provider_kind,
+                            model_id: &model_id,
+                            params: &params,
+                            target_limit_tokens: limit,
+                            image_rule,
+                            tool_output_budget,
+                            cancel: &cancel,
+                        },
+                    )
+                    .await;
+                    if cancel.is_cancelled() {
+                        finalize_cancelled(
+                            &state,
+                            &mut assistant_msg,
+                            total_usage,
+                            &progress,
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
+                        return;
+                    }
+                    if let Some(result) = compacted {
+                        history = result.history;
+                        let summary_kind = if result.used_offline_fallback {
+                            "using an offline outline"
+                        } else {
+                            "before sending"
+                        };
+                        state.notify(
+                            NotificationLevel::Info,
+                            "Context Auto-Compacted",
+                            format!(
+                                "Summarized {} {summary_kind} ({} -> {} est. tokens).",
+                                shale_ui::theme::count_label(
+                                    result.compacted_count as u64,
+                                    "earlier message",
+                                    "earlier messages",
+                                ),
+                                result.tokens_before,
+                                result.tokens_after,
+                            ),
+                        );
+                    }
+                }
+            }
+
             let mut req_history = history.clone();
             let sees_tool_images = supports_vision && !are_tool_images_refused;
             if !sees_tool_images {
@@ -811,6 +948,30 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
             let budget_report = apply_tool_output_budget(&mut req_history, tool_output_budget);
             clean_imported_messages(&mut req_history);
+            if auto_context_mode == AutoContextMode::DropOldest
+                && let Some(limit) = effective_context_limit.filter(|&l| l > 0)
+            {
+                let trimmed = trim_history_to_context_window(
+                    &req_history,
+                    &[],
+                    limit,
+                    fixed_tokens,
+                    image_rule,
+                );
+                if trimmed.dropped_count > 0 {
+                    req_history = trimmed.messages;
+                    if trimmed.dropped_count != last_trimmed_count
+                        && !suppress_events.load(Ordering::SeqCst)
+                    {
+                        last_trimmed_count = trimmed.dropped_count;
+                        state.emit(CoreEvent::StreamContextTrimmed {
+                            conversation_id,
+                            message_id,
+                            dropped_count: trimmed.dropped_count,
+                        });
+                    }
+                }
+            }
             let mut outside_origins = origins_that_suspend_grants(&req_history);
             knowledge.add_to_request(&mut req_history);
             if budget_report.outputs_truncated > 0 || budget_report.outputs_omitted > 0 {
@@ -827,21 +988,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 );
             }
 
-            let mut tools = Vec::new();
-            if offer_tools {
-                tools = state.mcp.tools();
-                if !tools.is_empty() {
-                    tools = tool_scope.filter(&state, tools).await;
-                }
-                for tool in &mut tools {
-                    mark_tool_description(tool, &state.mcp.server_label(&tool.server_id));
-                }
-                // Added after the preset filter: the built-in web tools are not an MCP server
-                // that a preset can bind, and they have their own switch.
-                if let Some(web) = &web {
-                    tools.extend(web.tool_specs());
-                }
-            }
             let prompt_reuse = if knowledge.has_passages() {
                 // The passages are in the newest message for this turn only.
                 PromptReuse::Turn {
@@ -861,11 +1007,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 .with_prompt_reuse(prompt_reuse)
                 .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
                 .with_response_header_timeout(state.response_header_timeout())
-                .with_discovered_max_output_tokens(state.cached_max_output_tokens(
-                    effective_provider_id,
-                    provider_kind,
-                    &model_id,
-                ));
+                .with_discovered_max_output_tokens(discovered_max_output);
 
             left_out_images.extend(fit_request(&mut chat_req, request_limits));
             if !suppress_events.load(Ordering::SeqCst) {
@@ -938,25 +1080,83 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             &persist_lock,
                         )
                         .await;
-                    } else {
-                        let error_kind = Some(classify_provider_error(&err, &resolved_cfg));
-                        let mut message = err.to_string();
-                        if chat_req.native_web_search && is_native_search_refusal(&err) {
-                            message.push_str(NATIVE_SEARCH_REFUSED_HINT);
-                        }
-                        // Earlier tool rounds of this turn were already billed.
-                        persist_and_emit_stream_error(
+                        return;
+                    }
+                    if err.is_context_length()
+                        && auto_context_mode == AutoContextMode::AutoCompact
+                        && !auto_compacted_this_turn
+                    {
+                        auto_compacted_this_turn = true;
+                        let compacted = compact_history_in_turn(
                             &state,
-                            &mut assistant_msg,
-                            message,
-                            error_kind,
-                            total_usage,
-                            &progress,
-                            &suppress_events,
-                            &persist_lock,
+                            InTurnCompactionParams {
+                                conversation_id,
+                                history: &history,
+                                resolved_cfg: &resolved_cfg,
+                                client: &client,
+                                provider_kind,
+                                model_id: &model_id,
+                                params: &params,
+                                target_limit_tokens: effective_context_limit.unwrap_or(0),
+                                image_rule,
+                                tool_output_budget,
+                                cancel: &cancel,
+                            },
                         )
                         .await;
+                        if cancel.is_cancelled() {
+                            finalize_cancelled(
+                                &state,
+                                &mut assistant_msg,
+                                total_usage,
+                                &progress,
+                                &suppress_events,
+                                &persist_lock,
+                            )
+                            .await;
+                            return;
+                        }
+                        if let Some(result) = compacted {
+                            history = result.history;
+                            let summary_kind = if result.used_offline_fallback {
+                                "using an offline outline and retried"
+                            } else {
+                                "and retried"
+                            };
+                            state.notify(
+                                NotificationLevel::Info,
+                                "Context Auto-Compacted",
+                                format!(
+                                    "Summarized {} {summary_kind} ({} -> {} est. tokens).",
+                                    shale_ui::theme::count_label(
+                                        result.compacted_count as u64,
+                                        "earlier message",
+                                        "earlier messages",
+                                    ),
+                                    result.tokens_before,
+                                    result.tokens_after,
+                                ),
+                            );
+                            continue;
+                        }
                     }
+                    let error_kind = Some(classify_provider_error(&err, &resolved_cfg));
+                    let mut message = err.to_string();
+                    if chat_req.native_web_search && is_native_search_refusal(&err) {
+                        message.push_str(NATIVE_SEARCH_REFUSED_HINT);
+                    }
+                    // Earlier tool rounds of this turn were already billed.
+                    persist_and_emit_stream_error(
+                        &state,
+                        &mut assistant_msg,
+                        message,
+                        error_kind,
+                        total_usage,
+                        &progress,
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -1044,6 +1244,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             // Not `round_content_start`: a resumed round also covers text from the earlier part.
             let run_text_start = assistant_msg.content.len();
 
+            let mut retry_after_compaction = false;
             loop {
                 let Some(item) = next_stream_event(&mut stream, &cancel).await else {
                     break;
@@ -1222,23 +1423,93 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                                 &persist_lock,
                             )
                             .await;
-                        } else {
-                            let error_kind = Some(classify_provider_error(&err, &resolved_cfg));
-                            persist_and_emit_stream_error(
+                            return;
+                        }
+                        if err.is_context_length()
+                            && auto_context_mode == AutoContextMode::AutoCompact
+                            && !auto_compacted_this_turn
+                            && round_text.is_empty()
+                            && round_reasoning.is_empty()
+                            && pending_calls.is_empty()
+                        {
+                            auto_compacted_this_turn = true;
+                            let compacted = compact_history_in_turn(
                                 &state,
-                                &mut assistant_msg,
-                                err.to_string(),
-                                error_kind,
-                                combine_usage(total_usage, round_usage),
-                                &progress,
-                                &suppress_events,
-                                &persist_lock,
+                                InTurnCompactionParams {
+                                    conversation_id,
+                                    history: &history,
+                                    resolved_cfg: &resolved_cfg,
+                                    client: &client,
+                                    provider_kind,
+                                    model_id: &model_id,
+                                    params: &params,
+                                    target_limit_tokens: effective_context_limit.unwrap_or(0),
+                                    image_rule,
+                                    tool_output_budget,
+                                    cancel: &cancel,
+                                },
                             )
                             .await;
+                            if cancel.is_cancelled() {
+                                progress.meter.finish_interrupted_round(
+                                    round_usage,
+                                    &round_text,
+                                    &round_reasoning,
+                                );
+                                finalize_cancelled(
+                                    &state,
+                                    &mut assistant_msg,
+                                    combine_usage(total_usage, round_usage),
+                                    &progress,
+                                    &suppress_events,
+                                    &persist_lock,
+                                )
+                                .await;
+                                return;
+                            }
+                            if let Some(result) = compacted {
+                                history = result.history;
+                                let summary_kind = if result.used_offline_fallback {
+                                    "using an offline outline and retried"
+                                } else {
+                                    "and retried"
+                                };
+                                state.notify(
+                                    NotificationLevel::Info,
+                                    "Context Auto-Compacted",
+                                    format!(
+                                        "Summarized {} {summary_kind} ({} -> {} est. tokens).",
+                                        shale_ui::theme::count_label(
+                                            result.compacted_count as u64,
+                                            "earlier message",
+                                            "earlier messages",
+                                        ),
+                                        result.tokens_before,
+                                        result.tokens_after,
+                                    ),
+                                );
+                                retry_after_compaction = true;
+                                break;
+                            }
                         }
+                        let error_kind = Some(classify_provider_error(&err, &resolved_cfg));
+                        persist_and_emit_stream_error(
+                            &state,
+                            &mut assistant_msg,
+                            err.to_string(),
+                            error_kind,
+                            combine_usage(total_usage, round_usage),
+                            &progress,
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
                         return;
                     }
                 }
+            }
+            if retry_after_compaction {
+                continue;
             }
 
             let round_content_end = assistant_msg.content.len();
@@ -1607,6 +1878,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             round_msg.reasoning_origin.clone_from(&run_origin);
             round_msg.tool_calls = round_records;
             history.push(round_msg);
+            round += 1;
         }
     };
     tokio::spawn(with_notice_scope(

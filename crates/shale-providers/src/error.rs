@@ -144,6 +144,12 @@ impl ProviderError {
         }
     }
 
+    /// Returns `true` when the provider rejected the request for exceeding its context limit.
+    #[must_use]
+    pub const fn is_context_length(&self) -> bool {
+        matches!(self, Self::ContextLength { .. })
+    }
+
     /// Returns `true` if the request was cancelled by the caller.
     #[must_use]
     pub const fn is_cancelled(&self) -> bool {
@@ -620,19 +626,44 @@ fn is_rate_limit_signal(
         || matches!(error_status, Some("RESOURCE_EXHAUSTED"))
 }
 
+fn is_rate_limit_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("per min")
+        || lower.contains("per sec")
+        || lower.contains("per hour")
+        || lower.contains("tpm")
+        || lower.contains("rpm")
+        || lower.contains("quota")
+}
+
 pub(crate) fn is_context_length_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
+    let rate_limited = is_rate_limit_message(&lower);
     lower.contains("context_length_exceeded")
+        || lower.contains("model_context_window_exceeded")
+        || lower.contains("context length exceeded")
+        || lower.contains("context window exceeded")
         || lower.contains("maximum context length")
+        || lower.contains("context size has been exceeded")
         || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("maximum prompt length")
         || lower.contains("exceeds the context length")
         || lower.contains("longer than the context length")
         || lower.contains("exceeds the available context")
+        || lower.contains("exceeds model context")
         || (lower.contains("input token count") && lower.contains("exceeds"))
         || (lower.contains("context window")
             && (lower.contains("exceed") || lower.contains("full") || lower.contains("limit")))
-        || (lower.contains("too many tokens")
-            && (lower.contains("context") || lower.contains("maximum") || lower.contains("limit")))
+        || (!rate_limited
+            && (lower.contains("exceeds the maximum number of tokens")
+                || lower.contains("request exceeds the maximum")
+                || lower.contains("token limit exceeded")
+                || (lower.contains("too many tokens")
+                    && (lower.contains("context")
+                        || lower.contains("maximum")
+                        || lower.contains("limit")))))
 }
 
 fn is_model_not_found_message(message: &str) -> bool {
@@ -650,6 +681,19 @@ fn is_content_filter_message(message: &str) -> bool {
         || lower.contains("content management policy")
         || lower.contains("safety filter")
         || lower.contains("prohibited_content")
+}
+
+fn is_context_length_code(code: Option<&str>) -> bool {
+    code.is_some_and(|raw| {
+        matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "request_too_large"
+                | "context_length_exceeded"
+                | "model_context_window_exceeded"
+                | "prompt_too_long"
+                | "context_window_exceeded"
+        )
+    })
 }
 
 /// Shared classifier for both HTTP error responses and in-band SSE error payloads.
@@ -680,8 +724,9 @@ pub(crate) fn classify_error_payload(
         };
     }
     if status == Some(413)
-        || matches!(error_type, Some("request_too_large"))
-        || matches!(error_code, Some("context_length_exceeded"))
+        || is_context_length_code(error_type)
+        || is_context_length_code(error_code)
+        || is_context_length_code(error_status)
         || is_context_length_message(raw_msg)
     {
         return ProviderError::ContextLength { message: formatted };
@@ -1081,5 +1126,71 @@ mod tests {
                 is_local: true,
             }
         );
+    }
+
+    #[test]
+    fn context_length_classification_and_rate_limit_guard() {
+        let openai = status_error(
+            "OpenAI",
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 8192 tokens.","code":"context_length_exceeded"}}"#,
+            None,
+            None,
+        );
+        assert!(openai.is_context_length());
+        assert!(!openai.is_transient());
+
+        let anthropic = status_error(
+            "Anthropic",
+            400,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+            None,
+            None,
+        );
+        assert!(anthropic.is_context_length());
+
+        let gemini = status_error(
+            "Google Gemini",
+            400,
+            r#"{"error":{"code":400,"message":"The input token count (10500) exceeds the maximum number of tokens allowed (8192).","status":"INVALID_ARGUMENT"}}"#,
+            None,
+            None,
+        );
+        assert!(gemini.is_context_length());
+
+        let ollama = status_error(
+            "Ollama",
+            400,
+            r#"{"error":"request (9000 tokens) exceeds the available context size (8192 tokens)"}"#,
+            None,
+            None,
+        );
+        assert!(ollama.is_context_length());
+
+        // HTTP 429 TPM rate limits must NEVER be misclassified as ContextLength.
+        let rate_limit = status_error(
+            "OpenAI",
+            429,
+            r#"{"error":{"message":"Rate limit reached: too many tokens per min","type":"rate_limit_error"}}"#,
+            Some(5),
+            None,
+        );
+        assert!(!rate_limit.is_context_length());
+        assert!(matches!(rate_limit, ProviderError::RateLimit { .. }));
+
+        // Statusless SSE rate limits without an error code must also not match ContextLength.
+        let statusless_tpm = classify_error_payload(
+            "OpenAI",
+            None,
+            None,
+            None,
+            None,
+            None,
+            "Rate limit reached: too many tokens per min",
+            None,
+            None,
+        );
+        assert!(!statusless_tpm.is_context_length());
+        assert!(matches!(statusless_tpm, ProviderError::Protocol(_)));
     }
 }

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::MessageId;
-use crate::image_tokens::{bare_model_name, model_version};
+use crate::image_tokens::{ImageTokenRule, bare_model_name, model_version};
 use crate::outside_text::{
     OutsideText, TextOrigin, clean_json_strings, clean_outside_text,
     format_attachment_text_with_limit, format_tool_call_label, sanitize_attachment_label,
@@ -18,7 +18,8 @@ use crate::outside_text::{
 use crate::provider::ProviderKind;
 use crate::text::{grapheme_count, truncate_graphemes};
 use crate::tokens::{
-    MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_message_tokens, estimate_tokens,
+    MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_message_tokens,
+    estimate_message_tokens_for, estimate_tokens,
 };
 use crate::tree::{Attachment, AttachmentKind, Message, Role};
 
@@ -418,6 +419,26 @@ impl ContextWindowBudget {
             budget.utilization_pct = 100.0;
         }
         budget
+    }
+
+    /// Constructs a [`ContextWindowBudget`] when the model's context window is unknown.
+    ///
+    /// Keeps `limit_tokens == 0`, `utilization_pct == 0.0`, and `status == BudgetStatus::Healthy`
+    /// so unknown models neither pretend to have a fabricated limit nor trigger false warnings.
+    #[must_use]
+    pub fn for_unknown_window(
+        breakdown: ContextBudgetBreakdown,
+        reserved_output_tokens: usize,
+    ) -> Self {
+        Self {
+            used_tokens: breakdown.total(),
+            limit_tokens: 0,
+            reserved_output_tokens,
+            remaining_tokens: 0,
+            utilization_pct: 0.0,
+            status: BudgetStatus::Healthy,
+            breakdown,
+        }
     }
 
     /// Returns `true` when `used_tokens` strictly exceeds `limit_tokens`.
@@ -931,6 +952,101 @@ pub fn build_compaction_prompt(messages: &[&Message]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Outgoing message list after dropping the oldest turns that exceed a context window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrimmedHistory {
+    /// Messages kept in chronological order.
+    pub messages: Vec<Message>,
+    /// Number of earlier messages omitted from the outgoing request.
+    pub dropped_count: usize,
+}
+
+/// Drops the oldest non-system, non-first-user, non-pinned messages (always preserving the newest
+/// message) until estimated prompt tokens fit within `limit_tokens`.
+///
+/// When `limit_tokens == 0` (unknown context window), nothing is dropped. Orphaned `Role::Tool`
+/// messages immediately following a dropped assistant message are dropped together with it so
+/// providers do not receive dangling tool responses. If the preserved messages alone exceed
+/// `limit_tokens`, all other droppable messages are removed and the preserved messages stay intact.
+#[must_use]
+pub fn trim_history_to_context_window(
+    history: &[Message],
+    pinned_ids: &[MessageId],
+    limit_tokens: usize,
+    fixed_tokens: usize,
+    image_rule: ImageTokenRule,
+) -> TrimmedHistory {
+    if limit_tokens == 0 || history.is_empty() {
+        return TrimmedHistory {
+            messages: history.to_vec(),
+            dropped_count: 0,
+        };
+    }
+
+    let pinned_set: HashSet<MessageId> = pinned_ids.iter().copied().collect();
+    let first_user_idx = history.iter().position(|msg| msg.role == Role::User);
+    let last_idx = history.len().saturating_sub(1);
+    let token_counts: Vec<usize> = history
+        .iter()
+        .map(|msg| estimate_message_tokens_for(msg, image_rule))
+        .collect();
+    let mut total_tokens = token_counts
+        .iter()
+        .fold(fixed_tokens, |acc, &tokens| acc.saturating_add(tokens));
+
+    if total_tokens <= limit_tokens {
+        return TrimmedHistory {
+            messages: history.to_vec(),
+            dropped_count: 0,
+        };
+    }
+
+    let is_protected = |idx: usize| -> bool {
+        let msg = &history[idx];
+        msg.role == Role::System
+            || Some(idx) == first_user_idx
+            || idx == last_idx
+            || pinned_set.contains(&msg.id)
+    };
+
+    let mut dropped = vec![false; history.len()];
+    let mut dropped_count = 0usize;
+    let mut idx = 0usize;
+    while idx < history.len() && total_tokens > limit_tokens {
+        if is_protected(idx) || history[idx].role == Role::Tool {
+            idx += 1;
+            continue;
+        }
+        // Group any trailing `Role::Tool` rows with an assistant message so we never orphan them.
+        let mut end = idx + 1;
+        if history[idx].role == Role::Assistant {
+            while end < history.len() && history[end].role == Role::Tool {
+                end += 1;
+            }
+        }
+        let span_protected = (idx..end).any(is_protected);
+        if !span_protected {
+            for pos in idx..end {
+                dropped[pos] = true;
+                dropped_count += 1;
+                total_tokens = total_tokens.saturating_sub(token_counts[pos]);
+            }
+        }
+        idx = end;
+    }
+
+    let messages = history
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !dropped[i])
+        .map(|(_, msg)| msg.clone())
+        .collect();
+    TrimmedHistory {
+        messages,
+        dropped_count,
+    }
 }
 
 /// Caps an already cleaned title at [`DEFAULT_AUTO_TITLE_MAX_CHARS`] user-perceived

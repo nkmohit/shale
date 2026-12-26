@@ -174,8 +174,7 @@ impl OpenAiProvider {
         } else {
             "Send less text, or choose a model with a larger context."
         };
-        ProviderError::Http {
-            status: 400,
+        ProviderError::ContextLength {
             message: format!(
                 "{}: this chat does not fit in the context{size} that {} runs with, so it was not answered. {advice}",
                 self.label(),

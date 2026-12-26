@@ -531,6 +531,7 @@ impl ShaleUiState {
         self.selection_follows_conversation = false;
         self.composer_draft_model = None;
         self.pending_text_only_images_confirm = false;
+        self.clear_over_context_confirm();
         self.active_model_chosen = true;
         self.local_promise_was_adopted = false;
         self.active_endpoint = self
@@ -583,6 +584,7 @@ impl ShaleUiState {
         }
         self.composer_draft_model = None;
         self.pending_text_only_images_confirm = false;
+        self.clear_over_context_confirm();
         self.local_promise_was_adopted = false;
         if let Some(provider) = preset.default_provider {
             // A model picked in Quick Ask before the switch may be hosted, so it must not
@@ -629,6 +631,7 @@ impl ShaleUiState {
     pub(crate) fn use_selection_in_this_chat(&mut self, mut selection: ChatSelection) {
         self.composer_draft_model = None;
         self.pending_text_only_images_confirm = false;
+        self.clear_over_context_confirm();
         self.folder_ui.choosing_preset = None;
         if let Some(tree) = &self.active_tree {
             self.keep_local_until_chosen(tree, &mut selection);
