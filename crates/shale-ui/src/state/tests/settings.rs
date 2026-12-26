@@ -82,9 +82,11 @@ fn global_shortcut_validator_detects_conflicts_and_reserved_keys() {
     }
     if cfg!(target_os = "macos") {
         assert_eq!(
-            validate_global_shortcut_input("Cmd+L"),
-            Ok("Super+L".to_owned())
+            validate_global_shortcut_input("Cmd+J"),
+            Ok("Super+J".to_owned())
         );
+        let focus_err = validate_global_shortcut_input("Cmd+L").unwrap_err();
+        assert!(focus_err.contains("'Focus Composer'"), "{focus_err}");
     }
 
     // Built-in Shale shortcuts rejected with specific conflict label.

@@ -11,7 +11,11 @@ use gpui_kit::{
 };
 use shale_core::AppCommand;
 
-use crate::actions::{ApprovePendingTool, DenyPendingTool, PasteRaw};
+use crate::actions::{
+    ApprovePendingTool, CopyLastCodeBlock, CopyLastResponse, DeleteActiveConversation,
+    DenyPendingTool, FocusComposer, NextSiblingBranch, PasteRaw, PrevSiblingBranch,
+    RegenerateLastResponse, RenameActiveConversation,
+};
 use crate::state::{AppMode, SendMode};
 use crate::theme::{ShalePalette, kbd_chip, popover_shadow};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -527,6 +531,47 @@ impl ShaleRootView {
                 if action.as_any().is::<DenyPendingTool>() {
                     self.restore_dialog_overlay_origin(window, cx);
                     self.deny_first_pending_tool_call(cx);
+                    return;
+                }
+                if action.as_any().is::<FocusComposer>() {
+                    self.dialog_overlay_origin = None;
+                    self.focus_composer(window, cx);
+                    cx.notify();
+                    return;
+                }
+                if action.as_any().is::<RenameActiveConversation>() {
+                    self.dialog_overlay_origin = None;
+                    self.begin_rename_active_conversation(window, cx);
+                    return;
+                }
+                if action.as_any().is::<DeleteActiveConversation>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.request_delete_active_conversation(window, cx);
+                    return;
+                }
+                if action.as_any().is::<RegenerateLastResponse>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.regenerate_last_response(window, cx);
+                    return;
+                }
+                if action.as_any().is::<CopyLastResponse>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.copy_last_response(cx);
+                    return;
+                }
+                if action.as_any().is::<CopyLastCodeBlock>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.copy_last_code_block(cx);
+                    return;
+                }
+                if action.as_any().is::<PrevSiblingBranch>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.switch_last_sibling_branch(-1, cx);
+                    return;
+                }
+                if action.as_any().is::<NextSiblingBranch>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.switch_last_sibling_branch(1, cx);
                     return;
                 }
                 // Raw paste only acts on a focused composer, so the focus stays there.

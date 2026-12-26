@@ -50,10 +50,8 @@ fn global_search_filter_chips_and_enter_jump_to_conversation(cx: &mut TestAppCon
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        // Ctrl/Cmd+Shift+F is not a binding. Search still opens from the sidebar and palette.
+        // Ctrl/Cmd+Shift+F opens Global Search directly.
         window.press(&mod_shortcut("shift-f"), cx);
-        assert!(!view.read(cx).state().global_search_open);
-        view.update(cx, |v, cx| v.open_global_search(window, cx));
         window.render_frame(cx);
         assert!(view.read(cx).state().global_search_open);
         assert!(window.try_find("shale-global-search").is_some());

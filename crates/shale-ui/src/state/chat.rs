@@ -383,6 +383,19 @@ impl ShaleUiState {
         self.active_path_cache.borrow().first_branched_row
     }
 
+    /// Returns the last message on the active path that has sibling branches (`sibling_count > 1`).
+    #[must_use]
+    pub fn last_branched_node(&self) -> Option<ActivePathNode> {
+        self.ensure_active_path_cache();
+        self.active_path_cache
+            .borrow()
+            .nodes
+            .iter()
+            .rev()
+            .find(|node| node.sibling_count > 1)
+            .copied()
+    }
+
     /// Returns the cached first pending [`ToolCallId`] along the active path, if any.
     #[must_use]
     pub fn first_pending_tool_call_id(&self) -> Option<ToolCallId> {

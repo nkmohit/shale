@@ -34,7 +34,15 @@ gpui_kit::actions!(
         SelectPreset9,
         FocusSearch,
         OpenGlobalSearch,
+        FocusComposer,
         EditAndBranch,
+        RegenerateLastResponse,
+        CopyLastResponse,
+        CopyLastCodeBlock,
+        PrevSiblingBranch,
+        NextSiblingBranch,
+        RenameActiveConversation,
+        DeleteActiveConversation,
         StopGeneration,
         ToggleSidebar,
         ToggleInspector,
@@ -270,10 +278,21 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         section: ShortcutSection::Navigation,
         label: "Search all chats",
-        notes: "No shortcut. Open it from the sidebar search button or the Command Palette",
+        notes: "Opens full-text search across all chats",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
-        actions: &[keys::<OpenGlobalSearch>(&[], &[])],
+        actions: &[keys::<OpenGlobalSearch>(
+            &["cmd-shift-f"],
+            &["ctrl-shift-f"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
+        label: "Focus composer",
+        notes: "Moves focus to the chat message composer",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<FocusComposer>(&["cmd-l"], &["ctrl-l"])],
     },
     Shortcut {
         section: ShortcutSection::Navigation,
@@ -408,6 +427,66 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<EditAndBranch>(&["cmd-e"], &["ctrl-e"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Regenerate last response",
+        notes: "Regenerates the latest assistant reply on the active branch when idle",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<RegenerateLastResponse>(&["cmd-r"], &["ctrl-r"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Copy last response",
+        notes: "Copies the Markdown of the latest non-empty assistant reply",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<CopyLastResponse>(
+            &["cmd-shift-y"],
+            &["ctrl-shift-y"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Copy last code block",
+        notes: "Copies the latest fenced code block from the active branch",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<CopyLastCodeBlock>(
+            &["cmd-shift-k"],
+            &["ctrl-shift-k"],
+        )],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Previous / next sibling branch",
+        notes: "Switches the last branched message on the active path to its previous or next sibling",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[
+            keys::<PrevSiblingBranch>(&["cmd-alt-left"], &["ctrl-alt-left"]),
+            keys::<NextSiblingBranch>(&["cmd-alt-right"], &["ctrl-alt-right"]),
+        ],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Rename active chat",
+        notes: "Opens inline rename for the active chat in the sidebar, or the focused sidebar row",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<RenameActiveConversation>(&["f2"], &["f2"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Conversation,
+        label: "Delete active chat",
+        notes: "Asks for confirmation, then permanently deletes the active chat",
+        contexts: WORKSPACE,
+        needs_explicit_choice: true,
+        actions: &[keys::<DeleteActiveConversation>(
+            &["cmd-shift-backspace"],
+            &["ctrl-shift-backspace"],
+        )],
     },
     Shortcut {
         section: ShortcutSection::Conversation,
@@ -645,6 +724,8 @@ pub(crate) fn format_keystroke(keystroke: &str, mac: bool) -> String {
         "backspace" => out.push_str(if mac { "⌫" } else { "Backspace" }),
         "up" => out.push_str(if mac { "↑" } else { "Up" }),
         "down" => out.push_str(if mac { "↓" } else { "Down" }),
+        "left" => out.push_str(if mac { "←" } else { "Left" }),
+        "right" => out.push_str(if mac { "→" } else { "Right" }),
         "escape" => out.push_str("Esc"),
         "space" => out.push_str("Space"),
         _ => out.push_str(&key.to_uppercase()),
@@ -920,7 +1001,10 @@ mod tests {
         assert_eq!(format_keystroke("cmd--", true), "⌘-");
         assert_eq!(format_keystroke("ctrl-+", false), "Ctrl++");
         assert_eq!(format_keystroke("alt-up", true), "⌥↑");
+        assert_eq!(format_keystroke("cmd-alt-left", true), "⌘⌥←");
+        assert_eq!(format_keystroke("ctrl-alt-right", false), "Ctrl+Alt+Right");
         assert_eq!(format_keystroke("ctrl-backspace", false), "Ctrl+Backspace");
+        assert_eq!(format_keystroke("f2", false), "F2");
         assert_eq!(format_keystroke("shift-f6", false), "Shift+F6");
     }
 

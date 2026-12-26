@@ -4,7 +4,7 @@ Shale is keyboard-first: every panel, mode, preset, and streaming control has a 
 
 **Discoverability tip:** Press `⌘K` (macOS) or `Ctrl+K` (Windows/Linux) to open the **Command Palette** and fuzzy-search actions with their shortcut badges. Press `⌘/` or `Ctrl+/` for the **keyboard cheat sheet**, or open **Settings → Keyboard shortcuts** (`⌘,` / `Ctrl+,`) for the same list.
 
-The palette selects the best match, so `Enter` runs it. It never preselects **Approve tool call**, **Deny tool call**, **Stop generation**, or **Quit Shale**: move to them with `↑` / `↓`, or click them. When they are the only matches, nothing is selected and `Enter` does nothing. A selected **Approve tool call** or **Deny tool call** counts only for the call that was waiting when you moved to it. When that call ends, nothing is selected until you move again.
+The palette selects the best match, so `Enter` runs it. It never preselects **Approve tool call**, **Deny tool call**, **Stop generation**, **Delete active chat**, or **Quit Shale**: move to them with `↑` / `↓`, or click them. When they are the only matches, nothing is selected and `Enter` does nothing. A selected **Approve tool call** or **Deny tool call** counts only for the call that was waiting when you moved to it. When that call ends, nothing is selected until you move again.
 
 ---
 
@@ -25,7 +25,8 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 | 4-model Arena | `⌘⇧A` | `Ctrl+Shift+A` | `ToggleArenaMode` | Switches between Chat and Arena. With Quick Ask open, opens its prompt in Arena |
 | Settings | `⌘,` | `Ctrl+,` | `OpenSettings` | Opens the Settings workspace on the last section used. Move between sections with `Tab` and `↑` / `↓`, or open one from the Command Palette |
 | Find in chat | `⌘F` | `Ctrl+F` | `FocusSearch` | Opens the find bar when the chat has messages. Focuses the sidebar filter when the sidebar has focus or the chat is empty |
-| Search all chats | — | — | `OpenGlobalSearch` | No shortcut. Open it from the sidebar search button or the Command Palette |
+| Search all chats | `⌘⇧F` | `Ctrl+Shift+F` | `OpenGlobalSearch` | Opens full-text search across all chats |
+| Focus composer | `⌘L` | `Ctrl+L` | `FocusComposer` | Moves focus to the chat message composer |
 | Toggle sidebar | `⌘B` | `Ctrl+B` | `ToggleSidebar` | Shows or collapses the chat sidebar |
 | Toggle inspector | `⌘I` | `Ctrl+I` | `ToggleInspector` | Shows or hides the Inspector (parameters, usage, MCP, branch map) |
 | Next / previous workspace region | `F6 / ⇧F6` | `F6 / Shift+F6` | `CyclePaneNext`, `CyclePanePrev` | Moves focus between the sidebar, chat messages, MCP request, composer, and Inspector |
@@ -56,6 +57,12 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 | Action | macOS | Windows / Linux | GPUI Action (`shale::*`) | Notes |
 | --- | --- | --- | --- | --- |
 | Edit & branch | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads your latest message and its attachments into the composer to create a sibling branch. Press `Esc` to cancel. An unsent draft is set aside and comes back after you cancel or send |
+| Regenerate last response | `⌘R` | `Ctrl+R` | `RegenerateLastResponse` | Regenerates the latest assistant reply on the active branch when idle |
+| Copy last response | `⌘⇧Y` | `Ctrl+Shift+Y` | `CopyLastResponse` | Copies the Markdown of the latest non-empty assistant reply |
+| Copy last code block | `⌘⇧K` | `Ctrl+Shift+K` | `CopyLastCodeBlock` | Copies the latest fenced code block from the active branch |
+| Previous / next sibling branch | `⌘⌥← / ⌘⌥→` | `Ctrl+Alt+Left / Ctrl+Alt+Right` | `PrevSiblingBranch`, `NextSiblingBranch` | Switches the last branched message on the active path to its previous or next sibling |
+| Rename active chat | `F2` | `F2` | `RenameActiveConversation` | Opens inline rename for the active chat in the sidebar, or the focused sidebar row |
+| Delete active chat | `⌘⇧⌫` | `Ctrl+Shift+Backspace` | `DeleteActiveConversation` | Asks for confirmation, then permanently deletes the active chat |
 | Compact & summarize branch | `⌘⇧M` | `Ctrl+Shift+M` | `CompactActiveBranch` | Summarizes the active branch into a new continuation branch |
 | Regenerate title | `⌘⇧R` | `Ctrl+Shift+R` | `RegenerateConversationTitle` | Generates a new title for the chat |
 | Select preset 1–9 | `⌘1 – ⌘9` | `Ctrl+1 – Ctrl+9` | `SelectPreset1` – `SelectPreset9` | Applies the preset assigned to that slot. See [Presets](#presets) |
@@ -205,7 +212,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Change section or segment | `↑` `↓` `←` `→` | `Up` `Down` `Left` `Right` | Focused Settings navigation item or Inspector reasoning-effort segment |
 | Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, model picker, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch. Closing an overlay or the artifact list returns focus to the control that opened it. If `Enter` closed the overlay and is still held, it does nothing more until you release it |
 
-**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it. Opening a Global Search hit on an inactive branch also switches to that branch (`AppCommand::RevealMessage`).
+**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`), press `⌘⌥←` / `⌘⌥→` (`Ctrl+Alt+Left` / `Ctrl+Alt+Right`) to step the last branched message on the active path (on Linux desktops that reserve `Ctrl+Alt+Left` / `Ctrl+Alt+Right` for workspace switching, use **Previous sibling branch** and **Next sibling branch** in the Command Palette), or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it. Opening a Global Search hit on an inactive branch also switches to that branch (`AppCommand::RevealMessage`).
 
 **Deleting a message or branch:** Right-click a message (or press `Shift+F10` while focus is inside it) and choose **Delete message…**, then confirm above the composer; `Esc` cancels. The message and every reply below it are removed permanently (`AppCommand::DeleteMessage`), while sibling branches are kept.
 

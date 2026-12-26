@@ -360,14 +360,14 @@ fn palette_badges_show_only_keys_that_do_what_the_entry_does(cx: &mut TestAppCon
     });
     type Setup = fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>);
     let situations: [(&str, usize, Setup); 4] = [
-        ("Chat", 11, |_, _, _| {}),
-        ("Arena", 9, |view, window, cx| {
+        ("Chat", 12, |_, _, _| {}),
+        ("Arena", 10, |view, window, cx| {
             view.set_mode(AppMode::Arena, window, cx);
         }),
-        ("Settings", 10, |view, window, cx| {
+        ("Settings", 11, |view, window, cx| {
             view.set_mode(AppMode::Settings, window, cx);
         }),
-        ("Quick Ask", 9, |view, window, cx| {
+        ("Quick Ask", 10, |view, window, cx| {
             view.open_quick_ask(window, cx)
         }),
     ];

@@ -45,6 +45,7 @@ mod arena_controls;
 mod artifact_pane;
 mod branch_map;
 mod chat;
+mod chat_shortcuts;
 mod cold_start;
 mod compact_and_large_text;
 mod composer;

@@ -1,11 +1,14 @@
 //! Sends a message, asks before paid requests, stops replies, and edits, branches and deletes
 //! messages.
 
-use gpui_kit::{Context, Window};
-use shale_core::{AppCommand, ConversationId, MessageId, NotificationLevel};
+use gpui_kit::{App, ClipboardItem, Context, Focusable as _, Window};
+use shale_core::markdown::last_fenced_code_block;
+use shale_core::{AppCommand, ConversationId, MessageId, MessageStatus, NotificationLevel, Role};
 
 use super::approval_keys::ApprovalKeyGuard;
-use crate::state::{AppMode, PaidAction, PendingSend};
+use crate::state::{
+    AppMode, ModelSelection, PaidAction, PendingSend, SidebarDisplayRow, SidebarFocusTarget,
+};
 use crate::theme::platform_shortcut;
 
 use super::{ShaleRootView, SlashSubmission};
@@ -647,5 +650,267 @@ impl ShaleRootView {
             message_id,
         });
         cx.notify();
+    }
+
+    /// Returns `true` when focus is in a text input where chat shortcuts should not fire:
+    /// any input other than the composer, or the composer while it holds text.
+    /// An empty composer holds focus by default in Chat, so shortcuts stay usable there.
+    pub(crate) fn is_typing_in_input(&self, window: &Window, cx: &App) -> bool {
+        let composer_focused = self
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if composer_focused {
+            !self.composer_input.read(cx).value().is_empty()
+        } else {
+            window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains("Input"))
+        }
+    }
+
+    /// Returns the last assistant message on the active path, if any.
+    pub(crate) fn last_assistant_message_id(&self) -> Option<MessageId> {
+        self.state
+            .active_messages()
+            .into_iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .map(|m| m.id)
+    }
+
+    /// Returns the last non-empty assistant message on the active path that can be copied.
+    pub(crate) fn last_copyable_assistant_message_id(&self) -> Option<MessageId> {
+        self.state
+            .active_messages()
+            .into_iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant && !m.content.trim().is_empty())
+            .map(|m| m.id)
+    }
+
+    /// Returns `true` when chat-level shortcuts may act on the active chat.
+    fn chat_shortcuts_enabled(&self) -> bool {
+        self.state.mode == AppMode::Chat
+            && !self.state.standalone_quick_ask
+            && !self.has_modal_overlay_open()
+    }
+
+    /// Returns the last fenced code block from the newest assistant message on the active path
+    /// that contains one.
+    pub(crate) fn last_assistant_code_block(&self) -> Option<String> {
+        self.state
+            .active_messages()
+            .into_iter()
+            .rev()
+            .filter(|m| m.role == Role::Assistant && !m.content.is_empty())
+            .find_map(|m| last_fenced_code_block(&m.content, m.status == MessageStatus::Complete))
+    }
+
+    /// Regenerates `msg_id` in `conversation_id`, checking presets, target model, and budget.
+    pub(crate) fn regenerate_message(
+        &mut self,
+        conversation_id: ConversationId,
+        msg_id: MessageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_missing_preset(cx) {
+            return;
+        }
+        let use_knowledge = self.state.uses_knowledge();
+        let Some(target) = self
+            .state
+            .active_tree
+            .as_ref()
+            .and_then(|t| t.get(msg_id))
+            .map(|m| self.state.regenerate_target(m))
+        else {
+            return;
+        };
+        let Some((provider_id, provider, model_id)) = target else {
+            self.state.notify_no_local_image_model();
+            cx.notify();
+            return;
+        };
+        let model = ModelSelection {
+            provider_id,
+            provider,
+            model_id: model_id.clone(),
+        };
+        let Ok(provider_id) = self.begin_turn(&model, cx) else {
+            return;
+        };
+        let command = AppCommand::Regenerate {
+            conversation_id,
+            assistant_message_id: msg_id,
+            provider_id,
+            provider,
+            model_id,
+            params: self.state.model_params.clone(),
+            use_knowledge,
+            preset_id: self.state.active_preset_for_command(),
+        };
+        self.request_paid_command(PaidAction::Regenerate, conversation_id, command, window, cx);
+    }
+
+    /// Regenerates the last assistant reply on the active path unless generation is in progress.
+    pub(crate) fn regenerate_last_response(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        let Some(conversation_id) = self.state.active_conversation_id() else {
+            return;
+        };
+        if self.state.is_streaming() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Reply in progress",
+                "Wait for the reply to finish or stop it, then regenerate.",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(msg_id) = self.last_assistant_message_id() else {
+            return;
+        };
+        self.regenerate_message(conversation_id, msg_id, window, cx);
+    }
+
+    /// Copies the Markdown of the last non-empty assistant reply on the active path.
+    pub(crate) fn copy_last_response(&mut self, cx: &mut Context<Self>) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        let Some(msg_id) = self.last_copyable_assistant_message_id() else {
+            return;
+        };
+        self.copy_message_markdown(msg_id, cx);
+    }
+
+    /// Copies the last fenced code block from the active path's assistant replies.
+    pub(crate) fn copy_last_code_block(&mut self, cx: &mut Context<Self>) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        let Some(code) = self.last_assistant_code_block() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.state.announce("Copied code block");
+        cx.notify();
+    }
+
+    /// Steps the last branched message on the active path to its previous (`-1`) or next (`1`) sibling.
+    pub(crate) fn switch_last_sibling_branch(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        let Some(conversation_id) = self.state.active_conversation_id() else {
+            return;
+        };
+        let Some(node) = self.state.last_branched_node() else {
+            return;
+        };
+        let target_id = match delta.cmp(&0) {
+            std::cmp::Ordering::Less => node.prev_sibling_id,
+            std::cmp::Ordering::Greater => node.next_sibling_id,
+            std::cmp::Ordering::Equal => return,
+        };
+        let Some(target_id) = target_id else {
+            return;
+        };
+        self.switch_branch(conversation_id, node.message_id, delta, cx);
+        if let Some(updated) = self
+            .state
+            .active_row_index(target_id)
+            .and_then(|row| self.state.active_path_node(row))
+        {
+            self.state.announce(format!(
+                "Branch {} of {}",
+                updated.sibling_index + 1,
+                updated.sibling_count
+            ));
+        }
+    }
+
+    /// Renames the focused sidebar folder or chat when sidebar rows have keyboard focus, or falls
+    /// back to renaming the active chat.
+    pub(crate) fn rename_focused_sidebar_or_active_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        if self.try_rename_focused_sidebar_target(window, cx) {
+            return;
+        }
+        self.begin_rename_active_conversation(window, cx);
+    }
+
+    /// Expands the sidebar if needed and opens inline rename for the active conversation.
+    pub(crate) fn begin_rename_active_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        let Some(conversation_id) = self.state.active_conversation_id() else {
+            return;
+        };
+        let Some(folder_id) = self
+            .state
+            .conversations
+            .iter()
+            .find(|c| c.id == conversation_id)
+            .map(|c| c.folder_id)
+        else {
+            return;
+        };
+        self.state.sidebar_collapsed = false;
+        if let Some(folder_id) = folder_id {
+            self.state.collapsed_folders.remove(&folder_id);
+        }
+        if !self.state.sidebar_search_query.is_empty()
+            && !self.state.sidebar_display_rows().iter().any(|row| {
+                matches!(
+                    row,
+                    SidebarDisplayRow::Conversation {
+                        conversation_id: id,
+                        ..
+                    } if *id == conversation_id
+                )
+            })
+        {
+            self.sidebar_search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.state.set_sidebar_search_query(String::new());
+        }
+        let target = SidebarFocusTarget::Conversation(conversation_id);
+        self.state.sidebar_focus = Some(target);
+        self.state.bump_sidebar_generation();
+        self.reveal_sidebar_focus(cx);
+        self.begin_sidebar_rename(target, window, cx);
+    }
+
+    /// Opens the delete confirmation dialog for the active conversation.
+    pub(crate) fn request_delete_active_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        let Some(conversation_id) = self.state.active_conversation_id() else {
+            return;
+        };
+        self.request_delete_conversation(conversation_id, window, cx);
     }
 }
