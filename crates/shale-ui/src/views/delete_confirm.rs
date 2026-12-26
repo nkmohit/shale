@@ -53,19 +53,19 @@ fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) 
             )
         }
         DeleteTarget::ApiKey { .. } | DeleteTarget::WebSearchKey { .. } => (
-            "Delete API key?",
+            "Remove API key?",
             format!(
                 "The API key for “{name}” will be removed from the OS keychain. This cannot be undone."
             ),
-            "Delete key",
+            "Remove API key",
         ),
         DeleteTarget::ProviderConfig { .. } => (
-            "Remove provider?",
+            "Delete provider?",
             format!(
-                "The configuration for “{name}” will be removed. A saved API key stays in the OS \
-                 keychain; clear the key first to remove it too."
+                "The configuration for “{name}” will be deleted. A saved API key stays in the OS \
+                 keychain; remove the API key first to remove it too."
             ),
-            "Remove",
+            "Delete provider",
         ),
         DeleteTarget::Preset { .. } => (
             "Delete preset?",
@@ -80,7 +80,7 @@ fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) 
             "Delete",
         ),
         DeleteTarget::KnowledgeFolder { question, .. } => {
-            ("Remove knowledge folder?", question.clone(), "Remove")
+            ("Stop indexing folder?", question.clone(), "Stop indexing")
         }
         DeleteTarget::McpServer { .. } => (
             "Delete MCP server?",

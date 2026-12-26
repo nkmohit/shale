@@ -379,6 +379,7 @@ impl ShaleRootView {
                                     .xsmall()
                                     .icon(IconName::Delete)
                                     .accessibility_label(format!("Delete MCP server {name}"))
+                                    .tooltip(format!("Delete MCP server {name}"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.request_delete(
                                             DeleteTarget::McpServer {
@@ -515,13 +516,20 @@ impl ShaleRootView {
             } else {
                 div().min_w_0().child(val_input)
             };
+            let secret_key = row.key_input.read(cx).value().trim().to_owned();
+            let remove_secret_label = if secret_key.is_empty() {
+                "Remove secret".to_owned()
+            } else {
+                format!("Remove secret {secret_key}")
+            };
             let remove_btn = Button::new(SharedString::from(format!(
                 "settings-mcp-secret-remove-{idx}"
             )))
             .ghost()
             .xsmall()
             .icon(IconName::Close)
-            .tooltip("Remove secret")
+            .accessibility_label(remove_secret_label.clone())
+            .tooltip(remove_secret_label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.remove_mcp_secret_row(idx, cx);
             }));

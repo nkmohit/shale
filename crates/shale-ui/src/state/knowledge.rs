@@ -132,7 +132,7 @@ impl KnowledgeFolder {
             "The folder is already turned off, so chats do not use it."
         };
         format!(
-            "Remove “{}” and delete its {index}? Your own files stay where they are. {alternative}",
+            "Stop indexing “{}” and delete its {index}? Your own files stay where they are. {alternative}",
             self.name
         )
     }

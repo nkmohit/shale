@@ -216,6 +216,7 @@ impl ShaleRootView {
                                     .xsmall()
                                     .icon(IconName::Delete)
                                     .accessibility_label(format!("Delete prompt {}", tpl.command))
+                                    .tooltip(format!("Delete prompt {}", tpl.command))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.request_delete(
                                             DeleteTarget::PromptTemplate {

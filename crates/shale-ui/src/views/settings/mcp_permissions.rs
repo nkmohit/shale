@@ -157,6 +157,7 @@ impl ShaleRootView {
                         .xsmall()
                         .label("Revoke all grants")
                         .accessibility_label(format!("Revoke all grants of {server_name}"))
+                        .tooltip(format!("Revoke all grants of {server_name}"))
                         .disabled(!has_grants)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.revoke_server_always_allow(&revoke_all_id, cx);

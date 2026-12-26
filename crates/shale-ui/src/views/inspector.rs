@@ -785,8 +785,8 @@ impl ShaleRootView {
                                     .icon(IconName::Close)
                                     .min_w(MIN_POINTER_TARGET)
                                     .min_h(MIN_POINTER_TARGET)
-                                    .accessibility_label(format!("Cancel indexing folder {idx}"))
-                                    .tooltip("Cancel indexing")
+                                    .accessibility_label(format!("Cancel indexing {name}"))
+                                    .tooltip(format!("Cancel indexing {name}"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::CancelKnowledgeIndex {
                                             folder_id: folder_id_index.clone(),
@@ -803,8 +803,11 @@ impl ShaleRootView {
                                     .min_h(MIN_POINTER_TARGET)
                                     .icon(IconName::RefreshCw)
                                     .disabled(folder.is_being_indexed())
-                                    .accessibility_label(format!("Reindex folder {}", folder.name))
-                                    .tooltip(folder.index_action())
+                                    .accessibility_label(format!(
+                                        "{} {name}",
+                                        folder.index_action()
+                                    ))
+                                    .tooltip(format!("{} {name}", folder.index_action()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
                                             folder_id: folder_id_index.clone(),
@@ -821,8 +824,10 @@ impl ShaleRootView {
                                     .min_w(MIN_POINTER_TARGET)
                                     .min_h(MIN_POINTER_TARGET)
                                     .icon(IconName::Delete)
-                                    .accessibility_label(format!("Remove folder {}", folder.name))
-                                    .tooltip("Remove folder")
+                                    .accessibility_label(format!("Stop indexing {name}"))
+                                    .tooltip(format!(
+                                        "Stop indexing {name} (files on disk are kept)"
+                                    ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.request_delete(
                                             DeleteTarget::KnowledgeFolder {

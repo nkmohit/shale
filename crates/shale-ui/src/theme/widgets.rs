@@ -1,6 +1,7 @@
 //! Small elements that many views share.
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     AnyView, App, Div, FontWeight, Hsla, Pixels, SharedString, Styled as _, Window, div,
@@ -74,7 +75,7 @@ pub fn text_tooltip(
                 .id("text-tooltip")
                 .test_support()
                 .max_w(TOOLTIP_MAX_WIDTH)
-                .child(text.clone())
+                .child(div().child(text.clone()).test_text(text.clone()))
         })
         .build(window, cx)
     }

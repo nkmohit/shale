@@ -312,7 +312,10 @@ impl ShaleRootView {
                                     .danger()
                                     .xsmall()
                                     .icon(IconName::Delete)
-                                    .accessibility_label(format!("Remove knowledge folder {name}"))
+                                    .accessibility_label(format!("Stop indexing {name}"))
+                                    .tooltip(format!(
+                                        "Stop indexing {name} (files on disk are kept)"
+                                    ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.request_delete(
                                             DeleteTarget::KnowledgeFolder {
