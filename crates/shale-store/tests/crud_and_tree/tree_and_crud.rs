@@ -537,6 +537,18 @@ fn recover_interrupted_messages_rewrites_unfinished_tool_calls_611() {
     );
     store.insert_message(&corrupt_msg).unwrap();
     let conn = Connection::open(&db_path).unwrap();
+    // Register stubs for the SQL functions referenced by the V26 `messages_fts_update`
+    // trigger so SQLite can prepare the raw UPDATE; the row stays streaming so the
+    // trigger body does not run.
+    let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8
+        | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+        | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("shale_fts_text", 1, flags, |ctx| ctx.get::<String>(0))
+        .unwrap();
+    conn.create_scalar_function("shale_fts_tool_text", 1, flags, |_| Ok(String::new()))
+        .unwrap();
+    conn.create_scalar_function("shale_fts_attachment_text", 1, flags, |_| Ok(String::new()))
+        .unwrap();
     conn.execute(
         "UPDATE messages SET tool_calls_json = 'not-json' WHERE id = ?1",
         rusqlite::params![corrupt_msg.id.to_string()],
