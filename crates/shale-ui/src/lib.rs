@@ -83,6 +83,7 @@ pub use views::overlays::parse_highlighted_snippet;
 pub use views::quick_ask::STANDALONE_QUICK_ASK_MIN_SIZE;
 pub use views::startup_error::{StartupErrorAction, StartupErrorView};
 pub use views::{
-    KeyRepeatProbe, McpFormTransport, NewWindowCallback, RssVisibilityCallback, ShaleRootView,
-    SidebarMetrics, save_open_rating_notes, set_key_repeat_probe,
+    KeyRepeatProbe, McpFormTransport, NewWindowCallback, PromoteQuickAskCallback,
+    RssVisibilityCallback, ShaleRootView, SidebarMetrics, save_open_rating_notes,
+    set_key_repeat_probe,
 };

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, Pixels, WeakEntity, WindowBounds,
-    WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, AsyncApp, Bounds, DisplayId, Entity, Pixels, WeakEntity,
+    WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use shale_app::cli::{
     DatabaseLocationNotice, RestoreNotice, StartupNotice, adjust_event_for_secret_status,
@@ -33,13 +33,14 @@ use shale_store::secrets::{
 };
 use shale_store::{MaintenanceReport, StorageMaintenance, Store};
 use shale_ui::{
-    CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, RssVisibilityCallback,
-    STANDALONE_QUICK_ASK_MIN_SIZE, ShaleRootView, ShaleUiState,
+    CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, PromoteQuickAskCallback,
+    RssVisibilityCallback, STANDALONE_QUICK_ASK_MIN_SIZE, ShaleRootView, ShaleUiState,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
+use crate::cursor_display::{cursor_display_id, resolve_display_id};
 use crate::hotkey_router::{HotkeyWindowRouter, run_hotkey_event_loop};
 use crate::notice_router::{NoticeRouter, run_notice_loop};
 use crate::session::{
@@ -52,12 +53,19 @@ const MIN_WINDOW_SIZE: (f32, f32) = (900.0, 600.0);
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
 
-/// Whether a launch from another process can bring an open window to the front.
-///
-/// Wayland does not let an application raise its own window, and X11 window managers
-/// often only mark it as urgent. A new window does appear in front of the user there.
-pub(crate) const LAUNCH_CAN_RAISE_WINDOWS: bool =
-    !cfg!(any(target_os = "linux", target_os = "freebsd"));
+/// Window creation and activation requests handled by [`spawn_secondary_window_loop`].
+pub(crate) enum WindowRequest {
+    /// Opens a new workspace window, optionally focused on a conversation.
+    Workspace(Option<ConversationId>),
+    /// Opens a dedicated floating Quick Ask panel over the active display/Space.
+    OpenQuickAsk,
+    /// Opens or focuses a workspace window showing a conversation promoted from
+    /// `from_window`, closing `from_window` afterward so the app never exits during handoff.
+    PromoteQuickAsk {
+        from_window: gpui_kit::WindowId,
+        conversation_id: ConversationId,
+    },
+}
 
 /// Returns the user's home directory from the environment, without any filesystem I/O.
 fn home_dir_from_env() -> Option<PathBuf> {
@@ -279,13 +287,11 @@ fn report_window_closed(
 
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: LazyEventBroadcaster,
-    pub(crate) new_window_rx: mpsc::Receiver<Option<ConversationId>>,
+    pub(crate) new_window_rx: mpsc::Receiver<WindowRequest>,
     /// Requests handed over by later `shale` launches on the same database.
     pub(crate) launch_rx: mpsc::Receiver<ForwardedLaunch>,
     /// Resolves once the primary window is open.
     pub(crate) primary_opened_rx: oneshot::Receiver<()>,
-    /// See [`LAUNCH_CAN_RAISE_WINDOWS`].
-    pub(crate) launch_can_raise_windows: bool,
     /// Whether the first workspace window opens at the saved place and with the saved chat,
     /// because the primary window is a Quick Ask one.
     pub(crate) restore_first_workspace: bool,
@@ -293,6 +299,7 @@ pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
     pub(crate) refused_commands: watch::Receiver<RefusedCommands>,
     pub(crate) on_new_window: NewWindowCallback,
+    pub(crate) on_promote_to_chat: PromoteQuickAskCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) rss_coordinator: Arc<RssWindowCoordinator>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
@@ -318,6 +325,8 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) startup_trace: StartupTracer,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
+    pub(crate) on_open_quick_ask: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) on_promote_to_chat: PromoteQuickAskCallback,
     pub(crate) event_rx: CoreEventReceiver,
     pub(crate) notice_rx: Option<mpsc::Receiver<Notice>>,
     pub(crate) refused_commands: watch::Receiver<RefusedCommands>,
@@ -381,40 +390,69 @@ fn normal_bounds(options: &WindowOptions) -> Bounds<Pixels> {
     options.window_bounds.unwrap_or_default().get_bounds()
 }
 
+/// Options for the standalone floating Quick Ask panel.
+///
+/// Uses [`WindowKind::PopUp`] so macOS places it in a non-activating `NSPanel` at
+/// `NSPopUpWindowLevel` with `CanJoinAllSpaces | FullScreenAuxiliary` (so it appears
+/// over full-screen apps without switching Spaces), and Windows creates a borderless
+/// topmost tool window. The panel is centered on `cursor_display` when connected,
+/// falling back to the active window's display and then the primary display.
+pub(crate) fn quick_ask_window_options(
+    cursor_display: Option<DisplayId>,
+    cx: &mut gpui::App,
+) -> WindowOptions {
+    let active_window_display = cx.active_window().and_then(|handle| {
+        handle
+            .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
+            .ok()
+            .flatten()
+    });
+    let available: Vec<DisplayId> = cx.displays().into_iter().map(|d| d.id()).collect();
+    let primary = cx.primary_display().map(|d| d.id());
+    let display_id = resolve_display_id(cursor_display, active_window_display, &available, primary);
+    let (min_width, min_height) = STANDALONE_QUICK_ASK_MIN_SIZE;
+    with_app_id(WindowOptions {
+        kind: WindowKind::PopUp,
+        window_bounds: Some(WindowBounds::centered(
+            display_id,
+            size(px(680.), px(420.)),
+            cx,
+        )),
+        display_id,
+        window_min_size: Some(size(px(min_width), px(min_height))),
+        titlebar: None,
+        focus: true,
+        show: true,
+        ..Default::default()
+    })
+}
+
 /// Options of the first window. `last_placement` is where the last used workspace
-/// window was. Quick Ask always opens centered.
+/// window was. Quick Ask always opens centered as a floating panel on the cursor display.
 fn primary_window_options(
     quick_ask: bool,
     last_placement: Option<&WindowPlacement>,
-    cx: &gpui::App,
+    cx: &mut gpui::App,
 ) -> WindowOptions {
-    let options = if quick_ask {
-        let (min_width, min_height) = STANDALONE_QUICK_ASK_MIN_SIZE;
-        WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(420.)), cx)),
-            window_min_size: Some(size(px(min_width), px(min_height))),
-            titlebar: None,
-            ..Default::default()
-        }
-    } else {
-        let (display_id, window_bounds) = last_placement
-            .and_then(|placement| restored_window_bounds(placement, MIN_WINDOW_SIZE, cx))
-            .map_or_else(
-                || {
-                    let default_size = size(px(1440.), px(900.));
-                    (None, WindowBounds::centered(None, default_size, cx))
-                },
-                |(display_id, bounds)| (Some(display_id), bounds),
-            );
-        WindowOptions {
-            window_bounds: Some(window_bounds),
-            // The bounds are only valid on this screen.
-            display_id,
-            window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
-            ..TitleBar::window_options()
-        }
-    };
-    with_app_id(options)
+    if quick_ask {
+        return quick_ask_window_options(cursor_display_id(cx), cx);
+    }
+    let (display_id, window_bounds) = last_placement
+        .and_then(|placement| restored_window_bounds(placement, MIN_WINDOW_SIZE, cx))
+        .map_or_else(
+            || {
+                let default_size = size(px(1440.), px(900.));
+                (None, WindowBounds::centered(None, default_size, cx))
+            },
+            |(display_id, bounds)| (Some(display_id), bounds),
+        );
+    with_app_id(WindowOptions {
+        window_bounds: Some(window_bounds),
+        // The bounds are only valid on this screen.
+        display_id,
+        window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
+        ..TitleBar::window_options()
+    })
 }
 
 fn secondary_window_options(cx: &gpui::App) -> WindowOptions {
@@ -446,19 +484,63 @@ fn bring_launched_window_forward(
     window.activate_window();
 }
 
+/// Gives keyboard focus to a floating Quick Ask panel without activating the whole
+/// application (`cx.activate(true)`), so macOS never switches Spaces away from a
+/// full-screen app to reveal the main workspace window.
+fn focus_quick_ask_panel(activation_token: Option<&ActivationToken>, window: &mut gpui::Window) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(token) = activation_token
+            && crate::wayland_activation::activate_with_token(window, token)
+        {
+            return;
+        }
+        if let Ok(raw_window) = raw_window_handle::HasWindowHandle::window_handle(window)
+            && let raw_window_handle::RawWindowHandle::Xcb(xcb) = raw_window.as_raw()
+        {
+            // X11 `WindowKind::PopUp` sets `override_redirect`, so the window manager
+            // ignores `_NET_ACTIVE_WINDOW`. Raise and focus the mapped window directly.
+            let xid = xcb.window.get();
+            window.on_next_frame(move |_, cx| {
+                cx.background_executor()
+                    .spawn(async move { focus_x11_popup(xid) })
+                    .detach();
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = activation_token;
+    window.activate_window();
+}
+
+/// Raises and sets input focus on an X11 `override_redirect` Quick Ask popup window.
+#[cfg(target_os = "linux")]
+fn focus_x11_popup(xid: u32) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, InputFocus, StackMode};
+
+    let Ok((conn, _)) = x11rb::connect(None) else {
+        return;
+    };
+    let _ = conn.configure_window(xid, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+    let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, xid, x11rb::CURRENT_TIME);
+    let _ = conn.flush();
+}
+
 /// Spawns the listener that opens further windows sharing the single `ShaleEngine` & `Store`,
-/// for in-app requests and for launches forwarded by a second `shale` process.
+/// for in-app requests, global Quick Ask triggers, promote-to-chat handoffs, and launches
+/// forwarded by a second `shale` process.
 pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWindowBridgeConfig) {
     let SecondaryWindowBridgeConfig {
         event_broadcaster,
         mut new_window_rx,
         mut launch_rx,
         primary_opened_rx,
-        launch_can_raise_windows,
         mut restore_first_workspace,
         on_window_command,
         refused_commands,
         on_new_window,
+        on_promote_to_chat,
         rss_atomic,
         rss_coordinator,
         deferred_secrets,
@@ -479,28 +561,50 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
         // single-instance guard, which must not end in-app window requests.
         let mut launch_open = true;
         loop {
-            let (mut target_conv, launch) = tokio::select! {
+            let (mut target_conv, quick_ask, launch, close_after_open) = tokio::select! {
                 biased;
                 () = ui_stop.cancelled() => break,
                 req = new_window_rx.recv() => match req {
-                    Some(conv_id) => (conv_id, None),
+                    Some(WindowRequest::Workspace(conv_id)) => (conv_id, false, None, None),
+                    Some(WindowRequest::OpenQuickAsk) => (None, true, None, None),
+                    Some(WindowRequest::PromoteQuickAsk { from_window, conversation_id }) => {
+                        let existing = cx.update(|cx| {
+                            hotkey_router.most_recent_workspace_window(cx)
+                        });
+                        if let Some((ws_handle, ws_view)) = existing {
+                            cx.update(|cx| {
+                                let _ = ws_handle.update(cx, |_, window, cx| {
+                                    ws_view.update(cx, |view, cx| {
+                                        view.open_conversation_in_chat(conversation_id, window, cx);
+                                    });
+                                    cx.activate(true);
+                                    window.activate_window();
+                                });
+                                if let Some(qa_handle) = hotkey_router.handle_of(from_window, cx) {
+                                    let _ = qa_handle.update(cx, |_, window, _| {
+                                        window.remove_window();
+                                    });
+                                }
+                            });
+                            continue;
+                        }
+                        (Some(conversation_id), false, None, Some(from_window))
+                    }
                     None => break,
                 },
                 req = launch_rx.recv(), if launch_open => match req {
                     Some(launch) if launch.is_abandoned() => continue,
-                    Some(launch) => (None, Some(launch)),
+                    Some(launch) => {
+                        let is_qa = launch.request().kind == LaunchKind::QuickAsk;
+                        (None, is_qa, Some(launch), None)
+                    }
                     None => {
                         launch_open = false;
                         continue;
                     }
                 },
             };
-            let quick_ask = launch
-                .as_ref()
-                .is_some_and(|launch| launch.request().kind == LaunchKind::QuickAsk);
-            if quick_ask
-                && cx.update(|cx| hotkey_router.show_quick_ask(launch_can_raise_windows, cx))
-            {
+            if quick_ask && launch.is_some() && cx.update(|cx| hotkey_router.show_quick_ask(cx)) {
                 if let Some(launch) = launch {
                     launch.confirm_shown();
                 }
@@ -517,6 +621,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                 Arc::new(move |cmd: AppCommand| send_window_command(win_id, cmd));
             let win_cmd = Arc::clone(&on_command);
             let win_new_win = Arc::clone(&on_new_window);
+            let win_promote = Arc::clone(&on_promote_to_chat);
             let win_secrets = Arc::clone(&deferred_secrets);
             let win_hotkeys = hotkey_router.clone();
             let win_session = Arc::clone(&session);
@@ -550,7 +655,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let sec_rss_cb = rss_coordinator.visibility_callback(sec_rss_slot);
             let open_secondary = cx.update(|cx| {
                 let opts = if quick_ask {
-                    primary_window_options(true, None, cx)
+                    quick_ask_window_options(cursor_display_id(cx), cx)
                 } else if restore {
                     primary_window_options(false, last_placement.as_ref(), cx)
                 } else {
@@ -561,6 +666,8 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                     let view = cx.new(|cx| {
                         let view = if quick_ask {
                             ShaleRootView::quick_ask_window(win_state, win_cmd, window, cx)
+                                .with_new_window_callback(win_new_win)
+                                .with_promote_to_chat_callback(win_promote)
                         } else {
                             ShaleRootView::with_state(win_state, win_cmd, window, cx)
                                 .with_new_window_callback(win_new_win)
@@ -598,17 +705,39 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let close_subscription = cx
                 .update(|cx| report_window_closed(cx, win_handle, win_id, close_cmd));
 
-            if let Some(launch) = launch {
+            if quick_ask {
+                let token = launch
+                    .as_ref()
+                    .and_then(|l| l.request().activation_token.as_ref());
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    focus_quick_ask_panel(token, window);
+                    let _ = win_view.update(cx, |view, cx| {
+                        view.focus_quick_ask_input(window, cx);
+                    });
+                });
+                cx.update(|cx| {
+                    hotkey_router.close_unused_quick_asks(win_handle.window_id(), cx);
+                });
+            } else if let Some(ref launch) = launch {
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let token = launch.request().activation_token.as_ref();
                     bring_launched_window_forward(token, window, cx);
                 });
-                if quick_ask {
-                    cx.update(|cx| {
-                        hotkey_router.close_unused_quick_asks(win_handle.window_id(), cx);
-                    });
-                }
+            } else if close_after_open.is_some() {
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    cx.activate(true);
+                    window.activate_window();
+                });
+            }
+            if let Some(launch) = launch {
                 launch.confirm_shown();
+            }
+            if let Some(from_window) = close_after_open {
+                cx.update(|cx| {
+                    if let Some(qa_handle) = hotkey_router.handle_of(from_window, cx) {
+                        let _ = qa_handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                });
             }
 
             // Hydrate SecretStoreStatus on the secondary window without duplicating
@@ -813,6 +942,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         startup_trace,
         on_command,
         on_new_window,
+        on_open_quick_ask,
+        on_promote_to_chat,
         event_rx,
         notice_rx,
         refused_commands,
@@ -906,6 +1037,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         let view = cx.new(|cx| {
             if quick_ask {
                 ShaleRootView::quick_ask_window(initial_state, on_command, window, cx)
+                    .with_new_window_callback(on_new_window)
+                    .with_promote_to_chat_callback(on_promote_to_chat)
             } else {
                 let view = ShaleRootView::with_state(initial_state, on_command, window, cx)
                     .with_new_window_callback(on_new_window);
@@ -916,6 +1049,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 }
             }
         });
+        if quick_ask {
+            focus_quick_ask_panel(None, window);
+        }
         primary_hotkeys.register(&view, window, cx);
         if track_session {
             track_window(
@@ -1179,7 +1315,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         // during startup stay queued, but it outlives that window.
         let hotkey_stop = shutdown.ui_stop_token();
         cx.spawn(async move |cx| {
-            run_hotkey_event_loop(hotkey_router, hotkey_rx, hotkey_stop, cx).await;
+            run_hotkey_event_loop(hotkey_router, hotkey_rx, on_open_quick_ask, hotkey_stop, cx)
+                .await;
         })
         .detach();
 
@@ -1360,13 +1497,13 @@ mod tests {
                     session: empty_session(),
                     launch_rx: mpsc::channel(1).1,
                     primary_opened_rx: oneshot::channel().1,
-                    launch_can_raise_windows: true,
                     restore_first_workspace: false,
                     event_broadcaster: events.clone().into(),
                     new_window_rx,
                     on_window_command: Arc::new(|_, _| {}),
                     refused_commands: watch::channel(RefusedCommands::default()).1,
                     on_new_window: Arc::new(|_| {}),
+                    on_promote_to_chat: Arc::new(|_, _| {}),
                     rss_atomic: Arc::new(AtomicU64::new(0)),
                     rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
                     deferred_secrets: memory_secrets(),
@@ -1378,7 +1515,9 @@ mod tests {
         cx.run_until_parked();
 
         for _ in 0..2 {
-            new_window_tx.try_send(None).expect("window loop is alive");
+            new_window_tx
+                .try_send(WindowRequest::Workspace(None))
+                .expect("window loop is alive");
             cx.run_until_parked();
             assert_eq!(events.receiver_count(), 1);
 
@@ -1442,6 +1581,8 @@ mod tests {
                     startup_trace: StartupTracer::disabled(),
                     on_command: Arc::new(|_| {}),
                     on_new_window: Arc::new(|_| {}),
+                    on_open_quick_ask: Arc::new(|| {}),
+                    on_promote_to_chat: Arc::new(|_, _| {}),
                     event_rx,
                     notice_rx: None,
                     refused_commands: watch::channel(RefusedCommands::default()).1,
@@ -1615,7 +1756,6 @@ mod tests {
                     session: SessionRecorder::load(&store),
                     launch_rx: mpsc::channel(1).1,
                     primary_opened_rx: oneshot::channel().1,
-                    launch_can_raise_windows: true,
                     restore_first_workspace: true,
                     event_broadcaster: events.clone().into(),
                     new_window_rx,
@@ -1624,6 +1764,7 @@ mod tests {
                     }),
                     refused_commands: watch::channel(RefusedCommands::default()).1,
                     on_new_window: Arc::new(|_| {}),
+                    on_promote_to_chat: Arc::new(|_, _| {}),
                     rss_atomic: Arc::new(AtomicU64::new(0)),
                     rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
                     deferred_secrets: memory_secrets(),
@@ -1633,7 +1774,9 @@ mod tests {
             );
         });
         for expected in [vec![saved_id], Vec::new()] {
-            new_window_tx.try_send(None).expect("window loop runs");
+            new_window_tx
+                .try_send(WindowRequest::Workspace(None))
+                .expect("window loop runs");
             cx.run_until_parked();
             let selected: Vec<_> = std::iter::from_fn(|| command_rx.try_recv().ok())
                 .filter_map(|command| match command {
@@ -1665,7 +1808,6 @@ mod tests {
                     session: empty_session(),
                     launch_rx: mpsc::channel(1).1,
                     primary_opened_rx: oneshot::channel().1,
-                    launch_can_raise_windows: true,
                     restore_first_workspace: false,
                     event_broadcaster: events.clone().into(),
                     new_window_rx,
@@ -1674,6 +1816,7 @@ mod tests {
                     }),
                     refused_commands: watch::channel(RefusedCommands::default()).1,
                     on_new_window: Arc::new(|_| {}),
+                    on_promote_to_chat: Arc::new(|_, _| {}),
                     rss_atomic: Arc::new(AtomicU64::new(0)),
                     rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
                     deferred_secrets: secrets,
@@ -1704,7 +1847,7 @@ mod tests {
         let open_chat = Conversation::new("Open");
         let open_id = open_chat.id;
         new_window_tx
-            .try_send(Some(open_id))
+            .try_send(WindowRequest::Workspace(Some(open_id)))
             .expect("window loop runs");
         cx.run_until_parked();
         let _ = events.send(CoreEvent::ConversationLoaded {
@@ -1953,6 +2096,27 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn quick_ask_window_options_uses_popup_kind_and_cursor_display(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let primary = cx.primary_display().map(|d| d.id());
+            let opts = quick_ask_window_options(primary, cx);
+            assert_eq!(opts.kind, WindowKind::PopUp);
+            assert_eq!(opts.display_id, primary);
+            assert_eq!(opts.app_id.as_deref(), Some(APP_ID));
+            assert!(opts.titlebar.is_none());
+            assert!(opts.focus);
+            assert!(opts.show);
+            assert!(opts.window_bounds.is_some());
+
+            // A disconnected cursor display falls back cleanly to the primary display.
+            let stale = DisplayId::new(u64::MAX);
+            let fallback = quick_ask_window_options(Some(stale), cx);
+            assert_eq!(fallback.kind, WindowKind::PopUp);
+            assert_eq!(fallback.display_id, primary);
+        });
+    }
+
     /// Two production secondary windows, both with the performance chip on, plus the
     /// fan-out task, driven by hand-published readings instead of the engine's sampler.
     struct RssHarness {
@@ -1961,7 +2125,7 @@ mod tests {
         coordinator: Arc<RssWindowCoordinator>,
         windows: Vec<RssTestWindow>,
         ui_stop: CancellationToken,
-        _new_window_tx: mpsc::Sender<Option<ConversationId>>,
+        _new_window_tx: mpsc::Sender<WindowRequest>,
         _events: LazyEventBroadcaster,
     }
 
@@ -1997,13 +2161,13 @@ mod tests {
                         session: empty_session(),
                         launch_rx: mpsc::channel(1).1,
                         primary_opened_rx: oneshot::channel().1,
-                        launch_can_raise_windows: true,
                         restore_first_workspace: false,
                         event_broadcaster: events.clone(),
                         new_window_rx,
                         on_window_command: Arc::new(|_, _| {}),
                         refused_commands: watch::channel(RefusedCommands::default()).1,
                         on_new_window: Arc::new(|_| {}),
+                        on_promote_to_chat: Arc::new(|_, _| {}),
                         rss_atomic: Arc::new(AtomicU64::new(0)),
                         rss_coordinator: Arc::clone(&coordinator),
                         deferred_secrets: secrets,
@@ -2013,7 +2177,9 @@ mod tests {
                 );
             });
             for _ in 0..2 {
-                new_window_tx.try_send(None).expect("window loop is alive");
+                new_window_tx
+                    .try_send(WindowRequest::Workspace(None))
+                    .expect("window loop is alive");
             }
             cx.run_until_parked();
 

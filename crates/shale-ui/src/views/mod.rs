@@ -119,6 +119,11 @@ use root_files::{name_kept_by_save_panel, save_panel_may_have_shortened};
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 
+/// Callback invoked when a standalone Quick Ask window has saved a promoted chat
+/// and asks the host to open or activate a workspace window for it before closing
+/// the panel (`(quick_ask_window_id, conversation_id)`).
+pub type PromoteQuickAskCallback = Arc<dyn Fn(gpui_kit::WindowId, ConversationId) + Send + Sync>;
+
 /// Callback invoked whenever a window's live-RSS indicator visibility changes
 /// (`true` when the window is focused, visible, wide enough for the titlebar perf chip,
 /// and the performance chip is enabled; `false` otherwise or when dropped).
@@ -236,6 +241,7 @@ pub struct ShaleRootView {
     pub state: ShaleUiState,
     on_command: CommandCallback,
     on_new_window: Option<NewWindowCallback>,
+    on_promote_to_chat: Option<PromoteQuickAskCallback>,
     focus_handle: FocusHandle,
     quick_ask_previous_focus: Option<FocusHandle>,
     /// Focus-trap container of the delete confirmation dialog.
@@ -244,6 +250,9 @@ pub struct ShaleRootView {
     delete_confirm_previous_focus: Option<FocusHandle>,
     /// Conversation that the standalone Quick Ask window is saving before it closes.
     standalone_save: Option<ConversationId>,
+    /// Prevents invoking `on_promote_to_chat` twice if `ConversationLoaded` arrives again
+    /// before the host closes the standalone panel.
+    standalone_promote_dispatched: bool,
     /// That save, or the one of `promoting_quick_ask`, failed, so the answer on screen is the
     /// only copy and edits must not clear it.
     standalone_save_failed: bool,
