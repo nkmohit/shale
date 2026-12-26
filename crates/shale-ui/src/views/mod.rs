@@ -429,6 +429,8 @@ pub struct ShaleRootView {
     composer_attachment_preview_cache: RefCell<composer::ComposerAttachmentPreviewCache>,
     /// Bounded cache of decoded model-generated images.
     generated_image_cache: RefCell<generated_image::GeneratedImageCache>,
+    /// Bounded cache of sanitized, rasterized SVG artifact previews.
+    svg_preview_cache: RefCell<artifact_pane::SvgPreviewCache>,
     /// Draft text and token estimates shared by the composer and the Inspector. Updated at the
     /// start of every render in Chat mode.
     composer_turn: composer_turn::ComposerTurn,

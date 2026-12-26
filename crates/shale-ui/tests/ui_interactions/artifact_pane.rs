@@ -1697,3 +1697,179 @@ fn artifact_pane_keeps_scroll_position_while_the_artifact_is_written(cx: &mut Te
     stream(&mut vcx, &view, conv_id, reply_id, " more\nadded\n");
     assert_eq!(text_position(&mut vcx), (line, offset, 202));
 }
+
+#[gpui_kit::test]
+fn artifact_pane_svg_preview_renders_natively_and_falls_back_on_invalid_inputs(
+    cx: &mut TestAppContext,
+) {
+    let valid_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"48\" viewBox=\"0 0 48 48\"><rect width=\"48\" height=\"48\" rx=\"8\" fill=\"#2563eb\"/><circle cx=\"24\" cy=\"24\" r=\"12\" fill=\"#fff\"/></svg>";
+    let malformed_svg = "<svg viewBox=\"0 0 24 24\"><rect></svg>";
+    let oversized_svg = format!(
+        "<svg viewBox=\"0 0 10 10\">{}</svg>",
+        " ".repeat(1024 * 1024)
+    );
+
+    let mut tree = ConversationTree::new(Conversation::new("SVG Preview"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Draw icons"))
+        .expect("u1");
+    let _a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!(
+                "```svg:valid.svg\n{valid_svg}\n```\n\n```svg:broken.svg\n{malformed_svg}\n```\n\n```svg:huge.svg\n{oversized_svg}\n```"
+            ),
+            MessageStatus::Complete,
+        ))
+        .expect("a1");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view, _captured) = mount_window(cx, state);
+
+    let (valid_id, broken_id, huge_id) = cx
+        .update_window(handle.into(), |_, _window, cx| {
+            let branch = view.read(cx).state().branch_artifacts();
+            let by_name = |name: &str| {
+                branch
+                    .iter()
+                    .find(|h| h.title == name)
+                    .unwrap_or_else(|| panic!("missing artifact {name}"))
+                    .id
+                    .clone()
+            };
+            (
+                by_name("valid.svg"),
+                by_name("broken.svg"),
+                by_name("huge.svg"),
+            )
+        })
+        .unwrap();
+
+    // 1. Valid SVG opens in Code, toggles to Preview, and renders native image once background rasterization completes.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_artifact_by_id(valid_id.clone(), Some(0), None, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("artifact-code-view").is_some());
+        window.click("artifact-mode-preview", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("artifact-svg-preview-image").is_some(),
+            "valid SVG under 1 MiB must render as native GPUI image"
+        );
+        window.click("artifact-mode-code", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("artifact-code-view").is_some());
+    })
+    .unwrap();
+
+    // 2. Malformed and oversized SVGs fall back cleanly to the structured summary card.
+    for (name, id) in [("broken.svg", broken_id), ("huge.svg", huge_id)] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_artifact_by_id(
+                    id.clone(),
+                    Some(0),
+                    Some(shale_ui::ArtifactViewMode::Preview),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("artifact-svg-preview-image").is_none(),
+                "{name} must not render as an image"
+            );
+            assert!(
+                window.try_find("artifact-svg-summary-fallback").is_some(),
+                "{name} must fall back to summary card"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn artifact_pane_html_preview_emits_command_only_on_explicit_click(cx: &mut TestAppContext) {
+    let html = "<!doctype html><html><head><title>Button Demo</title></head><body><h1>Demo</h1><button>Go</button></body></html>";
+    let mut tree = ConversationTree::new(Conversation::new("HTML Preview"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Make a button page"))
+        .expect("u1");
+    let _a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!("```html:index.html\n{html}\n```"),
+            MessageStatus::Complete,
+        ))
+        .expect("a1");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view, captured) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let html_id = view
+            .read(cx)
+            .state()
+            .branch_artifacts()
+            .first()
+            .expect("html artifact")
+            .id
+            .clone();
+        view.update(cx, |v, cx| {
+            v.open_artifact_by_id(html_id, Some(0), None, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("artifact-code-view").is_some());
+
+        // Switching to Preview must NOT auto-open the browser.
+        window.click("artifact-mode-preview", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("artifact-open-html-preview").is_some());
+        assert!(
+            captured
+                .lock()
+                .expect("cmds")
+                .iter()
+                .all(|c| !matches!(c, AppCommand::PreviewArtifact { .. })),
+            "switching to Preview must never auto-open untrusted HTML"
+        );
+
+        // Double clicking must emit PreviewArtifact exactly once.
+        window.double_click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+        let cmds = captured.lock().expect("cmds");
+        let previews: Vec<_> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::PreviewArtifact { revision } => Some(revision),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(previews.len(), 1, "double click must emit once: {cmds:?}");
+        assert_eq!(previews[0].kind, shale_core::ArtifactKind::Html);
+        assert_eq!(previews[0].content, html);
+    })
+    .unwrap();
+}

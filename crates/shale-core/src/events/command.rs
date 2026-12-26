@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use crate::analytics::CostPeriod;
+use crate::artifact::ArtifactRevision;
 use crate::draft::ComposerTarget;
 use crate::elicitation::ElicitationResponse;
 use crate::folder_setup::{FolderSettings, ImportedSetupOffer};
@@ -566,6 +567,9 @@ pub enum AppCommand {
     ///
     /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
+    /// Writes a sandboxed HTML artifact preview to a private temp file (`0o600` on Unix)
+    /// with a restrictive CSP meta tag injected and opens it in the system default browser.
+    PreviewArtifact { revision: ArtifactRevision },
     /// Saves a generated image to the export folder off the UI thread.
     SaveImage { attachment: Box<Attachment> },
     /// Writes a checked copy of the whole database into the export folder.

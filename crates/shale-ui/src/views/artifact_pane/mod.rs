@@ -4,7 +4,8 @@
 //! pure-Rust GPUI with zero WebView overhead:
 //! - Syntax-highlighted code viewer with clickable 1-based line-number gutter
 //! - Unified and side-by-side red/green diff renderer with hunk navigation
-//! - Native Markdown, Mermaid vector diagram, and HTML/SVG structured preview
+//! - Native Markdown, Mermaid vector diagram, sanitized SVG raster preview, and
+//!   sandboxed browser-launched HTML preview (via `AppCommand::PreviewArtifact`)
 //! - Multi-turn revision switcher (`v1` ↔ `v2`), Copy, Save… (via `AppCommand`),
 //!   and `Ask about selection` quoting directly into the composer input.
 
@@ -13,6 +14,7 @@ mod code_view;
 mod diff_view;
 mod highlight;
 mod preview;
+mod svg_preview;
 #[cfg(test)]
 mod tests;
 mod toolbar;
@@ -22,11 +24,11 @@ use std::cell::RefCell;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    ClipboardItem, Context, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Role, Styled as _, Window, div, point, prelude::*, px,
+    App, ClipboardItem, Context, FontWeight, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement as _, Role, Styled as _, Window, div, point, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArtifactHistory, ArtifactRevision, ConversationId, ConversationTree,
+    AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, ConversationId, ConversationTree,
     DEFAULT_DIFF_CONTEXT_LINES, MessageId, NotificationLevel, build_side_by_side_hunks,
     format_line_quote, has_versions_on_other_branches,
 };
@@ -40,6 +42,7 @@ use crate::views::{ArtifactCodeScrollKey, ShaleRootView};
 pub(crate) use code_layout::ArtifactCodeLayoutCache;
 use code_view::{ARTIFACT_CODE_KEY_SCROLL_STEP_PX, source_lines_text};
 pub(crate) use highlight::clear_highlight_cache;
+pub(crate) use svg_preview::SvgPreviewCache;
 use toolbar::{ArtifactDropdownProps, ArtifactToolbarProps, default_view_mode_for_revision};
 
 /// Shown when another branch holds versions of the opened artifact.
@@ -261,6 +264,62 @@ impl ShaleRootView {
             format!("Exporting {filename}…"),
         );
         cx.notify();
+    }
+
+    /// Emits [`AppCommand::PreviewArtifact`] to open the active HTML artifact in a
+    /// sandboxed browser tab via `shale-app` (no disk or process I/O in `shale-ui`).
+    pub fn preview_active_html_artifact(&mut self, cx: &mut Context<Self>) {
+        let Some((_, rev)) = self.state.active_artifact_revision() else {
+            return;
+        };
+        if rev.kind != ArtifactKind::Html {
+            return;
+        }
+        self.emit_command(AppCommand::PreviewArtifact { revision: rev });
+        cx.notify();
+    }
+
+    pub(super) fn cache_svg_preview(
+        &self,
+        key: svg_preview::SvgPreviewKey,
+        state: svg_preview::SvgPreviewState,
+        cx: &mut App,
+    ) {
+        let evicted = self.svg_preview_cache.borrow_mut().insert(key, state);
+        if let Some(evicted) = evicted {
+            cx.drop_image(evicted, None);
+        }
+    }
+
+    pub(super) fn svg_preview(
+        &self,
+        rev: &ArtifactRevision,
+        cx: &mut Context<Self>,
+    ) -> svg_preview::SvgPreviewState {
+        let key = svg_preview::SvgPreviewKey::new(
+            rev.message_id,
+            rev.version,
+            rev.block_index,
+            &rev.content,
+        );
+        if let Some(cached) = self.svg_preview_cache.borrow_mut().get(key) {
+            return cached;
+        }
+        self.cache_svg_preview(key, svg_preview::SvgPreviewState::Loading, cx);
+        let source = rev.content.clone();
+        let renderer = cx.svg_renderer();
+        let render = cx
+            .background_executor()
+            .spawn(async move { svg_preview::rasterize_svg_preview(&source, &renderer) });
+        cx.spawn(async move |this, cx| {
+            let result = render.await;
+            let _ = this.update(cx, |this, cx| {
+                this.cache_svg_preview(key, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        svg_preview::SvgPreviewState::Loading
     }
 
     /// Quotes the currently selected line range (or active artifact preview lines)

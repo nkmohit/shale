@@ -971,6 +971,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);
         }
+        AppCommand::PreviewArtifact { revision } => {
+            super::artifact_preview::dispatch_preview_artifact(state, revision);
+        }
         AppCommand::SaveImage { attachment } => {
             dispatch_save_image(state, attachment);
         }

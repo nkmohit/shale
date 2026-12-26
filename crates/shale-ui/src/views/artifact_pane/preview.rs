@@ -1,18 +1,23 @@
 //! The preview of an artifact.
 
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, FontWeight, ParentElement as _, SharedString, Styled as _, div,
-    prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, ObjectFit, ParentElement as _, SharedString,
+    Styled as _, div, img, prelude::*, px, rgb,
 };
 use shale_core::{ArtifactKind, ArtifactRevision};
 
 use crate::theme::ShalePalette;
 use crate::views::ShaleRootView;
+use crate::views::a11y::AccessRole;
 use crate::views::model_markdown::model_markdown;
-use crate::views::rich_blocks::render_mermaid_diagram_card_with_id_suffix;
+use crate::views::rich_blocks::{BlockProgress, render_mermaid_diagram_card_with_id_suffix};
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
+
+use super::svg_preview::SvgPreviewState;
 
 impl ShaleRootView {
     pub(super) fn render_preview_body(
@@ -70,68 +75,233 @@ impl ShaleRootView {
             return container.into_any_element();
         }
 
-        // Native pure-Rust HTML / SVG structured preview (zero WebView).
-        let (badge, summary_title, details) = match rev.kind {
-            ArtifactKind::Svg => summarize_svg_preview(&rev.content),
-            ArtifactKind::Html => summarize_html_preview(&rev.content),
-            _ => (
-                "Preview".to_owned(),
-                rev.title.clone(),
-                vec![format!("{} lines", rev.line_count)],
-            ),
-        };
-
-        container = container.child(
-            v_flex()
-                .w_full()
-                .p(px(14.))
-                .gap(px(8.))
-                .rounded(px(8.))
-                .bg(p.elevated)
-                .border_1()
-                .border_color(p.border)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.foreground)
-                                .child(summary_title),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
-                                .bg(p.primary.opacity(0.16))
-                                .text_size(px(10.5))
-                                .font_family(mono.clone())
-                                .text_color(p.text_on_tint(p.primary, 0.16, p.elevated))
-                                .child(badge),
-                        ),
+        if rev.kind == ArtifactKind::Svg {
+            let (_, summary_title, details) = summarize_svg_preview(&rev.content);
+            let card = if self.artifact_progress(rev) == BlockProgress::Streaming {
+                render_summary_card(
+                    SummaryCardProps {
+                        id: "artifact-svg-summary-fallback",
+                        badge: "SVG".into(),
+                        summary_title,
+                        details,
+                        footer_note: "Waiting for the SVG block to finish before rendering preview.",
+                        action: None,
+                    },
+                    p,
+                    mono,
                 )
-                .children(details.into_iter().map(|line| {
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.muted_foreground)
-                        .whitespace_normal()
-                        .child(line)
+            } else {
+                match self.svg_preview(rev, cx) {
+                    SvgPreviewState::Ready(image) => v_flex()
+                        .id("artifact-svg-preview-card")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.))
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .bg(p.elevated)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(render_card_header("SVG", summary_title, p, mono.clone()))
+                        .child(
+                            h_flex()
+                                .id("artifact-svg-preview-image")
+                                .test_support()
+                                .role(AccessRole::Image)
+                                .aria_label("Rendered SVG preview")
+                                .w_full()
+                                .min_h(px(120.))
+                                .max_h(px(480.))
+                                .p(px(12.))
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .rounded(px(6.))
+                                .bg(rgb(0xFFFFFF))
+                                .border_1()
+                                .border_color(p.border)
+                                .child(
+                                    img(image)
+                                        .w_full()
+                                        .max_h(px(456.))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .children(details.into_iter().map(|line| {
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.muted_foreground)
+                                .whitespace_normal()
+                                .child(line)
+                        }))
+                        .child(
+                            div()
+                                .pt(px(2.))
+                                .text_size(px(11.))
+                                .font_family(mono)
+                                .text_color(p.tertiary)
+                                .child("Native GPUI SVG preview (sanitized, zero WebView). Switch to Code for full syntax-highlighted source."),
+                        )
+                        .into_any_element(),
+                    SvgPreviewState::Loading => render_summary_card(
+                        SummaryCardProps {
+                            id: "artifact-svg-preview-loading",
+                            badge: "SVG".into(),
+                            summary_title,
+                            details,
+                            footer_note: "Rendering SVG preview…",
+                            action: None,
+                        },
+                        p,
+                        mono,
+                    ),
+                    SvgPreviewState::Failed(reason) => render_summary_card(
+                        SummaryCardProps {
+                            id: "artifact-svg-summary-fallback",
+                            badge: "SVG".into(),
+                            summary_title,
+                            details,
+                            footer_note: reason.note(),
+                            action: None,
+                        },
+                        p,
+                        mono,
+                    ),
+                }
+            };
+            container = container.child(card);
+            return container.into_any_element();
+        }
+
+        if rev.kind == ArtifactKind::Html {
+            let (badge, summary_title, details) = summarize_html_preview(&rev.content);
+            let open_button = Button::new("artifact-open-html-preview")
+                .primary()
+                .small()
+                .icon(IconName::ExternalLink)
+                .label("Open preview in browser")
+                .tooltip("Open a sandboxed copy with a strict CSP in your default browser")
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    // Guard against double clicks spawning duplicate browser tabs.
+                    if event.click_count() > 1 {
+                        return;
+                    }
+                    this.preview_active_html_artifact(cx);
                 }))
-                .child(
-                    div()
-                        .pt(px(4.))
-                        .text_size(px(11.))
-                        .font_family(mono)
-                        .text_color(p.tertiary)
-                        .child("Native GPUI preview (zero WebView). Switch to Code for full syntax-highlighted source."),
-                ),
-        );
+                .into_any_element();
+            container = container.child(render_summary_card(
+                SummaryCardProps {
+                    id: "artifact-html-preview-card",
+                    badge: badge.into(),
+                    summary_title,
+                    details,
+                    footer_note: "Opens in your default browser inside a sandboxed preview (CSP blocks network access). Switch to Code for full syntax-highlighted source.",
+                    action: Some(open_button),
+                },
+                p,
+                mono,
+            ));
+            return container.into_any_element();
+        }
+
+        container = container.child(render_summary_card(
+            SummaryCardProps {
+                id: "artifact-generic-preview-card",
+                badge: "Preview".into(),
+                summary_title: rev.title.clone(),
+                details: vec![format!("{} lines", rev.line_count)],
+                footer_note: "Native GPUI preview (zero WebView). Switch to Code for full syntax-highlighted source.",
+                action: None,
+            },
+            p,
+            mono,
+        ));
 
         container.into_any_element()
     }
+}
+
+struct SummaryCardProps {
+    id: &'static str,
+    badge: SharedString,
+    summary_title: String,
+    details: Vec<String>,
+    footer_note: &'static str,
+    action: Option<AnyElement>,
+}
+
+fn render_card_header(
+    badge: impl Into<SharedString>,
+    summary_title: String,
+    p: ShalePalette,
+    mono: SharedString,
+) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.foreground)
+                .child(summary_title),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(p.primary.opacity(0.16))
+                .text_size(px(10.5))
+                .font_family(mono)
+                .text_color(p.text_on_tint(p.primary, 0.16, p.elevated))
+                .child(badge.into()),
+        )
+}
+
+fn render_summary_card(props: SummaryCardProps, p: ShalePalette, mono: SharedString) -> AnyElement {
+    let mut card = v_flex()
+        .id(props.id)
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .p(px(14.))
+        .gap(px(8.))
+        .rounded(px(8.))
+        .bg(p.elevated)
+        .border_1()
+        .border_color(p.border)
+        .child(render_card_header(
+            props.badge,
+            props.summary_title,
+            p,
+            mono.clone(),
+        ))
+        .children(props.details.into_iter().map(|line| {
+            div()
+                .text_size(px(12.))
+                .text_color(p.muted_foreground)
+                .whitespace_normal()
+                .child(line)
+        }));
+    if let Some(action) = props.action {
+        card = card.child(h_flex().pt(px(2.)).child(action));
+    }
+    card.child(
+        div()
+            .pt(px(4.))
+            .text_size(px(11.))
+            .font_family(mono)
+            .text_color(p.tertiary)
+            .whitespace_normal()
+            .child(props.footer_note),
+    )
+    .into_any_element()
 }
 
 fn summarize_html_preview(html: &str) -> (String, String, Vec<String>) {

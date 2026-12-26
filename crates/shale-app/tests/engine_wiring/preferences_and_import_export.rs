@@ -631,6 +631,89 @@ async fn saved_artifacts_are_marked_as_downloaded_and_explain_an_added_txt() {
 }
 
 #[tokio::test]
+async fn preview_artifact_writes_csp_private_file_and_cleans_up_on_shutdown() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let opened: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let capture = Arc::clone(&opened);
+    let mut cfg = base_test_config();
+    cfg.browser_opener = shale_app::BrowserOpener::new(move |target| {
+        *capture.lock().unwrap() = Some(std::path::PathBuf::from(target));
+        Ok(())
+    });
+    let (handle, mut rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+    wait_bootstrap(&mut rx).await;
+
+    let html = "<!doctype html><html><head><title>Preview Demo</title></head><body><h1>Hi</h1><script>fetch('https://evil.example')</script></body></html>";
+    let revision = shale_core::ArtifactRevision {
+        version: 1,
+        message_id: shale_core::MessageId::new(),
+        block_index: 0,
+        kind: shale_core::ArtifactKind::Html,
+        language: Some("html".into()),
+        filename: Some("index.html".into()),
+        title: "index.html".into(),
+        content: html.into(),
+        line_count: 1,
+        byte_len: html.len(),
+        closed: true,
+        start: 0,
+        end: html.len(),
+    };
+    handle
+        .send(AppCommand::PreviewArtifact { revision })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::Notification { title, .. } if title == "Opened HTML Preview" => Some(()),
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            message,
+            ..
+        } => panic!("preview failed: {message}"),
+        _ => None,
+    })
+    .await;
+
+    let path = opened
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("browser opener received preview file path");
+    assert!(path.exists(), "preview file must exist before shutdown");
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';\">"
+    ));
+    assert!(written.contains("<iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\""));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "preview file must be mode 0600");
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "preview directory must be mode 0700");
+    }
+
+    let preview_dir = path.parent().unwrap().to_path_buf();
+    handle.shutdown_and_wait().await;
+    assert!(
+        !path.exists(),
+        "engine shutdown must delete temporary HTML preview file"
+    );
+    assert!(
+        !preview_dir.exists(),
+        "engine shutdown must delete temporary HTML preview directory"
+    );
+}
+
+#[tokio::test]
 async fn external_config_import_reports_warnings_and_never_stores_placeholders() {
     let dir = tempdir().unwrap();
     let config_path = dir.path().join("mcp.json");

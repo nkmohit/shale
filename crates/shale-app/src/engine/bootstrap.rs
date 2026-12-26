@@ -212,6 +212,7 @@ pub(super) async fn shutdown_engine(state: &Arc<EngineState>) {
         state.sync_active_arena_count(0);
     }
     state.cancel_and_drain_background_tasks().await;
+    state.preview_files.cleanup();
     state.mcp.cancel_all_pending("application shutting down");
     state.mcp.shutdown().await;
 }

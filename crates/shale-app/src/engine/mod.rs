@@ -7,6 +7,7 @@
 
 mod arena;
 mod arena_history;
+mod artifact_preview;
 mod assistant_stream;
 mod attachments;
 mod bootstrap;
@@ -862,6 +863,7 @@ struct EngineState {
     compactions: Mutex<CompactionRegistry>,
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
+    preview_files: Arc<artifact_preview::ArtifactPreviewFiles>,
     /// Queued and running knowledge index jobs, so each can be cancelled.
     knowledge_index_jobs: Mutex<KnowledgeIndexJobs>,
     /// Held while the folder list is read and emitted. The two knowledge lanes
@@ -1049,6 +1051,7 @@ impl ShaleEngine {
             compactions: Mutex::new(CompactionRegistry::default()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
+            preview_files: Arc::default(),
             knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
             knowledge_folders_emit: tokio::sync::Mutex::new(()),
             search: SearchCoordinator::new(),

@@ -321,6 +321,7 @@ fn test_engine_state_with_store_and_notices(
         compactions: Mutex::new(CompactionRegistry::default()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
+        preview_files: Arc::default(),
         knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
         knowledge_folders_emit: tokio::sync::Mutex::new(()),
         search: SearchCoordinator::new(),

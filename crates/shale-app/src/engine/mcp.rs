@@ -37,6 +37,10 @@ impl BrowserOpener {
     pub fn new(open: impl Fn(&str) -> std::io::Result<()> + Send + Sync + 'static) -> Self {
         Self(Arc::new(open))
     }
+
+    pub(super) fn launcher(&self) -> BrowserLauncher {
+        Arc::clone(&self.0)
+    }
 }
 
 impl Default for BrowserOpener {
