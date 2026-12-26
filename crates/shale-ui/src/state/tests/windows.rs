@@ -456,11 +456,12 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
     let make_hit = |title: &str, snippet: &str| SearchHit {
         conversation_id: ConversationId::new(),
         conversation_title: title.to_owned(),
-        message_id: MessageId::new(),
+        message_id: Some(MessageId::new()),
         snippet: snippet.to_owned(),
         role: Role::User,
         created_at: Utc::now(),
         has_code: false,
+        source: shale_core::SearchHitSource::Content,
     };
 
     let hit_a1 = make_hit("Alpha Thread 1", "alpha first");
@@ -627,11 +628,12 @@ fn deleted_text_leaves_global_search_in_every_window() {
     let hit = |conversation_id, snippet: &str| SearchHit {
         conversation_id,
         conversation_title: snippet.to_owned(),
-        message_id: MessageId::new(),
+        message_id: Some(MessageId::new()),
         snippet: snippet.to_owned(),
         role: Role::User,
         created_at: Utc::now(),
         has_code: false,
+        source: shale_core::SearchHitSource::Content,
     };
     let other = hit(ConversationId::new(), "another key");
     let answer = |state: &ShaleUiState, hits: Vec<SearchHit>| CoreEvent::SearchResults {
@@ -722,19 +724,61 @@ fn global_search_forwards_filters_and_honors_hit_has_code() {
     let distant_code_hit = SearchHit {
         conversation_id: ConversationId::new(),
         conversation_title: "Other Chat".into(),
-        message_id: MessageId::new(),
+        message_id: Some(MessageId::new()),
         snippet: "tokio runtime explanation with prose only…".into(),
         role: Role::User,
         created_at: Utc::now(),
         has_code: true,
+        source: shale_core::SearchHitSource::Content,
     };
     let plain_hit = SearchHit {
         has_code: false,
-        message_id: MessageId::new(),
+        message_id: Some(MessageId::new()),
         ..distant_code_hit.clone()
     };
     state.active_tree = None;
     state.search_hits = vec![distant_code_hit.clone(), plain_hit];
 
     assert_eq!(state.filtered_search_hits(), vec![distant_code_hit]);
+}
+
+#[test]
+fn title_hits_are_excluded_by_role_and_code_filters_and_deleted_cleanly() {
+    let title_conv = ConversationId::new();
+    let title_hit = SearchHit {
+        conversation_id: title_conv,
+        conversation_title: "Fix `tokio` panic".into(),
+        message_id: None,
+        snippet: "Fix `\u{E000}tokio\u{E001}` panic".into(),
+        role: Role::System,
+        created_at: Utc::now(),
+        has_code: false,
+        source: shale_core::SearchHitSource::Title,
+    };
+    let mut state = ShaleUiState {
+        search_query: "tokio".into(),
+        search_hits: vec![title_hit.clone()],
+        ..ShaleUiState::default()
+    };
+    assert_eq!(state.filtered_search_hits(), vec![title_hit]);
+    assert!(!crate::state::search_hit_has_code(
+        &state.search_hits[0],
+        None
+    ));
+
+    state.global_search_role_filter = Some(Role::System);
+    assert!(state.filtered_search_hits().is_empty());
+
+    state.global_search_role_filter = None;
+    state.global_search_has_code_only = true;
+    assert!(state.filtered_search_hits().is_empty());
+
+    assert!(
+        state
+            .apply_core_event(CoreEvent::ConversationDeleted {
+                conversation_id: title_conv,
+            })
+            .repeat_global_search
+    );
+    assert!(state.search_hits.is_empty());
 }

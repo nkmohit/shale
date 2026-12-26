@@ -1156,6 +1156,11 @@ fn an_export_never_replaces_a_file_without_a_yes_and_leaves_no_parts() {
 fn a_chat_that_cannot_be_exported_is_named_and_left_out_completely() {
     let (source, plan) = filled();
     let conn = Connection::open(source.dir.path().join("shale.db")).unwrap();
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+        false,
+    )
+    .unwrap();
     conn.execute(
         "UPDATE messages SET tool_calls_json = 'broken'
          WHERE conversation_id = ?1 AND content = 'second branch'",

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use shale_core::{MessageId, normalize_lowercase_char};
+use shale_core::{MessageId, ToolCallId, normalize_lowercase_char};
 
 use super::ShaleUiState;
 
@@ -12,6 +12,12 @@ use super::ShaleUiState;
 pub enum InChatFindField {
     /// The message's collapsible reasoning block (`Message::reasoning`).
     Reasoning,
+    /// A tool call's name (`ToolCallRecord::tool_name`).
+    ToolName(ToolCallId),
+    /// A tool call's serialized arguments (`ToolCallRecord::arguments`).
+    ToolArguments(ToolCallId),
+    /// A tool call's execution output (`ToolCallOutput::content`).
+    ToolOutput(ToolCallId),
     /// The message's primary body (`Message::content`).
     Content,
 }
@@ -23,7 +29,7 @@ pub struct InChatFindMatch {
     pub row_ix: usize,
     /// Stable message identifier for the matching row.
     pub message_id: MessageId,
-    /// Whether the occurrence lives in `reasoning` or `content`.
+    /// Which field of the message contains the occurrence.
     pub field: InChatFindField,
     /// Inclusive UTF-8 start byte offset in the original field string.
     pub start: usize,
@@ -42,8 +48,9 @@ impl InChatFindMatch {
 impl ShaleUiState {
     /// Recomputes every case-insensitive occurrence along the active branch for In-Chat Find.
     ///
-    /// Scans each message's collapsible `reasoning` (if present) followed by `content`,
-    /// preserving top-to-bottom visual reading order so `1 / N` counts every occurrence
+    /// Scans each message's collapsible `reasoning` (if present), tool calls (name,
+    /// serialized arguments, and execution output), and `content`, preserving
+    /// top-to-bottom visual reading order so `1 / N` counts every occurrence
     /// across all messages rather than just matching message rows.
     ///
     /// Also builds an O(1) `MessageId -> Range<usize>` index and a sorted list of matched
@@ -93,6 +100,64 @@ impl ShaleUiState {
                         });
                     },
                 );
+            }
+            for tc in &msg.tool_calls {
+                find_case_insensitive_ranges_with_needle(
+                    &tc.tool_name,
+                    query,
+                    &lower_needle,
+                    &mut lower_buf,
+                    |range| {
+                        matches.push(InChatFindMatch {
+                            row_ix,
+                            message_id: msg.id,
+                            field: InChatFindField::ToolName(tc.id),
+                            start: range.start,
+                            end: range.end,
+                        });
+                    },
+                );
+                let has_non_empty_args = match &tc.arguments {
+                    serde_json::Value::Null => false,
+                    serde_json::Value::Object(map) => !map.is_empty(),
+                    serde_json::Value::Array(items) => !items.is_empty(),
+                    serde_json::Value::String(s) => !s.is_empty(),
+                    serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+                };
+                if has_non_empty_args && let Ok(args_json) = serde_json::to_string(&tc.arguments) {
+                    find_case_insensitive_ranges_with_needle(
+                        &args_json,
+                        query,
+                        &lower_needle,
+                        &mut lower_buf,
+                        |range| {
+                            matches.push(InChatFindMatch {
+                                row_ix,
+                                message_id: msg.id,
+                                field: InChatFindField::ToolArguments(tc.id),
+                                start: range.start,
+                                end: range.end,
+                            });
+                        },
+                    );
+                }
+                if let Some(output) = tc.output.as_ref() {
+                    find_case_insensitive_ranges_with_needle(
+                        &output.content,
+                        query,
+                        &lower_needle,
+                        &mut lower_buf,
+                        |range| {
+                            matches.push(InChatFindMatch {
+                                row_ix,
+                                message_id: msg.id,
+                                field: InChatFindField::ToolOutput(tc.id),
+                                start: range.start,
+                                end: range.end,
+                            });
+                        },
+                    );
+                }
             }
             find_case_insensitive_ranges_with_needle(
                 &msg.content,
@@ -186,6 +251,9 @@ impl ShaleUiState {
             let text = match field {
                 InChatFindField::Reasoning => msg.reasoning.as_deref().unwrap_or_default(),
                 InChatFindField::Content => &msg.content,
+                InChatFindField::ToolName(_)
+                | InChatFindField::ToolArguments(_)
+                | InChatFindField::ToolOutput(_) => continue,
             };
             if added == 0 {
                 continue;
@@ -201,7 +269,7 @@ impl ShaleUiState {
                         .partition_point(|m| m.row_ix < row_ix);
                     at..at
                 });
-            // Reasoning comes before content.
+            // Reasoning comes first, tool calls next, content last.
             let insert_at = match field {
                 InChatFindField::Reasoning => {
                     own.start
@@ -211,6 +279,9 @@ impl ShaleUiState {
                             .count()
                 }
                 InChatFindField::Content => own.end,
+                InChatFindField::ToolName(_)
+                | InChatFindField::ToolArguments(_)
+                | InChatFindField::ToolOutput(_) => continue,
             };
             // Matches do not overlap, so the next one starts after the last one found.
             let last_end = self.in_chat_find_matches[own.start..insert_at]

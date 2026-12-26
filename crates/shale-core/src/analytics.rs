@@ -18,13 +18,45 @@ pub const SNIPPET_OPEN: char = '\u{E000}';
 /// Marker inserted after a matched term in [`SearchHit::snippet`].
 pub const SNIPPET_CLOSE: char = '\u{E001}';
 
-/// Single full-text search result matching a message in SQLite FTS5.
+/// Which indexed field produced a [`SearchHit`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchHitSource {
+    /// Matched the message body (`messages.content`).
+    #[default]
+    Content,
+    /// Matched the message's reasoning trace (`messages.reasoning`).
+    Reasoning,
+    /// Matched tool call metadata, arguments, or output (`messages.tool_calls_json`).
+    ToolOutput,
+    /// Matched an attachment's name or decoded plain-text content (`messages.attachments_json`).
+    Attachment,
+    /// Matched the conversation's title (`conversations.title`).
+    Title,
+}
+
+impl SearchHitSource {
+    /// Badge label shown beside a hit in Global Search, or `None` for ordinary body hits.
+    #[must_use]
+    pub const fn badge_label(self) -> Option<&'static str> {
+        match self {
+            Self::Content => None,
+            Self::Reasoning => Some("Reasoning"),
+            Self::ToolOutput => Some("Tool output"),
+            Self::Attachment => Some("Attachment"),
+            Self::Title => Some("Title"),
+        }
+    }
+}
+
+/// Single full-text search result matching a message or conversation title in SQLite FTS5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub conversation_id: ConversationId,
     pub conversation_title: String,
-    pub message_id: MessageId,
-    /// Excerpt of the message. Matches are enclosed in [`SNIPPET_OPEN`] and
+    /// Backing message identifier, or `None` when [`Self::source`] is [`SearchHitSource::Title`].
+    pub message_id: Option<MessageId>,
+    /// Excerpt of the matched field. Matches are enclosed in [`SNIPPET_OPEN`] and
     /// [`SNIPPET_CLOSE`], which never occur in the excerpt's own text.
     pub snippet: String,
     pub role: Role,
@@ -32,6 +64,9 @@ pub struct SearchHit {
     /// Whether the full backing message contains code markers (`` ` ``).
     #[serde(default)]
     pub has_code: bool,
+    /// Which indexed field matched the query.
+    #[serde(default)]
+    pub source: SearchHitSource,
 }
 
 /// Time window for filtering usage and cost analytics.

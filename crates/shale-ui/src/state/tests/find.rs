@@ -265,3 +265,59 @@ fn find_in_chat_keeps_the_chosen_match_when_an_earlier_reply_grows() {
         [(5, 0..3)]
     );
 }
+
+#[test]
+fn recompute_in_chat_find_matches_scans_tool_call_text_in_reading_order() {
+    use shale_core::{ToolApprovalState, ToolCallOutput, ToolCallRecord};
+
+    let conv = Conversation::new("Tool Find");
+    let mut msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::Anthropic,
+        DEFAULT_MODEL_ID,
+        "Body mentions ECONNREFUSED last.",
+        MessageStatus::Complete,
+    );
+    msg.reasoning = Some("Thought mentions ECONNREFUSED first.".into());
+    let mut tc = ToolCallRecord::pending(
+        "postgres-mcp",
+        "diagnose_econnrefused",
+        serde_json::json!({ "expected_error": "ECONNREFUSED" }),
+    );
+    tc.approval = ToolApprovalState::Approved;
+    tc.output = Some(ToolCallOutput {
+        content: "dial tcp: ECONNREFUSED".into(),
+        is_error: true,
+        structured_content: None,
+        parts: Vec::new(),
+    });
+    let tc_id = tc.id;
+    let msg_id = msg.id;
+    msg.tool_calls.push(tc);
+
+    let tree = ConversationTree::from_messages(conv, vec![msg]).expect("valid tree");
+    let mut state = ShaleUiState {
+        active_tree: Some(tree),
+        in_chat_find_open: true,
+        in_chat_find_query: "econnrefused".into(),
+        ..ShaleUiState::default()
+    };
+    state.recompute_in_chat_find_matches();
+
+    let fields: Vec<InChatFindField> = state.in_chat_find_matches.iter().map(|m| m.field).collect();
+    assert_eq!(
+        fields,
+        vec![
+            InChatFindField::Reasoning,
+            InChatFindField::ToolName(tc_id),
+            InChatFindField::ToolArguments(tc_id),
+            InChatFindField::ToolOutput(tc_id),
+            InChatFindField::Content,
+        ]
+    );
+    let output_hits =
+        state.in_chat_find_matches_for_message(msg_id, InChatFindField::ToolOutput(tc_id));
+    assert_eq!(output_hits.len(), 1);
+    assert_eq!(output_hits[0].0, 3);
+}

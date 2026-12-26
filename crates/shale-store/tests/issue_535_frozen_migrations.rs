@@ -345,7 +345,7 @@ fn every_shipped_schema_upgrades_to_the_fresh_schema() {
         assert_eq!(conversations[0].preview.as_deref(), Some("legacy answer"));
         let (hits, _) = store.search_messages("legacy question", 10).unwrap();
         assert_eq!(hits.len(), 1, "from v{version}");
-        let question = store.get_message(hits[0].message_id).unwrap();
+        let question = store.get_message(hits[0].message_id.unwrap()).unwrap();
         assert_eq!(question.content, "legacy question");
         assert_eq!(
             store.get_mcp_server("legacy").unwrap().name,

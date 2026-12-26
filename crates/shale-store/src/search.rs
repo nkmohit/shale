@@ -9,12 +9,16 @@ use std::ops::Range;
 use std::time::Instant;
 
 use rusqlite::params;
-use shale_core::{Role, SearchHit};
+use rusqlite::types::ValueRef;
+use shale_core::{Role, SearchHit, SearchHitSource};
 pub use shale_core::{SNIPPET_CLOSE, SNIPPET_OPEN};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
-use crate::fts_text::{REINDEX_BEFORE_SETTING_KEY, is_unspaced_script, separate_unspaced_scripts};
+use crate::fts_text::{
+    REINDEX_BEFORE_SETTING_KEY, extract_attachments_fts_text, extract_tool_calls_fts_text,
+    is_unspaced_script, separate_unspaced_scripts,
+};
 use crate::repo::{enum_from_string, enum_to_string, from_micros, get_setting_tx, set_setting_tx};
 use crate::search_matches::MatchFinder;
 
@@ -34,6 +38,21 @@ const SNIPPET_TOKENS: usize = 18;
 /// Maximum number of Unicode scalar values in [`SearchHit::snippet`],
 /// including ellipses and highlight markers.
 pub const SNIPPET_MAX_CHARS: usize = 240;
+/// Maximum number of title hits reserved ahead of message hits when both overflow `limit`.
+const MAX_TITLE_HITS: usize = 10;
+
+const SQL_SEARCH_TITLES: &str = "WITH top_titles AS MATERIALIZED (
+     SELECT rowid AS conv_rowid, rank AS conv_rank
+     FROM conversations_fts
+     WHERE conversations_fts MATCH ?1
+     ORDER BY rank
+     LIMIT ?2
+ )
+ SELECT c.id, c.title, c.updated_at
+ FROM top_titles t
+ JOIN conversations_fts_keys k ON k.fts_rowid = t.conv_rowid
+ JOIN conversations c ON c.id = k.conversation_id
+ ORDER BY t.conv_rank ASC";
 
 const SQL_SEARCH_UNFILTERED: &str = "WITH top_hits AS MATERIALIZED (
      SELECT rowid AS fts_rowid, rank AS fts_rank
@@ -43,7 +62,8 @@ const SQL_SEARCH_UNFILTERED: &str = "WITH top_hits AS MATERIALIZED (
      LIMIT ?2
  )
  SELECT m.id, m.conversation_id, c.title,
-        m.content, m.role, m.created_at,
+        m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
+        m.role, m.created_at,
         instr(m.content, '`') > 0
  FROM top_hits t
  JOIN messages m ON m.seq = t.fts_rowid
@@ -60,7 +80,8 @@ const SQL_SEARCH_BY_ROLE: &str = "WITH top_hits AS MATERIALIZED (
      LIMIT ?2
  )
  SELECT m.id, m.conversation_id, c.title,
-        m.content, m.role, m.created_at,
+        m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
+        m.role, m.created_at,
         instr(m.content, '`') > 0
  FROM top_hits t
  JOIN messages m ON m.seq = t.fts_rowid
@@ -77,7 +98,8 @@ const SQL_SEARCH_HAS_CODE: &str = "WITH top_hits AS MATERIALIZED (
      LIMIT ?2
  )
  SELECT m.id, m.conversation_id, c.title,
-        m.content, m.role, m.created_at,
+        m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
+        m.role, m.created_at,
         1
  FROM top_hits t
  JOIN messages m ON m.seq = t.fts_rowid
@@ -95,7 +117,8 @@ const SQL_SEARCH_BY_ROLE_AND_CODE: &str = "WITH top_hits AS MATERIALIZED (
      LIMIT ?2
  )
  SELECT m.id, m.conversation_id, c.title,
-        m.content, m.role, m.created_at,
+        m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
+        m.role, m.created_at,
         1
  FROM top_hits t
  JOIN messages m ON m.seq = t.fts_rowid
@@ -218,7 +241,9 @@ impl Store {
         let expr = terms.join(" ");
         // Tokenize the query the way the index triggers tokenize content. Spaces
         // are only added inside the quoted phrases, so the expression stays valid.
-        let expr = match separate_unspaced_scripts(&expr) {
+        let separated = separate_unspaced_scripts(&expr);
+        let title_expr = separated.clone().into_owned();
+        let expr = match separated {
             // Rows that are not converted yet still hold the text as written, so ask
             // for that form too. Otherwise the update would hide matches until then.
             Cow::Owned(separated) if self.search_reindex_progress()?.is_some() => {
@@ -231,6 +256,29 @@ impl Store {
         let role_sql = role.as_ref().map(enum_to_string).transpose()?;
 
         let hits = self.with_read_conn(|conn| {
+            let mut title_hits = Vec::new();
+            if role_sql.is_none() && !has_code {
+                let mut title_stmt = conn.prepare_cached(SQL_SEARCH_TITLES)?;
+                let mut title_rows = title_stmt.query(params![title_expr, limit_sql])?;
+                while let Some(row) = title_rows.next()? {
+                    let title = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+                    let snippet = build_highlighted_snippet(title, &match_finder.find(title)?);
+                    title_hits.push(SearchHit {
+                        conversation_id: row
+                            .get::<_, String>(0)?
+                            .parse()
+                            .map_err(|e| StoreError::corrupt("search conversation id", e))?,
+                        conversation_title: title.to_owned(),
+                        message_id: None,
+                        snippet,
+                        role: Role::System,
+                        created_at: from_micros("search updated_at", row.get(2)?)?,
+                        has_code: false,
+                        source: SearchHitSource::Title,
+                    });
+                }
+            }
+
             let mut stmt = match (role_sql.is_some(), has_code) {
                 (false, false) => conn.prepare_cached(SQL_SEARCH_UNFILTERED)?,
                 (true, false) => conn.prepare_cached(SQL_SEARCH_BY_ROLE)?,
@@ -241,29 +289,53 @@ impl Store {
                 Some(role_str) => stmt.query(params![expr, limit_sql, role_str])?,
                 None => stmt.query(params![expr, limit_sql])?,
             };
-            let mut hits = Vec::new();
+            let mut message_hits = Vec::new();
             while let Some(row) = rows.next()? {
                 // Built per row, so only one message's text is held at a time.
                 let content = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
-                let snippet = build_highlighted_snippet(content, &match_finder.find(content)?);
-                let hit_has_code: bool = row.get(6)?;
-                hits.push(SearchHit {
+                let reasoning = optional_text_ref(row.get_ref(4)?)?;
+                let tool_json = row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?;
+                let attachment_json = row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?;
+                let (source, snippet) = resolve_hit_source_and_snippet(
+                    &match_finder,
+                    content,
+                    reasoning,
+                    tool_json,
+                    attachment_json,
+                )?;
+                let hit_has_code: bool = row.get(9)?;
+                message_hits.push(SearchHit {
                     conversation_id: row
                         .get::<_, String>(1)?
                         .parse()
                         .map_err(|e| StoreError::corrupt("search conversation id", e))?,
                     conversation_title: row.get(2)?,
-                    message_id: row
-                        .get::<_, String>(0)?
-                        .parse()
-                        .map_err(|e| StoreError::corrupt("search message id", e))?,
+                    message_id: Some(
+                        row.get::<_, String>(0)?
+                            .parse()
+                            .map_err(|e| StoreError::corrupt("search message id", e))?,
+                    ),
                     snippet,
-                    role: enum_from_string("search role", &row.get::<_, String>(4)?)?,
-                    created_at: from_micros("search created_at", row.get(5)?)?,
+                    role: enum_from_string("search role", &row.get::<_, String>(7)?)?,
+                    created_at: from_micros("search created_at", row.get(8)?)?,
                     has_code: hit_has_code,
+                    source,
                 });
             }
-            Ok(hits)
+
+            if title_hits.is_empty() {
+                return Ok(message_hits);
+            }
+            if title_hits.len().saturating_add(message_hits.len()) > limit {
+                let title_cap = MAX_TITLE_HITS
+                    .max(limit.saturating_sub(message_hits.len()))
+                    .min(limit)
+                    .min(title_hits.len());
+                title_hits.truncate(title_cap);
+                message_hits.truncate(limit.saturating_sub(title_hits.len()));
+            }
+            title_hits.extend(message_hits);
+            Ok(title_hits)
         })?;
 
         Ok((hits, elapsed_ms(started)))
@@ -361,9 +433,77 @@ impl Store {
                 "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
                 [],
             )?;
+            conn.execute(
+                "INSERT INTO conversations_fts(conversations_fts) VALUES('optimize')",
+                [],
+            )?;
             Ok(())
         })
     }
+}
+
+fn optional_text_ref<'a>(value: ValueRef<'a>) -> rusqlite::Result<&'a str> {
+    match value {
+        ValueRef::Null => Ok(""),
+        _ => Ok(value.as_str()?),
+    }
+}
+
+fn resolve_hit_source_and_snippet(
+    match_finder: &MatchFinder,
+    content: &str,
+    reasoning: &str,
+    tool_json: &str,
+    attachment_json: &str,
+) -> StoreResult<(SearchHitSource, String)> {
+    let content_matches = match_finder.find(content)?;
+    if !content_matches.is_empty() {
+        return Ok((
+            SearchHitSource::Content,
+            build_highlighted_snippet(content, &content_matches),
+        ));
+    }
+
+    if !reasoning.is_empty() {
+        let reasoning_matches = match_finder.find(reasoning)?;
+        if !reasoning_matches.is_empty() {
+            return Ok((
+                SearchHitSource::Reasoning,
+                build_highlighted_snippet(reasoning, &reasoning_matches),
+            ));
+        }
+    }
+
+    if tool_json.len() > 2 && tool_json.trim() != "[]" {
+        let tool_text = extract_tool_calls_fts_text(tool_json);
+        if !tool_text.is_empty() {
+            let tool_matches = match_finder.find(&tool_text)?;
+            if !tool_matches.is_empty() {
+                return Ok((
+                    SearchHitSource::ToolOutput,
+                    build_highlighted_snippet(&tool_text, &tool_matches),
+                ));
+            }
+        }
+    }
+
+    if attachment_json.len() > 2 && attachment_json.trim() != "[]" {
+        let attachment_text = extract_attachments_fts_text(attachment_json);
+        if !attachment_text.is_empty() {
+            let attachment_matches = match_finder.find(&attachment_text)?;
+            if !attachment_matches.is_empty() {
+                return Ok((
+                    SearchHitSource::Attachment,
+                    build_highlighted_snippet(&attachment_text, &attachment_matches),
+                ));
+            }
+        }
+    }
+
+    Ok((
+        SearchHitSource::Content,
+        build_highlighted_snippet(content, &[]),
+    ))
 }
 
 /// Cuts `query` before its unspaced-script character number

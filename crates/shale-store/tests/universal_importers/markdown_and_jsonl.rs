@@ -471,14 +471,31 @@ fn all_eight_imported_formats_are_immediately_searchable_via_fts5() {
         "quasar_markdown_token",
         "quasar_jsonl_token",
     ] {
+        // The JSONL sample has no explicit title, so its importer derives the
+        // conversation title from the sole user message; both title and content match.
+        let expected_sources = if token == "quasar_jsonl_token" {
+            vec![
+                shale_core::SearchHitSource::Title,
+                shale_core::SearchHitSource::Content,
+            ]
+        } else {
+            vec![shale_core::SearchHitSource::Content]
+        };
         let (hits, _) = store.search_messages(token, 10).unwrap();
-        assert_eq!(hits.len(), 1, "expected 1 FTS5 hit for {token}");
-        assert!(
-            hits[0].snippet.contains(SNIPPET_OPEN)
-                && hits[0].snippet.contains(token)
-                && hits[0].snippet.contains(SNIPPET_CLOSE),
-            "expected highlighted snippet for {token}, got {:?}",
-            hits[0].snippet
+        let actual_sources: Vec<_> = hits.iter().map(|hit| hit.source).collect();
+        assert_eq!(
+            actual_sources, expected_sources,
+            "unexpected FTS5 hit sources for {token}"
         );
+        for hit in &hits {
+            assert!(
+                hit.snippet.contains(SNIPPET_OPEN)
+                    && hit.snippet.contains(token)
+                    && hit.snippet.contains(SNIPPET_CLOSE),
+                "expected highlighted snippet for {token} ({:?}), got {:?}",
+                hit.source,
+                hit.snippet
+            );
+        }
     }
 }

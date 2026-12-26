@@ -199,6 +199,8 @@ pub struct ShaleUiState {
     pub in_chat_find_matched_rows: Vec<usize>,
     /// Messages whose collapsible reasoning block was auto-expanded by In-Chat Find.
     pub in_chat_find_auto_expanded_reasoning: HashSet<MessageId>,
+    /// Tool calls whose collapsible output block was auto-expanded by In-Chat Find.
+    pub in_chat_find_auto_expanded_tool_outputs: HashSet<ToolCallId>,
     pub in_chat_find_current: usize,
     pub sidebar_search_query: String,
     pub search_query: String,
@@ -648,6 +650,7 @@ impl Default for ShaleUiState {
             in_chat_find_matches_by_message: HashMap::new(),
             in_chat_find_matched_rows: Vec::new(),
             in_chat_find_auto_expanded_reasoning: HashSet::new(),
+            in_chat_find_auto_expanded_tool_outputs: HashSet::new(),
             in_chat_find_current: 0,
             sidebar_search_query: String::new(),
             search_query: String::new(),

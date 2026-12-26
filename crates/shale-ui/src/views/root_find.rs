@@ -85,9 +85,32 @@ impl ShaleRootView {
                     affected_rows.push(row_ix);
                 }
             }
-            affected_rows.sort_unstable();
-            affected_rows.dedup();
         }
+        if !self
+            .state
+            .in_chat_find_auto_expanded_tool_outputs
+            .is_empty()
+        {
+            let auto_expanded: Vec<shale_core::ToolCallId> = self
+                .state
+                .in_chat_find_auto_expanded_tool_outputs
+                .drain()
+                .collect();
+            for tc_id in &auto_expanded {
+                self.state.expanded_tool_outputs.remove(tc_id);
+            }
+            for (row_ix, msg) in self.state.active_messages().iter().enumerate() {
+                if msg
+                    .tool_calls
+                    .iter()
+                    .any(|tc| auto_expanded.contains(&tc.id))
+                {
+                    affected_rows.push(row_ix);
+                }
+            }
+        }
+        affected_rows.sort_unstable();
+        affected_rows.dedup();
         self.state.in_chat_find_open = false;
         self.state.highlighted_message_id = None;
         self.remeasure_changed_find_rows(&affected_rows, &[], cx);
@@ -184,19 +207,31 @@ impl ShaleRootView {
     }
 
     /// Syncs `highlighted_message_id` to the active occurrence and expands collapsible
-    /// reasoning when the active occurrence resides inside `Message::reasoning`.
-    /// Returns `true` if a collapsed reasoning section was newly expanded.
+    /// reasoning or tool-output sections when the active occurrence resides inside them.
+    /// Returns `true` if a collapsed section was newly expanded.
     fn sync_highlighted_in_chat_match(&mut self) -> bool {
         let current = self.state.current_in_chat_find_match();
         self.state.highlighted_message_id = current.map(|m| m.message_id);
-        if let Some(m) = current
-            && m.field == InChatFindField::Reasoning
-            && self.state.expanded_reasoning.insert(m.message_id)
-        {
-            self.state
-                .in_chat_find_auto_expanded_reasoning
-                .insert(m.message_id);
-            return true;
+        if let Some(m) = current {
+            match m.field {
+                InChatFindField::Reasoning
+                    if self.state.expanded_reasoning.insert(m.message_id) =>
+                {
+                    self.state
+                        .in_chat_find_auto_expanded_reasoning
+                        .insert(m.message_id);
+                    return true;
+                }
+                InChatFindField::ToolOutput(tc_id)
+                    if self.state.expanded_tool_outputs.insert(tc_id) =>
+                {
+                    self.state
+                        .in_chat_find_auto_expanded_tool_outputs
+                        .insert(tc_id);
+                    return true;
+                }
+                _ => {}
+            }
         }
         false
     }
@@ -235,6 +270,13 @@ pub(crate) fn estimate_in_chat_match_offset_px(msg: &Message, m: InChatFindMatch
 
     let text = match m.field {
         InChatFindField::Reasoning => msg.reasoning.as_deref().unwrap_or(""),
+        InChatFindField::ToolOutput(tc_id) => msg
+            .tool_calls
+            .iter()
+            .find(|tc| tc.id == tc_id)
+            .and_then(|tc| tc.output.as_ref())
+            .map_or("", |out| out.content.as_str()),
+        InChatFindField::ToolName(_) | InChatFindField::ToolArguments(_) => return px(0.),
         InChatFindField::Content => msg.content.as_str(),
     };
     let prefix = text.get(..m.start).unwrap_or("");

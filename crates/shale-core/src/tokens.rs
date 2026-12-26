@@ -577,7 +577,8 @@ fn is_image_mime(mime_type: &str) -> bool {
         .is_some_and(|(top, sub)| top.eq_ignore_ascii_case("image") && !sub.is_empty())
 }
 
-fn is_textual_attachment(attachment: &Attachment) -> bool {
+#[must_use]
+pub fn is_textual_attachment(attachment: &Attachment) -> bool {
     if attachment.kind == AttachmentKind::TextSnippet {
         return true;
     }

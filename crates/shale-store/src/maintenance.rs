@@ -506,7 +506,7 @@ fn purge_deleted_fts_entries(
     })?;
 
     let mut purged = 0;
-    for fts_table in ["messages_fts", "knowledge_chunks_fts"] {
+    for fts_table in ["messages_fts", "conversations_fts", "knowledge_chunks_fts"] {
         if !queued.iter().any(|name| name == fts_table) {
             continue;
         }

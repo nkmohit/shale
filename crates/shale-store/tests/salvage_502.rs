@@ -661,6 +661,15 @@ fn transactions_that_exist_only_in_the_wal_are_recovered() {
     let library = Library::create();
     let writer = Connection::open(&library.path).expect("open raw");
     writer
+        .create_scalar_function(
+            "shale_fts_text",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| ctx.get::<String>(0),
+        )
+        .expect("register shale_fts_text");
+    writer
         .execute(
             "UPDATE conversations SET title = 'Newest title' WHERE title = 'Chat 7'",
             [],

@@ -134,7 +134,7 @@ fn assert_searchable(store: &Store, tree: &ConversationTree, probes: &mut usize)
             .search_messages(word, usize::MAX)
             .expect("search imported message");
         assert!(
-            hits.iter().any(|hit| hit.message_id == message.id),
+            hits.iter().any(|hit| hit.message_id == Some(message.id)),
             "imported message is missing from full-text search for {word:?}"
         );
     }

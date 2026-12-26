@@ -332,6 +332,7 @@ impl ShaleUiState {
         self.expanded_tool_args.clear();
         self.staged_always_allow.clear();
         self.in_chat_find_auto_expanded_reasoning.clear();
+        self.in_chat_find_auto_expanded_tool_outputs.clear();
         if !self.in_chat_find_open {
             self.in_chat_find_matches.clear();
             self.in_chat_find_matches.shrink_to_fit();

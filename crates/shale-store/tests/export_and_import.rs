@@ -967,10 +967,12 @@ fn chatgpt_import_preserves_voice_and_structured_parts() {
     assert_eq!(path[4].role, Role::Assistant);
     assert_eq!(path[4].content, "```\n42\n```");
 
-    // Verify FTS5 search finds the imported voice transcript.
+    // Verify FTS5 search finds both the conversation title and imported voice transcript.
     let (hits, _) = store.search_messages("voice", 10).unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].conversation_id, conv_id);
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|h| h.conversation_id == conv_id));
+    assert_eq!(hits[0].source, shale_core::SearchHitSource::Title);
+    assert_eq!(hits[1].source, shale_core::SearchHitSource::Content);
 }
 
 #[test]

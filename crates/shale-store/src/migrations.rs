@@ -883,6 +883,178 @@ AFTER DELETE ON messages BEGIN
 END;
 "#;
 
+/// Schema version 26: extend `messages_fts` to index `reasoning`, flattened
+/// tool-call metadata/arguments/outputs (`tool_text`), and attachment names and
+/// clean decoded text (`attachment_text`), and add `conversations_fts` (keyed
+/// by a `VACUUM`-stable `conversations_fts_keys` rowid map) for conversation titles.
+///
+/// Preserves existing `messages_fts.content` verbatim (so any pending V9
+/// background unspaced-script re-index stays accurate), preserves V5 streaming
+/// deferral (`pending`/`streaming` messages are excluded until finalized), and
+/// wires `fts_purge_queue` for every indexed column so deleted text leaves the
+/// database during background maintenance.
+const V26_FTS_EXTENDED_FIELDS: &str = r#"
+CREATE TEMP TABLE old_messages_fts_content (
+    rowid   INTEGER PRIMARY KEY,
+    content TEXT NOT NULL
+);
+INSERT INTO old_messages_fts_content(rowid, content)
+SELECT rowid, content FROM messages_fts;
+
+DROP TRIGGER IF EXISTS messages_fts_insert;
+DROP TRIGGER IF EXISTS messages_fts_delete;
+DROP TRIGGER IF EXISTS messages_fts_update;
+DROP TRIGGER IF EXISTS messages_fts_update_to_in_progress;
+DROP TRIGGER IF EXISTS messages_fts_purge_after_update;
+DROP TABLE messages_fts;
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+    content,
+    reasoning,
+    tool_text,
+    attachment_text,
+    conversation_id UNINDEXED,
+    message_id UNINDEXED,
+    tokenize = 'porter unicode61'
+);
+INSERT INTO messages_fts(messages_fts, rank) VALUES('rank', 'bm25(4.0, 1.5, 2.0, 2.0)');
+
+INSERT INTO messages_fts(rowid, content, reasoning, tool_text, attachment_text, conversation_id, message_id)
+SELECT
+    m.seq,
+    COALESCE(old.content, shale_fts_text(m.content)),
+    shale_fts_text(COALESCE(m.reasoning, '')),
+    shale_fts_text(shale_fts_tool_text(m.tool_calls_json)),
+    shale_fts_text(shale_fts_attachment_text(m.attachments_json)),
+    m.conversation_id,
+    m.id
+FROM messages m
+LEFT JOIN old_messages_fts_content old ON old.rowid = m.seq
+WHERE COALESCE(json_extract(m.status_json, '$.status'), '') NOT IN ('pending', 'streaming');
+
+DROP TABLE old_messages_fts_content;
+
+CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+BEGIN
+    INSERT INTO messages_fts(rowid, content, reasoning, tool_text, attachment_text, conversation_id, message_id)
+    VALUES (
+        new.seq,
+        shale_fts_text(new.content),
+        shale_fts_text(COALESCE(new.reasoning, '')),
+        shale_fts_text(shale_fts_tool_text(new.tool_calls_json)),
+        shale_fts_text(shale_fts_attachment_text(new.attachments_json)),
+        new.conversation_id,
+        new.id
+    );
+END;
+
+CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.seq;
+END;
+
+CREATE TRIGGER messages_fts_update
+AFTER UPDATE OF content, reasoning, tool_calls_json, attachments_json, conversation_id, status_json ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND (
+    COALESCE(json_extract(old.status_json, '$.status'), '') IN ('pending', 'streaming')
+    OR new.content != old.content
+    OR COALESCE(new.reasoning, '') != COALESCE(old.reasoning, '')
+    OR new.tool_calls_json != old.tool_calls_json
+    OR new.attachments_json != old.attachments_json
+    OR new.conversation_id != old.conversation_id
+ )
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.seq;
+    INSERT INTO messages_fts(rowid, content, reasoning, tool_text, attachment_text, conversation_id, message_id)
+    VALUES (
+        new.seq,
+        shale_fts_text(new.content),
+        shale_fts_text(COALESCE(new.reasoning, '')),
+        shale_fts_text(shale_fts_tool_text(new.tool_calls_json)),
+        shale_fts_text(shale_fts_attachment_text(new.attachments_json)),
+        new.conversation_id,
+        new.id
+    );
+END;
+
+CREATE TRIGGER messages_fts_update_to_in_progress AFTER UPDATE OF status_json ON messages
+WHEN COALESCE(json_extract(old.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND COALESCE(json_extract(new.status_json, '$.status'), '') IN ('pending', 'streaming')
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.seq;
+END;
+
+CREATE TRIGGER messages_fts_purge_after_update
+AFTER UPDATE OF content, reasoning, tool_calls_json, attachments_json, status_json ON messages
+WHEN COALESCE(json_extract(old.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND (
+    new.content != old.content
+    OR COALESCE(new.reasoning, '') != COALESCE(old.reasoning, '')
+    OR new.tool_calls_json != old.tool_calls_json
+    OR new.attachments_json != old.attachments_json
+    OR COALESCE(json_extract(new.status_json, '$.status'), '') IN ('pending', 'streaming')
+ )
+BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
+END;
+
+CREATE TABLE conversations_fts_keys (
+    fts_rowid       INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL UNIQUE
+);
+
+CREATE VIRTUAL TABLE conversations_fts USING fts5(
+    title,
+    conversation_id UNINDEXED,
+    tokenize = 'porter unicode61'
+);
+
+INSERT INTO conversations_fts_keys(conversation_id)
+SELECT id FROM conversations;
+
+INSERT INTO conversations_fts(rowid, title, conversation_id)
+SELECT k.fts_rowid, shale_fts_text(c.title), c.id
+FROM conversations c
+JOIN conversations_fts_keys k ON k.conversation_id = c.id;
+
+CREATE TRIGGER conversations_fts_insert AFTER INSERT ON conversations BEGIN
+    INSERT OR IGNORE INTO conversations_fts_keys(conversation_id) VALUES (new.id);
+    INSERT INTO conversations_fts(rowid, title, conversation_id)
+    SELECT fts_rowid, shale_fts_text(new.title), new.id
+    FROM conversations_fts_keys
+    WHERE conversation_id = new.id;
+END;
+
+CREATE TRIGGER conversations_fts_delete AFTER DELETE ON conversations BEGIN
+    DELETE FROM conversations_fts
+    WHERE rowid = (SELECT fts_rowid FROM conversations_fts_keys WHERE conversation_id = old.id);
+    DELETE FROM conversations_fts_keys WHERE conversation_id = old.id;
+END;
+
+CREATE TRIGGER conversations_fts_update AFTER UPDATE OF title ON conversations
+WHEN new.title != old.title
+BEGIN
+    INSERT OR IGNORE INTO conversations_fts_keys(conversation_id) VALUES (new.id);
+    DELETE FROM conversations_fts
+    WHERE rowid = (SELECT fts_rowid FROM conversations_fts_keys WHERE conversation_id = old.id);
+    INSERT INTO conversations_fts(rowid, title, conversation_id)
+    SELECT fts_rowid, shale_fts_text(new.title), new.id
+    FROM conversations_fts_keys
+    WHERE conversation_id = new.id;
+END;
+
+CREATE TRIGGER conversations_fts_purge_after_delete AFTER DELETE ON conversations BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('conversations_fts');
+END;
+
+CREATE TRIGGER conversations_fts_purge_after_update AFTER UPDATE OF title ON conversations
+WHEN new.title != old.title
+BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('conversations_fts');
+END;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1009,6 +1181,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 25,
         name: "sync",
         sql: V25_SYNC,
+    },
+    Migration {
+        version: 26,
+        name: "fts_extended_fields",
+        sql: V26_FTS_EXTENDED_FIELDS,
     },
 ];
 

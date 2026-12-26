@@ -149,24 +149,24 @@ impl ChatPosition {
 /// index works without this, so an error is only logged and `cancel` only ends it early.
 pub(super) fn merge_search_index(store: &Store, cancel: &AtomicBool) {
     let steps = Steps::new(store, &|| Ok(()));
-    // A negative number starts the merge of the whole index, positive ones continue it.
-    let mut pages = -MERGED_PAGES;
-    while !cancel.load(Ordering::Acquire) {
-        let changes = steps.run(|tx| {
-            let before = tx.total_changes();
-            tx.execute(
-                "INSERT INTO messages_fts(messages_fts, rank) VALUES('merge', ?1)",
-                params![pages],
-            )?;
-            Ok(tx.total_changes() - before)
-        });
-        match changes {
-            // SQLite's sign that nothing is left to merge.
-            Ok(changes) if changes < 2 => return,
-            Ok(_) => pages = MERGED_PAGES,
-            Err(error) => {
-                tracing::warn!(error = %error, "could not optimize the search index after an import");
-                return;
+    for fts_table in ["messages_fts", "conversations_fts"] {
+        let merge_sql = format!("INSERT INTO {fts_table}({fts_table}, rank) VALUES('merge', ?1)");
+        // A negative number starts the merge of the whole index, positive ones continue it.
+        let mut pages = -MERGED_PAGES;
+        while !cancel.load(Ordering::Acquire) {
+            let changes = steps.run(|tx| {
+                let before = tx.total_changes();
+                tx.execute(&merge_sql, params![pages])?;
+                Ok(tx.total_changes() - before)
+            });
+            match changes {
+                // SQLite's sign that nothing is left to merge.
+                Ok(changes) if changes < 2 => break,
+                Ok(_) => pages = MERGED_PAGES,
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not optimize the search index after an import");
+                    return;
+                }
             }
         }
     }

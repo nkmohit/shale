@@ -1374,7 +1374,10 @@ impl ShaleUiState {
                 }
                 let selected = std::mem::take(&mut self.search_is_repeat)
                     .then(|| self.filtered_search_hits())
-                    .and_then(|shown| Some(shown.get(self.global_search_selected)?.message_id));
+                    .and_then(|shown| {
+                        let hit = shown.get(self.global_search_selected)?;
+                        Some((hit.conversation_id, hit.message_id))
+                    });
                 self.last_applied_search_seq = request_seq;
                 self.search_query = query;
                 self.search_hits = hits;
@@ -1385,7 +1388,7 @@ impl ShaleUiState {
                     self.global_search_selected = self
                         .filtered_search_hits()
                         .iter()
-                        .position(|hit| hit.message_id == selected)
+                        .position(|hit| (hit.conversation_id, hit.message_id) == selected)
                         .unwrap_or(0);
                 }
             }

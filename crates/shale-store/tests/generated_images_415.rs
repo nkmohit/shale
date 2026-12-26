@@ -74,6 +74,11 @@ fn cost_summary_prices_images_without_reading_them() {
 
     // Make the columns that hold image data unreadable: the summary must not notice.
     let conn = Connection::open(&db_path).unwrap();
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+        false,
+    )
+    .unwrap();
     conn.execute_batch(
         "UPDATE arena_sessions SET columns_json = 'unreadable';
          UPDATE messages SET attachments_json = 'unreadable';",
