@@ -425,7 +425,7 @@ pub(super) async fn handle_promote_quick_ask(
             Some((conv_id, assistant_msg, vec![user_msg], params))
         };
 
-        // The answer's usage was recorded when the Quick Ask finished.
+        // The answer's usage was recorded when the Quick Ask or Arena run finished.
         store.save_tree_with_counted_usage(&tree, unsent_draft.as_deref())?;
         Ok::<_, shale_store::StoreError>((tree, stream_payload))
     })

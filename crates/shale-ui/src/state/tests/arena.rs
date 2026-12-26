@@ -353,6 +353,7 @@ fn arena_slot_mutations_are_blocked_while_streaming_and_reset_completed_session_
             usage: None,
             latency: None,
             cost_usd: None,
+            pricing: None,
         });
     }
     assert!(!state.is_arena_streaming());
@@ -469,6 +470,7 @@ fn arena_text_cache_reuses_arc_buffers_across_reads_and_single_column_deltas() {
             usage: None,
             latency: None,
             cost_usd: None,
+            pricing: None,
             status: MessageStatus::Complete,
         });
     }
@@ -596,6 +598,7 @@ fn arena_history_ignores_replies_to_other_windows_and_unlocks_ended_runs() {
         usage: None,
         latency: None,
         cost_usd: None,
+        pricing: None,
         status: MessageStatus::Complete,
     });
     assert!(running(&state));

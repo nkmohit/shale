@@ -446,6 +446,7 @@ pub(super) async fn run_arena_soak_session(
             usage: col_outcome.usage,
             latency: col_outcome.latency,
             cost_usd: None,
+            pricing: None,
             status,
         });
         // Read cached Arc<str> snapshots to exercise ArenaTextCache reuse & invalidation.

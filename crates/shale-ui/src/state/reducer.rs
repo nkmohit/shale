@@ -1001,6 +1001,7 @@ impl ShaleUiState {
                 usage,
                 latency,
                 cost_usd,
+                pricing,
                 status,
             } => {
                 if let Some(session) = &mut self.arena_session
@@ -1012,6 +1013,7 @@ impl ShaleUiState {
                     col.usage = usage;
                     col.latency = latency;
                     col.cost_usd = cost_usd;
+                    col.pricing = pricing;
                     col.status = status;
                     if is_error && session.winner == Some(column_index) {
                         session.winner = None;

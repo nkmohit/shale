@@ -387,9 +387,9 @@ impl ShaleRootView {
                 text: response,
                 reasoning: None,
                 status: shale_core::MessageStatus::Complete,
-                usage: None,
-                latency: None,
-                pricing: None,
+                usage: col.usage,
+                latency: col.latency,
+                pricing: col.pricing,
             };
             self.emit_promote_to_chat(prompt, answer, source, is_imported);
             self.set_mode(AppMode::Chat, window, cx);

@@ -201,6 +201,223 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
 }
 
 #[tokio::test]
+async fn arena_column_preserves_usage_and_is_counted_once_when_promoted() {
+    let mut h = spawn(400.0, 8).await;
+    h.handle
+        .send(AppCommand::RunArena {
+            window_id: WindowId::new(),
+            prompt: "Explain Pin".into(),
+            targets: vec![shale_core::ArenaTarget {
+                provider_id: None,
+                provider_kind: ProviderKind::OpenAi,
+                model_id: MODEL.into(),
+                params: ModelParams::default(),
+            }],
+        })
+        .unwrap();
+    let (session_id, usage, latency, cost_usd, pricing) =
+        recv_until(&mut h.rx, Duration::from_secs(10), |ev| match ev {
+            CoreEvent::ArenaColumnFinished {
+                session_id,
+                usage,
+                latency,
+                cost_usd,
+                pricing,
+                status: MessageStatus::Complete,
+                ..
+            } => Some((session_id, usage, latency, cost_usd, pricing)),
+            CoreEvent::ArenaColumnFinished {
+                status: MessageStatus::Error(error),
+                ..
+            } => panic!("arena column failed: {error}"),
+            _ => None,
+        })
+        .await;
+    let usage = usage.expect("mock reports usage");
+    let expected_cost = cost_usd.expect("gpt-4o has a built-in price");
+    assert!(expected_cost > 0.0);
+
+    let counted = h.monthly_with_requests(1).await;
+    assert!((counted.total_cost_usd - expected_cost).abs() < 1e-12);
+    assert_eq!(counted.total_usage, usage);
+
+    // Reopen the persisted Arena session via OpenArenaSession before promoting.
+    let window_id = WindowId::new();
+    h.handle
+        .send(AppCommand::OpenArenaSession {
+            window_id,
+            session_id,
+        })
+        .unwrap();
+    let reopened_session = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ArenaSessionLoaded {
+            window_id: got_window_id,
+            session,
+            ..
+        } if got_window_id == window_id && session.id == session_id => Some(*session),
+        _ => None,
+    })
+    .await;
+    let reopened_col = &reopened_session.columns[0];
+    assert_eq!(reopened_col.usage, Some(usage));
+    assert_eq!(reopened_col.latency, latency);
+    assert_eq!(reopened_col.pricing, pricing);
+
+    let conv_id = shale_core::ConversationId::new();
+    h.handle
+        .send(AppCommand::PromoteQuickAsk {
+            window_id,
+            conversation_id: Some(conv_id),
+            prompt: reopened_session.prompt.clone(),
+            response: reopened_col.content.clone(),
+            reasoning: None,
+            response_status: Some(reopened_col.status.clone()),
+            unsent_draft: None,
+            provider_id: reopened_col.provider_id,
+            provider: reopened_col.provider_kind,
+            model_id: reopened_col.model_id.clone(),
+            model_chosen: false,
+            params: reopened_col.params.clone(),
+            usage: reopened_col.usage,
+            latency: reopened_col.latency,
+            pricing: reopened_col.pricing,
+            preset_id: shale_core::ActivePreset::None,
+        })
+        .unwrap();
+    let loaded = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(*tree),
+        _ => None,
+    })
+    .await;
+
+    let assistant = &loaded.current_active_path()[1];
+    assert_eq!(assistant.usage, Some(usage));
+    assert_eq!(assistant.latency, latency);
+    assert_eq!(assistant.pricing, pricing);
+    let (active_usage, active_cost) = loaded.active_path_usage_and_cost();
+    assert_eq!(active_usage, usage);
+    assert!((active_cost - expected_cost).abs() < 1e-12);
+
+    // Reloading from SQLite keeps the same usage, latency, pricing, and cost.
+    let reloaded = h.store.load_tree(conv_id).unwrap();
+    let persisted = &reloaded.current_active_path()[1];
+    assert_eq!(persisted.usage, Some(usage));
+    assert_eq!(persisted.latency, latency);
+    assert_eq!(persisted.pricing, pricing);
+    let (persisted_usage, persisted_cost) = reloaded.active_path_usage_and_cost();
+    assert_eq!(persisted_usage, usage);
+    assert!((persisted_cost - expected_cost).abs() < 1e-12);
+
+    // The ledger still counts only the Arena run.
+    assert_eq!(h.requested_monthly().await, counted);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn arena_column_with_unknown_pricing_keeps_unknown_cost_when_promoted() {
+    let mut h = spawn(400.0, 8).await;
+    let usage = shale_core::TokenUsage {
+        input_tokens: 120,
+        output_tokens: 60,
+        ..Default::default()
+    };
+    let latency = shale_core::ResponseLatency::from_metrics(150, 900, 60);
+    let conv_id = shale_core::ConversationId::new();
+    h.handle
+        .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
+            conversation_id: Some(conv_id),
+            prompt: "Explain Pin".into(),
+            response: "Pin prevents moves.".into(),
+            reasoning: None,
+            response_status: Some(MessageStatus::Complete),
+            unsent_draft: None,
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            model_id: MODEL.into(),
+            model_chosen: false,
+            params: ModelParams::default(),
+            usage: Some(usage),
+            latency: Some(latency),
+            pricing: Some(shale_core::ReplyPricing::Unknown),
+            preset_id: shale_core::ActivePreset::None,
+        })
+        .unwrap();
+    let loaded = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(*tree),
+        _ => None,
+    })
+    .await;
+
+    let assistant = &loaded.current_active_path()[1];
+    assert_eq!(assistant.usage, Some(usage));
+    assert_eq!(assistant.latency, Some(latency));
+    assert_eq!(assistant.pricing, Some(shale_core::ReplyPricing::Unknown));
+    assert_eq!(assistant.estimated_cost_usd(), None);
+    assert_eq!(loaded.active_path_unknown_costs(), 1);
+    assert_eq!(loaded.active_path_cost_usd(), 0.0);
+
+    // No ledger row is created by promotion alone.
+    assert_eq!(h.requested_monthly().await.total_requests, 0);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn arena_column_with_provider_cost_preserves_billed_cost_when_promoted() {
+    let mut h = spawn(400.0, 8).await;
+    let usage = shale_core::TokenUsage {
+        input_tokens: 120,
+        output_tokens: 60,
+        provider_cost_usd: Some(0.00042),
+        ..Default::default()
+    };
+    let latency = shale_core::ResponseLatency::from_metrics(150, 900, 60);
+    let conv_id = shale_core::ConversationId::new();
+    h.handle
+        .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
+            conversation_id: Some(conv_id),
+            prompt: "Explain Pin".into(),
+            response: "Pin prevents moves.".into(),
+            reasoning: None,
+            response_status: Some(MessageStatus::Complete),
+            unsent_draft: None,
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "openrouter/auto".into(),
+            model_chosen: false,
+            params: ModelParams::default(),
+            usage: Some(usage),
+            latency: Some(latency),
+            pricing: Some(shale_core::ReplyPricing::Unknown),
+            preset_id: shale_core::ActivePreset::None,
+        })
+        .unwrap();
+    let loaded = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(*tree),
+        _ => None,
+    })
+    .await;
+
+    let assistant = &loaded.current_active_path()[1];
+    assert_eq!(assistant.usage, Some(usage));
+    assert_eq!(assistant.estimated_cost_usd(), Some(0.00042));
+    assert_eq!(loaded.active_path_unknown_costs(), 0);
+    assert!((loaded.active_path_cost_usd() - 0.00042).abs() < 1e-12);
+
+    let reloaded = h.store.load_tree(conv_id).unwrap();
+    let persisted = &reloaded.current_active_path()[1];
+    assert_eq!(persisted.usage, Some(usage));
+    assert_eq!(persisted.estimated_cost_usd(), Some(0.00042));
+    assert_eq!(reloaded.active_path_unknown_costs(), 0);
+    assert!((reloaded.active_path_cost_usd() - 0.00042).abs() < 1e-12);
+
+    // No ledger row is created by promotion alone.
+    assert_eq!(h.requested_monthly().await.total_requests, 0);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn compaction_and_titles_increase_monthly_spend() {
     let mut h = spawn(400.0, 8).await;
     let conv_id = seed_chat(&h.store);

@@ -771,6 +771,7 @@ mod tests {
                 usage: None,
                 latency: None,
                 cost_usd: None,
+                pricing: None,
                 status,
             });
             effect.activity

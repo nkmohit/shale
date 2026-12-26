@@ -756,6 +756,7 @@ mod tests {
                 usage: None,
                 latency: None,
                 cost_usd: None,
+                pricing: None,
                 status: MessageStatus::Complete,
             });
         }

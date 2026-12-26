@@ -253,6 +253,8 @@ pub enum CoreEvent {
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
         cost_usd: Option<f64>,
+        /// Price of the reply, see [`crate::Message::pricing`].
+        pricing: Option<ReplyPricing>,
         status: MessageStatus,
     },
     /// One column of an arena session was cleared and is running again.

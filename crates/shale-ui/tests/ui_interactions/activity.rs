@@ -317,6 +317,7 @@ fn arena_run_that_fails_while_in_chat_marks_the_mode_button_and_shows_one_notice
         usage: None,
         latency: None,
         cost_usd: None,
+        pricing: None,
         status,
     };
     broadcast(
@@ -594,6 +595,7 @@ fn arena_run_known_only_to_the_window_behind_is_still_reported(cx: &mut TestAppC
             usage: None,
             latency: None,
             cost_usd: None,
+            pricing: None,
             status: MessageStatus::Error("HTTP 429".into()),
         };
         broadcast(&[&behind, &front], &event, cx);
