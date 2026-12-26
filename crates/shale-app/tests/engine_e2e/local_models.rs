@@ -238,6 +238,48 @@ impl TestEngine {
         id
     }
 
+    /// Stores a conversation long enough (> 6 preserved tail messages and > 50% of
+    /// Ollama's default 8,192-token window) that budget-targeted compaction runs.
+    fn seed_compactable_exchange(&self) -> ConversationId {
+        let conversation = Conversation::new("New Chat");
+        let id = conversation.id;
+        self.store.create_conversation(&conversation).unwrap();
+        // Each repetition is 4 estimated tokens; 1,500 repetitions = 6,000 tokens (> 4,096 target).
+        let padding = "btree page split analysis ".repeat(1_500);
+        let user = Message::user(
+            id,
+            None,
+            format!("Explain how a B-tree handles page splits {padding}"),
+        );
+        self.store.insert_message(&user).unwrap();
+        let reply = Message::assistant(
+            id,
+            Some(user.id),
+            ProviderKind::Ollama,
+            REASONING_MODEL,
+            "A full page is divided in two.",
+            MessageStatus::Complete,
+        );
+        self.store.insert_message(&reply).unwrap();
+        let mut parent = reply.id;
+        for i in 0..3 {
+            let follow_user = Message::user(id, Some(parent), format!("Follow-up {i}"));
+            self.store.insert_message(&follow_user).unwrap();
+            let follow_reply = Message::assistant(
+                id,
+                Some(follow_user.id),
+                ProviderKind::Ollama,
+                REASONING_MODEL,
+                format!("Follow-up reply {i}"),
+                MessageStatus::Complete,
+            );
+            self.store.insert_message(&follow_reply).unwrap();
+            parent = follow_reply.id;
+        }
+        self.store.set_active_leaf(id, Some(parent)).unwrap();
+        id
+    }
+
     async fn regenerate_title(&mut self, conversation_id: ConversationId) -> String {
         self.handle
             .send(AppCommand::RegenerateTitle {
@@ -573,7 +615,7 @@ async fn compaction_uses_the_model_summary_of_a_reasoning_model() {
     let (base_url, bodies) = spawn_mock_ollama(true, think_unless_disabled).await;
     let mut engine = TestEngine::spawn(base_url).await;
     engine.refresh_models().await;
-    let conversation_id = engine.seed_exchange();
+    let conversation_id = engine.seed_compactable_exchange();
 
     let (summary, level, _) = engine.compact(conversation_id).await;
 
@@ -588,7 +630,7 @@ async fn compaction_says_why_it_fell_back_to_the_offline_summary() {
     let only_reasoning = |_: &Value| (200, sse(json!({ "reasoning": "Let me think" }), "stop"));
     let (base_url, bodies) = spawn_mock_ollama(true, only_reasoning).await;
     let mut engine = TestEngine::spawn(base_url).await;
-    let conversation_id = engine.seed_exchange();
+    let conversation_id = engine.seed_compactable_exchange();
 
     let (summary, level, message) = engine.compact(conversation_id).await;
 

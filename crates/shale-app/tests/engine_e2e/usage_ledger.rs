@@ -421,6 +421,22 @@ async fn arena_column_with_provider_cost_preserves_billed_cost_when_promoted() {
 async fn compaction_and_titles_increase_monthly_spend() {
     let mut h = spawn(400.0, 8).await;
     let conv_id = seed_chat(&h.store);
+    let mut parent = h.store.get_conversation(conv_id).unwrap().active_leaf;
+    for i in 0..3 {
+        let user = shale_core::Message::user(conv_id, parent, format!("Follow-up {i}"));
+        h.store.insert_message(&user).unwrap();
+        let reply = shale_core::Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::OpenAi,
+            MODEL,
+            format!("Follow-up reply {i}"),
+            MessageStatus::Complete,
+        );
+        h.store.insert_message(&reply).unwrap();
+        parent = Some(reply.id);
+    }
+    h.store.set_active_leaf(conv_id, parent).unwrap();
     let baseline = h.requested_monthly().await;
 
     h.handle

@@ -115,10 +115,28 @@ async fn sources_of_a_reply_survive_restart_regenerate_compaction_and_fork_633()
         .unwrap();
     let regenerated = recv_until(&mut rx, Duration::from_secs(5), finished).await;
     assert_ne!(regenerated, reply);
+    let mut pivot = reply;
+    for i in 0..3 {
+        handle
+            .send(AppCommand::SendMessage {
+                conversation_id,
+                parent_id: Some(pivot),
+                content: format!("follow-up {i}"),
+                attachments: vec![],
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: "rag-model".into(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+                preset_id: shale_core::ActivePreset::None,
+            })
+            .unwrap();
+        pivot = recv_until(&mut rx, Duration::from_secs(5), finished).await;
+    }
     handle
         .send(AppCommand::CompactBranch {
             conversation_id,
-            pivot_message_id: Some(reply),
+            pivot_message_id: Some(pivot),
             provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "rag-model".into(),

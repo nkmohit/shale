@@ -241,6 +241,14 @@ impl Chat {
             matches!(ev, CoreEvent::StreamFinished { .. }).then_some(())
         })
         .await;
+        // Keep the initial long turn outside the 6 preserved tail messages.
+        for i in 0..3 {
+            self.send(format!("short follow-up {i}"));
+            recv_until(&mut self.rx, Duration::from_secs(10), |ev| {
+                matches!(ev, CoreEvent::StreamFinished { .. }).then_some(())
+            })
+            .await;
+        }
         self.handle
             .send(AppCommand::CompactBranch {
                 conversation_id: self.conversation,
@@ -254,7 +262,7 @@ impl Chat {
         let mut summary = String::new();
         let mut notices = Vec::new();
         recv_until(&mut self.rx, Duration::from_secs(10), |ev| match ev {
-            CoreEvent::MessageAdded { message, .. } => {
+            CoreEvent::MessageAdded { message, .. } if summary.is_empty() => {
                 summary = message.content.clone();
                 None
             }

@@ -1,13 +1,15 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use shale_core::{
-    ConversationId, CoreEvent, ImageTokenRule, MESSAGE_OVERHEAD_TOKENS, Message, MessageId,
-    ModelParams, NoticeScope, NotificationLevel, OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId,
-    ProviderKind, Role, TextOrigin, UsageSource, clean_imported_messages, clean_outside_text,
-    estimate_message_tokens_for, estimate_tokens, max_input_tokens, origins_that_suspend_grants,
+    CompactionConfig, ConversationId, CoreEvent, ImageTokenRule, MESSAGE_OVERHEAD_TOKENS, Message,
+    MessageId, MessageStatus, ModelParams, NoticeScope, NotificationLevel,
+    OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId, ProviderKind, Role, TextOrigin, UsageSource,
+    clean_imported_messages, clean_outside_text, estimate_message_tokens_for, estimate_tokens,
+    max_input_tokens, origins_that_suspend_grants, plan_branch_compaction_for_budget,
     reserved_output_tokens, truncate_graphemes,
 };
 use shale_mcp::apply_tool_output_budget;
@@ -732,6 +734,7 @@ pub(super) struct CompactBranchParams {
 struct BranchSnapshot {
     path: Vec<Message>,
     active_leaf: Option<MessageId>,
+    pivot_message_id: Option<MessageId>,
 }
 
 /// Why a summary is a basic outline instead of the text of a model.
@@ -746,11 +749,55 @@ fn path_tokens<'a>(path: impl IntoIterator<Item = &'a Message>, rule: ImageToken
     })
 }
 
+fn nothing_to_compact_reason(path: &[Message], config: &CompactionConfig) -> &'static str {
+    let non_system = path.iter().filter(|m| m.role != Role::System).count();
+    let eligible = non_system.saturating_sub(config.keep_recent_turns);
+    if eligible < config.min_compact_messages.max(1) {
+        "The active branch does not have enough older messages to compact."
+    } else {
+        "The active branch already fits within the model's context budget."
+    }
+}
+
+/// Copies a preserved message onto the compacted branch as a new node so the
+/// original remains untouched in the Branch Map.
+///
+/// Imported messages receive foreign IDs so they continue to be treated as
+/// imported, and timestamps advance strictly past `prev_at` so the summary root
+/// sorts first and the sidebar preview reflects the latest preserved turn.
+fn clone_preserved_message(
+    orig: Message,
+    conversation_id: ConversationId,
+    parent_id: MessageId,
+    prev_at: DateTime<Utc>,
+) -> Message {
+    let mut copy = orig;
+    let is_imported = copy.is_imported();
+    copy.id = if is_imported {
+        MessageId::new_foreign()
+    } else {
+        MessageId::new()
+    };
+    copy.conversation_id = conversation_id;
+    copy.parent_id = Some(parent_id);
+    if copy.status.is_in_progress() {
+        copy.status = MessageStatus::Cancelled;
+    }
+    let prev_micros = prev_at.timestamp_micros();
+    if copy.created_at.timestamp_micros() <= prev_micros {
+        copy.created_at =
+            DateTime::from_timestamp_micros(prev_micros.saturating_add(1)).unwrap_or(prev_at);
+    }
+    copy
+}
+
 /// Summary text ready to be written, with what is needed to announce it.
 struct PendingSummary {
     text: String,
     /// Where the summarized text came from, see [`Message::outside_origins`].
     outside_origins: Vec<TextOrigin>,
+    /// Preserved messages (system, pinned, and recent tail) copied verbatim after the summary root.
+    preserved: Vec<Message>,
     /// Set if the model wrote no summary.
     fallback: Option<OutlineFallback>,
     compacted_count: usize,
@@ -759,6 +806,8 @@ struct PendingSummary {
     image_rule: ImageTokenRule,
     /// Active leaf when compaction started, to notice a branch switch during the run.
     active_leaf: Option<MessageId>,
+    /// Last message of the compacted path, to notice deletion during the run.
+    pivot_message_id: Option<MessageId>,
 }
 
 /// Starts a compaction. Only reading the branch and writing the summary use the conversation
@@ -823,11 +872,15 @@ async fn load_branch_snapshot(
         };
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
         let active_leaf = tree.conversation().active_leaf;
-        let path: Vec<Message> = pivot_message_id
-            .or(active_leaf)
+        let target_leaf = pivot_message_id.or(active_leaf);
+        let path: Vec<Message> = target_leaf
             .map(|leaf| tree.active_path(leaf).into_iter().cloned().collect())
             .unwrap_or_default();
-        Ok::<_, shale_store::StoreError>(BranchSnapshot { path, active_leaf })
+        Ok::<_, shale_store::StoreError>(BranchSnapshot {
+            path,
+            active_leaf,
+            pivot_message_id: target_leaf,
+        })
     })
     .await;
 
@@ -861,7 +914,7 @@ async fn run_branch_compaction(
     let _running = state.running_work.begin();
     let conversation_id = req.conversation_id;
 
-    let mut snapshot = match snapshot.await {
+    let snapshot = match snapshot.await {
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(failure)) => {
             run.fail(failure);
@@ -892,10 +945,38 @@ async fn run_branch_compaction(
         }
     };
 
+    let context_window = state.cached_context_window(provider_id, req.provider, &req.model_id);
+    let config = CompactionConfig::default();
+    let path_refs: Vec<&Message> = snapshot.path.iter().collect();
+    // Message-level pinning is not persisted in Message/Store yet, so no pinned IDs are passed.
+    let plan = plan_branch_compaction_for_budget(
+        &path_refs,
+        &[],
+        context_window.map_or(0, |n| n as usize),
+        &config,
+    );
+    if !plan.should_compact() {
+        run.fail(CompactionFailure::with_notice(
+            NotificationLevel::Info,
+            "Nothing to compact",
+            nothing_to_compact_reason(&snapshot.path, &config),
+        ));
+        return;
+    }
+
     let image_rule = ImageTokenRule::for_model(req.provider, &req.model_id);
     let tokens_before = path_tokens(&snapshot.path, image_rule);
-    let compacted_count = snapshot.path.len();
-    let context_window = state.cached_context_window(provider_id, req.provider, &req.model_id);
+    let summarize_ids: HashSet<MessageId> = plan.messages_to_summarize.iter().copied().collect();
+    let mut to_summarize = Vec::with_capacity(summarize_ids.len());
+    let mut preserved = Vec::with_capacity(snapshot.path.len().saturating_sub(summarize_ids.len()));
+    for msg in snapshot.path {
+        if summarize_ids.contains(&msg.id) {
+            to_summarize.push(msg);
+        } else {
+            preserved.push(msg);
+        }
+    }
+    let compacted_count = to_summarize.len();
     let model_info =
         provider_id.and_then(|pid| state.cached_model_info(pid, req.provider, &req.model_id));
     let is_reasoning_model = model_info
@@ -907,8 +988,8 @@ async fn run_branch_compaction(
         .tool_output_budget
         .unwrap_or_else(|| ToolOutputBudget::for_context_window(context_window));
     // The summary becomes a system message, so nothing hidden may reach it.
-    clean_imported_messages(&mut snapshot.path);
-    let entries = compaction_entries(&snapshot.path, budget);
+    clean_imported_messages(&mut to_summarize);
+    let entries = compaction_entries(&to_summarize, budget);
 
     let max_output_tokens = req
         .params
@@ -953,7 +1034,7 @@ async fn run_branch_compaction(
     let (text, fallback) = match result {
         Ok(summary) => (summary, None),
         Err(reason) => (
-            build_offline_compaction_summary(&snapshot.path),
+            build_offline_compaction_summary(&to_summarize),
             Some(OutlineFallback {
                 model_id,
                 reason: reason.to_string(),
@@ -961,7 +1042,7 @@ async fn run_branch_compaction(
         ),
     };
     let text = clean_outside_text(&text);
-    let outside_origins = origins_that_suspend_grants(&snapshot.path);
+    let outside_origins = origins_that_suspend_grants(&to_summarize);
     let text = if outside_origins.is_empty() {
         text
     } else {
@@ -971,11 +1052,13 @@ async fn run_branch_compaction(
     let summary = PendingSummary {
         text,
         outside_origins,
+        preserved,
         fallback,
         compacted_count,
         tokens_before,
         image_rule,
         active_leaf: snapshot.active_leaf,
+        pivot_message_id: snapshot.pivot_message_id,
     };
     let persisted = state
         .run_conversation_step(
@@ -1173,21 +1256,24 @@ async fn persist_summary(
     let PendingSummary {
         text,
         outside_origins,
+        preserved,
         fallback,
         compacted_count,
         tokens_before,
         image_rule,
         active_leaf: leaf_at_start,
+        pivot_message_id: pivot_at_start,
     } = summary;
 
     // Insert the compacted summary as a fresh sibling root `Role::System` message (`parent_id: None`)
-    // so 100% of original messages remain untouched and recoverable in the Branch Map, while
-    // every provider (Anthropic, Gemini, OpenAI, etc.) preserves the summary via `system_text`
-    // rather than dropping leading assistant turns before the first user turn.
+    // followed by copies of the preserved messages in order, so 100% of original messages remain
+    // untouched and recoverable in the Branch Map while every provider preserves the summary via
+    // `system_text` rather than dropping leading assistant turns before the first user turn.
     let stamp = state.tree_cache_stamp(conversation_id);
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);
     let task_state = Arc::clone(&state);
+    let kept_count = preserved.len();
 
     let persisted = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -1195,30 +1281,50 @@ async fn persist_summary(
             None => task_state.load_tree_blocking(conversation_id)?,
         };
         // A deletion can finish during the provider call. The summary would bring its text back.
-        if leaf_at_start.is_some_and(|leaf| tree.get(leaf).is_none()) {
+        if leaf_at_start.is_some_and(|leaf| tree.get(leaf).is_none())
+            || pivot_at_start.is_some_and(|pivot| tree.get(pivot).is_none())
+        {
             return Ok(None);
         }
         let current_leaf = tree.conversation().active_leaf;
         let mut summary_msg = Message::system(conversation_id, None, text);
         summary_msg.outside_origins = Some(outside_origins);
-        let summary_msg = tree.insert_new_message(summary_msg)?;
+        summary_msg.created_at = tree.next_message_time();
         let summary_id = summary_msg.id;
-        tree.conversation_mut().updated_at = store.insert_message(&summary_msg)?;
-        // The user may have opened another branch during the provider call. That choice is newer
-        // than the compaction, so the summary is saved without being activated.
-        let activated = current_leaf == leaf_at_start;
-        if activated {
-            store.set_active_leaf(conversation_id, Some(summary_id))?;
-        } else {
-            tree.conversation_mut().active_leaf = current_leaf;
+        let mut latest_at = summary_msg.created_at;
+        let mut parent_id = summary_id;
+        let mut new_messages = Vec::with_capacity(preserved.len() + 1);
+        new_messages.push(summary_msg);
+        for orig in preserved {
+            let copy = clone_preserved_message(orig, conversation_id, parent_id, latest_at);
+            latest_at = copy.created_at;
+            parent_id = copy.id;
+            new_messages.push(copy);
         }
-        let new_path = tree.active_path(summary_id);
+        let new_leaf = parent_id;
+        // The user may have opened another branch during the provider call. That choice is newer
+        // than the compaction, so the compacted branch is saved without being activated.
+        let activated = current_leaf == leaf_at_start;
+        let updated_at = store.insert_compacted_branch(
+            conversation_id,
+            &new_messages,
+            activated.then_some(new_leaf),
+        )?;
+        tree.insert_branches(new_messages.clone(), activated.then_some(new_leaf))?;
+        tree.conversation_mut().updated_at = updated_at;
+        let new_path = tree.active_path(new_leaf);
         let tokens_after = path_tokens(new_path, image_rule);
-        Ok::<_, shale_store::StoreError>(Some((tree, summary_msg, tokens_after, activated)))
+        Ok::<_, shale_store::StoreError>(Some((
+            tree,
+            new_messages,
+            summary_id,
+            tokens_after,
+            activated,
+        )))
     })
     .await;
 
-    let (tree, summary_msg, tokens_after, activated) = match persisted {
+    let (tree, new_messages, summary_message_id, tokens_after, activated) = match persisted {
         Ok(Ok(Some(parts))) => parts,
         Ok(Ok(None)) => {
             return Err(CompactionFailure::with_notice(
@@ -1242,23 +1348,24 @@ async fn persist_summary(
         }
     };
 
-    let summary_message_id = summary_msg.id;
     let updated_conv = tree.conversation().clone();
     state.cache_loaded_tree_if_fresh(tree, stamp);
     // Use conversation-scoped incremental events instead of `ConversationLoaded` so
     // navigating to another conversation while compaction was in flight is not hijacked.
-    let message = Box::new(summary_msg);
-    state.emit(if activated {
-        CoreEvent::MessageAdded {
-            conversation_id,
-            message,
-        }
-    } else {
-        CoreEvent::InactiveMessageAdded {
-            conversation_id,
-            message,
-        }
-    });
+    for msg in new_messages {
+        let message = Box::new(msg);
+        state.emit(if activated {
+            CoreEvent::MessageAdded {
+                conversation_id,
+                message,
+            }
+        } else {
+            CoreEvent::InactiveMessageAdded {
+                conversation_id,
+                message,
+            }
+        });
+    }
     state.emit(CoreEvent::ConversationUpdated {
         conversation: updated_conv,
     });
@@ -1275,19 +1382,24 @@ async fn persist_summary(
     state
         .emit_conversation_summary_updated(conversation_id)
         .await;
+    let kept_suffix = if kept_count == 0 {
+        String::new()
+    } else {
+        format!(", kept {kept_count} intact")
+    };
     let (level, title, done) = match fallback {
         Some(OutlineFallback { model_id, reason }) => (
             NotificationLevel::Warning,
             "Branch Compacted Without AI Summary",
             format!(
-                "{model_id} did not write a summary: {}. Shale used a basic outline of {compacted_count} messages instead",
+                "{model_id} did not write a summary: {}. Shale used a basic outline of {compacted_count} messages instead{kept_suffix}",
                 reason.trim_end_matches('.')
             ),
         ),
         None => (
             NotificationLevel::Success,
             "Branch Compacted",
-            format!("Summarized {compacted_count} messages"),
+            format!("Summarized {compacted_count} messages{kept_suffix}"),
         ),
     };
     let message = if activated {
@@ -1572,5 +1684,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clone_preserved_message_keeps_imported_flag_and_orders_timestamps() {
+        let conv = ConversationId::new();
+        let parent_id = MessageId::new();
+        let prev_at = Utc::now();
+
+        let mut imported = Message::user(conv, None, "imported");
+        imported.id = MessageId::new_foreign();
+        imported.status = MessageStatus::Streaming;
+        imported.created_at = prev_at - chrono::Duration::seconds(60);
+        let orig_id = imported.id;
+
+        let copy = clone_preserved_message(imported, conv, parent_id, prev_at);
+        assert_ne!(copy.id, orig_id);
+        assert!(copy.is_imported());
+        assert_eq!(copy.parent_id, Some(parent_id));
+        assert_eq!(copy.status, MessageStatus::Cancelled);
+        assert!(copy.created_at.timestamp_micros() > prev_at.timestamp_micros());
+    }
+
+    #[test]
+    fn nothing_to_compact_reason_distinguishes_short_and_within_budget() {
+        let conv = ConversationId::new();
+        let config = CompactionConfig::default();
+        let short: Vec<Message> = (0..6)
+            .map(|i| Message::user(conv, None, format!("m{i}")))
+            .collect();
+        assert!(nothing_to_compact_reason(&short, &config).contains("enough older messages"));
+
+        let long: Vec<Message> = (0..12)
+            .map(|i| Message::user(conv, None, format!("m{i}")))
+            .collect();
+        assert!(nothing_to_compact_reason(&long, &config).contains("context budget"));
     }
 }

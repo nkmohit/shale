@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use shale_core::{
-    ConversationId, KnowledgeCitation, Message, MessageId, MessageStatus, ProviderKind,
+    ConversationId, CoreError, KnowledgeCitation, Message, MessageId, MessageStatus, ProviderKind,
     ResponseLatency, Role, TextOrigin, TokenUsage, ToolApprovalState, ToolCallOutput,
     ToolCallRecord, UsageRecord,
 };
@@ -209,7 +209,8 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
 }
 
 /// Inserts a message whose usage is shown but never added to the usage ledger,
-/// now or by a later save: promoted Quick Ask answers and imported messages.
+/// now or by a later save: promoted Quick Ask answers, imported messages, and
+/// compacted-branch copies.
 pub(crate) fn insert_message_without_spend_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
     insert_message_row(conn, m)?;
     if m.usage.is_some() {
@@ -394,6 +395,52 @@ impl Store {
                 bump_updated_at(tx, id)?;
             }
             Ok(())
+        })
+    }
+
+    /// Inserts a compacted branch (root summary followed by copies of preserved
+    /// messages, parents before children) atomically, without adding the copies'
+    /// usage to the usage ledger. When `active_leaf` is set, points the
+    /// conversation at it and records its branch choices. Returns the new `updated_at`.
+    pub fn insert_compacted_branch(
+        &self,
+        conversation_id: ConversationId,
+        messages: &[Message],
+        active_leaf: Option<MessageId>,
+    ) -> StoreResult<DateTime<Utc>> {
+        self.with_tx(|tx| {
+            let existing_updated_at: Option<i64> = tx
+                .prepare_cached("SELECT updated_at FROM conversations WHERE id = ?1")?
+                .query_row(params![conversation_id.to_string()], |r| r.get(0))
+                .optional()?;
+            let Some(existing_updated_at) = existing_updated_at else {
+                return Err(StoreError::not_found("conversation", conversation_id));
+            };
+            if messages.is_empty() {
+                if let Some(leaf) = active_leaf {
+                    move_active_leaf_tx(tx, conversation_id, Some(leaf))?;
+                }
+                return from_micros("conversation updated_at", existing_updated_at);
+            }
+            keep_branch_choices_before_insert_tx(tx, messages)?;
+            for m in messages {
+                if m.conversation_id != conversation_id {
+                    return Err(StoreError::Core(CoreError::ConversationMismatch {
+                        message_id: m.id,
+                        expected: conversation_id,
+                        actual: m.conversation_id,
+                    }));
+                }
+                if let Some(parent_id) = m.parent_id {
+                    validate_parent_in_conversation(tx, conversation_id, m.id, parent_id)?;
+                }
+                insert_message_without_spend_tx(tx, m)?;
+            }
+            let updated_at = bump_updated_at(tx, conversation_id)?;
+            if let Some(leaf) = active_leaf {
+                move_active_leaf_tx(tx, conversation_id, Some(leaf))?;
+            }
+            Ok(updated_at)
         })
     }
 

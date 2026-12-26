@@ -30,7 +30,22 @@ impl Fixture {
         let conv = Conversation::new("Original title");
         let conv_id = conv.id;
         store.create_conversation(&conv).expect("create conv");
-        let user = Message::user(conv_id, None, "FIRST_PROMPT about sqlite checkpoints");
+        let mut parent = None;
+        for i in 0..3 {
+            let old_user = Message::user(conv_id, parent, format!("OLD_PROMPT_{i}"));
+            store.insert_message(&old_user).expect("insert old user");
+            let old_reply = Message::assistant(
+                conv_id,
+                Some(old_user.id),
+                ProviderKind::OpenAiCompatible,
+                "gpt-4.1",
+                format!("OLD_REPLY_{i}"),
+                MessageStatus::Complete,
+            );
+            store.insert_message(&old_reply).expect("insert old reply");
+            parent = Some(old_reply.id);
+        }
+        let user = Message::user(conv_id, parent, "FIRST_PROMPT about sqlite checkpoints");
         store.insert_message(&user).expect("insert user");
         let reply = Message::assistant(
             conv_id,
@@ -311,6 +326,12 @@ async fn stop_cancels_compaction_and_releases_the_waiting_turn() {
             .map(|(_, content)| content)
             .collect::<Vec<_>>(),
         [
+            "OLD_PROMPT_0",
+            "OLD_REPLY_0",
+            "OLD_PROMPT_1",
+            "OLD_REPLY_1",
+            "OLD_PROMPT_2",
+            "OLD_REPLY_2",
             fx.user.content.as_str(),
             "FIRST_REPLY",
             "SECOND_PROMPT",
@@ -340,7 +361,7 @@ async fn turn_sent_during_compaction_continues_from_the_summary() {
     fx.send_message("SECOND_PROMPT");
 
     let tree = fx.select_promptly().await;
-    assert_eq!(tree.len(), 3, "the turn must wait for the summary");
+    assert_eq!(tree.len(), 9, "the turn must wait for the summary");
 
     release.notify_one();
     fx.wait_compacted().await;
@@ -349,11 +370,18 @@ async fn turn_sent_during_compaction_continues_from_the_summary() {
         fx.stored_path(),
         [
             (shale_core::Role::System, "SUMMARY".to_owned()),
+            (shale_core::Role::User, "OLD_PROMPT_1".to_owned()),
+            (shale_core::Role::Assistant, "OLD_REPLY_1".to_owned()),
+            (shale_core::Role::User, "OLD_PROMPT_2".to_owned()),
+            (shale_core::Role::Assistant, "OLD_REPLY_2".to_owned()),
+            (shale_core::Role::User, fx.user.content.clone()),
+            (shale_core::Role::Assistant, "FIRST_REPLY".to_owned()),
             (shale_core::Role::User, "SECOND_PROMPT".to_owned()),
             (shale_core::Role::Assistant, "SECOND_REPLY".to_owned()),
         ]
     );
-    assert!(!fx.request_text(1).contains("FIRST_PROMPT"));
+    assert!(!fx.request_text(1).contains("OLD_PROMPT_0"));
+    assert!(fx.request_text(1).contains("FIRST_REPLY"));
     fx.finish();
 }
 
@@ -441,12 +469,19 @@ async fn compaction_during_a_streaming_reply_is_rejected_and_keeps_the_reply() {
         stored.get(reply_id).expect("reply").content,
         "STREAMING-DONE"
     );
-    assert_eq!(stored.len(), 5, "no summary was written");
+    assert_eq!(stored.len(), 11, "no summary was written");
 
-    // Once the reply is finished, the summary is built from its complete text.
+    // Once the reply is finished, compaction keeps the complete reply verbatim while
+    // summarizing only the older prefix.
     fx.compact();
     fx.wait_compacted().await;
-    assert!(fx.request_text(1).contains("STREAMING-DONE"));
+    assert!(fx.request_text(1).contains("OLD_PROMPT_0"));
+    assert!(!fx.request_text(1).contains("STREAMING-DONE"));
+    assert!(
+        fx.stored_path()
+            .into_iter()
+            .any(|(_, content)| content == "STREAMING-DONE")
+    );
     fx.finish();
 }
 

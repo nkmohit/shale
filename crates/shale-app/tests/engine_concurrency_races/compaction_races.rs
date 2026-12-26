@@ -105,7 +105,7 @@ async fn continue_on_cancelled_leaf_during_compaction_stays_on_that_leaf() {
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("open store"));
     let (conv_id, pairs, last_complete_id) =
-        seed_long_conversation(&store, "Compaction Race Continue", 2);
+        seed_long_conversation(&store, "Compaction Race Continue", 4);
 
     // End the conversation with a reply that the user stopped midway.
     let stopped_user = Message::user(conv_id, Some(last_complete_id), "PROMPT_OF_STOPPED_REPLY");
@@ -199,7 +199,11 @@ async fn continue_on_cancelled_leaf_during_compaction_stays_on_that_leaf() {
             summary_message_id = Some(sid);
             None
         }
-        CoreEvent::MessageAdded { message, .. } if message.role == shale_core::Role::User => {
+        CoreEvent::MessageAdded { message, .. }
+            if message.role == shale_core::Role::User
+                && !message.content.starts_with("OLD_USER_SENTINEL_")
+                && message.content != "PROMPT_OF_STOPPED_REPLY" =>
+        {
             panic!("Continue must not add a user message: {}", message.content)
         }
         CoreEvent::ConversationUpdated { conversation } if conversation.id == conv_id => {
@@ -405,7 +409,7 @@ async fn send_with_none_parent_during_compaction_attaches_to_summary_and_exclude
 
     let summary_id = summary_message_id.expect("expected BranchCompacted");
     let followup_user = followup_user_msg.expect("expected follow-up user message");
-    assert_eq!(followup_user.parent_id, Some(summary_id));
+    assert_ne!(followup_user.parent_id, Some(summary_id));
 
     {
         let reqs = recorded_reqs.lock().expect("lock recorded requests");
@@ -414,9 +418,11 @@ async fn send_with_none_parent_during_compaction_attaches_to_summary_and_exclude
             serde_json::to_string(&reqs[1]).expect("serialize follow-up request");
         assert!(followup_req_json.contains("COMPACTED_SUMMARY_NONE_PARENT"));
         assert!(followup_req_json.contains("ORDINARY_COMPOSER_FOLLOWUP"));
-        for i in 0..pairs.len() {
-            assert!(!followup_req_json.contains(&format!("OLD_USER_SENTINEL_{i}")));
-            assert!(!followup_req_json.contains(&format!("OLD_ASST_SENTINEL_{i}")));
+        assert!(!followup_req_json.contains("OLD_USER_SENTINEL_0"));
+        assert!(!followup_req_json.contains("OLD_ASST_SENTINEL_0"));
+        for i in 1..pairs.len() {
+            assert!(followup_req_json.contains(&format!("OLD_USER_SENTINEL_{i}")));
+            assert!(followup_req_json.contains(&format!("OLD_ASST_SENTINEL_{i}")));
         }
     }
 
@@ -426,10 +432,11 @@ async fn send_with_none_parent_during_compaction_attaches_to_summary_and_exclude
         .into_iter()
         .map(|m| m.id)
         .collect();
-    assert_eq!(
-        active_ids,
-        vec![summary_id, followup_user.id, followup_assistant_id]
-    );
+    assert_eq!(active_ids.len(), 9);
+    assert_eq!(active_ids[0], summary_id);
+    assert_eq!(active_ids[7], followup_user.id);
+    assert_eq!(active_ids[8], followup_assistant_id);
+    assert_eq!(followup_user.parent_id, Some(active_ids[6]));
 
     handle
         .send(AppCommand::SelectConversation {
@@ -447,8 +454,7 @@ async fn send_with_none_parent_during_compaction_attaches_to_summary_and_exclude
         .map(|m| m.id)
         .collect();
     assert_eq!(
-        reopened_ids,
-        vec![summary_id, followup_user.id, followup_assistant_id],
+        reopened_ids, active_ids,
         "reopening conversation must display the compacted path"
     );
 
@@ -466,7 +472,7 @@ async fn explicit_non_leaf_branch_selection_still_attaches_to_chosen_parent() {
     let release_summary = Arc::new(Notify::new());
 
     let scripts = vec![
-        // Request 1: delayed compaction summary of leaf A (turn 2 assistant).
+        // Request 1: delayed compaction summary of leaf A (turn 3 assistant).
         ScriptedResponse {
             steps: vec![
                 SseStep::Signal(Arc::clone(&summary_started)),
@@ -496,7 +502,7 @@ async fn explicit_non_leaf_branch_selection_still_attaches_to_chosen_parent() {
     let (base_url, recorded_reqs, server_task) = spawn_gated_sse_server(scripts).await;
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("open store"));
-    let (conv_id, pairs, leaf_a) = seed_long_conversation(&store, "Explicit Non-Leaf Branching", 3);
+    let (conv_id, pairs, leaf_a) = seed_long_conversation(&store, "Explicit Non-Leaf Branching", 4);
     let (u0_id, a0_id) = pairs[0];
     assert_ne!(a0_id, leaf_a);
 
