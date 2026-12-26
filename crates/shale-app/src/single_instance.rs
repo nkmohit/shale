@@ -106,6 +106,9 @@ impl InstanceVersion {
 
     fn from_wire_pair(raw: &str) -> Option<Self> {
         let (app_version, schema_str) = raw.split_once(' ')?;
+        if schema_str.is_empty() || !schema_str.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
         let schema_version = schema_str.parse::<i64>().ok()?;
         let version = Self {
             app_version: app_version.to_owned(),
@@ -1211,6 +1214,7 @@ mod tests {
             "quit\n",
             "version 0.1.0\n",
             "replace 0.2.0 -1\n",
+            "replace 0.2.0 +1\n",
             "replace 0.2.0\n",
             "replace 0.2.0 26 extra\n",
             &format!("replace {} 26\n", "1".repeat(MAX_VERSION_BYTES + 1)),

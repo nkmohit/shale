@@ -21,6 +21,7 @@ use crate::actions::{
     ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar,
     ToggleSystemPromptEditor, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
+use crate::i18n::Translate as _;
 use crate::state::{AppMode, SettingsTab};
 use crate::theme::ShalePalette;
 use crate::views::a11y::AccessRole;
@@ -142,6 +143,8 @@ impl ShaleRootView {
         div()
             .id("schema-updated-banner")
             .role(AccessRole::Alert)
+            .test_support()
+            .flex_shrink_0()
             .w_full()
             .px(px(14.))
             .py(px(8.))
@@ -150,7 +153,7 @@ impl ShaleRootView {
             .border_color(p.danger.opacity(0.4))
             .text_sm()
             .text_color(p.danger_on_tint)
-            .child("Shale was updated, restart to continue.")
+            .child(self.state.language.t("schema-updated-restart-banner"))
     }
 }
 
@@ -226,16 +229,27 @@ impl Render for ShaleRootView {
                         this.dismiss_quick_ask(window, cx);
                     }
                 }))
-                .child(
-                    v_flex()
+                .child(match self.state.schema_updated_restart_required {
+                    Some(_) => v_flex()
                         .w_full()
+                        .h_full()
+                        .min_h_0()
                         .items_center()
                         .gap(px(8.))
-                        .when_some(self.state.schema_updated_restart_required, |this, _| {
-                            this.child(self.render_schema_updated_banner(&p))
-                        })
-                        .child(self.render_quick_ask_card(window, cx)),
-                )
+                        .child(self.render_schema_updated_banner(&p))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .items_start()
+                                .justify_center()
+                                .child(self.render_quick_ask_card(window, cx)),
+                        )
+                        .into_any_element(),
+                    None => self.render_quick_ask_card(window, cx).into_any_element(),
+                })
                 .children(primary_selection_listeners(cx))
                 .children(self.render_live_regions(window, cx))
                 .into_any_element();

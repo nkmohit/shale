@@ -222,3 +222,7 @@ quick-ask-promote-entry = チャット全体で開く
 quick-ask-status-stopped = 停止
 quick-ask-status-error = エラー
 quick-ask-status-ended-early = 途中終了
+
+## Schema upgrade guard
+
+schema-updated-restart-banner = Shale が更新されました。続行するには再起動してください。

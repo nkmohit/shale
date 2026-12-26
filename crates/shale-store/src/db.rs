@@ -1350,11 +1350,15 @@ pub(crate) struct DatabaseState {
 }
 
 impl DatabaseState {
-    fn read(conn: &Connection) -> StoreResult<Self> {
-        Ok(Self {
+    fn from_data_version(conn: &Connection, data_version: i64) -> Self {
+        Self {
             own_changes: conn.total_changes(),
-            data_version: read_data_version(conn)?,
-        })
+            data_version,
+        }
+    }
+
+    fn read(conn: &Connection) -> StoreResult<Self> {
+        Ok(Self::from_data_version(conn, read_data_version(conn)?))
     }
 }
 
@@ -1504,12 +1508,12 @@ impl Store {
     ) -> StoreResult<Self> {
         set_checkpointing(&conn, false)?;
         apply_connection_pragmas(&conn)?;
+        let initial_data_version = read_data_version(&conn)?;
         migrations::run(&mut conn)?;
         seed_defaults_on_conn(&mut conn)?;
         // On every earlier failure `conn`, which must not checkpoint, is the only
         // connection being closed.
         set_checkpointing(&conn, true)?;
-        let initial_data_version = read_data_version(&conn)?;
         let read_pool = path
             .as_ref()
             .map(|db_path| ReadPool::new(db_path.clone(), READ_POOL_SIZE));
@@ -1568,9 +1572,9 @@ impl Store {
     ) -> StoreResult<T> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        self.ensure_schema_current(&tx)?;
+        let data_version = self.ensure_schema_current(&tx)?;
         // Nothing else can write between these two reads.
-        let before = DatabaseState::read(&tx)?;
+        let before = DatabaseState::from_data_version(&tx, data_version);
         let out = f(&tx)?;
         let after = DatabaseState::read(&tx)?;
         tx.commit()?;
@@ -1671,19 +1675,20 @@ impl Store {
             })
         } else {
             let guard = self.lock()?;
-            self.ensure_schema_current(&guard)
+            self.ensure_schema_current(&guard).map(|_| ())
         }
     }
 
     /// Verifies that the database schema has not advanced past
-    /// [`migrations::latest_version`]. Caller must hold `self.conn`.
-    fn ensure_schema_current(&self, conn: &Connection) -> StoreResult<()> {
+    /// [`migrations::latest_version`], returning the verified `PRAGMA data_version`.
+    /// Caller must hold `self.conn`.
+    fn ensure_schema_current(&self, conn: &Connection) -> StoreResult<i64> {
         if let Some((found, supported)) = self.schema_changed_underneath() {
             return Err(StoreError::SchemaChangedUnderneath { found, supported });
         }
         let data_version = read_data_version(conn)?;
         if data_version == self.writer_data_version.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(data_version);
         }
         let supported = migrations::latest_version();
         let found = migrations::current_version(conn)?;
@@ -1694,7 +1699,7 @@ impl Store {
         }
         self.writer_data_version
             .store(data_version, Ordering::Relaxed);
-        Ok(())
+        Ok(data_version)
     }
 
     /// Asks SQLite to release clean cached pages across the primary writer

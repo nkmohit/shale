@@ -226,3 +226,7 @@ quick-ask-promote-entry = Im vollständigen Chat öffnen
 quick-ask-status-stopped = Gestoppt
 quick-ask-status-error = Fehler
 quick-ask-status-ended-early = Vorzeitig beendet
+
+## Schema upgrade guard
+
+schema-updated-restart-banner = Shale wurde aktualisiert. Zum Fortfahren neu starten.

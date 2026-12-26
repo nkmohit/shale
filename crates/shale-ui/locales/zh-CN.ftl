@@ -222,3 +222,7 @@ quick-ask-promote-entry = 在完整对话中打开
 quick-ask-status-stopped = 已停止
 quick-ask-status-error = 错误
 quick-ask-status-ended-early = 提前结束
+
+## Schema upgrade guard
+
+schema-updated-restart-banner = Shale 已更新，请重启以继续。

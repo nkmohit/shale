@@ -41,6 +41,10 @@ const MISSING_KEY_BANNER_H: f32 = 57.;
 const MODEL_PICKER_MIN_H: f32 = 80.;
 /// Header row height inside the recent Quick Ask history drawer.
 const HISTORY_HEADER_H: f32 = 28.;
+/// Height of the schema-updated restart banner (`text_sm` + `py(8.)` + 1px bottom border).
+const SCHEMA_UPDATED_BANNER_H: f32 = 37.;
+/// Gap between the schema-updated banner and the standalone Quick Ask card.
+const SCHEMA_UPDATED_BANNER_GAP: f32 = 8.;
 
 impl ShaleRootView {
     pub(crate) fn render_quick_ask_card(
@@ -139,10 +143,20 @@ impl ShaleRootView {
         let viewport_w: f32 = viewport.width.into();
         let viewport_h: f32 = viewport.height.into();
         let available_card_w = (viewport_w - 32.0).clamp(0.0, 680.0);
-        let available_card_h = if standalone {
-            (viewport_h - 32.0).max(94.0)
+        let schema_banner_h = if self.state.schema_updated_restart_required.is_some() {
+            SCHEMA_UPDATED_BANNER_H
+                + if standalone {
+                    SCHEMA_UPDATED_BANNER_GAP
+                } else {
+                    0.0
+                }
         } else {
-            (viewport_h - 134.0).max(94.0)
+            0.0
+        };
+        let available_card_h = if standalone {
+            (viewport_h - 32.0 - schema_banner_h).max(94.0)
+        } else {
+            (viewport_h - 134.0 - schema_banner_h).max(94.0)
         };
         let static_chrome_h = 56.0
             + 36.0
