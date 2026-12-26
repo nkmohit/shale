@@ -2,12 +2,13 @@
 //! work and the effect of an event.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::activity::ActivityEvent;
 use shale_core::{
-    AssistantPreset, Attachment, ConversationId, InstalledLocalModel, MessageId, ModelParams,
-    PresetId, ProviderId, ProviderKind, ShaleThemeTokens,
+    AssistantPreset, Attachment, ConversationId, InstalledLocalModel, MessageId,
+    MessageRequestSnapshot, ModelParams, PresetId, ProviderId, ProviderKind, ShaleThemeTokens,
 };
 
 use shale_core::SendMode;
@@ -287,6 +288,81 @@ pub struct CoreEventEffect {
     pub returned_arena_prompt: Option<String>,
     /// News for a user who may be looking elsewhere.
     pub activity: Option<ActivityEvent>,
+    /// The open message's request snapshot should be (re)loaded if the Inspector Request tab is visible.
+    pub refresh_inspected_request: bool,
+}
+
+/// Active tab inside the right Inspector panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Overview,
+    Message,
+    Request,
+}
+
+/// Single-slot cache for the currently inspected message's redacted request snapshot.
+///
+/// Keeping at most one snapshot in memory avoids inflating working-set RSS across large chats.
+#[derive(Debug, Clone, Default)]
+pub enum InspectedRequestState {
+    #[default]
+    Idle,
+    Loading {
+        message_id: MessageId,
+        request_seq: u64,
+    },
+    Loaded {
+        message_id: MessageId,
+        snapshot: Option<Arc<MessageRequestSnapshot>>,
+        pretty_json: Option<gpui_kit::SharedString>,
+    },
+}
+
+impl InspectedRequestState {
+    /// Returns the loaded snapshot when it belongs to `message_id`.
+    #[must_use]
+    pub fn loaded_for(
+        &self,
+        message_id: MessageId,
+    ) -> Option<Option<&Arc<MessageRequestSnapshot>>> {
+        match self {
+            Self::Loaded {
+                message_id: loaded_id,
+                snapshot,
+                ..
+            } if *loaded_id == message_id => Some(snapshot.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Returns the cached pretty-printed, redacted JSON for `message_id`, if loaded.
+    #[must_use]
+    pub fn pretty_json_for(&self, message_id: MessageId) -> Option<&gpui_kit::SharedString> {
+        match self {
+            Self::Loaded {
+                message_id: loaded_id,
+                pretty_json,
+                ..
+            } if *loaded_id == message_id => pretty_json.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if a request snapshot fetch is already in flight for `message_id`.
+    #[must_use]
+    pub fn is_loading(&self, message_id: MessageId) -> bool {
+        matches!(self, Self::Loading { message_id: id, .. } if *id == message_id)
+    }
+
+    /// Returns the message ID associated with the current loading or loaded slot.
+    #[must_use]
+    pub const fn message_id(&self) -> Option<MessageId> {
+        match self {
+            Self::Idle => None,
+            Self::Loading { message_id: id, .. } | Self::Loaded { message_id: id, .. } => Some(*id),
+        }
+    }
 }
 
 impl CoreEventEffect {

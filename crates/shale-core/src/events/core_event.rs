@@ -27,6 +27,7 @@ use crate::provider::{
 };
 use crate::rating::{ModelRatings, RatedReply, ReplyRating};
 use crate::reply_pricing::ReplyPricing;
+use crate::request_snapshot::MessageRequestSnapshot;
 use crate::save::{FileIdentity, SavePermission};
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{
@@ -780,6 +781,15 @@ pub enum CoreEvent {
     /// A window showing one of them should select it again to load the merge.
     ConversationsSynced {
         conversation_ids: Vec<ConversationId>,
+    },
+    /// Redacted provider request snapshot for `message_id`, or `None` when none was recorded
+    /// (for example historical messages sent before capture existed or evicted by retention caps).
+    MessageRequestLoaded {
+        window_id: WindowId,
+        request_seq: u64,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        snapshot: Option<Box<MessageRequestSnapshot>>,
     },
     /// User-facing status toast notification.
     ///

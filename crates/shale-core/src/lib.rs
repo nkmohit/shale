@@ -46,6 +46,7 @@ pub mod provider_choice;
 pub mod rating;
 pub mod reply_pricing;
 pub mod request_limits;
+pub mod request_snapshot;
 pub mod save;
 pub mod session;
 pub mod shortcut;
@@ -223,6 +224,13 @@ pub use request_limits::{
     AttachmentRefusal, DOCUMENT_JSON_BYTES, ImageUsage, MAX_PDF_BYTES, MAX_STORED_IMAGE_BYTES,
     PDF_MIME_TYPE, PdfLimits, RequestLimits, is_first_party_anthropic, pdf_limits, request_limits,
     supports_native_pdf,
+};
+pub use request_snapshot::{
+    MAX_REQUEST_SNAPSHOT_BYTES, MAX_REQUEST_SNAPSHOT_MESSAGES, MAX_REQUEST_SNAPSHOT_ROUNDS,
+    MAX_REQUEST_SNAPSHOT_TOOLS, MAX_REQUEST_TEXT_FIELD_BYTES, MAX_REQUEST_TOOL_SCHEMA_BYTES,
+    MAX_STORED_REQUEST_SNAPSHOT_TOTAL_BYTES, MAX_STORED_REQUEST_SNAPSHOTS, MessageRequestSnapshot,
+    RequestAttachmentSnapshot, RequestMessageSnapshot, RequestRoundSnapshot,
+    RequestToolCallSnapshot, RequestToolSnapshot, redact_request_json, redact_request_text,
 };
 pub use save::{FileIdentity, SavePermission, is_portal_document};
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
