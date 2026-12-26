@@ -354,6 +354,7 @@ fn arena_slot_mutations_are_blocked_while_streaming_and_reset_completed_session_
             latency: None,
             cost_usd: None,
             pricing: None,
+            error_kind: None,
         });
     }
     assert!(!state.is_arena_streaming());
@@ -472,6 +473,7 @@ fn arena_text_cache_reuses_arc_buffers_across_reads_and_single_column_deltas() {
             cost_usd: None,
             pricing: None,
             status: MessageStatus::Complete,
+            error_kind: None,
         });
     }
     state.apply_core_event(CoreEvent::ArenaWinnerPicked {
@@ -600,6 +602,7 @@ fn arena_history_ignores_replies_to_other_windows_and_unlocks_ended_runs() {
         cost_usd: None,
         pricing: None,
         status: MessageStatus::Complete,
+        error_kind: None,
     });
     assert!(running(&state));
     state.apply_core_event(CoreEvent::ArenaRunEnded { session_id: id });

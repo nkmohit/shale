@@ -443,6 +443,10 @@ pub struct ShaleUiState {
     /// Tool calls whose argument preview the user expanded past the safety cut.
     pub expanded_tool_args: HashSet<ToolCallId>,
     pub expanded_sources: HashSet<MessageId>,
+    /// Failed messages whose expandable technical details are open.
+    pub expanded_error_details: HashSet<MessageId>,
+    /// Arena column indices whose expandable technical details are open.
+    pub expanded_arena_error_details: HashSet<usize>,
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
     pub web_search: shale_core::WebSearchConfig,
@@ -786,6 +790,8 @@ impl Default for ShaleUiState {
             expanded_tool_outputs: HashSet::new(),
             expanded_tool_args: HashSet::new(),
             expanded_sources: HashSet::new(),
+            expanded_error_details: HashSet::new(),
+            expanded_arena_error_details: HashSet::new(),
             knowledge_rag_enabled: true,
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
             web_search: shale_core::WebSearchConfig::default(),

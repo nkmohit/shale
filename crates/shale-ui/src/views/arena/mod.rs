@@ -21,7 +21,8 @@ use gpui_kit::{
 };
 use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel, RatedReply};
 
-use crate::fallback::is_missing_key_error;
+use crate::error_presentation::{ErrorAction, ErrorContext, error_presentation};
+use crate::i18n::Translate as _;
 use crate::motion::render_streaming_caret;
 use crate::state::{MIN_ARENA_COLUMNS, ModelPickerTarget, compute_arena_badges, short_model_label};
 use crate::theme::{
@@ -948,13 +949,122 @@ impl ShaleRootView {
                                         this.child(div().pb(px(12.)).child(notice))
                                     })
                                     .child(if let Some(err) = error_message {
-                                        let display_err: SharedString = if err.trim().is_empty() {
-                                            SharedString::from("Request failed")
-                                        } else {
-                                            SharedString::from(err.to_owned())
-                                        };
-                                        let missing_key = is_missing_key_error(err);
-                                        let error_provider = col.provider_kind;
+                                        let language = self.state.language;
+                                        let model_label = short_model_label(&col.model_id);
+                                        let pres = error_presentation(ErrorContext {
+                                            raw_error: err,
+                                            stored_kind: col.error_kind.as_ref(),
+                                            provider: col.provider_kind,
+                                            model_label: Some(&model_label),
+                                            allow_compact: false,
+                                            allow_settings: true,
+                                            language,
+                                        });
+                                        let target_provider = pres.target_provider;
+                                        let details_open =
+                                            self.state.expanded_arena_error_details.contains(&idx);
+                                        let mut actions_row =
+                                            h_flex().pt(px(2.)).w_full().flex_wrap().gap(px(6.));
+                                        for (action_ix, action) in
+                                            pres.actions.iter().copied().enumerate()
+                                        {
+                                            let btn_id = match action {
+                                                ErrorAction::OpenProviderSettings { .. } => {
+                                                    format!("arena-col-configure-provider-{idx}")
+                                                }
+                                                ErrorAction::SwitchModel => {
+                                                    format!("arena-col-switch-model-{idx}")
+                                                }
+                                                ErrorAction::Retry => {
+                                                    format!("arena-col-error-retry-{idx}")
+                                                }
+                                                ErrorAction::RescanLocalServers => {
+                                                    format!("arena-col-error-rescan-{idx}")
+                                                }
+                                                ErrorAction::CompactBranch => continue,
+                                            };
+                                            let mut btn = Button::new(SharedString::from(btn_id))
+                                                .xsmall()
+                                                .label(action.label(language));
+                                            btn = if action_ix == 0 {
+                                                btn.outline()
+                                            } else {
+                                                btn.ghost()
+                                            };
+                                            if matches!(
+                                                action,
+                                                ErrorAction::OpenProviderSettings { .. }
+                                            ) {
+                                                btn = btn.icon(IconName::Settings);
+                                            }
+                                            btn = btn.on_click(cx.listener(
+                                                move |this, _, window, cx| match action {
+                                                    ErrorAction::OpenProviderSettings {
+                                                        ..
+                                                    } => {
+                                                        this.open_provider_settings(
+                                                            None,
+                                                            target_provider,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    ErrorAction::SwitchModel => {
+                                                        this.open_model_picker(
+                                                            ModelPickerTarget::ArenaSlot(idx),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    ErrorAction::Retry => {
+                                                        this.retry_arena_column(idx, cx);
+                                                    }
+                                                    ErrorAction::RescanLocalServers => {
+                                                        if !this.state.local_discovery_in_progress {
+                                                            this.state
+                                                                .local_discovery_in_progress = true;
+                                                            this.emit_command(
+                                                                AppCommand::DiscoverLocalRuntimes,
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                    ErrorAction::CompactBranch => {}
+                                                },
+                                            ));
+                                            actions_row = actions_row.child(btn);
+                                        }
+                                        if pres.details.is_some() {
+                                            actions_row = actions_row.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "arena-col-error-details-toggle-{idx}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(if details_open {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .label(if details_open {
+                                                    language.t("err-details-hide")
+                                                } else {
+                                                    language.t("err-details-show")
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this
+                                                        .state
+                                                        .expanded_arena_error_details
+                                                        .remove(&idx)
+                                                    {
+                                                        this.state
+                                                            .expanded_arena_error_details
+                                                            .insert(idx);
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            );
+                                        }
                                         let error_card = v_flex()
                                             .id(SharedString::from(format!(
                                                 "arena-col-error-{idx}"
@@ -963,6 +1073,7 @@ impl ShaleRootView {
                                             .test_support()
                                             .aria_label("Request failed")
                                             .w_full()
+                                            .min_w_0()
                                             .p(px(12.))
                                             .gap(px(8.))
                                             .rounded(px(8.))
@@ -976,6 +1087,7 @@ impl ShaleRootView {
                                                     .child(
                                                         Icon::new(IconName::CircleAlert)
                                                             .small()
+                                                            .flex_shrink_0()
                                                             .text_color(p.danger),
                                                     )
                                                     .child(
@@ -992,62 +1104,39 @@ impl ShaleRootView {
                                                         "arena-col-error-msg-{idx}"
                                                     )))
                                                     .test_support()
-                                                    .a11y_static_text(display_err.clone())
+                                                    .a11y_static_text(pres.headline.clone())
+                                                    .w_full()
+                                                    .min_w_0()
                                                     .text_size(px(12.))
                                                     .line_height(px(18.))
                                                     .text_color(p.foreground)
-                                                    .child(display_err),
+                                                    .child(pres.headline),
                                             )
-                                            .child(
-                                                h_flex()
-                                                    .pt(px(2.))
-                                                    .gap(px(6.))
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "arena-col-configure-provider-{idx}"
-                                                        )))
-                                                        .outline()
-                                                        .xsmall()
-                                                        .icon(IconName::Settings)
-                                                        .label(if missing_key {
-                                                            "Add API key"
-                                                        } else {
-                                                            "Configure provider"
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.open_provider_settings(
-                                                                    None,
-                                                                    error_provider,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
+                                            .child(actions_row)
+                                            .when_some(
+                                                pres.details.filter(|_| details_open),
+                                                |this, details| {
+                                                    this.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "arena-col-error-details-{idx}"
+                                                            )))
+                                                            .test_support()
+                                                            .a11y_static_text(details.clone())
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .px(px(8.))
+                                                            .py(px(6.))
+                                                            .rounded(px(4.))
+                                                            .bg(p.background.opacity(0.55))
+                                                            .border_1()
+                                                            .border_color(p.danger.opacity(0.22))
+                                                            .font_family(mono.clone())
+                                                            .text_size(px(11.))
+                                                            .text_color(p.muted_foreground)
+                                                            .child(details),
                                                     )
-                                                    .when(missing_key, |this| {
-                                                        this.child(
-                                                            Button::new(SharedString::from(
-                                                                format!(
-                                                                    "arena-col-switch-model-{idx}"
-                                                                ),
-                                                            ))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Switch model")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.open_model_picker(
-                                                                    ModelPickerTarget::ArenaSlot(
-                                                                        idx,
-                                                                    ),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                                },
-                                                            )),
-                                                        )
-                                                    }),
+                                                },
                                             );
 
                                         if col.content.trim().is_empty() {

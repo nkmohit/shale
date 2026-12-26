@@ -234,3 +234,31 @@ quick-ask-status-ended-early = Ended early
 ## Schema upgrade guard
 
 schema-updated-restart-banner = Shale was updated, restart to continue.
+
+## Error recovery
+
+err-auth-missing = No API key is set for { $provider }. Add one in Settings → Providers.
+err-auth-invalid = Invalid API key for { $provider }. Update it in Settings → Providers.
+err-rate-limited = Rate limit or quota reached for { $provider }. Try again shortly.
+err-rate-limited-wait = Rate limit or quota reached for { $provider }. Try again in { $seconds }s.
+err-context-too-long = This chat is too long for { $model }. Compact the branch or switch models.
+err-model-not-found = { $model } isn't available from { $provider }. Switch models or check provider settings.
+err-model-fallback = this model
+err-unreachable-local = Can't reach { $provider } at { $url }. Make sure it is running.
+err-unreachable-local-ollama = Can't reach { $provider } at { $url }. Start it with `ollama serve` and try again.
+err-unreachable-remote = Can't reach { $provider } at { $url }. Check your connection and try again.
+err-unreachable-generic = Can't reach { $provider }. Check your connection and try again.
+err-content-filter = { $provider } blocked this request under its content filter.
+err-overloaded = { $provider } is temporarily overloaded. Try again shortly.
+err-overloaded-wait = { $provider } is temporarily overloaded. Try again in { $seconds }s.
+err-provider-rejected = { $provider } ended the reply with an error. Try again or check details.
+err-interrupted = Connection dropped before { $provider } finished replying. Try again.
+err-other = Something went wrong with { $provider }.
+err-details-show = Details
+err-details-hide = Hide details
+err-action-open-settings = Open provider settings
+err-action-add-api-key = Add API key
+err-action-retry = Retry
+err-action-compact-branch = Compact branch
+err-action-switch-model = Switch model
+err-action-rescan-local = Rescan local servers

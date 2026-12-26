@@ -63,6 +63,9 @@ impl std::fmt::Display for CompletionError {
 /// exceeded the model's context window or input token limit.
 pub(super) fn is_context_length_error(err: &ProviderError) -> bool {
     let (status, message) = match err {
+        ProviderError::ContextLength { message } => {
+            return !message.to_ascii_lowercase().contains("image");
+        }
         ProviderError::Http { status, message } if matches!(status, 400 | 413 | 422) => {
             (*status, message)
         }
@@ -388,6 +391,12 @@ mod tests {
                 status: 422,
                 message: "prompt exceeds available context size".into(),
             },
+            ProviderError::ContextLength {
+                message: "OpenAI: This model's maximum context length is 128000 tokens".into(),
+            },
+            ProviderError::ContextLength {
+                message: "Anthropic: Request exceeds the maximum size".into(),
+            },
         ] {
             assert!(is_context_length_error(&err), "expected match for {err:?}");
         }
@@ -406,6 +415,9 @@ mod tests {
             },
             ProviderError::Http {
                 status: 413,
+                message: "image payload exceeds limit".into(),
+            },
+            ProviderError::ContextLength {
                 message: "image payload exceeds limit".into(),
             },
             ProviderError::RateLimit {

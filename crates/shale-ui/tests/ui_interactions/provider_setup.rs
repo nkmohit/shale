@@ -177,6 +177,7 @@ fn missing_key_turn_offers_setup_actions_and_drops_actions_that_need_output(
                     conversation_id: conv_id,
                     message_id,
                     error: MISSING_KEY.into(),
+                    error_kind: None,
                 },
                 window,
                 cx,
@@ -194,7 +195,16 @@ fn missing_key_turn_offers_setup_actions_and_drops_actions_that_need_output(
         view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
         window.render_frame(cx);
 
-        // The toast for the same failure carries the same two actions.
+        // Active conversation shows the error inline instead of duplicating a toast.
+        assert!(view.read(cx).state().notifications.is_empty());
+
+        // A toast pushed for the same failure (for example, a background chat)
+        // still carries both recovery actions.
+        view.update(cx, |v, _| {
+            v.state_mut()
+                .push_notification(NotificationLevel::Error, "Stream error", MISSING_KEY);
+        });
+        window.render_frame(cx);
         assert!(window.try_find("toast-switch-model-0").is_some());
         window.click("toast-add-api-key-0", cx);
         assert_eq!(view.read(cx).state().mode, AppMode::Settings);

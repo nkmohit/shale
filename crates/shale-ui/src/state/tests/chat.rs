@@ -405,6 +405,7 @@ fn stream_error_and_token_rate_belong_to_the_open_conversation() {
         conversation_id,
         message_id: MessageId::new(),
         error: "429 rate limited".into(),
+        error_kind: None,
         usage: None,
     };
     let delta = |conversation_id| CoreEvent::StreamDelta {
@@ -423,11 +424,11 @@ fn stream_error_and_token_rate_belong_to_the_open_conversation() {
     assert!(state.notifications[0].opens.is_some());
     state.notifications.clear();
 
+    // The active conversation shows the error inline instead of duplicating a toast.
     state.apply_core_event(delta(open_id));
     state.apply_core_event(failed(open_id));
     assert_eq!(state.token_rate_samples.len(), samples + 1);
-    assert_eq!(state.notifications.len(), 1);
-    assert_eq!(state.notifications[0].message, "429 rate limited");
+    assert!(state.notifications.is_empty());
 
     // Where the app picks the window, it also delivers the toast.
     state.notifications.clear();
@@ -1055,6 +1056,7 @@ fn stale_pending_tool_calls_ignored_on_non_in_progress_messages_611() {
                 conversation_id: conv_id,
                 message_id: msg_id,
                 error: "lost connection".into(),
+                error_kind: None,
                 usage: None,
             });
         } else {

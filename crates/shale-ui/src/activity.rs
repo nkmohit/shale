@@ -481,22 +481,22 @@ impl ShaleUiState {
         )
     }
 
-    /// Shows the error of a failed reply. If this window shows something else, the toast names the
-    /// conversation and leads to it.
+    /// Shows the error of a failed reply when this window is viewing something else; the active
+    /// conversation already renders the error and its recovery actions inline.
     pub(crate) fn push_reply_error(&mut self, id: ConversationId, error: String) {
         let source = ActivitySource::Conversation(id);
         if self.shown_source() == Some(source) {
-            self.push_notification(NotificationLevel::Error, "Stream error", error);
-        } else {
-            let title = format!("Stream error in {}", self.quoted_title(id));
-            self.push_linked_notice(
-                failure_notice_key(id),
-                NotificationLevel::Error,
-                title,
-                error,
-                source,
-            );
+            self.announce_error(format!("Stream error: {error}"));
+            return;
         }
+        let title = format!("Stream error in {}", self.quoted_title(id));
+        self.push_linked_notice(
+            failure_notice_key(id),
+            NotificationLevel::Error,
+            title,
+            error,
+            source,
+        );
     }
 
     /// Shows the one in-app notice for `event`, if it needs one. A finished reply gets only its
@@ -678,6 +678,7 @@ mod tests {
             message_id,
             error: "HTTP 500".into(),
             usage: None,
+            error_kind: None,
         });
         assert_eq!(state.conversation_mark(id), Some(ActivityMark::Failed));
         let toast = &state.notifications[0];
@@ -773,6 +774,7 @@ mod tests {
                 cost_usd: None,
                 pricing: None,
                 status,
+                error_kind: None,
             });
             effect.activity
         };

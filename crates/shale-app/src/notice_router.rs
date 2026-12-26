@@ -55,10 +55,42 @@ impl NoticeRouter {
     /// window, or the one that was active last.
     pub(crate) fn show(&self, notice: Notice, cx: &mut App) {
         let open = self.windows.open_windows(cx);
-        let belongs: Vec<_> = open
-            .iter()
-            .filter(|(_, view)| view.read(cx).state().notice_belongs_here(&notice))
-            .collect();
+        let belongs: Vec<_> = if notice.only_when_hidden {
+            if let NoticeScope::Conversation(id) = notice.scope {
+                let visible: Vec<_> = open
+                    .iter()
+                    .filter(|(_, view)| view.read(cx).state().is_conversation_visible(id))
+                    .collect();
+                if !visible.is_empty() {
+                    if notice.level == NotificationLevel::Error
+                        && let Some((handle, view)) = visible.first()
+                    {
+                        let spoken = format!("{}: {}", notice.title, notice.message);
+                        let _ = handle.update(cx, |_, _, cx| {
+                            view.update(cx, |view, cx| {
+                                view.state_mut().announce_error(spoken);
+                                cx.notify();
+                            });
+                        });
+                    }
+                    return;
+                }
+                Vec::new()
+            } else {
+                let matched: Vec<_> = open
+                    .iter()
+                    .filter(|(_, view)| view.read(cx).state().notice_belongs_here(&notice))
+                    .collect();
+                if !matched.is_empty() {
+                    return;
+                }
+                Vec::new()
+            }
+        } else {
+            open.iter()
+                .filter(|(_, view)| view.read(cx).state().notice_belongs_here(&notice))
+                .collect()
+        };
         let mut shown = Vec::new();
         for window in belongs {
             // A screen reader reads it once, from the window that comes first.
@@ -253,6 +285,7 @@ mod tests {
                 level: NotificationLevel::Error,
                 title: title.into(),
                 message: "429 rate limited".into(),
+                only_when_hidden: false,
             };
             cx.update(|cx| self.router.show(notice, cx));
             cx.run_until_parked();
@@ -361,5 +394,84 @@ mod tests {
 
         harness.show(NoticeScope::Window(first_id), "Too late", cx);
         assert_eq!(titles(&second, cx), ["Still visible", "Too late"]);
+    }
+
+    fn show_only_when_hidden(harness: &Harness, id: ConversationId, cx: &mut TestAppContext) {
+        let notice = Notice {
+            scope: NoticeScope::Conversation(id),
+            level: NotificationLevel::Error,
+            title: "Stream error".into(),
+            message: "429 rate limited".into(),
+            only_when_hidden: true,
+        };
+        cx.update(|cx| harness.router.show(notice, cx));
+        cx.run_until_parked();
+    }
+
+    fn push_conversation_summary(
+        window: &OpenWindow,
+        chat: &Conversation,
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            window.1.update(cx, |view, _| {
+                view.state_mut()
+                    .conversations
+                    .push(shale_core::ConversationSummary {
+                        id: chat.id,
+                        title: chat.title.clone(),
+                        folder_id: None,
+                        pinned: false,
+                        preset_id: None,
+                        created_at: chat.created_at,
+                        updated_at: chat.updated_at,
+                        message_count: 0,
+                        preview: None,
+                    });
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn only_when_hidden_conversation_notice_respects_window_mode(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx);
+        let trip = Conversation::new("Trip");
+        let window = harness.open(Some(&trip), cx);
+        push_conversation_summary(&window, &trip, cx);
+
+        // Visible in Chat: inline banner shows the error, so suppress the toast.
+        show_only_when_hidden(&harness, trip.id, cx);
+        assert!(titles(&window, cx).is_empty());
+
+        // Hidden behind Arena or Settings: deliver toast naming the conversation.
+        for mode in [shale_ui::AppMode::Arena, shale_ui::AppMode::Settings] {
+            cx.update(|cx| {
+                window.1.update(cx, |view, _| {
+                    view.state_mut().mode = mode;
+                    view.state_mut().notifications.clear();
+                });
+            });
+            show_only_when_hidden(&harness, trip.id, cx);
+            assert_eq!(
+                toasts(&window, cx),
+                [(
+                    "Stream error".into(),
+                    "In \"Trip\": 429 rate limited".into()
+                )],
+                "mode {mode:?} must deliver toast when active conversation is hidden"
+            );
+        }
+
+        // Multi-window: one window shows Chat for Trip while another is in Settings -> suppress.
+        let chat_window = harness.open(Some(&trip), cx);
+        cx.update(|cx| {
+            window.1.update(cx, |view, _| {
+                view.state_mut().mode = shale_ui::AppMode::Settings;
+                view.state_mut().notifications.clear();
+            });
+        });
+        show_only_when_hidden(&harness, trip.id, cx);
+        assert!(titles(&chat_window, cx).is_empty());
+        assert!(titles(&window, cx).is_empty());
     }
 }

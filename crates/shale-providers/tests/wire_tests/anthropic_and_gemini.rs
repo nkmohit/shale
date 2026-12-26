@@ -242,7 +242,14 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
         .expect("error item")
         .expect_err("mid-stream overloaded error");
     assert!(
-        matches!(err, ProviderError::Http { status: 529, .. }),
+        matches!(
+            err,
+            ProviderError::Overloaded {
+                status: None,
+                retry_after_secs: None,
+                ..
+            }
+        ),
         "got {err:?}"
     );
 

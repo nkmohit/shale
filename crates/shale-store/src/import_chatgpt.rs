@@ -2061,6 +2061,7 @@ fn convert(
             pricing: None,
             created_at: micros_to_dt(times[key]),
             status: MessageStatus::Complete,
+            error_kind: None,
             outside_origins: None,
         });
     }

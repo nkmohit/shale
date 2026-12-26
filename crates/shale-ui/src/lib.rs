@@ -14,6 +14,7 @@ pub mod activity;
 pub mod bench_probe;
 mod context_gauge;
 mod distinct_names;
+mod error_presentation;
 mod fallback;
 pub mod folder_setup;
 pub mod i18n;

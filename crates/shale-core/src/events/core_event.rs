@@ -31,6 +31,7 @@ use crate::save::{FileIdentity, SavePermission};
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{
     Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, ModelBinding,
+    StreamErrorKind,
 };
 use crate::usage_by_day::UsageByDay;
 use crate::vision::ModelVisionSupport;
@@ -200,6 +201,9 @@ pub enum CoreEvent {
         conversation_id: ConversationId,
         message_id: MessageId,
         error: String,
+        /// Classified error category for recovery actions and persistence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<StreamErrorKind>,
         /// Usage of the tool rounds that finished before the failure, which were billed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TokenUsage>,
@@ -256,6 +260,9 @@ pub enum CoreEvent {
         /// Price of the reply, see [`crate::Message::pricing`].
         pricing: Option<ReplyPricing>,
         status: MessageStatus,
+        /// Classified error category when `status` is [`MessageStatus::Error`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<StreamErrorKind>,
     },
     /// One column of an arena session was cleared and is running again.
     ArenaColumnRestarted {
@@ -339,6 +346,9 @@ pub enum CoreEvent {
         window_id: WindowId,
         request_id: u64,
         error: String,
+        /// Classified error category for recovery actions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<StreamErrorKind>,
     },
     /// The save asked for by [`AppCommand::PromoteQuickAsk`] failed, and nothing was stored.
     QuickAskPromotionFailed {
@@ -780,6 +790,9 @@ pub struct Notice {
     pub level: NotificationLevel,
     pub title: String,
     pub message: String,
+    /// When `true`, windows already displaying the target conversation suppress this toast
+    /// because the inline banner shows the error.
+    pub only_when_hidden: bool,
 }
 
 /// Describes a finished index run: files in the index now, then what the run changed.
@@ -829,6 +842,7 @@ impl CoreEvent {
                 level: *level,
                 title: title.clone(),
                 message: message.clone(),
+                only_when_hidden: false,
             }),
             Self::StreamError {
                 conversation_id,
@@ -839,6 +853,7 @@ impl CoreEvent {
                 level: NotificationLevel::Error,
                 title: "Stream error".into(),
                 message: error.clone(),
+                only_when_hidden: true,
             }),
             Self::KnowledgeFolderIndexed {
                 folder_name,
@@ -869,6 +884,7 @@ impl CoreEvent {
                         |name| format!("Indexed “{name}”"),
                     ),
                     message,
+                    only_when_hidden: false,
                 })
             }
             _ => None,

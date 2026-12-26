@@ -1187,7 +1187,17 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "fts_extended_fields",
         sql: V26_FTS_EXTENDED_FIELDS,
     },
+    Migration {
+        version: 27,
+        name: "message_error_kind",
+        sql: V27_MESSAGE_ERROR_KIND,
+    },
 ];
+
+/// Version 27: persist structured provider error categories alongside `MessageStatus::Error`.
+const V27_MESSAGE_ERROR_KIND: &str = r#"
+ALTER TABLE messages ADD COLUMN error_kind_json TEXT;
+"#;
 
 /// Latest schema version known to this build.
 #[must_use]

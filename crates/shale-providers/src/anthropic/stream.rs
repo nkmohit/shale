@@ -10,7 +10,7 @@ use shale_core::web_search::WebSearchResult;
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, next_synthetic_call_id, parse_tool_arguments,
 };
-use crate::error::{ProviderError, redact, truncate_message};
+use crate::error::{ProviderError, classify_error_payload, redact, truncate_message};
 use crate::http::SseDecoder;
 use crate::sse::SseEvent;
 use crate::traits::{FinishReason, PAUSED_TURN_REASON, StreamPart, finish_reason_for_turn};
@@ -273,7 +273,7 @@ impl SseDecoder for AnthropicSseDecoder {
         let val: Value = serde_json::from_str(data).map_err(|e| {
             ProviderError::Protocol(format!(
                 "Anthropic: malformed SSE JSON ({})",
-                redact(&e.to_string(), self.secret.as_ref())
+                truncate_message(&redact(&e.to_string(), self.secret.as_ref()))
             ))
         })?;
 
@@ -593,36 +593,27 @@ impl SseDecoder for AnthropicSseDecoder {
                     .and_then(|o| o.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Anthropic stream error");
-                let clean = truncate_message(&redact(err_msg, self.secret.as_ref()));
-                return Err(match err_type {
-                    "authentication_error" | "permission_error" => ProviderError::Auth {
-                        message: format!("Anthropic: {clean}"),
-                    },
-                    "rate_limit_error" => ProviderError::RateLimit {
-                        retry_after_secs: None,
-                        message: format!("Anthropic: {clean}"),
-                    },
-                    "overloaded_error" => ProviderError::Http {
-                        status: 529,
-                        message: format!("Anthropic: {clean}"),
-                    },
-                    "invalid_request_error" => ProviderError::Http {
-                        status: 400,
-                        message: format!("Anthropic: {clean}"),
-                    },
-                    "not_found_error" => ProviderError::Http {
-                        status: 404,
-                        message: format!("Anthropic: {clean}"),
-                    },
-                    "request_too_large" => ProviderError::Http {
-                        status: 413,
-                        message: format!("Anthropic: {clean}"),
-                    },
-                    _ => ProviderError::Http {
-                        status: 500,
-                        message: format!("Anthropic: {clean}"),
-                    },
-                });
+                let status = match err_type {
+                    "authentication_error" | "permission_error" => Some(401),
+                    "rate_limit_error" => Some(429),
+                    // In-band overloaded arrived on HTTP 200; leave status None.
+                    "overloaded_error" => None,
+                    "invalid_request_error" => Some(400),
+                    "not_found_error" => Some(404),
+                    "request_too_large" => Some(413),
+                    _ => Some(500),
+                };
+                return Err(classify_error_payload(
+                    "Anthropic",
+                    status,
+                    Some(err_type),
+                    None,
+                    None,
+                    None,
+                    err_msg,
+                    None,
+                    self.secret.as_ref(),
+                ));
             }
             _ => {}
         }

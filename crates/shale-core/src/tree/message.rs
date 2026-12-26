@@ -92,6 +92,172 @@ pub enum StopReason {
     },
 }
 
+/// Classified category for a failed assistant response or stream.
+///
+/// Persisted alongside [`MessageStatus::Error`] (and carried on
+/// [`CoreEvent::StreamError`](crate::events::CoreEvent::StreamError),
+/// [`CoreEvent::QuickAskError`](crate::events::CoreEvent::QuickAskError),
+/// [`CoreEvent::ArenaColumnFinished`](crate::events::CoreEvent::ArenaColumnFinished),
+/// and [`ArenaColumn::error_kind`](crate::ArenaColumn::error_kind)) so recovery UI
+/// survives restarts without reparsing raw upstream strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamErrorKind {
+    /// Missing or rejected API credentials.
+    Auth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<ProviderKind>,
+        /// `true` when no key is configured rather than an existing key being rejected.
+        #[serde(default)]
+        missing_key: bool,
+    },
+    /// Rate limit or quota exhausted (HTTP 429 or equivalent).
+    RateLimited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_secs: Option<u64>,
+    },
+    /// Request exceeded the model's context window or payload limit.
+    ContextTooLong,
+    /// Requested model was not found or is unavailable on the provider.
+    ModelNotFound,
+    /// Provider endpoint could not be reached (DNS, connect refused, TLS, timeout).
+    Unreachable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+        #[serde(default)]
+        is_local: bool,
+    },
+    /// Provider rejected the request due to safety or content policy filters.
+    ContentFilter,
+    /// Provider is temporarily overloaded or hit a transient server error.
+    Overloaded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_secs: Option<u64>,
+    },
+    /// Provider rejected the request or terminated with a protocol error.
+    ProviderRejected,
+    /// Stream dropped before the provider signalled completion.
+    Interrupted,
+    /// Unclassified failure.
+    Other,
+}
+
+impl StreamErrorKind {
+    /// Returns `true` when this error indicates a missing API key rather than a rejected one.
+    #[must_use]
+    pub const fn is_missing_key(&self) -> bool {
+        matches!(
+            self,
+            Self::Auth {
+                missing_key: true,
+                ..
+            }
+        )
+    }
+
+    /// Best-effort classification for legacy untagged error messages stored without `error_kind`.
+    #[must_use]
+    pub fn classify_legacy_message(message: &str, provider: Option<ProviderKind>) -> Self {
+        if message.contains("API key is not configured") {
+            return Self::Auth {
+                provider,
+                missing_key: true,
+            };
+        }
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("authentication failed")
+            || lower.contains("api key not valid")
+            || lower.contains("api_key_invalid")
+            || lower.contains("incorrect api key")
+            || lower.contains("invalid api key")
+            || lower.contains("invalid x-api-key")
+            || lower.contains("http 401")
+            || lower.contains("http 403")
+        {
+            return Self::Auth {
+                provider,
+                missing_key: false,
+            };
+        }
+        if lower.contains("context_length_exceeded")
+            || lower.contains("maximum context length")
+            || lower.contains("prompt is too long")
+            || lower.contains("exceeds the context length")
+            || lower.contains("longer than the context length")
+            || lower.contains("exceeds the available context")
+            || (lower.contains("input token count") && lower.contains("exceeds"))
+            || lower.contains("http 413")
+        {
+            return Self::ContextTooLong;
+        }
+        if lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("insufficient_quota")
+            || lower.contains("resource_exhausted")
+            || lower.contains("http 429")
+        {
+            return Self::RateLimited {
+                retry_after_secs: extract_retry_after_secs(&lower),
+            };
+        }
+        if lower.contains("connection refused")
+            || lower.contains("no response headers within")
+            || lower.contains("request timed out")
+            || lower.contains("timed out")
+            || lower.contains("dns error")
+            || lower.contains("network error:")
+        {
+            let is_local = provider.is_some_and(|p| p.is_local());
+            return Self::Unreachable {
+                base_url: None,
+                is_local,
+            };
+        }
+        if lower.contains("model_not_found")
+            || lower.contains("not_found_error")
+            || lower.contains("model not found")
+            || lower.contains("http 404")
+        {
+            return Self::ModelNotFound;
+        }
+        if lower.contains("content_policy_violation")
+            || lower.contains("content filter")
+            || lower.contains("safety filter")
+            || lower.contains("prohibited_content")
+        {
+            return Self::ContentFilter;
+        }
+        if lower.contains("overloaded")
+            || lower.contains("http 500")
+            || lower.contains("http 502")
+            || lower.contains("http 503")
+            || lower.contains("http 504")
+            || lower.contains("http 529")
+        {
+            return Self::Overloaded {
+                retry_after_secs: extract_retry_after_secs(&lower),
+            };
+        }
+        if lower.contains("response truncated")
+            || lower.contains("stream ended before")
+            || lower.contains("connection dropped")
+        {
+            return Self::Interrupted;
+        }
+        if lower.contains("protocol error") || lower.contains("error finish_reason") {
+            return Self::ProviderRejected;
+        }
+        Self::Other
+    }
+}
+
+fn extract_retry_after_secs(lower: &str) -> Option<u64> {
+    let idx = lower.find("retry after ")?;
+    let tail = &lower[idx + "retry after ".len()..];
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().ok().filter(|&s| s > 0)
+}
+
 impl StopReason {
     /// Short sentence shown under the reply and in exports.
     #[must_use]
@@ -193,6 +359,9 @@ pub struct Message {
     pub pricing: Option<ReplyPricing>,
     pub created_at: DateTime<Utc>,
     pub status: MessageStatus,
+    /// Structured error category persisted alongside [`MessageStatus::Error`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<StreamErrorKind>,
     /// Origins of text from outside that this message was written from and that
     /// nothing else in it shows: knowledge passages and web results of the provider's
     /// own search for a reply, and everything that a summary covers. `None` for
@@ -275,6 +444,7 @@ impl Message {
             pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
+            error_kind: None,
             outside_origins: None,
         }
     }
@@ -307,6 +477,7 @@ impl Message {
             pricing: None,
             created_at: Utc::now(),
             status,
+            error_kind: None,
             outside_origins: None,
         }
     }
@@ -336,6 +507,7 @@ impl Message {
             pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
+            error_kind: None,
             outside_origins: None,
         }
     }
@@ -365,6 +537,7 @@ impl Message {
             pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
+            error_kind: None,
             outside_origins: None,
         }
     }

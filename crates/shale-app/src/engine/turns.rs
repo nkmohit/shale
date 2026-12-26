@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     EndpointClass, FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding,
-    ModelParams, NotificationLevel, ProviderId, ProviderKind, StopReason, TokenUsage,
+    ModelParams, NotificationLevel, ProviderConfig, ProviderId, ProviderKind, StopReason,
+    StreamErrorKind, TokenUsage,
 };
-use shale_providers::FinishReason;
+use shale_providers::{FinishReason, ProviderError};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
@@ -774,6 +775,15 @@ pub(super) async fn finalize_cancelled(
     state.retry_unsaved_reply(message_id);
 }
 
+/// Classifies a provider error using the resolved provider configuration.
+pub(super) fn classify_provider_error(
+    err: &ProviderError,
+    cfg: &ProviderConfig,
+) -> StreamErrorKind {
+    let is_local = cfg.kind.is_local() || cfg.endpoint_class() == EndpointClass::Local;
+    err.classify(Some(cfg.kind), Some(&cfg.base_url), is_local)
+}
+
 /// Stores and announces a failed run. Returns `false` if events are suppressed.
 ///
 /// A run that was resuming a reply puts the earlier status back and reports the
@@ -782,10 +792,12 @@ pub(super) async fn finalize_cancelled(
 ///
 /// `run_usage` is whatever the provider already reported for this run, such as earlier
 /// tool rounds, so it is counted.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_and_emit_stream_error(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
     error: String,
+    error_kind: Option<StreamErrorKind>,
     run_usage: Option<TokenUsage>,
     progress: &TurnProgress,
     suppress_events: &AtomicBool,
@@ -802,9 +814,13 @@ pub(super) async fn persist_and_emit_stream_error(
     let counted = RunUsage::of(progress, assistant_msg, run_usage, requests);
     progress.settle_usage(assistant_msg, run_usage);
     let resumed_status = progress.resumed_status();
-    assistant_msg.status = resumed_status
-        .clone()
-        .unwrap_or_else(|| MessageStatus::Error(error.clone()));
+    if let Some(status) = &resumed_status {
+        assistant_msg.status = status.clone();
+        assistant_msg.error_kind = None;
+    } else {
+        assistant_msg.status = MessageStatus::Error(error.clone());
+        assistant_msg.error_kind = error_kind.clone();
+    }
     if !save_finished_reply(
         state,
         assistant_msg,
@@ -831,6 +847,7 @@ pub(super) async fn persist_and_emit_stream_error(
             conversation_id,
             message_id,
             error: error.clone(),
+            error_kind,
             usage: assistant_msg.usage,
         },
     };

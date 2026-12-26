@@ -30,7 +30,8 @@ pub use conversation::{Conversation, Folder, ModelBinding};
 use fast_ids::IdMap;
 pub(crate) use fast_ids::IdSet;
 pub use message::{
-    Message, MessageStatus, Role, StopReason, move_text_to_reasoning, turn_request_count,
+    Message, MessageStatus, Role, StopReason, StreamErrorKind, move_text_to_reasoning,
+    turn_request_count,
 };
 
 /// Flattened visual node describing a message in the inspector branch tree map.

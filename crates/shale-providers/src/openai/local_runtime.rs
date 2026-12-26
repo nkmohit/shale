@@ -114,7 +114,10 @@ impl OpenAiProvider {
                         fields.remove("think");
                     }
                 }
-                Err(ProviderError::Http { ref message, .. }) if is_prompt_too_long(message) => {
+                Err(ProviderError::ContextLength { ref message })
+                | Err(ProviderError::Http { ref message, .. })
+                    if is_prompt_too_long(message) =>
+                {
                     return Err(self.prompt_too_long(req, host).await);
                 }
                 Err(err) => return Err(err),

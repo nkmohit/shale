@@ -6,7 +6,7 @@ use crate::fallback::is_missing_key_error;
 use crate::selection::AnswerSource;
 use shale_core::{
     DEFAULT_MODEL_ID, MessageStatus, ModelInfo, ProviderConfig, ProviderId, ProviderKind,
-    ReplyPricing, ResponseLatency, TokenUsage, WindowId,
+    ReplyPricing, ResponseLatency, StreamErrorKind, TokenUsage, WindowId,
 };
 
 use super::ShaleUiState;
@@ -25,6 +25,7 @@ pub struct QuickAskHistoryEntry {
     pub reasoning: Option<String>,
     pub reasoning_expanded: Option<bool>,
     pub error: Option<String>,
+    pub error_kind: Option<StreamErrorKind>,
     pub answered_by: Option<Box<AnswerSource>>,
     pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
@@ -118,6 +119,8 @@ pub struct QuickAskState {
     pub stopped_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
+    pub error_kind: Option<StreamErrorKind>,
+    pub error_details_open: bool,
     /// Request held until the user confirms spending past the monthly budget.
     pub pending_over_budget_confirm: Option<QuickAskPaidAction>,
     /// Bounded recent dismissed, cancelled, or replaced exchanges (newest at the front).
@@ -134,6 +137,19 @@ pub struct QuickAskState {
 }
 
 impl QuickAskState {
+    /// Sets the displayed error banner text and its classification, collapsing
+    /// the technical details disclosure whenever the error changes.
+    pub fn set_error(&mut self, error: Option<String>, kind: Option<StreamErrorKind>) {
+        self.error = error;
+        self.error_kind = kind;
+        self.error_details_open = false;
+    }
+
+    /// Clears the displayed error banner text, its classification, and its disclosure state.
+    pub fn clear_error(&mut self) {
+        self.set_error(None, None);
+    }
+
     /// Clears the ephemeral in-place answer, reasoning, error, latency, usage, and provenance.
     /// Does not discard saved entries in [`Self::history`].
     pub fn clear_answer(&mut self) {
@@ -142,7 +158,7 @@ impl QuickAskState {
         self.response.clear();
         self.reasoning = None;
         self.reasoning_expanded = None;
-        self.error = None;
+        self.clear_error();
         self.latency = None;
         self.usage = None;
         self.pricing = None;
@@ -212,6 +228,7 @@ impl QuickAskState {
                 reasoning: self.reasoning.clone(),
                 reasoning_expanded: self.reasoning_expanded,
                 error: self.error.clone(),
+                error_kind: self.error_kind.clone(),
                 answered_by: self.answered_by.clone(),
                 provider_id: self.provider_id,
                 provider: self.provider,
@@ -265,7 +282,7 @@ impl QuickAskState {
         self.response = entry.response.clone();
         self.reasoning = entry.reasoning.clone();
         self.reasoning_expanded = entry.reasoning_expanded;
-        self.error = entry.error.clone();
+        self.set_error(entry.error.clone(), entry.error_kind.clone());
         self.provider_id = entry.provider_id;
         self.provider = entry.provider;
         self.model_id = entry.model_id.clone();
@@ -401,6 +418,8 @@ impl Default for QuickAskState {
             stopped_request_id: None,
             next_request_id: 1,
             error: None,
+            error_kind: None,
+            error_details_open: false,
             pending_over_budget_confirm: None,
             history: VecDeque::new(),
             next_history_id: 1,
@@ -444,7 +463,7 @@ impl ShaleUiState {
                 .as_deref()
                 .is_some_and(is_missing_key_error)
         {
-            self.quick_ask.error = None;
+            self.quick_ask.clear_error();
         }
     }
 

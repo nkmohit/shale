@@ -346,6 +346,7 @@ fn make_message(
             pricing: None,
             created_at,
             status: MessageStatus::Complete,
+            error_kind: None,
             outside_origins: None,
         }
     } else {
@@ -400,6 +401,7 @@ fn make_message(
             pricing: None,
             created_at,
             status: MessageStatus::Complete,
+            error_kind: None,
             outside_origins: None,
         }
     }

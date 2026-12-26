@@ -19,7 +19,8 @@ use shale_core::{
     StopReason, ToolApprovalState, ToolCallId, ToolCallRecord, ToolImage,
 };
 
-use crate::fallback::is_missing_key_error;
+use crate::error_presentation::{ErrorAction, ErrorContext, error_presentation};
+use crate::i18n::Translate as _;
 use crate::motion::render_streaming_caret;
 use crate::state::{
     AppMode, InChatFindField, KnowledgeCitation, ModelPickerTarget, ModelSelection, PaidAction,
@@ -879,12 +880,98 @@ pub(super) fn render_message_row(
         // Error banner if message failed
         let error_banner = match &msg.status {
             MessageStatus::Error(err) => {
-                let err_shared: SharedString = err.as_str().into();
+                let language = root.state.language;
+                let error_provider = msg.provider_id.unwrap_or(root.state.active_provider);
+                let model_label = msg.model_id.as_deref().map(friendly_model_name);
+                let pres = error_presentation(ErrorContext {
+                    raw_error: err,
+                    stored_kind: msg.error_kind.as_ref(),
+                    provider: error_provider,
+                    model_label: model_label.as_deref(),
+                    allow_compact: true,
+                    allow_settings: true,
+                    language,
+                });
+                let details_open = root.state.expanded_error_details.contains(&msg_id);
+                let target_provider = pres.target_provider;
+                let mut actions_row = h_flex().w_full().gap(ui.px(6.)).flex_wrap().items_center();
+                for (action_ix, action) in pres.actions.iter().copied().enumerate() {
+                    let btn_id = match action {
+                        ErrorAction::OpenProviderSettings { .. } => ("msg-add-api-key", ix),
+                        ErrorAction::SwitchModel => ("msg-switch-model", ix),
+                        ErrorAction::Retry => ("msg-error-retry", ix),
+                        ErrorAction::CompactBranch => ("msg-error-compact", ix),
+                        ErrorAction::RescanLocalServers => ("msg-error-rescan", ix),
+                    };
+                    let mut btn = Button::new(btn_id).xsmall().label(action.label(language));
+                    btn = if action_ix == 0 {
+                        btn.outline()
+                    } else {
+                        btn.ghost()
+                    };
+                    let view_act = view.clone();
+                    btn = btn.on_click(move |_, window, cx| {
+                        view_act.update(cx, |this, cx| match action {
+                            ErrorAction::OpenProviderSettings { .. } => {
+                                this.open_provider_settings(None, target_provider, window, cx);
+                            }
+                            ErrorAction::SwitchModel => {
+                                this.open_model_picker(ModelPickerTarget::ActiveChat, window, cx);
+                            }
+                            ErrorAction::Retry => {
+                                this.regenerate_message(conv_id, msg_id, window, cx);
+                            }
+                            ErrorAction::CompactBranch => {
+                                this.compact_active_branch(window, cx);
+                            }
+                            ErrorAction::RescanLocalServers => {
+                                if !this.state.local_discovery_in_progress {
+                                    this.state.local_discovery_in_progress = true;
+                                    this.emit_command(AppCommand::DiscoverLocalRuntimes);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    });
+                    actions_row = actions_row.child(btn);
+                }
+                let has_actions = !pres.actions.is_empty();
+                let has_details = pres.details.is_some();
+                if has_details {
+                    let view_toggle = view.clone();
+                    actions_row = actions_row.child(
+                        Button::new(("msg-error-details-toggle", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(if details_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(if details_open {
+                                language.t("err-details-hide")
+                            } else {
+                                language.t("err-details-show")
+                            })
+                            .on_click(move |_, _, cx| {
+                                view_toggle.update(cx, |this, cx| {
+                                    if !this.state.expanded_error_details.remove(&msg_id) {
+                                        this.state.expanded_error_details.insert(msg_id);
+                                    }
+                                    this.scroller.update(cx, |s, cx| {
+                                        s.remeasure_items(ix..ix + 1, cx);
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
                 Some(
                     v_flex()
                         .id(("message-error", ix))
                         .test_support()
                         .w_full()
+                        .min_w_0()
                         .px(px(12.))
                         .py(px(8.))
                         .rounded(px(6.))
@@ -895,66 +982,48 @@ pub(super) fn render_message_row(
                         .child(
                             h_flex()
                                 .w_full()
+                                .min_w_0()
                                 .gap(px(8.))
                                 .items_center()
                                 .child(
                                     Icon::new(IconName::CircleAlert)
                                         .small()
+                                        .flex_shrink_0()
                                         .text_color(p.danger),
                                 )
                                 .child(
                                     div()
                                         .id(("message-error-text", ix))
                                         .test_support()
-                                        .a11y_static_text(err_shared.clone())
+                                        .a11y_static_text(pres.headline.clone())
                                         // Without this the item cannot shrink below its
                                         // unwrapped text, and the end of the error is cut off.
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(ui.px(12.5))
                                         .text_color(p.danger_on_tint)
-                                        .child(err_shared),
+                                        .child(pres.headline),
                                 ),
                         )
-                        .when(is_missing_key_error(err), |this| {
-                            let error_provider =
-                                msg.provider_id.unwrap_or(root.state.active_provider);
-                            let view_add_key = view.clone();
-                            let view_switch = view.clone();
+                        .when(has_actions || has_details, |this| this.child(actions_row))
+                        .when_some(pres.details.filter(|_| details_open), |this, details| {
                             this.child(
-                                h_flex()
-                                    .gap(ui.px(6.))
-                                    .child(
-                                        Button::new(("msg-add-api-key", ix))
-                                            .outline()
-                                            .xsmall()
-                                            .label("Add API key")
-                                            .on_click(move |_, window, cx| {
-                                                view_add_key.update(cx, |this, cx| {
-                                                    this.open_provider_settings(
-                                                        None,
-                                                        error_provider,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new(("msg-switch-model", ix))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Switch model")
-                                            .on_click(move |_, window, cx| {
-                                                view_switch.update(cx, |this, cx| {
-                                                    this.open_model_picker(
-                                                        ModelPickerTarget::ActiveChat,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    ),
+                                div()
+                                    .id(("msg-error-details", ix))
+                                    .test_support()
+                                    .a11y_static_text(details.clone())
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(8.))
+                                    .py(px(6.))
+                                    .rounded(px(4.))
+                                    .bg(p.background.opacity(0.55))
+                                    .border_1()
+                                    .border_color(p.danger.opacity(0.22))
+                                    .font_family(mono.clone())
+                                    .text_size(ui.px(11.5))
+                                    .text_color(p.muted_foreground)
+                                    .child(details),
                             )
                         }),
                 )

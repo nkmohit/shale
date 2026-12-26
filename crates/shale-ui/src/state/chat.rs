@@ -329,6 +329,7 @@ impl ShaleUiState {
     /// cached branch-map nodes when switching away from or closing a conversation.
     pub(super) fn clear_per_conversation_ephemeral_state(&mut self) {
         self.expanded_reasoning.clear();
+        self.expanded_error_details.clear();
         self.expanded_tool_outputs.clear();
         self.expanded_tool_args.clear();
         self.staged_always_allow.clear();

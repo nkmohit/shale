@@ -12,7 +12,7 @@ use crate::outside_text::TextOrigin;
 use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
 use crate::rating::ReplyRating;
 use crate::reply_pricing::ReplyPricing;
-use crate::tree::{Attachment, Message, MessageStatus, count_images};
+use crate::tree::{Attachment, Message, MessageStatus, StreamErrorKind, count_images};
 
 /// Maximum number of concurrent model columns in an arena comparison.
 pub const MAX_ARENA_COLUMNS: usize = 4;
@@ -70,6 +70,9 @@ pub struct ArenaColumn {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
     pub status: MessageStatus,
+    /// Structured error category persisted alongside [`MessageStatus::Error`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<StreamErrorKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +113,7 @@ impl ArenaColumn {
             reasoning: None,
             attachments: Vec::new(),
             status: MessageStatus::Pending,
+            error_kind: None,
             usage: None,
             latency: None,
             cost_usd: None,

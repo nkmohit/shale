@@ -233,3 +233,31 @@ quick-ask-status-ended-early = Finalizado antes
 ## Schema upgrade guard
 
 schema-updated-restart-banner = Shale se actualizó; reinicia para continuar.
+
+## Recuperación de errores
+
+err-auth-missing = No hay ninguna clave API configurada para { $provider }. Añádela en Ajustes → Proveedores.
+err-auth-invalid = La clave API de { $provider } no es válida. Actualízala en Ajustes → Proveedores.
+err-rate-limited = Se alcanzó el límite de solicitudes o la cuota de { $provider }. Vuelve a intentarlo en breve.
+err-rate-limited-wait = Se alcanzó el límite de solicitudes o la cuota de { $provider }. Vuelve a intentarlo en { $seconds } s.
+err-context-too-long = Este chat es demasiado largo para { $model }. Compacta la rama o cambia de modelo.
+err-model-not-found = { $model } no está disponible en { $provider }. Cambia de modelo o revisa los ajustes del proveedor.
+err-model-fallback = este modelo
+err-unreachable-local = No se puede conectar con { $provider } en { $url }. Asegúrate de que esté en ejecución.
+err-unreachable-local-ollama = No se puede conectar con { $provider } en { $url }. Inícialo con `ollama serve` y vuelve a intentarlo.
+err-unreachable-remote = No se puede conectar con { $provider } en { $url }. Comprueba tu conexión y vuelve a intentarlo.
+err-unreachable-generic = No se puede conectar con { $provider }. Comprueba tu conexión y vuelve a intentarlo.
+err-content-filter = { $provider } bloqueó esta solicitud por su filtro de contenido.
+err-overloaded = { $provider } está temporalmente sobrecargado. Vuelve a intentarlo en breve.
+err-overloaded-wait = { $provider } está temporalmente sobrecargado. Vuelve a intentarlo en { $seconds } s.
+err-provider-rejected = { $provider } terminó la respuesta con un error. Vuelve a intentarlo o revisa los detalles.
+err-interrupted = Se perdió la conexión antes de que { $provider } terminara de responder. Vuelve a intentarlo.
+err-other = Algo salió mal con { $provider }.
+err-details-show = Detalles
+err-details-hide = Ocultar detalles
+err-action-open-settings = Abrir ajustes del proveedor
+err-action-add-api-key = Añadir clave API
+err-action-retry = Reintentar
+err-action-compact-branch = Compactar rama
+err-action-switch-model = Cambiar modelo
+err-action-rescan-local = Volver a buscar servidores locales

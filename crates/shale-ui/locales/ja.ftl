@@ -229,3 +229,31 @@ quick-ask-status-ended-early = 途中終了
 ## Schema upgrade guard
 
 schema-updated-restart-banner = Shale が更新されました。続行するには再起動してください。
+
+## エラー復旧
+
+err-auth-missing = { $provider } の API キーが設定されていません。「設定 → プロバイダー」で追加してください。
+err-auth-invalid = { $provider } の API キーが無効です。「設定 → プロバイダー」で更新してください。
+err-rate-limited = { $provider } のレート制限またはクォータに達しました。しばらくしてから再試行してください。
+err-rate-limited-wait = { $provider } のレート制限またはクォータに達しました。{ $seconds } 秒後に再試行してください。
+err-context-too-long = このチャットは { $model } には長すぎます。ブランチを圧縮するか、モデルを切り替えてください。
+err-model-not-found = { $model } は { $provider } で利用できません。モデルを切り替えるか、プロバイダー設定を確認してください。
+err-model-fallback = このモデル
+err-unreachable-local = { $url } の { $provider } に接続できません。起動していることを確認してください。
+err-unreachable-local-ollama = { $url } の { $provider } に接続できません。`ollama serve` を実行して再試行してください。
+err-unreachable-remote = { $url } の { $provider } に接続できません。接続を確認して再試行してください。
+err-unreachable-generic = { $provider } に接続できません。接続を確認して再試行してください。
+err-content-filter = { $provider } のコンテンツフィルターによってこのリクエストがブロックされました。
+err-overloaded = { $provider } は一時的に混雑しています。しばらくしてから再試行してください。
+err-overloaded-wait = { $provider } は一時的に混雑しています。{ $seconds } 秒後に再試行してください。
+err-provider-rejected = { $provider } はエラーで返信を終了しました。再試行するか詳細を確認してください。
+err-interrupted = { $provider } の返信完了前に接続が切断されました。再試行してください。
+err-other = { $provider } で問題が発生しました。
+err-details-show = 詳細
+err-details-hide = 詳細を隠す
+err-action-open-settings = プロバイダー設定を開く
+err-action-add-api-key = API キーを追加
+err-action-retry = 再試行
+err-action-compact-branch = ブランチを圧縮
+err-action-switch-model = モデルを切り替え
+err-action-rescan-local = ローカルサーバーを再スキャン

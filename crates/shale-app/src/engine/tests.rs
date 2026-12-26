@@ -4184,6 +4184,9 @@ fn embedding_refusals_are_told_apart_from_unavailable_endpoints() {
         http(400),
         http(413),
         http(500),
+        ProviderError::ContextLength {
+            message: "context_length_exceeded".into(),
+        },
         ProviderError::Protocol("empty embedding".into()),
     ] {
         let error = super::knowledge::embed_error(&refused);
@@ -5903,6 +5906,7 @@ async fn stalled_windows_and_full_queues_hold_up_neither_the_engine_nor_the_exit
         conversation_id,
         message_id,
         error: "rate limited".into(),
+        error_kind: None,
         usage: None,
     };
     state.emit(approval.clone());
