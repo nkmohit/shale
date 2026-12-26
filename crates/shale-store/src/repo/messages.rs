@@ -25,7 +25,7 @@ use super::{
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
-     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, reasoning_origin, citations_json, outside_origins_json, pricing_json, error_kind_json";
+     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, reasoning_origin, citations_json, outside_origins_json, pricing_json, error_kind_json, fallback_from_model";
 
 /// Collects message `?1` and all of its descendants. `UNION` (not `UNION ALL`) terminates
 /// even if a corrupt database contains a parent cycle.
@@ -55,6 +55,7 @@ pub(super) struct MessageRow {
     outside_origins_json: Option<String>,
     pricing_json: Option<String>,
     error_kind_json: Option<String>,
+    fallback_from_model: Option<String>,
 }
 
 impl MessageRow {
@@ -79,6 +80,7 @@ impl MessageRow {
             outside_origins_json: r.get(16)?,
             pricing_json: r.get(17)?,
             error_kind_json: r.get(18)?,
+            fallback_from_model: r.get(19)?,
         })
     }
 
@@ -143,6 +145,7 @@ impl MessageRow {
             created_at: from_micros("message created_at", self.created_at)?,
             status,
             error_kind: parse_opt_json("message error kind", self.error_kind_json)?,
+            fallback_from_model: self.fallback_from_model,
             outside_origins: parse_opt_json("message outside origins", self.outside_origins_json)?,
         })
     }
@@ -230,8 +233,9 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
              usage_cached_tokens, usage_cache_creation_tokens, reasoning_origin,
-             citations_json, outside_origins_json, generated_images, pricing_json, error_kind_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+             citations_json, outside_origins_json, generated_images, pricing_json, error_kind_json,
+             fallback_from_model)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -260,6 +264,7 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         image_count(m.generated_image_count()),
         opt_to_json(&m.pricing)?,
         opt_to_json(&m.error_kind)?,
+        m.fallback_from_model,
     ])?;
     Ok(())
 }
@@ -278,7 +283,8 @@ pub(crate) fn update_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
                          usage_cache_creation_tokens = ?16, reasoning_origin = ?17,
                          citations_json = ?18,
                          outside_origins_json = COALESCE(?19, outside_origins_json),
-                         generated_images = ?20, pricing_json = ?21, error_kind_json = ?22
+                         generated_images = ?20, pricing_json = ?21, error_kind_json = ?22,
+                         fallback_from_model = ?23
                      WHERE id = ?1",
         )?
         .execute(params![
@@ -308,6 +314,7 @@ pub(crate) fn update_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
             } else {
                 None
             },
+            m.fallback_from_model,
         ])?;
     expect_one(n, "message", m.id)?;
     Ok(())
@@ -551,6 +558,12 @@ impl Store {
                          WHEN json_array_length(?7) > json_array_length(attachments_json)
                          THEN ?7 ELSE attachments_json END,
                      generated_images = MAX(generated_images, ?8),
+                     provider_id = COALESCE(?9, provider_id),
+                     model_id = COALESCE(?10, model_id),
+                     fallback_from_model = COALESCE(?11, fallback_from_model),
+                     pricing_json = CASE
+                         WHEN ?11 IS NOT NULL THEN ?12
+                         ELSE COALESCE(?12, pricing_json) END,
                      status_json = ?5,
                      status = ?6
                  WHERE id = ?1 AND status IN ('pending', 'streaming')",
@@ -563,6 +576,10 @@ impl Store {
                     message_status_kind(&m.status),
                     serde_json::to_string(&m.attachments)?,
                     m.generated_image_count() as i64,
+                    m.provider_id.as_ref().map(enum_to_string).transpose()?,
+                    m.model_id,
+                    m.fallback_from_model,
+                    opt_to_json(&m.pricing)?,
                 ],
             )?;
             if updated == 0 {

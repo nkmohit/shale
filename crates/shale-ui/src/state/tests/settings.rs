@@ -30,6 +30,7 @@ fn select_preset_slot_supports_slots_6_through_9() {
             default_model: Some(format!("gpt-slot-{slot}")),
             default_params: ModelParams::default(),
             enabled_mcp_servers: Vec::new(),
+            fallback: Vec::new(),
             hotkey_slot: Some(slot),
         });
         ids.push((slot, id));

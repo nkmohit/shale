@@ -732,6 +732,7 @@ fn presets_providers_arena_and_settings_crud() {
             ..ModelParams::default()
         },
         enabled_mcp_servers: vec!["sqlite".into()],
+        fallback: Vec::new(),
         hotkey_slot: Some(9),
     };
     store.upsert_preset(&preset).unwrap();
@@ -957,4 +958,77 @@ fn insert_compacted_branch_validates_conversation_and_skips_empty_bump() {
         }) if expected == conv_a.id && actual == conv_b.id
     ));
     assert_eq!(store.load_tree(conv_a.id).unwrap().len(), 0);
+}
+
+#[test]
+fn settle_interrupted_message_preserves_fallback_metadata_and_clears_unpriced_pricing() {
+    use shale_core::{ReplyPricing, default_model_pricing};
+
+    let store = mem_store();
+    let conv = Conversation::new("Interrupted fallback");
+    store.create_conversation(&conv).unwrap();
+
+    // Case 1: Fallback has explicit pricing -> update provider, model, origin, and pricing.
+    let mut priced_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "",
+        MessageStatus::Streaming,
+    );
+    let primary_pricing =
+        ReplyPricing::Rates(default_model_pricing("claude-sonnet-4-20250514").unwrap());
+    priced_msg.pricing = Some(primary_pricing);
+    store.insert_message(&priced_msg).unwrap();
+
+    let mut settled_priced = priced_msg.clone();
+    settled_priced.content = "Partial fallback answer".into();
+    settled_priced.provider_id = Some(ProviderKind::OpenAi);
+    settled_priced.model_id = Some("gpt-4o-mini".into());
+    settled_priced.fallback_from_model = Some("claude-sonnet-4-20250514".into());
+    let fallback_pricing = ReplyPricing::Rates(default_model_pricing("gpt-4o-mini").unwrap());
+    settled_priced.pricing = Some(fallback_pricing);
+    settled_priced.status = MessageStatus::Cancelled;
+    assert!(store.settle_interrupted_message(&settled_priced).unwrap());
+
+    let reloaded = store.get_message(priced_msg.id).unwrap();
+    assert_eq!(reloaded.provider_id, Some(ProviderKind::OpenAi));
+    assert_eq!(reloaded.model_id.as_deref(), Some("gpt-4o-mini"));
+    assert_eq!(
+        reloaded.fallback_from_model.as_deref(),
+        Some("claude-sonnet-4-20250514")
+    );
+    assert_eq!(reloaded.pricing, Some(fallback_pricing));
+    assert_eq!(reloaded.status, MessageStatus::Cancelled);
+
+    // Case 2: Unpriced fallback (pricing = None) must NOT keep the primary model's pricing.
+    let mut unpriced_msg = Message::assistant(
+        conv.id,
+        Some(priced_msg.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "",
+        MessageStatus::Streaming,
+    );
+    unpriced_msg.pricing = Some(primary_pricing);
+    store.insert_message(&unpriced_msg).unwrap();
+
+    let mut settled_unpriced = unpriced_msg.clone();
+    settled_unpriced.content = "Local fallback text".into();
+    settled_unpriced.provider_id = Some(ProviderKind::Ollama);
+    settled_unpriced.model_id = Some("llama3.3:70b".into());
+    settled_unpriced.fallback_from_model = Some("claude-sonnet-4-20250514".into());
+    settled_unpriced.pricing = None;
+    settled_unpriced.status = MessageStatus::Cancelled;
+    assert!(store.settle_interrupted_message(&settled_unpriced).unwrap());
+
+    let reloaded_unpriced = store.get_message(unpriced_msg.id).unwrap();
+    assert_eq!(reloaded_unpriced.provider_id, Some(ProviderKind::Ollama));
+    assert_eq!(reloaded_unpriced.model_id.as_deref(), Some("llama3.3:70b"));
+    assert_eq!(
+        reloaded_unpriced.fallback_from_model.as_deref(),
+        Some("claude-sonnet-4-20250514")
+    );
+    assert_eq!(reloaded_unpriced.pricing, None);
 }

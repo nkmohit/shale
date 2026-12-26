@@ -347,6 +347,7 @@ fn make_message(
             created_at,
             status: MessageStatus::Complete,
             error_kind: None,
+            fallback_from_model: None,
             outside_origins: None,
         }
     } else {
@@ -402,6 +403,7 @@ fn make_message(
             created_at,
             status: MessageStatus::Complete,
             error_kind: None,
+            fallback_from_model: None,
             outside_origins: None,
         }
     }

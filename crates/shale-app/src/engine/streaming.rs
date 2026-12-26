@@ -63,6 +63,10 @@ pub(super) struct ActiveStream {
     persist_lock: Arc<AsyncMutex<()>>,
     content: String,
     reasoning: Option<String>,
+    provider_id: Option<shale_core::ProviderKind>,
+    model_id: Option<String>,
+    fallback_from_model: Option<String>,
+    pricing: Option<shale_core::ReplyPricing>,
     tool_calls: Vec<ToolCallRecord>,
     attachments: Vec<Attachment>,
     /// The reply is a paid picture that a second Regenerate must not order again.
@@ -115,6 +119,11 @@ impl StreamRegistry {
         {
             msg.content.clone_from(&active.content);
             msg.reasoning.clone_from(&active.reasoning);
+            msg.provider_id = active.provider_id;
+            msg.model_id.clone_from(&active.model_id);
+            msg.fallback_from_model
+                .clone_from(&active.fallback_from_model);
+            msg.pricing = active.pricing;
             msg.tool_calls.clone_from(&active.tool_calls);
             msg.attachments.clone_from(&active.attachments);
             msg.status = MessageStatus::Streaming;
@@ -126,6 +135,10 @@ impl StreamRegistry {
             msg.reasoning.clone_from(&term.message.reasoning);
             msg.reasoning_origin
                 .clone_from(&term.message.reasoning_origin);
+            msg.provider_id = term.message.provider_id;
+            msg.model_id.clone_from(&term.message.model_id);
+            msg.fallback_from_model
+                .clone_from(&term.message.fallback_from_model);
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.citations.clone_from(&term.message.citations);
             msg.attachments.clone_from(&term.message.attachments);
@@ -430,6 +443,10 @@ impl EngineState {
                 // A resumed reply starts with text that is already stored.
                 content: message.content.clone(),
                 reasoning: message.reasoning.clone(),
+                provider_id: message.provider_id,
+                model_id: message.model_id.clone(),
+                fallback_from_model: message.fallback_from_model.clone(),
+                pricing: message.pricing,
                 tool_calls: message.tool_calls.clone(),
                 attachments: message.attachments.clone(),
                 makes_image: false,
@@ -478,6 +495,12 @@ impl EngineState {
         {
             message.content.clone_from(&active.content);
             message.reasoning.clone_from(&active.reasoning);
+            message.provider_id = active.provider_id;
+            message.model_id.clone_from(&active.model_id);
+            message
+                .fallback_from_model
+                .clone_from(&active.fallback_from_model);
+            message.pricing = active.pricing;
             message.tool_calls.clone_from(&active.tool_calls);
             message.attachments.clone_from(&active.attachments);
             return true;
@@ -504,6 +527,46 @@ impl EngineState {
         {
             reg.active.remove(&conversation_id);
         }
+    }
+
+    /// Records that a live stream switched to a fallback provider/model and notifies the UI.
+    pub(super) fn record_stream_fallback_and_emit(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        provider_id: shale_core::ProviderKind,
+        model_id: String,
+        fallback_from_model: String,
+        pricing: Option<shale_core::ReplyPricing>,
+    ) -> bool {
+        let Ok(mut reg) = self.streams.lock() else {
+            return false;
+        };
+        if reg.deleted_conversations.contains(&conversation_id)
+            || reg.abandoned_replies.contains(&message_id)
+        {
+            return false;
+        }
+        if let Some(active) = reg.active.get_mut(&conversation_id)
+            && active.message_id == message_id
+        {
+            if active.suppress_events.load(Ordering::SeqCst) {
+                return false;
+            }
+            active.provider_id = Some(provider_id);
+            active.model_id = Some(model_id.clone());
+            active.fallback_from_model = Some(fallback_from_model.clone());
+            active.pricing = pricing;
+        }
+        self.emit(CoreEvent::StreamFallback {
+            conversation_id,
+            message_id,
+            provider_id,
+            model_id,
+            fallback_from_model,
+            pricing,
+        });
+        true
     }
 
     pub(super) fn record_stream_delta_and_emit(
@@ -873,6 +936,11 @@ impl EngineState {
         {
             msg.content.clone_from(&active.content);
             msg.reasoning.clone_from(&active.reasoning);
+            msg.provider_id = active.provider_id;
+            msg.model_id.clone_from(&active.model_id);
+            msg.fallback_from_model
+                .clone_from(&active.fallback_from_model);
+            msg.pricing = active.pricing;
             msg.tool_calls.clone_from(&active.tool_calls);
             msg.attachments.clone_from(&active.attachments);
             msg.status = MessageStatus::Streaming;
@@ -887,6 +955,10 @@ impl EngineState {
             msg.reasoning.clone_from(&term.message.reasoning);
             msg.reasoning_origin
                 .clone_from(&term.message.reasoning_origin);
+            msg.provider_id = term.message.provider_id;
+            msg.model_id.clone_from(&term.message.model_id);
+            msg.fallback_from_model
+                .clone_from(&term.message.fallback_from_model);
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.citations.clone_from(&term.message.citations);
             msg.attachments.clone_from(&term.message.attachments);

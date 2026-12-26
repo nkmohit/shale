@@ -2062,6 +2062,7 @@ fn convert(
             created_at: micros_to_dt(times[key]),
             status: MessageStatus::Complete,
             error_kind: None,
+            fallback_from_model: None,
             outside_origins: None,
         });
     }

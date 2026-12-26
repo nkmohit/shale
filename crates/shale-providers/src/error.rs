@@ -131,17 +131,52 @@ impl ProviderError {
         }
     }
 
+    /// Classifies this error for retry and automatic fallback decisions.
+    #[must_use]
+    pub fn class(&self) -> shale_core::ProviderErrorClass {
+        use shale_core::ProviderErrorClass;
+        match self {
+            Self::Cancelled => ProviderErrorClass::Cancelled,
+            Self::Protocol(_) => ProviderErrorClass::Protocol,
+            Self::InvalidConfig(_) => ProviderErrorClass::InvalidRequest,
+            Self::ContextLength { .. } => ProviderErrorClass::ContextTooLong,
+            Self::Network(_) | Self::Truncated(_) | Self::Overloaded { .. } => {
+                ProviderErrorClass::Transient
+            }
+            Self::RateLimit { .. } => ProviderErrorClass::RateLimit,
+            Self::Auth { message } => {
+                if is_content_policy_message(message) {
+                    ProviderErrorClass::ContentPolicy
+                } else {
+                    ProviderErrorClass::Auth
+                }
+            }
+            Self::Http { status, message } => {
+                if *status == 429 {
+                    ProviderErrorClass::RateLimit
+                } else if is_transient_status(*status) {
+                    ProviderErrorClass::Transient
+                } else if *status == 402 {
+                    ProviderErrorClass::Quota
+                } else if is_content_policy_message(message) {
+                    ProviderErrorClass::ContentPolicy
+                } else if matches!(*status, 401 | 403) {
+                    ProviderErrorClass::Auth
+                } else if is_context_too_long_message(message) {
+                    ProviderErrorClass::ContextTooLong
+                } else if is_quota_message(message) {
+                    ProviderErrorClass::Quota
+                } else {
+                    ProviderErrorClass::InvalidRequest
+                }
+            }
+        }
+    }
+
     /// Returns `true` for transient failures that may succeed on retry.
     #[must_use]
     pub fn is_transient(&self) -> bool {
-        match self {
-            Self::RateLimit { .. }
-            | Self::Overloaded { .. }
-            | Self::Network(_)
-            | Self::Truncated(_) => true,
-            Self::Http { status, .. } => is_transient_status(*status),
-            _ => false,
-        }
+        self.class().is_transient()
     }
 
     /// Returns `true` when the provider rejected the request for exceeding its context limit.
@@ -234,6 +269,62 @@ fn sanitize_base_url(base_url: Option<&str>) -> Option<String> {
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
     })
+}
+
+fn is_content_policy_message(message: &str) -> bool {
+    if is_content_filter_message(message) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    [
+        "content_policy",
+        "content policy",
+        "content_filter",
+        "safety policy",
+        "safety system",
+        "moderation",
+        "blocked by safety",
+        "violates our usage policy",
+        "policy violation",
+        "refusal",
+        "recitation",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_context_too_long_message(message: &str) -> bool {
+    if is_context_length_message(message) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    [
+        "context length",
+        "context window",
+        "prompt too long",
+        "maximum context",
+        "too many tokens",
+        "token limit exceeded",
+        "input exceeds",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_quota_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "insufficient_quota",
+        "insufficient quota",
+        "quota exceeded",
+        "credit balance",
+        "insufficient credits",
+        "out of credits",
+        "billing_not_active",
+        "billing hard limit",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Result alias for `shale-providers`.
@@ -1192,5 +1283,155 @@ mod tests {
         );
         assert!(!statusless_tpm.is_context_length());
         assert!(matches!(statusless_tpm, ProviderError::Protocol(_)));
+    }
+
+    #[test]
+    fn error_class_and_is_transient_agree() {
+        use shale_core::{ProviderErrorClass, should_fall_back};
+
+        let cases = [
+            (
+                ProviderError::Http {
+                    status: 529,
+                    message: "Overloaded".into(),
+                },
+                ProviderErrorClass::Transient,
+                true,
+                true,
+            ),
+            (
+                ProviderError::Overloaded {
+                    status: Some(503),
+                    retry_after_secs: Some(2),
+                    message: "busy".into(),
+                },
+                ProviderErrorClass::Transient,
+                true,
+                true,
+            ),
+            (
+                ProviderError::RateLimit {
+                    retry_after_secs: Some(5),
+                    message: "slow down".into(),
+                },
+                ProviderErrorClass::RateLimit,
+                true,
+                true,
+            ),
+            (
+                ProviderError::Network("request timed out".into()),
+                ProviderErrorClass::Transient,
+                true,
+                true,
+            ),
+            (
+                ProviderError::Truncated("eof".into()),
+                ProviderErrorClass::Transient,
+                true,
+                true,
+            ),
+            (
+                ProviderError::Auth {
+                    message: "invalid api key".into(),
+                },
+                ProviderErrorClass::Auth,
+                false,
+                true,
+            ),
+            (
+                ProviderError::Http {
+                    status: 401,
+                    message: "unauthorized".into(),
+                },
+                ProviderErrorClass::Auth,
+                false,
+                true,
+            ),
+            (
+                ProviderError::Http {
+                    status: 402,
+                    message: "payment required".into(),
+                },
+                ProviderErrorClass::Quota,
+                false,
+                true,
+            ),
+            (
+                ProviderError::Http {
+                    status: 400,
+                    message: "Your credit balance is too low".into(),
+                },
+                ProviderErrorClass::Quota,
+                false,
+                true,
+            ),
+            (
+                ProviderError::ContextLength {
+                    message: "prompt is too long".into(),
+                },
+                ProviderErrorClass::ContextTooLong,
+                false,
+                false,
+            ),
+            (
+                ProviderError::Http {
+                    status: 400,
+                    message: "context_length_exceeded: maximum context length".into(),
+                },
+                ProviderErrorClass::ContextTooLong,
+                false,
+                false,
+            ),
+            (
+                ProviderError::Http {
+                    status: 400,
+                    message: "content_policy_violation".into(),
+                },
+                ProviderErrorClass::ContentPolicy,
+                false,
+                false,
+            ),
+            (
+                ProviderError::Http {
+                    status: 400,
+                    message: "blocked by safety system".into(),
+                },
+                ProviderErrorClass::ContentPolicy,
+                false,
+                false,
+            ),
+            (
+                ProviderError::Auth {
+                    message: "blocked by safety filter".into(),
+                },
+                ProviderErrorClass::ContentPolicy,
+                false,
+                false,
+            ),
+            (
+                ProviderError::InvalidConfig("bad url".into()),
+                ProviderErrorClass::InvalidRequest,
+                false,
+                false,
+            ),
+            (
+                ProviderError::Protocol("bad json".into()),
+                ProviderErrorClass::Protocol,
+                false,
+                false,
+            ),
+            (
+                ProviderError::Cancelled,
+                ProviderErrorClass::Cancelled,
+                false,
+                false,
+            ),
+        ];
+
+        for (err, expected_class, expected_transient, expected_fallback) in cases {
+            assert_eq!(err.class(), expected_class, "{err:?}");
+            assert_eq!(err.is_transient(), expected_transient, "{err:?}");
+            assert_eq!(should_fall_back(&err.class()), expected_fallback, "{err:?}");
+        }
     }
 }

@@ -109,6 +109,7 @@ pub(super) fn materialize_conversation(
                     created_at: micros_to_dt(t),
                     status: MessageStatus::Complete,
                     error_kind: None,
+                    fallback_from_model: None,
                     outside_origins: None,
                 });
                 prev_id = Some(msg_id);
@@ -412,6 +413,7 @@ fn materialize_graph_conversation(
             created_at: micros_to_dt(t),
             status: MessageStatus::Complete,
             error_kind: None,
+            fallback_from_model: None,
             outside_origins: None,
         });
     }

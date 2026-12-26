@@ -145,6 +145,7 @@ fn preset(name: &str) -> AssistantPreset {
         default_model: None,
         default_params: ModelParams::default(),
         enabled_mcp_servers: vec!["files".into()],
+        fallback: Vec::new(),
         hotkey_slot: Some(9),
     }
 }

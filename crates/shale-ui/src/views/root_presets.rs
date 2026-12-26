@@ -74,6 +74,8 @@ impl ShaleRootView {
         self.preset_editor_reasoning_effort = None;
         self.preset_editor_tools_enabled = true;
         self.preset_editor_mcp_servers.clear();
+        self.preset_editor_fallback.clear();
+        self.preset_editor_fallback_provider = None;
         if let Some(inputs) = &self.preset_editor_inputs {
             inputs.name.update(cx, |s, cx| s.set_value("", window, cx));
             inputs.desc.update(cx, |s, cx| s.set_value("", window, cx));
@@ -85,6 +87,9 @@ impl ShaleRootView {
                 .max_tokens
                 .update(cx, |s, cx| s.set_value("", window, cx));
             inputs
+                .fallback_model
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            inputs
                 .prompt
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -94,6 +99,7 @@ impl ShaleRootView {
     /// Returns whether the user has nothing in the preset editor that could get lost.
     pub(super) fn is_preset_editor_empty(&self, cx: &Context<Self>) -> bool {
         self.editing_preset_id.is_none()
+            && self.preset_editor_fallback.is_empty()
             && self.preset_editor_inputs.as_ref().is_none_or(|i| {
                 [
                     &i.name,
@@ -103,6 +109,7 @@ impl ShaleRootView {
                     &i.temp,
                     &i.top_p,
                     &i.max_tokens,
+                    &i.fallback_model,
                 ]
                 .into_iter()
                 .all(|input| input.read(cx).value().is_empty())
@@ -137,6 +144,8 @@ impl ShaleRootView {
         self.preset_editor_reasoning_effort = preset.default_params.reasoning_effort;
         self.preset_editor_tools_enabled = preset.default_params.tools_enabled;
         self.preset_editor_mcp_servers = preset.enabled_mcp_servers.clone();
+        self.preset_editor_fallback = preset.fallback.clone();
+        self.preset_editor_fallback_provider = None;
         self.ensure_preset_editor_inputs(window, cx);
         #[expect(clippy::expect_used, reason = "the call above creates it")]
         let inputs = self
@@ -187,6 +196,9 @@ impl ShaleRootView {
                 window,
                 cx,
             )
+        });
+        inputs.fallback_model.update(cx, |s, cx| {
+            s.set_value("", window, cx);
         });
         inputs.prompt.update(cx, |s, cx| {
             s.set_value(preset.system_prompt.clone(), window, cx)
@@ -386,6 +398,7 @@ impl ShaleRootView {
             default_model: (!model_raw.is_empty()).then_some(model_raw),
             default_params,
             enabled_mcp_servers: self.preset_editor_mcp_servers.clone(),
+            fallback: self.preset_editor_fallback.clone(),
             hotkey_slot: self.preset_editor_hotkey_slot,
         };
         // The new provider can end the promise.
@@ -412,6 +425,67 @@ impl ShaleRootView {
             },
             format!("Saved preset \"{name}\"."),
         );
+        cx.notify();
+    }
+
+    /// Appends the selected fallback provider card and model ID to the preset editor list.
+    pub(crate) fn add_preset_fallback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider_id) = self.preset_editor_fallback_provider else {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Fallback provider required",
+                "Choose a provider card before adding a fallback model.",
+            );
+            cx.notify();
+            return;
+        };
+        self.ensure_preset_editor_inputs(window, cx);
+        #[expect(clippy::expect_used, reason = "the call above creates it")]
+        let model_input = self
+            .preset_editor_inputs
+            .as_ref()
+            .expect("preset editor inputs initialized")
+            .fallback_model
+            .clone();
+        let model_id = model_input.read(cx).value().trim().to_owned();
+        if model_id.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Fallback model required",
+                "Enter a backup model ID to add to the fallback list.",
+            );
+            cx.notify();
+            return;
+        }
+        let is_same_as_primary = self
+            .preset_editor_instance
+            .as_ref()
+            .is_some_and(|primary| primary.provider_id == provider_id)
+            && self
+                .preset_editor_inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.model.read(cx).value().trim() == model_id);
+        if is_same_as_primary {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Duplicate primary target",
+                "Fallback target cannot be the same provider and model as the primary.",
+            );
+            cx.notify();
+            return;
+        }
+        let entry = (provider_id, model_id);
+        if self.preset_editor_fallback.contains(&entry) {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Fallback already listed",
+                "That provider and model pair is already in the fallback list.",
+            );
+            cx.notify();
+            return;
+        }
+        self.preset_editor_fallback.push(entry);
+        model_input.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
@@ -507,6 +581,11 @@ impl ShaleRootView {
                 .state
                 .active_preset()
                 .map(|p| p.enabled_mcp_servers.clone())
+                .unwrap_or_default(),
+            fallback: self
+                .state
+                .active_preset()
+                .map(|p| p.fallback.clone())
                 .unwrap_or_default(),
             hotkey_slot: None,
         };

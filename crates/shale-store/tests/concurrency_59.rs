@@ -203,6 +203,7 @@ fn concurrent_immediate_write_transactions_across_connections_never_busy() {
                     default_model: Some("gpt-4.1".into()),
                     default_params: ModelParams::default(),
                     enabled_mcp_servers: Vec::new(),
+                    fallback: Vec::new(),
                     hotkey_slot: None,
                 };
                 store.upsert_preset(&preset)?;

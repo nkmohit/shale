@@ -1197,6 +1197,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "arena_winner_blind",
         sql: V28_ARENA_WINNER_BLIND,
     },
+    Migration {
+        version: 29,
+        name: "message_fallback_from_model",
+        sql: V29_MESSAGE_FALLBACK,
+    },
 ];
 
 /// Version 27: persist structured provider error categories alongside `MessageStatus::Error`.
@@ -1207,6 +1212,12 @@ ALTER TABLE messages ADD COLUMN error_kind_json TEXT;
 /// Schema version 28: whether an Arena winner was picked while blind mode hid model identities.
 const V28_ARENA_WINNER_BLIND: &str = r#"
 ALTER TABLE arena_sessions ADD COLUMN winner_blind INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// Schema version 29: primary model ID recorded when a reply was answered via fallback.
+/// Existing rows keep NULL (answered directly or recorded before fallback existed).
+const V29_MESSAGE_FALLBACK: &str = r#"
+ALTER TABLE messages ADD COLUMN fallback_from_model TEXT;
 "#;
 
 /// Latest schema version known to this build.

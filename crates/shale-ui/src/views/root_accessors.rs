@@ -420,6 +420,17 @@ impl ShaleRootView {
             .temp
     }
 
+    /// Returns the Settings -> Presets fallback model [`InputState`] entity.
+    #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
+    pub fn new_preset_fallback_model_input(&self) -> &Entity<InputState> {
+        &self
+            .preset_editor_inputs
+            .as_ref()
+            .expect("preset_editor_inputs are initialized when Settings → Presets is opened")
+            .fallback_model
+    }
+
     /// Returns the active Composer inline template variable [`TextareaState`] entities, if open.
     #[must_use]
     pub fn active_prompt_var_inputs(&self) -> Vec<Entity<TextareaState>> {

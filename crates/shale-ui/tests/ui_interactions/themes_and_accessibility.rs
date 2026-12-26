@@ -98,6 +98,7 @@ fn keyboard_presets_6_through_9_and_theme_toggle_shortcuts(cx: &mut TestAppConte
             default_model: Some(format!("gpt-custom-{slot}")),
             default_params: ModelParams::default(),
             enabled_mcp_servers: Vec::new(),
+            fallback: Vec::new(),
             hotkey_slot: Some(slot),
         });
         slot_ids.push((slot, id));

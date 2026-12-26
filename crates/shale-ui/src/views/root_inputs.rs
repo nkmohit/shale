@@ -660,6 +660,8 @@ impl ShaleRootView {
             preset_editor_reasoning_effort: None,
             preset_editor_tools_enabled: true,
             preset_editor_mcp_servers: Vec::new(),
+            preset_editor_fallback: Vec::new(),
+            preset_editor_fallback_provider: None,
             editing_prompt_id: None,
             prompt_editor_inputs: None,
             prompt_editor_category: PromptCategory::Custom,

@@ -46,6 +46,7 @@ mod over_context_compaction;
 mod parallel_tool_calls;
 mod preset_tool_scope;
 mod provider_choice;
+mod provider_fallback;
 mod ratings;
 mod reasoning_without_open_tag;
 mod refused_background_requests;

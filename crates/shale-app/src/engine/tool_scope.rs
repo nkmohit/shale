@@ -90,10 +90,20 @@ impl ToolScope {
                         default_model: None,
                         default_params: ModelParams::default(),
                         enabled_mcp_servers: servers,
+                        fallback: Vec::new(),
                         hotkey_slot: None,
                     }))
                 })),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Returns the active preset's ordered fallback list and whether the preset requires
+    /// requests to stay on this device or local network.
+    pub(super) fn fallback_targets(&self) -> (Vec<(shale_core::ProviderId, String)>, bool) {
+        match self {
+            Self::Preset(preset) => (preset.fallback.clone(), preset.stays_local()),
+            Self::NoPreset | Self::Unreadable => (Vec::new(), false),
         }
     }
 

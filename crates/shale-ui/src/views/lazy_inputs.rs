@@ -26,6 +26,7 @@ pub(crate) struct PresetEditorInputs {
     pub(crate) temp: Entity<InputState>,
     pub(crate) top_p: Entity<InputState>,
     pub(crate) max_tokens: Entity<InputState>,
+    pub(crate) fallback_model: Entity<InputState>,
     pub(crate) prompt: Entity<TextareaState>,
 }
 
@@ -809,6 +810,8 @@ impl ShaleRootView {
                 temp: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 0.7")),
                 top_p: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 0.95")),
                 max_tokens: cx.new(|cx| InputState::new(window, cx).placeholder("Model default")),
+                fallback_model: cx
+                    .new(|cx| InputState::new(window, cx).placeholder("e.g. gpt-4.1")),
                 prompt: cx.new(|cx| {
                     TextareaState::new(window, cx)
                         .placeholder("How should the assistant behave?")

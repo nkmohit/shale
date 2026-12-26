@@ -164,6 +164,7 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
                     default_model: Some("gpt-4.1".into()),
                     default_params: ModelParams::default(),
                     enabled_mcp_servers: vec![],
+                    fallback: vec![],
                     hotkey_slot: None,
                 },
             })

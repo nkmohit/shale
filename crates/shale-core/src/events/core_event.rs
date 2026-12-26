@@ -186,6 +186,15 @@ pub enum CoreEvent {
         round: u32,
         max_rounds: u32,
     },
+    /// A stream failed before emitting output and switched to a configured fallback target.
+    StreamFallback {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        provider_id: ProviderKind,
+        model_id: String,
+        fallback_from_model: String,
+        pricing: Option<ReplyPricing>,
+    },
     /// Streaming finished (completed or cancelled) with final metrics.
     StreamFinished {
         conversation_id: ConversationId,

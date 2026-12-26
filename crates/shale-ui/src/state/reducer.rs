@@ -675,6 +675,32 @@ impl ShaleUiState {
                     effect.remeasure_row = Some(ix);
                 }
             }
+            CoreEvent::StreamFallback {
+                conversation_id,
+                message_id,
+                provider_id,
+                model_id,
+                fallback_from_model,
+                pricing,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                    && let Some(msg) = tree.get_mut(message_id)
+                {
+                    let before = estimate_message_tokens(msg);
+                    msg.provider_id = Some(provider_id);
+                    msg.model_id = Some(model_id);
+                    msg.fallback_from_model = Some(fallback_from_model);
+                    msg.pricing = pricing;
+                    let after = estimate_message_tokens(msg);
+                    if let Some(ix) = self.active_row_index(message_id) {
+                        self.active_path_cache
+                            .get_mut()
+                            .replace_history_tokens(before, after);
+                        effect.remeasure_row = Some(ix);
+                    }
+                }
+            }
             CoreEvent::StreamFinished {
                 conversation_id,
                 message_id,

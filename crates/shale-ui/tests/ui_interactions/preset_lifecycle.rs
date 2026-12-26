@@ -367,3 +367,93 @@ fn prompts_page_offers_to_restore_deleted_builtins(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn preset_editor_manages_ordered_fallbacks_and_saves_them(cx: &mut TestAppContext) {
+    let preset = french_preset();
+    let state = presets_page_state(&preset);
+    let providers: Vec<_> = state
+        .providers
+        .iter()
+        .filter(|c| c.has_endpoint())
+        .take(2)
+        .cloned()
+        .collect();
+    assert_eq!(providers.len(), 2, "demo state should have two providers");
+    let first_id = providers[0].id;
+    let second_id = providers[1].id;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-edit-preset-0", cx);
+        window.render_frame(cx);
+
+        let fallback_input = view.read(cx).new_preset_fallback_model_input().clone();
+        window.click(format!("settings-preset-fallback-provider-{first_id}"), cx);
+        fallback_input.update(cx, |s, cx| s.set_value("backup-first", window, cx));
+        window.click("settings-preset-add-fallback-btn", cx);
+        window.render_frame(cx);
+
+        window.click(format!("settings-preset-fallback-provider-{second_id}"), cx);
+        fallback_input.update(cx, |s, cx| s.set_value("backup-second", window, cx));
+        window.click("settings-preset-add-fallback-btn", cx);
+        window.render_frame(cx);
+
+        // Move the second entry up so order becomes [backup-second, backup-first].
+        window.click("settings-preset-fallback-up-1", cx);
+        window.render_frame(cx);
+        window.click("settings-save-preset-btn", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let expected = vec![
+        (second_id, "backup-second".to_owned()),
+        (first_id, "backup-first".to_owned()),
+    ];
+    assert!(
+        commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::SavePreset { preset: saved } if saved.fallback == expected
+        )),
+        "SavePreset should carry the ordered fallback list"
+    );
+}
+
+#[gpui_kit::test]
+fn message_row_renders_via_fallback_badge(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let conv = Conversation::new("Fallback chat");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let user = tree
+        .insert_new_message(Message::user(conv_id, None, "Hello"))
+        .unwrap();
+    let mut assistant = Message::assistant(
+        conv_id,
+        Some(user.id),
+        ProviderKind::OpenAi,
+        "gpt-4o-mini",
+        "Recovered cleanly.",
+        MessageStatus::Complete,
+    );
+    assistant.fallback_from_model = Some("claude-sonnet-4-20250514".into());
+    tree.insert_new_message(assistant).unwrap();
+    state.active_tree = Some(tree);
+    state.rebuild_active_path_cache();
+    state.mode = AppMode::Chat;
+
+    let (handle, _view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let badge = window.find("msg-fallback-badge-1");
+        let w: f32 = badge.bounds().size.width.into();
+        let h: f32 = badge.bounds().size.height.into();
+        assert!(
+            w > 0.0 && h > 0.0,
+            "assistant message answered via fallback must render a visible badge"
+        );
+    })
+    .unwrap();
+}

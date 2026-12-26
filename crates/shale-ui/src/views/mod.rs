@@ -409,6 +409,8 @@ pub struct ShaleRootView {
     pub(crate) preset_editor_reasoning_effort: Option<ReasoningEffort>,
     pub(crate) preset_editor_tools_enabled: bool,
     pub(crate) preset_editor_mcp_servers: Vec<String>,
+    pub(crate) preset_editor_fallback: Vec<(shale_core::ProviderId, String)>,
+    pub(crate) preset_editor_fallback_provider: Option<shale_core::ProviderId>,
     pub(crate) editing_prompt_id: Option<String>,
     pub(crate) prompt_editor_inputs: Option<PromptEditorInputs>,
     pub(crate) prompt_editor_category: PromptCategory,

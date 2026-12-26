@@ -808,6 +808,7 @@ fn command_palette_searches_full_model_conversation_and_preset_lists(cx: &mut Te
             default_model: None,
             default_params: ModelParams::default(),
             enabled_mcp_servers: Vec::new(),
+            fallback: Vec::new(),
             hotkey_slot: None,
         };
         if i == 10 {
