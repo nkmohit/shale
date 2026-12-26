@@ -446,7 +446,7 @@ impl ShaleUiState {
                         provider_id: matched_pid,
                         provider_kind: col.provider_kind,
                         model_id: col.model_id.clone(),
-                        params: col.params.clone(),
+                        params: ModelParams::default(),
                     }
                 })
                 .collect();

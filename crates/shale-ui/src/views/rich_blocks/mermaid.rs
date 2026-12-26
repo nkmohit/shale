@@ -140,8 +140,9 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
     };
     let mut stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
     if !graph.groups.is_empty() {
+        use std::fmt::Write as _;
         let plural = if graph.groups.len() == 1 { "" } else { "s" };
-        stats_label.push_str(&format!(" · {} group{plural}", graph.groups.len()));
+        let _ = write!(stats_label, " · {} group{plural}", graph.groups.len());
     }
     stats_label.push_str(label_suffix);
     let metrics = compute_mermaid_canvas_metrics(graph.width, graph.height, available_width);
@@ -559,13 +560,14 @@ fn render_mermaid_canvas(
 
     // Paint subgraph / composite-state containers underneath the edges, outermost first.
     for (g_idx, group) in graph.groups.iter().enumerate() {
+        let title: SharedString = group.title.as_str().into();
         stage = stage.child(
             div()
                 .id(SharedString::from(format!(
                     "mermaid-group-{id_suffix}-{g_idx}"
                 )))
                 .test_support()
-                .a11y_static_text(group.title.clone())
+                .a11y_static_text(title.clone())
                 .absolute()
                 .left(px(group.x * scale))
                 .top(px(group.y * scale))
@@ -586,7 +588,7 @@ fn render_mermaid_canvas(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.muted_foreground)
                         .truncate()
-                        .child(group.title.clone()),
+                        .child(title),
                 ),
         );
     }
@@ -660,6 +662,7 @@ fn render_mermaid_canvas(
                 .bg(p.primary)
                 .into_any_element(),
             shape => {
+                let label: SharedString = node.label.as_str().into();
                 let (radius, bg, border, is_participant, is_decision) = match shape {
                     NodeShape::Stadium | NodeShape::Circle | NodeShape::DoubleCircle => (
                         px(999.),
@@ -687,7 +690,7 @@ fn render_mermaid_canvas(
                         "mermaid-node-{id_suffix}-{n_idx}"
                     )))
                     .test_support()
-                    .a11y_static_text(node.label.clone())
+                    .a11y_static_text(label.clone())
                     .absolute()
                     .left(px(nx))
                     .top(px(ny))
@@ -717,7 +720,7 @@ fn render_mermaid_canvas(
                                 p.foreground
                             })
                             .truncate()
-                            .child(node.label.clone()),
+                            .child(label),
                     )
                     .into_any_element()
             }

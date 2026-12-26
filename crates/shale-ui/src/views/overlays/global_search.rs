@@ -60,14 +60,23 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let conv_id = hit.conversation_id;
+        self.jump_to_search_target(hit.conversation_id, hit.message_id, window, cx);
+    }
+
+    pub(crate) fn jump_to_search_target(
+        &mut self,
+        conv_id: shale_core::ConversationId,
+        msg_id: Option<shale_core::MessageId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.state.global_search_open = false;
         self.state.mode = AppMode::Chat;
-        self.state.highlighted_message_id = hit.message_id;
-        self.state.pending_scroll_message_id = hit.message_id;
+        self.state.highlighted_message_id = msg_id;
+        self.state.pending_scroll_message_id = msg_id;
         self.discard_dictation_when_leaving_chat(Some(conv_id));
         self.state.pending_create_request_id = None;
-        if let Some(msg_id) = hit.message_id {
+        if let Some(msg_id) = msg_id {
             // Rows exist only for the active branch, but search also returns messages on inactive
             // ones. When the conversation is not loaded yet, `ConversationLoaded` settles this.
             let loaded_tree = self
@@ -398,7 +407,8 @@ impl ShaleRootView {
         } else {
             for (idx, hit) in hits.iter().enumerate() {
                 let is_selected = idx == selected_hit;
-                let hit_clone = hit.clone();
+                let conv_id = hit.conversation_id;
+                let msg_id = hit.message_id;
                 let rel = relative_time_short(hit.created_at);
                 let has_code = search_hit_has_code(hit, self.state.active_tree.as_ref());
                 let is_title = hit.source == SearchHitSource::Title;
@@ -409,17 +419,29 @@ impl ShaleRootView {
                     Role::System => "System",
                     Role::Tool => "Tool",
                 };
-                let snippet_text: String = parse_highlighted_snippet(&hit.snippet, &search_query)
-                    .into_iter()
-                    .map(|(text, _)| text)
-                    .collect();
-                let hit_description = if is_title {
-                    format!("Title: {snippet_text}")
+                let segments = parse_highlighted_snippet(&hit.snippet, &search_query);
+                let text_len: usize = segments.iter().map(|(t, _)| t.len()).sum();
+                let mut hit_description = if is_title {
+                    let mut s = String::with_capacity(7 + text_len);
+                    s.push_str("Title: ");
+                    s
                 } else if let Some(src) = source_label {
-                    format!("{role_label}, {src}: {snippet_text}")
+                    let mut s =
+                        String::with_capacity(role_label.len() + 2 + src.len() + 2 + text_len);
+                    s.push_str(role_label);
+                    s.push_str(", ");
+                    s.push_str(src);
+                    s.push_str(": ");
+                    s
                 } else {
-                    format!("{role_label}: {snippet_text}")
+                    let mut s = String::with_capacity(role_label.len() + 2 + text_len);
+                    s.push_str(role_label);
+                    s.push_str(": ");
+                    s
                 };
+                for (text, _) in &segments {
+                    hit_description.push_str(text);
+                }
                 let (src_bg, src_fg, src_border) = if is_title {
                     (
                         p.primary.opacity(0.12),
@@ -429,6 +451,7 @@ impl ShaleRootView {
                 } else {
                     (p.elevated, p.foreground, p.border)
                 };
+                let title: SharedString = hit.conversation_title.as_str().into();
                 results = results.child(
                     v_flex()
                         .id(SharedString::from(format!("search-hit-{idx}")))
@@ -437,7 +460,7 @@ impl ShaleRootView {
                         .aria_selected(is_selected)
                         .when(is_selected, |this| this.aria_active_descendant())
                         .test_support()
-                        .aria_label(hit.conversation_title.clone())
+                        .aria_label(title.clone())
                         .relative()
                         .cursor_pointer()
                         .pl(px(12.))
@@ -454,7 +477,7 @@ impl ShaleRootView {
                         })
                         .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.jump_to_search_hit(&hit_clone, window, cx);
+                            this.jump_to_search_target(conv_id, msg_id, window, cx);
                         }))
                         .when(is_selected, |this| {
                             this.child(
@@ -485,7 +508,7 @@ impl ShaleRootView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.foreground)
                                                 .truncate()
-                                                .child(hit.conversation_title.clone()),
+                                                .child(title),
                                         )
                                         .when(!is_title, |this| {
                                             this.child(
@@ -555,12 +578,12 @@ impl ShaleRootView {
                                         .child(rel),
                                 ),
                         )
-                        .child(render_highlighted_snippet(&hit.snippet, &search_query, p)),
+                        .child(render_highlighted_snippet(segments, p)),
                 );
             }
         }
 
-        let hits_count_label = format!("{} hits · {elapsed_ms}ms", hits.len());
+        let hits_count_label: SharedString = format!("{} hits · {elapsed_ms}ms", hits.len()).into();
 
         div()
             .id("shale-global-search")
@@ -659,6 +682,7 @@ impl ShaleRootView {
                             .child(code_pill),
                     )
                     .children(incomplete_notice.map(|notice| {
+                        let notice: SharedString = notice.into();
                         div()
                             .id("search-incomplete-notice")
                             .test_support()
@@ -795,9 +819,7 @@ pub fn parse_highlighted_snippet(snippet: &str, query: &str) -> Vec<(String, boo
 }
 
 /// Renders a search hit snippet with styled Indigo-bordered highlight spans (never raw markers).
-fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> impl IntoElement {
-    let segments = parse_highlighted_snippet(snippet, query);
-
+fn render_highlighted_snippet(segments: Vec<(String, bool)>, p: ShalePalette) -> impl IntoElement {
     let mut row = h_flex()
         .flex_wrap()
         .items_center()

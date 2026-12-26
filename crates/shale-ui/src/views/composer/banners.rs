@@ -141,11 +141,13 @@ pub(in crate::views) fn confirm_banner(
 }
 
 /// Heading of the group in the `/` menu that `item` belongs to.
-pub(super) fn slash_group_header(item: &SlashMenuItem) -> String {
+pub(super) fn slash_group_header(item: &SlashMenuItem) -> std::borrow::Cow<'static, str> {
     match item {
-        SlashMenuItem::Prompt(_) => "PROMPTS".to_owned(),
-        SlashMenuItem::McpPrompt(item) => format!("MCP · {}", item.server_name.to_uppercase()),
-        SlashMenuItem::Action(_) => "COMMANDS".to_owned(),
+        SlashMenuItem::Prompt(_) => std::borrow::Cow::Borrowed("PROMPTS"),
+        SlashMenuItem::McpPrompt(item) => {
+            std::borrow::Cow::Owned(format!("MCP · {}", item.server_name.to_uppercase()))
+        }
+        SlashMenuItem::Action(_) => std::borrow::Cow::Borrowed("COMMANDS"),
     }
 }
 

@@ -8,7 +8,29 @@
 /// "Memory (1)" and "Memory (2)".
 #[must_use]
 pub(crate) fn distinct_names(items: &[(&str, &str)]) -> Vec<String> {
-    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if items.len() == 1 {
+        return vec![items[0].0.to_owned()];
+    }
+    let same = |a: &str, b: &str| {
+        if a.is_ascii() && b.is_ascii() {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a.to_lowercase() == b.to_lowercase()
+        }
+    };
+    let lower_names: Vec<std::borrow::Cow<'_, str>> = items
+        .iter()
+        .map(|(name, _)| {
+            if name.is_ascii() {
+                std::borrow::Cow::Borrowed(*name)
+            } else {
+                std::borrow::Cow::Owned(name.to_lowercase())
+            }
+        })
+        .collect();
     let parents: Vec<Vec<&str>> = items
         .iter()
         .map(|(name, path)| {
@@ -31,7 +53,7 @@ pub(crate) fn distinct_names(items: &[(&str, &str)]) -> Vec<String> {
         .enumerate()
         .map(|(idx, (name, _))| {
             let rivals: Vec<usize> = (0..items.len())
-                .filter(|&other| other != idx && same(items[other].0, name))
+                .filter(|&other| other != idx && same(&lower_names[other], &lower_names[idx]))
                 .collect();
             let max_depth = parents[idx].len();
             if rivals.is_empty() || max_depth == 0 {
@@ -39,9 +61,10 @@ pub(crate) fn distinct_names(items: &[(&str, &str)]) -> Vec<String> {
             }
             let depth = (1..=max_depth)
                 .find(|&depth| {
+                    let my_tail = tail(idx, depth);
                     rivals
                         .iter()
-                        .all(|&rival| !same(&tail(rival, depth), &tail(idx, depth)))
+                        .all(|&rival| !same(&tail(rival, depth), &my_tail))
                 })
                 .unwrap_or(max_depth);
             format!("{name} ({})", tail(idx, depth))
@@ -49,18 +72,27 @@ pub(crate) fn distinct_names(items: &[(&str, &str)]) -> Vec<String> {
         .collect();
 
     // Numbers skip names that are already in use, such as a server really called "Memory (2)".
-    let mut taken: Vec<String> = with_paths.iter().map(|name| name.to_lowercase()).collect();
+    let lower_with_paths: Vec<String> = with_paths.iter().map(|name| name.to_lowercase()).collect();
+    let mut taken: Vec<String> = lower_with_paths.clone();
     with_paths
-        .iter()
-        .map(|name| {
-            if with_paths.iter().filter(|other| same(other, name)).count() == 1 {
-                return name.clone();
+        .into_iter()
+        .enumerate()
+        .map(|(idx, name)| {
+            let my_lower = &lower_with_paths[idx];
+            if lower_with_paths
+                .iter()
+                .filter(|other| *other == my_lower)
+                .count()
+                == 1
+            {
+                return name;
             }
             let mut number = 1;
             loop {
                 let numbered = format!("{name} ({number})");
-                if !taken.contains(&numbered.to_lowercase()) {
-                    taken.push(numbered.to_lowercase());
+                let numbered_lower = numbered.to_lowercase();
+                if !taken.contains(&numbered_lower) {
+                    taken.push(numbered_lower);
                     return numbered;
                 }
                 number += 1;

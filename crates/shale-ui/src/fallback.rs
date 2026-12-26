@@ -406,12 +406,15 @@ impl ShaleUiState {
     pub(crate) fn unready_arena_targets(&self) -> Vec<ArenaTarget> {
         self.resolved_arena_targets()
             .into_iter()
-            .filter(|t| {
-                self.request_provider_id(t.provider_id, t.provider_kind, &t.model_id)
-                    .is_ok()
-                    && self.is_provider_unusable(t.provider_id, t.provider_kind)
-            })
+            .filter(|t| self.is_arena_target_unready(t))
             .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn is_arena_target_unready(&self, target: &ArenaTarget) -> bool {
+        self.request_provider_id(target.provider_id, target.provider_kind, &target.model_id)
+            .is_ok()
+            && self.is_provider_unusable(target.provider_id, target.provider_kind)
     }
 
     /// Returns the provider that a missing-key error names, for errors that carry only text.

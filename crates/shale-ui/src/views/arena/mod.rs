@@ -587,25 +587,38 @@ impl ShaleRootView {
                 };
                 // The strip is painted from separate plain strings, so it is exposed as one text.
                 // Metrics without a value are left out instead of being read as a dash.
-                let known_metrics: Vec<String> = [
-                    col.latency.map(|l| format!("First token {}ms", l.ttft_ms)),
-                    col.latency
-                        .map(|l| format!("{:.0} tok/s", l.tokens_per_sec)),
-                    col.usage
-                        .map(|u| format!("{} tokens", format_number(u.total_tokens()))),
-                    match col.cost_usd {
-                        Some(cost) => Some(format!("cost {}", format_usd(cost))),
-                        None => col.usage.map(|_| "cost unknown".to_owned()),
-                    },
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                let telemetry_text = if known_metrics.is_empty() {
-                    format!("Column {}: no telemetry", idx + 1)
-                } else {
-                    format!("Column {}: {}", idx + 1, known_metrics.join(", "))
-                };
+                let mut telemetry_text = String::new();
+                {
+                    use std::fmt::Write as _;
+                    let push_sep = |buf: &mut String| {
+                        if buf.is_empty() {
+                            let _ = write!(buf, "Column {}: ", idx + 1);
+                        } else {
+                            buf.push_str(", ");
+                        }
+                    };
+                    if let Some(l) = col.latency {
+                        push_sep(&mut telemetry_text);
+                        let _ = write!(telemetry_text, "First token {}ms", l.ttft_ms);
+                        push_sep(&mut telemetry_text);
+                        let _ = write!(telemetry_text, "{:.0} tok/s", l.tokens_per_sec);
+                    }
+                    if let Some(u) = col.usage {
+                        push_sep(&mut telemetry_text);
+                        let _ =
+                            write!(telemetry_text, "{} tokens", format_number(u.total_tokens()));
+                    }
+                    if let Some(cost) = col.cost_usd {
+                        push_sep(&mut telemetry_text);
+                        let _ = write!(telemetry_text, "cost {}", format_usd(cost));
+                    } else if col.usage.is_some() {
+                        push_sep(&mut telemetry_text);
+                        telemetry_text.push_str("cost unknown");
+                    }
+                    if telemetry_text.is_empty() {
+                        let _ = write!(telemetry_text, "Column {}: no telemetry", idx + 1);
+                    }
+                }
 
                 let model_chip_focus =
                     keyed_focus_handle(("focus-arena-col-model", idx), window, cx);
@@ -714,12 +727,12 @@ impl ShaleRootView {
                                 } else {
                                     format!("Copy {copy_target}")
                                 };
-                                let copy_tooltip = if !can_copy {
-                                    "No response text to copy".to_owned()
+                                let copy_tooltip: SharedString = if !can_copy {
+                                    SharedString::new_static("No response text to copy")
                                 } else if is_copied {
-                                    format!("Copied {copy_target}")
+                                    format!("Copied {copy_target}").into()
                                 } else {
-                                    format!("Copy response from {copy_target}")
+                                    format!("Copy response from {copy_target}").into()
                                 };
                                 h_flex()
                                     .gap(px(4.))
@@ -1424,11 +1437,10 @@ impl ShaleRootView {
             }
         } else if let Some(slots) = slots {
             for (idx, slot) in slots.iter().enumerate() {
-                let model_label = self.state.arena_model_short_name(
-                    slot.provider_id,
-                    slot.provider_kind,
-                    &slot.model_id,
-                );
+                let model_label: SharedString = self
+                    .state
+                    .arena_model_short_name(slot.provider_id, slot.provider_kind, &slot.model_id)
+                    .into();
                 let is_ready = self
                     .state
                     .is_provider_ready(slot.provider_id, slot.provider_kind);
@@ -1715,14 +1727,22 @@ impl ShaleRootView {
             .border_color(p.input_border)
             .overflow_hidden();
 
-        let unready_targets = self.state.unready_arena_targets();
-        let run_blocked = !unready_targets.is_empty();
+        let first_unready = next_targets
+            .iter()
+            .enumerate()
+            .find(|(_, target)| self.state.is_arena_target_unready(target));
+        let run_blocked = first_unready.is_some();
         // Slot models are locked while a session streams, so hold the guidance until it ends.
-        if let Some(first) = unready_targets.first()
+        if let Some((slot_idx, first)) = first_unready
             && !is_arena_streaming
         {
             let mut labels: Vec<String> = Vec::new();
-            for target in &unready_targets {
+            let mut offer_rescan = false;
+            for target in &next_targets {
+                if !self.state.is_arena_target_unready(target) {
+                    continue;
+                }
+                offer_rescan |= target.provider_kind.is_local();
                 let label = self
                     .state
                     .provider_label(target.provider_id, target.provider_kind);
@@ -1730,13 +1750,6 @@ impl ShaleRootView {
                     labels.push(label);
                 }
             }
-            let slot_idx = self
-                .state
-                .resolved_arena_targets()
-                .iter()
-                .position(|t| t == first)
-                .unwrap_or(0);
-            let offer_rescan = unready_targets.iter().any(|t| t.provider_kind.is_local());
             arena_composer_card = arena_composer_card.child(self.render_provider_setup_notice(
                 "arena",
                 if offer_rescan {
@@ -1826,8 +1839,9 @@ impl ShaleRootView {
 
         if self.state.pending_arena_over_budget_confirm {
             let retried_model = self.state.pending_arena_retry_column.and_then(|index| {
-                let targets = self.state.resolved_arena_targets();
-                targets.get(index).map(|target| target.model_id.clone())
+                next_targets
+                    .get(index)
+                    .map(|target| target.model_id.as_str())
             });
             arena_composer_card = arena_composer_card.child(self.render_over_budget_banner(
                 "arena",
@@ -1836,7 +1850,7 @@ impl ShaleRootView {
                 } else {
                     "Run anyway"
                 },
-                retried_model.as_deref(),
+                retried_model,
                 Self::confirm_over_budget_arena_send,
                 p,
                 cx,

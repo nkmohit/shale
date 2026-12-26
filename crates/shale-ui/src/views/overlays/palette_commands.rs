@@ -1,5 +1,6 @@
 //! Entries, actions and the fixed command table of the command palette.
 
+use gpui_kit::SharedString;
 use gpui_kit::component::IconName;
 use shale_core::{ShaleThemeTokens, Thumb};
 
@@ -21,8 +22,8 @@ use crate::state::SettingsTab;
 pub(crate) struct PaletteEntry {
     pub(crate) group: &'static str,
     pub(crate) icon: IconName,
-    pub(crate) label: String,
-    pub(crate) subtitle: Option<String>,
+    pub(crate) label: SharedString,
+    pub(crate) subtitle: Option<SharedString>,
     pub(crate) shortcut: Option<String>,
     /// Never preselected: Return runs this entry only after the user has moved to it.
     pub(crate) needs_explicit_choice: bool,

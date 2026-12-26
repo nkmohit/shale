@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use serde_json::Value;
 use shale_core::{ToolCallId, hidden_char_chip};
@@ -208,7 +209,7 @@ struct CacheEntry {
     id: ToolCallId,
     expanded: bool,
     fingerprint: u64,
-    preview: ApprovalArgsPreview,
+    preview: Arc<ApprovalArgsPreview>,
 }
 
 /// Small UI-thread cache of argument previews.
@@ -227,7 +228,7 @@ impl ApprovalPreviewCache {
         id: ToolCallId,
         expanded: bool,
         fingerprint: u64,
-    ) -> Option<&ApprovalArgsPreview> {
+    ) -> Option<&Arc<ApprovalArgsPreview>> {
         self.entries.iter().rev().find_map(|entry| {
             (entry.id == id && entry.expanded == expanded && entry.fingerprint == fingerprint)
                 .then_some(&entry.preview)
@@ -240,7 +241,7 @@ impl ApprovalPreviewCache {
         id: ToolCallId,
         expanded: bool,
         fingerprint: u64,
-        preview: ApprovalArgsPreview,
+        preview: Arc<ApprovalArgsPreview>,
     ) {
         self.entries
             .retain(|entry| !(entry.id == id && entry.expanded == expanded));
@@ -274,16 +275,16 @@ pub(crate) fn cached_preview(
     id: ToolCallId,
     arguments: &Value,
     expanded: bool,
-) -> ApprovalArgsPreview {
+) -> Arc<ApprovalArgsPreview> {
     let fingerprint = fingerprint_arguments(arguments);
     if let Ok(cache) = cache.try_borrow()
         && let Some(hit) = cache.get(id, expanded, fingerprint)
     {
-        return hit.clone();
+        return Arc::clone(hit);
     }
-    let preview = preview_tool_arguments(arguments, expanded);
+    let preview = Arc::new(preview_tool_arguments(arguments, expanded));
     if let Ok(mut cache) = cache.try_borrow_mut() {
-        cache.insert(id, expanded, fingerprint, preview.clone());
+        cache.insert(id, expanded, fingerprint, Arc::clone(&preview));
     }
     preview
 }
@@ -305,7 +306,19 @@ fn hash_value(value: &Value, hasher: &mut DefaultHasher) {
         }
         Value::Number(number) => {
             2u8.hash(hasher);
-            number.to_string().hash(hasher);
+            if let Some(u) = number.as_u64() {
+                0u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(i) = number.as_i64() {
+                1u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(f) = number.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            } else {
+                3u8.hash(hasher);
+                number.to_string().hash(hasher);
+            }
         }
         Value::String(text) => {
             3u8.hash(hasher);
@@ -1378,8 +1391,10 @@ mod tests {
         let cache = RefCell::new(ApprovalPreviewCache::default());
         let first = cached_preview(&cache, id, &args, false);
         let second = cached_preview(&cache, id, &args, false);
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first, second);
         let expanded = cached_preview(&cache, id, &args, true);
+        assert!(!Arc::ptr_eq(&first, &expanded));
         assert_eq!(expanded.visible_text, first.visible_text);
         let changed = cached_preview(&cache, id, &json!({"cmd": "pwd"}), false);
         assert_ne!(changed.visible_text, first.visible_text);
@@ -1391,5 +1406,21 @@ mod tests {
         let right = fingerprint_arguments(&json!({"cmd": "ls -la"}));
         assert_eq!(left, fingerprint_arguments(&json!({"cmd": "ls"})));
         assert_ne!(left, right);
+
+        let pos_zero = fingerprint_arguments(&json!(0));
+        let float_zero = fingerprint_arguments(&json!(0.0));
+        let neg_zero = fingerprint_arguments(&json!(-0.0));
+        assert_ne!(pos_zero, float_zero);
+        assert_ne!(pos_zero, neg_zero);
+        assert_ne!(float_zero, neg_zero);
+
+        assert_ne!(
+            fingerprint_arguments(&json!(-1)),
+            fingerprint_arguments(&json!(u64::MAX))
+        );
+        assert_ne!(
+            fingerprint_arguments(&json!(1.0)),
+            fingerprint_arguments(&json!(1.0f64.to_bits()))
+        );
     }
 }
