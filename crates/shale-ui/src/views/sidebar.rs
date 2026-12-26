@@ -1076,7 +1076,7 @@ fn render_sidebar_row(
                                         ))
                                         .tooltip(text_tooltip(l.t_with(
                                             "sidebar-delete-folder-index",
-                                            &[("name", folder_name.as_str().into())],
+                                            &[("name", folder_name.as_ref().into())],
                                         )))
                                         .track_focus(&delete_focus)
                                         .tab_index(0)
