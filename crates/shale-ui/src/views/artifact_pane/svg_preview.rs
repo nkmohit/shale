@@ -4,7 +4,8 @@
 //! image href resolver can read local files referenced by `<image href="...">`.
 //! Every SVG artifact therefore passes through [`sanitize_svg_for_preview`] first:
 //! it parses strictly with `roxmltree` (DTDs disabled, node/depth/use bounds
-//! enforced), strips scripts, event handlers, foreign namespaces, `<image>`/`<feImage>`,
+//! enforced), strips scripts, event handlers, foreign namespaces, `<image>`, `<filter>`
+//! and all `<fe*>` filter primitives, `filter` attributes and CSS filter rules,
 //! processing instructions, comments, external `href`/`xlink:href`, and unsafe CSS
 //! `url(...)`/`@import` rules, validates dimensions, and re-serializes canonical XML
 //! before handing bytes to `SvgRenderer` on a background thread.
@@ -15,7 +16,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use gpui_kit::{DevicePixels, RenderImage, SvgRenderer, SvgSize, size};
-use roxmltree::{Document, Node, NodeType, ParsingOptions};
+use roxmltree::{Document, Node, NodeId, NodeType, ParsingOptions};
 use shale_core::MessageId;
 
 /// Maximum raw SVG artifact size accepted for native preview (1 MiB).
@@ -30,14 +31,12 @@ const MAX_SVG_DEPTH: usize = 64;
 /// Maximum `<use>` elements allowed in a single SVG preview.
 const MAX_SVG_USE_ELEMENTS: usize = 64;
 
-/// Maximum expanded `<use>` weight allowed (defends against SVG billion-laughs).
-const MAX_SVG_USE_EXPANSION: usize = 512;
+/// Maximum expanded element count after resolving `<use>` subtrees
+/// (defends against SVG billion-laughs and subtree-amplification bombs).
+const MAX_SVG_EXPANDED_NODES: usize = 10_000;
 
 /// Maximum numeric `width`, `height`, or `viewBox` side length accepted.
 const MAX_SVG_DIMENSION: f32 = 16_384.0;
-
-/// Maximum Gaussian blur `stdDeviation` accepted in filter primitives.
-const MAX_SVG_STD_DEVIATION: f32 = 200.0;
 
 /// Maximum width of the rasterized preview texture in device pixels.
 const MAX_SVG_RASTER_WIDTH: f32 = 960.0;
@@ -136,20 +135,28 @@ impl SvgPreviewCache {
         Some(state)
     }
 
-    /// Inserts `state`, returning any evicted GPU image so the caller can drop it.
+    /// Inserts `state`, returning any overwritten or evicted GPU image so the caller can drop it.
     pub(crate) fn insert(
         &mut self,
         key: SvgPreviewKey,
         state: SvgPreviewState,
     ) -> Option<Arc<RenderImage>> {
-        self.entries.retain(|(k, _)| *k != key);
+        let replaced = self
+            .entries
+            .iter()
+            .position(|(k, _)| *k == key)
+            .and_then(|pos| self.entries.remove(pos))
+            .and_then(|(_, old_state)| match old_state {
+                SvgPreviewState::Ready(image) => Some(image),
+                _ => None,
+            });
         self.entries.push_back((key, state));
         if self.entries.len() <= MAX_CACHED_SVG_PREVIEWS {
-            return None;
+            return replaced;
         }
         match self.entries.pop_front() {
             Some((_, SvgPreviewState::Ready(image))) => Some(image),
-            _ => None,
+            _ => replaced,
         }
     }
 }
@@ -249,7 +256,32 @@ fn is_blocked_element(local_name: &str) -> bool {
             | "audio"
             | "video"
             | "image"
+            | "filter"
+            | "feblend"
+            | "fecolormatrix"
+            | "fecomponenttransfer"
+            | "fecomposite"
+            | "feconvolvematrix"
+            | "fediffuselighting"
+            | "fedisplacementmap"
+            | "fedistantlight"
+            | "fedropshadow"
+            | "feflood"
+            | "fefunca"
+            | "fefuncb"
+            | "fefuncg"
+            | "fefuncr"
+            | "fegaussianblur"
             | "feimage"
+            | "femerge"
+            | "femergenode"
+            | "femorphology"
+            | "feoffset"
+            | "fepointlight"
+            | "fespecularlighting"
+            | "fespotlight"
+            | "fetile"
+            | "feturbulence"
             | "animate"
             | "animatemotion"
             | "animatetransform"
@@ -275,6 +307,7 @@ fn is_blocked_attribute(local_name: &str) -> bool {
                 | "data"
                 | "codebase"
                 | "manifest"
+                | "filter"
         )
 }
 
@@ -340,7 +373,6 @@ fn validate_use_expansion<'a>(
 ) -> Result<(), SvgFallbackReason> {
     let mut use_count = 0usize;
     let mut stack = vec![root];
-    let mut targets = Vec::new();
     while let Some(node) = stack.pop() {
         if !node.is_element()
             || !is_allowed_svg_namespace(node.tag_name().namespace())
@@ -353,9 +385,6 @@ fn validate_use_expansion<'a>(
             if use_count > MAX_SVG_USE_ELEMENTS {
                 return Err(SvgFallbackReason::UnsafeStructure);
             }
-            if let Some(target_id) = extract_use_fragment(node) {
-                targets.push(target_id);
-            }
         }
         for child in node.children() {
             if child.is_element() {
@@ -364,68 +393,80 @@ fn validate_use_expansion<'a>(
         }
     }
 
-    let mut memo: HashMap<&'a str, usize> = HashMap::new();
-    let mut visiting: HashSet<&'a str> = HashSet::new();
-    let mut total_weight = 0usize;
-    for target_id in targets {
-        let weight = measure_referenced_weight(target_id, id_map, &mut memo, &mut visiting, 0)?;
-        total_weight = total_weight.saturating_add(weight);
-        if total_weight > MAX_SVG_USE_EXPANSION {
-            return Err(SvgFallbackReason::UnsafeStructure);
-        }
+    let mut memo: HashMap<NodeId, (usize, usize)> = HashMap::new();
+    let mut visiting: HashSet<NodeId> = HashSet::new();
+    let (expanded_nodes, _) = measure_node_weight(root, id_map, &mut memo, &mut visiting, 0)?;
+    if expanded_nodes > MAX_SVG_EXPANDED_NODES {
+        return Err(SvgFallbackReason::UnsafeStructure);
     }
     Ok(())
 }
 
-fn measure_referenced_weight<'a>(
-    id: &'a str,
+/// Computes `(expanded_element_count, max_subtree_height)` for `node` across
+/// both DOM children and `<use>` references in `O(nodes)` time via memoization.
+fn measure_node_weight<'a>(
+    node: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
-    memo: &mut HashMap<&'a str, usize>,
-    visiting: &mut HashSet<&'a str>,
+    memo: &mut HashMap<NodeId, (usize, usize)>,
+    visiting: &mut HashSet<NodeId>,
     depth: usize,
-) -> Result<usize, SvgFallbackReason> {
+) -> Result<(usize, usize), SvgFallbackReason> {
     if depth > MAX_SVG_DEPTH {
         return Err(SvgFallbackReason::UnsafeStructure);
     }
-    if let Some(&cached) = memo.get(id) {
-        return Ok(cached);
+    if !node.is_element()
+        || !is_allowed_svg_namespace(node.tag_name().namespace())
+        || is_blocked_element(node.tag_name().name())
+    {
+        return Ok((0, 0));
     }
-    let Some(&node) = id_map.get(id) else {
-        return Ok(0);
-    };
-    if !visiting.insert(id) {
+    let node_id = node.id();
+    if let Some(&(cached_weight, cached_height)) = memo.get(&node_id) {
+        if depth.saturating_add(cached_height) > MAX_SVG_DEPTH {
+            return Err(SvgFallbackReason::UnsafeStructure);
+        }
+        return Ok((cached_weight, cached_height));
+    }
+    if !visiting.insert(node_id) {
         return Err(SvgFallbackReason::UnsafeStructure);
     }
 
     let mut weight = 1usize;
-    let mut stack = vec![node];
-    while let Some(cur) = stack.pop() {
-        if !cur.is_element()
-            || !is_allowed_svg_namespace(cur.tag_name().namespace())
-            || is_blocked_element(cur.tag_name().name())
-        {
-            continue;
-        }
-        if cur.tag_name().name().eq_ignore_ascii_case("use")
-            && let Some(nested_id) = extract_use_fragment(cur)
-        {
-            let nested = measure_referenced_weight(nested_id, id_map, memo, visiting, depth + 1)?;
-            weight = weight.saturating_add(nested);
-            if weight > MAX_SVG_USE_EXPANSION {
-                visiting.remove(id);
-                return Err(SvgFallbackReason::UnsafeStructure);
-            }
-        }
-        for child in cur.children() {
-            if child.is_element() {
-                stack.push(child);
-            }
+    let mut max_height = 0usize;
+    if node.tag_name().name().eq_ignore_ascii_case("use")
+        && let Some(target_id) = extract_use_fragment(node)
+        && let Some(&target_node) = id_map.get(target_id)
+    {
+        let (nested_weight, nested_height) =
+            measure_node_weight(target_node, id_map, memo, visiting, depth + 1)?;
+        weight = weight.saturating_add(nested_weight);
+        max_height = max_height.max(nested_height.saturating_add(1));
+        if weight > MAX_SVG_EXPANDED_NODES {
+            visiting.remove(&node_id);
+            return Err(SvgFallbackReason::UnsafeStructure);
         }
     }
 
-    visiting.remove(id);
-    memo.insert(id, weight);
-    Ok(weight)
+    for child in node.children() {
+        if !child.is_element() {
+            continue;
+        }
+        let (child_weight, child_height) =
+            measure_node_weight(child, id_map, memo, visiting, depth + 1)?;
+        if child_weight == 0 {
+            continue;
+        }
+        weight = weight.saturating_add(child_weight);
+        max_height = max_height.max(child_height.saturating_add(1));
+        if weight > MAX_SVG_EXPANDED_NODES {
+            visiting.remove(&node_id);
+            return Err(SvgFallbackReason::UnsafeStructure);
+        }
+    }
+
+    visiting.remove(&node_id);
+    memo.insert(node_id, (weight, max_height));
+    Ok((weight, max_height))
 }
 
 fn validate_and_extract_svg_size(
@@ -502,16 +543,19 @@ fn parse_svg_length(raw: &str) -> Result<SvgLen, SvgFallbackReason> {
         return Ok(SvgLen::Percent);
     }
 
-    let unit_suffix = ["px", "pt", "pc", "cm", "mm", "in", "em", "rem", "ex", "ch"]
+    let (numeric, unit_suffix) = ["px", "pt", "pc", "cm", "mm", "in", "em", "rem", "ex", "ch"]
         .iter()
-        .find(|u| {
-            trimmed.len() > u.len() && trimmed[trimmed.len() - u.len()..].eq_ignore_ascii_case(u)
+        .copied()
+        .find_map(|u| {
+            let split = trimmed.len().checked_sub(u.len())?;
+            if split == 0 {
+                return None;
+            }
+            let tail = trimmed.get(split..)?;
+            tail.eq_ignore_ascii_case(u)
+                .then_some((trimmed.get(..split)?, Some(u)))
         })
-        .copied();
-    let numeric = match unit_suffix {
-        Some(unit) => &trimmed[..trimmed.len() - unit.len()],
-        None => trimmed,
-    };
+        .unwrap_or((trimmed, None));
     let value: f32 = numeric
         .trim()
         .parse()
@@ -534,22 +578,8 @@ fn parse_svg_length(raw: &str) -> Result<SvgLen, SvgFallbackReason> {
     Ok(SvgLen::Absolute(px_value))
 }
 
-fn is_safe_std_deviation(raw: &str) -> bool {
-    let parts: Vec<&str> = raw
-        .split(|c: char| c.is_ascii_whitespace() || c == ',')
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() || parts.len() > 2 {
-        return false;
-    }
-    parts.into_iter().all(|part| {
-        part.parse::<f32>()
-            .is_ok_and(|v| v.is_finite() && (0.0..=MAX_SVG_STD_DEVIATION).contains(&v))
-    })
-}
-
 /// Validates CSS text in `<style>` elements and presentation attributes, blocking
-/// escapes, external imports/fonts, schemes, and any non-fragment `url(...)`.
+/// escapes, external imports/fonts, schemes, filter rules, and any non-fragment `url(...)`.
 fn is_safe_css(raw: &str) -> bool {
     let Some(stripped) = strip_css_comments(raw) else {
         return false;
@@ -563,6 +593,8 @@ fn is_safe_css(raw: &str) -> bool {
         "@font-face",
         "expression(",
         "image-set(",
+        "blur(",
+        "drop-shadow(",
         "javascript:",
         "vbscript:",
         "data:",
@@ -575,6 +607,9 @@ fn is_safe_css(raw: &str) -> bool {
         if lower.contains(forbidden) {
             return false;
         }
+    }
+    if contains_css_filter_property(&lower) {
+        return false;
     }
 
     let mut search_from = 0usize;
@@ -600,6 +635,32 @@ fn is_safe_css(raw: &str) -> bool {
         search_from = start + close_rel + 1;
     }
     true
+}
+
+/// Detects CSS `filter:` property declarations (e.g. `filter: url(#f)` or
+/// `filter : blur(10px)`) without rejecting benign names like `.filter-card` or
+/// `color-interpolation-filters`.
+fn contains_css_filter_property(lower: &str) -> bool {
+    const NEEDLE: &str = "filter";
+    let mut search_from = 0usize;
+    while let Some(rel) = lower.get(search_from..).and_then(|s| s.find(NEEDLE)) {
+        let start = search_from + rel;
+        let after = start + NEEDLE.len();
+        let boundary_before = lower
+            .get(..start)
+            .and_then(|prefix| prefix.chars().next_back())
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_');
+        if boundary_before
+            && lower
+                .get(after..)
+                .and_then(|rest| rest.chars().find(|ch| !ch.is_whitespace()))
+                == Some(':')
+        {
+            return true;
+        }
+        search_from = after;
+    }
+    false
 }
 
 fn strip_css_comments(input: &str) -> Option<String> {
@@ -709,11 +770,6 @@ fn serialize_node<'a>(
                                 push_xml_attr(out, "href", val);
                                 emitted_href = true;
                             }
-                            continue;
-                        }
-                        if attr_name.eq_ignore_ascii_case("stdDeviation")
-                            && !is_safe_std_deviation(attr.value())
-                        {
                             continue;
                         }
                         if attribute_needs_css_check(attr_name, attr.value())
@@ -932,6 +988,29 @@ mod tests {
         let SvgPreviewState::Ready(image) = rasterize_svg_preview(svg, &renderer) else {
             panic!("expected rasterized image");
         };
+        let overwritten_key = SvgPreviewKey::new(MessageId::new(), 1, 999, svg);
+        assert!(
+            cache
+                .insert(overwritten_key, SvgPreviewState::Ready(Arc::clone(&image)))
+                .is_none()
+        );
+        assert!(
+            cache
+                .insert(overwritten_key, SvgPreviewState::Loading)
+                .is_some(),
+            "overwriting a Ready entry with Loading must return the old image"
+        );
+        assert!(
+            cache
+                .insert(overwritten_key, SvgPreviewState::Ready(Arc::clone(&image)))
+                .is_none()
+        );
+        assert!(
+            cache
+                .insert(overwritten_key, SvgPreviewState::Ready(Arc::clone(&image)))
+                .is_some(),
+            "overwriting a Ready entry with Ready must return the old image"
+        );
         let mut evicted_count = 0usize;
         for idx in 0..(MAX_CACHED_SVG_PREVIEWS + 2) {
             let key = SvgPreviewKey::new(MessageId::new(), 1, idx, svg);
@@ -942,6 +1021,135 @@ mod tests {
                 evicted_count += 1;
             }
         }
-        assert_eq!(evicted_count, 2);
+        assert_eq!(evicted_count, 3);
+    }
+
+    #[test]
+    fn rejects_non_ascii_width_and_height_without_panicking() {
+        for bad in [
+            r#"<svg width="1€" height="10"/>"#,
+            r#"<svg width="10" height="1€"/>"#,
+            r#"<svg width="€px" height="10"/>"#,
+            r#"<svg width="1é" height="10"/>"#,
+            r#"<svg width="px" height="10"/>"#,
+        ] {
+            assert_eq!(
+                sanitize_svg_for_preview(bad),
+                Err(SvgFallbackReason::OversizedDimensions),
+                "unexpected result for {bad}"
+            );
+        }
+
+        let valid = r#"<svg width="12.5px" height="24pt"><rect width="10" height="10"/></svg>"#;
+        let sanitized = sanitize_svg_for_preview(valid).expect("valid SVG dimensions");
+        assert_eq!(sanitized.intrinsic_size, Some((12.5, 32.0)));
+    }
+
+    #[test]
+    fn strips_filter_dos_and_overflow_payloads_safely() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let payloads = [
+            // feTurbulence unbounded numOctaves + stitchTiles i32 overflow
+            r##"<svg width="64" height="64" viewBox="0 0 64 64"><defs><filter id="f"><feTurbulence numOctaves="100000000" stitchTiles="stitch"/></filter></defs><rect width="64" height="64" filter="url(#f)"/></svg>"##,
+            // feMorphology O(W * H * rx * ry) DoS
+            r##"<svg width="64" height="64" viewBox="0 0 64 64"><defs><filter id="f"><feMorphology operator="dilate" radius="1000"/></filter></defs><rect width="64" height="64" filter="url(#f)"/></svg>"##,
+            // feConvolveMatrix O(W * H * orderX * orderY) DoS
+            r##"<svg width="64" height="64" viewBox="0 0 64 64"><defs><filter id="f"><feConvolveMatrix order="500 500" kernelMatrix="1"/></filter></defs><rect width="64" height="64" filter="url(#f)"/></svg>"##,
+            // CSS blur() / drop-shadow() / filter: rules + extreme scale paired with blur
+            r##"<svg width="64" height="64" viewBox="0 0 64 64">
+                <defs><filter id="f"><feGaussianBlur stdDeviation="200"/></filter></defs>
+                <style>.filter-card { fill: #22c55e; }</style>
+                <style>rect { filter/*c*/: drop-shadow(0 0 1e20 red); }</style>
+                <rect width="10" height="10" filter="blur(1e20)"/>
+                <rect width="10" height="10" filter="drop-shadow(0 0 1e20 red)"/>
+                <rect width="10" height="10" style="filter: blur(1e20)"/>
+                <rect width="10" height="10" style="fill: #123456"/>
+                <rect class="filter-card" width="1e-18" height="1e-18" filter="url(#f)" transform="scale(1e20)"/>
+            </svg>"##,
+        ];
+
+        for payload in payloads {
+            let sanitized = sanitize_svg_for_preview(payload).expect("sanitized");
+            let lower = sanitized.xml.to_ascii_lowercase();
+            for forbidden in [
+                "<filter",
+                "feturbulence",
+                "femorphology",
+                "feconvolvematrix",
+                "fegaussianblur",
+                "filter=",
+                "blur(",
+                "drop-shadow(",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "sanitized XML leaked {forbidden:?}: {}",
+                    sanitized.xml
+                );
+            }
+            assert!(matches!(
+                rasterize_svg_preview(payload, &renderer),
+                SvgPreviewState::Ready(_)
+            ));
+        }
+
+        let styled = sanitize_svg_for_preview(payloads[3]).expect("sanitized");
+        assert!(styled.xml.contains(".filter-card { fill: #22c55e; }"));
+        assert!(styled.xml.contains("style=\"fill: #123456\""));
+    }
+
+    #[test]
+    fn rejects_use_subtree_flat_and_dag_amplification_bombs() {
+        // Flat bomb: 9,900 rects inside #big referenced 64 times -> 633,600 nodes.
+        let mut flat = String::from(r#"<svg viewBox="0 0 10 10"><defs><g id="big">"#);
+        for _ in 0..9_900 {
+            flat.push_str("<rect/>");
+        }
+        flat.push_str("</g></defs>");
+        for _ in 0..64 {
+            flat.push_str(r##"<use href="#big"/>"##);
+        }
+        flat.push_str("</svg>");
+        assert_eq!(
+            sanitize_svg_for_preview(&flat),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // Doubling DAG bomb: 5,000 rects in #L0 doubled 8 times -> 1,280,000 nodes.
+        let mut dag = String::from(r#"<svg viewBox="0 0 10 10"><defs><g id="L0">"#);
+        for _ in 0..5_000 {
+            dag.push_str("<rect/>");
+        }
+        dag.push_str("</g>");
+        for level in 1..=8 {
+            let prev = level - 1;
+            dag.push_str(&format!(
+                r##"<g id="L{level}"><use href="#L{prev}"/><use href="#L{prev}"/></g>"##
+            ));
+        }
+        dag.push_str(r##"</defs><use href="#L8"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&dag),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // Valid bounded reuse remains allowed.
+        let valid = r##"<svg viewBox="0 0 20 20"><defs><g id="dot"><circle r="2"/></g></defs><use href="#dot"/><use href="#dot"/><use href="#dot"/><use href="#dot"/></svg>"##;
+        assert!(sanitize_svg_for_preview(valid).is_ok());
+
+        // Combined DOM + <use> depth beyond MAX_SVG_DEPTH is rejected.
+        let mut deep_chain = String::from(r#"<svg viewBox="0 0 10 10"><defs><g id="deep">"#);
+        deep_chain.push_str(&"<g>".repeat(39));
+        deep_chain.push_str("<rect/>");
+        deep_chain.push_str(&"</g>".repeat(39));
+        deep_chain.push_str("</g></defs>");
+        deep_chain.push_str(&"<g>".repeat(30));
+        deep_chain.push_str(r##"<use href="#deep"/>"##);
+        deep_chain.push_str(&"</g>".repeat(30));
+        deep_chain.push_str("</svg>");
+        assert_eq!(
+            sanitize_svg_for_preview(&deep_chain),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
     }
 }
