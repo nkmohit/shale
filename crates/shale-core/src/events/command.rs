@@ -625,6 +625,19 @@ pub enum AppCommand {
     /// Stops the queued or running index of a knowledge folder, keeping the
     /// files it already indexed.
     CancelKnowledgeIndex { folder_id: String },
+    /// Opens a cited local knowledge file in the default application or a
+    /// configured GUI editor at `line`, after validating root containment.
+    OpenKnowledgeSource {
+        folder_id: String,
+        relative_path: String,
+        line: usize,
+    },
+    /// Reveals a cited local knowledge file in the system file manager, after
+    /// validating root containment.
+    RevealKnowledgeSource {
+        folder_id: String,
+        relative_path: String,
+    },
     /// Sends one test request to a semantic embeddings endpoint and reports the
     /// vector dimensions or the error via [`CoreEvent::Notification`].
     TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },

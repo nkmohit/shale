@@ -426,6 +426,15 @@ fn is_path_below_folder(path: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | "..") && without_drive(part) == part)
 }
 
+/// Whether `path` is a safe forward-slash relative path inside a knowledge folder.
+///
+/// Rejects empty paths, absolute or home-relative paths, backslashes, drive prefixes,
+/// `.`/`..` segments, empty segments, and control/direction-override characters.
+#[must_use]
+pub fn is_safe_knowledge_relative_path(path: &str) -> bool {
+    !path.chars().any(is_control_or_direction) && is_path_below_folder(path)
+}
+
 fn last_path_part(path: &str) -> String {
     path.split(['/', '\\'])
         .map(without_drive)

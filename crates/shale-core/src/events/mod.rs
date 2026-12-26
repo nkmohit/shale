@@ -26,6 +26,7 @@ pub use knowledge::{
     ConversationKnowledgeOverride, KnowledgeCitation, KnowledgeFileStatus, KnowledgeFolderProposal,
     KnowledgeFolderSummary, KnowledgeIndexReport, KnowledgeIndexRun, KnowledgeIndexState,
     KnowledgePreviewHit, KnowledgeSkipReason, KnowledgeSkippedFile,
+    is_safe_knowledge_relative_path,
 };
 pub use preferences::{
     AppPreferences, AutoTitleMode, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MAX_TOOL_ROUNDS,

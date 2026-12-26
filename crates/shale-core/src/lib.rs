@@ -116,7 +116,7 @@ pub use events::{
     MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_MAX_TOOL_ROUNDS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
     Notice, NoticeScope, NotificationDuration, NotificationLevel, PreferenceChange,
     SearchIndexStatus, SendMode, StoredData, SyncStatus, TokenMeasurement, ToolRefusal,
-    UpdateCheckStatus,
+    UpdateCheckStatus, is_safe_knowledge_relative_path,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use folder_setup::{

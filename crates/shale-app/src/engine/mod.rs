@@ -25,6 +25,7 @@ mod image_metadata;
 mod images;
 mod import_export;
 mod knowledge;
+mod knowledge_open;
 mod library;
 mod local_models;
 mod local_runtime;
@@ -66,6 +67,7 @@ mod panic_tests;
 #[cfg(test)]
 mod tests;
 
+pub use self::knowledge_open::{KnowledgeSourceAction, KnowledgeSourceOpener};
 pub use self::mcp::BrowserOpener;
 pub use chat_restore::ChatRestoreMark;
 pub use diagnostics::EngineRegistrySnapshot;
@@ -319,6 +321,9 @@ pub struct EngineConfig {
     /// Opens OAuth authorization pages for MCP sign-in. Tests replace the
     /// system browser with a local client.
     pub browser_opener: BrowserOpener,
+    /// Opens or reveals cited local knowledge files. Tests replace the editor
+    /// and OS launcher with a recorder.
+    pub knowledge_source_opener: KnowledgeSourceOpener,
     /// Proof that this process owns the database file. When `None`, the engine
     /// tries to take the lock itself. Crash recovery is skipped without it.
     pub instance_lock: Option<Arc<InstanceLock>>,
@@ -360,6 +365,7 @@ impl Default for EngineConfig {
             chat_restore_mark: None,
             tool_output_budget: None,
             browser_opener: BrowserOpener::default(),
+            knowledge_source_opener: KnowledgeSourceOpener::default(),
             instance_lock: None,
             sync_interval: DEFAULT_SYNC_INTERVAL,
             web_search_endpoint_override: None,
