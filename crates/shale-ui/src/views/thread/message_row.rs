@@ -57,6 +57,8 @@ pub(super) struct ToolCardData {
     /// Service that a web search sends the query to.
     pub(super) destination: Option<String>,
     pub(super) approval: ToolApprovalState,
+    /// `true` while the owning assistant message is still pending or streaming.
+    pub(super) message_in_progress: bool,
     /// Why Shale asks although the tool is always allowed.
     pub(super) suspended_grant: Option<String>,
     pub(super) args_preview: approval_args::ApprovalArgsPreview,
@@ -1432,6 +1434,7 @@ pub(super) fn render_message_row(
         let tool_cards_data = if msg.tool_calls.is_empty() {
             Vec::new()
         } else {
+            let message_in_progress = msg.status.is_in_progress();
             msg.tool_calls
                 .iter()
                 .map(|tc| {
@@ -1445,6 +1448,7 @@ pub(super) fn render_message_row(
                         tool_name: tc.tool_name.clone(),
                         destination: tc.destination.clone(),
                         approval: tc.approval.clone(),
+                        message_in_progress,
                         suspended_grant: suspended_grant_note(tc),
                         args_preview: approval_args::cached_preview(
                             &root.approval_preview_cache,

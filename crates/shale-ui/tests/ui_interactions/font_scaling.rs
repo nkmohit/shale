@@ -5,20 +5,7 @@ use gpui_kit::test::TestQueryExt as _;
 use super::helpers::*;
 use super::*;
 
-/// Elements whose fixed-size text must follow the zoom, in the state each surface needs.
-const CHAT_ELEMENTS: &[&str] = &[
-    "mode-chat",
-    "titlebar-conv-title",
-    "mcp-tool-name",
-    "mcp-json-args",
-    "msg-telemetry-0",
-    "msg-timestamp-0",
-    "composer-token-estimate",
-    "composer-model-picker",
-    "composer-context-gauge",
-];
-
-/// Builds a one-message chat with telemetry, a provider tag, and a tool call awaiting approval.
+/// Builds a one-message chat with telemetry and a provider tag.
 fn chat_with_metadata_state() -> shale_ui::ShaleUiState {
     let mut state = shale_ui::ShaleUiState::default();
     let conv = Conversation::new("A long conversation title that has to share the title bar");
@@ -42,16 +29,35 @@ fn chat_with_metadata_state() -> shale_ui::ShaleUiState {
         output_tokens: 4_000,
         ..TokenUsage::default()
     });
-    msg.tool_calls = vec![ToolCallRecord::pending(
-        "filesystem",
-        "read_file",
-        json!({"path": "Cargo.toml", "max_lines": 120}),
-    )];
     tree.insert_message(msg).expect("insert message");
     state.active_tree = Some(tree);
     state.show_timestamps = true;
     state.inspector_collapsed = true;
     state
+}
+
+/// Appends a streaming assistant message carrying a live pending tool call so
+/// tests can inspect both completed-message telemetry and an active approval card.
+fn add_streaming_pending_tool_call(
+    state: &mut shale_ui::ShaleUiState,
+    server_id: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) {
+    let tree = state.active_tree.as_mut().expect("chat");
+    let conv_id = tree.conversation().id;
+    let parent_id = tree.conversation().active_leaf;
+    let mut pending = Message::assistant(
+        conv_id,
+        parent_id,
+        ProviderKind::Anthropic,
+        "claude-sonnet-5-5",
+        "Waiting for approval.",
+        MessageStatus::Streaming,
+    );
+    pending.tool_calls = vec![ToolCallRecord::pending(server_id, tool_name, arguments)];
+    tree.insert_message(pending).expect("insert pending");
+    state.invalidate_active_path_cache();
 }
 
 fn heights(window: &gpui_kit::Window, ids: &[&'static str]) -> Vec<f32> {
@@ -83,6 +89,16 @@ fn assert_no_overlap(window: &gpui_kit::Window, first: &'static str, second: &'s
 fn zoom_scales_titlebar_chat_metadata_tool_arguments_and_composer_at_minimum_size(
     cx: &mut TestAppContext,
 ) {
+    let completed_elements = &[
+        "mode-chat",
+        "titlebar-conv-title",
+        "msg-telemetry-0",
+        "msg-timestamp-0",
+        "composer-token-estimate",
+        "composer-model-picker",
+        "composer-context-gauge",
+    ];
+    let pending_elements = &["mcp-tool-name", "mcp-json-args"];
     let (handle, view, _captured) =
         mount_window_with_size(cx, chat_with_metadata_state(), size(px(900.), px(600.)));
     cx.update_window(handle.into(), |_, window, cx| {
@@ -94,14 +110,18 @@ fn zoom_scales_titlebar_chat_metadata_tool_arguments_and_composer_at_minimum_siz
             cx.notify();
         });
         window.render_frame(cx);
-        let base = heights(window, CHAT_ELEMENTS);
+        let base_completed = heights(window, completed_elements);
 
         view.update(cx, |v, cx| v.set_ui_font_scale(1.40, cx));
         window.render_frame(cx);
         window.render_frame(cx);
-        let zoomed = heights(window, CHAT_ELEMENTS);
+        let zoomed_completed = heights(window, completed_elements);
 
-        for ((id, before), after) in CHAT_ELEMENTS.iter().zip(&base).zip(&zoomed) {
+        for ((id, before), after) in completed_elements
+            .iter()
+            .zip(&base_completed)
+            .zip(&zoomed_completed)
+        {
             // The mode segment stops at 26px because the title bar height is fixed.
             let expected = if *id == "mode-chat" { 1.15 } else { 1.30 };
             assert!(
@@ -113,7 +133,7 @@ fn zoom_scales_titlebar_chat_metadata_tool_arguments_and_composer_at_minimum_siz
         let title_bar_bottom = px(34.);
         assert!(window.find("mode-switcher").bounds().bottom() <= title_bar_bottom);
         assert_no_overlap(window, "titlebar-conv-title", "mode-switcher");
-        for id in ["msg-telemetry-0", "msg-timestamp-0", "mcp-json-args"] {
+        for id in ["msg-telemetry-0", "msg-timestamp-0"] {
             let bounds = window.find(id).bounds();
             assert!(
                 bounds.left() >= px(240.) && bounds.right() <= px(900.),
@@ -133,10 +153,51 @@ fn zoom_scales_titlebar_chat_metadata_tool_arguments_and_composer_at_minimum_siz
         assert_no_overlap(window, "composer-mcp-toggle", "composer-context-gauge");
         assert_no_overlap(window, "composer-token-estimate", "composer-send-btn");
 
+        let scroller = view.read(cx).scroller().clone();
+        view.update(cx, |v, cx| {
+            v.set_ui_font_scale(1.0, cx);
+            add_streaming_pending_tool_call(
+                v.state_mut(),
+                "filesystem",
+                "read_file",
+                json!({"path": "Cargo.toml", "max_lines": 120}),
+            );
+            cx.notify();
+        });
+        scroller.update(cx, |s, cx| {
+            s.reset(2, cx);
+            s.scroll_to_end(cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let base_pending = heights(window, pending_elements);
+
+        view.update(cx, |v, cx| v.set_ui_font_scale(1.40, cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let zoomed_pending = heights(window, pending_elements);
+        for ((id, before), after) in pending_elements
+            .iter()
+            .zip(&base_pending)
+            .zip(&zoomed_pending)
+        {
+            assert!(
+                after / before >= 1.30,
+                "{id} must follow the 140% zoom (before {before:.1}px, after {after:.1}px)"
+            );
+        }
+        let bounds = window.find("mcp-json-args").bounds();
+        assert!(
+            bounds.left() >= px(240.) && bounds.right() <= px(900.),
+            "mcp-json-args {bounds:?} leaves the chat column"
+        );
+        assert_inside(window, "composer-stop-btn", "shale-composer-card");
+        assert_no_overlap(window, "composer-token-estimate", "composer-stop-btn");
+
         view.update(cx, |v, cx| v.set_ui_font_scale(1.0, cx));
         window.render_frame(cx);
         window.render_frame(cx);
-        assert_eq!(heights(window, CHAT_ELEMENTS), base);
+        assert_eq!(heights(window, pending_elements), base_pending);
     })
     .unwrap();
 }
@@ -256,11 +317,23 @@ fn zoom_keeps_chat_text_and_buttons_inside_a_column_narrowed_by_a_side_pane(
     let msg = tree.get_mut(msg_id).expect("message");
     msg.reasoning = Some("Check the manifest first.".into());
     msg.content = "Waiting for approval.\n\n```rust\nfn main() {}\n```".into();
-    msg.tool_calls.push(ToolCallRecord::pending(
-        "a-server-with-a-rather-long-name",
-        "read_multiple_files_and_return_their_metadata",
-        json!({"path": "Cargo.toml"}),
-    ));
+    add_streaming_pending_tool_call(
+        &mut state,
+        "filesystem",
+        "read_file",
+        json!({"path": "Cargo.toml", "max_lines": 120}),
+    );
+    let tree = state.active_tree.as_mut().expect("chat");
+    let pending_id = tree.conversation().active_leaf.expect("pending message");
+    tree.get_mut(pending_id)
+        .expect("pending message")
+        .tool_calls
+        .push(ToolCallRecord::pending(
+            "a-server-with-a-rather-long-name",
+            "read_multiple_files_and_return_their_metadata",
+            json!({"path": "Cargo.toml"}),
+        ));
+    state.invalidate_active_path_cache();
 
     let (handle, view, _captured) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
     cx.update_window(handle.into(), |_, window, cx| {
@@ -277,10 +350,12 @@ fn zoom_keeps_chat_text_and_buttons_inside_a_column_narrowed_by_a_side_pane(
             cx.notify();
         });
 
+        let scroller = view.read(cx).scroller().clone();
         // Collected over all sizes, so that one run shows every problem.
         let mut problems: Vec<String> = Vec::new();
         for scale in [1.0, 1.2, 1.4] {
             view.update(cx, |v, cx| v.set_ui_font_scale(scale, cx));
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
             window.render_frame(cx);
             window.render_frame(cx);
             let full_tool_name = window.find("mcp-tool-name").bounds().size.width;
@@ -305,6 +380,9 @@ fn zoom_keeps_chat_text_and_buttons_inside_a_column_narrowed_by_a_side_pane(
                 }
 
                 // Every surface that was cut off before must be part of the check.
+                scroller.update(cx, |s, cx| s.scroll_to_item(0, cx));
+                window.render_frame(cx);
+                window.render_frame(cx);
                 for id in [
                     "context-budget-popover",
                     "context-budget-value-Chat history",
@@ -314,11 +392,22 @@ fn zoom_keeps_chat_text_and_buttons_inside_a_column_narrowed_by_a_side_pane(
                     "in-chat-find-close",
                     "msg-telemetry-0-3",
                     "msg-timestamp-0",
-                    "mcp-approve-btn",
                 ] {
                     if window.try_find(id).is_none() {
                         problems.push(format!("{label}: {id} is not shown"));
                     }
+                }
+                problems.extend(
+                    elements_cut_off_in_chat_column(window)
+                        .into_iter()
+                        .map(|problem| format!("{label} (row 0): {problem}")),
+                );
+
+                scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+                window.render_frame(cx);
+                window.render_frame(cx);
+                if window.try_find("mcp-approve-btn").is_none() {
+                    problems.push(format!("{label}: mcp-approve-btn is not shown"));
                 }
                 for id in ["mode-switcher", "toggle-inspector", "titlebar-settings"] {
                     let button = window.find(id);

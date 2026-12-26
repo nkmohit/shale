@@ -6170,3 +6170,106 @@ async fn approve_with_always_allow_rolls_back_in_memory_grant_if_tool_changes_be
     assert!(app.stored_grants().is_empty());
     app.state.mcp.shutdown().await;
 }
+
+#[tokio::test]
+async fn rejected_approve_and_deny_reconcile_tool_call_state_611() {
+    let mut app = UnreliableStorage::new().await;
+    let conv = shale_core::Conversation::new("Stale approval 611");
+    app.state.store.create_conversation(&conv).unwrap();
+
+    // Persisted call absent from the in-memory gate (UnknownToolCall): both approve
+    // (without and with always_allow) and deny must emit ToolCallUpdated with the
+    // stored record so the UI reverts its optimistic flip.
+    let mut msg = shale_core::Message::assistant(
+        conv.id,
+        None,
+        shale_core::ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "",
+        shale_core::MessageStatus::Cancelled,
+    );
+    let stored_tc =
+        shale_core::ToolCallRecord::pending("notes", "write_note", serde_json::json!({"a": 1}));
+    let stored_tc_id = stored_tc.id;
+    msg.tool_calls = vec![stored_tc.clone()];
+    app.state.store.insert_message(&msg).unwrap();
+
+    for mode in ["approve", "approve_always", "deny"] {
+        match mode {
+            "approve" => {
+                dispatch_approve_tool_call(&app.state, conv.id, msg.id, stored_tc_id, false, None)
+            }
+            "approve_always" => {
+                dispatch_approve_tool_call(&app.state, conv.id, msg.id, stored_tc_id, true, None)
+            }
+            _ => dispatch_deny_tool_call(
+                &app.state,
+                conv.id,
+                msg.id,
+                stored_tc_id,
+                "Denied by user".into(),
+            ),
+        }
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_warning = false;
+        let mut saw_reconcile = false;
+        while tokio::time::Instant::now() < deadline && !(saw_warning && saw_reconcile) {
+            while let Ok(ev) = app.event_rx.try_recv() {
+                match ev {
+                    CoreEvent::Notification {
+                        level: shale_core::NotificationLevel::Warning,
+                        ..
+                    } => saw_warning = true,
+                    CoreEvent::ToolCallUpdated {
+                        conversation_id,
+                        message_id,
+                        tool_call,
+                    } if conversation_id == conv.id
+                        && message_id == msg.id
+                        && tool_call.id == stored_tc_id
+                        && tool_call.approval == shale_core::ToolApprovalState::Pending =>
+                    {
+                        saw_reconcile = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !(saw_warning && saw_reconcile) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        assert!(saw_warning, "{mode}: expected warning toast");
+        assert!(
+            saw_reconcile,
+            "{mode}: expected ToolCallUpdated reconciling stored record"
+        );
+    }
+
+    // Already-denied call still in the gate: approving it must reconcile back to Denied.
+    let decided_record =
+        shale_core::ToolCallRecord::pending("notes", "write_note", serde_json::json!({}));
+    let decided_id = app
+        .state
+        .mcp
+        .request_approval_for_conversation(conv.id, decided_record)
+        .expect("register call");
+    app.state
+        .mcp
+        .deny(decided_id, "Denied elsewhere")
+        .expect("deny call");
+    while app.event_rx.try_recv().is_ok() {}
+
+    dispatch_approve_tool_call(&app.state, conv.id, msg.id, decided_id, false, None);
+    let events: Vec<_> = std::iter::from_fn(|| app.event_rx.try_recv().ok()).collect();
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        CoreEvent::ToolCallUpdated { tool_call, .. }
+            if tool_call.id == decided_id
+                && matches!(
+                    &tool_call.approval,
+                    shale_core::ToolApprovalState::Denied { reason } if reason == "Denied elsewhere"
+                )
+    )));
+    app.state.mcp.shutdown().await;
+}

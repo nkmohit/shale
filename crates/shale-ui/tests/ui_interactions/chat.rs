@@ -3037,7 +3037,7 @@ fn conversation_switch_clears_view_preview_caches_and_resets_scroller(cx: &mut T
         ProviderKind::Anthropic,
         "claude-sonnet-4-20250514",
         "Running tool calls",
-        MessageStatus::Complete,
+        MessageStatus::Streaming,
     );
     a_a.tool_calls = vec![tc_done, tc_pending];
     tree_a.insert_message(a_a).unwrap();

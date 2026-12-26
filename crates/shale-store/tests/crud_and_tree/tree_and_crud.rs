@@ -348,6 +348,12 @@ fn conversation_listing_pinning_folders_and_message_updates() {
     assert_eq!(reloaded.reasoning.as_deref(), Some("step 1"));
     assert_eq!(reloaded.status, MessageStatus::Cancelled);
     assert_eq!(reloaded.tool_calls.len(), 1);
+    assert_eq!(
+        reloaded.tool_calls[0].approval,
+        ToolApprovalState::Denied {
+            reason: "interrupted".into(),
+        }
+    );
     assert_eq!(store.count_messages().unwrap(), 1);
 
     // Update status to Complete.
@@ -416,6 +422,221 @@ fn recover_interrupted_messages_up_to_respects_seq_cutoff() {
     assert_eq!(
         store.get_message(live_streaming.id).unwrap().status,
         MessageStatus::Streaming
+    );
+}
+
+#[test]
+fn recover_interrupted_messages_rewrites_unfinished_tool_calls_611() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("recovery_611.db");
+    let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+    let conv = Conversation::new("Crash recovery 611");
+    store.create_conversation(&conv).unwrap();
+
+    // Streaming message with mixed tool-call states:
+    // Pending, Approved (no output), Approved (with output), Denied, Cancelled.
+    let mut streaming_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "partial",
+        MessageStatus::Streaming,
+    );
+    let tc_pending = ToolCallRecord::pending("fs", "write", serde_json::json!({"p": "a"}));
+    let mut tc_running = ToolCallRecord::pending("fs", "read", serde_json::json!({"p": "b"}));
+    tc_running.approval = ToolApprovalState::Approved;
+    let mut tc_finished = ToolCallRecord::pending("fs", "stat", serde_json::json!({"p": "c"}));
+    tc_finished.approval = ToolApprovalState::Approved;
+    tc_finished.output = Some(ToolCallOutput {
+        content: "ok".into(),
+        is_error: false,
+        structured_content: None,
+        parts: Vec::new(),
+    });
+    let mut tc_denied = ToolCallRecord::pending("fs", "rm", serde_json::json!({"p": "d"}));
+    tc_denied.approval = ToolApprovalState::Denied {
+        reason: "Denied by user".into(),
+    };
+    let mut tc_cancelled = ToolCallRecord::pending("fs", "mv", serde_json::json!({"p": "e"}));
+    tc_cancelled.approval = ToolApprovalState::Cancelled {
+        reason: "user cancelled".into(),
+    };
+    streaming_msg.tool_calls = vec![
+        tc_pending,
+        tc_running,
+        tc_finished.clone(),
+        tc_denied.clone(),
+        tc_cancelled.clone(),
+    ];
+    store.insert_message(&streaming_msg).unwrap();
+
+    // Pending message with a Pending tool call.
+    let mut pending_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "",
+        MessageStatus::Pending,
+    );
+    let tc_on_pending = ToolCallRecord::pending("shell", "ls", serde_json::json!({}));
+    pending_msg.tool_calls = vec![tc_on_pending];
+    store.insert_message(&pending_msg).unwrap();
+
+    // Non-in-progress messages (Complete, Error, Cancelled) must not be modified by recovery.
+    let mut complete_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "done",
+        MessageStatus::Complete,
+    );
+    complete_msg.tool_calls = vec![ToolCallRecord::pending("fs", "noop", serde_json::json!({}))];
+    store.insert_message(&complete_msg).unwrap();
+
+    let mut error_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "failed",
+        MessageStatus::Error("boom".into()),
+    );
+    error_msg.tool_calls = vec![ToolCallRecord::pending(
+        "fs",
+        "err_op",
+        serde_json::json!({}),
+    )];
+    store.insert_message(&error_msg).unwrap();
+
+    let mut cancelled_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "stopped",
+        MessageStatus::Cancelled,
+    );
+    cancelled_msg.tool_calls = vec![ToolCallRecord::pending(
+        "fs",
+        "old_crash",
+        serde_json::json!({}),
+    )];
+    store.insert_message(&cancelled_msg).unwrap();
+
+    // Corrupt tool_calls_json on a streaming row must not block status recovery.
+    let corrupt_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "corrupt",
+        MessageStatus::Streaming,
+    );
+    store.insert_message(&corrupt_msg).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE messages SET tool_calls_json = 'not-json' WHERE id = ?1",
+        rusqlite::params![corrupt_msg.id.to_string()],
+    )
+    .unwrap();
+
+    let cutoff = store.max_message_seq().unwrap();
+
+    // Live turn inserted after startup cutoff must stay untouched.
+    let mut live_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "live",
+        MessageStatus::Streaming,
+    );
+    let tc_live = ToolCallRecord::pending("fs", "live_op", serde_json::json!({}));
+    live_msg.tool_calls = vec![tc_live.clone()];
+    store.insert_message(&live_msg).unwrap();
+
+    assert_eq!(store.recover_interrupted_messages_up_to(cutoff).unwrap(), 3);
+
+    let reloaded_streaming = store.get_message(streaming_msg.id).unwrap();
+    assert_eq!(reloaded_streaming.status, MessageStatus::Cancelled);
+    assert_eq!(
+        reloaded_streaming.tool_calls[0].approval,
+        ToolApprovalState::Denied {
+            reason: "interrupted".into(),
+        }
+    );
+    assert!(
+        reloaded_streaming.tool_calls[0]
+            .output
+            .as_ref()
+            .unwrap()
+            .is_error
+    );
+    assert_eq!(reloaded_streaming.tool_calls[0].finished_at, None);
+    assert_eq!(
+        reloaded_streaming.tool_calls[1].approval,
+        ToolApprovalState::Denied {
+            reason: "interrupted".into(),
+        }
+    );
+    assert!(
+        reloaded_streaming.tool_calls[1]
+            .output
+            .as_ref()
+            .unwrap()
+            .is_error
+    );
+    assert_eq!(reloaded_streaming.tool_calls[1].finished_at, None);
+    assert_eq!(reloaded_streaming.tool_calls[2], tc_finished);
+    assert_eq!(reloaded_streaming.tool_calls[3], tc_denied);
+    assert_eq!(reloaded_streaming.tool_calls[4], tc_cancelled);
+
+    let reloaded_pending = store.get_message(pending_msg.id).unwrap();
+    assert_eq!(reloaded_pending.status, MessageStatus::Cancelled);
+    assert_eq!(
+        reloaded_pending.tool_calls[0].approval,
+        ToolApprovalState::Denied {
+            reason: "interrupted".into(),
+        }
+    );
+    assert!(
+        reloaded_pending.tool_calls[0]
+            .output
+            .as_ref()
+            .unwrap()
+            .is_error
+    );
+
+    for untouched in [&complete_msg, &error_msg, &cancelled_msg] {
+        let reloaded = store.get_message(untouched.id).unwrap();
+        assert_eq!(reloaded.status, untouched.status);
+        assert_eq!(reloaded.tool_calls, untouched.tool_calls);
+    }
+
+    let reloaded_corrupt_status: String = conn
+        .query_row(
+            "SELECT status FROM messages WHERE id = ?1",
+            rusqlite::params![corrupt_msg.id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reloaded_corrupt_status, "cancelled");
+
+    let reloaded_live = store.get_message(live_msg.id).unwrap();
+    assert_eq!(reloaded_live.status, MessageStatus::Streaming);
+    assert_eq!(reloaded_live.tool_calls, vec![tc_live]);
+    // Repairing the post-cutoff row via `recover_interrupted_messages` works too.
+    assert_eq!(store.recover_interrupted_messages().unwrap(), 1);
+    let reloaded_live_after = store.get_message(live_msg.id).unwrap();
+    assert_eq!(reloaded_live_after.status, MessageStatus::Cancelled);
+    assert_eq!(
+        reloaded_live_after.tool_calls[0].approval,
+        ToolApprovalState::Denied {
+            reason: "interrupted".into(),
+        }
     );
 }
 

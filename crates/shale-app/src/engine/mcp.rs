@@ -160,6 +160,84 @@ pub(super) async fn record_refused_tool_call(
     record
 }
 
+fn reconcile_rejected_tool_decision(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    tool_call_id: shale_core::ToolCallId,
+) {
+    if let Some(current) = state.mcp.gate().get(tool_call_id) {
+        if current.approval == ToolApprovalState::Pending {
+            state.emit(CoreEvent::ToolApprovalRequested {
+                conversation_id,
+                message_id,
+                tool_call: current,
+            });
+        } else {
+            state.emit(CoreEvent::ToolCallUpdated {
+                conversation_id,
+                message_id,
+                tool_call: current,
+            });
+        }
+        return;
+    }
+
+    if let Some(current) = state.active_tool_call(conversation_id, message_id, tool_call_id) {
+        state.emit(CoreEvent::ToolCallUpdated {
+            conversation_id,
+            message_id,
+            tool_call: current,
+        });
+        return;
+    }
+
+    if let Some(terminal) = state.terminal_message(conversation_id, message_id)
+        && let Some(record) = terminal
+            .tool_calls
+            .into_iter()
+            .find(|tc| tc.id == tool_call_id)
+    {
+        state.emit(CoreEvent::ToolCallUpdated {
+            conversation_id,
+            message_id,
+            tool_call: record,
+        });
+        return;
+    }
+
+    // Absent from the gate and active/terminal memory (e.g., stale card from a
+    // previous session or a call settled just before the command ran). Reload
+    // off the command loop so the window reverts its optimistic flip.
+    let s = Arc::clone(state);
+    tokio::spawn(async move {
+        let store = Arc::clone(&s.store);
+        let loaded = tokio::task::spawn_blocking(move || store.get_message(message_id)).await;
+        let Ok(Ok(msg)) = loaded else {
+            return;
+        };
+        if msg.conversation_id != conversation_id || s.is_conversation_deleted(conversation_id) {
+            return;
+        }
+        // Do not overwrite a newer live or terminal entry that appeared during the read.
+        if s.mcp.gate().get(tool_call_id).is_some()
+            || s.active_tool_call(conversation_id, message_id, tool_call_id)
+                .is_some()
+            || s.terminal_message(conversation_id, message_id).is_some()
+        {
+            return;
+        }
+        let Some(stored) = msg.tool_calls.into_iter().find(|tc| tc.id == tool_call_id) else {
+            return;
+        };
+        s.emit(CoreEvent::ToolCallUpdated {
+            conversation_id,
+            message_id,
+            tool_call: stored,
+        });
+    });
+}
+
 pub(super) fn dispatch_approve_tool_call(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -179,6 +257,7 @@ pub(super) fn dispatch_approve_tool_call(
                     "Tool Approval",
                     format!("Could not approve tool call: {err}"),
                 );
+                reconcile_rejected_tool_decision(state, conversation_id, message_id, tool_call_id);
             }
         }
         return;
@@ -223,16 +302,8 @@ pub(super) fn dispatch_approve_tool_call(
                 format!("Could not approve and always allow tool call: {err}"),
             );
             // The window optimistically marked the card Approved before sending the command;
-            // restore it to Pending if the call is still waiting in the gate.
-            if let Some(pending) = state.mcp.gate().get(tool_call_id)
-                && pending.approval == ToolApprovalState::Pending
-            {
-                state.emit(CoreEvent::ToolApprovalRequested {
-                    conversation_id,
-                    message_id,
-                    tool_call: pending,
-                });
-            }
+            // restore it to Pending or its settled state.
+            reconcile_rejected_tool_decision(state, conversation_id, message_id, tool_call_id);
         }
     }
 }
@@ -254,6 +325,7 @@ pub(super) fn dispatch_deny_tool_call(
                 "Tool Denial",
                 format!("Could not deny tool call: {err}"),
             );
+            reconcile_rejected_tool_decision(state, conversation_id, message_id, tool_call_id);
         }
     }
 }

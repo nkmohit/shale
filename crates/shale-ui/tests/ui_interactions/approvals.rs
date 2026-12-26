@@ -955,7 +955,7 @@ fn approval_shortcuts_work_from_root_focus_and_advance_multiple_pending_cards(
         ProviderKind::Anthropic,
         "claude-sonnet-4-20250514",
         "Waiting for two approvals.",
-        MessageStatus::Complete,
+        MessageStatus::Streaming,
     );
     let tc1 = ToolCallRecord::pending("shell", "step_one", json!({"n": 1}));
     let tc2 = ToolCallRecord::pending("shell", "step_two", json!({"n": 2}));
@@ -1405,7 +1405,7 @@ fn two_pending_calls_state() -> shale_ui::ShaleUiState {
         ProviderKind::Anthropic,
         "claude-sonnet-4-6",
         "Waiting for two approvals.",
-        MessageStatus::Complete,
+        MessageStatus::Streaming,
     );
     message.tool_calls = vec![
         ToolCallRecord::pending("shell", "step_one", json!({"n": 1})),
@@ -1963,4 +1963,67 @@ fn always_allow_staging_is_per_call_and_respects_existing_grant(cx: &mut TestApp
         assert!(view.read(cx).state().staged_always_allow.is_empty());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn stale_pending_tool_call_cards_render_without_buttons_or_shortcuts_611(cx: &mut TestAppContext) {
+    for status in [
+        MessageStatus::Cancelled,
+        MessageStatus::Error("interrupted".into()),
+        MessageStatus::Complete,
+    ] {
+        let mut state = shale_ui::ShaleUiState::default();
+        let conv = Conversation::new("Recovered chat");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let mut msg = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "partial",
+            status.clone(),
+        );
+        let tc = ToolCallRecord::pending("shell", "rm_rf", json!({"path": "/tmp/x"}));
+        msg.tool_calls = vec![tc];
+        tree.insert_message(msg).expect("insert msg");
+        state.active_tree = Some(tree);
+
+        let (handle, view, commands) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).state().first_pending_tool_call(), None);
+            assert!(!view.read(cx).state().has_active_pending_approval());
+            assert_eq!(
+                window.find(("mcp-approval-state", 0usize)).label(),
+                Some("Interrupted"),
+                "{status:?}"
+            );
+            assert!(window.try_find("mcp-approve-btn").is_none(), "{status:?}");
+            assert!(window.try_find("mcp-deny-btn").is_none(), "{status:?}");
+            assert!(
+                window.try_find(("mcp-approve", 0usize)).is_none(),
+                "{status:?}"
+            );
+            assert!(
+                window.try_find(("mcp-deny", 0usize)).is_none(),
+                "{status:?}"
+            );
+            assert!(
+                window.try_find(("mcp-always-allow", 0usize)).is_none(),
+                "{status:?}"
+            );
+
+            commands.lock().unwrap().clear();
+            window.press(&mod_shortcut("enter"), cx);
+            window.press(&mod_shortcut("backspace"), cx);
+            assert!(!answered_tool_call(&commands), "{status:?}");
+            assert_eq!(
+                view.read(cx).state().active_messages()[0].tool_calls[0].approval,
+                ToolApprovalState::Pending,
+                "{status:?}"
+            );
+        })
+        .unwrap();
+    }
 }

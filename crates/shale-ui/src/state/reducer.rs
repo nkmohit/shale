@@ -673,6 +673,7 @@ impl ShaleUiState {
                     self.push_token_rate_sample(lat.tokens_per_sec as f32);
                 }
                 let mut matched_active = false;
+                let mut cleared_pending = false;
                 let mut token_delta: Option<(usize, usize)> = None;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -683,6 +684,14 @@ impl ShaleUiState {
                         msg.latency = latency;
                         msg.pricing = pricing;
                         msg.status = status;
+                        if !msg.status.is_in_progress() {
+                            for tc in &msg.tool_calls {
+                                if tc.approval == ToolApprovalState::Pending {
+                                    self.staged_always_allow.remove(&tc.id);
+                                    cleared_pending = true;
+                                }
+                            }
+                        }
                         let after = estimate_message_tokens(msg);
                         token_delta = Some((before, after));
                     }
@@ -698,6 +707,9 @@ impl ShaleUiState {
                         cache.active_usage = active_usage;
                         cache.active_cost_usd = active_cost_usd;
                         cache.active_unknown_costs = active_unknown_costs;
+                    }
+                    if cleared_pending {
+                        self.invalidate_active_path_cache();
                     }
                     self.invalidate_branch_map_cache();
                     if let Some(ix) = self.active_row_index(message_id) {
@@ -742,6 +754,7 @@ impl ShaleUiState {
                     &MessageStatus::Error(error.clone()),
                 );
                 let mut matched_active = false;
+                let mut cleared_pending = false;
                 let mut token_delta: Option<(usize, usize)> = None;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -750,6 +763,12 @@ impl ShaleUiState {
                         let before = estimate_message_tokens(msg);
                         msg.status = MessageStatus::Error(error.clone());
                         msg.usage = usage;
+                        for tc in &msg.tool_calls {
+                            if tc.approval == ToolApprovalState::Pending {
+                                self.staged_always_allow.remove(&tc.id);
+                                cleared_pending = true;
+                            }
+                        }
                         let after = estimate_message_tokens(msg);
                         token_delta = Some((before, after));
                     }
@@ -764,6 +783,9 @@ impl ShaleUiState {
                         cache.active_usage = active_usage;
                         cache.active_cost_usd = active_cost_usd;
                         cache.active_unknown_costs = active_unknown_costs;
+                    }
+                    if cleared_pending {
+                        self.invalidate_active_path_cache();
                     }
                     self.invalidate_branch_map_cache();
                     if let Some(ix) = self.active_row_index(message_id) {
