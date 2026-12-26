@@ -22,15 +22,13 @@ pub const IMAGE_ATTACHMENT_ESTIMATE_TOKENS: usize = 256;
 
 /// Maximum decoded byte size of a text attachment inlined into a provider prompt (512 KiB).
 ///
-/// Mirrors `shale_providers::convert::MAX_INLINE_TEXT_BYTES` so context-budget
-/// estimates never count truncated tail bytes that are never sent to the model.
+/// Shared with `shale_providers::convert::MAX_INLINE_TEXT_BYTES` and
+/// [`crate::outside_text::format_attachment_text`] so context-budget estimates
+/// never count truncated tail bytes that are never sent to the model.
 pub const MAX_INLINE_TEXT_ATTACHMENT_BYTES: usize = 512 * 1024;
 
 /// Framing of one tool definition: its JSON object, field names, and server prefix.
 const TOOL_OVERHEAD_TOKENS: usize = 12;
-
-/// Maximum base64-encoded prefix decoded when estimating an inline text attachment.
-const MAX_INLINE_TEXT_BASE64_BYTES: usize = MAX_INLINE_TEXT_ATTACHMENT_BYTES.div_ceil(3) * 4;
 
 /// Estimated token usage relative to a model's context window.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -683,21 +681,28 @@ pub(crate) const fn decode_base64_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Decodes up to [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`] from a standard base64 string
-/// and returns it as UTF-8 text if it contains no NUL bytes and is valid UTF-8.
+/// Decodes up to `max_bytes` bytes from a standard padded base64 string and returns
+/// `(text, truncated)` if the decoded prefix contains no NUL bytes and is valid UTF-8.
 ///
-/// Mirrors `shale_providers::convert::attachment_text` so token estimates match
-/// the exact text payloads that providers inline into prompts.
-fn decode_inline_text_prefix(raw_b64: &str) -> Option<String> {
+/// Stops decoding at `max_bytes` so oversized attachments never allocate unbounded memory,
+/// and trims any trailing incomplete UTF-8 sequence when truncated.
+pub(crate) fn decode_inline_text_prefix_with_limit(
+    raw_b64: &str,
+    max_bytes: usize,
+) -> Option<(String, bool)> {
+    if max_bytes == 0 {
+        return None;
+    }
     let trimmed = raw_b64.trim();
     if trimmed.is_empty() || !trimmed.is_ascii() {
         return None;
     }
 
     let raw_bytes = trimmed.as_bytes();
-    let truncated = raw_bytes.len() > MAX_INLINE_TEXT_BASE64_BYTES;
+    let max_b64_bytes = max_bytes.div_ceil(3).saturating_mul(4);
+    let mut truncated = raw_bytes.len() > max_b64_bytes;
     let slice = if truncated {
-        let prefix_len = (MAX_INLINE_TEXT_BASE64_BYTES / 4) * 4;
+        let prefix_len = (max_b64_bytes / 4) * 4;
         raw_bytes.get(..prefix_len)?
     } else {
         if !raw_bytes.len().is_multiple_of(4) {
@@ -707,7 +712,7 @@ fn decode_inline_text_prefix(raw_b64: &str) -> Option<String> {
     };
 
     let num_chunks = slice.len() / 4;
-    let mut decoded = Vec::with_capacity((num_chunks * 3).min(MAX_INLINE_TEXT_ATTACHMENT_BYTES));
+    let mut decoded = Vec::with_capacity(num_chunks.saturating_mul(3).min(max_bytes));
 
     for (chunk_idx, &[c0, c1, c2, c3]) in slice.as_chunks::<4>().0.iter().enumerate() {
         let is_last = chunk_idx + 1 == num_chunks;
@@ -715,7 +720,7 @@ fn decode_inline_text_prefix(raw_b64: &str) -> Option<String> {
         let v1 = decode_base64_val(c1)?;
 
         if c2 == b'=' {
-            if !is_last || c3 != b'=' {
+            if !is_last || truncated || c3 != b'=' || (v1 & 0x0f) != 0 {
                 return None;
             }
             let b0 = (v0 << 2) | (v1 >> 4);
@@ -724,10 +729,13 @@ fn decode_inline_text_prefix(raw_b64: &str) -> Option<String> {
             }
             decoded.push(b0);
         } else if c3 == b'=' {
-            if !is_last {
+            if !is_last || truncated {
                 return None;
             }
             let v2 = decode_base64_val(c2)?;
+            if (v2 & 0x03) != 0 {
+                return None;
+            }
             let b0 = (v0 << 2) | (v1 >> 4);
             let b1 = (v1 << 4) | (v2 >> 2);
             if b0 == 0 || b1 == 0 {
@@ -749,22 +757,38 @@ fn decode_inline_text_prefix(raw_b64: &str) -> Option<String> {
             decoded.push(b2);
         }
 
-        if decoded.len() >= MAX_INLINE_TEXT_ATTACHMENT_BYTES {
-            decoded.truncate(MAX_INLINE_TEXT_ATTACHMENT_BYTES);
+        if decoded.len() > max_bytes {
+            decoded.truncate(max_bytes);
+            truncated = true;
+            break;
+        }
+        if decoded.len() == max_bytes && !is_last {
+            truncated = true;
             break;
         }
     }
 
-    if truncated {
+    let text = if truncated {
         match std::str::from_utf8(&decoded) {
-            Ok(s) => Some(s.to_owned()),
+            Ok(s) => s.to_owned(),
             Err(err) if err.error_len().is_none() => decoded
                 .get(..err.valid_up_to())
                 .and_then(|valid| std::str::from_utf8(valid).ok())
-                .map(str::to_owned),
-            Err(_) => None,
+                .map(str::to_owned)?,
+            Err(_) => return None,
         }
     } else {
-        String::from_utf8(decoded).ok()
-    }
+        String::from_utf8(decoded).ok()?
+    };
+    Some((text, truncated))
+}
+
+/// Decodes up to [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`] from a standard base64 string
+/// and returns it as UTF-8 text if it contains no NUL bytes and is valid UTF-8.
+///
+/// Mirrors [`crate::outside_text::format_attachment_text`] so token estimates match
+/// the exact text payloads that providers inline into prompts.
+fn decode_inline_text_prefix(raw_b64: &str) -> Option<String> {
+    decode_inline_text_prefix_with_limit(raw_b64, MAX_INLINE_TEXT_ATTACHMENT_BYTES)
+        .map(|(text, _)| text)
 }

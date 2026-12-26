@@ -244,6 +244,135 @@ async fn summary_of_an_imported_chat_has_no_hidden_text_and_says_where_it_came_f
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_branch_offline_summary_preserves_tools_attachments_and_reasoning() {
+    use serde_json::json;
+    use shale_core::{
+        Attachment, AttachmentId, AttachmentKind, ToolApprovalState, ToolCallOutput,
+        ToolCallRecord, encode_base64,
+    };
+
+    let (handle, mut rx, store) = spawn_test_engine();
+    let mut conv = Conversation::new("Imported Tools");
+    conv.id = shale_core::ConversationId::new_foreign();
+    store.create_conversation(&conv).unwrap();
+
+    let mut user = Message::user(conv.id, None, "");
+    let log_text = "line 120: disk quota exceeded";
+    let bin_b64 = encode_base64(b"\x00\x01binary-blob");
+    let img_b64 = encode_base64(b"\x89PNG\r\n\x1a\npng-bytes");
+    user.attachments = vec![
+        Attachment {
+            id: AttachmentId::new(),
+            name: "app.log".into(),
+            mime_type: "text/plain".into(),
+            kind: AttachmentKind::File,
+            size_bytes: log_text.len() as u64,
+            path: Some("/var/private/app.log".into()),
+            data_base64: Some(encode_base64(log_text.as_bytes())),
+        },
+        Attachment {
+            id: AttachmentId::new(),
+            name: "dump.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            kind: AttachmentKind::File,
+            size_bytes: 13,
+            path: Some("/var/private/dump.bin".into()),
+            data_base64: Some(bin_b64.clone()),
+        },
+        Attachment {
+            id: AttachmentId::new(),
+            name: "graph.png".into(),
+            mime_type: "image/png".into(),
+            kind: AttachmentKind::Image,
+            size_bytes: 17,
+            path: Some("/var/private/graph.png".into()),
+            data_base64: Some(img_b64.clone()),
+        },
+    ];
+    store.insert_message(&user).unwrap();
+
+    let mut assistant = Message::assistant(
+        conv.id,
+        Some(user.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "",
+        MessageStatus::Complete,
+    );
+    assistant.reasoning = Some("Inspecting quota\u{E0041}\u{200B} alert.".into());
+    let mut call = ToolCallRecord::pending("fs", "read_file", json!({"path": "app.log"}));
+    call.approval = ToolApprovalState::Approved;
+    call.output = Some(ToolCallOutput {
+        content: "SECRET_VALUE\u{202E}".into(),
+        is_error: false,
+        structured_content: None,
+        parts: Vec::new(),
+    });
+    assistant.tool_calls.push(call);
+    store.insert_message(&assistant).unwrap();
+    let mut parent = assistant.id;
+    for i in 1..=6 {
+        let next = if i % 2 == 1 {
+            Message::user(conv.id, Some(parent), format!("Follow-up {i}"))
+        } else {
+            Message::assistant(
+                conv.id,
+                Some(parent),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                format!("Reply {i}"),
+                MessageStatus::Complete,
+            )
+        };
+        store.insert_message(&next).unwrap();
+        parent = next.id;
+    }
+    store.set_active_leaf(conv.id, Some(parent)).unwrap();
+
+    handle
+        .send(AppCommand::CompactBranch {
+            conversation_id: conv.id,
+            pivot_message_id: Some(parent),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+    let event = recv_branch_compacted(&mut rx, conv.id, Duration::from_secs(10)).await;
+    let CoreEvent::BranchCompacted {
+        summary_message_id,
+        compacted_count,
+        ..
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(compacted_count, 2);
+
+    let summary = store.get_message(summary_message_id).unwrap();
+    assert!(summary.content.contains("SECRET_VALUE"), "{summary:?}");
+    assert!(
+        summary.content.contains("line 120: disk quota exceeded"),
+        "{summary:?}"
+    );
+    assert!(
+        summary.content.contains("[image: graph.png]"),
+        "{summary:?}"
+    );
+    assert!(
+        summary.content.contains("Inspecting quota alert."),
+        "{summary:?}"
+    );
+    assert!(!summary.content.contains("/var/private"), "{summary:?}");
+    assert!(!summary.content.contains(&bin_b64), "{summary:?}");
+    assert!(!summary.content.contains(&img_b64), "{summary:?}");
+    assert!(!summary.content.contains('\u{E0041}'), "{summary:?}");
+    assert!(!summary.content.contains('\u{200B}'), "{summary:?}");
+    assert!(!summary.content.contains('\u{202E}'), "{summary:?}");
+}
+
 #[tokio::test]
 async fn auto_titling_skips_manually_renamed_conversations_and_falls_back_on_regenerate() {
     let (handle, mut rx, store) = spawn_test_engine();

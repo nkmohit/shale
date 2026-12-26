@@ -9,7 +9,9 @@ use serde_json::{Map, Value, json};
 use shale_core::hidden_images_note;
 use shale_core::ids::ToolCallId;
 use shale_core::mcp::{CANCELLED_AFTER_START_MESSAGE, ToolApprovalState, ToolCallRecord};
-use shale_core::outside_text::{OutsideText, TextOrigin, clean_outside_text};
+use shale_core::outside_text::{
+    OutsideText, TextOrigin, format_attachment_text, sanitize_attachment_label,
+};
 use shale_core::provider::{ModelParams, ProviderConfig, ProviderKind};
 use shale_core::tree::{Attachment, AttachmentKind, Message, Role};
 
@@ -205,10 +207,7 @@ pub fn image_limits_for_request(
 }
 
 /// Maximum decoded size of a text attachment inlined into a prompt (512 KiB).
-pub const MAX_INLINE_TEXT_BYTES: usize = 512 * 1024;
-
-/// Maximum base64-encoded prefix decoded for a text attachment.
-const MAX_INLINE_TEXT_BASE64_BYTES: usize = MAX_INLINE_TEXT_BYTES.div_ceil(3) * 4;
+pub const MAX_INLINE_TEXT_BYTES: usize = shale_core::MAX_INLINE_TEXT_ATTACHMENT_BYTES;
 
 /// Maximum accumulated JSON argument bytes per streamed tool call (512 KiB).
 pub const MAX_TOOL_CALL_ARG_BYTES: usize = 512 * 1024;
@@ -708,58 +707,7 @@ pub(crate) fn inline_pdf<'a>(
 }
 
 fn sanitize_label(raw: &str) -> String {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(128).collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "attachment".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn code_fence_lang(filename: &str) -> &'static str {
-    let ext = filename
-        .rsplit('.')
-        .next()
-        .filter(|_| filename.contains('.'))
-        .unwrap_or("");
-    match ext.to_ascii_lowercase().as_str() {
-        "rs" => "rust",
-        "py" => "python",
-        "ts" | "tsx" => "typescript",
-        "js" | "jsx" | "mjs" | "cjs" => "javascript",
-        "json" => "json",
-        "toml" => "toml",
-        "yaml" | "yml" => "yaml",
-        "md" | "markdown" => "markdown",
-        "sh" | "bash" | "zsh" => "bash",
-        "sql" => "sql",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "go" => "go",
-        "c" | "h" => "c",
-        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
-        "java" => "java",
-        "xml" => "xml",
-        _ => "",
-    }
-}
-
-/// Returns a backtick fence strictly longer than any contiguous backtick run in `content`.
-fn safe_fence(content: &str) -> String {
-    let mut max_run = 0usize;
-    let mut run = 0usize;
-    for b in content.bytes() {
-        if b == b'`' {
-            run += 1;
-            if run > max_run {
-                max_run = run;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    "`".repeat(max_run.max(2) + 1)
+    sanitize_attachment_label(raw)
 }
 
 /// Returns a fenced context block for file / snippet attachments carrying UTF-8
@@ -769,85 +717,10 @@ fn safe_fence(content: &str) -> String {
 /// Decodes at most [`MAX_INLINE_TEXT_BYTES`] bytes so huge files cannot exhaust
 /// memory; oversized text attachments are truncated cleanly on a UTF-8 boundary.
 pub(crate) fn attachment_text(att: &Attachment) -> Option<String> {
-    let origin = att.origin();
-    if att.kind == AttachmentKind::Image {
-        return (origin != TextOrigin::File).then(|| {
-            OutsideText {
-                origin,
-                name: &att.name,
-                text: "The attached picture of this name, including any text in it, comes from this source.",
-            }
-            .framed()
-        });
-    }
     if att.is_pdf() {
         return None;
     }
-    let data = att.data_base64.as_deref()?.trim();
-    if data.is_empty() || !data.is_ascii() {
-        return None;
-    }
-    let raw_bytes = data.as_bytes();
-    let truncated = raw_bytes.len() > MAX_INLINE_TEXT_BASE64_BYTES;
-    let bytes = if truncated {
-        // Decode only a bounded 4-byte-aligned prefix without allocating for the full payload.
-        let prefix_len = (MAX_INLINE_TEXT_BASE64_BYTES / 4) * 4;
-        let mut decoded = base64::engine::general_purpose::STANDARD
-            .decode(&raw_bytes[..prefix_len])
-            .ok()?;
-        if decoded.len() > MAX_INLINE_TEXT_BYTES {
-            decoded.truncate(MAX_INLINE_TEXT_BYTES);
-        }
-        decoded
-    } else {
-        let mut decoded = base64::engine::general_purpose::STANDARD
-            .decode(raw_bytes)
-            .ok()?;
-        if decoded.len() > MAX_INLINE_TEXT_BYTES {
-            decoded.truncate(MAX_INLINE_TEXT_BYTES);
-        }
-        decoded
-    };
-    // Reject binary payloads containing NUL bytes.
-    if bytes.contains(&0) {
-        return None;
-    }
-    let text = if truncated {
-        // Trim any trailing incomplete UTF-8 sequence caused by slicing mid-codepoint.
-        match std::str::from_utf8(&bytes) {
-            Ok(s) => s.to_owned(),
-            Err(err) if err.error_len().is_none() => {
-                std::str::from_utf8(&bytes[..err.valid_up_to()])
-                    .ok()?
-                    .to_owned()
-            }
-            Err(_) => return None,
-        }
-    } else {
-        String::from_utf8(bytes).ok()?
-    };
-
-    // Before the fence is chosen: removing a character can join two runs of backticks.
-    let text = clean_outside_text(&text);
-    let name = sanitize_label(&att.name);
-    let lang = code_fence_lang(&name);
-    let fence = safe_fence(&text);
-    let body = if truncated || att.size_bytes > MAX_INLINE_TEXT_BYTES as u64 {
-        format!(
-            "{text}\n[truncated — attachment exceeded {} KiB limit]",
-            MAX_INLINE_TEXT_BYTES / 1024
-        )
-    } else {
-        text
-    };
-    Some(
-        OutsideText {
-            origin,
-            name: &name,
-            text: &format!("[Attachment: {name}]\n{fence}{lang}\n{body}\n{fence}"),
-        }
-        .framed(),
-    )
+    format_attachment_text(att)
 }
 
 /// Whether `c` is a Unicode bidirectional control that can visually reorder text.

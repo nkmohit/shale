@@ -79,18 +79,18 @@ pub use artifact::{
     has_versions_on_other_branches, sanitize_artifact_filename,
 };
 pub use context_budget::{
-    BudgetStatus, BudgetThresholds, CombinedSpendEvaluation, CompactionConfig, CompactionPlan,
-    ContextBudgetBreakdown, ContextWindowBudget, DEFAULT_AUTO_TITLE_MAX_CHARS,
-    DEFAULT_COMPACTION_SUGGEST_PCT, DEFAULT_CRITICAL_THRESHOLD_PCT, DEFAULT_WARNING_THRESHOLD_PCT,
-    FALLBACK_CONVERSATION_TITLE, KNOWLEDGE_RESERVE_TOKENS, MAX_KNOWLEDGE_CONTEXT_CHARS,
-    RequestContents, SpendEvaluation, SpendGuardrail, SpendScope, SpendStatus, TokenCalibration,
-    build_compaction_prompt, calculate_context_budget,
+    BudgetStatus, BudgetThresholds, COMPACTION_PROMPT_HEADER, CombinedSpendEvaluation,
+    CompactionConfig, CompactionPlan, ContextBudgetBreakdown, ContextWindowBudget,
+    DEFAULT_AUTO_TITLE_MAX_CHARS, DEFAULT_COMPACTION_SUGGEST_PCT, DEFAULT_CRITICAL_THRESHOLD_PCT,
+    DEFAULT_WARNING_THRESHOLD_PCT, FALLBACK_CONVERSATION_TITLE, KNOWLEDGE_RESERVE_TOKENS,
+    MAX_KNOWLEDGE_CONTEXT_CHARS, RequestContents, SpendEvaluation, SpendGuardrail, SpendScope,
+    SpendStatus, TokenCalibration, build_compaction_prompt, calculate_context_budget,
     calculate_context_budget_from_history_tokens,
     calculate_context_budget_from_history_tokens_with_thresholds,
     calculate_context_budget_with_thresholds, evaluate_session_and_monthly_spend,
-    generate_auto_title, generate_auto_title_with_max_chars, max_input_tokens,
-    plan_branch_compaction, plan_branch_compaction_for_budget, reserved_output_tokens,
-    scale_tokens, truncate_conversation_title,
+    format_compaction_message_body, generate_auto_title, generate_auto_title_with_max_chars,
+    max_input_tokens, plan_branch_compaction, plan_branch_compaction_for_budget,
+    reserved_output_tokens, scale_tokens, truncate_conversation_title,
 };
 pub use diff::{
     ArtifactKind, DetectedArtifact, DiffHunk, DiffLine, DiffStats, LineDiff,
@@ -187,7 +187,9 @@ pub use open_target::{
 };
 pub use outside_text::{
     EXTERNAL_PROMPT_LABEL, OUTSIDE_TEXT_SUMMARY_NOTE, OutsideText, TextOrigin,
-    clean_imported_messages, clean_outside_text, origins_in_messages, origins_that_suspend_grants,
+    clean_imported_messages, clean_json_strings, clean_outside_text, decode_inline_attachment_text,
+    format_attachment_text, format_attachment_text_with_limit, format_tool_call_label,
+    origins_in_messages, origins_that_suspend_grants, sanitize_attachment_label,
 };
 pub use panic::{catch_expected_panic, is_panic_expected};
 pub use preset::{AssistantPreset, LOCAL_PRIVATE_PRESET_ID, PresetInstance, builtin_presets};
