@@ -169,6 +169,7 @@ fn filled() -> (Profile, ConversationId) {
         size_bytes: 4,
         path: Some("/home/me/SECRETPATH/notes.txt".into()),
         data_base64: Some("bm90ZQ==".into()),
+        blob_sha256: None,
     }];
     store.save_tree(&tree).unwrap();
 

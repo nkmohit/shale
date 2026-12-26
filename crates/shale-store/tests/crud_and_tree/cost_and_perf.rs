@@ -750,6 +750,7 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         size_bytes: 5,
         path: None,
         data_base64: Some("aGVsbG8=".into()),
+        blob_sha256: None,
     });
     let usr_id = tree.insert_message(usr).unwrap();
 

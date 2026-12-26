@@ -670,6 +670,7 @@ fn crowded_chat_state() -> shale_ui::ShaleUiState {
         size_bytes: 14_540,
         path: None,
         data_base64: Some(shale_core::encode_base64(snippet.as_bytes())),
+        blob_sha256: None,
     }];
     state.knowledge_folders = vec![shale_ui::KnowledgeFolder {
         id: "docs".into(),
@@ -1088,6 +1089,7 @@ fn attached_image() -> shale_core::Attachment {
         size_bytes: 8,
         path: None,
         data_base64: Some("iVBORw0KGgo=".into()),
+        blob_sha256: None,
     }
 }
 

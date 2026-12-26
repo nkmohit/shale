@@ -8,7 +8,7 @@
 //! the height of a virtualized row.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -20,13 +20,17 @@ use gpui_kit::{
 use image::metadata::Orientation;
 use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, Limits};
 use shale_core::{
-    Attachment, AttachmentId, AttachmentKind, MessageId, decode_base64, estimate_attachment_tokens,
+    AppCommand, Attachment, AttachmentId, AttachmentKind, MessageId, decode_base64,
+    estimate_attachment_tokens,
 };
 
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, format_bytes, format_number, text_tooltip,
 };
-use crate::views::composer::{AttachmentPreviewFingerprint, cached_attachment_preview_body};
+use crate::views::composer::{
+    AttachmentPreviewFingerprint, ComposerAttachmentPreviewCache, cached_attachment_preview_body,
+    format_text_preview_body,
+};
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Largest base64 payload that is decoded: 20 MiB of image data, the attachment limit.
@@ -37,6 +41,10 @@ const MAX_SOURCE_SIDE: u32 = 16_384;
 const MAX_SOURCE_PIXEL_BYTES: u64 = 256 * 1024 * 1024;
 /// Token estimates kept. They need the text of an attachment, so not every frame computes them.
 const MAX_CACHED_TOKEN_ESTIMATES: usize = 512;
+/// Maximum number of fetched image blobs held waiting behind an active decode.
+const MAX_PENDING_DECODES: usize = 4;
+/// Maximum combined base64 payload bytes held waiting behind an active decode.
+const MAX_PENDING_DECODE_BYTES: usize = MAX_ENCODED_BYTES;
 
 /// Size class of a decoded picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,6 +92,14 @@ struct PictureEntry {
     last_seen: u64,
 }
 
+struct PendingTextPreview {
+    id: AttachmentId,
+    fingerprint: AttachmentPreviewFingerprint,
+    name: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
 /// Decoded pictures and token estimates of attachments.
 #[derive(Default)]
 pub(crate) struct AttachmentCache {
@@ -93,6 +109,10 @@ pub(crate) struct AttachmentCache {
     evicted: Vec<Arc<RenderImage>>,
     decoding: bool,
     render_pass: u64,
+    requested_blobs: HashSet<String>,
+    waiting_pictures: Vec<(PictureKey, String)>,
+    waiting_text_previews: Vec<PendingTextPreview>,
+    pending_decodes: VecDeque<DecodeJob>,
 }
 
 /// An image that is to be decoded on the background executor.
@@ -123,41 +143,192 @@ impl AttachmentCache {
     /// Returns the picture of `att` and, if it must be decoded first, the job for that. The
     /// caller must start the job. While a job runs no other one is handed out: each finished
     /// decode renders again, and then the next picture that is still on screen gets its turn.
+    #[cfg(test)]
     pub(crate) fn picture(
         &mut self,
         att: &Attachment,
         size: PictureSize,
     ) -> (Picture, Option<DecodeJob>) {
+        let (picture, job, _blob_req) = self.picture_or_request(att, size);
+        (picture, job)
+    }
+
+    /// Like [`Self::picture`], also returning a `sha256` digest when the attachment
+    /// must be fetched lazily from blob storage before decoding.
+    fn picture_or_request(
+        &mut self,
+        att: &Attachment,
+        size: PictureSize,
+    ) -> (Picture, Option<DecodeJob>, Option<String>) {
         let key = ((att.id, AttachmentPreviewFingerprint::compute(att)), size);
         let render_pass = self.render_pass;
         if let Some(entry) = self.pictures.iter_mut().find(|entry| entry.key == key) {
             entry.last_seen = render_pass;
-            return (entry.picture.clone(), None);
+            return (entry.picture.clone(), None, None);
         }
-        let Some(data) = att
+        if let Some(data) = att
             .data_base64
             .as_ref()
             .filter(|data| !data.is_empty() && data.len() <= MAX_ENCODED_BYTES)
+        {
+            if self.decoding {
+                return (Picture::Loading, None, None);
+            }
+            if !self.make_room(size) {
+                return (Picture::Unavailable, None, None);
+            }
+            self.decoding = true;
+            self.pictures.push(PictureEntry {
+                key,
+                picture: Picture::Loading,
+                last_seen: render_pass,
+            });
+            let job = DecodeJob {
+                key,
+                data_base64: data.clone(),
+            };
+            return (Picture::Loading, Some(job), None);
+        }
+        let Some(sha256) = att
+            .blob_sha256
+            .as_ref()
+            .filter(|sha| !sha.trim().is_empty())
         else {
-            return (Picture::Unavailable, None);
+            return (Picture::Unavailable, None, None);
         };
-        if self.decoding {
-            return (Picture::Loading, None);
+        if self.decoding && self.decode_queue_full() {
+            return (Picture::Loading, None, None);
         }
         if !self.make_room(size) {
-            return (Picture::Unavailable, None);
+            return (Picture::Unavailable, None, None);
         }
-        self.decoding = true;
         self.pictures.push(PictureEntry {
             key,
             picture: Picture::Loading,
             last_seen: render_pass,
         });
-        let job = DecodeJob {
-            key,
-            data_base64: data.clone(),
-        };
-        (Picture::Loading, Some(job))
+        self.waiting_pictures.push((key, sha256.clone()));
+        let request = self
+            .requested_blobs
+            .insert(sha256.clone())
+            .then(|| sha256.clone());
+        (Picture::Loading, None, request)
+    }
+
+    fn queued_decode_bytes(&self) -> usize {
+        self.pending_decodes
+            .iter()
+            .fold(0usize, |sum, job| sum.saturating_add(job.data_base64.len()))
+    }
+
+    fn decode_queue_full(&self) -> bool {
+        self.pending_decodes.len() >= MAX_PENDING_DECODES
+            || self.queued_decode_bytes() >= MAX_PENDING_DECODE_BYTES
+    }
+
+    fn request_text_preview(
+        &mut self,
+        att: &Attachment,
+        fingerprint: AttachmentPreviewFingerprint,
+    ) -> Option<String> {
+        let sha256 = att
+            .blob_sha256
+            .as_ref()
+            .filter(|sha| !sha.trim().is_empty())?;
+        if !self
+            .waiting_text_previews
+            .iter()
+            .any(|pending| pending.id == att.id && pending.fingerprint == fingerprint)
+        {
+            self.waiting_text_previews.push(PendingTextPreview {
+                id: att.id,
+                fingerprint,
+                name: att.name.clone(),
+                size_bytes: att.size_bytes,
+                sha256: sha256.clone(),
+            });
+        }
+        self.requested_blobs
+            .insert(sha256.clone())
+            .then(|| sha256.clone())
+    }
+
+    /// Consumes a fetched blob payload, returning any newly ready text previews,
+    /// the next decode job to start, and whether any live waiter matched.
+    pub(crate) fn on_blob_loaded(
+        &mut self,
+        sha256: &str,
+        data_base64: Option<&str>,
+    ) -> (
+        Vec<(AttachmentId, AttachmentPreviewFingerprint, SharedString)>,
+        Option<DecodeJob>,
+        bool,
+    ) {
+        self.requested_blobs.remove(sha256);
+        let mut matched = false;
+        let mut previews = Vec::new();
+        let mut remaining_text = Vec::new();
+        for pending in std::mem::take(&mut self.waiting_text_previews) {
+            if pending.sha256 == sha256 {
+                matched = true;
+                let preview =
+                    format_text_preview_body(&pending.name, pending.size_bytes, data_base64);
+                previews.push((pending.id, pending.fingerprint, preview));
+            } else {
+                remaining_text.push(pending);
+            }
+        }
+        self.waiting_text_previews = remaining_text;
+
+        let mut remaining_pics = Vec::new();
+        for (key, waiting_sha) in std::mem::take(&mut self.waiting_pictures) {
+            if waiting_sha == sha256 {
+                let Some(entry_idx) = self.pictures.iter().position(|entry| entry.key == key)
+                else {
+                    // Picture was evicted while the blob was in flight; discard payload.
+                    continue;
+                };
+                match data_base64.filter(|data| !data.is_empty() && data.len() <= MAX_ENCODED_BYTES)
+                {
+                    Some(data) => {
+                        let fits_queue = !self.decoding
+                            || (self.pending_decodes.len() < MAX_PENDING_DECODES
+                                && self.queued_decode_bytes().saturating_add(data.len())
+                                    <= MAX_PENDING_DECODE_BYTES);
+                        if fits_queue {
+                            matched = true;
+                            self.pending_decodes.push_back(DecodeJob {
+                                key,
+                                data_base64: data.to_owned(),
+                            });
+                        } else {
+                            // Drop payload and entry so the next render after the active decode
+                            // completes re-requests it without holding unbounded base64 in memory.
+                            self.pictures.swap_remove(entry_idx);
+                        }
+                    }
+                    None => {
+                        matched = true;
+                        self.pictures[entry_idx].picture = Picture::Unavailable;
+                    }
+                }
+            } else {
+                remaining_pics.push((key, waiting_sha));
+            }
+        }
+        self.waiting_pictures = remaining_pics;
+
+        let next_job = self.take_next_decode();
+        (previews, next_job, matched)
+    }
+
+    fn take_next_decode(&mut self) -> Option<DecodeJob> {
+        if self.decoding {
+            return None;
+        }
+        let job = self.pending_decodes.pop_front()?;
+        self.decoding = true;
+        Some(job)
     }
 
     /// Makes room for one more picture of `size`. Returns `false` if all of them are on screen.
@@ -177,25 +348,36 @@ impl AttachmentCache {
         let Some(index) = oldest else {
             return false;
         };
-        if let Picture::Ready(image) = self.pictures.swap_remove(index).picture {
-            self.evicted.push(image);
+        let evicted = self.pictures.swap_remove(index);
+        match evicted.picture {
+            Picture::Ready(image) => self.evicted.push(image),
+            Picture::Loading => {
+                self.waiting_pictures.retain(|(k, _)| *k != evicted.key);
+                self.pending_decodes.retain(|job| job.key != evicted.key);
+            }
+            Picture::Unavailable => {}
         }
         true
     }
 
-    fn finish(&mut self, key: PictureKey, picture: Picture) {
+    fn finish(&mut self, key: PictureKey, picture: Picture) -> Option<DecodeJob> {
         self.decoding = false;
         if let Some(entry) = self.pictures.iter_mut().find(|entry| entry.key == key) {
             entry.picture = picture;
         } else if let Picture::Ready(image) = picture {
             self.evicted.push(image);
         }
+        self.take_next_decode()
     }
 
     /// Forgets everything, and returns the pictures whose GPU textures must be released. A
     /// decode that still runs stays the only one until it ends, and its picture is dropped.
     pub(crate) fn clear(&mut self) -> Vec<Arc<RenderImage>> {
         self.token_estimates.clear();
+        self.requested_blobs.clear();
+        self.waiting_pictures.clear();
+        self.waiting_text_previews.clear();
+        self.pending_decodes.clear();
         for entry in self.pictures.drain(..) {
             if let Picture::Ready(image) = entry.picture {
                 self.evicted.push(image);
@@ -264,17 +446,24 @@ fn decode_picture(data_base64: &str, size: PictureSize) -> Option<RenderImage> {
 pub(crate) fn start_decode(view: &Entity<ShaleRootView>, job: DecodeJob, cx: &mut App) {
     let DecodeJob { key, data_base64 } = job;
     let decoded = cx.background_spawn(async move { decode_picture(&data_base64, key.1) });
-    let view = view.downgrade();
+    let view_weak = view.downgrade();
     cx.spawn(async move |cx| {
         let picture = decoded.await.map_or(Picture::Unavailable, |image| {
             Picture::Ready(Arc::new(image))
         });
         // The window may have closed in the meantime.
-        let _ = view.update(cx, |this, cx| {
-            let cache = this.attachment_cache.get_mut();
-            cache.finish(key, picture);
-            for image in std::mem::take(&mut cache.evicted) {
-                cx.drop_image(image, None);
+        let _ = view_weak.update(cx, |this, cx| {
+            let next_job = {
+                let cache = this.attachment_cache.get_mut();
+                let next_job = cache.finish(key, picture);
+                for image in std::mem::take(&mut cache.evicted) {
+                    cx.drop_image(image, None);
+                }
+                next_job
+            };
+            if let Some(next_job) = next_job {
+                let entity = cx.entity();
+                start_decode(&entity, next_job, cx);
             }
             cx.notify();
         });
@@ -346,6 +535,7 @@ pub(crate) struct AttachmentStrip {
     chips: Vec<AttachmentChip>,
     opened: Option<OpenedAttachment>,
     job: Option<DecodeJob>,
+    blob_requests: Vec<String>,
 }
 
 struct AttachmentChip {
@@ -375,6 +565,7 @@ impl ShaleRootView {
         }
         let mut cache = self.attachment_cache.borrow_mut();
         let mut job = None;
+        let mut blob_requests = Vec::new();
         let opened_index = self
             .state
             .opened_message_attachment
@@ -384,14 +575,23 @@ impl ShaleRootView {
         let opened = opened_index.and_then(|index| {
             let att = attachments.get(index)?;
             let picture = (att.kind == AttachmentKind::Image).then(|| {
-                let (picture, next) = cache.picture(att, PictureSize::Preview);
+                let (picture, next, blob_req) = cache.picture_or_request(att, PictureSize::Preview);
                 job = next;
+                if let Some(sha) = blob_req {
+                    blob_requests.push(sha);
+                }
                 picture
             });
+            let text = resolve_attachment_text_preview(
+                &mut cache,
+                &self.composer_attachment_preview_cache,
+                att,
+                &mut blob_requests,
+            );
             Some(OpenedAttachment {
                 index,
                 name: display_name(att),
-                text: cached_attachment_preview_body(&self.composer_attachment_preview_cache, att),
+                text,
                 picture,
             })
         });
@@ -399,8 +599,12 @@ impl ShaleRootView {
             .iter()
             .map(|att| {
                 let picture = (att.kind == AttachmentKind::Image).then(|| {
-                    let (picture, next) = cache.picture(att, PictureSize::Thumbnail);
+                    let (picture, next, blob_req) =
+                        cache.picture_or_request(att, PictureSize::Thumbnail);
                     job = job.take().or(next);
+                    if let Some(sha) = blob_req {
+                        blob_requests.push(sha);
+                    }
                     picture
                 });
                 let key = (att.id, AttachmentPreviewFingerprint::compute(att));
@@ -420,7 +624,12 @@ impl ShaleRootView {
                 }
             })
             .collect();
-        Some(AttachmentStrip { chips, opened, job })
+        Some(AttachmentStrip {
+            chips,
+            opened,
+            job,
+            blob_requests,
+        })
     }
 
     /// Opens the preview of one attachment of a sent message, or closes it if it is open.
@@ -488,6 +697,12 @@ pub(crate) fn render_attachment_strip(
 
     if let Some(job) = strip.job {
         start_decode(view, job, cx);
+    }
+    if !strip.blob_requests.is_empty() {
+        let on_command = &view.read(cx).on_command;
+        for sha256 in strip.blob_requests {
+            on_command(AppCommand::LoadAttachmentBlob { sha256 });
+        }
     }
     let ui = UiFontScale::from_app(cx);
     let opened_index = strip.opened.as_ref().map(|opened| opened.index);
@@ -657,17 +872,66 @@ pub(crate) fn render_attachment_strip(
         .into_any_element()
 }
 
-/// Returns the picture of a composer attachment and starts its decode if needed.
+fn resolve_attachment_text_preview(
+    cache: &mut AttachmentCache,
+    preview_cache: &RefCell<ComposerAttachmentPreviewCache>,
+    att: &Attachment,
+    blob_requests: &mut Vec<String>,
+) -> SharedString {
+    if att.kind != AttachmentKind::Image
+        && !att.is_pdf()
+        && att.data_base64.is_none()
+        && att.blob_sha256.is_some()
+    {
+        let fingerprint = AttachmentPreviewFingerprint::compute(att);
+        if let Some(cached) = preview_cache.borrow().peek(att.id, fingerprint) {
+            cached
+        } else {
+            if let Some(sha) = cache.request_text_preview(att, fingerprint) {
+                blob_requests.push(sha);
+            }
+            SharedString::new_static("Loading preview…")
+        }
+    } else {
+        cached_attachment_preview_body(preview_cache, att)
+    }
+}
+
+/// Returns a preview body for a composer attachment, requesting lazy blob bytes when needed.
+pub(crate) fn composer_text_preview(
+    cache: &RefCell<AttachmentCache>,
+    preview_cache: &RefCell<ComposerAttachmentPreviewCache>,
+    att: &Attachment,
+    on_command: &dyn Fn(AppCommand),
+) -> SharedString {
+    let mut blob_requests = Vec::new();
+    let preview = resolve_attachment_text_preview(
+        &mut cache.borrow_mut(),
+        preview_cache,
+        att,
+        &mut blob_requests,
+    );
+    for sha256 in blob_requests {
+        on_command(AppCommand::LoadAttachmentBlob { sha256 });
+    }
+    preview
+}
+
+/// Returns the picture of a composer attachment, requesting lazy blob bytes or decoding as needed.
 pub(crate) fn composer_picture(
     cache: &RefCell<AttachmentCache>,
     att: &Attachment,
     size: PictureSize,
     view: &Entity<ShaleRootView>,
+    on_command: &dyn Fn(AppCommand),
     cx: &mut App,
 ) -> Picture {
-    let (picture, job) = cache.borrow_mut().picture(att, size);
+    let (picture, job, blob_req) = cache.borrow_mut().picture_or_request(att, size);
     if let Some(job) = job {
         start_decode(view, job, cx);
+    }
+    if let Some(sha256) = blob_req {
+        on_command(AppCommand::LoadAttachmentBlob { sha256 });
     }
     picture
 }
@@ -700,6 +964,7 @@ mod tests {
             size_bytes: data.len() as u64,
             path: None,
             data_base64: Some(encode_base64(data)),
+            blob_sha256: None,
         }
     }
 
@@ -826,5 +1091,99 @@ mod tests {
         cache.finish(running.expect("decode starts").key, ready());
         assert_eq!((cache.ready_count(), cache.evicted.len()), (0, 1));
         assert!(cache.picture(&first, PictureSize::Thumbnail).1.is_some());
+    }
+
+    #[test]
+    fn blob_loaded_discards_evicted_waiters_and_bounds_decode_queue() {
+        let mut cache = AttachmentCache::default();
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let capacity = PictureSize::Thumbnail.cache_capacity();
+        let mut first = attachment(b"x");
+        first.data_base64 = None;
+        first.blob_sha256 = Some(sha_a.clone());
+
+        cache.begin_render();
+        let (pic, job, req) = cache.picture_or_request(&first, PictureSize::Thumbnail);
+        assert!(matches!(pic, Picture::Loading));
+        assert!(job.is_none());
+        assert_eq!(req.as_deref(), Some(sha_a.as_str()));
+
+        // Advance render passes so `first` can be evicted while still Loading.
+        for _ in 0..3 {
+            cache.begin_render();
+        }
+        for idx in 0..capacity {
+            let mut filler = attachment(format!("f{idx}").as_bytes());
+            filler.data_base64 = Some(encode_base64(format!("f{idx}").as_bytes()));
+            let (_, filler_job) = cache.picture(&filler, PictureSize::Thumbnail);
+            cache.finish(filler_job.expect("filler decode").key, ready());
+        }
+        assert!(
+            cache.waiting_pictures.is_empty(),
+            "evicting a Loading entry must prune its waiter"
+        );
+
+        // Delivering the evicted blob does not enqueue a decode or report a UI match.
+        let payload_small = encode_base64(b"tiny-png");
+        let (previews, next_job, matched) = cache.on_blob_loaded(&sha_a, Some(&payload_small));
+        assert!(previews.is_empty());
+        assert!(next_job.is_none());
+        assert!(!matched);
+        assert!(cache.pending_decodes.is_empty());
+
+        // Start one active decode so subsequent blobs must wait in pending_decodes.
+        let mut cache = AttachmentCache::default();
+        let active = attachment(b"active");
+        let active_key = cache
+            .picture(&active, PictureSize::Thumbnail)
+            .1
+            .expect("active decode")
+            .key;
+        let mut oversized_a = attachment(b"big-a");
+        oversized_a.data_base64 = None;
+        oversized_a.blob_sha256 = Some(sha_a.clone());
+        let mut oversized_b = attachment(b"big-b");
+        oversized_b.data_base64 = None;
+        oversized_b.blob_sha256 = Some(sha_b.clone());
+        let (_, _, req_a) = cache.picture_or_request(&oversized_a, PictureSize::Preview);
+        let (_, _, req_b) = cache.picture_or_request(&oversized_b, PictureSize::Preview);
+        assert_eq!(req_a.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(req_b.as_deref(), Some(sha_b.as_str()));
+
+        let big_payload = "A".repeat(20 * 1024 * 1024);
+        let (_, _, matched_a) = cache.on_blob_loaded(&sha_a, Some(&big_payload));
+        assert!(matched_a);
+        assert_eq!(cache.pending_decodes.len(), 1);
+        // Second 20 MiB blob exceeds MAX_PENDING_DECODE_BYTES (28 MiB), so it is dropped
+        // and its picture entry removed to be re-requested after the active decode finishes.
+        let (_, _, matched_b) = cache.on_blob_loaded(&sha_b, Some(&big_payload));
+        assert!(!matched_b);
+        assert_eq!(cache.pending_decodes.len(), 1);
+        assert!(cache.queued_decode_bytes() <= MAX_PENDING_DECODE_BYTES);
+        assert!(cache.pictures.iter().all(|e| e.key.0.0 != oversized_b.id));
+        cache.finish(active_key, Picture::Unavailable);
+    }
+
+    #[test]
+    fn lazy_pdf_preview_does_not_request_blob() {
+        let cache = RefCell::new(AttachmentCache::default());
+        let preview_cache = RefCell::new(ComposerAttachmentPreviewCache::default());
+        let requested = RefCell::new(Vec::new());
+        let pdf = Attachment {
+            id: AttachmentId::new(),
+            name: "spec.pdf".into(),
+            mime_type: "application/pdf".into(),
+            kind: AttachmentKind::File,
+            size_bytes: 2048,
+            path: None,
+            data_base64: None,
+            blob_sha256: Some("c".repeat(64)),
+        };
+        let preview = composer_text_preview(&cache, &preview_cache, &pdf, &|cmd| {
+            requested.borrow_mut().push(cmd);
+        });
+        assert_eq!(preview.as_ref(), "PDF document (application/pdf) · 2.0 KB");
+        assert!(requested.borrow().is_empty());
     }
 }

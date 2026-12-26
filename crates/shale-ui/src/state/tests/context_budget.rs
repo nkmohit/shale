@@ -143,6 +143,7 @@ fn context_budget_counts_tools_knowledge_images_and_reserved_output() {
         size_bytes: 1,
         path: None,
         data_base64: Some("AAAA".into()),
+        blob_sha256: None,
     });
     state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::Images {
         sizes: vec![(
@@ -302,6 +303,7 @@ fn chips_and_readout_agree_with_the_gauge() {
         size_bytes: 1,
         path: None,
         data_base64: Some(data),
+        blob_sha256: None,
     };
     let log = shale_core::encode_base64("one line of a log file\n".repeat(500).as_bytes());
     state.composer_attachments = vec![

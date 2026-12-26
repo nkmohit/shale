@@ -537,6 +537,9 @@ impl ShaleRootView {
         for image in self.attachment_cache.get_mut().clear() {
             cx.drop_image(image, None);
         }
+        if let Ok(mut cache) = self.generated_image_cache.try_borrow_mut() {
+            cache.clear_pending();
+        }
         self.other_branch_versions = None;
         if let Ok(mut cache) = self.approval_preview_cache.try_borrow_mut() {
             cache.clear();

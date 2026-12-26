@@ -61,6 +61,7 @@ fn test_image(name: &str, bytes: usize) -> Attachment {
         size_bytes: bytes as u64,
         path: None,
         data_base64: Some("A".repeat(bytes.div_ceil(3) * 4)),
+        blob_sha256: None,
     }
 }
 
@@ -98,5 +99,6 @@ fn test_text_attachment(name: &str, body: &str) -> Attachment {
         size_bytes: body.len() as u64,
         path: None,
         data_base64: Some(shale_core::encode_base64(body.as_bytes())),
+        blob_sha256: None,
     }
 }

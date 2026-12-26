@@ -207,6 +207,7 @@ fn repeated_frames_do_not_recount_the_draft_or_its_attachments(cx: &mut TestAppC
         size_bytes: text.len() as u64,
         path: None,
         data_base64: Some(shale_core::encode_base64(text.as_bytes())),
+        blob_sha256: None,
     }];
     let (handle, view) = mount(cx, state);
 

@@ -593,6 +593,8 @@ pub enum AppCommand {
     PreviewArtifact { revision: ArtifactRevision },
     /// Saves a generated image to the export folder off the UI thread.
     SaveImage { attachment: Box<Attachment> },
+    /// Fetches raw attachment bytes from content-addressed blob storage for on-demand UI preview.
+    LoadAttachmentBlob { sha256: String },
     /// Writes a checked copy of the whole database into the export folder.
     ///
     /// Never replaces an existing file.

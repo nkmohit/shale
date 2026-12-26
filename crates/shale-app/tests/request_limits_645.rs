@@ -97,6 +97,7 @@ async fn continue_image_heavy_conversation(kind: ProviderKind, sse: &str) {
             size_bytes: png.len() as u64,
             path: None,
             data_base64: Some(shale_core::encode_base64(png)),
+            blob_sha256: None,
         }];
         store.insert_message(&message).expect("message");
         parent = Some(message.id);
@@ -208,7 +209,8 @@ async fn continue_image_heavy_conversation(kind: ProviderKind, sse: &str) {
         "told once, not on every turn: {notices:?}"
     );
     assert!(notices[0].contains("shot-0.png"), "{notices:?}");
-    let tree = store.load_tree(conversation.id).expect("tree");
+    let mut tree = store.load_tree(conversation.id).expect("tree");
+    store.hydrate_tree(&mut tree).expect("hydrate tree");
     for message in &stored {
         let saved = tree.get(message.id).expect("message");
         assert_eq!(saved.content, message.content);

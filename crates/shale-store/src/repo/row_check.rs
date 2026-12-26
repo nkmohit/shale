@@ -190,6 +190,26 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
             Ok(())
         },
     },
+    RowCheck {
+        table: "attachment_blobs",
+        columns: "sha256, mime, size, bytes",
+        decode: |r| {
+            let sha256: String = r.get(0)?;
+            if !crate::attachments::is_valid_sha256_hex(&sha256) {
+                return Err(StoreError::corrupt("attachment blob hash", sha256));
+            }
+            r.get::<_, String>(1)?;
+            let size: i64 = r.get(2)?;
+            let bytes: Vec<u8> = r.get(3)?;
+            if size < 0 || i64::try_from(bytes.len()).ok() != Some(size) {
+                return Err(StoreError::corrupt("attachment blob size", sha256));
+            }
+            if crate::attachments::sha256_hex(&bytes) != sha256 {
+                return Err(StoreError::corrupt("attachment blob checksum", sha256));
+            }
+            Ok(())
+        },
+    },
 ];
 
 /// Tables without a rowid. `columns` lists all of them.
@@ -211,6 +231,18 @@ pub(crate) const KEYED_ROW_CHECKS: &[RowCheck] = &[
             parse_id::<ConversationId>("conversation id", &r.get::<_, String>(0)?)?;
             parse_id::<MessageId>("branch choice parent", &r.get::<_, String>(1)?)?;
             parse_id::<MessageId>("branch choice child", &r.get::<_, String>(2)?)?;
+            Ok(())
+        },
+    },
+    RowCheck {
+        table: "message_attachment_blobs",
+        columns: "message_id, sha256",
+        decode: |r| {
+            parse_id::<MessageId>("attachment blob message", &r.get::<_, String>(0)?)?;
+            let sha256: String = r.get(1)?;
+            if !crate::attachments::is_valid_sha256_hex(&sha256) {
+                return Err(StoreError::corrupt("attachment blob hash", sha256));
+            }
             Ok(())
         },
     },

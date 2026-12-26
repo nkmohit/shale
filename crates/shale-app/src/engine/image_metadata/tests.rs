@@ -554,6 +554,7 @@ fn history_images_are_cleaned_and_other_attachments_are_not_touched() {
         size_bytes: bytes.len() as u64,
         path: None,
         data_base64: Some(shale_core::encode_base64(bytes)),
+        blob_sha256: None,
     };
     let text_file = attachment(AttachmentKind::File, "text/plain", &jpeg_with_metadata(1));
     let clean = attachment(
@@ -596,6 +597,7 @@ fn images_that_cannot_be_cleaned_are_replaced_by_a_note() {
         size_bytes: 1,
         path: None,
         data_base64: Some(data_base64),
+        blob_sha256: None,
     };
     let heic = shale_core::encode_base64(b"\0\0\0\x18ftypheic");
     let clean = attachment(

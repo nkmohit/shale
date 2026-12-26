@@ -1602,6 +1602,7 @@ fn make_test_attachment(
         size_bytes: body.len() as u64,
         path: None,
         data_base64: Some(shale_core::encode_base64(body.as_bytes())),
+        blob_sha256: None,
     }
 }
 

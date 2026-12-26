@@ -30,6 +30,7 @@ fn image() -> Attachment {
         size_bytes: 3,
         path: None,
         data_base64: Some("AAAA".into()),
+        blob_sha256: None,
     }
 }
 

@@ -409,6 +409,7 @@ async fn a_gemini_picture_request_holds_the_prompt_and_nothing_else_from_the_cha
         size_bytes: 70,
         path: None,
         data_base64: Some(shale_bench::mock_server::MOCK_IMAGE_PNG_BASE64.into()),
+        blob_sha256: None,
     };
     // A chat with a local model, with a picture in it.
     let conversation = Conversation::new("Private");

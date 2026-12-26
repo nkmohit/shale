@@ -159,6 +159,7 @@ fn fts5_never_indexes_attachment_base64_blobs() {
         size_bytes: 1024,
         path: None,
         data_base64: Some("UNIQUEBASE64NEEDLEXYZ987654321".into()),
+        blob_sha256: None,
     });
     store.insert_message(&msg).unwrap();
 
@@ -753,6 +754,7 @@ fn fts5_searches_reasoning_tool_calls_and_attachments_without_binary_blobs() {
         size_bytes: 42,
         path: Some("/Users/private/secret_local_folder/architecture-spec.pdf".into()),
         data_base64: Some(pdf_b64.clone()),
+        blob_sha256: None,
     });
     msg.attachments.push(Attachment {
         id: AttachmentId::new(),
@@ -762,6 +764,7 @@ fn fts5_searches_reasoning_tool_calls_and_attachments_without_binary_blobs() {
         size_bytes: 41,
         path: None,
         data_base64: Some(text_b64.clone()),
+        blob_sha256: None,
     });
     store.insert_message(&msg).unwrap();
 
@@ -882,6 +885,7 @@ fn v25_to_v26_migration_backfills_extended_fields_and_preserves_streaming_deferr
         size_bytes: 100,
         path: None,
         data_base64: Some("LEGACY_PDF_B64_NEVER_INDEX".into()),
+        blob_sha256: None,
     });
 
     let mut streaming = Message::assistant(

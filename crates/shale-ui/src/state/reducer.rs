@@ -2345,7 +2345,8 @@ impl ShaleUiState {
             }
             CoreEvent::OpenUrlActionRequested { .. }
             | CoreEvent::ImportFileProposed { .. }
-            | CoreEvent::McpInstallProposed { .. } => {}
+            | CoreEvent::McpInstallProposed { .. }
+            | CoreEvent::AttachmentBlobLoaded { .. } => {}
         }
         effect
     }

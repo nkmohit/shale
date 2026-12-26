@@ -118,6 +118,7 @@ impl<'a> AttachmentBuilder<'a> {
             size_bytes: bytes.len() as u64,
             path: Some(MCP_ATTACHMENT_PATH.to_owned()),
             data_base64: Some(shale_core::encode_base64(bytes)),
+            blob_sha256: None,
         });
     }
 
@@ -149,6 +150,7 @@ impl<'a> AttachmentBuilder<'a> {
             size_bytes: framed.len() as u64,
             path: Some(MCP_ATTACHMENT_PATH.to_owned()),
             data_base64: Some(shale_core::encode_base64(framed.as_bytes())),
+            blob_sha256: None,
         });
     }
 

@@ -16,6 +16,7 @@ fn sample_attachment(kind: AttachmentKind, name: &str, size_bytes: u64) -> Attac
         size_bytes,
         path: Some(name.into()),
         data_base64: None,
+        blob_sha256: None,
     }
 }
 
@@ -491,6 +492,7 @@ fn compaction_prompt_includes_tool_calls_textual_attachments_and_reasoning() {
             size_bytes: text_body.len() as u64,
             path: Some("/Users/alice/private/service.rs".into()),
             data_base64: Some(text_b64.clone()),
+            blob_sha256: None,
         },
         Attachment {
             id: AttachmentId::new(),
@@ -500,6 +502,7 @@ fn compaction_prompt_includes_tool_calls_textual_attachments_and_reasoning() {
             size_bytes: 43,
             path: Some("/Users/alice/private/policy.pdf".into()),
             data_base64: Some(extracted_pdf_b64),
+            blob_sha256: None,
         },
         Attachment {
             id: AttachmentId::new(),
@@ -509,6 +512,7 @@ fn compaction_prompt_includes_tool_calls_textual_attachments_and_reasoning() {
             size_bytes: raw_pdf_bin.len() as u64,
             path: Some("/Users/alice/private/raw-bin.pdf".into()),
             data_base64: Some(raw_pdf_bin_b64.clone()),
+            blob_sha256: None,
         },
         Attachment {
             id: AttachmentId::new(),
@@ -518,6 +522,7 @@ fn compaction_prompt_includes_tool_calls_textual_attachments_and_reasoning() {
             size_bytes: raw_pdf_ascii.len() as u64,
             path: Some("/Users/alice/private/raw-ascii.pdf".into()),
             data_base64: Some(raw_pdf_ascii_b64.clone()),
+            blob_sha256: None,
         },
         Attachment {
             id: AttachmentId::new(),
@@ -527,6 +532,7 @@ fn compaction_prompt_includes_tool_calls_textual_attachments_and_reasoning() {
             size_bytes: 12,
             path: Some("/Users/alice/private/blob.bin".into()),
             data_base64: Some(bin_b64.clone()),
+            blob_sha256: None,
         },
         Attachment {
             id: AttachmentId::new(),
@@ -536,6 +542,7 @@ fn compaction_prompt_includes_tool_calls_textual_attachments_and_reasoning() {
             size_bytes: 100,
             path: Some("/Users/alice/private/meta-only.txt".into()),
             data_base64: None,
+            blob_sha256: None,
         },
         Attachment {
             id: AttachmentId::new(),
@@ -545,6 +552,7 @@ fn compaction_prompt_includes_tool_calls_textual_attachments_and_reasoning() {
             size_bytes: 24,
             path: Some("/Users/alice/private/diagram.png".into()),
             data_base64: Some(img_b64.clone()),
+            blob_sha256: None,
         },
         Attachment {
             id: AttachmentId::new(),
@@ -554,6 +562,7 @@ fn compaction_prompt_includes_tool_calls_textual_attachments_and_reasoning() {
             size_bytes: 24,
             path: Some(MCP_ATTACHMENT_PATH.into()),
             data_base64: Some(mcp_img_b64.clone()),
+            blob_sha256: None,
         },
     ];
     // User-role reasoning must not be rendered as assistant reasoning.
@@ -677,6 +686,7 @@ fn compaction_prompt_bounds_large_multibyte_items_and_sanitizes_imported_message
         size_bytes: huge_text.len() as u64,
         path: Some("/var/private/log.txt".into()),
         data_base64: Some(encode_base64(huge_text.as_bytes())),
+        blob_sha256: None,
     });
 
     let mut imported_assistant = Message::assistant(

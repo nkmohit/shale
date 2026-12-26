@@ -16,6 +16,7 @@ fn attachment(name: &str, kind: AttachmentKind, data: &[u8]) -> Attachment {
         size_bytes: data.len() as u64,
         path: None,
         data_base64: Some(encode_base64(data)),
+        blob_sha256: None,
     }
 }
 

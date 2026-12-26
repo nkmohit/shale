@@ -459,6 +459,7 @@ fn parse_claude_attachments(
                     size_bytes,
                     path: None,
                     data_base64: None,
+                    blob_sha256: None,
                 });
             }
         }
@@ -486,6 +487,7 @@ fn parse_claude_attachments(
                     size_bytes: fo.get("file_size").and_then(Value::as_u64).unwrap_or(0),
                     path: None,
                     data_base64: None,
+                    blob_sha256: None,
                 });
             }
         }

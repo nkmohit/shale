@@ -61,6 +61,7 @@ fn estimate_next_turn_budget_does_not_double_count_history_and_flags_small_windo
         size_bytes: 16_000,
         path: Some("design.md".into()),
         data_base64: None,
+        blob_sha256: None,
     };
     let draft = "Summarize our remaining milestones for this release.";
 

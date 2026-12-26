@@ -51,7 +51,8 @@ pub(super) fn estimate_message_bytes(msg: &Message) -> usize {
             .saturating_add(att.name.capacity())
             .saturating_add(att.mime_type.capacity())
             .saturating_add(att.path.as_ref().map_or(0, String::capacity))
-            .saturating_add(att.data_base64.as_ref().map_or(0, String::capacity));
+            .saturating_add(att.data_base64.as_ref().map_or(0, String::capacity))
+            .saturating_add(att.blob_sha256.as_ref().map_or(0, String::capacity));
     }
     for tc in &msg.tool_calls {
         bytes = bytes
@@ -405,6 +406,7 @@ impl TreeCache {
             let old_bytes = estimate_message_bytes(slot);
             for cached in &mut slot.attachments {
                 if cached.kind == AttachmentKind::Image
+                    && cached.data_base64.is_some()
                     && let Some(cleaned) = message.attachments.iter().find(|a| a.id == cached.id)
                     && cached.data_base64 != cleaned.data_base64
                 {

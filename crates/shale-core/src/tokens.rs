@@ -289,7 +289,10 @@ pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
 /// [`ImageSize`] and call [`ImageTokenRule::tokens`] instead.
 #[must_use]
 pub fn estimate_attachment_tokens_for(attachment: &Attachment, rule: ImageTokenRule) -> usize {
-    if attachment.data_base64.is_none() && attachment.path.is_none() {
+    if attachment.data_base64.is_none()
+        && attachment.blob_sha256.is_none()
+        && attachment.path.is_none()
+    {
         return 0;
     }
     if let Some(data) = inline_image_data(attachment) {

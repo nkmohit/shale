@@ -348,6 +348,7 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
     }
     repair_conversations(dest)?;
     reconnect_orphaned_messages(dest)?;
+    crate::attachments::repair_attachment_blobs_tx(dest)?;
     dest.execute(
         "DELETE FROM branch_choices
          WHERE conversation_id NOT IN (SELECT id FROM conversations)",
@@ -423,7 +424,39 @@ SELECT seq,
        shale_fts_text(content),
        shale_fts_text(COALESCE(reasoning, '')),
        shale_fts_text(shale_fts_tool_text(tool_calls_json)),
-       shale_fts_text(shale_fts_attachment_text(attachments_json)),
+       CASE WHEN attachments_json = '[]' THEN '' ELSE COALESCE((
+           SELECT shale_fts_text(COALESCE(
+               shale_fts_join_bounded(
+                   shale_fts_attachment_entry(
+                       json_extract(j.value, '$.name'),
+                       json_extract(j.value, '$.mime_type'),
+                       json_extract(j.value, '$.kind'),
+                       json_extract(j.value, '$.path'),
+                       json_extract(j.value, '$.data_base64'),
+                       CASE WHEN ab.sha256 IS NOT NULL THEN substr(ab.bytes, 1, 131072) END,
+                       ab.size
+                   )
+               ),
+               ''
+           ))
+           FROM json_each(
+               CASE
+                   WHEN json_valid(messages.attachments_json)
+                    AND json_type(messages.attachments_json) = 'array'
+                   THEN messages.attachments_json
+                   ELSE '[]'
+               END
+           ) j
+           LEFT JOIN attachment_blobs ab
+             ON json_type(j.value) = 'object'
+            AND json_extract(j.value, '$.data_base64') IS NULL
+            AND ab.sha256 = json_extract(j.value, '$.blob_sha256')
+            AND shale_fts_is_textual_attachment(
+                   json_extract(j.value, '$.name'),
+                   json_extract(j.value, '$.mime_type'),
+                   json_extract(j.value, '$.kind')
+                ) = 1
+       ), '') END,
        conversation_id,
        id
 FROM messages
@@ -439,7 +472,13 @@ INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES ('rebuild');
 
 /// Whether schema version 1 already had `table`.
 fn is_initial_table(table: &str) -> bool {
-    !["prompt_templates", "usage_ledger", "reply_ratings"].contains(&table)
+    ![
+        "prompt_templates",
+        "usage_ledger",
+        "reply_ratings",
+        "attachment_blobs",
+    ]
+    .contains(&table)
         && !table.starts_with("knowledge_")
 }
 
@@ -551,7 +590,11 @@ fn copy_table(
         .into_iter()
         .filter(|column| source_columns.contains(column))
         .collect();
-    let key = if table == "app_settings" { "key" } else { "id" };
+    let key = match table {
+        "app_settings" => "key",
+        "attachment_blobs" => "sha256",
+        _ => "id",
+    };
     let Some(key_position) = columns.iter().position(|column| column == key) else {
         return Ok(MissingRows::UNKNOWN);
     };

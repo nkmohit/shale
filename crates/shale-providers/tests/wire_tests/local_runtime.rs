@@ -106,6 +106,7 @@ async fn ollama_chat_replays_tools_and_images_in_the_native_format() {
         size_bytes: 3,
         path: None,
         data_base64: Some("cG5n".into()),
+        blob_sha256: None,
     }];
     let mut record = ToolCallRecord::pending("files", "read", json!({ "path": "a.txt" }));
     record.provider_call_id = Some("call_1".into());

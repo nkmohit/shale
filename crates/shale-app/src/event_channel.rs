@@ -251,7 +251,8 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::OpenUrlActionRequested { .. }
         | CoreEvent::ImportFileProposed { .. }
         | CoreEvent::McpInstallProposed { .. }
-        | CoreEvent::StreamContextTrimmed { .. } => Delivery::Always,
+        | CoreEvent::StreamContextTrimmed { .. }
+        | CoreEvent::AttachmentBlobLoaded { .. } => Delivery::Always,
     }
 }
 

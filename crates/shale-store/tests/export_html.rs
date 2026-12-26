@@ -74,6 +74,7 @@ fn attachment(name: &str, kind: AttachmentKind, data: Option<String>) -> Attachm
         size_bytes: 1,
         path: None,
         data_base64: data,
+        blob_sha256: None,
     }
 }
 

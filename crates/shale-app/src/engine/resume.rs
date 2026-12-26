@@ -527,10 +527,11 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
             }
         };
 
-        let history: Vec<Message> = match message.parent_id {
+        let mut history: Vec<Message> = match message.parent_id {
             Some(parent_id) => tree.active_path(parent_id).into_iter().cloned().collect(),
             None => Vec::new(),
         };
+        store.hydrate_messages(&mut history)?;
         // A compaction that finished after the click has made its summary the active
         // leaf. The reply must not grow on a branch the user cannot see, where the
         // next message would also miss it.

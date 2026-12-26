@@ -13,8 +13,8 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize, Serializer};
 use shale_core::{
-    Attachment, Conversation, ConversationId, ConversationTree, KnowledgeCitation, Message,
-    MessageStatus, ModelParams, ReplyRating, Role, StreamErrorKind,
+    Conversation, ConversationId, ConversationTree, KnowledgeCitation, Message, MessageStatus,
+    ModelParams, ReplyRating, Role, StreamErrorKind,
 };
 
 use crate::error::{StoreError, StoreResult};
@@ -191,7 +191,7 @@ pub(crate) fn redact_private_details(message: &Message) -> Cow<'_, Message> {
         && message
             .attachments
             .iter()
-            .all(Attachment::is_source_redacted)
+            .all(|att| att.is_source_redacted() && att.blob_sha256.is_none())
         && message.tool_calls.iter().all(|c| c.destination.is_none())
     {
         return Cow::Borrowed(message);
@@ -200,6 +200,7 @@ pub(crate) fn redact_private_details(message: &Message) -> Cow<'_, Message> {
     let mut message = message.clone();
     for attachment in &mut message.attachments {
         attachment.redact_source();
+        attachment.blob_sha256 = None;
     }
     message.citations = citations;
     for call in &mut message.tool_calls {
@@ -328,7 +329,7 @@ fn ensure_importable_size(bytes: usize, limit: usize) -> StoreResult<()> {
 
 /// Rebuilds a [`ConversationTree`] from [`export_conversation_json`] output.
 pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
-    let parsed: JsonExportOwned = serde_json::from_str(json)?;
+    let mut parsed: JsonExportOwned = serde_json::from_str(json)?;
     if parsed.format != EXPORT_FORMAT {
         return Err(StoreError::Import(format!(
             "unrecognised export format {:?}",
@@ -345,6 +346,11 @@ pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
             "export version {} is newer than supported version {EXPORT_VERSION}",
             parsed.version
         )));
+    }
+    for message in &mut parsed.messages {
+        for attachment in &mut message.attachments {
+            attachment.blob_sha256 = None;
+        }
     }
     Ok(ConversationTree::from_messages(
         parsed.conversation.into_conversation(),

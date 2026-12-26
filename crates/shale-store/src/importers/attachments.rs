@@ -74,6 +74,7 @@ pub(super) fn media_attachments(
                 size_bytes: details.size_bytes,
                 path: None,
                 data_base64: None,
+                blob_sha256: None,
             })
         })
         .collect()

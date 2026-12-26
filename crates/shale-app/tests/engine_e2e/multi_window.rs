@@ -292,6 +292,7 @@ async fn concurrent_create_conversation_correlates_request_ids_across_windows_in
         size_bytes: 5,
         path: None,
         data_base64: Some(shale_core::encode_base64(b"alpha")),
+        blob_sha256: None,
     };
     let att_b = shale_core::Attachment {
         id: shale_core::AttachmentId::new(),
@@ -301,6 +302,7 @@ async fn concurrent_create_conversation_correlates_request_ids_across_windows_in
         size_bytes: 4,
         path: None,
         data_base64: Some(shale_core::encode_base64(b"beta")),
+        blob_sha256: None,
     };
 
     // Replay real broadcast events into two independent window states in both orders.
@@ -391,6 +393,7 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
         size_bytes: 12,
         path: None,
         data_base64: Some(shale_core::encode_base64(b"saved draft!")),
+        blob_sha256: None,
     };
 
     let mut ui = shale_ui::ShaleUiState::default();

@@ -373,6 +373,7 @@ async fn attached_photos_leave_less_room_for_tool_images() {
             size_bytes: photo_bytes as u64,
             path: None,
             data_base64: Some(encode_base64(&photo)),
+            blob_sha256: None,
             kind: AttachmentKind::Image,
         });
         let report = req.tool_image_report.clone();

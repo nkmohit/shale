@@ -2453,6 +2453,7 @@ mod tests {
                 size_bytes: 8,
                 path: None,
                 data_base64: data.map(str::to_owned),
+                blob_sha256: None,
             }];
             message
         };

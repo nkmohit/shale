@@ -516,6 +516,7 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
             size_bytes: 1024,
             path: Some("/tmp/mock-screenshot.png".into()),
             data_base64: Some("iVBORw0KGgo=".into()),
+            blob_sha256: None,
         };
         view.update(cx, |v, cx| {
             v.apply_core_event(
@@ -1188,6 +1189,7 @@ fn edit_test_attachment(name: &str) -> shale_core::Attachment {
         size_bytes: 4,
         path: None,
         data_base64: Some("iVBORw==".into()),
+        blob_sha256: None,
     }
 }
 
@@ -1668,6 +1670,7 @@ fn state_with_staged_image(supports_vision: Option<bool>) -> shale_ui::ShaleUiSt
         size_bytes: 8,
         path: None,
         data_base64: Some("iVBORw0KGgo=".into()),
+        blob_sha256: None,
     }];
     state
 }
@@ -2470,6 +2473,7 @@ fn dropped_file_is_attached_only_to_the_window_that_received_it(cx: &mut TestApp
                 size_bytes: 5,
                 path: Some("notes.md".into()),
                 data_base64: Some("bm90ZXM=".into()),
+                blob_sha256: None,
             },
             source_url: None,
         },

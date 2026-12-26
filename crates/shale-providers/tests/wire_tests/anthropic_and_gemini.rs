@@ -586,6 +586,7 @@ async fn anthropic_never_emits_empty_text_blocks_and_guards_leading_assistant_tu
         size_bytes: 128,
         path: None,
         data_base64: None,
+        blob_sha256: None,
     });
 
     let mut s = anthropic
@@ -613,6 +614,7 @@ async fn anthropic_never_emits_empty_text_blocks_and_guards_leading_assistant_tu
         size_bytes: 4,
         path: None,
         data_base64: Some(base64::engine::general_purpose::STANDARD.encode(b"\x89PNG")),
+        blob_sha256: None,
     });
     let mut s = anthropic
         .stream_chat(
@@ -837,6 +839,7 @@ async fn anthropic_image_blocks_respect_size_limit_and_carry_the_sniffed_media_t
             size_bytes: size as u64,
             path: None,
             data_base64: Some(STANDARD.encode(&webp)),
+            blob_sha256: None,
         });
         let result = anthropic
             .stream_chat(

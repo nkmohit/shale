@@ -616,6 +616,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         size_bytes: 14_540,
         path: Some("docs/shale_architecture.md".into()),
         data_base64: None,
+        blob_sha256: None,
     }];
 
     let quick_ask = QuickAskState {

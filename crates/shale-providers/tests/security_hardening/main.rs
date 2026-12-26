@@ -93,6 +93,7 @@ fn image_attachment(name: &str, mime: &str, raw_bytes: &[u8]) -> Attachment {
         size_bytes: raw_bytes.len() as u64,
         path: None,
         data_base64: Some(encoded),
+        blob_sha256: None,
     }
 }
 
@@ -106,5 +107,6 @@ fn text_attachment(name: &str, content: &[u8]) -> Attachment {
         size_bytes: content.len() as u64,
         path: None,
         data_base64: Some(encoded),
+        blob_sha256: None,
     }
 }

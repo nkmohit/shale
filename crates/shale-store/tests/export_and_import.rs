@@ -39,6 +39,7 @@ fn export_markdown_and_json_roundtrip_with_branches_and_metadata() {
         size_bytes: 512,
         path: None,
         data_base64: Some("SECRETBASE64PAYLOADNOTINMARKDOWN".into()),
+        blob_sha256: None,
     });
     let u1_id = tree.insert_message(u1).unwrap();
 
@@ -140,6 +141,7 @@ fn tree_with_old_attachment_sources() -> (ConversationTree, Message) {
             size_bytes: 4,
             path: path.map(str::to_owned),
             data_base64: Some("Qm9keQ==".into()),
+            blob_sha256: None,
         };
         expected.attachments.push(Attachment {
             name: safe_name.into(),

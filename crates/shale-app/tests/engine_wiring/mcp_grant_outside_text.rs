@@ -19,6 +19,7 @@ fn attachment(kind: AttachmentKind, path: Option<&str>) -> Attachment {
         size_bytes: text.len() as u64,
         path: path.map(str::to_owned),
         data_base64: Some(encode_base64(text.as_bytes())),
+        blob_sha256: None,
     }
 }
 

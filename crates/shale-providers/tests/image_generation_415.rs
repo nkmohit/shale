@@ -296,6 +296,7 @@ async fn unusable_requests_and_replies_are_errors() {
         size_bytes: PNG.len() as u64,
         path: None,
         data_base64: Some(encode_base64(PNG)),
+        blob_sha256: None,
     });
     let err = run(&openai, req).await.expect_err("input image");
     assert!(matches!(err, ProviderError::InvalidConfig(_)), "{err}");

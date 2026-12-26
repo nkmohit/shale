@@ -75,6 +75,7 @@ fn conversation_with_large_images_exports_and_imports_above_the_general_limit() 
         size_bytes: 20 * 1024 * 1024,
         path: None,
         data_base64: Some(encoded.clone()),
+        blob_sha256: None,
     };
     tree.get_mut(prompt).unwrap().attachments = (0..5).map(image).collect();
 
@@ -87,7 +88,15 @@ fn conversation_with_large_images_exports_and_imports_above_the_general_limit() 
     let from_file = mem_store();
     let report = import_auto_file(&from_file, &path, ImportOptions::default()).unwrap();
     assert_eq!(report.messages_imported, 2);
-    let loaded = from_file.load_tree(id.to_foreign()).unwrap();
+    let mut loaded = from_file.load_tree(id.to_foreign()).unwrap();
+    let lazy_attachments = &loaded.get(prompt.to_foreign()).unwrap().attachments;
+    assert_eq!(lazy_attachments.len(), 5);
+    assert!(
+        lazy_attachments
+            .iter()
+            .all(|a| a.data_base64.is_none() && a.blob_sha256.is_some())
+    );
+    from_file.hydrate_tree(&mut loaded).unwrap();
     let attachments = &loaded.get(prompt.to_foreign()).unwrap().attachments;
     assert_eq!(attachments.len(), 5);
     assert!(

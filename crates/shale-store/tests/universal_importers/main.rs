@@ -319,6 +319,7 @@ fn sample_shale_tree_and_json() -> (ConversationTree, String) {
         size_bytes: 2048,
         path: None,
         data_base64: None,
+        blob_sha256: None,
     });
     let u1_id = tree.insert_message(u1).unwrap();
 

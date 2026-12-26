@@ -1093,6 +1093,7 @@ fn pdf_attachment_serializes_as_file_part_for_openai_and_openrouter() {
         size_bytes: pdf_bytes.len() as u64,
         path: None,
         data_base64: Some(b64.clone()),
+        blob_sha256: None,
     });
 
     for (kind, model) in [
@@ -1135,6 +1136,7 @@ fn pdf_attachment_is_not_sent_natively_or_as_raw_text_for_fallback_providers() {
         size_bytes: pdf_bytes.len() as u64,
         path: None,
         data_base64: Some(shale_core::encode_base64(pdf_bytes)),
+        blob_sha256: None,
     });
 
     for (kind, model) in [

@@ -201,8 +201,18 @@ impl ImageUsage {
     /// image with data: imports from other apps often carry only the name of an image.
     #[must_use]
     pub fn of(attachment: &Attachment) -> Self {
-        let encoded_len = match (attachment.kind, attachment.data_base64.as_deref()) {
-            (AttachmentKind::Image, Some(data)) => data.trim().len(),
+        let encoded_len = match (
+            attachment.kind,
+            attachment.data_base64.as_deref(),
+            attachment.blob_sha256.as_deref(),
+        ) {
+            (AttachmentKind::Image, Some(data), _) => data.trim().len(),
+            (AttachmentKind::Image, None, Some(sha)) if !sha.trim().is_empty() => {
+                usize::try_from(attachment.size_bytes)
+                    .unwrap_or(usize::MAX)
+                    .div_ceil(3)
+                    .saturating_mul(4)
+            }
             _ => 0,
         };
         if encoded_len == 0 {
@@ -210,7 +220,7 @@ impl ImageUsage {
         }
         Self {
             images: 1,
-            body_bytes: encoded_len + IMAGE_JSON_BYTES,
+            body_bytes: encoded_len.saturating_add(IMAGE_JSON_BYTES),
         }
     }
 
@@ -333,6 +343,7 @@ mod tests {
             size_bytes: bytes as u64,
             path: None,
             data_base64: Some("A".repeat(bytes.div_ceil(3) * 4)),
+            blob_sha256: None,
         }
     }
 

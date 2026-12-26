@@ -1514,6 +1514,7 @@ mod tests {
             size_bytes: bytes.len() as u64,
             path: None,
             data_base64: Some(shale_core::encode_base64(bytes)),
+            blob_sha256: None,
         }
     }
 

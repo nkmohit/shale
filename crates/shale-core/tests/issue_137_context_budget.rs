@@ -49,6 +49,7 @@ fn make_attachment(
         size_bytes,
         path: Some(name.into()),
         data_base64,
+        blob_sha256: None,
     }
 }
 

@@ -427,6 +427,7 @@ pub(super) fn redact_arena_run(run: &mut ArenaSession) {
         column.citations = KnowledgeCitation::portable_list(&column.citations);
         for attachment in &mut column.attachments {
             attachment.redact_source();
+            attachment.blob_sha256 = None;
         }
     }
 }

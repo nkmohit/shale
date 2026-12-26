@@ -179,6 +179,7 @@ impl ShaleRootView {
                     size_bytes,
                     path: Some(hit.relative_path),
                     data_base64: Some(encode_base64(body.as_bytes())),
+                    blob_sha256: None,
                 });
                 cx.notify();
             }
@@ -325,6 +326,7 @@ impl ShaleRootView {
                     size_bytes,
                     path: None,
                     data_base64: Some(encode_base64(text.as_bytes())),
+                    blob_sha256: None,
                 });
                 cx.notify();
                 true
@@ -536,6 +538,7 @@ fn pasted_image_attachment(
         size_bytes: bytes.len() as u64,
         path: None,
         data_base64: Some(encode_base64(bytes)),
+        blob_sha256: None,
     }
 }
 
