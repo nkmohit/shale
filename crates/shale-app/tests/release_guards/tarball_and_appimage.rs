@@ -206,7 +206,7 @@ mod unix {
             Some("relative"),
             &home.join(".local/share"),
         );
-        assert_eq!(exec, format!("\"{}/.local/bin/shale\"", home.display()));
+        assert_eq!(exec, format!("\"{}/.local/bin/shale\" %U", home.display()));
         assert!(!dir.path().join("relative").exists());
     }
 
@@ -219,7 +219,7 @@ mod unix {
         assert_eq!(
             exec,
             format!(
-                r#""{}/a b\\$c%%d\\\\e\\"f\\`g&h/.local/bin/shale""#,
+                r#""{}/a b\\$c%%d\\\\e\\"f\\`g&h/.local/bin/shale" %U"#,
                 dir.path().display()
             )
         );
@@ -270,7 +270,7 @@ mod unix {
                     fs::read(stage.join("shale")).unwrap()
                 );
                 let entry = fs::read_to_string(&targets[1]).unwrap();
-                assert!(entry.contains(&format!("Exec=\"{}\"", targets[0].display())));
+                assert!(entry.contains(&format!("Exec=\"{}\" %U", targets[0].display())));
                 assert_no_temporary_files(&home);
             }
         }

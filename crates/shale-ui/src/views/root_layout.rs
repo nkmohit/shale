@@ -315,7 +315,10 @@ impl Render for ShaleRootView {
             && self.state.settings_tab == SettingsTab::Keybindings;
         let key_ctx = if recording_global_shortcut {
             "ShaleRecordingShortcut"
-        } else if self.state.pending_delete.is_some() || self.state.folder_ui.editor.is_some() {
+        } else if self.state.pending_delete.is_some()
+            || !self.state.pending_open_confirm.is_empty()
+            || self.state.folder_ui.editor.is_some()
+        {
             // No workspace shortcut may act behind the dialog; Escape is handled in
             // `handle_capture_key_down`.
             "ShaleConfirmingDelete"
@@ -739,26 +742,29 @@ impl Render for ShaleRootView {
             }))
             // The menu bar dispatches these without going through the key context, so they are left
             // out while the delete dialog is open. macOS then disables their menu items.
-            .when(self.state.pending_delete.is_none(), |root| {
-                root.on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                    this.set_mode(AppMode::Settings, window, cx);
-                }))
-                .on_action(
-                    cx.listener(|this, _: &ToggleKeyboardCheatSheet, window, cx| {
-                        this.toggle_keyboard_cheatsheet(window, cx);
-                    }),
-                )
-                .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                    this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
-                    this.persist_preferences();
-                    cx.notify();
-                }))
-                .on_action(cx.listener(
-                    |this, _: &ToggleInspector, window, cx| {
-                        this.toggle_inspector(window, cx);
-                    },
-                ))
-            })
+            .when(
+                self.state.pending_delete.is_none() && self.state.pending_open_confirm.is_empty(),
+                |root| {
+                    root.on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                        this.set_mode(AppMode::Settings, window, cx);
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &ToggleKeyboardCheatSheet, window, cx| {
+                            this.toggle_keyboard_cheatsheet(window, cx);
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                        this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
+                        this.persist_preferences();
+                        cx.notify();
+                    }))
+                    .on_action(cx.listener(
+                        |this, _: &ToggleInspector, window, cx| {
+                            this.toggle_inspector(window, cx);
+                        },
+                    ))
+                },
+            )
             .on_mouse_move(
                 cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
                     if let Some((start_x, start_w)) = this.state.artifact_pane.resizing_anchor {
@@ -841,6 +847,10 @@ impl Render for ShaleRootView {
 
         if let Some(pending) = &self.state.pending_delete {
             root = root.child(self.render_delete_confirm(pending, cx));
+        }
+
+        if let Some(pending) = self.state.pending_open_confirm.front() {
+            root = root.child(self.render_open_confirm(pending, cx));
         }
 
         if self.state.notification_history_open {

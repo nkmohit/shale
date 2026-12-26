@@ -32,6 +32,7 @@ mod mcp_context;
 mod mcp_form_tests;
 pub(crate) mod model_markdown;
 mod notification_history;
+mod open_confirm;
 pub mod overlays;
 #[cfg(test)]
 mod path_picker_tests;
@@ -248,6 +249,10 @@ pub struct ShaleRootView {
     delete_confirm_focus: FocusHandle,
     delete_confirm_cancel_focus: FocusHandle,
     delete_confirm_previous_focus: Option<FocusHandle>,
+    /// Focus-trap container and Cancel button of the URL/file open confirmation dialog.
+    open_confirm_focus: FocusHandle,
+    open_confirm_cancel_focus: FocusHandle,
+    open_confirm_previous_focus: Option<FocusHandle>,
     /// Conversation that the standalone Quick Ask window is saving before it closes.
     standalone_save: Option<ConversationId>,
     /// Prevents invoking `on_promote_to_chat` twice if `ConversationLoaded` arrives again

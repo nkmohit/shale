@@ -42,6 +42,9 @@ pub struct CliConfig {
     /// (`--bench-latency-out <path>`). When `None` and `SHALE_BENCH_LATENCY_OUT` is unset,
     /// latency instrumentation is completely disabled with zero overhead.
     pub bench_latency_out: Option<PathBuf>,
+    /// Positional `shale://` URLs, `file://` URLs, or local `.json`/`.md`/`.markdown`/`.jsonl`
+    /// document paths passed on the command line for safe routing or import confirmation.
+    pub open_targets: Vec<String>,
 }
 
 impl CliConfig {
@@ -271,7 +274,7 @@ pub fn help_text() -> String {
         "Shale {APP_VERSION} — GPU-native, local-first AI desktop client\n\
          \n\
          USAGE:\n\
-             shale [OPTIONS]\n\
+             shale [OPTIONS] [URL | FILE]...\n\
          \n\
          OPTIONS:\n\
              --db <PATH>          Use a custom SQLite database file (or :memory:)\n\
@@ -413,6 +416,76 @@ pub fn validate_bench_output_path_arg(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// A validated CLI positional target ready to forward over IPC or open locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedOpenTarget {
+    Url(String),
+    File(String),
+}
+
+/// Resolves relative CLI file arguments against `cwd` and re-validates every target.
+pub fn resolve_cli_open_targets_from(
+    targets: &[String],
+    cwd: &Path,
+) -> Result<Vec<ResolvedOpenTarget>, String> {
+    let mut resolved = Vec::with_capacity(targets.len());
+    for raw in targets {
+        if shale_core::is_url_like_arg(raw) {
+            match shale_core::parse_open_url(raw).map_err(|err| err.to_string())? {
+                shale_core::OpenTarget::Url(_) => {
+                    resolved.push(ResolvedOpenTarget::Url(raw.clone()))
+                }
+                shale_core::OpenTarget::File(path) => {
+                    resolved.push(ResolvedOpenTarget::File(path));
+                }
+            }
+            continue;
+        }
+        shale_core::validate_cli_file_path(raw).map_err(|err| err.to_string())?;
+        let candidate = Path::new(raw);
+        let abs = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            let mut joined = cwd.to_path_buf();
+            for comp in candidate.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::Normal(part) => joined.push(part),
+                    _ => return Err("invalid relative file path".to_owned()),
+                }
+            }
+            joined
+        };
+        let abs_str = abs
+            .to_str()
+            .ok_or_else(|| "file path must be valid UTF-8".to_owned())?;
+        let validated =
+            shale_core::validate_open_file_path(abs_str).map_err(|err| err.to_string())?;
+        resolved.push(ResolvedOpenTarget::File(validated));
+    }
+    Ok(resolved)
+}
+
+/// Resolves relative CLI file arguments against the current working directory.
+pub fn resolve_cli_open_targets(targets: &[String]) -> Result<Vec<ResolvedOpenTarget>, String> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("cannot determine current working directory: {err}"))?;
+    resolve_cli_open_targets_from(targets, &cwd)
+}
+
+fn validate_positional_open_target(raw: &str) -> Result<String, String> {
+    if shale_core::is_url_like_arg(raw) {
+        shale_core::parse_open_url(raw).map_err(|err| err.to_string())?;
+        Ok(raw.to_owned())
+    } else {
+        shale_core::validate_cli_file_path(raw).map_err(|err| err.to_string())?;
+        Ok(raw.to_owned())
+    }
+}
+
 /// Parses command-line arguments (excluding `argv[0]`).
 pub fn parse_args<I, S>(args: I) -> Result<CliAction, String>
 where
@@ -423,11 +496,23 @@ where
     let mut backup_dest: Option<PathBuf> = None;
     let mut restore_source: Option<PathBuf> = None;
     let mut existing = ExistingFile::Keep;
+    let mut positional_only = false;
     let mut iter = args.into_iter();
 
     while let Some(raw) = iter.next() {
         let arg = raw.as_ref();
+        if positional_only {
+            if cfg.open_targets.len() >= shale_core::MAX_OPEN_TARGETS_PER_LAUNCH {
+                return Err(format!(
+                    "too many URL or file arguments (maximum {})",
+                    shale_core::MAX_OPEN_TARGETS_PER_LAUNCH
+                ));
+            }
+            cfg.open_targets.push(validate_positional_open_target(arg)?);
+            continue;
+        }
         match arg {
+            "--" => positional_only = true,
             "-h" | "--help" => return Ok(CliAction::PrintHelp),
             "-V" | "--version" => return Ok(CliAction::PrintVersion),
             "--quick-ask" => cfg.quick_ask = true,
@@ -481,10 +566,20 @@ where
                 let validated = validate_bench_output_path_arg(path)?;
                 cfg.bench_latency_out = Some(validated);
             }
-            unknown => {
+            flag if flag.starts_with('-') => {
                 return Err(format!(
-                    "unknown argument `{unknown}` (run `shale --help` for usage)"
+                    "unknown argument `{flag}` (run `shale --help` for usage)"
                 ));
+            }
+            target => {
+                if cfg.open_targets.len() >= shale_core::MAX_OPEN_TARGETS_PER_LAUNCH {
+                    return Err(format!(
+                        "too many URL or file arguments (maximum {})",
+                        shale_core::MAX_OPEN_TARGETS_PER_LAUNCH
+                    ));
+                }
+                cfg.open_targets
+                    .push(validate_positional_open_target(target)?);
             }
         }
     }
@@ -501,9 +596,13 @@ where
             if cfg.db_path.as_deref() == Some(Path::new(":memory:")) {
                 return Err("cannot use --backup-db with `--db :memory:`".to_owned());
             }
-            if cfg.quick_ask || cfg.demo_seed || cfg.bench_latency_out.is_some() {
+            if cfg.quick_ask
+                || cfg.demo_seed
+                || cfg.bench_latency_out.is_some()
+                || !cfg.open_targets.is_empty()
+            {
                 return Err(
-                    "cannot combine --backup-db with GUI launch flags (--quick-ask / --demo-seed / --bench-latency-out)"
+                    "cannot combine --backup-db with GUI launch flags or URL/file arguments"
                         .to_owned(),
                 );
             }
@@ -517,9 +616,13 @@ where
             if cfg.db_path.as_deref() == Some(Path::new(":memory:")) {
                 return Err("cannot use --restore-db with `--db :memory:`".to_owned());
             }
-            if cfg.quick_ask || cfg.demo_seed || cfg.bench_latency_out.is_some() {
+            if cfg.quick_ask
+                || cfg.demo_seed
+                || cfg.bench_latency_out.is_some()
+                || !cfg.open_targets.is_empty()
+            {
                 return Err(
-                    "cannot combine --restore-db with GUI launch flags (--quick-ask / --demo-seed / --bench-latency-out)"
+                    "cannot combine --restore-db with GUI launch flags or URL/file arguments"
                         .to_owned(),
                 );
             }
@@ -528,7 +631,15 @@ where
                 source_path,
             })
         }
-        (None, None) => Ok(CliAction::Run(cfg)),
+        (None, None) => {
+            if cfg.quick_ask && !cfg.open_targets.is_empty() {
+                return Err(
+                    "cannot combine --quick-ask with URL or file arguments (use `shale://quick-ask`)"
+                        .to_owned(),
+                );
+            }
+            Ok(CliAction::Run(cfg))
+        }
     }
 }
 
@@ -1218,6 +1329,7 @@ mod tests {
                 quick_ask: true,
                 demo_seed: true,
                 bench_latency_out: Some(PathBuf::from("/tmp/latency.json")),
+                open_targets: Vec::new(),
             }))
         );
 
@@ -1228,7 +1340,56 @@ mod tests {
                 quick_ask: false,
                 demo_seed: false,
                 bench_latency_out: Some(PathBuf::from("/tmp/cap.json")),
+                open_targets: Vec::new(),
             }))
+        );
+    }
+
+    #[test]
+    fn parses_positional_urls_and_files_and_resolves_relative_paths() {
+        let parsed = parse_args([
+            "--db",
+            "/tmp/test.db",
+            "shale://settings/mcp",
+            "file:///tmp/export.md",
+            "./conversations.json",
+            "--",
+            "-dashed.json",
+        ])
+        .expect("valid positional args");
+        let CliAction::Run(cfg) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cfg.open_targets,
+            vec![
+                "shale://settings/mcp",
+                "file:///tmp/export.md",
+                "./conversations.json",
+                "-dashed.json",
+            ]
+        );
+
+        let resolved = resolve_cli_open_targets_from(&cfg.open_targets, Path::new("/work"))
+            .expect("resolve relative targets");
+        assert_eq!(
+            resolved,
+            vec![
+                ResolvedOpenTarget::Url("shale://settings/mcp".to_owned()),
+                ResolvedOpenTarget::File("/tmp/export.md".to_owned()),
+                ResolvedOpenTarget::File(
+                    Path::new("/work")
+                        .join("conversations.json")
+                        .to_string_lossy()
+                        .into_owned()
+                ),
+                ResolvedOpenTarget::File(
+                    Path::new("/work")
+                        .join("-dashed.json")
+                        .to_string_lossy()
+                        .into_owned()
+                ),
+            ]
         );
     }
 
@@ -1251,6 +1412,17 @@ mod tests {
         assert!(parse_args(["--bench-latency-out", "--quick-ask"]).is_err());
         assert!(parse_args(["--bench-latency-out", "/tmp/dir/"]).is_err());
         assert!(parse_args(["--unknown-flag"]).is_err());
+        assert!(parse_args(["http://evil.example/payload"]).is_err());
+        assert!(parse_args(["shale://unknown"]).is_err());
+        assert!(parse_args(["../escape.json"]).is_err());
+        assert!(parse_args(["/tmp/script.sh"]).is_err());
+        assert!(parse_args(["--quick-ask", "shale://open"]).is_err());
+        assert!(parse_args(["--backup-db", "/tmp/b.db", "/tmp/chat.json"]).is_err());
+        assert!(parse_args(["--restore-db", "/tmp/b.db", "shale://open"]).is_err());
+        let too_many: Vec<String> = (0..=shale_core::MAX_OPEN_TARGETS_PER_LAUNCH)
+            .map(|i| format!("/tmp/export-{i}.json"))
+            .collect();
+        assert!(parse_args(too_many).is_err());
     }
 
     #[test]

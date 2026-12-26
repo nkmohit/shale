@@ -23,7 +23,7 @@ pub(crate) const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal
 /// `OpenOptionsExt::custom_flags` rejects trailing symlinks atomically in the
 /// kernel without needing an external FFI crate.
 #[cfg(unix)]
-pub(crate) const fn o_nofollow_flag() -> i32 {
+pub const fn o_nofollow_flag() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",

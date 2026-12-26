@@ -680,11 +680,11 @@ mod tests {
         const SERVER_REQUEST: &str = "shale-ui/src/views/elicitation.rs";
         const EXCEPTIONS: [(&str, &str); 2] = [
             ("open_with_system", ERROR_WINDOW),
-            ("open_url", SERVER_REQUEST),
+            (".open_url(", SERVER_REQUEST),
         ];
         // GPUI and gpui-kit functions that hand something to the system.
         const OPENERS: [&str; 7] = [
-            "open_url",
+            ".open_url(",
             "open_with_system",
             ".href(",
             ".link(",

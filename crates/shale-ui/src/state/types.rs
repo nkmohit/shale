@@ -66,6 +66,13 @@ pub struct PendingDelete {
     pub name: String,
 }
 
+/// Incoming URL or opened file awaiting explicit user confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingOpenConfirm {
+    ImportFile(shale_core::ImportFileProposal),
+    McpInstall(shale_core::McpInstallProposal),
+}
+
 /// A [`PreferenceChange`] made in this window that no `PreferencesLoaded` has confirmed yet.
 #[derive(Debug, Clone)]
 pub struct UnconfirmedPreference {

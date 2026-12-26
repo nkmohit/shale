@@ -51,6 +51,7 @@ impl ShaleRootView {
         self.state.quick_ask_open
             || self.is_dialog_overlay_open()
             || self.state.pending_delete.is_some()
+            || !self.state.pending_open_confirm.is_empty()
     }
 
     /// Returns `true` when the Command Palette, model picker, Global Search, or Keyboard

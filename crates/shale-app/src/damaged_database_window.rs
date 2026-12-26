@@ -17,11 +17,12 @@ use shale_app::startup::{
     UnreadableHistory, prepare_startup_without_history, report_startup_error,
 };
 use shale_app::system_appearance::StartupAppearance;
-use shale_app::{CliConfig, RunningInstance, StartupTracer};
+use shale_app::{CliConfig, ResolvedOpenTarget, RunningInstance, StartupTracer};
 use shale_core::SecretStore;
 use shale_store::PreparedDatabase;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{DamagedDatabaseAction, DamagedDatabaseView, DamagedHistory};
+use tokio::sync::mpsc;
 
 use crate::app_lifecycle::ShutdownCoordinator;
 use crate::session::SessionRecorder;
@@ -32,6 +33,8 @@ use crate::{PreparedApp, run_event_loop};
 /// Everything needed to start the application after the user agreed.
 struct PendingStart {
     config: CliConfig,
+    open_targets: RefCell<Vec<ResolvedOpenTarget>>,
+    open_urls_rx: RefCell<Option<mpsc::Receiver<String>>>,
     /// Released when this window closes, after the database is open.
     prepared: Arc<PreparedDatabase>,
     instance: Arc<RunningInstance>,
@@ -48,6 +51,7 @@ struct PendingStart {
 pub(crate) fn run(
     history: UnreadableHistory,
     config: CliConfig,
+    open_targets: Vec<ResolvedOpenTarget>,
     deferred_secrets: Arc<DeferredSecretStore>,
     diagnostics: &Diagnostics,
 ) -> ExitCode {
@@ -72,6 +76,8 @@ pub(crate) fn run(
     let session = Rc::new(RefCell::new(None));
     let pending = Rc::new(PendingStart {
         config,
+        open_targets: RefCell::new(open_targets),
+        open_urls_rx: RefCell::new(None),
         prepared: Arc::new(prepared),
         instance: Arc::clone(&instance),
         deferred_secrets,
@@ -79,7 +85,8 @@ pub(crate) fn run(
         shutdown: Rc::clone(&shutdown),
         session: Rc::clone(&session),
     });
-    let ui_result = run_event_loop(StartupTracer::disabled(), move |cx| {
+    let ui_result = run_event_loop(StartupTracer::disabled(), move |cx, open_urls_rx| {
+        *pending.open_urls_rx.borrow_mut() = Some(open_urls_rx);
         open_question_window(&damaged, pending, cx);
         cx.activate(true);
     });
@@ -169,9 +176,11 @@ fn start_without_history(
         prepare_startup_without_history(&config, &prepared, instance, secrets)
     });
     cx.spawn(async move |cx| {
+        let open_targets = std::mem::take(&mut *pending.open_targets.borrow_mut());
         let started = resources.await.and_then(|resources| {
             PreparedApp::new(
                 &pending.config,
+                open_targets,
                 resources,
                 Arc::clone(&pending.deferred_secrets),
                 startup_appearance,
@@ -189,9 +198,14 @@ fn start_without_history(
                 return;
             }
         };
+        let open_urls_rx = pending
+            .open_urls_rx
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| mpsc::channel(1).1);
         *pending.shutdown.borrow_mut() = Some(Arc::clone(&app.shutdown));
         *pending.session.borrow_mut() = Some(Arc::clone(&app.session));
-        cx.update(|cx| app.open_windows(cx));
+        cx.update(|cx| app.open_windows(cx, open_urls_rx));
         // The application quits when no window is left, so the main window has to
         // exist before this one closes.
         while cx.update(|cx| cx.windows().len()) < 2 {

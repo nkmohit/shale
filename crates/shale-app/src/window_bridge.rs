@@ -102,7 +102,10 @@ fn should_deliver_event_to_window(
         // `NoticeRouter` picks the window for these.
         CoreEvent::Notification { .. } => false,
         // The engine knows the primary window as `None`.
-        CoreEvent::ConversationLoadFailed { window_id, .. } => {
+        CoreEvent::ConversationLoadFailed { window_id, .. }
+        | CoreEvent::OpenUrlActionRequested { window_id, .. }
+        | CoreEvent::ImportFileProposed { window_id, .. }
+        | CoreEvent::McpInstallProposed { window_id, .. } => {
             window_id.map_or(is_primary, |id| id == target_window_id)
         }
         _ => true,
@@ -290,6 +293,10 @@ pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) new_window_rx: mpsc::Receiver<WindowRequest>,
     /// Requests handed over by later `shale` launches on the same database.
     pub(crate) launch_rx: mpsc::Receiver<ForwardedLaunch>,
+    /// URLs delivered by the platform `on_open_urls` hook (macOS).
+    pub(crate) open_urls_rx: mpsc::Receiver<String>,
+    /// CLI URLs or document paths passed on cold start.
+    pub(crate) initial_open_targets: Vec<shale_app::ResolvedOpenTarget>,
     /// Resolves once the primary window is open.
     pub(crate) primary_opened_rx: oneshot::Receiver<()>,
     /// Whether the first workspace window opens at the saved place and with the saved chat,
@@ -527,6 +534,41 @@ fn focus_x11_popup(xid: u32) {
     let _ = conn.flush();
 }
 
+/// Whether a launch from another process can bring an open window to the front.
+///
+/// Wayland does not let an application raise its own window, and X11 window managers
+/// often only mark it as urgent. A new window does appear in front of the user there.
+const LAUNCH_CAN_RAISE_WINDOWS: bool = !cfg!(any(target_os = "linux", target_os = "freebsd"));
+
+/// Routes an incoming URL or file command to the most recently active workspace
+/// window (never a standalone Quick Ask window), raising it when possible.
+fn route_command_to_workspace_window(
+    hotkey_router: &HotkeyWindowRouter,
+    on_window_command: &Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
+    activation_token: Option<&ActivationToken>,
+    cmd: &AppCommand,
+    cx: &mut AsyncApp,
+) -> bool {
+    let target = cx.update(|cx| {
+        let open = hotkey_router.open_windows(cx);
+        let (handle, view) = open
+            .into_iter()
+            .find(|(_, view)| !view.read(cx).state().standalone_quick_ask)?;
+        let win_id = view.read(cx).state().window_id;
+        if LAUNCH_CAN_RAISE_WINDOWS || activation_token.is_some() {
+            let _ = handle.update(cx, |_, window, cx| {
+                bring_launched_window_forward(activation_token, window, cx);
+            });
+        }
+        Some(win_id)
+    });
+    let Some(win_id) = target else {
+        return false;
+    };
+    on_window_command(win_id, cmd.clone());
+    true
+}
+
 /// Spawns the listener that opens further windows sharing the single `ShaleEngine` & `Store`,
 /// for in-app requests, global Quick Ask triggers, promote-to-chat handoffs, and launches
 /// forwarded by a second `shale` process.
@@ -535,6 +577,8 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
         event_broadcaster,
         mut new_window_rx,
         mut launch_rx,
+        mut open_urls_rx,
+        initial_open_targets,
         primary_opened_rx,
         mut restore_first_workspace,
         on_window_command,
@@ -557,53 +601,122 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             () = ui_stop.cancelled() => return,
             _ = primary_opened_rx => {}
         }
+        let mut pending_initial = std::collections::VecDeque::from(initial_open_targets);
         // The launch channel is closed when this process runs without the
         // single-instance guard, which must not end in-app window requests.
         let mut launch_open = true;
+        let mut open_urls_open = true;
         loop {
-            let (mut target_conv, quick_ask, launch, close_after_open) = tokio::select! {
-                biased;
-                () = ui_stop.cancelled() => break,
-                req = new_window_rx.recv() => match req {
-                    Some(WindowRequest::Workspace(conv_id)) => (conv_id, false, None, None),
-                    Some(WindowRequest::OpenQuickAsk) => (None, true, None, None),
-                    Some(WindowRequest::PromoteQuickAsk { from_window, conversation_id }) => {
-                        let existing = cx.update(|cx| {
-                            hotkey_router.most_recent_workspace_window(cx)
-                        });
-                        if let Some((ws_handle, ws_view)) = existing {
-                            cx.update(|cx| {
-                                let _ = ws_handle.update(cx, |_, window, cx| {
-                                    ws_view.update(cx, |view, cx| {
-                                        view.open_conversation_in_chat(conversation_id, window, cx);
-                                    });
-                                    cx.activate(true);
-                                    window.activate_window();
-                                });
-                                if let Some(qa_handle) = hotkey_router.handle_of(from_window, cx) {
-                                    let _ = qa_handle.update(cx, |_, window, _| {
-                                        window.remove_window();
-                                    });
-                                }
-                            });
-                            continue;
-                        }
-                        (Some(conversation_id), false, None, Some(from_window))
-                    }
-                    None => break,
-                },
-                req = launch_rx.recv(), if launch_open => match req {
-                    Some(launch) if launch.is_abandoned() => continue,
-                    Some(launch) => {
-                        let is_qa = launch.request().kind == LaunchKind::QuickAsk;
-                        (None, is_qa, Some(launch), None)
-                    }
-                    None => {
-                        launch_open = false;
+            let (mut target_conv, quick_ask, launch, close_after_open, mut pending_open_cmd) =
+                if let Some(target) = pending_initial.pop_front() {
+                    let cmd = match target {
+                        shale_app::ResolvedOpenTarget::Url(url) => AppCommand::OpenUrl { url },
+                        shale_app::ResolvedOpenTarget::File(path) => AppCommand::ImportFile { path },
+                    };
+                    if route_command_to_workspace_window(
+                        &hotkey_router,
+                        &on_window_command,
+                        None,
+                        &cmd,
+                        cx,
+                    ) {
                         continue;
                     }
-                },
-            };
+                    (None, false, None, None, Some(cmd))
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = ui_stop.cancelled() => break,
+                        req = new_window_rx.recv() => match req {
+                            Some(WindowRequest::Workspace(conv_id)) => {
+                                (conv_id, false, None, None, None)
+                            }
+                            Some(WindowRequest::OpenQuickAsk) => (None, true, None, None, None),
+                            Some(WindowRequest::PromoteQuickAsk { from_window, conversation_id }) => {
+                                let existing = cx.update(|cx| {
+                                    hotkey_router.most_recent_workspace_window(cx)
+                                });
+                                if let Some((ws_handle, ws_view)) = existing {
+                                    cx.update(|cx| {
+                                        let _ = ws_handle.update(cx, |_, window, cx| {
+                                            ws_view.update(cx, |view, cx| {
+                                                view.open_conversation_in_chat(conversation_id, window, cx);
+                                            });
+                                            cx.activate(true);
+                                            window.activate_window();
+                                        });
+                                        if let Some(qa_handle) = hotkey_router.handle_of(from_window, cx) {
+                                            let _ = qa_handle.update(cx, |_, window, _| {
+                                                window.remove_window();
+                                            });
+                                        }
+                                    });
+                                    continue;
+                                }
+                                (Some(conversation_id), false, None, Some(from_window), None)
+                            }
+                            None => break,
+                        },
+                        req = launch_rx.recv(), if launch_open => match req {
+                            Some(launch) if launch.is_abandoned() => continue,
+                            Some(launch) => {
+                                let is_qa = launch.request().kind == LaunchKind::QuickAsk;
+                                (None, is_qa, Some(launch), None, None)
+                            }
+                            None => {
+                                launch_open = false;
+                                continue;
+                            }
+                        },
+                        url = open_urls_rx.recv(), if open_urls_open => match url {
+                            Some(url) => {
+                                let cmd = AppCommand::OpenUrl { url };
+                                if route_command_to_workspace_window(
+                                    &hotkey_router,
+                                    &on_window_command,
+                                    None,
+                                    &cmd,
+                                    cx,
+                                ) {
+                                    continue;
+                                }
+                                (None, false, None, None, Some(cmd))
+                            }
+                            None => {
+                                open_urls_open = false;
+                                continue;
+                            }
+                        },
+                    }
+                };
+
+            if let Some(launch_ref) = launch.as_ref()
+                && matches!(
+                    launch_ref.request().kind,
+                    LaunchKind::OpenUrl | LaunchKind::ImportFile
+                )
+            {
+                let cmd = match (launch_ref.request().kind, launch_ref.request().target.clone()) {
+                    (LaunchKind::OpenUrl, Some(url)) => AppCommand::OpenUrl { url },
+                    (LaunchKind::ImportFile, Some(path)) => AppCommand::ImportFile { path },
+                    _ => continue,
+                };
+                let token = launch_ref.request().activation_token.as_ref();
+                if route_command_to_workspace_window(
+                    &hotkey_router,
+                    &on_window_command,
+                    token,
+                    &cmd,
+                    cx,
+                ) {
+                    if let Some(launch) = launch {
+                        launch.confirm_shown();
+                    }
+                    continue;
+                }
+                pending_open_cmd = Some(cmd);
+            }
+
             if quick_ask && launch.is_some() && cx.update(|cx| hotkey_router.show_quick_ask(cx)) {
                 if let Some(launch) = launch {
                     launch.confirm_shown();
@@ -634,7 +747,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             win_state.pending_conversation_id = target_conv;
             let restore = !quick_ask && std::mem::take(&mut restore_first_workspace);
             let last_placement = session.window_placement().filter(|_| restore);
-            if restore && target_conv.is_none() {
+            if restore && target_conv.is_none() && pending_open_cmd.is_none() {
                 let chat_session = Arc::clone(&session);
                 let initial = cx
                     .background_executor()
@@ -738,6 +851,10 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                         let _ = qa_handle.update(cx, |_, window, _| window.remove_window());
                     }
                 });
+            }
+
+            if let Some(cmd) = pending_open_cmd.take() {
+                (on_command)(cmd);
             }
 
             // Hydrate SecretStoreStatus on the secondary window without duplicating
@@ -1496,6 +1613,8 @@ mod tests {
                 SecondaryWindowBridgeConfig {
                     session: empty_session(),
                     launch_rx: mpsc::channel(1).1,
+                    open_urls_rx: mpsc::channel(1).1,
+                    initial_open_targets: Vec::new(),
                     primary_opened_rx: oneshot::channel().1,
                     restore_first_workspace: false,
                     event_broadcaster: events.clone().into(),
@@ -1755,6 +1874,8 @@ mod tests {
                 SecondaryWindowBridgeConfig {
                     session: SessionRecorder::load(&store),
                     launch_rx: mpsc::channel(1).1,
+                    open_urls_rx: mpsc::channel(1).1,
+                    initial_open_targets: Vec::new(),
                     primary_opened_rx: oneshot::channel().1,
                     restore_first_workspace: true,
                     event_broadcaster: events.clone().into(),
@@ -1807,6 +1928,8 @@ mod tests {
                 SecondaryWindowBridgeConfig {
                     session: empty_session(),
                     launch_rx: mpsc::channel(1).1,
+                    open_urls_rx: mpsc::channel(1).1,
+                    initial_open_targets: Vec::new(),
                     primary_opened_rx: oneshot::channel().1,
                     restore_first_workspace: false,
                     event_broadcaster: events.clone().into(),
@@ -2160,6 +2283,8 @@ mod tests {
                     SecondaryWindowBridgeConfig {
                         session: empty_session(),
                         launch_rx: mpsc::channel(1).1,
+                        open_urls_rx: mpsc::channel(1).1,
+                        initial_open_targets: Vec::new(),
                         primary_opened_rx: oneshot::channel().1,
                         restore_first_workspace: false,
                         event_broadcaster: events.clone(),

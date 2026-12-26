@@ -38,6 +38,7 @@
     <Feature Id="MainApplication" Title="Shale" Level="1">
       <ComponentGroupRef Id="ShaleComponents" />
       <ComponentRef Id="ShaleStartMenuShortcut" />
+      <ComponentRef Id="ShaleProtocolAndFileTypes" />
     </Feature>
 
     <StandardDirectory Id="LocalAppDataFolder">
@@ -112,6 +113,84 @@
         Type="integer"
         Value="1"
         KeyPath="yes" />
+    </Component>
+
+    <Component Id="ShaleProtocolAndFileTypes" Directory="INSTALLFOLDER" Guid="E4C8A9F2-7D31-4B5A-9E6F-2C8D1A4B7E30">
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Shale\Shale"
+        Name="associations"
+        Type="integer"
+        Value="1"
+        KeyPath="yes" />
+
+      <!-- Register shale:// custom URL scheme per user. -->
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\shale"
+        Type="string"
+        Value="URL:Shale Protocol" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\shale"
+        Name="URL Protocol"
+        Type="string"
+        Value="" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\shale\DefaultIcon"
+        Type="string"
+        Value="[#ShaleExe],0" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\shale\shell\open\command"
+        Type="string"
+        Value="&quot;[#ShaleExe]&quot; &quot;%1&quot;" />
+
+      <!-- Register alternate ProgIDs for .json/.md exports via OpenWithProgids without replacing defaults. -->
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\Shale.Document.json"
+        Type="string"
+        Value="Shale JSON Export" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\Shale.Document.json\DefaultIcon"
+        Type="string"
+        Value="[#ShaleExe],0" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\Shale.Document.json\shell\open\command"
+        Type="string"
+        Value="&quot;[#ShaleExe]&quot; &quot;%1&quot;" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\.json\OpenWithProgids"
+        Name="Shale.Document.json"
+        Type="string"
+        Value="" />
+
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\Shale.Document.md"
+        Type="string"
+        Value="Shale Markdown Document" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\Shale.Document.md\DefaultIcon"
+        Type="string"
+        Value="[#ShaleExe],0" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\Shale.Document.md\shell\open\command"
+        Type="string"
+        Value="&quot;[#ShaleExe]&quot; &quot;%1&quot;" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Classes\.md\OpenWithProgids"
+        Name="Shale.Document.md"
+        Type="string"
+        Value="" />
     </Component>
   </Package>
 </Wix>

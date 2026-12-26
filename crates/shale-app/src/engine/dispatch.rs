@@ -64,6 +64,10 @@ use super::mcp_context::{
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
 use super::notices::{asking_window, with_notice_scope};
+use super::open_target::{
+    handle_cancel_mcp_install, handle_confirm_mcp_install, handle_import_file, handle_open_url,
+    handle_window_closed_mcp_installs,
+};
 use super::preferences::{handle_save_preference_changes, reject_change_based_on_defaults};
 use super::providers::{
     handle_delete_api_key, handle_delete_provider_config, handle_install_provider_preset,
@@ -1413,6 +1417,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         AppCommand::WindowClosed { window_id } => {
             state.forget_window_searches(window_id);
             state.forget_shown_conversation(selection.window_id);
+            handle_window_closed_mcp_installs(state, window_id);
         }
         AppCommand::CompactBranch {
             conversation_id,
@@ -1531,5 +1536,26 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             });
         }
         AppCommand::SyncNow => dispatch_sync_now(state, true),
+        AppCommand::OpenUrl { url } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_open_url(&s, window_id, url).await;
+            });
+        }
+        AppCommand::ImportFile { path } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_import_file(&s, window_id, path).await;
+            });
+        }
+        AppCommand::ConfirmMcpInstall { proposal_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_confirm_mcp_install(&s, window_id, proposal_id).await;
+            });
+        }
+        AppCommand::CancelMcpInstall { proposal_id } => {
+            handle_cancel_mcp_install(state, &proposal_id);
+        }
     }
 }

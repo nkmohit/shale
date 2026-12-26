@@ -125,8 +125,9 @@ pub use sidebar::{SidebarDisplayRow, SidebarEmptyState, SidebarFocusTarget, Side
 pub use spending::{PaidAction, PendingPaidCommand};
 pub(crate) use types::ModelSelection;
 pub use types::{
-    AppMode, CoreEventEffect, DeleteTarget, PendingDelete, PendingSend, PreferenceSaveProgress,
-    SettingsTab, UnconfirmedPreference, next_create_conversation_request_id,
+    AppMode, CoreEventEffect, DeleteTarget, PendingDelete, PendingOpenConfirm, PendingSend,
+    PreferenceSaveProgress, SettingsTab, UnconfirmedPreference,
+    next_create_conversation_request_id,
 };
 pub use voice::{DictationPhase, DictationSession, ReadAloudSession};
 
@@ -169,6 +170,8 @@ pub struct ShaleUiState {
     pub quick_ask_open: bool,
     /// Destructive action waiting for the user's answer in the confirmation dialog.
     pub pending_delete: Option<PendingDelete>,
+    /// OS-routed file import or MCP install requests awaiting explicit confirmation.
+    pub pending_open_confirm: VecDeque<PendingOpenConfirm>,
     pub slash_menu_open: bool,
     pub slash_menu_selected: usize,
     /// `true` once the arrow keys moved the picker highlight for the current draft.
@@ -631,6 +634,7 @@ impl Default for ShaleUiState {
             notification_history_open: false,
             quick_ask_open: false,
             pending_delete: None,
+            pending_open_confirm: VecDeque::new(),
             slash_menu_open: false,
             slash_menu_selected: 0,
             slash_menu_navigated: false,

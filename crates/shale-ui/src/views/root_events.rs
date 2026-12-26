@@ -170,6 +170,40 @@ impl ShaleRootView {
             }
             return;
         }
+        if let CoreEvent::OpenUrlActionRequested { window_id, action } = event {
+            if window_id.is_none_or(|id| id == self.state.window_id) {
+                self.apply_open_url_action(action, window, cx);
+            }
+            return;
+        }
+        if let CoreEvent::ImportFileProposed {
+            window_id,
+            proposal,
+        } = event
+        {
+            if window_id.is_none_or(|id| id == self.state.window_id) {
+                self.enqueue_open_confirm(
+                    crate::state::PendingOpenConfirm::ImportFile(proposal),
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        if let CoreEvent::McpInstallProposed {
+            window_id,
+            proposal,
+        } = event
+        {
+            if window_id.is_none_or(|id| id == self.state.window_id) {
+                self.enqueue_open_confirm(
+                    crate::state::PendingOpenConfirm::McpInstall(proposal),
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
         let previous_chat = self.state.active_conversation_id();
         let was_confirming_delete = self.state.pending_delete.is_some();
         let Some(event) = self.apply_mcp_context_event(event, window, cx) else {

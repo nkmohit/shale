@@ -245,7 +245,10 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::ThemesImported { .. }
         | CoreEvent::BudgetThresholdCrossed { .. }
         | CoreEvent::BranchCompacted { .. }
-        | CoreEvent::BranchCompactionFailed { .. } => Delivery::Always,
+        | CoreEvent::BranchCompactionFailed { .. }
+        | CoreEvent::OpenUrlActionRequested { .. }
+        | CoreEvent::ImportFileProposed { .. }
+        | CoreEvent::McpInstallProposed { .. } => Delivery::Always,
     }
 }
 

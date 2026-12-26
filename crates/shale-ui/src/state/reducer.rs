@@ -2183,6 +2183,9 @@ impl ShaleUiState {
                 self.toasts_announced_elsewhere = false;
                 self.push_notification(level, title, message);
             }
+            CoreEvent::OpenUrlActionRequested { .. }
+            | CoreEvent::ImportFileProposed { .. }
+            | CoreEvent::McpInstallProposed { .. } => {}
         }
         effect
     }

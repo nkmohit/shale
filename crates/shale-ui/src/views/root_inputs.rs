@@ -466,7 +466,9 @@ impl ShaleRootView {
         // When the focused control leaves the element tree, GPUI dispatches keys to the window root,
         // above this view, so neither shortcuts nor Esc would work. Fall back to a live handle.
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
-            let fallback = if this.state.pending_delete.is_some() {
+            let fallback = if !this.state.pending_open_confirm.is_empty() {
+                this.open_confirm_cancel_focus.clone()
+            } else if this.state.pending_delete.is_some() {
                 this.delete_confirm_cancel_focus.clone()
             } else if this.is_dialog_overlay_open() {
                 this.dialog_overlay_focus.clone()
@@ -552,6 +554,9 @@ impl ShaleRootView {
             delete_confirm_focus: cx.focus_handle(),
             delete_confirm_cancel_focus: cx.focus_handle(),
             delete_confirm_previous_focus: None,
+            open_confirm_focus: cx.focus_handle(),
+            open_confirm_cancel_focus: cx.focus_handle(),
+            open_confirm_previous_focus: None,
             standalone_save: None,
             standalone_promote_dispatched: false,
             standalone_save_failed: false,

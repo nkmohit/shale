@@ -5,7 +5,9 @@ use shale_core::events::ExternalAppKind;
 use crate::error::ProviderError;
 
 use super::ImportedMcpServer;
-use super::mcp_entry::{McpServersWithWarnings, import_server_map, parse_config_root};
+use super::mcp_entry::{
+    McpServersWithWarnings, import_server_map, parse_config_root, parse_mcp_entry,
+};
 
 // ---------------------------------------------------------------------------
 // 1. Claude Desktop (`claude_desktop_config.json`)
@@ -139,4 +141,28 @@ pub(super) fn parse_vscode_mcp_json(
         servers_map,
         true,
     )
+}
+
+/// Parses a single MCP server configuration JSON object (such as the payload of a
+/// `shale://mcp/install` deep link) with full SSRF, scheme, control-character,
+/// placeholder, and secret-isolation checks.
+///
+/// The returned server always has `enabled` forced to `false` so callers require
+/// an explicit enable step after review.
+///
+/// # Errors
+/// Returns [`ProviderError::InvalidConfig`] if the JSON or entry is invalid or rejected.
+pub fn parse_mcp_server_json(
+    name: &str,
+    json_str: &str,
+) -> Result<ImportedMcpServer, ProviderError> {
+    let root = parse_config_root("MCP install link", json_str, false)?;
+    let mut server = parse_mcp_entry(
+        ExternalAppKind::Cursor,
+        name,
+        &serde_json::Value::Object(root),
+        true,
+    )?;
+    server.enabled = false;
+    Ok(server)
 }

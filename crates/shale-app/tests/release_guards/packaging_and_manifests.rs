@@ -727,3 +727,107 @@ fn windows_msi_closes_running_app_and_configures_restart_manager() {
         "shale.wxs must configure MSIDISABLERMRESTART=0"
     );
 }
+
+#[test]
+fn macos_info_plist_registers_shale_url_scheme_and_alternate_document_types() {
+    let python = resolve_python_program();
+    let script = r#"
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    data = plistlib.load(f)
+url_types = data.get("CFBundleURLTypes", [])
+assert any(
+    "shale" in entry.get("CFBundleURLSchemes", [])
+    and entry.get("CFBundleURLName") == "dev.shale.app"
+    for entry in url_types
+), f"missing shale URL scheme: {url_types}"
+doc_types = data.get("CFBundleDocumentTypes", [])
+for uti, exts in [
+    ("public.json", {"json", "jsonl"}),
+    ("net.daringfireball.markdown", {"md", "markdown"}),
+]:
+    matches = [
+        d for d in doc_types
+        if uti in d.get("LSItemContentTypes", [])
+    ]
+    assert len(matches) == 1, f"expected one doc type for {uti}: {doc_types}"
+    doc = matches[0]
+    assert doc.get("LSHandlerRank") == "Alternate", f"{uti} must be Alternate: {doc}"
+    assert doc.get("CFBundleTypeRole") == "Viewer", f"{uti} must be Viewer: {doc}"
+    assert exts.issubset(set(doc.get("CFBundleTypeExtensions", []))), f"{uti} missing exts: {doc}"
+"#;
+    let output = Command::new(&python)
+        .args(["-c", script])
+        .arg(repo_root().join("packaging/macos/Info.plist"))
+        .output()
+        .expect("validate Info.plist with plistlib");
+    assert_ok(&output);
+}
+
+#[test]
+fn linux_desktop_entry_registers_url_scheme_and_document_mime_types() {
+    let desktop = read_repo_normalized("packaging/linux/dev.shale.app.desktop");
+    assert!(
+        desktop.lines().any(|line| line == "Exec=shale %U"),
+        "desktop entry must pass %U to shale:\n{desktop}"
+    );
+    let mime = desktop
+        .lines()
+        .find_map(|line| line.strip_prefix("MimeType="))
+        .expect("desktop entry missing MimeType=");
+    assert!(
+        mime.ends_with(';'),
+        "desktop entry MimeType= must end with `;`: {mime}"
+    );
+    let types: Vec<&str> = mime.split(';').filter(|s| !s.is_empty()).collect();
+    for expected in [
+        "x-scheme-handler/shale",
+        "application/json",
+        "text/markdown",
+    ] {
+        assert!(
+            types.contains(&expected),
+            "desktop entry MimeType= missing `{expected}`: {mime}"
+        );
+    }
+}
+
+#[test]
+fn windows_wix_registers_per_user_shale_protocol_and_open_with_progids() {
+    let wxs = read_repo_normalized("packaging/windows/shale.wxs");
+    let python = resolve_python_program();
+    let xml_check = Command::new(&python)
+        .args([
+            "-c",
+            "import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])",
+        ])
+        .arg(repo_root().join("packaging/windows/shale.wxs"))
+        .output()
+        .expect("parse shale.wxs XML");
+    assert_ok(&xml_check);
+
+    assert!(wxs.contains(r#"<ComponentRef Id="ShaleProtocolAndFileTypes" />"#));
+    for needle in [
+        r#"Key="Software\Classes\shale""#,
+        r#"Name="URL Protocol""#,
+        r#"Key="Software\Classes\shale\shell\open\command""#,
+        r#"Key="Software\Classes\Shale.Document.json""#,
+        r#"Key="Software\Classes\Shale.Document.json\shell\open\command""#,
+        r#"Key="Software\Classes\.json\OpenWithProgids""#,
+        r#"Name="Shale.Document.json""#,
+        r#"Key="Software\Classes\Shale.Document.md""#,
+        r#"Key="Software\Classes\Shale.Document.md\shell\open\command""#,
+        r#"Key="Software\Classes\.md\OpenWithProgids""#,
+        r#"Name="Shale.Document.md""#,
+        r#"Value="&quot;[#ShaleExe]&quot; &quot;%1&quot;""#,
+    ] {
+        assert!(wxs.contains(needle), "shale.wxs missing `{needle}`");
+    }
+    // Never overwrite the user's default association for .json or .md.
+    for ext in [".json", ".md"] {
+        assert!(
+            !wxs.contains(&format!(r#"Key="Software\Classes\{ext}""#)),
+            "shale.wxs must only use OpenWithProgids for {ext}, not override its default ProgID"
+        );
+    }
+}

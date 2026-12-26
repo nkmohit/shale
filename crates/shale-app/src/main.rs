@@ -45,9 +45,10 @@ use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, CoreEventReceiver, DEFAULT_CLAIM_TIMEOUT,
     DeferredHotkeyDaemon, EngineConfig, ForwardedLaunch, HotkeyEvent, HotkeyRequest,
     HotkeyRequestSender, LaunchRequest, LazyEventBroadcaster, QuickAskShortcutConfig,
-    RefusedCommands, RssSnapshot, RunningInstance, ShaleEngine, StartupTracer, backup_summary,
-    execute_backup_db, execute_restore_db, forward_to_running, help_text, parse_args,
-    persisted_quick_ask_shortcut, persisted_startup_preferences, restore_summary, version_text,
+    RefusedCommands, ResolvedOpenTarget, RssSnapshot, RunningInstance, ShaleEngine, StartupTracer,
+    backup_summary, execute_backup_db, execute_restore_db, forward_to_running, help_text,
+    parse_args, persisted_quick_ask_shortcut, persisted_startup_preferences,
+    resolve_cli_open_targets, restore_summary, version_text,
 };
 use shale_core::{AppCommand, AppPreferences, ConversationId, SecretStore, WindowId};
 use shale_store::Store;
@@ -78,6 +79,40 @@ const NEW_WINDOW_CAPACITY: usize = 32;
 
 /// Launches of other processes that can wait while the UI thread is busy.
 const LAUNCH_CAPACITY: usize = 8;
+
+/// Platform `on_open_urls` deliveries that can wait while startup finishes.
+const OPEN_URL_CAPACITY: usize = 32;
+
+fn launch_requests_for_run(
+    config: &CliConfig,
+    open_targets: &[ResolvedOpenTarget],
+) -> Vec<LaunchRequest> {
+    if open_targets.is_empty() {
+        return vec![LaunchRequest::from_environment(config.quick_ask)];
+    }
+    let first_token = LaunchRequest::activation_token_from_environment();
+    open_targets
+        .iter()
+        .enumerate()
+        .map(|(idx, target)| {
+            let token = (idx == 0).then(|| first_token.clone()).flatten();
+            match target {
+                ResolvedOpenTarget::Url(url) => LaunchRequest::open_url(url.clone(), token),
+                ResolvedOpenTarget::File(path) => LaunchRequest::import_file(path.clone(), token),
+            }
+        })
+        .collect()
+}
+
+fn forward_remaining_targets(db_path: &std::path::Path, requests: &[LaunchRequest]) {
+    for req in requests {
+        if let Err(err) = forward_to_running(db_path, req, DEFAULT_CLAIM_TIMEOUT) {
+            attach_parent_console();
+            eprintln!("error: could not hand over open request to running Shale: {err:#}");
+            break;
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let startup_trace = StartupTracer::from_env();
@@ -122,12 +157,23 @@ fn main() -> ExitCode {
         CliAction::Run(cfg) => cfg,
     };
 
+    let open_targets = match resolve_cli_open_targets(&config.open_targets) {
+        Ok(targets) => targets,
+        Err(err) => {
+            attach_parent_console();
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let launch_requests = launch_requests_for_run(&config, &open_targets);
+    let primary_launch = &launch_requests[0];
+
     // Before `diagnostics::init`: a shortcut bound to `shale --quick-ask` can start this
     // often, and each start would otherwise write to the running instance's log.
-    let launch = LaunchRequest::from_environment(config.quick_ask);
     let db_path = config.resolved_db_path();
-    let handed_over = forward_to_running(&db_path, &launch, DEFAULT_CLAIM_TIMEOUT);
+    let handed_over = forward_to_running(&db_path, primary_launch, DEFAULT_CLAIM_TIMEOUT);
     if matches!(handed_over, Ok(true)) {
+        forward_remaining_targets(&db_path, &launch_requests[1..]);
         return finish_forwarded_launch(&config);
     }
 
@@ -147,7 +193,13 @@ fn main() -> ExitCode {
     shale_app::os_proxy::install();
 
     startup_trace.mark("cli_and_tracing");
-    run_app(config, &launch, &diagnostics, startup_trace)
+    run_app(
+        config,
+        &launch_requests,
+        open_targets,
+        &diagnostics,
+        startup_trace,
+    )
 }
 
 /// Prints the result of a command that runs without a window.
@@ -176,10 +228,12 @@ fn finish_forwarded_launch(config: &CliConfig) -> ExitCode {
 
 fn run_app(
     config: CliConfig,
-    launch: &LaunchRequest,
+    launch_requests: &[LaunchRequest],
+    open_targets: Vec<ResolvedOpenTarget>,
     diagnostics: &Diagnostics,
     startup_trace: StartupTracer,
 ) -> ExitCode {
+    let launch = &launch_requests[0];
     // Decide who owns the database before touching SQLite, the keychain, or the global
     // hotkey, so that two processes never recover or migrate it at the same time.
     let claimed = match claim_startup_database(
@@ -190,7 +244,10 @@ fn run_app(
         &WindowStartupErrorPresenter,
     ) {
         Ok(claimed) => claimed,
-        Err(StartupFailed::Forwarded) => return finish_forwarded_launch(&config),
+        Err(StartupFailed::Forwarded) => {
+            forward_remaining_targets(&config.resolved_db_path(), &launch_requests[1..]);
+            return finish_forwarded_launch(&config);
+        }
         Err(_) => return ExitCode::FAILURE,
     };
 
@@ -211,17 +268,27 @@ fn run_app(
         &WindowStartupErrorPresenter,
     ) {
         Ok(resources) => resources,
-        Err(StartupFailed::Forwarded) => return finish_forwarded_launch(&config),
+        Err(StartupFailed::Forwarded) => {
+            forward_remaining_targets(&config.resolved_db_path(), &launch_requests[1..]);
+            return finish_forwarded_launch(&config);
+        }
         Err(StartupFailed::Presented) => return ExitCode::FAILURE,
         // Starting without the user's history needs their consent first.
         Err(StartupFailed::HistoryUnreadable(history)) => {
-            return damaged_database_window::run(*history, config, deferred_secrets, diagnostics);
+            return damaged_database_window::run(
+                *history,
+                config,
+                open_targets,
+                deferred_secrets,
+                diagnostics,
+            );
         }
     };
     startup_trace.mark("store_open_and_runtime");
     let db_path = resources.database.path.clone();
     let app = match PreparedApp::new(
         &config,
+        open_targets,
         resources,
         deferred_secrets,
         startup_appearance,
@@ -242,7 +309,9 @@ fn run_app(
     let instance = Arc::clone(&app.instance);
     let crashed_session = Arc::clone(&app.session);
     startup_trace.mark("engine_spawn");
-    let ui_result = run_event_loop(startup_trace, move |cx| app.open_windows(cx));
+    let ui_result = run_event_loop(startup_trace, move |cx, open_urls_rx| {
+        app.open_windows(cx, open_urls_rx);
+    });
     if ui_result.is_err() {
         // The open chat may be what crashed, so shutdown must not save it as a good one.
         crashed_session.keep_as_saved();
@@ -271,17 +340,24 @@ fn run_app(
 /// has written the crash report.
 fn run_event_loop(
     startup_trace: StartupTracer,
-    open_windows: impl FnOnce(&mut gpui::App) + 'static,
+    open_windows: impl FnOnce(&mut gpui::App, mpsc::Receiver<String>) + 'static,
 ) -> std::thread::Result<()> {
     catch_unwind(AssertUnwindSafe(move || {
-        gpui_kit::application()
-            .with_assets(gpui_kit::assets::Assets)
-            .run(move |cx| {
-                startup_trace.mark("gpui_app_enter");
-                init_ui(cx);
-                startup_trace.mark("gpui_kit_and_theme");
-                open_windows(cx);
-            });
+        let (open_urls_tx, open_urls_rx) = mpsc::channel::<String>(OPEN_URL_CAPACITY);
+        let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+        app.on_open_urls(move |urls| {
+            for url in urls {
+                if open_urls_tx.try_send(url).is_err() {
+                    tracing::warn!("dropped incoming open-url request because queue is full");
+                }
+            }
+        });
+        app.run(move |cx| {
+            startup_trace.mark("gpui_app_enter");
+            init_ui(cx);
+            startup_trace.mark("gpui_kit_and_theme");
+            open_windows(cx, open_urls_rx);
+        });
     }))
 }
 
@@ -321,6 +397,7 @@ struct PreparedApp {
     /// Keeps other launches away from the database while the windows are open.
     instance: Arc<RunningInstance>,
     launch_rx: mpsc::Receiver<ForwardedLaunch>,
+    initial_open_targets: Vec<ResolvedOpenTarget>,
     on_command: CommandCallback,
     on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
     refused_commands: watch::Receiver<RefusedCommands>,
@@ -346,6 +423,7 @@ impl PreparedApp {
     /// Starts the engine on the opened store. Must run on the main thread.
     fn new(
         config: &CliConfig,
+        initial_open_targets: Vec<ResolvedOpenTarget>,
         resources: StartupResources,
         deferred_secrets: Arc<DeferredSecretStore>,
         startup_appearance: StartupAppearance,
@@ -516,6 +594,7 @@ impl PreparedApp {
             new_window_rx,
             instance,
             launch_rx,
+            initial_open_targets,
             on_command,
             on_window_command,
             refused_commands,
@@ -539,7 +618,7 @@ impl PreparedApp {
     }
 
     /// Opens the first window and keeps the process alive until all are closed.
-    fn open_windows(self, cx: &mut gpui::App) {
+    fn open_windows(self, cx: &mut gpui::App, open_urls_rx: mpsc::Receiver<String>) {
         // Only macOS has a system menu bar; it reads the keymap set by `init_ui`.
         #[cfg(target_os = "macos")]
         shale_ui::register_app_menus(cx);
@@ -614,6 +693,8 @@ impl PreparedApp {
                 event_broadcaster: self.event_broadcaster,
                 new_window_rx: self.new_window_rx,
                 launch_rx: self.launch_rx,
+                open_urls_rx,
+                initial_open_targets: self.initial_open_targets,
                 primary_opened_rx,
                 restore_first_workspace: self.quick_ask,
                 on_window_command: self.on_window_command,
