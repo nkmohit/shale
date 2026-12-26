@@ -63,7 +63,7 @@ fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) 
             "Delete provider?",
             format!(
                 "The configuration for “{name}” will be deleted. A saved API key stays in the OS \
-                 keychain; remove the API key first to delete it too."
+                 keychain; remove the API key first to remove it too."
             ),
             "Delete provider",
         ),

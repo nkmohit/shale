@@ -9,6 +9,7 @@ use super::*;
 
 use std::path::Path;
 
+use gpui_kit::base::test_support;
 use gpui_kit::test::TestQueryExt as _;
 use gpui_kit::{Role as AccessRole, VisualTestContext};
 use shale_ui::{KnowledgeFolder, ModelPickerTarget};
@@ -949,7 +950,8 @@ fn folder_and_toast_controls_are_named_after_their_item(cx: &mut TestAppContext)
 }
 
 /// Finds `.danger()` buttons and `.icon(IconName::Delete)` buttons in `source` that lack a
-/// visible label or tooltip (or, for trash-icon buttons, lack a tooltip or accessible name).
+/// non-empty visible label or tooltip (or, for trash-icon buttons, lack a tooltip or accessible
+/// name).
 ///
 /// Relies on rustfmt layout (which CI enforces): calls of one builder chain share indentation.
 fn unlabelled_danger_or_delete_controls(source: &str) -> Vec<String> {
@@ -960,21 +962,30 @@ fn unlabelled_danger_or_delete_controls(source: &str) -> Vec<String> {
 
     for (ix, line) in lines.iter().enumerate() {
         let call = line.trim_start();
-        let is_danger = call.starts_with(".danger()");
-        let is_delete_icon = call.starts_with(".icon(IconName::Delete)");
+        if call.starts_with("//") {
+            continue;
+        }
+        let is_danger = call.contains(".danger()");
+        let is_delete_icon = call.contains(".icon(IconName::Delete)");
         if !is_danger && !is_delete_icon {
             continue;
         }
+        let is_continuation = call.starts_with(['.', ')', '}', ']', '#']);
         let chain_indentation = indentation(line);
         let starts_chain = |candidate: &str| {
             let text = candidate.trim_start();
             !text.is_empty()
                 && (indentation(candidate) < chain_indentation
                     || (indentation(candidate) == chain_indentation
-                        && !text.starts_with(['.', ')', '}', ']', '/'])))
+                        && !text.starts_with(['.', ')', '}', ']', '/', '#'])))
         };
-        let Some(head_ix) = (0..ix).rev().find(|&cand| starts_chain(lines[cand])) else {
-            continue;
+        let head_ix = if is_continuation {
+            let Some(found) = (0..ix).rev().find(|&cand| starts_chain(lines[cand])) else {
+                continue;
+            };
+            found
+        } else {
+            ix
         };
         if !checked_heads.insert((head_ix, is_danger, is_delete_icon)) {
             continue;
@@ -985,16 +996,40 @@ fn unlabelled_danger_or_delete_controls(source: &str) -> Vec<String> {
             continue;
         }
 
-        let calls: Vec<&str> = lines[head_ix + 1..]
-            .iter()
-            .take_while(|candidate| !starts_chain(candidate))
-            .filter(|candidate| indentation(candidate) == chain_indentation)
-            .map(|candidate| candidate.trim_start())
-            .collect();
-        let has = |name: &str| calls.iter().any(|c| c.starts_with(name));
-        let has_label = has(".label(");
-        let has_tooltip = has(".tooltip(");
-        let has_a11y_label = has(".accessibility_label(") || has(".aria_label(");
+        let head_indent = indentation(lines[head_ix]);
+        let starts_sibling = |candidate: &str| {
+            let text = candidate.trim_start();
+            !text.is_empty()
+                && (indentation(candidate) < head_indent
+                    || (indentation(candidate) == head_indent
+                        && !text.starts_with(['.', ')', '}', ']', '/', '#'])))
+        };
+        let mut chain_text: Vec<&str> = vec![head];
+        let tail_start = head_ix + 1;
+        if tail_start < lines.len() {
+            chain_text.extend(
+                lines[tail_start..]
+                    .iter()
+                    .take_while(|candidate| !starts_sibling(candidate))
+                    .filter(|candidate| {
+                        let indent = indentation(candidate);
+                        indent == chain_indentation || indent == head_indent + 4
+                    })
+                    .map(|candidate| candidate.trim_start())
+                    .filter(|text| !text.starts_with("//")),
+            );
+        }
+        let has_non_empty = |name: &str| {
+            let empty = format!("{name}\"\")");
+            chain_text.iter().any(|c| {
+                c.match_indices(name)
+                    .any(|(pos, _)| !c[pos..].starts_with(&empty))
+            })
+        };
+        let has_label = has_non_empty(".label(");
+        let has_tooltip = has_non_empty(".tooltip(");
+        let has_a11y_label =
+            has_non_empty(".accessibility_label(") || has_non_empty(".aria_label(");
 
         if is_danger && !has_label && !has_tooltip {
             problems.push(format!(
@@ -1070,17 +1105,35 @@ fn the_danger_scan_reports_missing_labels_and_tooltips() {
             .accessibility_label("Delete thing")
             .tooltip("Delete thing")
             .on_click(|_, _, _| {});
+        Button::new("inline-bare").danger().icon(IconName::Delete);
+        Button::new("inline-good").danger().label("Delete");
+        Button::new("cond-bare")
+            .when(true, |b| b.danger())
+            .on_click(|_, _, _| {});
+        Button::new("cfg-good")
+            .label("Delete")
+            #[cfg(test)]
+            .danger();
+        Button::new("empty-label")
+            .danger()
+            .label("")
+            .tooltip("");
         PopupMenuItem::new("Delete message…")
             .icon(IconName::Delete)
             .danger();
     "#;
     let problems = unlabelled_danger_or_delete_controls(sample);
-    assert_eq!(problems.len(), 5, "{problems:#?}");
+    assert_eq!(problems.len(), 10, "{problems:#?}");
     assert!(problems[0].contains("bare-danger") && problems[0].contains(".danger()"));
     assert!(problems[1].contains("bare-danger") && problems[1].contains(".tooltip("));
     assert!(problems[2].contains("bare-danger") && problems[2].contains("accessible name"));
     assert!(problems[3].contains("no-tooltip") && problems[3].contains(".danger()"));
     assert!(problems[4].contains("no-tooltip") && problems[4].contains(".tooltip("));
+    assert!(problems[5].contains("inline-bare") && problems[5].contains(".danger()"));
+    assert!(problems[6].contains("inline-bare") && problems[6].contains(".tooltip("));
+    assert!(problems[7].contains("inline-bare") && problems[7].contains("accessible name"));
+    assert!(problems[8].contains("cond-bare") && problems[8].contains(".danger()"));
+    assert!(problems[9].contains("empty-label") && problems[9].contains(".danger()"));
 }
 
 #[gpui_kit::test]
@@ -1094,6 +1147,24 @@ fn delete_buttons_name_their_object_in_labels_and_tooltips(cx: &mut TestAppConte
             .unwrap_or_else(|| panic!("expected node {expected_id:?} in {nodes:#?}"));
         assert_eq!(node.label, label, "unexpected label for {id}");
         assert_eq!(node.description, desc, "unexpected description for {id}");
+    };
+    let assert_tooltip_text = |window: &gpui_kit::Window, expected: &str| {
+        assert!(
+            window.try_find("text-tooltip").is_some(),
+            "expected tooltip {expected:?} to be rendered"
+        );
+        let scope = gpui_kit::ElementId::from("text-tooltip");
+        let rendered: String = test_support::texts(window)
+            .into_iter()
+            .filter(|t| t.visible() && t.path().contains(&scope))
+            .map(|t| t.text().to_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            rendered.trim(),
+            expected,
+            "unexpected rendered tooltip text"
+        );
     };
 
     // 1. Sidebar, composer attachment, and inspector (idle + active indexing).
@@ -1151,7 +1222,7 @@ fn delete_buttons_name_their_object_in_labels_and_tooltips(cx: &mut TestAppConte
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("text-tooltip").is_some());
+        assert_tooltip_text(window, &format!("Remove {att_name}"));
 
         window.hover("sidebar-folder-0", cx);
         window.render_frame(cx);
@@ -1163,7 +1234,7 @@ fn delete_buttons_name_their_object_in_labels_and_tooltips(cx: &mut TestAppConte
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("text-tooltip").is_some());
+        assert_tooltip_text(window, &format!("Delete folder {folder_name}"));
 
         // Open thread action tray in sidebar.
         let row = view
