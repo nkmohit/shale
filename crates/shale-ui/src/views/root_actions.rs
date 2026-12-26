@@ -692,6 +692,7 @@ impl ShaleRootView {
         conversation_id: ConversationId,
         message_id: MessageId,
         delta: isize,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let switched = self.state.active_tree.as_mut().is_some_and(|tree| {
@@ -701,7 +702,12 @@ impl ShaleRootView {
         if switched {
             // The message in question may not be on the branch shown now.
             self.state.pending_delete_message_id = None;
+            let prev_effective = self.state.effective_inspected_message_id();
             self.state.rebuild_active_path_cache();
+            if self.state.effective_inspected_message_id() != prev_effective {
+                self.state.inspected_request_round = 0;
+                self.maybe_load_inspected_request(window, cx);
+            }
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
@@ -740,6 +746,7 @@ impl ShaleRootView {
         &mut self,
         conversation_id: ConversationId,
         message_id: MessageId,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let switched = self.state.active_tree.as_mut().is_some_and(|tree| {
@@ -748,7 +755,12 @@ impl ShaleRootView {
         if switched {
             // The message in question may not be on the branch shown now.
             self.state.pending_delete_message_id = None;
+            let prev_effective = self.state.effective_inspected_message_id();
             self.state.rebuild_active_path_cache();
+            if self.state.effective_inspected_message_id() != prev_effective {
+                self.state.inspected_request_round = 0;
+                self.maybe_load_inspected_request(window, cx);
+            }
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
@@ -911,7 +923,12 @@ impl ShaleRootView {
     }
 
     /// Steps the last branched message on the active path to its previous (`-1`) or next (`1`) sibling.
-    pub(crate) fn switch_last_sibling_branch(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(crate) fn switch_last_sibling_branch(
+        &mut self,
+        delta: isize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.chat_shortcuts_enabled() {
             return;
         }
@@ -929,7 +946,7 @@ impl ShaleRootView {
         let Some(target_id) = target_id else {
             return;
         };
-        self.switch_branch(conversation_id, node.message_id, delta, cx);
+        self.switch_branch(conversation_id, node.message_id, delta, window, cx);
         if let Some(updated) = self
             .state
             .active_row_index(target_id)

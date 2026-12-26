@@ -114,6 +114,7 @@ impl ShaleRootView {
         self.state.mode = AppMode::Chat;
         self.bind_edited_conversation();
         self.state.active_tree = None;
+        self.state.clear_inspected_message_state();
         // New chats start from the workspace default, not from the chat being left.
         self.state.restore_workspace_selection();
         self.sync_model_param_widgets(window, cx);

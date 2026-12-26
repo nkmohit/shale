@@ -362,6 +362,16 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
                 AND arena_session_id NOT IN (SELECT id FROM arena_sessions))",
         [],
     )?;
+    dest.execute(
+        "DELETE FROM message_request_snapshots
+         WHERE NOT EXISTS (
+             SELECT 1 FROM messages m
+             WHERE m.id = message_request_snapshots.message_id
+               AND m.conversation_id = message_request_snapshots.conversation_id
+         )
+            OR conversation_id NOT IN (SELECT id FROM conversations)",
+        [],
+    )?;
     // Adds only what is missing.
     dest.execute_batch(branch_choices_backfill())?;
     repair_knowledge(dest, &mut report)?;
@@ -477,6 +487,7 @@ fn is_initial_table(table: &str) -> bool {
         "usage_ledger",
         "reply_ratings",
         "attachment_blobs",
+        "message_request_snapshots",
     ]
     .contains(&table)
         && !table.starts_with("knowledge_")
@@ -593,6 +604,7 @@ fn copy_table(
     let key = match table {
         "app_settings" => "key",
         "attachment_blobs" => "sha256",
+        "message_request_snapshots" => "message_id",
         _ => "id",
     };
     let Some(key_position) = columns.iter().position(|column| column == key) else {

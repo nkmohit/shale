@@ -11,6 +11,7 @@ mod presets;
 mod prompts;
 mod providers;
 mod ratings;
+mod request_snapshots;
 mod row_check;
 mod settings;
 mod usage_ledger;

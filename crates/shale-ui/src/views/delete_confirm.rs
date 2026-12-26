@@ -247,6 +247,7 @@ impl ShaleRootView {
         {
             self.discard_dictation_when_leaving_chat(None);
             self.state.active_tree = None;
+            self.state.clear_inspected_message_state();
             // The next chat must not start with a preset that this one had from its folder.
             self.state.restore_workspace_selection();
             self.sync_model_param_widgets(window, cx);

@@ -574,12 +574,12 @@ impl ShaleRootView {
                 }
                 if action.as_any().is::<PrevSiblingBranch>() {
                     self.restore_dialog_overlay_origin(window, cx);
-                    self.switch_last_sibling_branch(-1, cx);
+                    self.switch_last_sibling_branch(-1, window, cx);
                     return;
                 }
                 if action.as_any().is::<NextSiblingBranch>() {
                     self.restore_dialog_overlay_origin(window, cx);
-                    self.switch_last_sibling_branch(1, cx);
+                    self.switch_last_sibling_branch(1, window, cx);
                     return;
                 }
                 // Raw paste only acts on a focused composer, so the focus stays there.

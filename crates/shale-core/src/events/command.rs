@@ -886,6 +886,14 @@ pub enum AppCommand {
     ConfirmMcpInstall { proposal_id: String },
     /// Dismisses a previously proposed `shale://mcp/install` server and drops any transient secrets.
     CancelMcpInstall { proposal_id: String },
+    /// Loads the redacted, bounded provider request snapshot captured for `message_id`.
+    /// Answers only `window_id` with [`CoreEvent::MessageRequestLoaded`].
+    LoadMessageRequest {
+        window_id: WindowId,
+        request_seq: u64,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
 }
 
 impl AppCommand {

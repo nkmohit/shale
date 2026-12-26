@@ -1,0 +1,1626 @@
+//! Bounded, secret-redacted snapshots of outgoing provider chat requests for the Inspector.
+//!
+//! Snapshots are stored separately from `Message` rows so opening large conversation trees
+//! never pulls request payloads into memory. Every text and JSON field passes through
+//! [`redact_request_text`] / [`redact_request_json`] and strict size caps before storage
+//! and again when rendered or copied.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::provider::{ModelParams, ProviderKind};
+use crate::tree::{AttachmentKind, Role};
+
+/// Hard ceiling on the serialized JSON size (in bytes) of a single message request snapshot.
+pub const MAX_REQUEST_SNAPSHOT_BYTES: usize = 128 * 1024;
+
+/// Maximum number of tool-calling rounds retained in one snapshot (round 0 plus newest rounds).
+pub const MAX_REQUEST_SNAPSHOT_ROUNDS: usize = 8;
+
+/// Maximum number of messages retained per captured round.
+pub const MAX_REQUEST_SNAPSHOT_MESSAGES: usize = 64;
+
+/// Maximum number of tool definitions retained per captured round.
+pub const MAX_REQUEST_SNAPSHOT_TOOLS: usize = 64;
+
+/// Default per-field UTF-8 byte cap for system prompts, message content, reasoning, and tool output.
+pub const MAX_REQUEST_TEXT_FIELD_BYTES: usize = 16 * 1024;
+
+/// Default UTF-8 byte cap for a tool's description or serialized JSON input schema.
+pub const MAX_REQUEST_TOOL_SCHEMA_BYTES: usize = 4 * 1024;
+
+/// Maximum number of message request snapshots retained in SQLite (oldest evicted first).
+pub const MAX_STORED_REQUEST_SNAPSHOTS: usize = 200;
+
+/// Maximum combined serialized byte size of all stored request snapshots in SQLite.
+pub const MAX_STORED_REQUEST_SNAPSHOT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+const TRUNCATION_MARKER: &str = "\n… [truncated]";
+const REDACTED: &str = "[REDACTED]";
+const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
+const REDACTED_TOKEN: &str = "[REDACTED_TOKEN]";
+const REDACTED_PRIVATE_KEY: &str = "[REDACTED_PRIVATE_KEY]";
+
+/// Key prefixes redacted to [`REDACTED_SECRET`], paired with the minimum suffix length.
+const SECRET_PREFIXES: &[(&str, usize, bool)] = &[
+    // (prefix, min_suffix_len, allow_dot)
+    ("sk-ant-", 12, false),
+    ("sk-proj-", 12, false),
+    ("sk_live_", 16, false),
+    ("sk_test_", 16, false),
+    ("rk_live_", 16, false),
+    ("rk_test_", 16, false),
+    ("sk-", 16, false),
+    ("AIza", 16, false),
+    ("github_pat_", 16, false),
+    ("ghp_", 16, false),
+    ("gho_", 16, false),
+    ("ghu_", 16, false),
+    ("ghs_", 16, false),
+    ("ghr_", 16, false),
+    ("xoxb-", 16, false),
+    ("xoxp-", 16, false),
+    ("xoxa-", 16, false),
+    ("xoxr-", 16, false),
+    ("xoxs-", 16, false),
+    ("xoxe.", 16, true),
+    ("xapp-", 16, false),
+    ("glpat-", 16, false),
+    ("hf_", 20, false),
+    ("gsk_", 20, false),
+    ("xai-", 20, false),
+    ("pplx-", 20, false),
+    ("r8_", 20, false),
+    ("npm_", 20, false),
+    ("pypi-", 20, false),
+    ("whsec_", 16, false),
+    ("SG.", 20, true),
+    ("dop_v1_", 20, false),
+    ("ya29.", 20, true),
+    ("GOCSPX-", 16, false),
+    ("shpat_", 16, false),
+    ("tvly-", 16, false),
+    ("AGE-SECRET-KEY-", 20, false),
+];
+
+/// Case-insensitive HTTP header names whose values are always redacted inside text blobs.
+const SENSITIVE_HEADER_NAMES: &[&str] = &[
+    "ocp-apim-subscription-key",
+    "proxy-authorization",
+    "anthropic-api-key",
+    "openai-api-key",
+    "x-goog-api-key",
+    "x-access-token",
+    "x-custom-auth",
+    "authorization",
+    "private-token",
+    "x-auth-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-api-token",
+    "xi-api-key",
+    "x-api-key",
+    "set-cookie",
+    "api-key",
+    "cookie",
+];
+
+/// Case-insensitive suffixes identifying custom/prefixed secret HTTP headers.
+const SENSITIVE_HEADER_SUFFIXES: &[&str] = &[
+    "-subscription-key",
+    "_subscription_key",
+    "-authorization",
+    "_authorization",
+    "-session-token",
+    "_session_token",
+    "-refresh-token",
+    "_refresh_token",
+    "-access-token",
+    "_access_token",
+    "-private-key",
+    "_private_key",
+    "-auth-token",
+    "_auth_token",
+    "-csrf-token",
+    "_csrf_token",
+    "-xsrf-token",
+    "_xsrf_token",
+    "-secret-key",
+    "_secret_key",
+    "-api-secret",
+    "_api_secret",
+    "-api-token",
+    "_api_token",
+    "-id-token",
+    "_id_token",
+    "-password",
+    "_password",
+    "-api-key",
+    "_api_key",
+    "-apikey",
+    "-passwd",
+    "_passwd",
+    "-secret",
+    "_secret",
+    "-token",
+    "_token",
+    "-auth",
+    "_auth",
+];
+
+/// Lowercased JSON object key names (with `-` and `_` stripped) whose scalar values are redacted.
+const SENSITIVE_JSON_KEYS_NORMALIZED: &[&str] = &[
+    "ocpapimsubscriptionkey",
+    "proxyauthorization",
+    "anthropicapikey",
+    "subscriptionkey",
+    "authorization",
+    "openaiapikey",
+    "xgoogapikey",
+    "xaccesstoken",
+    "privatetoken",
+    "refreshtoken",
+    "sessiontoken",
+    "clientsecret",
+    "accesstoken",
+    "bearertoken",
+    "xcustomauth",
+    "xauthtoken",
+    "xcsrftoken",
+    "xxsrftoken",
+    "xapitoken",
+    "apisecret",
+    "authtoken",
+    "csrftoken",
+    "xsrftoken",
+    "privatekey",
+    "xiapikey",
+    "setcookie",
+    "xapikey",
+    "idtoken",
+    "apikey",
+    "cookie",
+    "secret",
+    "password",
+    "passwd",
+];
+
+/// Suffixes on normalized (lowercased, no `-`/`_`) JSON object keys whose scalar values are redacted.
+const SENSITIVE_JSON_KEY_SUFFIXES: &[&str] = &[
+    "subscriptionkey",
+    "authorization",
+    "refreshtoken",
+    "sessiontoken",
+    "clientsecret",
+    "privatetoken",
+    "accesstoken",
+    "bearertoken",
+    "privatekey",
+    "secretkey",
+    "apisecret",
+    "authtoken",
+    "csrftoken",
+    "xsrftoken",
+    "apitoken",
+    "idtoken",
+    "password",
+    "apikey",
+    "passwd",
+    "secret",
+];
+
+/// Standard non-secret HTTP headers kept readable when scrubbing `"headers"` JSON maps.
+const SAFE_HEADERS_LOWER: &[&str] = &[
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "date",
+    "etag",
+    "host",
+    "if-modified-since",
+    "if-none-match",
+    "origin",
+    "pragma",
+    "range",
+    "referer",
+    "user-agent",
+    "vary",
+];
+
+/// JSON Schema metadata keywords kept intact so tool schemas stay readable.
+const SCHEMA_KEYWORDS_LOWER: &[&str] = &[
+    "$schema",
+    "additionalproperties",
+    "default",
+    "description",
+    "enum",
+    "items",
+    "properties",
+    "required",
+    "title",
+    "type",
+];
+
+/// Case-insensitive URL query/fragment parameter names whose values are redacted.
+const SENSITIVE_QUERY_PARAMS: &[&str] = &[
+    "x-amz-security-token",
+    "x-amz-credential",
+    "x-goog-credential",
+    "x-amz-signature",
+    "x-goog-signature",
+    "x-goog-api-key",
+    "client-secret",
+    "client_secret",
+    "refresh-token",
+    "refresh_token",
+    "session-token",
+    "session_token",
+    "access-token",
+    "access_token",
+    "bearer-token",
+    "x-auth-token",
+    "private-key",
+    "api-secret",
+    "auth-token",
+    "auth_token",
+    "csrf-token",
+    "x-api-key",
+    "id-token",
+    "id_token",
+    "password",
+    "api-key",
+    "api_key",
+    "apikey",
+    "secret",
+    "signature",
+    "passwd",
+    "token",
+    "auth",
+    "key",
+    "sig",
+];
+
+/// Sanitized, bounded snapshot of the provider request(s) sent for one assistant turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageRequestSnapshot {
+    pub provider: ProviderKind,
+    pub model: String,
+    pub params: ModelParams,
+    /// Exact combined system prompt (`params.system_prompt` plus any `Role::System` messages),
+    /// matching what providers send on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub native_web_search: bool,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<u32>,
+    #[serde(default)]
+    pub tools_rejected: bool,
+    pub captured_at: DateTime<Utc>,
+    #[serde(default)]
+    pub rounds: Vec<RequestRoundSnapshot>,
+    #[serde(default)]
+    pub omitted_rounds: u32,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One outgoing provider request round within a turn (tool loops produce multiple rounds).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestRoundSnapshot {
+    pub round_index: u32,
+    #[serde(default)]
+    pub messages: Vec<RequestMessageSnapshot>,
+    #[serde(default)]
+    pub omitted_messages: u32,
+    #[serde(default)]
+    pub tools: Vec<RequestToolSnapshot>,
+    #[serde(default)]
+    pub omitted_tools: u32,
+    /// Number of opaque replay-state entries attached to this round (raw blobs are omitted).
+    #[serde(default)]
+    pub replay_state_entries: u32,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One message entry in a captured request round (after RAG and tool-output budgeting).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestMessageSnapshot {
+    pub role: Role,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<RequestAttachmentSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<RequestToolCallSnapshot>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Metadata summary for an attachment in a captured request (binary/base64 payloads are omitted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestAttachmentSnapshot {
+    pub name: String,
+    pub mime_type: String,
+    pub kind: AttachmentKind,
+    pub size_bytes: u64,
+    pub data_included: bool,
+}
+
+/// Tool call and optional result inside a captured request message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestToolCallSnapshot {
+    pub server_id: String,
+    pub tool_name: String,
+    pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub image_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Tool schema offered to the model in a captured request round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestToolSnapshot {
+    pub wire_name: String,
+    pub server_id: String,
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Progressive size-reduction policy applied while enforcing [`MAX_REQUEST_SNAPSHOT_BYTES`].
+#[derive(Clone, Copy)]
+struct BoundBudget {
+    max_rounds: usize,
+    max_messages: usize,
+    max_tools: usize,
+    max_text_bytes: usize,
+    max_schema_bytes: usize,
+    drop_schemas: bool,
+}
+
+const BOUND_STAGES: &[BoundBudget] = &[
+    BoundBudget {
+        max_rounds: MAX_REQUEST_SNAPSHOT_ROUNDS,
+        max_messages: MAX_REQUEST_SNAPSHOT_MESSAGES,
+        max_tools: MAX_REQUEST_SNAPSHOT_TOOLS,
+        max_text_bytes: MAX_REQUEST_TEXT_FIELD_BYTES,
+        max_schema_bytes: MAX_REQUEST_TOOL_SCHEMA_BYTES,
+        drop_schemas: false,
+    },
+    BoundBudget {
+        max_rounds: 6,
+        max_messages: 32,
+        max_tools: 32,
+        max_text_bytes: 4 * 1024,
+        max_schema_bytes: 1024,
+        drop_schemas: false,
+    },
+    BoundBudget {
+        max_rounds: 4,
+        max_messages: 16,
+        max_tools: 16,
+        max_text_bytes: 1024,
+        max_schema_bytes: 512,
+        drop_schemas: false,
+    },
+    BoundBudget {
+        max_rounds: 2,
+        max_messages: 8,
+        max_tools: 8,
+        max_text_bytes: 256,
+        max_schema_bytes: 0,
+        drop_schemas: true,
+    },
+    BoundBudget {
+        max_rounds: 1,
+        max_messages: 4,
+        max_tools: 4,
+        max_text_bytes: 128,
+        max_schema_bytes: 0,
+        drop_schemas: true,
+    },
+];
+
+impl MessageRequestSnapshot {
+    /// Appends another tool-calling round while keeping storage strictly bounded and sanitized.
+    pub fn append_round(&mut self, round: RequestRoundSnapshot) {
+        self.rounds.push(round);
+        self.sanitize_and_bound();
+    }
+
+    /// Redacts secrets across all fields and enforces structural and total byte-size ceilings.
+    pub fn sanitize_and_bound(&mut self) {
+        self.redact_all();
+        self.apply_budget(BOUND_STAGES[0]);
+
+        for budget in &BOUND_STAGES[1..] {
+            if self.serialized_byte_len() <= MAX_REQUEST_SNAPSHOT_BYTES {
+                return;
+            }
+            self.truncated = true;
+            self.apply_budget(*budget);
+        }
+
+        // Last-resort safeguard if extreme metadata still exceeds the byte budget.
+        while self.serialized_byte_len() > MAX_REQUEST_SNAPSHOT_BYTES {
+            self.truncated = true;
+            if let Some(last) = self.rounds.last_mut() {
+                if !last.tools.is_empty() {
+                    last.tools.pop();
+                    last.omitted_tools = last.omitted_tools.saturating_add(1);
+                    last.truncated = true;
+                    continue;
+                }
+                if !last.messages.is_empty() {
+                    last.messages.remove(0);
+                    last.omitted_messages = last.omitted_messages.saturating_add(1);
+                    last.truncated = true;
+                    continue;
+                }
+            }
+            if !self.rounds.is_empty() {
+                self.rounds.remove(0);
+                self.omitted_rounds = self.omitted_rounds.saturating_add(1);
+                continue;
+            }
+            if let Some(ref mut sp) = self.system_prompt
+                && !sp.is_empty()
+            {
+                sp.clear();
+                continue;
+            }
+            if let Some(ref mut sp) = self.params.system_prompt
+                && !sp.is_empty()
+            {
+                sp.clear();
+                continue;
+            }
+            truncate_in_place(&mut self.model, 128);
+            break;
+        }
+    }
+
+    /// Returns the serialized JSON length in bytes (0 only if serialization unexpectedly fails).
+    #[must_use]
+    pub fn serialized_byte_len(&self) -> usize {
+        serde_json::to_vec(self).map_or(0, |bytes| bytes.len())
+    }
+
+    /// Returns a pretty-printed, freshly redacted JSON representation suitable for viewing or copying.
+    #[must_use]
+    pub fn to_redacted_pretty_json(&self) -> String {
+        let mut sanitized = self.clone();
+        sanitized.sanitize_and_bound();
+        serde_json::to_string_pretty(&sanitized).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    fn redact_all(&mut self) {
+        self.model = redact_request_text(&self.model);
+        if let Some(ref mut sp) = self.params.system_prompt {
+            *sp = redact_request_text(sp);
+        }
+        if let Some(ref mut sp) = self.system_prompt {
+            *sp = redact_request_text(sp);
+        }
+        for round in &mut self.rounds {
+            for msg in &mut round.messages {
+                msg.content = redact_request_text(&msg.content);
+                if let Some(ref mut r) = msg.reasoning {
+                    *r = redact_request_text(r);
+                }
+                for att in &mut msg.attachments {
+                    att.name = redact_request_text(&att.name);
+                }
+                for tc in &mut msg.tool_calls {
+                    tc.server_id = redact_request_text(&tc.server_id);
+                    tc.tool_name = redact_request_text(&tc.tool_name);
+                    redact_request_json(&mut tc.arguments);
+                    if let Some(ref mut out) = tc.output {
+                        *out = redact_request_text(out);
+                    }
+                }
+            }
+            for tool in &mut round.tools {
+                tool.wire_name = redact_request_text(&tool.wire_name);
+                tool.server_id = redact_request_text(&tool.server_id);
+                tool.name = redact_request_text(&tool.name);
+                tool.description = redact_request_text(&tool.description);
+                redact_request_json(&mut tool.input_schema);
+            }
+        }
+    }
+
+    fn apply_budget(&mut self, budget: BoundBudget) {
+        if let Some(ref mut sp) = self.params.system_prompt
+            && truncate_in_place(sp, budget.max_text_bytes)
+        {
+            self.truncated = true;
+        }
+        if let Some(ref mut sp) = self.system_prompt
+            && truncate_in_place(sp, budget.max_text_bytes)
+        {
+            self.truncated = true;
+        }
+        if truncate_in_place(&mut self.model, 512) {
+            self.truncated = true;
+        }
+
+        // Retain round 0 (initial prompt + RAG) and the newest remaining rounds.
+        if self.rounds.len() > budget.max_rounds {
+            let remove_count = self.rounds.len() - budget.max_rounds;
+            let start = usize::from(budget.max_rounds >= 2);
+            self.rounds.drain(start..start + remove_count);
+            self.omitted_rounds = self
+                .omitted_rounds
+                .saturating_add(u32::try_from(remove_count).unwrap_or(u32::MAX));
+            self.truncated = true;
+        }
+
+        for round in &mut self.rounds {
+            // Retain system messages plus the newest messages so the active user turn
+            // and tool outputs remain visible when history is long.
+            if round.messages.len() > budget.max_messages {
+                let mut system_indices = Vec::new();
+                for (ix, m) in round.messages.iter().enumerate() {
+                    if m.role == Role::System {
+                        system_indices.push(ix);
+                    }
+                }
+                let mut keep = Vec::with_capacity(budget.max_messages);
+                let sys_budget = system_indices.len().min(budget.max_messages / 2);
+                keep.extend(system_indices.into_iter().take(sys_budget));
+                let tail_budget = budget.max_messages.saturating_sub(keep.len());
+                let mut tail = Vec::with_capacity(tail_budget);
+                for ix in (0..round.messages.len()).rev() {
+                    if tail.len() >= tail_budget {
+                        break;
+                    }
+                    if !keep.contains(&ix) {
+                        tail.push(ix);
+                    }
+                }
+                tail.reverse();
+                keep.extend(tail);
+                keep.sort_unstable();
+
+                let removed = round.messages.len().saturating_sub(keep.len());
+                let mut next = Vec::with_capacity(keep.len());
+                let mut old = std::mem::take(&mut round.messages)
+                    .into_iter()
+                    .enumerate()
+                    .peekable();
+                for want in keep {
+                    while let Some((ix, _)) = old.peek() {
+                        if *ix < want {
+                            let _ = old.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some((_, msg)) = old.next() {
+                        next.push(msg);
+                    }
+                }
+                round.messages = next;
+                round.omitted_messages = round
+                    .omitted_messages
+                    .saturating_add(u32::try_from(removed).unwrap_or(u32::MAX));
+                round.truncated = true;
+                self.truncated = true;
+            }
+
+            if round.tools.len() > budget.max_tools {
+                let removed = round.tools.len() - budget.max_tools;
+                round.tools.truncate(budget.max_tools);
+                round.omitted_tools = round
+                    .omitted_tools
+                    .saturating_add(u32::try_from(removed).unwrap_or(u32::MAX));
+                round.truncated = true;
+                self.truncated = true;
+            }
+
+            for msg in &mut round.messages {
+                let mut msg_truncated = false;
+                msg_truncated |= truncate_in_place(&mut msg.content, budget.max_text_bytes);
+                if let Some(ref mut r) = msg.reasoning {
+                    msg_truncated |= truncate_in_place(r, budget.max_text_bytes);
+                }
+                for att in &mut msg.attachments {
+                    msg_truncated |= truncate_in_place(&mut att.name, 256);
+                }
+                for tc in &mut msg.tool_calls {
+                    let mut tc_truncated = false;
+                    tc_truncated |= truncate_in_place(&mut tc.server_id, 128);
+                    tc_truncated |= truncate_in_place(&mut tc.tool_name, 128);
+                    if budget.drop_schemas {
+                        if tc.arguments != Value::Null {
+                            tc.arguments = Value::String("[truncated]".to_owned());
+                            tc_truncated = true;
+                        }
+                    } else {
+                        tc_truncated |=
+                            truncate_json_value(&mut tc.arguments, budget.max_text_bytes);
+                    }
+                    if let Some(ref mut out) = tc.output {
+                        tc_truncated |= truncate_in_place(out, budget.max_text_bytes);
+                    }
+                    if tc_truncated {
+                        tc.truncated = true;
+                        msg_truncated = true;
+                    }
+                }
+                if msg_truncated {
+                    msg.truncated = true;
+                    round.truncated = true;
+                    self.truncated = true;
+                }
+            }
+
+            for tool in &mut round.tools {
+                let mut tool_truncated = false;
+                tool_truncated |= truncate_in_place(&mut tool.wire_name, 128);
+                tool_truncated |= truncate_in_place(&mut tool.server_id, 128);
+                tool_truncated |= truncate_in_place(&mut tool.name, 128);
+                let desc_cap = if budget.drop_schemas {
+                    budget.max_text_bytes.min(160)
+                } else {
+                    budget.max_schema_bytes
+                };
+                tool_truncated |= truncate_in_place(&mut tool.description, desc_cap);
+                if budget.drop_schemas {
+                    if !matches!(tool.input_schema, Value::Null)
+                        && tool.input_schema != Value::String("[truncated]".to_owned())
+                    {
+                        tool.input_schema = Value::String("[truncated]".to_owned());
+                        tool_truncated = true;
+                    }
+                } else {
+                    tool_truncated |=
+                        truncate_json_value(&mut tool.input_schema, budget.max_schema_bytes);
+                }
+                if tool_truncated {
+                    tool.truncated = true;
+                    round.truncated = true;
+                    self.truncated = true;
+                }
+            }
+        }
+    }
+}
+
+/// Truncates `text` to at most `max_bytes` UTF-8 bytes, appending a truncation marker
+/// when cut. Returns `true` if `text` was shortened.
+fn truncate_in_place(text: &mut String, max_bytes: usize) -> bool {
+    if text.len() <= max_bytes {
+        return false;
+    }
+    if max_bytes <= TRUNCATION_MARKER.len() {
+        let end = floor_char_boundary(text, max_bytes);
+        text.truncate(end);
+        return true;
+    }
+    let keep = floor_char_boundary(text, max_bytes - TRUNCATION_MARKER.len());
+    text.truncate(keep);
+    text.push_str(TRUNCATION_MARKER);
+    true
+}
+
+fn truncate_json_value(value: &mut Value, max_bytes: usize) -> bool {
+    let encoded_len = serde_json::to_vec(value).map_or(0, |b| b.len());
+    if encoded_len <= max_bytes {
+        return false;
+    }
+    let mut text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
+    truncate_in_place(&mut text, max_bytes);
+    *value = Value::String(text);
+    true
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonMapContext {
+    Normal,
+    Headers,
+    Env,
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let normalized: String = key
+        .bytes()
+        .filter(|b| !matches!(b, b'-' | b'_'))
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    SENSITIVE_JSON_KEYS_NORMALIZED.contains(&normalized.as_str())
+        || SENSITIVE_JSON_KEY_SUFFIXES
+            .iter()
+            .any(|suffix| normalized.ends_with(suffix))
+}
+
+fn is_sensitive_env_key(lower: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "credential",
+        "password",
+        "bearer",
+        "cookie",
+        "passwd",
+        "secret",
+        "token",
+        "auth",
+        "cert",
+        "dsn",
+        "key",
+        "sig",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Recursively redacts sensitive object-key values and inline secrets inside a JSON value.
+///
+/// Object values (such as JSON Schema `"properties": { "api_key": { "type": "string" } }`)
+/// are traversed rather than replaced wholesale so tool schemas remain readable while
+/// literal credential values are scrubbed.
+pub fn redact_request_json(value: &mut Value) {
+    redact_request_json_inner(value, JsonMapContext::Normal);
+}
+
+fn redact_request_json_inner(value: &mut Value, map_ctx: JsonMapContext) {
+    match value {
+        Value::String(s) => {
+            let redacted = redact_request_text(s);
+            if redacted != *s {
+                *s = redacted;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_request_json_inner(item, JsonMapContext::Normal);
+            }
+        }
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                let lower = key.to_ascii_lowercase();
+                let is_schema_keyword = SCHEMA_KEYWORDS_LOWER.contains(&lower.as_str());
+                let is_sensitive_key = is_sensitive_json_key(key)
+                    || match map_ctx {
+                        JsonMapContext::Normal => false,
+                        JsonMapContext::Headers => {
+                            !is_schema_keyword && !SAFE_HEADERS_LOWER.contains(&lower.as_str())
+                        }
+                        JsonMapContext::Env => !is_schema_keyword && is_sensitive_env_key(&lower),
+                    };
+                if is_sensitive_key && !matches!(val, Value::Object(_) | Value::Null) {
+                    *val = Value::String(REDACTED.to_owned());
+                } else {
+                    let child_ctx = match lower.as_str() {
+                        "headers" => JsonMapContext::Headers,
+                        "env" => JsonMapContext::Env,
+                        _ => JsonMapContext::Normal,
+                    };
+                    redact_request_json_inner(val, child_ctx);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Redacts PEM private keys, HTTP authorization/API-key/cookie headers, bearer and basic
+/// credentials, known API key formats, JWTs, URL userinfo credentials, and sensitive URL
+/// query parameters from `input`.
+///
+/// Ordinary local paths, emails, and non-sensitive query strings are preserved so local
+/// request debugging remains useful.
+#[must_use]
+pub fn redact_request_text(input: &str) -> String {
+    let pem_scrubbed = redact_pem_private_keys(input);
+    redact_inline_request_secrets(&pem_scrubbed)
+}
+
+fn redact_pem_private_keys(input: &str) -> String {
+    const BEGIN_MARKER: &str = "-----BEGIN ";
+    const END_MARKER: &str = "-----END ";
+    const DASHES: &str = "-----";
+
+    if !input.contains(BEGIN_MARKER) {
+        return input.to_owned();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_begin) = input[cursor..].find(BEGIN_MARKER) {
+        let begin_pos = cursor + rel_begin;
+        let label_start = begin_pos + BEGIN_MARKER.len();
+        let search_limit = floor_char_boundary(input, label_start.saturating_add(512));
+        let header_slice = &input[label_start..search_limit];
+        let header_line = header_slice.split('\n').next().unwrap_or("");
+        let Some(rel_dash) = header_line.find(DASHES) else {
+            out.push_str(&input[cursor..label_start]);
+            cursor = label_start;
+            continue;
+        };
+        let label = &header_line[..rel_dash];
+        let header_end = label_start + rel_dash + DASHES.len();
+        if !label.to_ascii_uppercase().contains("PRIVATE KEY") {
+            out.push_str(&input[cursor..header_end]);
+            cursor = header_end;
+            continue;
+        }
+
+        out.push_str(&input[cursor..begin_pos]);
+        out.push_str(REDACTED_PRIVATE_KEY);
+
+        let mut matched_end = None;
+        let mut end_search = header_end;
+        while let Some(rel_end) = input[end_search..].find(END_MARKER) {
+            let end_pos = end_search + rel_end;
+            let end_label_start = end_pos + END_MARKER.len();
+            let end_limit = floor_char_boundary(input, end_label_start.saturating_add(512));
+            let end_line = input[end_label_start..end_limit]
+                .split('\n')
+                .next()
+                .unwrap_or("");
+            if let Some(end_dash) = end_line.find(DASHES)
+                && end_line[..end_dash]
+                    .to_ascii_uppercase()
+                    .contains("PRIVATE KEY")
+            {
+                matched_end = Some(end_label_start + end_dash + DASHES.len());
+                break;
+            }
+            end_search = end_label_start;
+        }
+
+        if let Some(block_end) = matched_end {
+            cursor = block_end;
+            continue;
+        }
+
+        // Unclosed PEM block: consume remaining base64/header lines or JSON-escaped tail.
+        let mut scan = header_end;
+        if let Some(nl_rel) = input[scan..].find('\n') {
+            let line_rest = &input[scan..scan + nl_rel];
+            if let Some(quote_rel) = line_rest.find('"') {
+                cursor = scan + quote_rel;
+                continue;
+            }
+            out.push('\n');
+            scan = scan + nl_rel + 1;
+        } else {
+            cursor = input.len();
+            break;
+        }
+
+        while scan < input.len() {
+            let next_nl = input[scan..].find('\n');
+            let line_end = next_nl.map_or(input.len(), |rel| scan + rel);
+            let line = input[scan..line_end].trim();
+            if is_pem_continuation_line(line, next_nl.is_none()) {
+                if next_nl.is_some() {
+                    out.push('\n');
+                    scan = line_end + 1;
+                } else {
+                    scan = input.len();
+                }
+            } else {
+                break;
+            }
+        }
+        cursor = scan;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn is_pem_continuation_line(trimmed: &str, is_last_line: bool) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("PROC-TYPE:")
+        || upper.starts_with("DEK-INFO:")
+        || upper.starts_with("VERSION:")
+        || upper.starts_with("COMMENT:")
+    {
+        return true;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
+        return false;
+    }
+    trimmed.len() >= 16 || is_last_line || has_mixed_token_chars(trimmed.as_bytes())
+}
+
+fn redact_inline_request_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut emitted = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if !b.is_ascii() {
+            i += 1;
+            continue;
+        }
+
+        let matched = match_sensitive_header(bytes, i)
+            .or_else(|| match_sensitive_query_param(bytes, i))
+            .or_else(|| match_url_credentials(bytes, i))
+            .or_else(|| match_bearer_or_basic(bytes, i))
+            .or_else(|| match_secret_prefix_or_jwt(bytes, i));
+
+        if let Some((start, end, replacement)) = matched {
+            out.push_str(&input[emitted..start]);
+            out.push_str(replacement);
+            emitted = end;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+
+    if emitted == 0 {
+        return input.to_owned();
+    }
+    out.push_str(&input[emitted..]);
+    out
+}
+
+fn is_header_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = bytes[idx - 1];
+    !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-'))
+        || (idx >= 2 && bytes[idx - 2] == b'\\' && matches!(prev, b'n' | b'r' | b't'))
+}
+
+fn is_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = bytes[idx - 1];
+    !(prev.is_ascii_alphanumeric() || prev == b'_')
+        || (idx >= 2 && bytes[idx - 2] == b'\\' && matches!(prev, b'n' | b'r' | b't'))
+}
+
+fn is_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn is_bearer_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn is_sensitive_header_name(header: &[u8]) -> bool {
+    if SENSITIVE_HEADER_NAMES
+        .iter()
+        .any(|name| header.eq_ignore_ascii_case(name.as_bytes()))
+    {
+        return true;
+    }
+    SENSITIVE_HEADER_SUFFIXES.iter().any(|suffix| {
+        let s = suffix.as_bytes();
+        header.len() > s.len() && header[header.len() - s.len()..].eq_ignore_ascii_case(s)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderQuote {
+    Double,
+    Single,
+    EscapedDouble,
+}
+
+fn match_sensitive_header(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
+    if !is_header_boundary_before(bytes, i) {
+        return None;
+    }
+    let mut name_end = i;
+    while name_end < bytes.len() && name_end - i < 128 && is_key_byte(bytes[name_end]) {
+        name_end += 1;
+    }
+    if name_end == i || !is_sensitive_header_name(&bytes[i..name_end]) {
+        return None;
+    }
+    let mut pos = name_end;
+    // Optional closing quote (including JSON-escaped `\"`) for `"Authorization": "..."` text.
+    if pos + 1 < bytes.len() && bytes[pos] == b'\\' && bytes[pos + 1] == b'"' {
+        pos += 2;
+    } else if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+        pos += 1;
+    }
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b':' {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let quote = if pos + 1 < bytes.len() && bytes[pos] == b'\\' && bytes[pos + 1] == b'"' {
+        pos += 2;
+        Some(HeaderQuote::EscapedDouble)
+    } else if pos < bytes.len() && bytes[pos] == b'"' {
+        pos += 1;
+        Some(HeaderQuote::Double)
+    } else if pos < bytes.len() && bytes[pos] == b'\'' {
+        pos += 1;
+        Some(HeaderQuote::Single)
+    } else {
+        None
+    };
+    let val_start = pos;
+    let mut val_end = val_start;
+    let mut open_brackets = 0usize;
+    while val_end < bytes.len() {
+        let c = bytes[val_end];
+        if matches!(c, b'\r' | b'\n') {
+            break;
+        }
+        if c == b'\\' && val_end + 1 < bytes.len() && matches!(bytes[val_end + 1], b'n' | b'r') {
+            break;
+        }
+        if c == b'\\'
+            && val_end + 1 < bytes.len()
+            && bytes[val_end + 1] == b'"'
+            && matches!(quote, Some(HeaderQuote::EscapedDouble) | None)
+        {
+            break;
+        }
+        match quote {
+            Some(HeaderQuote::Double) if c == b'"' => break,
+            Some(HeaderQuote::Single) if c == b'\'' => break,
+            Some(HeaderQuote::EscapedDouble) => {}
+            Some(_) => {}
+            None => {
+                if c == b'[' {
+                    open_brackets += 1;
+                } else if c == b']' {
+                    if let Some(next) = open_brackets.checked_sub(1) {
+                        open_brackets = next;
+                    } else {
+                        break;
+                    }
+                } else if matches!(c, b'"' | b'}') {
+                    break;
+                }
+            }
+        }
+        val_end += 1;
+    }
+    while val_end > val_start && matches!(bytes[val_end - 1], b' ' | b'\t' | b',' | b';') {
+        val_end -= 1;
+    }
+    if val_end == val_start {
+        return None;
+    }
+    let slice = &bytes[val_start..val_end];
+    if slice == REDACTED.as_bytes() {
+        return None;
+    }
+    Some((val_start, val_end, REDACTED))
+}
+
+fn match_sensitive_query_param(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
+    let prev = i.checked_sub(1).map(|idx| bytes[idx])?;
+    if !matches!(prev, b'?' | b'&' | b'#') {
+        return None;
+    }
+    let rest = &bytes[i..];
+    let param = SENSITIVE_QUERY_PARAMS.iter().find(|name| {
+        rest.len() > name.len()
+            && rest[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+            && rest[name.len()] == b'='
+    })?;
+    let val_start = i + param.len() + 1;
+    let mut val_end = val_start;
+    let mut open_brackets = 0usize;
+    while val_end < bytes.len() {
+        let c = bytes[val_end];
+        if c.is_ascii_whitespace()
+            || matches!(
+                c,
+                b'&' | b'#' | b'"' | b'\'' | b'`' | b'<' | b'>' | b')' | b'}' | b',' | b';'
+            )
+        {
+            break;
+        }
+        if c == b'[' {
+            open_brackets += 1;
+        } else if c == b']' {
+            if let Some(next) = open_brackets.checked_sub(1) {
+                open_brackets = next;
+            } else {
+                break;
+            }
+        }
+        if c == b'\\'
+            && val_end + 1 < bytes.len()
+            && matches!(bytes[val_end + 1], b'n' | b'r' | b't')
+        {
+            break;
+        }
+        val_end += 1;
+    }
+    if val_end == val_start {
+        return None;
+    }
+    if &bytes[val_start..val_end] == REDACTED.as_bytes() {
+        return None;
+    }
+    Some((val_start, val_end, REDACTED))
+}
+
+fn match_url_credentials(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
+    let authority = bytes[i..].strip_prefix(b"://")?;
+    let length = authority
+        .iter()
+        .take(512)
+        .position(|b| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'/' | b'?' | b'#' | b'"' | b'\'' | b'`' | b')' | b'<' | b'>'
+                )
+        })
+        .unwrap_or(authority.len().min(512));
+    let at = authority[..length].iter().rposition(|b| *b == b'@')?;
+    let login = &authority[..at];
+    if login.is_empty() || login == REDACTED.as_bytes() {
+        return None;
+    }
+    let scheme_start = bytes[..i]
+        .iter()
+        .rposition(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'+' | b'-' | b'.'))
+        .map_or(0, |idx| idx + 1);
+    let scheme = &bytes[scheme_start..i];
+    let is_web_or_ws = scheme.eq_ignore_ascii_case(b"http")
+        || scheme.eq_ignore_ascii_case(b"https")
+        || scheme.eq_ignore_ascii_case(b"ws")
+        || scheme.eq_ignore_ascii_case(b"wss");
+    (is_web_or_ws || login.contains(&b':')).then_some((i + 3, i + 3 + at, REDACTED))
+}
+
+fn match_bearer_or_basic(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
+    if !is_word_boundary_before(bytes, i) {
+        return None;
+    }
+    let rest = &bytes[i..];
+    let (scheme_len, is_basic) = if rest.len() > 7
+        && rest[..6].eq_ignore_ascii_case(b"bearer")
+        && matches!(rest[6], b' ' | b'\t')
+    {
+        (6usize, false)
+    } else if rest.len() > 6
+        && rest[..5].eq_ignore_ascii_case(b"basic")
+        && matches!(rest[5], b' ' | b'\t')
+    {
+        (5usize, true)
+    } else {
+        return None;
+    };
+
+    let mut token_start = i + scheme_len;
+    while token_start < bytes.len() && matches!(bytes[token_start], b' ' | b'\t') {
+        token_start += 1;
+    }
+    let mut token_end = token_start;
+    while token_end < bytes.len() && is_bearer_token_char(bytes[token_end]) {
+        token_end += 1;
+    }
+    while token_end > token_start && bytes[token_end - 1] == b'.' {
+        token_end -= 1;
+    }
+    let token = &bytes[token_start..token_end];
+    if token.is_empty() || token == REDACTED_TOKEN.as_bytes() || token == REDACTED.as_bytes() {
+        return None;
+    }
+    let should_redact = if is_basic {
+        looks_like_basic_credential(token)
+    } else {
+        looks_like_bearer_secret(token)
+    };
+    should_redact.then_some((token_start, token_end, REDACTED_TOKEN))
+}
+
+fn looks_like_bearer_secret(token: &[u8]) -> bool {
+    if token.len() < 4 {
+        return false;
+    }
+    if token.len() >= 16 {
+        return true;
+    }
+    has_mixed_token_chars(token)
+}
+
+fn looks_like_basic_credential(token: &[u8]) -> bool {
+    if token.len() < 4 {
+        return false;
+    }
+    let all_b64 = token
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'));
+    all_b64 && (token.len() >= 16 || has_mixed_token_chars(token))
+}
+
+fn has_mixed_token_chars(token: &[u8]) -> bool {
+    let mut has_digit = false;
+    let mut has_punct = false;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    for &b in token {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+        } else {
+            has_punct = true;
+        }
+    }
+    has_digit || has_punct || (has_upper && has_lower)
+}
+
+fn match_secret_prefix_or_jwt(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
+    if !is_word_boundary_before(bytes, i) {
+        return None;
+    }
+    let rest = &bytes[i..];
+
+    // AWS access key IDs (`AKIA...`, `ASIA...`).
+    if rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA") {
+        let start = i + 4;
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit())
+        {
+            end += 1;
+        }
+        let trailing_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if end - start >= 16 && trailing_ok {
+            return Some((i, end, REDACTED_SECRET));
+        }
+    }
+
+    // JWTs (`eyJ<header>.eyJ<payload>.<sig>`).
+    if rest.starts_with(b"eyJ") {
+        let header = rest
+            .iter()
+            .take(4096)
+            .take_while(|b| is_key_byte(**b))
+            .count();
+        if header >= 10 && rest[header..].starts_with(b".eyJ") {
+            let payload_len = rest[header + 1..]
+                .iter()
+                .take(4096)
+                .take_while(|b| is_key_byte(**b))
+                .count();
+            let dot2 = header + 1 + payload_len;
+            if rest.get(dot2) == Some(&b'.') {
+                let sig_len = rest[dot2 + 1..]
+                    .iter()
+                    .take(4096)
+                    .take_while(|b| is_key_byte(**b))
+                    .count();
+                return Some((i, i + dot2 + 1 + sig_len, REDACTED_SECRET));
+            }
+        }
+        return None;
+    }
+
+    let (prefix, minimum, allow_dot) = SECRET_PREFIXES
+        .iter()
+        .find(|(prefix, _, _)| rest.starts_with(prefix.as_bytes()))?;
+    let start = i + prefix.len();
+    let mut end = start;
+    let mut has_alnum = false;
+    while end < bytes.len() && (is_key_byte(bytes[end]) || (*allow_dot && bytes[end] == b'.')) {
+        if bytes[end].is_ascii_alphanumeric() {
+            has_alnum = true;
+        }
+        end += 1;
+    }
+    if end - start >= *minimum && has_alnum {
+        return Some((i, end, REDACTED_SECRET));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn assert_redacts_idempotently(input: &str, expected: &str) {
+        let once = redact_request_text(input);
+        assert_eq!(once, expected, "input: {input}");
+        let twice = redact_request_text(&once);
+        assert_eq!(twice, once, "redaction must be idempotent for: {once}");
+    }
+
+    #[test]
+    fn redacts_keys_headers_tokens_urls_and_pem_blocks() {
+        for secret in [
+            "sk-ant-api03-abcdefghijklmnop",
+            "sk-proj-abcdefghijklmnop1234",
+            "sk-abcdefghijklmnop1234",
+            "AIzaSyDummyKeyValue1234567890",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "github_pat_1234567890abcdef_123456",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-123456789012-123456789012",
+            "hf_abcdefghijklmnopqrstuvwxyz",
+            "gsk_abcdefghijklmnopqrstuvwxyz",
+            "glpat-abcdefghijklmnopqrst",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+        ] {
+            assert_redacts_idempotently(&format!("key={secret}"), "key=[REDACTED_SECRET]");
+        }
+
+        assert_redacts_idempotently(
+            "Authorization: Bearer short12\nAccept: application/json",
+            "Authorization: [REDACTED]\nAccept: application/json",
+        );
+        assert_redacts_idempotently("x-api-key: my-raw-secret-value", "x-api-key: [REDACTED]");
+        assert_redacts_idempotently(
+            "X-Goog-Api-Key: gemini-key-value",
+            "X-Goog-Api-Key: [REDACTED]",
+        );
+        assert_redacts_idempotently("Cookie: session=abcdef123456", "Cookie: [REDACTED]");
+        assert_redacts_idempotently(
+            "Use Bearer abc12345_token in header",
+            "Use Bearer [REDACTED_TOKEN] in header",
+        );
+        assert_redacts_idempotently("Basic dXNlcjpzZWNyZXQ=", "Basic [REDACTED_TOKEN]");
+        assert_redacts_idempotently(
+            "https://alice:hunter2@api.example.com/v1?api_key=abc123&model=gpt-5",
+            "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&model=gpt-5",
+        );
+
+        let pem = "before\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\n-----END PRIVATE KEY-----\nafter";
+        let scrubbed = redact_request_text(pem);
+        assert!(scrubbed.contains(REDACTED_PRIVATE_KEY));
+        assert!(!scrubbed.contains("MIIEvQIBADAN"));
+        assert!(scrubbed.ends_with("after"));
+        assert_eq!(redact_request_text(&scrubbed), scrubbed);
+    }
+
+    #[test]
+    fn preserves_paths_emails_and_ordinary_prose() {
+        for text in [
+            "Open /Users/dev/project/src/main.rs:42 and C:\\work\\notes.md",
+            "Contact team@example.com for docs",
+            "These are basic concepts about bearer instruments",
+            "https://example.com/search?page=2&sort=asc",
+            "",
+        ] {
+            assert_eq!(redact_request_text(text), text);
+        }
+    }
+
+    #[test]
+    fn redacts_json_secret_values_while_preserving_schema_structure() {
+        let mut value = json!({
+            "type": "object",
+            "properties": {
+                "api_key": {
+                    "type": "string",
+                    "description": "Pass Bearer sk-proj-abcdefghijklmnop1234"
+                },
+                "query": {
+                    "type": "string"
+                }
+            },
+            "headers": {
+                "Authorization": "Bearer secret-header-value",
+                "x-api-key": "raw-header-value",
+                "Accept": "application/json"
+            },
+            "password": "super-secret-password"
+        });
+        redact_request_json(&mut value);
+        assert_eq!(value["properties"]["api_key"]["type"], "string");
+        assert!(
+            !value["properties"]["api_key"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("sk-proj-abcdefghijklmnop1234")
+        );
+        assert_eq!(value["headers"]["Authorization"], "[REDACTED]");
+        assert_eq!(value["headers"]["x-api-key"], "[REDACTED]");
+        assert_eq!(value["headers"]["Accept"], "application/json");
+        assert_eq!(value["password"], "[REDACTED]");
+    }
+
+    #[test]
+    fn sanitize_and_bound_caps_size_rounds_messages_and_tools() {
+        let huge = "x".repeat(64 * 1024);
+        let mut snap = MessageRequestSnapshot {
+            provider: ProviderKind::OpenAi,
+            model: "gpt-5.4".into(),
+            params: ModelParams {
+                system_prompt: Some(format!("sys Authorization: Bearer topsecret123 {huge}")),
+                ..ModelParams::default()
+            },
+            system_prompt: Some(format!("combined sk-ant-api03-abcdefghijklmnop {huge}")),
+            native_web_search: true,
+            supports_vision: true,
+            image_output: Some(false),
+            discovered_max_output_tokens: Some(8192),
+            num_ctx: None,
+            tools_rejected: false,
+            captured_at: Utc::now(),
+            rounds: (0..12)
+                .map(|round_index| RequestRoundSnapshot {
+                    round_index,
+                    messages: (0..80)
+                        .map(|m_ix| RequestMessageSnapshot {
+                            role: if m_ix == 0 { Role::System } else { Role::User },
+                            content: format!("msg {m_ix} {huge}"),
+                            reasoning: None,
+                            attachments: Vec::new(),
+                            tool_calls: Vec::new(),
+                            truncated: false,
+                        })
+                        .collect(),
+                    omitted_messages: 0,
+                    tools: (0..80)
+                        .map(|t_ix| RequestToolSnapshot {
+                            wire_name: format!("srv__tool_{t_ix}"),
+                            server_id: "srv".into(),
+                            name: format!("tool_{t_ix}"),
+                            description: format!("desc {huge}"),
+                            input_schema: json!({"type": "object", "note": huge}),
+                            truncated: false,
+                        })
+                        .collect(),
+                    omitted_tools: 0,
+                    replay_state_entries: 2,
+                    truncated: false,
+                })
+                .collect(),
+            omitted_rounds: 0,
+            truncated: false,
+        };
+
+        snap.sanitize_and_bound();
+        assert!(snap.truncated);
+        assert!(snap.omitted_rounds > 0);
+        assert!(snap.rounds.len() <= MAX_REQUEST_SNAPSHOT_ROUNDS);
+        assert_eq!(snap.rounds[0].round_index, 0);
+        assert!(snap.serialized_byte_len() <= MAX_REQUEST_SNAPSHOT_BYTES);
+        let json = snap.to_redacted_pretty_json();
+        assert!(!json.contains("topsecret123"));
+        assert!(!json.contains("sk-ant-api03-abcdefghijklmnop"));
+        assert!(json.contains("[REDACTED"));
+    }
+
+    #[test]
+    fn redacts_review_audit_gaps_idempotently() {
+        // JSON-escaped headers inside text logs.
+        assert_redacts_idempotently(
+            r#"{\"x-api-key\": \"rawsecret\", \"Authorization\": \"Bearer abc1234\"}"#,
+            r#"{\"x-api-key\": \"[REDACTED]\", \"Authorization\": \"[REDACTED]\"}"#,
+        );
+
+        // Custom / prefixed auth headers.
+        for (hdr, secret) in [
+            ("X-Custom-Auth", "custom-secret-val"),
+            ("Private-Token", "priv-tok-123"),
+            ("X-Api-Token", "apitok-456"),
+            ("X-Access-Token", "accesstok-789"),
+            ("X-CSRF-Token", "csrftok-abc"),
+            ("Ocp-Apim-Subscription-Key", "azure-sub-key"),
+            ("anthropic-api-key", "anth-raw-key"),
+            ("openai-api-key", "oai-raw-key"),
+            ("xi-api-key", "eleven-raw-key"),
+        ] {
+            assert_redacts_idempotently(&format!("{hdr}: {secret}"), &format!("{hdr}: [REDACTED]"));
+        }
+
+        // URL credentials with ws/wss/mixed-case and trailing delimiters.
+        assert_redacts_idempotently(
+            "connect wss://tok99@socket.example.com/ws) and Http://user@host.example.com'>",
+            "connect wss://[REDACTED]@socket.example.com/ws) and Http://[REDACTED]@host.example.com'>",
+        );
+
+        // Hyphenated query parameters.
+        assert_redacts_idempotently(
+            "https://api.example.com/?api-key=k1&x-api-key=k2&access-token=k3&client-secret=k4&x-amz-security-token=k5&page=1",
+            "https://api.example.com/?api-key=[REDACTED]&x-api-key=[REDACTED]&access-token=[REDACTED]&client-secret=[REDACTED]&x-amz-security-token=[REDACTED]&page=1",
+        );
+
+        // Short mixed-char Bearer/Basic tokens are redacted; prose stays readable.
+        assert_redacts_idempotently("Bearer a1b2c3d", "Bearer [REDACTED_TOKEN]");
+        assert_redacts_idempotently("Basic dXNlcg==", "Basic [REDACTED_TOKEN]");
+        assert_redacts_idempotently(
+            "These are basic concepts about bearer instruments",
+            "These are basic concepts about bearer instruments",
+        );
+
+        // Truncated unclosed PEM block ending in a 1-15 char base64 tail.
+        let truncated_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\nAQAB==";
+        let scrubbed = redact_request_text(truncated_pem);
+        assert!(scrubbed.contains(REDACTED_PRIVATE_KEY), "{scrubbed}");
+        assert!(!scrubbed.contains("AQAB=="), "{scrubbed}");
+        assert_eq!(redact_request_text(&scrubbed), scrubbed);
+
+        // CamelCase JSON keys plus headers/env maps.
+        let mut payload = json!({
+            "accessToken": "tok-a",
+            "refreshToken": "tok-r",
+            "idToken": "tok-i",
+            "clientSecret": "sec-c",
+            "apiSecret": "sec-a",
+            "bearerToken": "tok-b",
+            "authToken": "tok-auth",
+            "privateKey": "priv-k",
+            "sessionToken": "tok-s",
+            "headers": {
+                "X-Custom-Header": "custom-hdr-secret",
+                "Accept": "application/json"
+            },
+            "env": {
+                "MY_SERVICE_TOKEN": "env-svc-secret",
+                "NODE_ENV": "production"
+            }
+        });
+        redact_request_json(&mut payload);
+        for key in [
+            "accessToken",
+            "refreshToken",
+            "idToken",
+            "clientSecret",
+            "apiSecret",
+            "bearerToken",
+            "authToken",
+            "privateKey",
+            "sessionToken",
+        ] {
+            assert_eq!(payload[key], "[REDACTED]", "key: {key}");
+        }
+        assert_eq!(payload["headers"]["X-Custom-Header"], "[REDACTED]");
+        assert_eq!(payload["headers"]["Accept"], "application/json");
+        assert_eq!(payload["env"]["MY_SERVICE_TOKEN"], "[REDACTED]");
+        assert_eq!(payload["env"]["NODE_ENV"], "production");
+    }
+}

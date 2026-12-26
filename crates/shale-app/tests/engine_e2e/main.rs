@@ -50,6 +50,7 @@ mod provider_fallback;
 mod ratings;
 mod reasoning_without_open_tag;
 mod refused_background_requests;
+mod request_snapshot;
 mod running_work;
 mod safety_stop;
 mod tool_cancellation;

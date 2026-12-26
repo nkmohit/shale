@@ -378,6 +378,9 @@ impl ShaleRootView {
             // A pane left open by the last session needs the same room as one opened now.
             self.auto_collapse_inspector_for_artifact_pane(window);
         }
+        if effect.conversation_changed || effect.refresh_inspected_request {
+            self.maybe_load_inspected_request(window, cx);
+        }
         if effect.apply_preferences_theme {
             let theme = match self.state.active_theme() {
                 // An imported theme can reach a secondary window after the preferences naming

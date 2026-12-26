@@ -107,6 +107,11 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
         },
     },
     RowCheck {
+        table: "message_request_snapshots",
+        columns: "message_id, conversation_id, payload_json, payload_bytes, captured_at",
+        decode: super::request_snapshots::validate_request_snapshot_row,
+    },
+    RowCheck {
         table: "usage_ledger",
         columns: "id, source, provider_id, model_id, occurred_at, input_tokens, output_tokens, \
                   reasoning_tokens, cached_tokens, cache_creation_tokens, request_count, \

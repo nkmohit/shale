@@ -1356,6 +1356,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "attachment_blobs",
         sql: V30_ATTACHMENT_BLOBS,
     },
+    Migration {
+        version: 31,
+        name: "message_request_snapshots",
+        sql: V31_MESSAGE_REQUEST_SNAPSHOTS,
+    },
 ];
 
 /// Version 27: persist structured provider error categories alongside `MessageStatus::Error`.
@@ -1372,6 +1377,24 @@ ALTER TABLE arena_sessions ADD COLUMN winner_blind INTEGER NOT NULL DEFAULT 0;
 /// Existing rows keep NULL (answered directly or recorded before fallback existed).
 const V29_MESSAGE_FALLBACK: &str = r#"
 ALTER TABLE messages ADD COLUMN fallback_from_model TEXT;
+"#;
+
+/// Schema version 31: bounded, redacted per-message provider request snapshots for the Inspector.
+///
+/// Kept in a separate table so loading conversation trees never pulls request payloads into RAM.
+/// Rows cascade away when their message or conversation is deleted.
+const V31_MESSAGE_REQUEST_SNAPSHOTS: &str = r#"
+CREATE TABLE message_request_snapshots (
+    message_id      TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    payload_json    TEXT NOT NULL,
+    payload_bytes   INTEGER NOT NULL,
+    captured_at     INTEGER NOT NULL
+);
+CREATE INDEX idx_message_request_snapshots_captured
+    ON message_request_snapshots(captured_at, message_id);
+CREATE INDEX idx_message_request_snapshots_conversation
+    ON message_request_snapshots(conversation_id);
 "#;
 
 /// Latest schema version known to this build.

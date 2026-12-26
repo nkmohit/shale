@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use shale_core::late_keychain_note;
 use shale_core::{
-    AppCommand, BranchMapRow, ConversationId, ConversationTree, MessageId, SearchHit,
-    SearchHitSource, SearchIndexStatus,
+    AppCommand, BranchMapRow, ConversationId, ConversationTree, Message, MessageId, Role,
+    SearchHit, SearchHitSource, SearchIndexStatus,
 };
 
 use super::ShaleUiState;
+use super::types::InspectedRequestState;
 
 /// Viewport width breakpoint below which the right Inspector auto-collapses unless pinned open.
 pub const INSPECTOR_AUTO_COLLAPSE_WIDTH: f32 = 1180.0;
@@ -186,6 +187,50 @@ impl ShaleUiState {
         if viewport_width >= INSPECTOR_AUTO_COLLAPSE_WIDTH {
             self.inspector_user_pinned_open = false;
         }
+    }
+
+    /// Clears the pinned message selection and cached request snapshot for the active chat.
+    pub fn clear_inspected_message_state(&mut self) {
+        self.inspected_message_id = None;
+        self.inspected_request_state = InspectedRequestState::Idle;
+        self.inspected_request_seq = self.inspected_request_seq.wrapping_add(1);
+        self.inspected_request_round = 0;
+        self.inspected_request_copied_id = None;
+    }
+
+    /// Returns `true` when the user explicitly pinned a message that still exists in the active tree.
+    #[must_use]
+    pub fn is_inspected_message_pinned(&self) -> bool {
+        let Some(id) = self.inspected_message_id else {
+            return false;
+        };
+        self.active_tree
+            .as_ref()
+            .is_some_and(|tree| tree.get(id).is_some())
+    }
+
+    /// Returns the message currently targeted by the Inspector: the pinned message if it still
+    /// exists in the active tree, otherwise the latest assistant reply on the active path.
+    #[must_use]
+    pub fn effective_inspected_message_id(&self) -> Option<MessageId> {
+        let tree = self.active_tree.as_ref()?;
+        if let Some(pinned) = self.inspected_message_id
+            && tree.get(pinned).is_some()
+        {
+            return Some(pinned);
+        }
+        (0..self.active_message_count()).rev().find_map(|ix| {
+            let node = self.active_path_node(ix)?;
+            let msg = tree.get(node.message_id)?;
+            (msg.role == Role::Assistant).then_some(msg.id)
+        })
+    }
+
+    /// Returns the message currently targeted by the Inspector, if any.
+    #[must_use]
+    pub fn inspected_message(&self) -> Option<&Message> {
+        let id = self.effective_inspected_message_id()?;
+        self.active_tree.as_ref()?.get(id)
     }
 
     /// Advances this window's monotonic Global Search sequence, records the active
