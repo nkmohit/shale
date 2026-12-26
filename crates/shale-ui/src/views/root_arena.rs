@@ -243,7 +243,19 @@ impl ShaleRootView {
         ) {
             Ok(id) => target.provider_id = id,
             Err(err) => {
-                self.ask_for_provider(format!("{}: {err}", target.model_id), cx);
+                let message = if self.state.is_arena_blind_hidden() {
+                    let display_pos = self
+                        .state
+                        .arena_display_position(column_index)
+                        .unwrap_or(column_index);
+                    format!(
+                        "{}: Provider needs attention. Reveal models to configure providers.",
+                        crate::state::blind_model_label(display_pos)
+                    )
+                } else {
+                    format!("{}: {err}", target.model_id)
+                };
+                self.ask_for_provider(message, cx);
                 return;
             }
         }
@@ -290,7 +302,13 @@ impl ShaleRootView {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(content));
         self.arena_copied_column = Some((session_id, column_index));
-        let target = if model_id.is_empty() {
+        let target = if self.state.is_arena_blind_hidden() {
+            let display_pos = self
+                .state
+                .arena_display_position(column_index)
+                .unwrap_or(column_index);
+            crate::state::blind_model_label(display_pos)
+        } else if model_id.is_empty() {
             format!("column {}", column_index + 1)
         } else {
             format!("column {} ({model_id})", column_index + 1)
@@ -362,6 +380,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let blind = self.state.is_arena_blind_hidden();
         let Some(session) = self
             .state
             .arena_session
@@ -395,11 +414,12 @@ impl ShaleRootView {
             self.set_mode(AppMode::Chat, window, cx);
             return;
         };
-        let _ = session.pick_winner(column_index);
+        let _ = session.pick_winner_with_blind(column_index, blind);
         let conversation_id = context.conversation_id;
         self.emit_command(AppCommand::PickArenaWinner {
             session_id,
             column_index,
+            blind,
         });
         if self.state.active_tree.as_ref().map(|t| t.conversation().id) != Some(conversation_id) {
             self.state.highlighted_message_id = None;
@@ -455,7 +475,13 @@ impl ShaleRootView {
             }
         }
         if refused.len() == targets.len() {
-            self.ask_for_provider(refused.join("\n"), cx);
+            let message = if self.state.is_arena_blind_hidden() {
+                "One or more models need provider setup. Reveal models to configure providers."
+                    .to_owned()
+            } else {
+                refused.join("\n")
+            };
+            self.ask_for_provider(message, cx);
             return;
         }
         if !bypass_budget_confirm && self.arena_send_needs_budget_confirm(&targets) {
@@ -466,7 +492,13 @@ impl ShaleRootView {
         }
         self.state.pending_arena_over_budget_confirm = false;
         if !refused.is_empty() {
-            self.ask_for_provider(refused.join("\n"), cx);
+            let message = if self.state.arena_blind_mode {
+                "One or more models need provider setup. Reveal models to configure providers."
+                    .to_owned()
+            } else {
+                refused.join("\n")
+            };
+            self.ask_for_provider(message, cx);
         }
         arena_input.update(cx, |s, cx| s.set_value("", window, cx));
         self.arena_restored_prompt = None;

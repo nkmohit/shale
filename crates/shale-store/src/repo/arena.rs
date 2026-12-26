@@ -30,16 +30,18 @@ impl Store {
     pub fn save_arena_session(&self, session: &ArenaSession) -> StoreResult<()> {
         self.with_tx(|tx| {
             tx.execute(
-                "INSERT INTO arena_sessions (id, prompt, columns_json, winner, created_at, context_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO arena_sessions (id, prompt, columns_json, winner, winner_blind, created_at, context_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
                      prompt = excluded.prompt, columns_json = excluded.columns_json,
-                     winner = excluded.winner, context_json = excluded.context_json",
+                     winner = excluded.winner, winner_blind = excluded.winner_blind,
+                     context_json = excluded.context_json",
                 params![
                     session.id.to_string(),
                     session.prompt,
                     serde_json::to_string(&session.columns)?,
                     session.winner.map(|w| w as i64),
+                    i64::from(session.winner_blind && session.winner.is_some()),
                     to_micros(session.created_at),
                     opt_to_json(&session.context)?,
                 ],
@@ -52,7 +54,12 @@ impl Store {
     ///
     /// Leaves the stored columns alone, so a pick made while other columns are
     /// still streaming cannot replace their final state with an older snapshot.
-    pub fn set_arena_winner(&self, id: ArenaSessionId, column_index: usize) -> StoreResult<()> {
+    pub fn set_arena_winner(
+        &self,
+        id: ArenaSessionId,
+        column_index: usize,
+        blind: bool,
+    ) -> StoreResult<()> {
         self.with_tx(|tx| {
             let column_count: usize = tx
                 .query_row(
@@ -71,8 +78,8 @@ impl Store {
                 .into());
             }
             tx.execute(
-                "UPDATE arena_sessions SET winner = ?2 WHERE id = ?1",
-                params![id.to_string(), column_index as i64],
+                "UPDATE arena_sessions SET winner = ?2, winner_blind = ?3 WHERE id = ?1",
+                params![id.to_string(), column_index as i64, i64::from(blind)],
             )?;
             Ok(())
         })
@@ -83,7 +90,7 @@ impl Store {
         self.with_read_conn(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT id, prompt, columns_json, winner, created_at, context_json FROM arena_sessions WHERE id = ?1",
+                    "SELECT id, prompt, columns_json, winner, winner_blind, created_at, context_json FROM arena_sessions WHERE id = ?1",
                     params![id.to_string()],
                     arena_row,
                 )
@@ -102,7 +109,7 @@ impl Store {
     pub fn list_arena_sessions(&self, limit: usize) -> StoreResult<Vec<StoreResult<ArenaSession>>> {
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, prompt, columns_json, winner, created_at, context_json FROM arena_sessions
+                "SELECT id, prompt, columns_json, winner, winner_blind, created_at, context_json FROM arena_sessions
                  ORDER BY created_at DESC, id LIMIT ?1",
             )?;
             let mut sessions = stmt
@@ -194,7 +201,7 @@ pub(crate) fn visit_arena_sessions(
     mut visit: impl FnMut(&str, StoreResult<ArenaSession>) -> StoreResult<()>,
 ) -> StoreResult<()> {
     let mut statement = conn.prepare(
-        "SELECT id, prompt, columns_json, winner, created_at, context_json
+        "SELECT id, prompt, columns_json, winner, winner_blind, created_at, context_json
          FROM arena_sessions
          ORDER BY created_at, id",
     )?;
@@ -229,15 +236,16 @@ pub(crate) fn insert_arena_session_tx(
     let inserted = conn
         .prepare_cached(
             "INSERT INTO arena_sessions
-                 (id, prompt, columns_json, winner, created_at, context_json,
+                 (id, prompt, columns_json, winner, winner_blind, created_at, context_json,
                   usage_ledger_ids_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO NOTHING",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO NOTHING",
         )?
         .execute(params![
             session.id.to_string(),
             session.prompt,
             serde_json::to_string(&session.columns)?,
             session.winner.map(|w| w as i64),
+            i64::from(session.winner_blind && session.winner.is_some()),
             to_micros(session.created_at),
             opt_to_json(&session.context)?,
             serde_json::to_string(&counted)?,
@@ -245,7 +253,15 @@ pub(crate) fn insert_arena_session_tx(
     Ok(inserted > 0)
 }
 
-pub(super) type ArenaRow = (String, String, String, Option<i64>, i64, Option<String>);
+pub(super) type ArenaRow = (
+    String,
+    String,
+    String,
+    Option<i64>,
+    i64,
+    i64,
+    Option<String>,
+);
 
 pub(super) fn arena_row(r: &Row<'_>) -> rusqlite::Result<ArenaRow> {
     Ok((
@@ -255,18 +271,21 @@ pub(super) fn arena_row(r: &Row<'_>) -> rusqlite::Result<ArenaRow> {
         r.get(3)?,
         r.get(4)?,
         r.get(5)?,
+        r.get(6)?,
     ))
 }
 
 /// Builds the session without its ratings, which are in another table.
 pub(super) fn arena_from_row(
-    (id, prompt, columns, winner, created, context): ArenaRow,
+    (id, prompt, columns, winner, winner_blind, created, context): ArenaRow,
 ) -> StoreResult<ArenaSession> {
+    let winner = winner.and_then(|w| usize::try_from(w).ok());
     Ok(ArenaSession {
         id: parse_id("arena id", &id)?,
         prompt,
         columns: parse_json("arena columns", &columns)?,
-        winner: winner.and_then(|w| usize::try_from(w).ok()),
+        winner,
+        winner_blind: winner_blind != 0 && winner.is_some(),
         created_at: from_micros("arena created_at", created)?,
         context: parse_opt_json("arena context", context)?,
         ratings: BTreeMap::new(),

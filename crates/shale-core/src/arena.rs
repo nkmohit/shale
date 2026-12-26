@@ -154,6 +154,9 @@ pub struct ArenaSession {
     pub prompt: String,
     pub columns: Vec<ArenaColumn>,
     pub winner: Option<usize>,
+    /// Whether [`Self::winner`] was picked while blind mode hid model identities.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub winner_blind: bool,
     pub created_at: DateTime<Utc>,
     /// Conversation this run continues, or `None` for a standalone prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +181,7 @@ impl ArenaSession {
             prompt: prompt.into(),
             columns,
             winner: None,
+            winner_blind: false,
             created_at: Utc::now(),
             context: None,
             ratings: BTreeMap::new(),
@@ -232,6 +236,7 @@ impl ArenaSession {
         self.ratings.remove(&column_index);
         if self.winner == Some(column_index) {
             self.winner = None;
+            self.winner_blind = false;
         }
         Ok(())
     }
@@ -353,6 +358,11 @@ impl ArenaSession {
 
     /// Marks `column_index` as the user-selected winner of this comparison.
     pub fn pick_winner(&mut self, column_index: usize) -> CoreResult<()> {
+        self.pick_winner_with_blind(column_index, false)
+    }
+
+    /// Marks `column_index` as the user-selected winner and records whether identities were hidden.
+    pub fn pick_winner_with_blind(&mut self, column_index: usize, blind: bool) -> CoreResult<()> {
         if column_index >= self.columns.len() {
             return Err(CoreError::InvalidArenaConfig(format!(
                 "winner index {column_index} out of bounds for {} columns",
@@ -360,6 +370,7 @@ impl ArenaSession {
             )));
         }
         self.winner = Some(column_index);
+        self.winner_blind = blind;
         Ok(())
     }
 
@@ -429,6 +440,9 @@ pub struct ArenaSessionSummary {
     pub model_ids: Vec<String>,
     /// Index into `model_ids` of the picked winner, if any.
     pub winner: Option<usize>,
+    /// Whether `winner` was picked while blind mode hid model identities.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub winner_blind: bool,
     pub created_at: DateTime<Utc>,
     /// Whether the engine is still streaming this session. A running session can be neither
     /// reopened nor deleted.
@@ -453,11 +467,13 @@ impl ArenaSessionSummary {
         if prompt_preview.len() < first_line.len() {
             prompt_preview.push('…');
         }
+        let winner = session.winner.filter(|&idx| idx < session.columns.len());
         Self {
             id: session.id,
             prompt_preview,
             model_ids: session.columns.iter().map(|c| c.model_id.clone()).collect(),
-            winner: session.winner.filter(|&idx| idx < session.columns.len()),
+            winner,
+            winner_blind: session.winner_blind && winner.is_some(),
             created_at: session.created_at,
             is_running,
         }

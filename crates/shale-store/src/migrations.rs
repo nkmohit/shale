@@ -1192,11 +1192,21 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "message_error_kind",
         sql: V27_MESSAGE_ERROR_KIND,
     },
+    Migration {
+        version: 28,
+        name: "arena_winner_blind",
+        sql: V28_ARENA_WINNER_BLIND,
+    },
 ];
 
 /// Version 27: persist structured provider error categories alongside `MessageStatus::Error`.
 const V27_MESSAGE_ERROR_KIND: &str = r#"
 ALTER TABLE messages ADD COLUMN error_kind_json TEXT;
+"#;
+
+/// Schema version 28: whether an Arena winner was picked while blind mode hid model identities.
+const V28_ARENA_WINNER_BLIND: &str = r#"
+ALTER TABLE arena_sessions ADD COLUMN winner_blind INTEGER NOT NULL DEFAULT 0;
 "#;
 
 /// Latest schema version known to this build.

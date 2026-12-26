@@ -1243,12 +1243,14 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
         .send(AppCommand::PickArenaWinner {
             session_id,
             column_index: 0,
+            blind: false,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
         CoreEvent::ArenaWinnerPicked {
             session_id: sid,
             column_index: 0,
+            blind: false,
         } if sid == session_id => Some(()),
         _ => None,
     })

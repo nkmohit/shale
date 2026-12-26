@@ -1383,6 +1383,7 @@ pub(super) async fn handle_pick_arena_winner(
     state: &Arc<EngineState>,
     session_id: ArenaSessionId,
     column_index: usize,
+    blind: bool,
 ) {
     // Hold the run's lock across the write, so a finishing column stores its
     // snapshot either before the pick or with the pick already in it.
@@ -1396,7 +1397,7 @@ pub(super) async fn handle_pick_arena_winner(
     // stored state belongs to `finish_arena_column`.
     let store = Arc::clone(&state.store);
     let res = tokio::task::spawn_blocking(move || {
-        store.set_arena_winner(session_id, column_index)?;
+        store.set_arena_winner(session_id, column_index, blind)?;
         store.load_arena_session(session_id)
     })
     .await;
@@ -1407,6 +1408,7 @@ pub(super) async fn handle_pick_arena_winner(
         && let Some(run) = arenas.get_mut(&session_id)
     {
         run.session.winner = Some(column_index);
+        run.session.winner_blind = blind;
         live = Some(run.session.clone());
     }
     drop(_persist_guard);
@@ -1417,6 +1419,7 @@ pub(super) async fn handle_pick_arena_winner(
             state.emit(CoreEvent::ArenaWinnerPicked {
                 session_id,
                 column_index,
+                blind,
             });
             state.emit_arena_leaderboard().await;
             let winner_id = session
@@ -1760,10 +1763,11 @@ mod tests {
         let session_id = register_live_run(&state);
         let before = state.store.load_arena_session(session_id).unwrap();
 
-        handle_pick_arena_winner(&state, session_id, 0).await;
+        handle_pick_arena_winner(&state, session_id, 0, false).await;
 
         let after = state.store.load_arena_session(session_id).unwrap();
         assert_eq!(after.winner, Some(0));
+        assert!(!after.winner_blind);
         assert_eq!(
             after.columns, before.columns,
             "a winner pick must not write column snapshots"
@@ -1791,7 +1795,7 @@ mod tests {
                 completion(session_id, MessageStatus::Complete),
                 &mut guard,
             ));
-            let mut pick = Box::pin(handle_pick_arena_winner(&state, session_id, 0));
+            let mut pick = Box::pin(handle_pick_arena_winner(&state, session_id, 0, false));
             if pick_first {
                 assert!(futures::poll!(pick.as_mut()).is_pending());
                 assert!(futures::poll!(finish.as_mut()).is_pending());

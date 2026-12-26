@@ -147,6 +147,8 @@ pub enum AppCommand {
     PickArenaWinner {
         session_id: ArenaSessionId,
         column_index: usize,
+        /// Whether model identities were hidden under blind mode when the vote was cast.
+        blind: bool,
     },
     /// Lists up to `limit` persisted arena sessions, newest first.
     ListArenaSessions { window_id: WindowId, limit: usize },

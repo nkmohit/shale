@@ -72,7 +72,8 @@ pub use shale_core::artifact::{
 
 pub use arena::{
     ARENA_HISTORY_PAGE_SIZE, ArenaBranchPoint, ArenaColumnBadges, ArenaHistoryState,
-    ArenaLeaderboardState, MIN_ARENA_COLUMNS, PendingArenaLeave, compute_arena_badges,
+    ArenaLeaderboardState, MIN_ARENA_COLUMNS, PendingArenaLeave, blind_model_label,
+    compute_arena_badges, shuffled_arena_order,
 };
 use arena_text::ArenaTextCache;
 pub use artifacts::{ArtifactPaneState, ArtifactViewMode};
@@ -520,6 +521,9 @@ pub struct ShaleUiState {
     pub arena_branch_point: Option<ArenaBranchPoint>,
     pub arena_sync_scroll: bool,
     pub arena_diff_mode: bool,
+    pub arena_blind_mode: bool,
+    arena_blind_revealed: bool,
+    arena_display_order: Vec<usize>,
     pub model_picker_target: Option<ModelPickerTarget>,
     pub model_picker_query: String,
     pub model_picker_selected: usize,
@@ -849,6 +853,9 @@ impl Default for ShaleUiState {
             arena_branch_point: None,
             arena_sync_scroll: true,
             arena_diff_mode: false,
+            arena_blind_mode: false,
+            arena_blind_revealed: false,
+            arena_display_order: Vec::new(),
             model_picker_target: None,
             model_picker_query: String::new(),
             model_picker_selected: 0,

@@ -181,7 +181,7 @@ fn arena_from_here_runs_on_the_branch_and_continue_returns_to_it(cx: &mut TestAp
         assert!(
             matches!(
                 sent.as_slice(),
-                [AppCommand::PickArenaWinner { session_id: picked, column_index: 1 }]
+                [AppCommand::PickArenaWinner { session_id: picked, column_index: 1, blind: false }]
                     if *picked == session_id
             ),
             "continuing must not create a new conversation: {sent:?}"

@@ -676,6 +676,49 @@ mod tests {
     }
 
     #[test]
+    fn arena_blind_winner_flag_tracks_summary_restart_and_serde() {
+        let cols = vec![
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            ),
+        ];
+        let mut session = ArenaSession::new("Compare Rust and Go", cols).unwrap();
+        assert!(!session.winner_blind);
+
+        session.pick_winner_with_blind(1, true).unwrap();
+        assert_eq!(session.winner, Some(1));
+        assert!(session.winner_blind);
+        assert!(ArenaSessionSummary::new(&session, false).winner_blind);
+
+        // Serde round-trip preserves winner_blind, and older JSON without it defaults to false.
+        let json = serde_json::to_value(&session).unwrap();
+        assert_eq!(json["winner_blind"], serde_json::Value::Bool(true));
+        let roundtrip: ArenaSession = serde_json::from_value(json.clone()).unwrap();
+        assert!(roundtrip.winner_blind);
+
+        let mut legacy = json;
+        legacy.as_object_mut().unwrap().remove("winner_blind");
+        let parsed_legacy: ArenaSession = serde_json::from_value(legacy).unwrap();
+        assert!(!parsed_legacy.winner_blind);
+
+        // Restarting the winning column clears winner and winner_blind together.
+        session
+            .restart_column(
+                1,
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            )
+            .unwrap();
+        assert_eq!(session.winner, None);
+        assert!(!session.winner_blind);
+        assert!(!ArenaSessionSummary::new(&session, false).winner_blind);
+    }
+
+    #[test]
     fn zed_theme_json_import_parses_dark_and_light_variants() {
         let zed_json = r##"{
             "name": "One",
