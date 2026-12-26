@@ -193,3 +193,57 @@ fn imported_tool_row_never_becomes_an_unpaired_function_response() {
     );
     assert_eq!(parts[2]["text"], "Continue");
 }
+
+#[test]
+fn pdf_attachment_serializes_as_gemini_inline_data_without_raw_text_leak() {
+    use shale_core::{Attachment, AttachmentId, AttachmentKind, ConversationId, PDF_MIME_TYPE};
+
+    let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+    let b64 = shale_core::encode_base64(pdf_bytes);
+    let mut msg = Message::user(ConversationId::new(), None, "Check the chart.");
+    msg.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "deck.pdf".into(),
+        mime_type: PDF_MIME_TYPE.into(),
+        kind: AttachmentKind::File,
+        size_bytes: pdf_bytes.len() as u64,
+        path: None,
+        data_base64: Some(b64.clone()),
+    });
+
+    let contents = serialized(vec![msg]);
+    let parts = contents[0]["parts"].as_array().expect("user parts");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0], json!({ "text": "Check the chart." }));
+    assert_eq!(
+        parts[1],
+        json!({
+            "inlineData": {
+                "mimeType": "application/pdf",
+                "data": b64,
+            }
+        })
+    );
+}
+
+#[test]
+fn pdf_attachment_exceeding_gemini_inline_limit_is_rejected() {
+    use shale_core::{
+        Attachment, AttachmentId, AttachmentKind, ConversationId, ModelParams, PDF_MIME_TYPE,
+    };
+
+    let mut msg = Message::user(ConversationId::new(), None, "Read this.");
+    msg.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "huge.pdf".into(),
+        mime_type: PDF_MIME_TYPE.into(),
+        kind: AttachmentKind::File,
+        size_bytes: 15_000_000,
+        path: None,
+        data_base64: Some("AAAA".into()),
+    });
+    let req = ChatRequest::new("gemini-4-hydrogen", vec![msg], ModelParams::default());
+    let err = serialize_contents(&req, "", &ToolImages::default())
+        .expect_err("gemini rejects > 14 MB pdf");
+    assert!(err.to_string().contains("14 MB"), "unexpected error: {err}");
+}

@@ -406,11 +406,15 @@ impl ShaleRootView {
                 let key = (att.id, AttachmentPreviewFingerprint::compute(att));
                 AttachmentChip {
                     name: display_name(att),
-                    details: format!(
-                        "{} · ~{} tok",
-                        format_bytes(att.size_bytes),
-                        format_number(cache.tokens(key, att) as u64)
-                    ),
+                    details: if att.is_pdf() {
+                        format!("{} · PDF", format_bytes(att.size_bytes))
+                    } else {
+                        format!(
+                            "{} · ~{} tok",
+                            format_bytes(att.size_bytes),
+                            format_number(cache.tokens(key, att) as u64)
+                        )
+                    },
                     icon: attachment_icon(att),
                     picture,
                 }

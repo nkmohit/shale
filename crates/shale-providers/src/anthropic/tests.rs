@@ -134,3 +134,98 @@ fn imported_tool_row_never_becomes_an_unpaired_tool_result() {
             .is_some_and(|t| t.contains("imported output"))
     );
 }
+
+#[test]
+fn pdf_attachment_serializes_as_native_document_block_before_text() {
+    use shale_core::{Attachment, AttachmentId, AttachmentKind, PDF_MIME_TYPE};
+
+    let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+    let b64 = shale_core::encode_base64(pdf_bytes);
+    let mut msg = Message::user(ConversationId::new(), None, "Summarize figure 2.");
+    msg.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "paper.pdf".into(),
+        mime_type: PDF_MIME_TYPE.into(),
+        kind: AttachmentKind::File,
+        size_bytes: pdf_bytes.len() as u64,
+        path: None,
+        data_base64: Some(b64.clone()),
+    });
+
+    let messages = serialized(vec![msg]);
+    let blocks = messages[0]["content"].as_array().expect("user blocks");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(
+        blocks[0],
+        json!({
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": b64,
+            }
+        })
+    );
+    assert_eq!(
+        blocks[1],
+        json!({ "type": "text", "text": "Summarize figure 2." })
+    );
+}
+
+#[test]
+fn pdf_attachment_enforces_anthropic_platform_size_limit_and_header() {
+    use shale_core::{Attachment, AttachmentId, AttachmentKind, PDF_MIME_TYPE};
+
+    let mut msg = Message::user(ConversationId::new(), None, "Read this.");
+    msg.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "large.pdf".into(),
+        mime_type: PDF_MIME_TYPE.into(),
+        kind: AttachmentKind::File,
+        size_bytes: 16_000_000,
+        path: None,
+        data_base64: Some("AAAA".into()),
+    });
+    let req = ChatRequest::new(
+        "claude-sonnet-4-20250514",
+        vec![msg],
+        ModelParams::default(),
+    );
+    let err = serialize_messages(
+        &req,
+        RequestOptions::default(),
+        "",
+        "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1",
+    )
+    .err()
+    .expect("bedrock rejects > 14 MB pdf");
+    assert!(err.to_string().contains("14 MB"), "unexpected error: {err}");
+
+    let mut bad = Message::user(ConversationId::new(), None, "Read this.");
+    bad.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "fake.pdf".into(),
+        mime_type: PDF_MIME_TYPE.into(),
+        kind: AttachmentKind::File,
+        size_bytes: 5,
+        path: None,
+        data_base64: Some(shale_core::encode_base64(b"hello")),
+    });
+    let bad_req = ChatRequest::new(
+        "claude-sonnet-4-20250514",
+        vec![bad],
+        ModelParams::default(),
+    );
+    let header_err = serialize_messages(
+        &bad_req,
+        RequestOptions::default(),
+        "",
+        ProviderKind::Anthropic.default_base_url(),
+    )
+    .err()
+    .expect("non-pdf header rejected");
+    assert!(
+        header_err.to_string().contains("valid PDF header"),
+        "unexpected error: {header_err}"
+    );
+}

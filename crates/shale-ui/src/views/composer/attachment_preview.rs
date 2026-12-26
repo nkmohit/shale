@@ -137,6 +137,11 @@ fn build_attachment_preview_body(att: &Attachment) -> SharedString {
             att.mime_type,
             format_bytes(att.size_bytes),
         ),
+        AttachmentKind::File if att.is_pdf() => format!(
+            "PDF document ({}) · {}",
+            att.mime_type,
+            format_bytes(att.size_bytes),
+        ),
         AttachmentKind::File | AttachmentKind::TextSnippet => att
             .data_base64
             .as_deref()

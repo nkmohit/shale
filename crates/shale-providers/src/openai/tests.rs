@@ -1077,3 +1077,80 @@ fn openrouter_request_body_includes_usage_flag() {
     assert_eq!(openai_body["stream_options"]["include_usage"], true);
     assert!(openai_body.get("usage").is_none());
 }
+
+#[test]
+fn pdf_attachment_serializes_as_file_part_for_openai_and_openrouter() {
+    use shale_core::{Attachment, AttachmentId, AttachmentKind, PDF_MIME_TYPE};
+
+    let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+    let b64 = shale_core::encode_base64(pdf_bytes);
+    let mut msg = Message::user(ConversationId::new(), None, "Inspect the table.");
+    msg.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "report.pdf".into(),
+        mime_type: PDF_MIME_TYPE.into(),
+        kind: AttachmentKind::File,
+        size_bytes: pdf_bytes.len() as u64,
+        path: None,
+        data_base64: Some(b64.clone()),
+    });
+
+    for (kind, model) in [
+        (ProviderKind::OpenAi, "gpt-4o"),
+        (ProviderKind::OpenRouter, "openai/gpt-6.2-sol"),
+    ] {
+        let req = ChatRequest::new(model, vec![msg.clone()], ModelParams::default());
+        let messages = serialize_messages(&req, kind, ReasoningReplay::Off, &ToolImages::default())
+            .expect("serialize messages");
+        let parts = messages[0]["content"].as_array().expect("content parts");
+        assert_eq!(parts.len(), 2, "{kind}");
+        assert_eq!(
+            parts[0],
+            json!({ "type": "text", "text": "Inspect the table." })
+        );
+        assert_eq!(
+            parts[1],
+            json!({
+                "type": "file",
+                "file": {
+                    "filename": "report.pdf",
+                    "file_data": format!("data:application/pdf;base64,{b64}"),
+                }
+            })
+        );
+    }
+}
+
+#[test]
+fn pdf_attachment_is_not_sent_natively_or_as_raw_text_for_fallback_providers() {
+    use shale_core::{Attachment, AttachmentId, AttachmentKind, PDF_MIME_TYPE};
+
+    let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+    let mut msg = Message::user(ConversationId::new(), None, "Summarize.");
+    msg.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "scan.pdf".into(),
+        mime_type: PDF_MIME_TYPE.into(),
+        kind: AttachmentKind::File,
+        size_bytes: pdf_bytes.len() as u64,
+        path: None,
+        data_base64: Some(shale_core::encode_base64(pdf_bytes)),
+    });
+
+    for (kind, model) in [
+        (ProviderKind::OpenAiCompatible, "gpt-4o"),
+        (ProviderKind::Ollama, "qwen4:35b-a3b"),
+        (ProviderKind::LmStudio, "qwen4"),
+        (ProviderKind::OpenAi, "gpt-3.5-turbo"),
+        (ProviderKind::OpenRouter, "deepseek/deepseek-r1"),
+    ] {
+        let req = ChatRequest::new(model, vec![msg.clone()], ModelParams::default());
+        let messages = serialize_messages(&req, kind, ReasoningReplay::Off, &ToolImages::default())
+            .expect("serialize messages");
+        assert_eq!(
+            messages[0]["content"],
+            json!("Summarize."),
+            "{kind} / {model} must not emit native file part or raw %PDF text"
+        );
+    }
+}

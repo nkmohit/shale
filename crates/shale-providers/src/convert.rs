@@ -634,6 +634,79 @@ pub(crate) fn inline_image(
     }))
 }
 
+/// An inline PDF document extracted from a validated attachment.
+pub(crate) struct InlinePdf<'a> {
+    pub filename: String,
+    pub data_base64: &'a str,
+}
+
+/// Validates and extracts inline PDF data for PDF attachments carrying base64 data.
+///
+/// Enforces the provider's byte limit from [`shale_core::pdf_limits`], valid base64
+/// encoding without whitespace/control characters, and a `%PDF-` header.
+///
+/// # Errors
+/// Returns [`ProviderError::InvalidConfig`] if a PDF attachment exceeds the
+/// provider's limit, carries malformed base64 data, or does not start with a PDF header.
+pub(crate) fn inline_pdf<'a>(
+    att: &'a Attachment,
+    provider: ProviderKind,
+    base_url: &str,
+) -> Result<Option<InlinePdf<'a>>, ProviderError> {
+    let Some(limits) = shale_core::pdf_limits(provider, base_url, None) else {
+        return Ok(None);
+    };
+    if !att.is_pdf() {
+        return Ok(None);
+    }
+    let Some(data) = att.data_base64.as_deref().map(str::trim) else {
+        return Ok(None);
+    };
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let max_bytes = limits.max_bytes;
+    let label = sanitize_label(&att.name);
+    let too_large = || {
+        ProviderError::InvalidConfig(format!(
+            "PDF attachment `{label}` exceeds the {} MB limit for {}",
+            max_bytes / 1_000_000,
+            provider.display_name()
+        ))
+    };
+    if att.size_bytes > max_bytes as u64 || data.len() > max_bytes.div_ceil(3) * 4 {
+        return Err(too_large());
+    }
+    if data
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ProviderError::InvalidConfig(format!(
+            "PDF attachment `{label}` contains invalid whitespace or control characters in base64 data"
+        )));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| {
+            ProviderError::InvalidConfig(format!(
+                "PDF attachment `{label}` contains invalid base64 data"
+            ))
+        })?;
+    if decoded.len() > max_bytes {
+        return Err(too_large());
+    }
+    let header = &decoded[..decoded.len().min(32)];
+    if !header.windows(5).any(|window| window == b"%PDF-") {
+        return Err(ProviderError::InvalidConfig(format!(
+            "PDF attachment `{label}` does not contain a valid PDF header"
+        )));
+    }
+    Ok(Some(InlinePdf {
+        filename: label,
+        data_base64: data,
+    }))
+}
+
 fn sanitize_label(raw: &str) -> String {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(128).collect();
     let trimmed = cleaned.trim();
@@ -706,6 +779,9 @@ pub(crate) fn attachment_text(att: &Attachment) -> Option<String> {
             }
             .framed()
         });
+    }
+    if att.is_pdf() {
+        return None;
     }
     let data = att.data_base64.as_deref()?.trim();
     if data.is_empty() || !data.is_ascii() {

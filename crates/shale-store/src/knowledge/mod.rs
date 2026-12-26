@@ -46,7 +46,9 @@ mod source_status;
 mod tests;
 mod vector_memory;
 
-pub use crate::pdf::{PdfText, PdfTextError, extract_pdf_text, read_pdf_text};
+pub use crate::pdf::{
+    PdfInfo, PdfText, PdfTextError, extract_pdf_text, inspect_pdf, read_pdf_text,
+};
 pub use chunking::chunk_document;
 pub use citations::{CitedContext, format_cited_context};
 pub use embeddings::{

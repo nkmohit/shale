@@ -1,13 +1,14 @@
 //! Turns the messages of a chat into the request format, including replayed reasoning.
 
 use serde_json::{Value, json};
+use shale_core::PDF_MIME_TYPE;
 use shale_core::provider::ProviderKind;
 use shale_core::tree::{Message, Role};
 
 use crate::convert::{
     ToolImages, assistant_has_payload, assistant_replay_rounds, attachment_text, call_id,
-    has_origin, inline_image, message_matches_provider_model, system_text, tool_image_label,
-    tool_message_as_user, tool_message_is_empty, tool_replay_state,
+    has_origin, inline_image, inline_pdf, message_matches_provider_model, system_text,
+    tool_image_label, tool_message_as_user, tool_message_is_empty, tool_replay_state,
 };
 use crate::error::ProviderError;
 use crate::traits::ChatRequest;
@@ -201,12 +202,13 @@ pub(super) fn serialize_messages(
             Role::System => {}
             Role::Tool if tool_message_is_empty(msg) => {}
             Role::Tool => {
-                let tool_text = serialize_user_message(&tool_message_as_user(msg), provider)?;
+                let tool_text =
+                    serialize_user_message(&tool_message_as_user(msg), provider, &req.model)?;
                 push_or_merge_user_message(&mut out, tool_text);
                 last_is_tool_text = true;
             }
             Role::User => {
-                let user = serialize_user_message(msg, provider)?;
+                let user = serialize_user_message(msg, provider, &req.model)?;
                 if last_is_tool_text {
                     push_or_merge_user_message(&mut out, user);
                 } else {
@@ -367,10 +369,29 @@ pub(super) fn push_or_merge_user_message(out: &mut Vec<Value>, mut message: Valu
     previous["content"] = merged;
 }
 
-fn serialize_user_message(msg: &Message, provider: ProviderKind) -> Result<Value, ProviderError> {
+fn file_part(filename: &str, data_base64: &str) -> Value {
+    json!({
+        "type": "file",
+        "file": {
+            "filename": filename,
+            "file_data": format!("data:{PDF_MIME_TYPE};base64,{data_base64}"),
+        }
+    })
+}
+
+fn serialize_user_message(
+    msg: &Message,
+    provider: ProviderKind,
+    model: &str,
+) -> Result<Value, ProviderError> {
+    let mut files = Vec::new();
     let mut images = Vec::new();
+    let native_pdf = shale_core::supports_native_pdf(provider, model, None);
+    let base_url = provider.default_base_url();
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att, provider)? {
+        if native_pdf && let Some(pdf) = inline_pdf(att, provider, base_url)? {
+            files.push(pdf);
+        } else if let Some(img) = inline_image(att, provider)? {
             images.push(img);
         }
     }
@@ -383,12 +404,15 @@ fn serialize_user_message(msg: &Message, provider: ProviderKind) -> Result<Value
             text.push_str(&inlined);
         }
     }
-    if images.is_empty() {
+    if files.is_empty() && images.is_empty() {
         return Ok(json!({ "role": "user", "content": text }));
     }
-    let mut parts = Vec::with_capacity(images.len() + 1);
+    let mut parts = Vec::with_capacity(files.len() + images.len() + 1);
     if !text.is_empty() {
         parts.push(json!({ "type": "text", "text": text }));
+    }
+    for pdf in files {
+        parts.push(file_part(&pdf.filename, pdf.data_base64));
     }
     for img in images {
         parts.push(image_part(img.mime_type, img.data_base64));

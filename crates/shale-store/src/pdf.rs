@@ -186,6 +186,52 @@ impl Work {
     }
 }
 
+/// Lightweight PDF metadata inspected without decompressing page content streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdfInfo {
+    /// Number of pages discovered (lower bound if `page_count_complete` is `false`).
+    pub page_count: usize,
+    /// Whether the newest trailer declares an `/Encrypt` dictionary.
+    pub is_encrypted: bool,
+    /// Whether the page tree was read completely without missing or unread objects.
+    pub page_count_complete: bool,
+}
+
+/// Inspects a PDF header, encryption flag, and page count without extracting text.
+///
+/// Never panics on corrupt input or decompression bombs.
+pub fn inspect_pdf(bytes: &[u8]) -> Result<PdfInfo, PdfTextError> {
+    let header_window = &bytes[..bytes.len().min(32)];
+    if find_subslice(header_window, b"%PDF-").is_none() {
+        return Err(PdfTextError::NotPdf);
+    }
+
+    let work = Work::for_file(bytes.len());
+    let (records, tail) = scan_streams(bytes, &work.layout);
+    let mut object_stream_budget = MAX_PDF_OBJECT_STREAM_BYTES;
+    let object_streams: Vec<Option<Cow<'_, [u8]>>> = records
+        .iter()
+        .map(|record| {
+            if record.role != StreamRole::ObjectStream {
+                return None;
+            }
+            read_stream_body(
+                record,
+                MAX_PDF_DECOMPRESSED_STREAM_BYTES,
+                &mut object_stream_budget,
+            )
+            .ok()
+        })
+        .collect();
+    let doc = Document::index(&records, tail, &object_streams, &work.layout, &work.parsing);
+    let (page_count, page_count_complete) = doc.page_count();
+    Ok(PdfInfo {
+        page_count,
+        is_encrypted: doc.is_encrypted(),
+        page_count_complete,
+    })
+}
+
 /// Pure-Rust best-effort PDF text extractor supporting uncompressed and
 /// `/Filter /FlateDecode` compressed PDFs.
 ///
@@ -1430,5 +1476,32 @@ mod tests {
                 "{label}: multi-stream corrupt PDF took {elapsed:?}"
             );
         }
+    }
+
+    #[test]
+    fn inspect_pdf_reports_pages_encryption_and_rejects_non_pdf() {
+        let two_page = b"%PDF-1.4\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n\
+            4 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n\
+            trailer\n<< /Root 1 0 R >>\n%%EOF\n";
+        let info = inspect_pdf(two_page).expect("inspect two-page pdf");
+        assert_eq!(info.page_count, 2);
+        assert!(!info.is_encrypted);
+        assert!(info.page_count_complete);
+
+        let encrypted =
+            b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R /Encrypt 2 0 R >>\n%%EOF\n";
+        let enc_info = inspect_pdf(encrypted).expect("inspect encrypted pdf");
+        assert!(enc_info.is_encrypted);
+
+        let minimal = b"%PDF-1.4\n1 0 obj\n<< /Length 12 >>\nstream\nBT (hi) Tj ET\nendstream\nendobj\n%%EOF\n";
+        let min_info = inspect_pdf(minimal).expect("inspect minimal pdf");
+        assert_eq!(min_info.page_count, 0);
+        assert!(!min_info.page_count_complete);
+        assert!(!min_info.is_encrypted);
+
+        assert_eq!(inspect_pdf(b"not a pdf"), Err(PdfTextError::NotPdf));
     }
 }

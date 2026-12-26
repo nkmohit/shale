@@ -486,6 +486,11 @@ impl<'a> Page<'a> {
             return;
         }
 
+        if attachment.is_pdf() {
+            self.attachment_line("PDF document", &name, "binary PDF not embedded");
+            return;
+        }
+
         let Some(text) = data.and_then(decode_base64_utf8) else {
             self.attachment_line("Attachment", &name, "only the name is included");
             return;

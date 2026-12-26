@@ -207,8 +207,9 @@ pub use reply_pricing::{
     LOCAL_RUNTIME_ACCOUNTS, ProviderPrice, ReplyPricing, reply_cost_usd, unknown_cost_note,
 };
 pub use request_limits::{
-    AttachmentRefusal, ImageUsage, MAX_STORED_IMAGE_BYTES, RequestLimits, is_first_party_anthropic,
-    request_limits,
+    AttachmentRefusal, DOCUMENT_JSON_BYTES, ImageUsage, MAX_PDF_BYTES, MAX_STORED_IMAGE_BYTES,
+    PDF_MIME_TYPE, PdfLimits, RequestLimits, is_first_party_anthropic, pdf_limits, request_limits,
+    supports_native_pdf,
 };
 pub use save::{FileIdentity, SavePermission, is_portal_document};
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};

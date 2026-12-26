@@ -1102,7 +1102,8 @@ async fn prepare_arena_images(
     if messages.iter().all(|m| m.attachments.is_empty()) {
         return Ok(ArenaImages::default());
     }
-    if state.vision_support(provider, model_id).await == Some(false) {
+    let vision_support = state.vision_support(provider, model_id).await;
+    if vision_support == Some(false) {
         let omitted = omit_images_for_text_only_model(messages);
         if omitted > 0 {
             state.notify(
@@ -1112,10 +1113,20 @@ async fn prepare_arena_images(
             );
         }
     }
+    let context_window = state.cached_context_window(Some(provider.id), provider.kind, model_id);
     let (kind, base_url) = (provider.kind, provider.base_url.clone());
+    let pdf_model_id = model_id.to_owned();
     let mut history = std::mem::take(messages);
     let fit_cancel = cancel.clone();
-    let (history, fitted, left_out) = tokio::task::spawn_blocking(move || {
+    let (history, fitted, left_out, pdf_notices) = tokio::task::spawn_blocking(move || {
+        let pdf_notices = super::attachments::prepare_history_pdfs(
+            &mut history,
+            kind,
+            &base_url,
+            &pdf_model_id,
+            context_window,
+            vision_support,
+        );
         let image_count_limit = RequestLimits {
             max_body_bytes: None,
             ..request_limits
@@ -1127,12 +1138,15 @@ async fn prepare_arena_images(
             sent_images(&history).images,
         );
         let fitted = fit_history_images(&mut history, limits, &fit_cancel);
-        (history, fitted, left_out)
+        (history, fitted, left_out, pdf_notices)
     })
     .await
     .map_err(|err| format!("Could not prepare image attachments: {err}"))?;
     *messages = history;
     state.notify_images_not_sent(&fitted.omitted);
+    for notice in pdf_notices {
+        state.notify(NotificationLevel::Warning, notice.title, notice.message);
+    }
     Ok(ArenaImages {
         left_out,
         smaller: fitted.smaller,

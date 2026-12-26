@@ -136,6 +136,8 @@ pub(super) struct Document<'a> {
     has_fonts: bool,
     has_unread_objects: bool,
     encrypted: bool,
+    page_count: usize,
+    page_count_complete: bool,
     /// Pays for all parsing of objects, fonts, and CMaps.
     work: &'a WorkMeter,
 }
@@ -162,6 +164,8 @@ impl<'a> Document<'a> {
             has_fonts: false,
             has_unread_objects: false,
             encrypted: false,
+            page_count: 0,
+            page_count_complete: false,
             work,
         };
 
@@ -190,6 +194,10 @@ impl<'a> Document<'a> {
 
     pub(super) fn is_encrypted(&self) -> bool {
         self.encrypted
+    }
+
+    pub(super) fn page_count(&self) -> (usize, bool) {
+        (self.page_count, self.page_count_complete)
     }
 
     /// Whether the file is known, or has to be assumed, to define fonts.
@@ -457,11 +465,13 @@ impl<'a> Document<'a> {
             });
         self.owners = owners;
         self.has_fonts = has_fonts;
+        self.page_count = pages.len();
         // A page may hide in an object that was not read or is missing.
         self.knows_page_content = !pages.is_empty()
             && !self.has_unread_objects
             && !has_missing_pages
             && !self.is_out_of_work();
+        self.page_count_complete = self.knows_page_content;
     }
 
     /// Lists the page objects of the current revision in reading order, and says

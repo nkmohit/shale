@@ -155,6 +155,17 @@ impl ShaleUiState {
             && self.active_model_vision_support() == Some(false)
     }
 
+    /// Returns `true` when the active composer model accepts native PDF document parts.
+    #[must_use]
+    pub fn active_model_supports_native_pdf(&self) -> bool {
+        let model = self.composer_model();
+        shale_core::supports_native_pdf(
+            model.provider,
+            &model.model_id,
+            self.active_model_vision_support(),
+        )
+    }
+
     /// Returns `true` when prompts sent to this model produce images, according to
     /// the loaded catalog or, when the model is not listed, its id.
     #[must_use]

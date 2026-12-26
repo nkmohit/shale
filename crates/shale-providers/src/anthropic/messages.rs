@@ -8,7 +8,7 @@ use shale_core::tree::{Message, Role};
 use crate::catalog::anthropic_supports_thinking;
 use crate::convert::{
     ToolImageRules, ToolImages, args_object, assistant_has_payload, assistant_replay_rounds,
-    attachment_text, call_id, has_origin, image_limits, inline_image,
+    attachment_text, call_id, has_origin, image_limits, inline_image, inline_pdf,
     message_matches_provider_model, tool_message_as_user, tool_message_is_empty, tool_replay_state,
 };
 use crate::error::ProviderError;
@@ -97,8 +97,8 @@ pub(super) fn mark_cache_breakpoint(block: &mut Value) {
 }
 
 /// Last content block of the newest user message. User messages hold only text,
-/// image and `tool_result` blocks, all of which accept `cache_control` (`thinking`
-/// blocks, which do not, occur only in assistant messages).
+/// image, document and `tool_result` blocks, all of which accept `cache_control`
+/// (`thinking` blocks, which do not, occur only in assistant messages).
 pub(super) fn last_user_content_block(messages: &mut [Value]) -> Option<&mut Value> {
     messages
         .iter_mut()
@@ -204,11 +204,11 @@ pub(super) fn serialize_messages(
             Role::System => {}
             Role::Tool if tool_message_is_empty(msg) => {}
             Role::Tool => {
-                let blocks = build_user_blocks(&tool_message_as_user(msg))?;
+                let blocks = build_user_blocks(&tool_message_as_user(msg), &req.model, base_url)?;
                 push_turn(&mut turns, "user", blocks);
             }
             Role::User => {
-                let blocks = build_user_blocks(msg)?;
+                let blocks = build_user_blocks(msg, &req.model, base_url)?;
                 push_turn(&mut turns, "user", blocks);
             }
             Role::Assistant => {
@@ -387,10 +387,28 @@ fn image_block(mime_type: &str, data_base64: &str) -> Value {
     })
 }
 
-fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
+fn document_block(data_base64: &str) -> Value {
+    json!({
+        "type": "document",
+        "source": {
+            "type": "base64",
+            "media_type": shale_core::PDF_MIME_TYPE,
+            "data": data_base64,
+        }
+    })
+}
+
+fn build_user_blocks(
+    msg: &Message,
+    model: &str,
+    base_url: &str,
+) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
+    let native_pdf = shale_core::supports_native_pdf(ProviderKind::Anthropic, model, None);
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att, ProviderKind::Anthropic)? {
+        if native_pdf && let Some(pdf) = inline_pdf(att, ProviderKind::Anthropic, base_url)? {
+            blocks.push(document_block(pdf.data_base64));
+        } else if let Some(img) = inline_image(att, ProviderKind::Anthropic)? {
             blocks.push(image_block(img.mime_type, img.data_base64));
         }
     }
