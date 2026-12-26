@@ -89,6 +89,7 @@ fn should_deliver_event_to_window(
 ) -> bool {
     match event {
         CoreEvent::SearchResults { window_id, .. }
+        | CoreEvent::SearchConversationHits { window_id, .. }
         | CoreEvent::SearchFailed { window_id, .. }
         | CoreEvent::SaveDestinationChecked { window_id, .. }
         | CoreEvent::LibraryTransferUpdated { window_id, .. }
@@ -1749,6 +1750,9 @@ mod tests {
             query: "alpha".into(),
             hits: Vec::new(),
             elapsed_ms: 2,
+            offset: 0,
+            has_more: false,
+            query_truncated: false,
         };
         let ev_b = CoreEvent::SearchResults {
             window_id: win_b,
@@ -1756,10 +1760,14 @@ mod tests {
             query: "beta".into(),
             hits: Vec::new(),
             elapsed_ms: 3,
+            offset: 0,
+            has_more: false,
+            query_truncated: false,
         };
         let failed_a = CoreEvent::SearchFailed {
             window_id: win_a,
             request_seq: 2,
+            group_seq: None,
             message: "disk I/O error".into(),
         };
         let list_a = CoreEvent::ArenaSessionsListed {

@@ -70,8 +70,9 @@ fn plans_of(store: &Store, action: impl FnOnce(&Store)) -> Vec<String> {
 }
 
 /// Tables that a query may read as a whole: `arena_sessions` and `usage_ledger` where the
-/// query adds up all of it, and `t`, the hits that a search has found and limited itself.
-const MAY_BE_READ_WHOLE: [&str; 3] = ["t", "arena_sessions", "usage_ledger"];
+/// query adds up all of it, and `t`/`ranked`/`matched` (plus SQLite window-function coroutines
+/// `(subquery-N)`), the hits that a search has found and bounded itself.
+const MAY_BE_READ_WHOLE: [&str; 5] = ["t", "ranked", "matched", "arena_sessions", "usage_ledger"];
 
 /// Checks that `action` reads no other table as a whole, and that each of `expected` is part
 /// of its plan.
@@ -81,6 +82,7 @@ fn check(store: &Store, name: &str, expected: &[&str], action: impl FnOnce(&Stor
         let whole_table = line.strip_prefix("SCAN ").is_some_and(|rest| {
             let table = rest.split_whitespace().next().unwrap_or_default();
             !MAY_BE_READ_WHOLE.contains(&table)
+                && !table.starts_with("(subquery-")
                 && !rest.contains(" USING ")
                 && !rest.contains(" VIRTUAL TABLE ")
         });
@@ -217,6 +219,83 @@ fn reads_use_their_indexes() {
             },
         );
     }
+    for (label, options, expected_len) in [
+        (
+            "search_messages_page(newest)",
+            shale_core::SearchOptions {
+                sort: shale_core::SearchSort::Newest,
+                ..shale_core::SearchOptions::default()
+            },
+            1,
+        ),
+        (
+            "search_messages_page(grouped)",
+            shale_core::SearchOptions {
+                group_by_conversation: true,
+                ..shale_core::SearchOptions::default()
+            },
+            1,
+        ),
+        (
+            "search_messages_page(grouped+role+has_code+newest)",
+            shale_core::SearchOptions {
+                role: Some(shale_core::Role::User),
+                has_code: true,
+                sort: shale_core::SearchSort::Newest,
+                group_by_conversation: true,
+                ..shale_core::SearchOptions::default()
+            },
+            0,
+        ),
+        (
+            "search_messages_page(conversation_id)",
+            shale_core::SearchOptions {
+                conversation_id: Some(conversation.id),
+                ..shale_core::SearchOptions::default()
+            },
+            1,
+        ),
+    ] {
+        check(
+            &store,
+            label,
+            &[
+                "VIRTUAL TABLE INDEX",
+                "SEARCH m USING INTEGER PRIMARY KEY (rowid=?)",
+                CONVERSATION_BY_ID,
+            ],
+            |s| {
+                assert_eq!(
+                    s.search_messages_page("index", 10, options)
+                        .unwrap()
+                        .hits
+                        .len(),
+                    expected_len
+                );
+            },
+        );
+    }
+    check(
+        &store,
+        "search_messages_page(offset)",
+        &["VIRTUAL TABLE INDEX"],
+        |s| {
+            assert_eq!(
+                s.search_messages_page(
+                    "index",
+                    10,
+                    shale_core::SearchOptions {
+                        offset: 1,
+                        ..shale_core::SearchOptions::default()
+                    },
+                )
+                .unwrap()
+                .hits
+                .len(),
+                0
+            );
+        },
+    );
     let plan = check(
         &store,
         "list_prompt_templates",

@@ -268,6 +268,9 @@ async fn search_conversations_returns_fts5_hits() {
             limit: 10,
             role: None,
             has_code: false,
+            sort: shale_core::SearchSort::Relevance,
+            group_by_conversation: false,
+            offset: 0,
         })
         .unwrap();
 

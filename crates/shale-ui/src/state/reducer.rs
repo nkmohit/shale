@@ -1409,6 +1409,9 @@ impl ShaleUiState {
                 query,
                 hits,
                 elapsed_ms,
+                offset,
+                has_more,
+                query_truncated,
             } => {
                 if window_id != self.window_id
                     || request_seq < self.search_request_seq
@@ -1416,25 +1419,85 @@ impl ShaleUiState {
                 {
                     return effect;
                 }
-                let selected = std::mem::take(&mut self.search_is_repeat)
-                    .then(|| self.filtered_search_hits())
+                if offset > 0 && (query != self.search_query || offset != self.search_next_offset) {
+                    self.search_loading_more = false;
+                    return effect;
+                }
+                let selected = (offset == 0 && std::mem::take(&mut self.search_is_repeat))
+                    .then(|| self.displayed_search_hits())
                     .and_then(|shown| {
                         let hit = shown.get(self.global_search_selected)?;
                         Some((hit.conversation_id, hit.message_id))
                     });
                 self.last_applied_search_seq = request_seq;
                 self.search_query = query;
-                self.search_hits = hits;
+                if offset == 0 {
+                    self.search_next_offset = hits.len();
+                    self.search_hits = hits;
+                } else {
+                    let raw_len = hits.len();
+                    let seen: HashSet<(ConversationId, Option<MessageId>)> = self
+                        .search_hits
+                        .iter()
+                        .map(|hit| (hit.conversation_id, hit.message_id))
+                        .collect();
+                    self.search_hits.extend(
+                        hits.into_iter()
+                            .filter(|hit| !seen.contains(&(hit.conversation_id, hit.message_id))),
+                    );
+                    self.search_next_offset = offset.saturating_add(raw_len);
+                }
+                self.search_has_more = has_more;
+                self.search_loading_more = false;
+                self.search_query_truncated = query_truncated;
                 self.search_elapsed_ms = elapsed_ms;
                 self.search_results_incomplete =
                     self.search_index_status != SearchIndexStatus::Ready;
                 if let Some(selected) = selected {
                     self.global_search_selected = self
-                        .filtered_search_hits()
+                        .displayed_search_hits()
                         .iter()
                         .position(|hit| (hit.conversation_id, hit.message_id) == selected)
                         .unwrap_or(0);
                 }
+            }
+            CoreEvent::SearchConversationHits {
+                window_id,
+                request_seq: _,
+                group_seq,
+                conversation_id,
+                hits,
+                offset,
+                has_more,
+            } => {
+                if window_id != self.window_id || group_seq != self.search_group_seq {
+                    return effect;
+                }
+                let Some(group) = self.expanded_search_groups.get_mut(&conversation_id) else {
+                    return effect;
+                };
+                if offset > 0 && offset != group.next_offset {
+                    group.loading = false;
+                    return effect;
+                }
+                let raw_len = hits.len();
+                if offset == 0 {
+                    group.hits = hits;
+                    group.next_offset = raw_len;
+                } else {
+                    let seen: HashSet<(ConversationId, Option<MessageId>)> = group
+                        .hits
+                        .iter()
+                        .map(|hit| (hit.conversation_id, hit.message_id))
+                        .collect();
+                    group.hits.extend(
+                        hits.into_iter()
+                            .filter(|hit| !seen.contains(&(hit.conversation_id, hit.message_id))),
+                    );
+                    group.next_offset = offset.saturating_add(raw_len);
+                }
+                group.has_more = has_more;
+                group.loading = false;
             }
             CoreEvent::SearchIndexStatusChanged { status } => {
                 self.search_index_status = status;
@@ -1451,10 +1514,24 @@ impl ShaleUiState {
             CoreEvent::SearchFailed {
                 window_id,
                 request_seq,
+                group_seq,
                 message,
             } => {
-                if window_id != self.window_id || request_seq < self.search_request_seq {
+                if window_id != self.window_id {
                     return effect;
+                }
+                if let Some(gseq) = group_seq {
+                    if gseq != self.search_group_seq {
+                        return effect;
+                    }
+                } else {
+                    if request_seq < self.search_request_seq {
+                        return effect;
+                    }
+                    self.search_loading_more = false;
+                }
+                for group in self.expanded_search_groups.values_mut() {
+                    group.loading = false;
                 }
                 self.push_notification(NotificationLevel::Error, "Search Failed", message);
             }
@@ -2217,6 +2294,12 @@ impl ShaleUiState {
         self.deleting_messages.clear();
         self.unsaved_reply_ids.clear();
         self.search_hits.clear();
+        self.search_has_more = false;
+        self.search_next_offset = 0;
+        self.search_loading_more = false;
+        self.search_query_truncated = false;
+        self.search_group_seq = self.search_group_seq.saturating_add(1);
+        self.expanded_search_groups.clear();
         self.global_search_selected = 0;
         !self.search_query.trim().is_empty()
     }

@@ -201,6 +201,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::McpCompletionsReady { .. }
         | CoreEvent::McpAuthUpdated { .. }
         | CoreEvent::McpElicitationsUpdated { .. }
+        | CoreEvent::SearchConversationHits { .. }
         | CoreEvent::SearchFailed { .. }
         | CoreEvent::ToolRefusalsUpdated { .. }
         | CoreEvent::PreferencesNotSaved

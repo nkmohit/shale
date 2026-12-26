@@ -62,6 +62,9 @@ async fn flush_command_queue_barrier(
             limit: 1,
             role: None,
             has_code: false,
+            sort: shale_core::SearchSort::Relevance,
+            group_by_conversation: false,
+            offset: 0,
         })
         .expect("send barrier SearchConversations");
     recv_until(rx, Duration::from_secs(3), |ev| match ev {

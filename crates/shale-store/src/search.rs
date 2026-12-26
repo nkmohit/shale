@@ -8,9 +8,9 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::time::Instant;
 
-use rusqlite::params;
-use rusqlite::types::ValueRef;
-use shale_core::{Role, SearchHit, SearchHitSource};
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use rusqlite::{params, params_from_iter};
+use shale_core::{Role, SearchHit, SearchHitSource, SearchOptions, SearchPage, SearchSort};
 pub use shale_core::{SNIPPET_CLOSE, SNIPPET_OPEN};
 
 use crate::db::Store;
@@ -40,90 +40,144 @@ const SNIPPET_TOKENS: usize = 18;
 pub const SNIPPET_MAX_CHARS: usize = 240;
 /// Maximum number of title hits reserved ahead of message hits when both overflow `limit`.
 const MAX_TITLE_HITS: usize = 10;
+/// Chunk size for batched `WHERE seq IN (...)` lookups (safely below SQLite's historical 999 limit).
+const SQL_IN_CHUNK_SIZE: usize = 900;
 
-const SQL_SEARCH_TITLES: &str = "WITH top_titles AS MATERIALIZED (
+const SQL_SEARCH_TITLES_RELEVANCE: &str = "WITH top_titles AS MATERIALIZED (
      SELECT rowid AS conv_rowid, rank AS conv_rank
      FROM conversations_fts
      WHERE conversations_fts MATCH ?1
-     ORDER BY rank
-     LIMIT ?2
+     ORDER BY rank ASC, rowid DESC
+     LIMIT ?2 OFFSET ?3
  )
  SELECT c.id, c.title, c.updated_at
  FROM top_titles t
  JOIN conversations_fts_keys k ON k.fts_rowid = t.conv_rowid
  JOIN conversations c ON c.id = k.conversation_id
- ORDER BY t.conv_rank ASC";
+ ORDER BY t.conv_rank ASC, t.conv_rowid DESC";
 
-const SQL_SEARCH_UNFILTERED: &str = "WITH top_hits AS MATERIALIZED (
-     SELECT rowid AS fts_rowid, rank AS fts_rank
+const SQL_SEARCH_TITLES_NEWEST: &str = "SELECT k.conversation_id, c.title, c.updated_at
+ FROM (
+     SELECT rowid AS conv_rowid
+     FROM conversations_fts
+     WHERE conversations_fts MATCH ?1
+ ) t
+ JOIN conversations_fts_keys k ON k.fts_rowid = t.conv_rowid
+ JOIN conversations c ON c.id = k.conversation_id
+ ORDER BY c.updated_at DESC, t.conv_rowid DESC
+ LIMIT ?2 OFFSET ?3";
+
+const SQL_SEARCH_UNFILTERED_FTS_STREAM: &str =
+    "SELECT rowid, rank FROM messages_fts WHERE messages_fts MATCH ?1";
+
+const SQL_COUNT_UNFILTERED_MESSAGES: &str =
+    "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?1";
+
+const SQL_COUNT_UNFILTERED_GROUPED_MESSAGES: &str = "SELECT COUNT(DISTINCT m.conversation_id)
      FROM messages_fts
-     WHERE messages_fts MATCH ?1
-     ORDER BY rank
-     LIMIT ?2
+     JOIN messages m ON m.seq = messages_fts.rowid
+     WHERE messages_fts MATCH ?1";
+
+fn build_search_sql(
+    has_role: bool,
+    has_code: bool,
+    has_conversation: bool,
+    sort: SearchSort,
+    group_by_conversation: bool,
+) -> String {
+    let mut filters = String::new();
+    if has_role {
+        filters.push_str("\n       AND m.role = ?4");
+    }
+    if has_code {
+        filters.push_str("\n       AND instr(m.content, '`') > 0");
+    }
+    if has_conversation {
+        if has_role {
+            filters.push_str("\n       AND m.conversation_id = ?5");
+        } else {
+            filters.push_str("\n       AND m.conversation_id = ?4");
+        }
+    }
+
+    let (inner_order, top_order, outer_order) = match sort {
+        SearchSort::Relevance => (
+            "messages_fts.rank ASC, m.created_at DESC, messages_fts.rowid DESC",
+            "fts_rank ASC, created_at DESC, fts_rowid DESC",
+            "t.fts_rank ASC, m.created_at DESC, t.fts_rowid DESC",
+        ),
+        SearchSort::Newest => (
+            "m.created_at DESC, messages_fts.rowid DESC",
+            "created_at DESC, fts_rowid DESC",
+            "m.created_at DESC, t.fts_rowid DESC",
+        ),
+    };
+    let has_code_select = if has_code {
+        "1"
+    } else {
+        "instr(m.content, '`') > 0"
+    };
+
+    if group_by_conversation {
+        format!(
+            "WITH ranked AS (
+     SELECT messages_fts.rowid AS fts_rowid,
+            messages_fts.rank AS fts_rank,
+            m.created_at AS created_at,
+            ROW_NUMBER() OVER (
+                PARTITION BY m.conversation_id
+                ORDER BY {inner_order}
+            ) AS conv_rn,
+            COUNT(*) OVER (
+                PARTITION BY m.conversation_id
+                ORDER BY {inner_order}
+                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+            ) AS conv_hits
+     FROM messages_fts
+     JOIN messages m ON m.seq = messages_fts.rowid
+     WHERE messages_fts MATCH ?1{filters}
+ ),
+ top_hits AS MATERIALIZED (
+     SELECT fts_rowid, fts_rank, created_at, conv_hits
+     FROM ranked
+     WHERE conv_rn = 1
+     ORDER BY {top_order}
+     LIMIT ?2 OFFSET ?3
  )
  SELECT m.id, m.conversation_id, c.title,
         m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
         m.role, m.created_at,
-        instr(m.content, '`') > 0
+        {has_code_select},
+        t.conv_hits
  FROM top_hits t
  JOIN messages m ON m.seq = t.fts_rowid
  JOIN conversations c ON c.id = m.conversation_id
- ORDER BY t.fts_rank ASC";
-
-const SQL_SEARCH_BY_ROLE: &str = "WITH top_hits AS MATERIALIZED (
-     SELECT messages_fts.rowid AS fts_rowid, messages_fts.rank AS fts_rank
+ ORDER BY {outer_order}"
+        )
+    } else {
+        format!(
+            "WITH top_hits AS MATERIALIZED (
+     SELECT messages_fts.rowid AS fts_rowid,
+            messages_fts.rank AS fts_rank,
+            m.created_at AS created_at
      FROM messages_fts
      JOIN messages m ON m.seq = messages_fts.rowid
-     WHERE messages_fts MATCH ?1
-       AND m.role = ?3
-     ORDER BY messages_fts.rank
-     LIMIT ?2
+     WHERE messages_fts MATCH ?1{filters}
+     ORDER BY {inner_order}
+     LIMIT ?2 OFFSET ?3
  )
  SELECT m.id, m.conversation_id, c.title,
         m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
         m.role, m.created_at,
-        instr(m.content, '`') > 0
- FROM top_hits t
- JOIN messages m ON m.seq = t.fts_rowid
- JOIN conversations c ON c.id = m.conversation_id
- ORDER BY t.fts_rank ASC";
-
-const SQL_SEARCH_HAS_CODE: &str = "WITH top_hits AS MATERIALIZED (
-     SELECT messages_fts.rowid AS fts_rowid, messages_fts.rank AS fts_rank
-     FROM messages_fts
-     JOIN messages m ON m.seq = messages_fts.rowid
-     WHERE messages_fts MATCH ?1
-       AND instr(m.content, '`') > 0
-     ORDER BY messages_fts.rank
-     LIMIT ?2
- )
- SELECT m.id, m.conversation_id, c.title,
-        m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
-        m.role, m.created_at,
+        {has_code_select},
         1
  FROM top_hits t
  JOIN messages m ON m.seq = t.fts_rowid
  JOIN conversations c ON c.id = m.conversation_id
- ORDER BY t.fts_rank ASC";
-
-const SQL_SEARCH_BY_ROLE_AND_CODE: &str = "WITH top_hits AS MATERIALIZED (
-     SELECT messages_fts.rowid AS fts_rowid, messages_fts.rank AS fts_rank
-     FROM messages_fts
-     JOIN messages m ON m.seq = messages_fts.rowid
-     WHERE messages_fts MATCH ?1
-       AND m.role = ?3
-       AND instr(m.content, '`') > 0
-     ORDER BY messages_fts.rank
-     LIMIT ?2
- )
- SELECT m.id, m.conversation_id, c.title,
-        m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
-        m.role, m.created_at,
-        1
- FROM top_hits t
- JOIN messages m ON m.seq = t.fts_rowid
- JOIN conversations c ON c.id = m.conversation_id
- ORDER BY t.fts_rank ASC";
+ ORDER BY {outer_order}"
+        )
+    }
+}
 
 /// Converts free-form user text into a safe FTS5 `MATCH` expression.
 ///
@@ -137,20 +191,27 @@ const SQL_SEARCH_BY_ROLE_AND_CODE: &str = "WITH top_hits AS MATERIALIZED (
 /// Returns `None` when nothing searchable remains.
 #[must_use]
 pub fn sanitize_fts_query(input: &str) -> Option<String> {
-    let terms = quoted_terms(input);
+    let (terms, _) = quoted_terms_checked(input);
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
-/// Returns the quoted phrases that [`sanitize_fts_query`] joins.
+#[cfg(test)]
 pub(crate) fn quoted_terms(input: &str) -> Vec<String> {
+    quoted_terms_checked(input).0
+}
+
+/// Returns the quoted phrases that [`sanitize_fts_query`] joins, plus whether
+/// at least one additional searchable term beyond [`MAX_TERMS`] was dropped.
+pub(crate) fn quoted_terms_checked(input: &str) -> (Vec<String>, bool) {
     let cleaned: String = input
         .chars()
         .map(|c| if c == '\0' || c.is_control() { ' ' } else { c })
         .collect();
     let mut terms: Vec<String> = Vec::new();
+    let mut truncated = false;
     let mut chars = cleaned.chars().peekable();
 
-    while terms.len() < MAX_TERMS {
+    loop {
         while chars.peek().is_some_and(|c| c.is_whitespace()) {
             chars.next();
         }
@@ -182,6 +243,10 @@ pub(crate) fn quoted_terms(input: &str) -> Vec<String> {
             (word.trim_end_matches('*').to_owned(), prefix)
         };
         if text.chars().any(char::is_alphanumeric) {
+            if terms.len() == MAX_TERMS {
+                truncated = true;
+                break;
+            }
             let escaped = text.replace('"', "\"\"");
             let mut term = format!("\"{escaped}\"");
             if prefix {
@@ -191,7 +256,7 @@ pub(crate) fn quoted_terms(input: &str) -> Vec<String> {
         }
     }
 
-    terms
+    (terms, truncated)
 }
 
 /// Result of one [`Store::reindex_unspaced_text_batch`] call.
@@ -205,8 +270,8 @@ pub struct ReindexBatch {
 
 impl Store {
     /// Searches message content without role or code filters, returning up to
-    /// `limit` hits ranked by BM25 (best first) with highlighted snippets, plus
-    /// the elapsed milliseconds.
+    /// `limit` hits ranked by BM25 (best first, breaking ties by newest message)
+    /// with highlighted snippets, plus the elapsed milliseconds.
     ///
     /// Equivalent to calling [`Self::search_messages_filtered`] with `role = None`
     /// and `has_code = false`.
@@ -216,7 +281,8 @@ impl Store {
 
     /// Searches message content with optional `role` and `has_code` constraints
     /// applied before `LIMIT`, returning up to `limit` hits ranked by BM25 (best
-    /// first) with highlighted snippets, plus the elapsed milliseconds.
+    /// first, breaking ties by newest message) with highlighted snippets, plus
+    /// the elapsed milliseconds.
     ///
     /// When `has_code` is `true`, only messages whose full content contains a
     /// backtick (`` ` ``, covering both inline and fenced code) are returned.
@@ -233,10 +299,43 @@ impl Store {
         role: Option<Role>,
         has_code: bool,
     ) -> StoreResult<(Vec<SearchHit>, u64)> {
+        let page = self.search_messages_page(
+            query,
+            limit,
+            SearchOptions {
+                role,
+                has_code,
+                ..SearchOptions::default()
+            },
+        )?;
+        Ok((page.hits, page.elapsed_ms))
+    }
+
+    /// Searches message content with full filtering, sorting, conversation
+    /// grouping, and offset paging metadata.
+    ///
+    /// Fetches `limit + 1` rows internally to report [`SearchPage::has_more`]
+    /// without running a separate `COUNT(*)` scan. Trailing terms past
+    /// [`MAX_TERMS`] or unspaced-script characters past [`MAX_UNSPACED_CHARS`]
+    /// set [`SearchPage::query_truncated`].
+    pub fn search_messages_page(
+        &self,
+        query: &str,
+        limit: usize,
+        options: SearchOptions,
+    ) -> StoreResult<SearchPage> {
         let started = Instant::now();
-        let terms = quoted_terms(truncate_unspaced_query(query));
+        let unspaced_cut = truncate_unspaced_query(query);
+        let unspaced_truncated = unspaced_cut.len() < query.len();
+        let (terms, terms_truncated) = quoted_terms_checked(unspaced_cut);
+        let query_truncated = unspaced_truncated || terms_truncated;
         if terms.is_empty() || limit == 0 {
-            return Ok((Vec::new(), elapsed_ms(started)));
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                has_more: false,
+                elapsed_ms: elapsed_ms(started),
+                query_truncated: false,
+            });
         }
         let expr = terms.join(" ");
         // Tokenize the query the way the index triggers tokenize content. Spaces
@@ -252,93 +351,114 @@ impl Store {
             separated => separated.into_owned(),
         };
         let match_finder = MatchFinder::new(&terms)?;
-        let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
-        let role_sql = role.as_ref().map(enum_to_string).transpose()?;
+        let role_sql = options.role.as_ref().map(enum_to_string).transpose()?;
+        let conv_sql = options.conversation_id.map(|id| id.to_string());
+        let include_titles = role_sql.is_none() && !options.has_code && conv_sql.is_none();
 
-        let hits = self.with_read_conn(|conn| {
-            let mut title_hits = Vec::new();
-            if role_sql.is_none() && !has_code {
-                let mut title_stmt = conn.prepare_cached(SQL_SEARCH_TITLES)?;
-                let mut title_rows = title_stmt.query(params![title_expr, limit_sql])?;
-                while let Some(row) = title_rows.next()? {
-                    let title = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
-                    let snippet = build_highlighted_snippet(title, &match_finder.find(title)?);
-                    title_hits.push(SearchHit {
-                        conversation_id: row
-                            .get::<_, String>(0)?
-                            .parse()
-                            .map_err(|e| StoreError::corrupt("search conversation id", e))?,
-                        conversation_title: title.to_owned(),
-                        message_id: None,
-                        snippet,
-                        role: Role::System,
-                        created_at: from_micros("search updated_at", row.get(2)?)?,
-                        has_code: false,
-                        source: SearchHitSource::Title,
-                    });
-                }
-            }
-
-            let mut stmt = match (role_sql.is_some(), has_code) {
-                (false, false) => conn.prepare_cached(SQL_SEARCH_UNFILTERED)?,
-                (true, false) => conn.prepare_cached(SQL_SEARCH_BY_ROLE)?,
-                (false, true) => conn.prepare_cached(SQL_SEARCH_HAS_CODE)?,
-                (true, true) => conn.prepare_cached(SQL_SEARCH_BY_ROLE_AND_CODE)?,
-            };
-            let mut rows = match role_sql.as_deref() {
-                Some(role_str) => stmt.query(params![expr, limit_sql, role_str])?,
-                None => stmt.query(params![expr, limit_sql])?,
-            };
-            let mut message_hits = Vec::new();
-            while let Some(row) = rows.next()? {
-                // Built per row, so only one message's text is held at a time.
-                let content = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
-                let reasoning = optional_text_ref(row.get_ref(4)?)?;
-                let tool_json = row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?;
-                let attachment_json = row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?;
-                let (source, snippet) = resolve_hit_source_and_snippet(
+        let (hits, has_more) = self.with_read_conn(|conn| {
+            if !include_titles {
+                return query_message_hits_page(
+                    conn,
+                    &expr,
                     &match_finder,
-                    content,
-                    reasoning,
-                    tool_json,
-                    attachment_json,
-                )?;
-                let hit_has_code: bool = row.get(9)?;
-                message_hits.push(SearchHit {
-                    conversation_id: row
-                        .get::<_, String>(1)?
-                        .parse()
-                        .map_err(|e| StoreError::corrupt("search conversation id", e))?,
-                    conversation_title: row.get(2)?,
-                    message_id: Some(
-                        row.get::<_, String>(0)?
-                            .parse()
-                            .map_err(|e| StoreError::corrupt("search message id", e))?,
-                    ),
-                    snippet,
-                    role: enum_from_string("search role", &row.get::<_, String>(7)?)?,
-                    created_at: from_micros("search created_at", row.get(8)?)?,
-                    has_code: hit_has_code,
-                    source,
-                });
+                    role_sql.as_deref(),
+                    conv_sql.as_deref(),
+                    options,
+                    limit,
+                );
             }
 
-            if title_hits.is_empty() {
-                return Ok(message_hits);
+            let title_probe = query_title_rows(
+                conn,
+                &title_expr,
+                options.sort,
+                MAX_TITLE_HITS.saturating_add(1),
+                0,
+            )?;
+            let has_overflow_titles = title_probe.len() > MAX_TITLE_HITS;
+            let prefix_len = title_probe.len().min(MAX_TITLE_HITS);
+            let prefix_start = options.offset.min(prefix_len);
+            let prefix_take = (prefix_len - prefix_start).min(limit);
+            let mut hits = build_title_hits(
+                &title_probe[prefix_start..prefix_start + prefix_take],
+                &match_finder,
+            )?;
+            let remaining = limit - prefix_take;
+            let msg_offset = options.offset.saturating_sub(prefix_len);
+
+            if remaining == 0 {
+                let has_more = prefix_start + prefix_take < prefix_len
+                    || has_overflow_titles
+                    || !query_message_hits_page(
+                        conn,
+                        &expr,
+                        &match_finder,
+                        None,
+                        None,
+                        SearchOptions {
+                            offset: 0,
+                            ..options
+                        },
+                        1,
+                    )?
+                    .0
+                    .is_empty();
+                return Ok((hits, has_more));
             }
-            if title_hits.len().saturating_add(message_hits.len()) > limit {
-                let title_cap = MAX_TITLE_HITS
-                    .max(limit.saturating_sub(message_hits.len()))
-                    .min(limit)
-                    .min(title_hits.len());
-                title_hits.truncate(title_cap);
-                message_hits.truncate(limit.saturating_sub(title_hits.len()));
+
+            let (msg_hits, msg_has_more) = query_message_hits_page(
+                conn,
+                &expr,
+                &match_finder,
+                None,
+                None,
+                SearchOptions {
+                    offset: msg_offset,
+                    ..options
+                },
+                remaining,
+            )?;
+            let msg_returned = msg_hits.len();
+            hits.extend(msg_hits);
+            if msg_has_more || !has_overflow_titles {
+                return Ok((hits, msg_has_more));
             }
-            title_hits.extend(message_hits);
-            Ok(title_hits)
+
+            // Overflow titles (beyond MAX_TITLE_HITS) trail after message hits so paging stays
+            // duplicate- and skip-free while still prioritizing up to MAX_TITLE_HITS titles first.
+            let overflow_offset = if msg_offset == 0 || msg_returned > 0 {
+                MAX_TITLE_HITS
+            } else {
+                let total_msgs =
+                    count_unfiltered_messages(conn, &expr, options.group_by_conversation)?;
+                MAX_TITLE_HITS.saturating_add(msg_offset.saturating_sub(total_msgs))
+            };
+            let slots_left = limit - hits.len();
+            if slots_left == 0 {
+                let extra = query_title_rows(conn, &title_expr, options.sort, 1, overflow_offset)?;
+                return Ok((hits, !extra.is_empty()));
+            }
+            let overflow_rows = query_title_rows(
+                conn,
+                &title_expr,
+                options.sort,
+                slots_left.saturating_add(1),
+                overflow_offset,
+            )?;
+            let has_more = overflow_rows.len() > slots_left;
+            hits.extend(build_title_hits(
+                &overflow_rows[..overflow_rows.len().min(slots_left)],
+                &match_finder,
+            )?);
+            Ok((hits, has_more))
         })?;
 
-        Ok((hits, elapsed_ms(started)))
+        Ok(SearchPage {
+            hits,
+            has_more,
+            elapsed_ms: elapsed_ms(started),
+            query_truncated,
+        })
     }
 
     /// Returns `None` if [`Self::search_messages`] covers every message, or roughly how
@@ -447,6 +567,457 @@ fn optional_text_ref<'a>(value: ValueRef<'a>) -> rusqlite::Result<&'a str> {
         ValueRef::Null => Ok(""),
         _ => Ok(value.as_str()?),
     }
+}
+
+struct TitleRow {
+    conv_id: String,
+    title: String,
+    updated_at: i64,
+}
+
+fn query_title_rows(
+    conn: &rusqlite::Connection,
+    title_expr: &str,
+    sort: SearchSort,
+    limit: usize,
+    offset: usize,
+) -> StoreResult<Vec<TitleRow>> {
+    let sql = match sort {
+        SearchSort::Relevance => SQL_SEARCH_TITLES_RELEVANCE,
+        SearchSort::Newest => SQL_SEARCH_TITLES_NEWEST,
+    };
+    let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
+    let offset_sql = i64::try_from(offset).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query(params![title_expr, limit_sql, offset_sql])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(TitleRow {
+            conv_id: row.get(0)?,
+            title: row.get(1)?,
+            updated_at: row.get(2)?,
+        });
+    }
+    Ok(out)
+}
+
+fn build_title_hits(rows: &[TitleRow], match_finder: &MatchFinder) -> StoreResult<Vec<SearchHit>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let snippet = build_highlighted_snippet(&row.title, &match_finder.find(&row.title)?);
+        out.push(SearchHit {
+            conversation_id: row
+                .conv_id
+                .parse()
+                .map_err(|e| StoreError::corrupt("search conversation id", e))?,
+            conversation_title: row.title.clone(),
+            message_id: None,
+            snippet,
+            role: Role::System,
+            created_at: from_micros("search updated_at", row.updated_at)?,
+            has_code: false,
+            source: SearchHitSource::Title,
+            more_in_conversation: 0,
+        });
+    }
+    Ok(out)
+}
+
+fn count_unfiltered_messages(
+    conn: &rusqlite::Connection,
+    expr: &str,
+    group_by_conversation: bool,
+) -> StoreResult<usize> {
+    let sql = if group_by_conversation {
+        SQL_COUNT_UNFILTERED_GROUPED_MESSAGES
+    } else {
+        SQL_COUNT_UNFILTERED_MESSAGES
+    };
+    let count: i64 = conn.query_row(sql, params![expr], |row| row.get(0))?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+fn query_message_hits_page(
+    conn: &rusqlite::Connection,
+    expr: &str,
+    match_finder: &MatchFinder,
+    role_sql: Option<&str>,
+    conv_sql: Option<&str>,
+    options: SearchOptions,
+    limit: usize,
+) -> StoreResult<(Vec<SearchHit>, bool)> {
+    if limit == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let unfiltered_relevance = role_sql.is_none()
+        && !options.has_code
+        && conv_sql.is_none()
+        && !options.group_by_conversation
+        && options.sort == SearchSort::Relevance;
+    if unfiltered_relevance {
+        return query_unfiltered_relevance_page(conn, expr, match_finder, limit, options.offset);
+    }
+
+    let limit_sql = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let offset_sql = i64::try_from(options.offset).unwrap_or(i64::MAX);
+    let sql = build_search_sql(
+        role_sql.is_some(),
+        options.has_code,
+        conv_sql.is_some(),
+        options.sort,
+        options.group_by_conversation,
+    );
+    let mut sql_params: Vec<SqlValue> = vec![
+        SqlValue::Text(expr.to_owned()),
+        SqlValue::Integer(limit_sql),
+        SqlValue::Integer(offset_sql),
+    ];
+    if let Some(role_str) = role_sql {
+        sql_params.push(SqlValue::Text(role_str.to_owned()));
+    }
+    if let Some(conv_str) = conv_sql {
+        sql_params.push(SqlValue::Text(conv_str.to_owned()));
+    }
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(sql_params))?;
+    collect_message_hit_rows(
+        &mut rows,
+        match_finder,
+        limit,
+        options.group_by_conversation,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct RankEntry {
+    rank: f64,
+    rowid: i64,
+}
+
+impl PartialEq for RankEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank.to_bits() == other.rank.to_bits() && self.rowid == other.rowid
+    }
+}
+
+impl Eq for RankEntry {}
+
+impl PartialOrd for RankEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Max-heap by rank (worst/largest rank sits at `peek()`), then rowid.
+        self.rank
+            .total_cmp(&other.rank)
+            .then_with(|| self.rowid.cmp(&other.rowid))
+    }
+}
+
+fn pop_cutoff_run(
+    better: &mut std::collections::BinaryHeap<RankEntry>,
+    cutoff_rowids: &mut Vec<i64>,
+) -> f64 {
+    cutoff_rowids.clear();
+    let Some(worst) = better.pop() else {
+        return f64::INFINITY;
+    };
+    let cutoff = worst.rank;
+    cutoff_rowids.push(worst.rowid);
+    while let Some(peek) = better.peek() {
+        if peek.rank.total_cmp(&cutoff) == std::cmp::Ordering::Equal {
+            cutoff_rowids.push(peek.rowid);
+            better.pop();
+        } else {
+            break;
+        }
+    }
+    cutoff
+}
+
+fn build_in_placeholders(count: usize) -> String {
+    let mut s = String::with_capacity(count.saturating_mul(2).saturating_sub(1));
+    for i in 0..count {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
+fn fetch_created_at_batch(
+    conn: &rusqlite::Connection,
+    rowids: &mut [i64],
+) -> StoreResult<Vec<(i64, i64)>> {
+    // Sorting lets each IN-list chunk walk the `messages` B-tree in ascending rowid order.
+    rowids.sort_unstable();
+    let mut out = Vec::with_capacity(rowids.len());
+    for chunk in rowids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = build_in_placeholders(chunk.len());
+        let sql = format!("SELECT seq, created_at FROM messages WHERE seq IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+        while let Some(row) = rows.next()? {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+    }
+    out.sort_unstable_by_key(|&(seq, _)| seq);
+    Ok(out)
+}
+
+fn lookup_created_at(timestamps: &[(i64, i64)], rowid: i64) -> i64 {
+    timestamps
+        .binary_search_by_key(&rowid, |&(seq, _)| seq)
+        .ok()
+        .map_or(i64::MIN, |idx| timestamps[idx].1)
+}
+
+fn fetch_messages_by_rowids(
+    conn: &rusqlite::Connection,
+    page_rowids: &[i64],
+    match_finder: &MatchFinder,
+) -> StoreResult<Vec<SearchHit>> {
+    if page_rowids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut slots: Vec<Option<SearchHit>> = (0..page_rowids.len()).map(|_| None).collect();
+    let pos_map = (page_rowids.len() > 128).then(|| {
+        page_rowids
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| (r, i))
+            .collect::<std::collections::HashMap<_, _>>()
+    });
+    // Query in ascending rowid order while keeping `slots` aligned to `page_rowids`.
+    let mut sorted_rowids = page_rowids.to_vec();
+    sorted_rowids.sort_unstable();
+    for chunk in sorted_rowids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = build_in_placeholders(chunk.len());
+        let sql = format!(
+            "SELECT m.id, m.conversation_id, c.title,
+                    m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
+                    m.role, m.created_at,
+                    instr(m.content, '`') > 0,
+                    1,
+                    m.seq
+             FROM messages m
+             JOIN conversations c ON c.id = m.conversation_id
+             WHERE m.seq IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(11)?;
+            let hit = read_message_hit_row(row, match_finder, false)?;
+            let slot_idx = if let Some(map) = &pos_map {
+                map.get(&seq).copied()
+            } else {
+                page_rowids.iter().position(|&r| r == seq)
+            };
+            if let Some(idx) = slot_idx {
+                slots[idx] = Some(hit);
+            }
+        }
+    }
+    Ok(slots.into_iter().flatten().collect())
+}
+
+/// Fast path for unfiltered `SearchSort::Relevance` (`!group_by_conversation`).
+///
+/// Executes a single FTS5 scan (`SELECT rowid, rank FROM messages_fts WHERE
+/// messages_fts MATCH ?1`) with no SQLite sorter and no second `MATCH` pass.
+/// Rows strictly worse than the `offset + limit` rank cutoff are discarded in
+/// Rust without touching `messages`. Only tied rows overlapping the requested
+/// page fetch `created_at` (batched in ascending `seq` order), and only the
+/// final page rows join `messages` and `conversations` in a single batched query.
+fn query_unfiltered_relevance_page(
+    conn: &rusqlite::Connection,
+    expr: &str,
+    match_finder: &MatchFinder,
+    limit: usize,
+    offset: usize,
+) -> StoreResult<(Vec<SearchHit>, bool)> {
+    let needed = offset.saturating_add(limit);
+    let mut better: std::collections::BinaryHeap<RankEntry> =
+        std::collections::BinaryHeap::with_capacity(needed.min(1024));
+    let mut cutoff_rowids: Vec<i64> = Vec::new();
+    let mut cutoff = f64::INFINITY;
+    let mut cutoff_set = false;
+    let mut has_more = false;
+
+    {
+        let mut stmt = conn.prepare_cached(SQL_SEARCH_UNFILTERED_FTS_STREAM)?;
+        let mut rows = stmt.query(params![expr])?;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            let raw_rank: f64 = row.get(1)?;
+            let rank = if raw_rank == 0.0 { 0.0 } else { raw_rank };
+
+            if cutoff_set {
+                match rank.total_cmp(&cutoff) {
+                    std::cmp::Ordering::Greater => has_more = true,
+                    std::cmp::Ordering::Equal => cutoff_rowids.push(rowid),
+                    std::cmp::Ordering::Less => {
+                        if better.len() + 1 < needed {
+                            better.push(RankEntry { rank, rowid });
+                        } else {
+                            has_more = true;
+                            better.push(RankEntry { rank, rowid });
+                            cutoff = pop_cutoff_run(&mut better, &mut cutoff_rowids);
+                        }
+                    }
+                }
+            } else {
+                better.push(RankEntry { rank, rowid });
+                if better.len() == needed {
+                    cutoff_set = true;
+                    cutoff = pop_cutoff_run(&mut better, &mut cutoff_rowids);
+                }
+            }
+        }
+    }
+
+    let total_kept = better.len().saturating_add(cutoff_rowids.len());
+    let has_more = has_more || total_kept > needed;
+    if total_kept == 0 || offset >= total_kept {
+        return Ok((Vec::new(), false));
+    }
+
+    let mut sorted = better.into_vec();
+    sorted.sort_unstable();
+
+    let mut tied_rowids: Vec<i64> = Vec::new();
+    let mut run_start = 0usize;
+    while run_start < sorted.len() {
+        let rank = sorted[run_start].rank;
+        let mut run_end = run_start + 1;
+        while run_end < sorted.len()
+            && sorted[run_end].rank.total_cmp(&rank) == std::cmp::Ordering::Equal
+        {
+            run_end += 1;
+        }
+        if run_end - run_start > 1 && run_end > offset {
+            tied_rowids.extend(sorted[run_start..run_end].iter().map(|e| e.rowid));
+        }
+        run_start = run_end;
+    }
+    if cutoff_rowids.len() > 1 {
+        tied_rowids.extend_from_slice(&cutoff_rowids);
+    }
+
+    if !tied_rowids.is_empty() {
+        let timestamps = fetch_created_at_batch(conn, &mut tied_rowids)?;
+        let mut run_start = 0usize;
+        while run_start < sorted.len() {
+            let rank = sorted[run_start].rank;
+            let mut run_end = run_start + 1;
+            while run_end < sorted.len()
+                && sorted[run_end].rank.total_cmp(&rank) == std::cmp::Ordering::Equal
+            {
+                run_end += 1;
+            }
+            if run_end - run_start > 1 && run_end > offset {
+                sorted[run_start..run_end].sort_unstable_by(|a, b| {
+                    lookup_created_at(&timestamps, b.rowid)
+                        .cmp(&lookup_created_at(&timestamps, a.rowid))
+                        .then_with(|| b.rowid.cmp(&a.rowid))
+                });
+            }
+            run_start = run_end;
+        }
+        if cutoff_rowids.len() > 1 {
+            cutoff_rowids.sort_unstable_by(|&a, &b| {
+                lookup_created_at(&timestamps, b)
+                    .cmp(&lookup_created_at(&timestamps, a))
+                    .then_with(|| b.cmp(&a))
+            });
+        }
+    }
+
+    let page_end = needed.min(total_kept);
+    let mut page_rowids = Vec::with_capacity(page_end.saturating_sub(offset));
+    if offset < sorted.len() {
+        let sorted_end = page_end.min(sorted.len());
+        page_rowids.extend(sorted[offset..sorted_end].iter().map(|e| e.rowid));
+    }
+    if page_end > sorted.len() {
+        let cutoff_start = offset.saturating_sub(sorted.len());
+        let cutoff_end = page_end - sorted.len();
+        page_rowids.extend_from_slice(&cutoff_rowids[cutoff_start..cutoff_end]);
+    }
+
+    let hits = fetch_messages_by_rowids(conn, &page_rowids, match_finder)?;
+    Ok((hits, has_more))
+}
+
+fn collect_message_hit_rows(
+    rows: &mut rusqlite::Rows<'_>,
+    match_finder: &MatchFinder,
+    limit: usize,
+    group_by_conversation: bool,
+) -> StoreResult<(Vec<SearchHit>, bool)> {
+    let mut hits = Vec::new();
+    let mut has_more = false;
+    while let Some(row) = rows.next()? {
+        if hits.len() == limit {
+            has_more = true;
+            break;
+        }
+        hits.push(read_message_hit_row(
+            row,
+            match_finder,
+            group_by_conversation,
+        )?);
+    }
+    Ok((hits, has_more))
+}
+
+fn read_message_hit_row(
+    row: &rusqlite::Row<'_>,
+    match_finder: &MatchFinder,
+    group_by_conversation: bool,
+) -> StoreResult<SearchHit> {
+    // Built per row, so only one message's text is held at a time.
+    let content = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
+    let reasoning = optional_text_ref(row.get_ref(4)?)?;
+    let tool_json = row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?;
+    let attachment_json = row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?;
+    let (source, snippet) = resolve_hit_source_and_snippet(
+        match_finder,
+        content,
+        reasoning,
+        tool_json,
+        attachment_json,
+    )?;
+    let hit_has_code: bool = row.get(9)?;
+    let more_in_conversation = if group_by_conversation {
+        let conv_hits: i64 = row.get(10)?;
+        usize::try_from(conv_hits.saturating_sub(1)).unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(SearchHit {
+        conversation_id: row
+            .get::<_, String>(1)?
+            .parse()
+            .map_err(|e| StoreError::corrupt("search conversation id", e))?,
+        conversation_title: row.get(2)?,
+        message_id: Some(
+            row.get::<_, String>(0)?
+                .parse()
+                .map_err(|e| StoreError::corrupt("search message id", e))?,
+        ),
+        snippet,
+        role: enum_from_string("search role", &row.get::<_, String>(7)?)?,
+        created_at: from_micros("search created_at", row.get(8)?)?,
+        has_code: hit_has_code,
+        source,
+        more_in_conversation,
+    })
 }
 
 fn resolve_hit_source_and_snippet(

@@ -419,7 +419,9 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
-                    let cmd = this.state.begin_global_search(query, 50);
+                    let cmd = this
+                        .state
+                        .begin_global_search(query, crate::state::GLOBAL_SEARCH_PAGE_SIZE);
                     this.emit_command(cmd);
                     cx.notify();
                 }
@@ -427,11 +429,13 @@ impl ShaleRootView {
                     if !this.state.global_search_open {
                         return;
                     }
-                    if !this.state.filtered_search_hits().is_empty() {
+                    if !this.state.displayed_search_hits().is_empty() {
                         this.open_selected_global_search_hit(window, cx);
                     } else {
                         let query = state.read(cx).value().to_string();
-                        let cmd = this.state.begin_global_search(query, 50);
+                        let cmd = this
+                            .state
+                            .begin_global_search(query, crate::state::GLOBAL_SEARCH_PAGE_SIZE);
                         this.emit_command(cmd);
                         cx.notify();
                     }

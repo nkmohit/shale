@@ -11,11 +11,13 @@ use gpui_kit::{
     App, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
-use shale_core::{AppCommand, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit, SearchHitSource};
+use shale_core::{
+    AppCommand, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit, SearchHitSource, SearchSort,
+};
 
-use crate::state::{AppMode, relative_time_short, search_hit_has_code};
+use crate::state::{AppMode, GLOBAL_SEARCH_PAGE_SIZE, relative_time_short, search_hit_has_code};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, count_label, kbd_chip, popover_shadow,
+    ShaleFocusRingExt as _, ShalePalette, count_label, format_number, kbd_chip, popover_shadow,
     tabular_mono_features,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -24,7 +26,7 @@ use crate::views::{ShaleRootView, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn move_global_search_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.state.filtered_search_hits().len();
+        let len = self.state.displayed_search_hits().len();
         if len == 0 {
             self.state.global_search_selected = 0;
             return;
@@ -43,7 +45,7 @@ impl ShaleRootView {
         if !self.state.global_search_open {
             return;
         }
-        let hits = self.state.filtered_search_hits();
+        let hits = self.state.displayed_search_hits();
         if hits.is_empty() {
             return;
         }
@@ -118,8 +120,45 @@ impl ShaleRootView {
     pub(crate) fn requery_global_search(&mut self) {
         if !self.state.search_query.trim().is_empty() {
             let query = self.state.search_query.clone();
-            let cmd = self.state.begin_global_search(query, 50);
+            let cmd = self
+                .state
+                .begin_global_search(query, GLOBAL_SEARCH_PAGE_SIZE);
             self.emit_command(cmd);
+        }
+    }
+
+    pub(crate) fn load_more_global_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.load_more_global_search(GLOBAL_SEARCH_PAGE_SIZE) {
+            self.emit_command(cmd);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_search_group_expansion(
+        &mut self,
+        conversation_id: shale_core::ConversationId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self
+            .state
+            .toggle_search_group(conversation_id, GLOBAL_SEARCH_PAGE_SIZE)
+        {
+            self.emit_command(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_more_search_group_hits(
+        &mut self,
+        conversation_id: shale_core::ConversationId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self
+            .state
+            .load_more_search_group(conversation_id, GLOBAL_SEARCH_PAGE_SIZE)
+        {
+            self.emit_command(cmd);
+            cx.notify();
         }
     }
 
@@ -132,70 +171,63 @@ impl ShaleRootView {
         let mono = cx.theme().mono_font_family.clone();
         let role_filter = self.state.global_search_role_filter;
         let has_code_only = self.state.global_search_has_code_only;
+        let sort_mode = self.state.global_search_sort;
+        let grouped = self.state.global_search_group_by_conversation;
+        let has_more = self.state.search_has_more;
+        let loading_more = self.state.search_loading_more;
+        let query_truncated = self.state.search_query_truncated;
         let elapsed_ms = self.state.search_elapsed_ms;
         let search_query = self.state.search_query.clone();
-        let hits = self.state.filtered_search_hits();
-        let selected_hit = if hits.is_empty() {
+        let lead_hits = self.state.filtered_search_hits();
+        let total_displayed = self.state.displayed_search_hits().len();
+        let selected_hit = if total_displayed == 0 {
             0
         } else {
-            self.state.global_search_selected.min(hits.len() - 1)
+            self.state.global_search_selected.min(total_displayed - 1)
         };
 
         let all_focus = keyed_focus_handle("focus-search-filter-all", window, cx);
         let user_focus = keyed_focus_handle("focus-search-filter-user", window, cx);
         let assistant_focus = keyed_focus_handle("focus-search-filter-assistant", window, cx);
         let code_focus = keyed_focus_handle("focus-search-filter-has-code", window, cx);
+        let relevance_focus = keyed_focus_handle("focus-search-sort-relevance", window, cx);
+        let newest_focus = keyed_focus_handle("focus-search-sort-newest", window, cx);
+        let group_focus = keyed_focus_handle("focus-search-group-by-chat", window, cx);
+        let load_more_focus = keyed_focus_handle("focus-search-load-more", window, cx);
         // A pointer press toggles a filter without taking focus from the search input, so typing
         // and Enter (open the selected hit) keep working. Tab still reaches every pill.
         let keep_input_focus = |_: &MouseDownEvent, window: &mut Window, _: &mut App| {
             window.prevent_default();
         };
 
+        let pill_style = |el, active: bool| style_search_pill(el, active, p);
+
         let all_active = role_filter.is_none() && !has_code_only;
-        let all_pill = div()
-            .id("search-filter-all")
-            .a11y_toggle_button(all_active)
-            .test_support()
-            .track_focus(&all_focus)
-            .tab_index(0)
-            .tab_stop(true)
-            .on_mouse_down(MouseButton::Left, keep_input_focus)
-            .shale_focus_ring(p)
-            .aria_label("Filter all")
-            .cursor_pointer()
-            .h(px(24.))
-            .px(px(9.))
-            .rounded_full()
-            .border_1()
-            .whitespace_nowrap()
-            .flex_shrink_0()
-            .when(all_active, |this| {
-                this.bg(p.primary.opacity(0.14))
-                    .border_color(p.primary.opacity(0.45))
-                    .text_color(p.primary_on_tint)
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(!all_active, |this| {
-                this.bg(p.elevated)
-                    .border_color(p.border_subtle)
-                    .text_color(p.muted_foreground)
-                    .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
-            })
-            .flex()
-            .items_center()
-            .text_size(px(11.5))
-            .on_click(cx.listener(|this, _, _, cx| {
-                let changed = this.state.global_search_role_filter.is_some()
-                    || this.state.global_search_has_code_only;
-                this.state.global_search_role_filter = None;
-                this.state.global_search_has_code_only = false;
-                this.state.global_search_selected = 0;
-                if changed {
-                    this.requery_global_search();
-                }
-                cx.notify();
-            }))
-            .child("All");
+        let all_pill = pill_style(
+            div()
+                .id("search-filter-all")
+                .a11y_toggle_button(all_active)
+                .test_support()
+                .track_focus(&all_focus)
+                .tab_index(0)
+                .tab_stop(true)
+                .on_mouse_down(MouseButton::Left, keep_input_focus)
+                .shale_focus_ring(p)
+                .aria_label("Filter all")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let changed = this.state.global_search_role_filter.is_some()
+                        || this.state.global_search_has_code_only;
+                    this.state.global_search_role_filter = None;
+                    this.state.global_search_has_code_only = false;
+                    this.state.global_search_selected = 0;
+                    if changed {
+                        this.requery_global_search();
+                    }
+                    cx.notify();
+                })),
+            all_active,
+        )
+        .child("All");
 
         let role_pill = |id: &'static str,
                          label: &'static str,
@@ -203,100 +235,308 @@ impl ShaleRootView {
                          focus: &FocusHandle,
                          cx: &mut Context<Self>| {
             let active = role_filter == Some(target);
+            pill_style(
+                div()
+                    .id(id)
+                    .a11y_toggle_button(active)
+                    .test_support()
+                    .track_focus(focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .on_mouse_down(MouseButton::Left, keep_input_focus)
+                    .shale_focus_ring(p)
+                    .aria_label(format!("Filter {label}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.global_search_role_filter =
+                            if this.state.global_search_role_filter == Some(target) {
+                                None
+                            } else {
+                                Some(target)
+                            };
+                        this.state.global_search_selected = 0;
+                        this.requery_global_search();
+                        cx.notify();
+                    })),
+                active,
+            )
+            .child(label)
+        };
+
+        let code_pill = pill_style(
             div()
-                .id(id)
-                .a11y_toggle_button(active)
+                .id("search-filter-has-code")
+                .a11y_toggle_button(has_code_only)
                 .test_support()
-                .track_focus(focus)
+                .track_focus(&code_focus)
                 .tab_index(0)
                 .tab_stop(true)
                 .on_mouse_down(MouseButton::Left, keep_input_focus)
                 .shale_focus_ring(p)
-                .aria_label(format!("Filter {label}"))
-                .cursor_pointer()
-                .h(px(24.))
-                .px(px(9.))
-                .rounded_full()
-                .border_1()
-                .whitespace_nowrap()
-                .flex_shrink_0()
-                .when(active, |this| {
-                    this.bg(p.primary.opacity(0.14))
-                        .border_color(p.primary.opacity(0.45))
-                        .text_color(p.primary_on_tint)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!active, |this| {
-                    this.bg(p.elevated)
-                        .border_color(p.border_subtle)
-                        .text_color(p.muted_foreground)
-                        .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
-                })
-                .flex()
-                .items_center()
-                .text_size(px(11.5))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.global_search_role_filter =
-                        if this.state.global_search_role_filter == Some(target) {
-                            None
-                        } else {
-                            Some(target)
-                        };
+                .aria_label("Filter has code")
+                .gap(px(5.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.global_search_has_code_only =
+                        !this.state.global_search_has_code_only;
                     this.state.global_search_selected = 0;
                     this.requery_global_search();
                     cx.notify();
-                }))
-                .child(label)
+                })),
+            has_code_only,
+        )
+        .child(
+            Icon::new(IconName::SquareTerminal)
+                .xsmall()
+                .text_color(if has_code_only {
+                    p.primary
+                } else {
+                    p.muted_foreground
+                }),
+        )
+        .child("Has Code");
+
+        let sort_pill = |id: &'static str,
+                         label: &'static str,
+                         target: SearchSort,
+                         focus: &FocusHandle,
+                         cx: &mut Context<Self>| {
+            let active = sort_mode == target;
+            pill_style(
+                div()
+                    .id(id)
+                    .a11y_toggle_button(active)
+                    .test_support()
+                    .track_focus(focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .on_mouse_down(MouseButton::Left, keep_input_focus)
+                    .shale_focus_ring(p)
+                    .aria_label(format!("Sort by {label}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.global_search_sort != target {
+                            this.state.global_search_sort = target;
+                            this.state.global_search_selected = 0;
+                            this.requery_global_search();
+                            cx.notify();
+                        }
+                    })),
+                active,
+            )
+            .child(label)
         };
 
-        let code_pill = h_flex()
-            .id("search-filter-has-code")
-            .a11y_toggle_button(has_code_only)
-            .test_support()
-            .track_focus(&code_focus)
-            .tab_index(0)
-            .tab_stop(true)
-            .on_mouse_down(MouseButton::Left, keep_input_focus)
-            .shale_focus_ring(p)
-            .aria_label("Filter has code")
-            .cursor_pointer()
-            .h(px(24.))
-            .px(px(9.))
-            .gap(px(5.))
-            .rounded_full()
-            .border_1()
-            .whitespace_nowrap()
-            .flex_shrink_0()
-            .when(has_code_only, |this| {
-                this.bg(p.primary.opacity(0.14))
-                    .border_color(p.primary.opacity(0.45))
-                    .text_color(p.primary_on_tint)
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(!has_code_only, |this| {
-                this.bg(p.elevated)
-                    .border_color(p.border_subtle)
-                    .text_color(p.muted_foreground)
-                    .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
-            })
-            .items_center()
-            .text_size(px(11.5))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.global_search_has_code_only = !this.state.global_search_has_code_only;
-                this.state.global_search_selected = 0;
-                this.requery_global_search();
-                cx.notify();
-            }))
-            .child(
-                Icon::new(IconName::SquareTerminal)
-                    .xsmall()
-                    .text_color(if has_code_only {
-                        p.primary
-                    } else {
-                        p.muted_foreground
-                    }),
-            )
-            .child("Has Code");
+        let group_pill = pill_style(
+            div()
+                .id("search-group-by-chat")
+                .a11y_toggle_button(grouped)
+                .test_support()
+                .track_focus(&group_focus)
+                .tab_index(0)
+                .tab_stop(true)
+                .on_mouse_down(MouseButton::Left, keep_input_focus)
+                .shale_focus_ring(p)
+                .aria_label("Group by chat")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.global_search_group_by_conversation =
+                        !this.state.global_search_group_by_conversation;
+                    this.state.global_search_selected = 0;
+                    this.state.expanded_search_groups.clear();
+                    this.requery_global_search();
+                    cx.notify();
+                })),
+            grouped,
+        )
+        .child("Group by chat");
+
+        let toolbar_divider = || {
+            div()
+                .w(px(1.))
+                .h(px(14.))
+                .mx(px(2.))
+                .bg(p.border_subtle)
+                .flex_shrink_0()
+        };
+
+        let render_hit_row = |flat_idx: usize,
+                              hit: &SearchHit,
+                              is_child: bool,
+                              expander: Option<gpui_kit::AnyElement>,
+                              cx: &mut Context<Self>| {
+            let is_selected = flat_idx == selected_hit;
+            let conv_id = hit.conversation_id;
+            let msg_id = hit.message_id;
+            let rel = relative_time_short(hit.created_at);
+            let has_code = search_hit_has_code(hit, self.state.active_tree.as_ref());
+            let is_title = hit.source == SearchHitSource::Title;
+            let source_label = hit.source.badge_label();
+            let role_label = match hit.role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+                Role::System => "System",
+                Role::Tool => "Tool",
+            };
+            let segments = parse_highlighted_snippet(&hit.snippet, &search_query);
+            let text_len: usize = segments.iter().map(|(t, _)| t.len()).sum();
+            let mut hit_description = if is_title {
+                let mut s = String::with_capacity(7 + text_len);
+                s.push_str("Title: ");
+                s
+            } else if let Some(src) = source_label {
+                let mut s = String::with_capacity(role_label.len() + 2 + src.len() + 2 + text_len);
+                s.push_str(role_label);
+                s.push_str(", ");
+                s.push_str(src);
+                s.push_str(": ");
+                s
+            } else {
+                let mut s = String::with_capacity(role_label.len() + 2 + text_len);
+                s.push_str(role_label);
+                s.push_str(": ");
+                s
+            };
+            for (text, _) in &segments {
+                hit_description.push_str(text);
+            }
+            let (src_bg, src_fg, src_border) = if is_title {
+                (
+                    p.primary.opacity(0.12),
+                    p.primary_on_tint,
+                    p.primary.opacity(0.32),
+                )
+            } else {
+                (p.elevated, p.foreground, p.border)
+            };
+            let title: SharedString = hit.conversation_title.as_str().into();
+            v_flex()
+                .id(SharedString::from(format!("search-hit-{flat_idx}")))
+                .role(AccessRole::ListBoxOption)
+                .aria_description(hit_description)
+                .aria_selected(is_selected)
+                .when(is_selected, |this| this.aria_active_descendant())
+                .test_support()
+                .aria_label(title.clone())
+                .relative()
+                .cursor_pointer()
+                .when(is_child, |this| {
+                    this.ml(px(18.))
+                        .border_l_2()
+                        .border_color(p.primary.opacity(0.32))
+                })
+                .pl(px(12.))
+                .pr(px(10.))
+                .py(if is_child { px(8.) } else { px(10.) })
+                .gap(px(5.))
+                .rounded(px(8.))
+                .bg(if is_selected { p.elevated } else { p.surface })
+                .border_1()
+                .border_color(if is_selected {
+                    p.primary.opacity(0.45)
+                } else {
+                    p.border_subtle
+                })
+                .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.jump_to_search_target(conv_id, msg_id, window, cx);
+                }))
+                .when(is_selected, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(px(3.))
+                            .top(px(8.))
+                            .bottom(px(8.))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(p.primary),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .min_w_0()
+                                .when(!is_child, |this| {
+                                    this.child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                })
+                                .when(!is_title, |this| {
+                                    this.child(
+                                        Tag::custom(p.elevated, p.muted_foreground, p.border)
+                                            .outline()
+                                            .small()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .whitespace_nowrap()
+                                                    .child(role_label),
+                                            ),
+                                    )
+                                })
+                                .when_some(source_label, |this, src| {
+                                    this.child(
+                                        div()
+                                            .id(("search-hit-source", flat_idx))
+                                            .test_support()
+                                            .child(
+                                                Tag::custom(src_bg, src_fg, src_border)
+                                                    .outline()
+                                                    .small()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .whitespace_nowrap()
+                                                            .child(src),
+                                                    ),
+                                            ),
+                                    )
+                                })
+                                .when(!is_title && has_code, |this| {
+                                    this.child(
+                                        Tag::custom(
+                                            p.primary.opacity(0.12),
+                                            p.primary,
+                                            p.primary.opacity(0.32),
+                                        )
+                                        .outline()
+                                        .small()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .whitespace_nowrap()
+                                                .child("Code"),
+                                        ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
+                                .text_color(p.tertiary)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(rel),
+                        ),
+                )
+                .child(render_highlighted_snippet(segments, p))
+                .children(expander)
+        };
 
         let mut results = v_flex()
             .id("global-search-results")
@@ -306,9 +546,9 @@ impl ShaleRootView {
             .p(px(8.))
             .gap(px(6.));
         let incomplete_notice = self.state.search_incomplete_notice();
-        if hits.is_empty() && incomplete_notice.is_some() {
+        if lead_hits.is_empty() && incomplete_notice.is_some() {
             // The notice stands in for the empty-state message, which may be untrue.
-        } else if hits.is_empty() {
+        } else if lead_hits.is_empty() {
             let has_filters = role_filter.is_some() || has_code_only;
             let trimmed_query = search_query.trim();
             let empty_state = if has_filters {
@@ -406,189 +646,150 @@ impl ShaleRootView {
             };
             results = results.child(empty_state);
         } else {
-            for (idx, hit) in hits.iter().enumerate() {
-                let is_selected = idx == selected_hit;
-                let conv_id = hit.conversation_id;
-                let msg_id = hit.message_id;
-                let rel = relative_time_short(hit.created_at);
-                let has_code = search_hit_has_code(hit, self.state.active_tree.as_ref());
-                let is_title = hit.source == SearchHitSource::Title;
-                let source_label = hit.source.badge_label();
-                let role_label = match hit.role {
-                    Role::User => "User",
-                    Role::Assistant => "Assistant",
-                    Role::System => "System",
-                    Role::Tool => "Tool",
-                };
-                let segments = parse_highlighted_snippet(&hit.snippet, &search_query);
-                let text_len: usize = segments.iter().map(|(t, _)| t.len()).sum();
-                let mut hit_description = if is_title {
-                    let mut s = String::with_capacity(7 + text_len);
-                    s.push_str("Title: ");
-                    s
-                } else if let Some(src) = source_label {
-                    let mut s =
-                        String::with_capacity(role_label.len() + 2 + src.len() + 2 + text_len);
-                    s.push_str(role_label);
-                    s.push_str(", ");
-                    s.push_str(src);
-                    s.push_str(": ");
-                    s
-                } else {
-                    let mut s = String::with_capacity(role_label.len() + 2 + text_len);
-                    s.push_str(role_label);
-                    s.push_str(": ");
-                    s
-                };
-                for (text, _) in &segments {
-                    hit_description.push_str(text);
-                }
-                let (src_bg, src_fg, src_border) = if is_title {
-                    (
-                        p.primary.opacity(0.12),
-                        p.primary_on_tint,
-                        p.primary.opacity(0.32),
+            let mut flat_idx = 0usize;
+            for (lead_idx, hit) in lead_hits.iter().enumerate() {
+                let expanded_group = grouped
+                    .then(|| self.state.expanded_search_groups.get(&hit.conversation_id))
+                    .flatten();
+                let is_expanded = expanded_group.is_some();
+                let expander = if grouped && hit.more_in_conversation > 0 {
+                    let conv_id = hit.conversation_id;
+                    let more_count = hit.more_in_conversation;
+                    let expand_label: SharedString = if let Some(group) = expanded_group {
+                        if group.loading && group.hits.is_empty() {
+                            "Loading…".into()
+                        } else {
+                            format!("Hide {more_count} more in this chat").into()
+                        }
+                    } else {
+                        format!("+{more_count} more in this chat").into()
+                    };
+                    let expand_focus = keyed_focus_handle(
+                        format!("focus-search-hit-expand-{lead_idx}"),
+                        window,
+                        cx,
+                    );
+                    Some(
+                        h_flex()
+                            .pt(px(2.))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("search-hit-expand-{lead_idx}")))
+                                    .test_support()
+                                    .track_focus(&expand_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .a11y_toggle_button(is_expanded)
+                                    .shale_focus_ring(p)
+                                    .aria_label(expand_label.clone())
+                                    .cursor_pointer()
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .bg(p.elevated)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.primary_on_tint)
+                                    .whitespace_nowrap()
+                                    .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_search_group_expansion(conv_id, cx);
+                                    }))
+                                    .child(expand_label),
+                            )
+                            .into_any_element(),
                     )
                 } else {
-                    (p.elevated, p.foreground, p.border)
+                    None
                 };
-                let title: SharedString = hit.conversation_title.as_str().into();
-                results = results.child(
-                    v_flex()
-                        .id(SharedString::from(format!("search-hit-{idx}")))
-                        .role(AccessRole::ListBoxOption)
-                        .aria_description(hit_description)
-                        .aria_selected(is_selected)
-                        .when(is_selected, |this| this.aria_active_descendant())
-                        .test_support()
-                        .aria_label(title.clone())
-                        .relative()
-                        .cursor_pointer()
-                        .pl(px(12.))
-                        .pr(px(10.))
-                        .py(px(10.))
-                        .gap(px(5.))
-                        .rounded(px(8.))
-                        .bg(if is_selected { p.elevated } else { p.surface })
-                        .border_1()
-                        .border_color(if is_selected {
-                            p.primary.opacity(0.45)
-                        } else {
-                            p.border_subtle
-                        })
-                        .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.jump_to_search_target(conv_id, msg_id, window, cx);
-                        }))
-                        .when(is_selected, |this| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .left(px(3.))
-                                    .top(px(8.))
-                                    .bottom(px(8.))
-                                    .w(px(3.))
-                                    .rounded_full()
-                                    .bg(p.primary),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .items_center()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.foreground)
-                                                .truncate()
-                                                .child(title),
-                                        )
-                                        .when(!is_title, |this| {
-                                            this.child(
-                                                Tag::custom(
-                                                    p.elevated,
-                                                    p.muted_foreground,
-                                                    p.border,
-                                                )
-                                                .outline()
-                                                .small()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .whitespace_nowrap()
-                                                        .child(role_label),
-                                                ),
-                                            )
-                                        })
-                                        .when_some(source_label, |this, src| {
-                                            this.child(
-                                                div()
-                                                    .id(("search-hit-source", idx))
-                                                    .test_support()
-                                                    .child(
-                                                        Tag::custom(src_bg, src_fg, src_border)
-                                                            .outline()
-                                                            .small()
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .whitespace_nowrap()
-                                                                    .child(src),
-                                                            ),
-                                                    ),
-                                            )
-                                        })
-                                        .when(!is_title && has_code, |this| {
-                                            this.child(
-                                                Tag::custom(
-                                                    p.primary.opacity(0.12),
-                                                    p.primary,
-                                                    p.primary.opacity(0.32),
-                                                )
-                                                .outline()
-                                                .small()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .whitespace_nowrap()
-                                                        .child("Code"),
-                                                ),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .font_family(mono.clone())
-                                        .font_features(tabular_mono_features())
-                                        .text_color(p.tertiary)
-                                        .whitespace_nowrap()
-                                        .flex_shrink_0()
-                                        .child(rel),
-                                ),
-                        )
-                        .child(render_highlighted_snippet(segments, p)),
-                );
+
+                results = results.child(render_hit_row(flat_idx, hit, false, expander, cx));
+                flat_idx += 1;
+
+                if let Some(group) = expanded_group {
+                    for child in &group.hits {
+                        if child.message_id == hit.message_id {
+                            continue;
+                        }
+                        if !self.state.search_hit_matches_filters(child) {
+                            continue;
+                        }
+                        results = results.child(render_hit_row(flat_idx, child, true, None, cx));
+                        flat_idx += 1;
+                    }
+                    if group.has_more {
+                        let conv_id = hit.conversation_id;
+                        let is_loading = group.loading;
+                        let more_focus = keyed_focus_handle(
+                            format!("focus-search-hit-expand-more-{lead_idx}"),
+                            window,
+                            cx,
+                        );
+                        results = results.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "search-hit-expand-more-{lead_idx}"
+                                )))
+                                .test_support()
+                                .track_focus(&more_focus)
+                                .tab_index(0)
+                                .tab_stop(true)
+                                .role(AccessRole::Button)
+                                .aria_label("Show more in this chat")
+                                .shale_focus_ring(p)
+                                .ml(px(18.))
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .bg(p.elevated)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_loading {
+                                    p.tertiary
+                                } else {
+                                    p.primary_on_tint
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.load_more_search_group_hits(conv_id, cx);
+                                }))
+                                .child(if is_loading {
+                                    "Loading…"
+                                } else {
+                                    "Show more in this chat"
+                                }),
+                        );
+                    }
+                }
             }
         }
 
-        let hits_count_label: SharedString = format!(
-            "{} · {elapsed_ms}ms",
-            count_label(hits.len() as u64, "hit", "hits"),
-        )
-        .into();
+        let count = lead_hits.len() as u64;
+        let (singular, plural) = if grouped {
+            ("chat", "chats")
+        } else {
+            ("hit", "hits")
+        };
+        let count_text = if has_more {
+            format!("{}+ {plural}", format_number(count))
+        } else {
+            count_label(count, singular, plural)
+        };
+        let hits_count_label: SharedString = format!("{count_text} · {elapsed_ms}ms").into();
 
         div()
             .id("shale-global-search")
@@ -599,7 +800,9 @@ impl ShaleRootView {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(88.))
+            .pt(px(64.))
+            .pb(px(24.))
+            .px(px(16.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -613,11 +816,12 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("global-search-card")
+                    .test_support()
                     .role(AccessRole::Dialog)
                     .aria_label("Global search")
                     .w_full()
                     .max_w(px(740.))
-                    .mx(px(16.))
+                    .max_h_full()
                     .rounded(px(12.))
                     .bg(p.popover)
                     .border_1()
@@ -629,8 +833,10 @@ impl ShaleRootView {
                     })
                     .child(
                         h_flex()
-                            .h(px(48.))
+                            .flex_shrink_0()
+                            .min_h(px(48.))
                             .px(px(14.))
+                            .py(px(6.))
                             .gap(px(10.))
                             .border_b_1()
                             .border_color(p.border_subtle)
@@ -662,6 +868,7 @@ impl ShaleRootView {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .px(px(14.))
                             .py(px(8.))
                             .gap(px(6.))
@@ -684,12 +891,44 @@ impl ShaleRootView {
                                 &assistant_focus,
                                 cx,
                             ))
-                            .child(code_pill),
+                            .child(code_pill)
+                            .child(toolbar_divider())
+                            .child(sort_pill(
+                                "search-sort-relevance",
+                                "Relevance",
+                                SearchSort::Relevance,
+                                &relevance_focus,
+                                cx,
+                            ))
+                            .child(sort_pill(
+                                "search-sort-newest",
+                                "Newest",
+                                SearchSort::Newest,
+                                &newest_focus,
+                                cx,
+                            ))
+                            .child(group_pill),
                     )
+                    .children(query_truncated.then(|| {
+                        let notice = "Long query shortened to the first 16 terms (64 characters for unspaced scripts). Matches may be broader.";
+                        div()
+                            .id("search-truncated-notice")
+                            .flex_shrink_0()
+                            .test_support()
+                            .a11y_static_text(notice)
+                            .px(px(14.))
+                            .py(px(6.))
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(notice)
+                    }))
                     .children(incomplete_notice.map(|notice| {
                         let notice: SharedString = notice.into();
                         div()
                             .id("search-incomplete-notice")
+                            .flex_shrink_0()
                             .test_support()
                             .a11y_static_text(notice.clone())
                             .px(px(14.))
@@ -699,27 +938,40 @@ impl ShaleRootView {
                             .child(notice)
                     }))
                     .child(
-                        div().max_h(px(400.)).w_full().overflow_hidden().child(
-                            v_flex()
-                                .id("global-search-scroll")
-                                .max_h(px(400.))
-                                .overflow_y_scrollbar()
-                                .child(results),
-                        ),
+                        div()
+                            .id("global-search-scroll")
+                            .test_support()
+                            .flex_shrink_1()
+                            .min_h_0()
+                            .max_h(px(400.))
+                            .w_full()
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .id("global-search-scroll-inner")
+                                    .max_h_full()
+                                    .overflow_y_scrollbar()
+                                    .child(results),
+                            ),
                     )
                     .child(
                         h_flex()
-                            .h(px(32.))
+                            .flex_shrink_0()
+                            .min_h(px(32.))
                             .px(px(14.))
+                            .py(px(6.))
+                            .gap(px(8.))
                             .bg(p.surface)
                             .border_t_1()
                             .border_color(p.border_subtle)
                             .items_center()
                             .justify_between()
+                            .flex_wrap()
                             .child(
                                 h_flex()
                                     .gap(px(8.))
                                     .items_center()
+                                    .flex_wrap()
                                     .child(kbd_chip("↑↓", cx))
                                     .child(
                                         div()
@@ -748,18 +1000,94 @@ impl ShaleRootView {
                                             .child("close"),
                                     ),
                             )
-                            .child(
+                            .child(if has_more {
+                                let label = if loading_more {
+                                    "Loading…"
+                                } else {
+                                    "Load more"
+                                };
+                                div()
+                                    .id("global-search-load-more")
+                                    .test_support()
+                                    .track_focus(&load_more_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .role(AccessRole::Button)
+                                    .aria_label("Load more results")
+                                    .shale_focus_ring(p)
+                                    .min_h(px(22.))
+                                    .px(px(10.))
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(p.primary.opacity(0.45))
+                                    .bg(p.primary.opacity(0.14))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if loading_more {
+                                        p.tertiary
+                                    } else {
+                                        p.primary_on_tint
+                                    })
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .when(!loading_more, |this| {
+                                        this.cursor_pointer().hover(|s| {
+                                            s.bg(p.primary.opacity(0.22))
+                                                .border_color(p.primary.opacity(0.6))
+                                        })
+                                    })
+                                    .on_mouse_down(MouseButton::Left, keep_input_focus)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_more_global_search(cx);
+                                    }))
+                                    .child(label)
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.tertiary)
                                     .whitespace_nowrap()
-                                    .child("Full-text search"),
-                            ),
+                                    .child("Full-text search")
+                                    .into_any_element()
+                            }),
                     )
                     .focus_trap("global-search-card", &self.dialog_overlay_focus),
             )
     }
+}
+
+fn style_search_pill<E>(el: E, active: bool, p: ShalePalette) -> E
+where
+    E: gpui_kit::StatefulInteractiveElement + Styled + gpui_kit::prelude::FluentBuilder,
+{
+    el.cursor_pointer()
+        .min_h(px(24.))
+        .px(px(9.))
+        .py(px(2.))
+        .rounded_full()
+        .border_1()
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .text_size(px(11.5))
+        .when(active, |this| {
+            this.bg(p.primary.opacity(0.14))
+                .border_color(p.primary.opacity(0.45))
+                .text_color(p.primary_on_tint)
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!active, |this| {
+            this.bg(p.elevated)
+                .border_color(p.border_subtle)
+                .text_color(p.muted_foreground)
+                .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
+        })
 }
 
 /// Parses a search snippet into `(text, is_highlighted)` segments.

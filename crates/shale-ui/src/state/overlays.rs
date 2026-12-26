@@ -89,6 +89,21 @@ impl BranchMapCache {
     }
 }
 
+/// Default page size for Global Search queries.
+pub const GLOBAL_SEARCH_PAGE_SIZE: usize = 50;
+
+/// Maximum rows requested when automatically repeating a paged Global Search after a delete or reindex.
+pub const GLOBAL_SEARCH_MAX_REPEAT_LIMIT: usize = 500;
+
+/// Loaded extra hits for one expanded conversation row in grouped Global Search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpandedSearchGroup {
+    pub hits: Vec<SearchHit>,
+    pub next_offset: usize,
+    pub has_more: bool,
+    pub loading: bool,
+}
+
 impl ShaleUiState {
     /// Increments the branch-map generation counter and marks the inspector branch-map cache dirty.
     pub fn invalidate_branch_map_cache(&mut self) {
@@ -174,14 +189,18 @@ impl ShaleUiState {
     }
 
     /// Advances this window's monotonic Global Search sequence, records the active
-    /// query locally, and returns a window-scoped [`AppCommand::SearchConversations`].
+    /// query locally, resets paging and expanded groups, and returns a window-scoped
+    /// [`AppCommand::SearchConversations`].
     #[must_use]
     pub fn begin_global_search(&mut self, query: String, limit: usize) -> AppCommand {
         let request_seq = self.search_request_seq.saturating_add(1);
         self.search_request_seq = request_seq;
+        self.search_group_seq = self.search_group_seq.saturating_add(1);
         self.search_query = query.clone();
         self.global_search_selected = 0;
         self.search_is_repeat = false;
+        self.search_loading_more = false;
+        self.expanded_search_groups.clear();
         AppCommand::SearchConversations {
             window_id: self.window_id,
             request_seq,
@@ -189,7 +208,116 @@ impl ShaleUiState {
             limit,
             role: self.global_search_role_filter,
             has_code: self.global_search_has_code_only,
+            sort: self.global_search_sort,
+            group_by_conversation: self.global_search_group_by_conversation,
+            offset: 0,
         }
+    }
+
+    /// Limit used when automatically repeating a search so loaded pages remain visible.
+    #[must_use]
+    pub fn global_search_repeat_limit(&self) -> usize {
+        self.search_hits
+            .len()
+            .clamp(GLOBAL_SEARCH_PAGE_SIZE, GLOBAL_SEARCH_MAX_REPEAT_LIMIT)
+    }
+
+    /// Requests the next page of Global Search results starting at [`Self::search_next_offset`].
+    #[must_use]
+    pub fn load_more_global_search(&mut self, page_size: usize) -> Option<AppCommand> {
+        if !self.search_has_more || self.search_loading_more || self.search_query.trim().is_empty()
+        {
+            return None;
+        }
+        let request_seq = self.search_request_seq.saturating_add(1);
+        self.search_request_seq = request_seq;
+        self.search_loading_more = true;
+        self.search_is_repeat = false;
+        Some(AppCommand::SearchConversations {
+            window_id: self.window_id,
+            request_seq,
+            query: self.search_query.clone(),
+            limit: page_size,
+            role: self.global_search_role_filter,
+            has_code: self.global_search_has_code_only,
+            sort: self.global_search_sort,
+            group_by_conversation: self.global_search_group_by_conversation,
+            offset: self.search_next_offset,
+        })
+    }
+
+    /// Expands or collapses the extra matching hits inside `conversation_id` when grouped by chat.
+    #[must_use]
+    pub fn toggle_search_group(
+        &mut self,
+        conversation_id: ConversationId,
+        page_size: usize,
+    ) -> Option<AppCommand> {
+        if self
+            .expanded_search_groups
+            .remove(&conversation_id)
+            .is_some()
+        {
+            let len = self.displayed_search_hits().len();
+            self.global_search_selected = if len == 0 {
+                0
+            } else {
+                self.global_search_selected.min(len - 1)
+            };
+            return None;
+        }
+        if self.search_query.trim().is_empty() {
+            return None;
+        }
+        self.expanded_search_groups.insert(
+            conversation_id,
+            ExpandedSearchGroup {
+                loading: true,
+                ..ExpandedSearchGroup::default()
+            },
+        );
+        Some(AppCommand::SearchConversationHits {
+            window_id: self.window_id,
+            request_seq: self.search_request_seq,
+            group_seq: self.search_group_seq,
+            query: self.search_query.clone(),
+            conversation_id,
+            limit: page_size,
+            offset: 0,
+            role: self.global_search_role_filter,
+            has_code: self.global_search_has_code_only,
+            sort: self.global_search_sort,
+        })
+    }
+
+    /// Requests the next page of expanded hits inside `conversation_id`.
+    #[must_use]
+    pub fn load_more_search_group(
+        &mut self,
+        conversation_id: ConversationId,
+        page_size: usize,
+    ) -> Option<AppCommand> {
+        if self.search_query.trim().is_empty() {
+            return None;
+        }
+        let group = self.expanded_search_groups.get_mut(&conversation_id)?;
+        if !group.has_more || group.loading {
+            return None;
+        }
+        group.loading = true;
+        let offset = group.next_offset;
+        Some(AppCommand::SearchConversationHits {
+            window_id: self.window_id,
+            request_seq: self.search_request_seq,
+            group_seq: self.search_group_seq,
+            query: self.search_query.clone(),
+            conversation_id,
+            limit: page_size,
+            offset,
+            role: self.global_search_role_filter,
+            has_code: self.global_search_has_code_only,
+            sort: self.global_search_sort,
+        })
     }
 
     /// Searches for the current query again, keeping the selected hit.
@@ -213,16 +341,20 @@ impl ShaleUiState {
     /// messages are gone.
     pub(super) fn drop_search_hits_of(&mut self, conversation_id: ConversationId) -> bool {
         let selected = self
-            .filtered_search_hits()
+            .displayed_search_hits()
             .get(self.global_search_selected)
             .map(|hit| (hit.conversation_id, hit.message_id));
         let shown = self.search_hits.len();
         self.search_hits
             .retain(|hit| hit.conversation_id != conversation_id);
-        let dropped = self.search_hits.len() != shown;
+        let dropped_group = self
+            .expanded_search_groups
+            .remove(&conversation_id)
+            .is_some();
+        let dropped = self.search_hits.len() != shown || dropped_group;
         if dropped {
             self.global_search_selected = self
-                .filtered_search_hits()
+                .displayed_search_hits()
                 .iter()
                 .position(|hit| Some((hit.conversation_id, hit.message_id)) == selected)
                 .unwrap_or(0);
@@ -250,22 +382,48 @@ impl ShaleUiState {
         })
     }
 
-    /// Returns global search hits filtered by active role and `Has Code` chips.
+    /// Returns primary global search hits filtered by active role and `Has Code` chips.
     #[must_use]
     pub fn filtered_search_hits(&self) -> Vec<SearchHit> {
         self.search_hits
             .iter()
-            .filter(|hit| {
-                let is_title = hit.source == SearchHitSource::Title;
-                let role_ok = self
-                    .global_search_role_filter
-                    .is_none_or(|r| !is_title && hit.role == r);
-                let code_ok = !self.global_search_has_code_only
-                    || (!is_title && search_hit_has_code(hit, self.active_tree.as_ref()));
-                role_ok && code_ok
-            })
+            .filter(|hit| self.search_hit_matches_filters(hit))
             .cloned()
             .collect()
+    }
+
+    /// Returns filtered primary hits interleaved with any expanded conversation child hits,
+    /// matching the visual order for keyboard navigation.
+    #[must_use]
+    pub fn displayed_search_hits(&self) -> Vec<SearchHit> {
+        let mut out = Vec::with_capacity(self.search_hits.len());
+        for lead in &self.search_hits {
+            if !self.search_hit_matches_filters(lead) {
+                continue;
+            }
+            out.push(lead.clone());
+            if self.global_search_group_by_conversation
+                && let Some(group) = self.expanded_search_groups.get(&lead.conversation_id)
+            {
+                for child in &group.hits {
+                    if child.message_id != lead.message_id && self.search_hit_matches_filters(child)
+                    {
+                        out.push(child.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn search_hit_matches_filters(&self, hit: &SearchHit) -> bool {
+        let is_title = hit.source == SearchHitSource::Title;
+        let role_ok = self
+            .global_search_role_filter
+            .is_none_or(|r| !is_title && hit.role == r);
+        let code_ok = !self.global_search_has_code_only
+            || (!is_title && search_hit_has_code(hit, self.active_tree.as_ref()));
+        role_ok && code_ok
     }
 
     /// Subtitle displayed under the empty chat welcome hero.

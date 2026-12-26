@@ -438,6 +438,7 @@ fn search_failure_is_reported_only_for_the_latest_search_of_its_window() {
     let failure = |request_seq| CoreEvent::SearchFailed {
         window_id: searching.window_id,
         request_seq,
+        group_seq: None,
         message: "disk I/O error".into(),
     };
     let (stale, latest) = (failure(1), failure(2));
@@ -462,6 +463,7 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
         created_at: Utc::now(),
         has_code: false,
         source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 0,
     };
 
     let hit_a1 = make_hit("Alpha Thread 1", "alpha first");
@@ -526,6 +528,9 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
         query: "alpha".into(),
         hits: vec![hit_a1.clone()],
         elapsed_ms: 5,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
     let ev_b1 = CoreEvent::SearchResults {
         window_id: b_id,
@@ -533,6 +538,9 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
         query: "beta".into(),
         hits: vec![hit_b1.clone()],
         elapsed_ms: 7,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
     let ev_a2 = CoreEvent::SearchResults {
         window_id: a_id,
@@ -540,6 +548,9 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
         query: "alpha2".into(),
         hits: vec![hit_a2.clone()],
         elapsed_ms: 12,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
 
     // Broadcast A2 -> B1 -> A1 to BOTH windows.
@@ -572,6 +583,9 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
         query: "alpha".into(),
         hits: vec![hit_a1],
         elapsed_ms: 5,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
     let ev_b1 = CoreEvent::SearchResults {
         window_id: win_b.window_id,
@@ -579,6 +593,9 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
         query: "beta".into(),
         hits: vec![hit_b1.clone()],
         elapsed_ms: 7,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
     let ev_a2 = CoreEvent::SearchResults {
         window_id: win_a.window_id,
@@ -586,6 +603,9 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
         query: "alpha2".into(),
         hits: vec![hit_a2.clone()],
         elapsed_ms: 12,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
 
     // Deliver stale A1 first: both windows must ignore it.
@@ -634,6 +654,7 @@ fn deleted_text_leaves_global_search_in_every_window() {
         created_at: Utc::now(),
         has_code: false,
         source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 0,
     };
     let other = hit(ConversationId::new(), "another key");
     let answer = |state: &ShaleUiState, hits: Vec<SearchHit>| CoreEvent::SearchResults {
@@ -642,6 +663,9 @@ fn deleted_text_leaves_global_search_in_every_window() {
         query: "key".into(),
         hits,
         elapsed_ms: 1,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
     };
     // Neither the window's own chat nor its loaded tree matters.
     let message_id = MessageId::new();
@@ -686,6 +710,8 @@ fn global_search_forwards_filters_and_honors_hit_has_code() {
     let mut state = ShaleUiState {
         global_search_role_filter: Some(Role::User),
         global_search_has_code_only: true,
+        global_search_sort: shale_core::SearchSort::Newest,
+        global_search_group_by_conversation: true,
         ..ShaleUiState::default()
     };
 
@@ -695,12 +721,18 @@ fn global_search_forwards_filters_and_honors_hit_has_code() {
             limit,
             role,
             has_code,
+            sort,
+            group_by_conversation,
+            offset,
             ..
         } => {
             assert_eq!(query, "tokio");
             assert_eq!(limit, 50);
             assert_eq!(role, Some(Role::User));
             assert!(has_code);
+            assert_eq!(sort, shale_core::SearchSort::Newest);
+            assert!(group_by_conversation);
+            assert_eq!(offset, 0);
         }
         other => panic!("expected SearchConversations, got {other:?}"),
     }
@@ -710,11 +742,17 @@ fn global_search_forwards_filters_and_honors_hit_has_code() {
             query,
             role,
             has_code,
+            sort,
+            group_by_conversation,
+            offset,
             ..
         } => {
             assert_eq!(query, "tokio");
             assert_eq!(role, Some(Role::User));
             assert!(has_code);
+            assert_eq!(sort, shale_core::SearchSort::Newest);
+            assert!(group_by_conversation);
+            assert_eq!(offset, 0);
         }
         other => panic!("expected SearchConversations, got {other:?}"),
     }
@@ -730,6 +768,7 @@ fn global_search_forwards_filters_and_honors_hit_has_code() {
         created_at: Utc::now(),
         has_code: true,
         source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 0,
     };
     let plain_hit = SearchHit {
         has_code: false,
@@ -754,6 +793,7 @@ fn title_hits_are_excluded_by_role_and_code_filters_and_deleted_cleanly() {
         created_at: Utc::now(),
         has_code: false,
         source: shale_core::SearchHitSource::Title,
+        more_in_conversation: 0,
     };
     let mut state = ShaleUiState {
         search_query: "tokio".into(),
@@ -781,4 +821,150 @@ fn title_hits_are_excluded_by_role_and_code_filters_and_deleted_cleanly() {
             .repeat_global_search
     );
     assert!(state.search_hits.is_empty());
+}
+
+#[test]
+fn global_search_paging_appends_dedups_and_guards_stale_pages_and_groups() {
+    let mut state = ShaleUiState {
+        global_search_group_by_conversation: true,
+        ..ShaleUiState::default()
+    };
+    let conv_a = ConversationId::new();
+    let hit = |conversation_id, label: &str| SearchHit {
+        conversation_id,
+        conversation_title: label.to_owned(),
+        message_id: Some(MessageId::new()),
+        snippet: label.to_owned(),
+        role: Role::User,
+        created_at: Utc::now(),
+        has_code: false,
+        source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 2,
+    };
+    let first = hit(conv_a, "lead");
+    let second = hit(ConversationId::new(), "page-two");
+    let extra = hit(conv_a, "extra-in-chat");
+
+    let _ = state.begin_global_search("python".into(), 1);
+    let page1_seq = state.search_request_seq;
+    let group_seq_1 = state.search_group_seq;
+    state.apply_core_event(CoreEvent::SearchResults {
+        window_id: state.window_id,
+        request_seq: page1_seq,
+        query: "python".into(),
+        hits: vec![first.clone()],
+        elapsed_ms: 4,
+        offset: 0,
+        has_more: true,
+        query_truncated: true,
+    });
+    assert!(state.search_has_more);
+    assert!(state.search_query_truncated);
+    assert_eq!(state.search_next_offset, 1);
+
+    // Expanding a group sends SearchConversationHits with the active group_seq.
+    let expand_cmd = state
+        .toggle_search_group(conv_a, 50)
+        .expect("expand command");
+    assert!(matches!(
+        expand_cmd,
+        AppCommand::SearchConversationHits {
+            conversation_id,
+            group_seq,
+            offset: 0,
+            ..
+        } if conversation_id == conv_a && group_seq == group_seq_1
+    ));
+
+    // Clicking Load more bumps request_seq without invalidating group_seq.
+    let more_cmd = state.load_more_global_search(1).expect("load more");
+    let page2_seq = match more_cmd {
+        AppCommand::SearchConversations {
+            request_seq,
+            offset,
+            group_by_conversation,
+            ..
+        } => {
+            assert_eq!(offset, 1);
+            assert!(group_by_conversation);
+            request_seq
+        }
+        other => panic!("unexpected command: {other:?}"),
+    };
+    assert!(state.search_loading_more);
+
+    // A stale SearchResults event from page 1 must be ignored while page 2 is in flight.
+    state.apply_core_event(CoreEvent::SearchResults {
+        window_id: state.window_id,
+        request_seq: page1_seq,
+        query: "python".into(),
+        hits: Vec::new(),
+        elapsed_ms: 1,
+        offset: 0,
+        has_more: false,
+        query_truncated: false,
+    });
+    assert!(state.search_loading_more);
+    assert_eq!(state.search_hits.len(), 1);
+
+    // Group failure carrying the original request_seq still clears group loading after Load more.
+    state.apply_core_event(CoreEvent::SearchFailed {
+        window_id: state.window_id,
+        request_seq: page1_seq,
+        group_seq: Some(group_seq_1),
+        message: "evicted".into(),
+    });
+    assert!(state.search_loading_more);
+    assert!(!state.expanded_search_groups[&conv_a].loading);
+
+    // Group hits for the unchanged group_seq still apply while paging.
+    state.apply_core_event(CoreEvent::SearchConversationHits {
+        window_id: state.window_id,
+        request_seq: page1_seq,
+        group_seq: group_seq_1,
+        conversation_id: conv_a,
+        hits: vec![first.clone(), extra.clone()],
+        offset: 0,
+        has_more: false,
+    });
+    assert_eq!(
+        state.displayed_search_hits(),
+        vec![first.clone(), extra.clone()]
+    );
+
+    // Collapsing clamps global_search_selected to the remaining rows.
+    state.global_search_selected = 1;
+    assert!(state.toggle_search_group(conv_a, 50).is_none());
+    assert_eq!(state.global_search_selected, 0);
+
+    // Page 2 arrives with a duplicate of `first` plus `second`: deduped and next_offset tracks raw count.
+    state.apply_core_event(CoreEvent::SearchResults {
+        window_id: state.window_id,
+        request_seq: page2_seq,
+        query: "python".into(),
+        hits: vec![first.clone(), second.clone()],
+        elapsed_ms: 6,
+        offset: 1,
+        has_more: false,
+        query_truncated: true,
+    });
+    assert!(!state.search_has_more);
+    assert!(!state.search_loading_more);
+    assert_eq!(state.search_next_offset, 3);
+    assert_eq!(state.search_hits, vec![first, second]);
+
+    // Starting a new search clears expanded groups and ignores stale group results.
+    let _ = state.begin_global_search("rust".into(), 50);
+    assert!(state.expanded_search_groups.is_empty());
+    assert!(state.search_group_seq > group_seq_1);
+    state.apply_core_event(CoreEvent::SearchConversationHits {
+        window_id: state.window_id,
+        request_seq: page2_seq,
+        group_seq: group_seq_1,
+        conversation_id: conv_a,
+        hits: vec![extra],
+        offset: 0,
+        has_more: false,
+    });
+    assert!(state.expanded_search_groups.is_empty());
 }

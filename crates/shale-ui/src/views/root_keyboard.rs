@@ -464,7 +464,7 @@ impl ShaleRootView {
                 }
                 // Enter on a focused filter pill activates that pill, not the selected hit.
                 "enter" if !self.is_global_search_filter_focused(window, cx) => {
-                    if !self.state.filtered_search_hits().is_empty() {
+                    if !self.state.displayed_search_hits().is_empty() {
                         self.open_selected_global_search_hit(window, cx);
                         window.prevent_default();
                         cx.stop_propagation();

@@ -232,6 +232,9 @@ async fn blocking_keychain_io_never_stalls_stop_generation_or_search() {
             limit: 10,
             role: None,
             has_code: false,
+            sort: shale_core::SearchSort::Relevance,
+            group_by_conversation: false,
+            offset: 0,
         })
         .expect("send search");
     let hits = recv_until(&mut rx, Duration::from_secs(2), |ev| match ev {
