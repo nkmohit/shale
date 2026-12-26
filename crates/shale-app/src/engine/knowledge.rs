@@ -468,7 +468,9 @@ impl KnowledgeEmbedder for TokioEmbeddingAdapter {
 pub(super) fn embed_error(err: &ProviderError) -> EmbedError {
     let message = err.to_string();
     match err {
-        ProviderError::Protocol(_) => EmbedError::Rejected(message),
+        ProviderError::Protocol(_) | ProviderError::ContextLength { .. } => {
+            EmbedError::Rejected(message)
+        }
         ProviderError::Http { status, .. } if !matches!(status, 408 | 502..=504 | 529) => {
             EmbedError::Rejected(message)
         }

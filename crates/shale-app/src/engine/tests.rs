@@ -4184,6 +4184,9 @@ fn embedding_refusals_are_told_apart_from_unavailable_endpoints() {
         http(400),
         http(413),
         http(500),
+        ProviderError::ContextLength {
+            message: "context_length_exceeded".into(),
+        },
         ProviderError::Protocol("empty embedding".into()),
     ] {
         let error = super::knowledge::embed_error(&refused);
