@@ -2,6 +2,7 @@
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
@@ -296,20 +297,104 @@ impl ShaleRootView {
             .gap(px(6.));
         let incomplete_notice = self.state.search_incomplete_notice();
         if hits.is_empty() && incomplete_notice.is_some() {
-            // The notice stands in for "No matching messages found.", which may be untrue.
+            // The notice stands in for the empty-state message, which may be untrue.
         } else if hits.is_empty() {
-            results = results.child(
-                div()
+            let has_filters = role_filter.is_some() || has_code_only;
+            let trimmed_query = search_query.trim();
+            let empty_state = if has_filters {
+                let message = if trimmed_query.is_empty() {
+                    "Type a word or phrase above to search with the current filters."
+                } else {
+                    "No messages match with the current filters."
+                };
+                v_flex()
                     .id("search-no-matches")
+                    .role(AccessRole::Group)
                     .test_support()
-                    .a11y_static_text("No matching messages found.")
+                    .aria_label(message)
+                    .px(px(20.))
                     .py(px(32.))
                     .w_full()
+                    .gap(px(8.))
+                    .items_center()
                     .text_center()
-                    .text_size(px(13.))
-                    .text_color(p.muted_foreground)
-                    .child("No matching messages found."),
-            );
+                    .child(
+                        div()
+                            .max_w_full()
+                            .text_size(px(13.))
+                            .text_color(p.muted_foreground)
+                            .child(message),
+                    )
+                    .child(
+                        Button::new("search-clear-filters-btn")
+                            .outline()
+                            .xsmall()
+                            .label("Clear filters")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.global_search_role_filter = None;
+                                this.state.global_search_has_code_only = false;
+                                this.state.global_search_selected = 0;
+                                this.requery_global_search();
+                                cx.notify();
+                            })),
+                    )
+            } else if trimmed_query.is_empty() {
+                v_flex()
+                    .id("search-no-matches")
+                    .role(AccessRole::Group)
+                    .test_support()
+                    .aria_label("Search across all chats.")
+                    .px(px(20.))
+                    .py(px(32.))
+                    .w_full()
+                    .gap(px(4.))
+                    .items_center()
+                    .text_center()
+                    .child(
+                        div()
+                            .max_w_full()
+                            .text_size(px(13.))
+                            .text_color(p.muted_foreground)
+                            .child("Search across all chats."),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .text_size(px(11.5))
+                            .text_color(p.tertiary)
+                            .child("Type a word or phrase above to find matching messages."),
+                    )
+            } else {
+                let message = format!("No messages match \"{trimmed_query}\".");
+                v_flex()
+                    .id("search-no-matches")
+                    .role(AccessRole::Group)
+                    .test_support()
+                    .aria_label(message.clone())
+                    .px(px(20.))
+                    .py(px(32.))
+                    .w_full()
+                    .gap(px(4.))
+                    .items_center()
+                    .text_center()
+                    .child(
+                        div()
+                            .max_w_full()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .text_size(px(13.))
+                            .text_color(p.muted_foreground)
+                            .child(message),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .text_size(px(11.5))
+                            .text_color(p.tertiary)
+                            .child("Try fewer or different words."),
+                    )
+            };
+            results = results.child(empty_state);
         } else {
             for (idx, hit) in hits.iter().enumerate() {
                 let is_selected = idx == selected_hit;

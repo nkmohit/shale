@@ -402,3 +402,76 @@ fn settings_field_hint(
         .text_color(p.tertiary)
         .child(hint)
 }
+
+/// Renders an empty-state panel matching the Settings -> MCP card layout.
+///
+/// Set `nested` when placing the panel inside another `p.surface` card.
+fn settings_empty_state(
+    id: &'static str,
+    icon: IconName,
+    title: &'static str,
+    body: &'static str,
+    nested: bool,
+    p: ShalePalette,
+) -> impl ParentElement + IntoElement {
+    let (bg, border, radius, pad) = if nested {
+        (p.muted, p.border_subtle, px(6.), px(16.))
+    } else {
+        (p.surface, p.border, px(8.), px(20.))
+    };
+    v_flex()
+        .id(id)
+        .role(AccessRole::Group)
+        .test_support()
+        .aria_label(title)
+        .w_full()
+        .min_w_0()
+        .p(pad)
+        .gap(px(12.))
+        .rounded(radius)
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(10.))
+                .items_center()
+                .child(
+                    div()
+                        .w(px(32.))
+                        .h(px(32.))
+                        .flex_shrink_0()
+                        .rounded(px(8.))
+                        .bg(p.elevated)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(icon).size(px(16.)).text_color(p.primary)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.foreground)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(p.muted_foreground)
+                                .child(body),
+                        ),
+                ),
+        )
+}

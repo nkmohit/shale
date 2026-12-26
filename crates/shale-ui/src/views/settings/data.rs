@@ -21,7 +21,7 @@ use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
 use super::data_cards::import_summary_text;
-use super::{secret_storage_text, settings_page_heading};
+use super::{secret_storage_text, settings_empty_state, settings_page_heading};
 
 impl ShaleRootView {
     pub(super) fn render_settings_data(
@@ -90,31 +90,72 @@ impl ShaleRootView {
                     ),
             )
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .gap(px(8.))
-                    .items_center()
+                    .min_w_0()
+                    .gap(px(4.))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(self.knowledge_folder_input())
-                                .id("settings-knowledge-path-input")
-                                .small()
-                                .aria_label("Local knowledge folder path"),
-                        ),
+                        div()
+                            .id("settings-knowledge-path-label")
+                            .test_support()
+                            .a11y_static_text("Folder path")
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted_foreground)
+                            .truncate()
+                            .child("Folder path"),
                     )
                     .child(
-                        Button::new("settings-knowledge-add-btn")
-                            .primary()
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label("Add folder")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_add_knowledge_folder(window, cx);
-                            })),
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(self.knowledge_folder_input())
+                                        .id("settings-knowledge-path-input")
+                                        .small()
+                                        .aria_label("Local knowledge folder path"),
+                                ),
+                            )
+                            .child(
+                                Button::new("settings-knowledge-add-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .label("Add folder")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_add_knowledge_folder(window, cx);
+                                    })),
+                            ),
                     ),
             );
 
-        if !self.state.knowledge_folders.is_empty() {
+        if self.state.knowledge_folders.is_empty() {
+            knowledge_card = knowledge_card.child(
+                settings_empty_state(
+                    "settings-knowledge-empty-state",
+                    IconName::FolderOpen,
+                    "No folders yet",
+                    "Add a folder of notes, docs or code, and Shale will index it so models can cite it.",
+                    true,
+                    p,
+                )
+                .child(
+                    h_flex().gap(px(8.)).items_center().flex_wrap().child(
+                        Button::new("settings-knowledge-choose-folder-btn")
+                            .outline()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("Choose folder…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.prompt_add_knowledge_folder(window, cx);
+                            })),
+                    ),
+                ),
+            );
+        } else {
             let mut folder_list = v_flex()
                 .w_full()
                 .rounded(px(6.))
