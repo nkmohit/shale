@@ -8,6 +8,7 @@ use shale_core::{
 };
 use shale_providers::{
     ChatRequest, FinishReason, LlmProvider, PromptReuse, ProviderError, StreamPart,
+    is_context_too_long_message, is_rate_limit_message,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -72,38 +73,31 @@ pub(super) fn is_context_length_error(err: &ProviderError) -> bool {
         _ => return false,
     };
     let lower = message.to_ascii_lowercase();
-    if status == 413 && !lower.contains("image") {
+    let rate_limited = is_rate_limit_message(message);
+    if status == 413 && !lower.contains("image") && !rate_limited {
         return true;
     }
-    const NEEDLES: &[&str] = &[
-        "context_length_exceeded",
-        "context length",
-        "context window",
+    if is_context_too_long_message(message) {
+        return true;
+    }
+    const CONTEXT_NEEDLES: &[&str] = &[
         "context size",
-        "maximum context",
         "max context",
-        "prompt is too long",
-        "prompt too long",
         "prompt too large",
         "prompt exceeds",
         "prompt token limit",
         "prompt tokens limit",
-        "input is too long",
         "input too long",
         "input too large",
         "input token count",
-        "too many tokens",
-        "token limit exceeded",
-        "exceeds the maximum number of tokens",
-        "exceeds maximum token",
-        "exceeds the available context",
         "exceeds model",
         "request too large",
         "request_too_large",
         "payload too large",
         "reduce the length of the messages",
     ];
-    NEEDLES.iter().any(|needle| lower.contains(needle))
+    CONTEXT_NEEDLES.iter().any(|needle| lower.contains(needle))
+        || (!rate_limited && lower.contains("exceeds maximum token"))
 }
 
 pub(super) struct UtilityCompletion {
@@ -391,6 +385,18 @@ mod tests {
                 status: 422,
                 message: "prompt exceeds available context size".into(),
             },
+            ProviderError::Http {
+                status: 400,
+                message: "too many tokens".into(),
+            },
+            ProviderError::Http {
+                status: 422,
+                message: "token limit exceeded".into(),
+            },
+            ProviderError::Http {
+                status: 400,
+                message: "request exceeds maximum token limit".into(),
+            },
             ProviderError::ContextLength {
                 message: "OpenAI: This model's maximum context length is 128000 tokens".into(),
             },
@@ -429,6 +435,23 @@ mod tests {
                 !is_context_length_error(&err),
                 "unexpected match for {err:?}"
             );
+        }
+
+        for status in [400, 413, 422] {
+            for message in [
+                "too many tokens per minute",
+                "token limit exceeded for quota",
+                "exceeds maximum tokens per minute",
+            ] {
+                let err = ProviderError::Http {
+                    status,
+                    message: message.into(),
+                };
+                assert!(
+                    !is_context_length_error(&err),
+                    "unexpected match for {err:?}"
+                );
+            }
         }
     }
 }

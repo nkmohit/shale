@@ -166,6 +166,8 @@ impl ProviderError {
                     ProviderErrorClass::ContextTooLong
                 } else if is_quota_message(message) {
                     ProviderErrorClass::Quota
+                } else if is_rate_limit_message(message) {
+                    ProviderErrorClass::RateLimit
                 } else {
                     ProviderErrorClass::InvalidRequest
                 }
@@ -223,7 +225,9 @@ impl ProviderError {
             Self::Http { status, message } => {
                 if is_content_filter_message(message) {
                     StreamErrorKind::ContentFilter
-                } else if *status == 413 || is_context_length_message(message) {
+                } else if (*status == 413 && !is_rate_limit_message(message))
+                    || is_context_length_message(message)
+                {
                     StreamErrorKind::ContextTooLong
                 } else if *status == 404 || is_model_not_found_message(message) {
                     StreamErrorKind::ModelNotFound
@@ -293,22 +297,28 @@ fn is_content_policy_message(message: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn is_context_too_long_message(message: &str) -> bool {
-    if is_context_length_message(message) {
+/// Returns `true` when `message` describes a context-window or input token overflow,
+/// ignoring ambiguous token-limit wording when rate-limit or quota cues are present.
+#[must_use]
+pub fn is_context_too_long_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let rate_limited = is_rate_limit_lower(&lower);
+    if is_context_length_lower(&lower, rate_limited) {
         return true;
     }
-    let lower = message.to_ascii_lowercase();
-    [
+    const CONTEXT_NEEDLES: &[&str] = &[
         "context length",
         "context window",
         "prompt too long",
         "maximum context",
-        "too many tokens",
-        "token limit exceeded",
         "input exceeds",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    ];
+    const TOKEN_LIMIT_NEEDLES: &[&str] = &["too many tokens", "token limit exceeded"];
+    CONTEXT_NEEDLES.iter().any(|needle| lower.contains(needle))
+        || (!rate_limited
+            && TOKEN_LIMIT_NEEDLES
+                .iter()
+                .any(|needle| lower.contains(needle)))
 }
 
 fn is_quota_message(message: &str) -> bool {
@@ -717,8 +727,15 @@ fn is_rate_limit_signal(
         || matches!(error_status, Some("RESOURCE_EXHAUSTED"))
 }
 
-fn is_rate_limit_message(message: &str) -> bool {
+/// Returns `true` when `message` contains rate-limit, throughput, or quota cues
+/// (such as tokens per minute or quota limits) rather than a context-window overflow.
+#[must_use]
+pub fn is_rate_limit_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
+    is_rate_limit_lower(&lower)
+}
+
+fn is_rate_limit_lower(lower: &str) -> bool {
     lower.contains("rate limit")
         || lower.contains("per min")
         || lower.contains("per sec")
@@ -730,7 +747,11 @@ fn is_rate_limit_message(message: &str) -> bool {
 
 pub(crate) fn is_context_length_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    let rate_limited = is_rate_limit_message(&lower);
+    let rate_limited = is_rate_limit_lower(&lower);
+    is_context_length_lower(&lower, rate_limited)
+}
+
+fn is_context_length_lower(lower: &str, rate_limited: bool) -> bool {
     lower.contains("context_length_exceeded")
         || lower.contains("model_context_window_exceeded")
         || lower.contains("context length exceeded")
@@ -814,7 +835,7 @@ pub(crate) fn classify_error_payload(
             message: formatted,
         };
     }
-    if status == Some(413)
+    if (status == Some(413) && !is_rate_limit_message(raw_msg))
         || is_context_length_code(error_type)
         || is_context_length_code(error_code)
         || is_context_length_code(error_status)
@@ -1283,6 +1304,65 @@ mod tests {
         );
         assert!(!statusless_tpm.is_context_length());
         assert!(matches!(statusless_tpm, ProviderError::Protocol(_)));
+
+        use shale_core::{ProviderErrorClass, should_fall_back};
+
+        for status in [400, 413, 422] {
+            for message in [
+                "too many tokens per minute",
+                "token limit exceeded for quota",
+            ] {
+                let err = ProviderError::Http {
+                    status,
+                    message: message.into(),
+                };
+                assert_ne!(err.class(), ProviderErrorClass::ContextTooLong, "{err:?}");
+                assert_eq!(err.class(), ProviderErrorClass::RateLimit, "{err:?}");
+                assert!(should_fall_back(&err.class()), "{err:?}");
+                assert_ne!(
+                    err.classify(None, None, false),
+                    StreamErrorKind::ContextTooLong,
+                    "{err:?}"
+                );
+
+                let body = format!(r#"{{"error":{{"message":"{message}"}}}}"#);
+                let parsed = status_error("Gateway", status, &body, None, None);
+                assert!(
+                    !parsed.is_context_length(),
+                    "{status} {message}: {parsed:?}"
+                );
+                assert_ne!(
+                    parsed.class(),
+                    ProviderErrorClass::ContextTooLong,
+                    "{status} {message}: {parsed:?}"
+                );
+                assert_eq!(
+                    parsed.class(),
+                    ProviderErrorClass::RateLimit,
+                    "{status} {message}: {parsed:?}"
+                );
+            }
+        }
+
+        // Explicit quota exhaustion messages keep Quota class rather than RateLimit.
+        let quota_err = ProviderError::Http {
+            status: 400,
+            message: "quota exceeded: token limit exceeded".into(),
+        };
+        assert_eq!(quota_err.class(), ProviderErrorClass::Quota);
+        assert!(!quota_err.is_transient());
+
+        // Genuine context-window token-limit wording without rate-limit/quota cues still matches.
+        for status in [400, 413, 422] {
+            for message in ["too many tokens", "token limit exceeded"] {
+                let err = ProviderError::Http {
+                    status,
+                    message: message.into(),
+                };
+                assert_eq!(err.class(), ProviderErrorClass::ContextTooLong, "{err:?}");
+                assert!(!should_fall_back(&err.class()), "{err:?}");
+            }
+        }
     }
 
     #[test]
