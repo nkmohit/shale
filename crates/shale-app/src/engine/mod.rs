@@ -464,6 +464,14 @@ struct SelectionToken {
     seq: u64,
 }
 
+/// Monotonic generation tracker for background citation checks. A global sequence
+/// prevents ABA collisions if an entry is forgotten when a conversation is deleted.
+#[derive(Debug, Default)]
+struct CitationCheckSeqs {
+    next: u64,
+    by_conversation: HashMap<ConversationId, u64>,
+}
+
 /// Whether `command` may use the last slots of a nearly full queue.
 ///
 /// These answer, stop or repair something that already runs, or create the conversation
@@ -880,6 +888,9 @@ struct EngineState {
     search: SearchCoordinator,
     /// Latest selection sequence of each window (`None` is the primary window).
     selection_seqs: Mutex<HashMap<Option<WindowId>, u64>>,
+    /// Latest citation check generation per conversation, so a slow older check
+    /// cannot emit stale file status after a newer check.
+    citation_check_seqs: Mutex<CitationCheckSeqs>,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
     active_arena_count: Arc<AtomicUsize>,
     /// In-flight Quick Ask streams, at most one per window.
@@ -1067,6 +1078,7 @@ impl ShaleEngine {
             search: SearchCoordinator::new(),
             drafts: DraftBook::default(),
             selection_seqs: Mutex::new(HashMap::new()),
+            citation_check_seqs: Mutex::default(),
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),
             active_quick_asks: Mutex::new(HashMap::new()),
@@ -1339,6 +1351,60 @@ impl EngineState {
 
     fn is_current_selection(&self, selection: SelectionToken) -> bool {
         self.current_selection(selection.window_id) == selection
+    }
+
+    fn begin_citation_check(&self, conversation_id: ConversationId) -> u64 {
+        let mut seqs = self
+            .citation_check_seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        seqs.next = seqs.next.wrapping_add(1);
+        let generation = seqs.next;
+        seqs.by_conversation.insert(conversation_id, generation);
+        generation
+    }
+
+    fn is_current_citation_check(&self, conversation_id: ConversationId, generation: u64) -> bool {
+        let seqs = self
+            .citation_check_seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        seqs.by_conversation.get(&conversation_id).copied() == Some(generation)
+    }
+
+    fn forget_citation_checks(&self, conversation_id: ConversationId) {
+        let mut seqs = self
+            .citation_check_seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        seqs.by_conversation.remove(&conversation_id);
+    }
+
+    fn emit_citations_if_current(
+        &self,
+        conversation_id: ConversationId,
+        generation: u64,
+        message_id: MessageId,
+        citations: Vec<shale_core::KnowledgeCitation>,
+    ) -> bool {
+        if self.is_conversation_deleted(conversation_id) {
+            return false;
+        }
+        // Emit under the lock so a stale check cannot overtake a newer one between
+        // the generation check and enqueueing the event.
+        let seqs = self
+            .citation_check_seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if seqs.by_conversation.get(&conversation_id).copied() != Some(generation) {
+            return false;
+        }
+        self.emit(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id,
+            message_id,
+            citations,
+        });
+        true
     }
 
     fn enqueue_lane<F>(&self, key: LaneKey, fut: F)
