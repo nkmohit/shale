@@ -244,6 +244,10 @@ fn copy_private_file(from: &Path, to: &Path) -> StoreResult<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(windows)]
+    {
+        crate::windows_acl::harden_private_file(to)?;
+    }
     Ok(())
 }
 

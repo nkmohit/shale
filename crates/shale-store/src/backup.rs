@@ -1075,6 +1075,10 @@ fn sync_dir(dir: &Path) {
 }
 
 fn make_private_and_sync(path: &Path) -> StoreResult<()> {
+    #[cfg(windows)]
+    {
+        crate::windows_acl::harden_private_file(path)?;
+    }
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     #[cfg(unix)]
     {
@@ -1086,14 +1090,21 @@ fn make_private_and_sync(path: &Path) -> StoreResult<()> {
 }
 
 fn create_private_file(path: &Path) -> StoreResult<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(o_nofollow_flag());
+        Ok(crate::windows_acl::create_new_private_file(path, true)?)
     }
-    Ok(options.open(path)?)
+    #[cfg(not(windows))]
+    {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(o_nofollow_flag());
+        }
+        Ok(options.open(path)?)
+    }
 }
 
 fn open_read_only(path: &Path) -> StoreResult<Connection> {
@@ -1223,7 +1234,7 @@ fn validate_backup_or_target_path<'a>(path: &'a Path, label: &str) -> StoreResul
 
 /// Ensures `parent` exists as a directory without altering permissions on an
 /// already-existing directory. Missing directories are created with owner-only
-/// `0o700` mode on Unix.
+/// permissions (`0o700` on Unix, protected owner-only DACL on Windows).
 fn ensure_parent_dir_preserving_existing_mode(parent: &Path, label: &str) -> StoreResult<()> {
     match std::fs::symlink_metadata(parent) {
         Ok(meta) => {
@@ -1244,7 +1255,11 @@ fn ensure_parent_dir_preserving_existing_mode(parent: &Path, label: &str) -> Sto
                     .mode(0o700)
                     .create(parent)?;
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                crate::windows_acl::create_private_dir_all(parent)?;
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 std::fs::create_dir_all(parent)?;
             }
@@ -1261,7 +1276,11 @@ fn create_private_temp_dir(dir: &Path) -> StoreResult<()> {
         std::fs::DirBuilder::new().mode(0o700).create(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::windows_acl::create_private_dir(dir)?;
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::create_dir(dir)?;
     }

@@ -14,6 +14,7 @@ use std::sync::{Arc, LazyLock};
 use tokio::sync::broadcast;
 
 use super::log_file::RotatingLog;
+#[cfg(not(windows))]
 use super::private_file_options;
 use super::redact::describe_panic_payload;
 
@@ -97,6 +98,9 @@ fn write_crash_report(
         now.format("%Y%m%dT%H%M%SZ"),
         std::process::id()
     ));
+    #[cfg(windows)]
+    let mut file = shale_store::windows_acl::create_new_private_file(&path, false)?;
+    #[cfg(not(windows))]
     let mut file = private_file_options()
         .write(true)
         .create_new(true)

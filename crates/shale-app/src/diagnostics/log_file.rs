@@ -11,8 +11,10 @@ use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
+use super::create_private_dir;
+#[cfg(not(windows))]
+use super::private_file_options;
 use super::redact::{WITHHELD, summarize_error};
-use super::{create_private_dir, private_file_options};
 
 /// Size at which `shale.log` is rotated.
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
@@ -78,6 +80,9 @@ impl RotatingLog {
     }
 
     fn open_file(path: &Path) -> std::io::Result<OpenLog> {
+        #[cfg(windows)]
+        let file = shale_store::windows_acl::open_or_create_private_file_append(path)?;
+        #[cfg(not(windows))]
         let file = private_file_options()
             .create(true)
             .append(true)

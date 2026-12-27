@@ -280,7 +280,7 @@ pub fn open_regular_file_nofollow(
 
 /// Whether `dir` is Shale's own data directory, the parent of
 /// [`default_db_path`], rather than a directory chosen with `--db`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_app_data_dir(dir: &Path) -> bool {
     default_db_path().is_some_and(|default_path| default_path.parent() == Some(dir))
 }
@@ -288,9 +288,11 @@ fn is_app_data_dir(dir: &Path) -> bool {
 /// Ensures the database directory `dir` exists and is not a symlink.
 ///
 /// On Unix, a directory created here and Shale's own data directory are made
-/// owner-only (`0o700`). Any other existing directory belongs to the user (for
-/// example `$HOME` or a group-shared folder), so its mode is left alone and the
-/// `0o600` mode of the database files keeps their contents private.
+/// owner-only (`0o700`). On Windows, they receive a protected owner-only DACL
+/// (`current user + SYSTEM`). Any other existing directory belongs to the user
+/// (for example `$HOME` or a group-shared folder), so its permissions are left
+/// alone and the owner-only permissions of the database files keep their
+/// contents private.
 pub(crate) fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -318,6 +320,12 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
                     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
                 }
             }
+            #[cfg(windows)]
+            {
+                if is_app_data_dir(dir) {
+                    crate::windows_acl::harden_private_dir(dir)?;
+                }
+            }
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -330,7 +338,11 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
                     .create(dir)?;
                 std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                crate::windows_acl::create_private_dir_all(dir)?;
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 std::fs::create_dir_all(dir)?;
             }
@@ -368,12 +380,30 @@ fn prepare_private_db_file(path: &Path) -> StoreResult<()> {
     tighten_db_and_sidecar_permissions(path)
 }
 
-#[cfg(unix)]
-fn tighten_db_and_sidecar_permissions(path: &Path) -> StoreResult<()> {
-    use std::os::unix::fs::PermissionsExt;
+#[cfg(windows)]
+fn prepare_private_db_file(path: &Path) -> StoreResult<()> {
+    reject_symlink_or_non_file(path)?;
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
+    }
 
-    // Use symlink_metadata + set_permissions (chmod) rather than open/close so
-    // we do not disturb POSIX fcntl locks held by the live SQLite connection.
+    // Atomically pre-create a brand-new database file with a protected
+    // owner-only DACL so it never inherits broad parent permissions.
+    match crate::windows_acl::create_new_private_file(path, false) {
+        Ok(file) => drop(file),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(StoreError::Io(e)),
+    }
+
+    tighten_db_and_sidecar_permissions(path)
+}
+
+#[cfg(any(unix, windows))]
+fn tighten_db_and_sidecar_permissions(path: &Path) -> StoreResult<()> {
+    // On Unix, use symlink_metadata + set_permissions (chmod) rather than
+    // open/close so we do not disturb POSIX fcntl locks held by the live SQLite
+    // connection. On Windows, SetSecurityInfo on a WRITE_DAC handle does not
+    // conflict with SQLite's LockFileEx locks or share mode.
     let mut candidates = Vec::with_capacity(1 + SQLITE_SIDECAR_SUFFIXES.len());
     candidates.push(path.to_path_buf());
     for suffix in SQLITE_SIDECAR_SUFFIXES {
@@ -393,9 +423,20 @@ fn tighten_db_and_sidecar_permissions(path: &Path) -> StoreResult<()> {
                     format!("refusing to use non-regular file: {}", candidate.display()),
                 )));
             }
-            Ok(meta) => {
-                if (meta.permissions().mode() & 0o777) != 0o600 {
-                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))?;
+            Ok(_meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if (_meta.permissions().mode() & 0o777) != 0o600 {
+                        std::fs::set_permissions(
+                            &candidate,
+                            std::fs::Permissions::from_mode(0o600),
+                        )?;
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    crate::windows_acl::harden_private_file(&candidate)?;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -405,8 +446,9 @@ fn tighten_db_and_sidecar_permissions(path: &Path) -> StoreResult<()> {
     Ok(())
 }
 
-/// Writes `contents` to `path` with owner-only permissions (`0o600` on Unix),
-/// refusing to follow or overwrite symbolic links.
+/// Writes `contents` to `path` with owner-only permissions (`0o600` on Unix,
+/// protected owner-only DACL on Windows), refusing to follow or overwrite
+/// symbolic links.
 pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
     let path = path.as_ref();
     reject_symlink_or_non_file(path)?;
@@ -423,7 +465,11 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
                         .mode(0o700)
                         .create(parent)?;
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                {
+                    crate::windows_acl::create_private_dir_all(parent)?;
+                }
+                #[cfg(not(any(unix, windows)))]
                 {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -432,26 +478,36 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
         }
     }
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(o_nofollow_flag() | o_nonblock_flag());
-    }
-    let mut file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(StoreError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to write non-regular file: {}", path.display()),
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+    #[cfg(windows)]
+    let mut file = {
+        let file = crate::windows_acl::open_or_create_private_file(path, false)?;
+        file.set_len(0)?;
+        file
+    };
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(o_nofollow_flag() | o_nonblock_flag());
+        }
+        let file = opts.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to write non-regular file: {}", path.display()),
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file
+    };
     file.write_all(contents)?;
     file.flush()?;
     Ok(())
@@ -761,14 +817,20 @@ impl TempFileGuard {
     /// one, and then replaces that empty placeholder. Between these two steps a crash leaves
     /// the empty file behind, and a file that another program puts there is replaced.
     pub(crate) fn persist_over_placeholder(&mut self, destination: &Path) -> std::io::Result<bool> {
-        let mut reserve = std::fs::OpenOptions::new();
-        reserve.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            reserve.mode(0o600);
-        }
-        match reserve.open(destination) {
+        #[cfg(windows)]
+        let reserved = crate::windows_acl::create_new_private_file(destination, false);
+        #[cfg(not(windows))]
+        let reserved = {
+            let mut reserve = std::fs::OpenOptions::new();
+            reserve.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                reserve.mode(0o600);
+            }
+            reserve.open(destination)
+        };
+        match reserved {
             Ok(file) => drop(file),
             Err(e) if is_name_taken(&e, destination) => return Ok(false),
             Err(e) => return Err(e),
@@ -849,7 +911,11 @@ fn write_private_temp_sibling(
                     .mode(0o700)
                     .create(parent)?;
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                crate::windows_acl::create_private_dir_all(parent)?;
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 std::fs::create_dir_all(parent)?;
             }
@@ -865,19 +931,25 @@ fn write_private_temp_sibling(
         armed: true,
     };
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(o_nofollow_flag());
-    }
-    let mut file = opts.open(&tmp_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+    #[cfg(windows)]
+    let mut file = crate::windows_acl::create_new_private_file(&tmp_path, false)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(o_nofollow_flag());
+        }
+        let file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file
+    };
     // Mark the temporary file, so that the final name never exists without the mark.
     if is_untrusted && let Err(error) = mark_as_downloaded(&file, &tmp_path) {
         tracing::warn!(%error, "could not mark the saved file as downloaded content");
@@ -1628,9 +1700,12 @@ impl Store {
     ///
     /// The special path `:memory:` opens a private in-memory database.
     /// On Unix, the database file and any WAL/SHM sidecars are hardened to
-    /// `0o600`, and symlink targets are rejected. The parent directory is
-    /// hardened to `0o700` only when it is created here or is Shale's own data
-    /// directory; the mode of any other existing directory is left unchanged.
+    /// `0o600`, and symlink targets are rejected. On Windows, they receive a
+    /// protected owner-only DACL (`current user + SYSTEM`), and symlinks or
+    /// name-surrogate reparse points are rejected. The parent directory is
+    /// hardened (`0o700` on Unix, protected owner-only DACL on Windows) only
+    /// when it is created here or is Shale's own data directory; the
+    /// permissions of any other existing directory are left unchanged.
     ///
     /// # Blocking Invariant
     /// Synchronous SQLite initialization and WAL/migration busy-retry backoff
@@ -1645,19 +1720,19 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_private_dir(parent)?;
         }
-        #[cfg(not(unix))]
+        #[cfg(any(unix, windows))]
+        prepare_private_db_file(path)?;
+        #[cfg(not(any(unix, windows)))]
         {
             reject_symlink_or_non_file(path)?;
             for suffix in SQLITE_SIDECAR_SUFFIXES {
                 reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
             }
         }
-        #[cfg(unix)]
-        prepare_private_db_file(path)?;
 
         let conn = Connection::open(path)?;
         let store = Self::init(conn, secrets, Some(path.to_path_buf()))?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         tighten_db_and_sidecar_permissions(path)?;
         Ok(store)
     }
@@ -2347,7 +2422,57 @@ mod tests {
             assert!(folder.is_dir());
             assert_eq!(std::fs::read_to_string(&free).unwrap(), "export");
             assert!(!tmp_path.exists());
+            #[cfg(windows)]
+            {
+                let dacl = crate::windows_acl::inspect_path_dacl(&free).unwrap();
+                assert!(dacl.is_protected, "{dacl:?}");
+                assert!(!dacl.has_inherited_aces, "{dacl:?}");
+                assert!(!dacl.has_builtin_users_ace, "{dacl:?}");
+                assert!(!dacl.has_everyone_ace, "{dacl:?}");
+                assert!(!dacl.has_unexpected_trustees, "{dacl:?}");
+                assert!(dacl.has_current_user_full_control, "{dacl:?}");
+                assert!(dacl.has_system_full_control, "{dacl:?}");
+            }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_persist_over_placeholder_strips_broad_parent_aces() {
+        let dir = tempdir().unwrap();
+        let broad = dir.path().join("shared");
+        std::fs::create_dir(&broad).unwrap();
+        let output = std::process::Command::new("icacls")
+            .arg(&broad)
+            .arg("/grant")
+            .arg("*S-1-5-32-545:(OI)(CI)F")
+            .arg("/grant")
+            .arg("*S-1-1-0:(OI)(CI)R")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let dest = broad.join("placeholder-export.md");
+        let mut tmp =
+            write_private_temp_sibling(&dest, false, |file| Ok(file.write_all(b"private")?))
+                .unwrap();
+        assert!(tmp.persist_over_placeholder(&dest).unwrap());
+        drop(tmp);
+
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "private");
+        let dacl = crate::windows_acl::inspect_path_dacl(&dest).unwrap();
+        assert!(dacl.is_protected, "{dacl:?}");
+        assert!(!dacl.has_inherited_aces, "{dacl:?}");
+        assert!(!dacl.has_builtin_users_ace, "{dacl:?}");
+        assert!(!dacl.has_everyone_ace, "{dacl:?}");
+        assert!(!dacl.has_authenticated_users_ace, "{dacl:?}");
+        assert!(!dacl.has_unexpected_trustees, "{dacl:?}");
+        assert!(dacl.has_current_user_full_control, "{dacl:?}");
+        assert!(dacl.has_system_full_control, "{dacl:?}");
     }
 
     /// In a folder that allows creating files but not deleting them, the placeholder cannot

@@ -3,15 +3,17 @@
 use std::sync::Arc;
 
 use serde_json::json;
+#[cfg(any(unix, windows))]
+use shale_core::Conversation;
 #[cfg(unix)]
-use shale_core::{Conversation, Message};
-#[cfg(unix)]
+use shale_core::Message;
+#[cfg(any(unix, windows))]
 use shale_store::db::write_private_file;
 use shale_store::import_chatgpt::{MAX_CONVERSATION_NODES, MAX_JSON_NESTING_DEPTH};
 #[cfg(unix)]
 use shale_store::import_chatgpt_export;
 use shale_store::{MemorySecretStore, Store, StoreError, import_chatgpt_reader};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tempfile::tempdir;
 
 fn mem_store() -> Store {
@@ -462,4 +464,240 @@ fn chatgpt_import_enforces_max_conversation_nodes_and_continues() {
     assert_eq!(report.skipped_invalid, 1);
     assert_eq!(report.imported_conversations, 1);
     assert_eq!(report.imported_messages, 1);
+}
+
+#[cfg(windows)]
+fn grant_broad_parent_dacl(dir: &std::path::Path) {
+    let output = std::process::Command::new("icacls")
+        .arg(dir)
+        .arg("/grant")
+        .arg("*S-1-5-32-545:(OI)(CI)F")
+        .arg("/grant")
+        .arg("*S-1-1-0:(OI)(CI)R")
+        .output()
+        .expect("invoke icacls on directory");
+    assert!(
+        output.status.success(),
+        "icacls grant on {} failed:\nstdout: {}\nstderr: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+fn grant_users_file_dacl(file: &std::path::Path) {
+    let output = std::process::Command::new("icacls")
+        .arg(file)
+        .arg("/grant")
+        .arg("*S-1-5-32-545:M")
+        .output()
+        .expect("invoke icacls on file");
+    assert!(
+        output.status.success(),
+        "icacls grant on {} failed:\nstdout: {}\nstderr: {}",
+        file.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+fn assert_protected_owner_only_dacl(path: &std::path::Path, expect_dir_inheritance: bool) {
+    let snapshot = shale_store::windows_acl::inspect_path_dacl(path)
+        .unwrap_or_else(|err| panic!("inspect_path_dacl failed for {}: {err}", path.display()));
+    assert!(
+        snapshot.is_protected,
+        "expected SE_DACL_PROTECTED on {}, got {snapshot:?}",
+        path.display()
+    );
+    assert!(
+        !snapshot.has_inherited_aces,
+        "expected no inherited ACEs on {}, got {snapshot:?}",
+        path.display()
+    );
+    assert!(
+        snapshot.has_current_user_full_control,
+        "expected current user FILE_ALL_ACCESS on {}, got {snapshot:?}",
+        path.display()
+    );
+    assert!(
+        snapshot.has_system_full_control,
+        "expected SYSTEM FILE_ALL_ACCESS on {}, got {snapshot:?}",
+        path.display()
+    );
+    assert!(
+        !snapshot.has_builtin_users_ace,
+        "BUILTIN\\Users ACE must be absent on {}, got {snapshot:?}",
+        path.display()
+    );
+    assert!(
+        !snapshot.has_everyone_ace,
+        "Everyone ACE must be absent on {}, got {snapshot:?}",
+        path.display()
+    );
+    assert!(
+        !snapshot.has_authenticated_users_ace,
+        "Authenticated Users ACE must be absent on {}, got {snapshot:?}",
+        path.display()
+    );
+    assert!(
+        !snapshot.has_unexpected_trustees,
+        "unexpected non-owner trustee ACE found on {}, got {snapshot:?}",
+        path.display()
+    );
+    assert!(
+        (1..=2).contains(&snapshot.ace_count),
+        "expected 1 or 2 owner-only ACEs on {}, got {snapshot:?}",
+        path.display()
+    );
+    if expect_dir_inheritance {
+        assert!(
+            snapshot.all_aces_inheritable,
+            "expected directory ACEs on {} to carry (OI)(CI), got {snapshot:?}",
+            path.display()
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_store_open_applies_owner_only_dacl_to_db_sidecars_and_new_dirs() {
+    let tmp = tempdir().unwrap();
+    let shared_dir = tmp.path().join("shared_drive");
+    std::fs::create_dir(&shared_dir).unwrap();
+    grant_broad_parent_dacl(&shared_dir);
+
+    // Control check: an ordinary std::fs::write inherits the broad parent DACL.
+    let control = shared_dir.join("control.txt");
+    std::fs::write(&control, b"unprotected").unwrap();
+    let control_dacl = shale_store::windows_acl::inspect_path_dacl(&control).unwrap();
+    assert!(
+        control_dacl.has_builtin_users_ace || control_dacl.has_everyone_ace,
+        "control file should inherit broad parent ACEs: {control_dacl:?}"
+    );
+
+    // 1. Opening a DB inside an existing custom folder protects DB + WAL + SHM
+    //    without altering the existing custom folder's DACL.
+    let db_path = shared_dir.join("work.db");
+    for _ in 0..2 {
+        let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        store
+            .create_conversation(&Conversation::new("Windows DACL test"))
+            .unwrap();
+
+        let dir_dacl = shale_store::windows_acl::inspect_path_dacl(&shared_dir).unwrap();
+        assert!(
+            dir_dacl.has_builtin_users_ace,
+            "existing custom --db folder DACL must remain unchanged: {dir_dacl:?}"
+        );
+        for name in ["work.db", "work.db-wal", "work.db-shm"] {
+            assert_protected_owner_only_dacl(&shared_dir.join(name), false);
+        }
+    }
+
+    // 2. Opening a DB inside a missing subdirectory creates the subdirectory with
+    //    a protected inheritable owner-only DACL as well.
+    let created_dir = shared_dir.join("created_parent").join("nested");
+    let nested_db = created_dir.join("shale.db");
+    let store = Store::open(&nested_db, Arc::new(MemorySecretStore::new())).unwrap();
+    store
+        .create_conversation(&Conversation::new("Nested DB"))
+        .unwrap();
+    assert_protected_owner_only_dacl(&shared_dir.join("created_parent"), true);
+    assert_protected_owner_only_dacl(&created_dir, true);
+    for name in ["shale.db", "shale.db-wal", "shale.db-shm"] {
+        assert_protected_owner_only_dacl(&created_dir.join(name), false);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_private_writes_exports_and_backups_strip_broad_parent_aces() {
+    use shale_core::SavePermission;
+    use shale_store::{
+        ExistingFile, backup_database_file, permission_for_existing_file,
+        restore_database_from_backup, write_permitted_file, write_private_file_unique,
+        write_untrusted_file_unique,
+    };
+
+    let tmp = tempdir().unwrap();
+    let shared_dir = tmp.path().join("broad_parent");
+    std::fs::create_dir(&shared_dir).unwrap();
+    grant_broad_parent_dacl(&shared_dir);
+
+    // 1. write_private_file creates missing dirs and files with owner-only DACLs,
+    //    and re-tightens an existing file whose DACL was broadened.
+    let direct_dir = shared_dir.join("direct_exports");
+    let direct_file = direct_dir.join("chat.md");
+    write_private_file(&direct_file, b"# Private Export\n").unwrap();
+    assert_protected_owner_only_dacl(&direct_dir, true);
+    assert_protected_owner_only_dacl(&direct_file, false);
+
+    grant_users_file_dacl(&direct_file);
+    assert!(
+        shale_store::windows_acl::inspect_path_dacl(&direct_file)
+            .unwrap()
+            .has_builtin_users_ace
+    );
+    write_private_file(&direct_file, b"# Tightened\n").unwrap();
+    assert_protected_owner_only_dacl(&direct_file, false);
+
+    // 2. write_private_file_unique, write_untrusted_file_unique, and write_permitted_file
+    //    (all via write_private_temp_sibling) strip broad parent ACEs.
+    let unique_path = write_private_file_unique(shared_dir.join("export.md"), b"secret").unwrap();
+    assert_protected_owner_only_dacl(&unique_path, false);
+
+    let untrusted_path =
+        write_untrusted_file_unique(shared_dir.join("artifact.txt"), b"model output").unwrap();
+    assert_protected_owner_only_dacl(&untrusted_path, false);
+
+    let permitted_target = shared_dir.join("chosen.json");
+    write_permitted_file(&permitted_target, b"{}", &SavePermission::CreateOnly).unwrap();
+    assert_protected_owner_only_dacl(&permitted_target, false);
+    let replace_perm = permission_for_existing_file(&permitted_target);
+    write_permitted_file(&permitted_target, b"{\"v\":2}", &replace_perm).unwrap();
+    assert_protected_owner_only_dacl(&permitted_target, false);
+
+    // 3. Backups and restores in a broad-ACL folder strip inherited Users/Everyone ACEs
+    //    while leaving the existing parent directory's DACL unchanged.
+    let source_dir = tmp.path().join("source");
+    let source_db = source_dir.join("shale.db");
+    {
+        let store = Store::open(&source_db, Arc::new(MemorySecretStore::new())).unwrap();
+        store
+            .create_conversation(&Conversation::new("Backup confidentiality"))
+            .unwrap();
+    }
+
+    let backup_path = shared_dir.join("backup.db");
+    backup_database_file(&source_db, &backup_path, ExistingFile::Keep).unwrap();
+    assert_protected_owner_only_dacl(&backup_path, false);
+    assert!(
+        shale_store::windows_acl::inspect_path_dacl(&shared_dir)
+            .unwrap()
+            .has_builtin_users_ace,
+        "backup must preserve existing parent directory DACL"
+    );
+
+    // Overwriting a permissive backup file restores owner-only DACL.
+    grant_users_file_dacl(&backup_path);
+    backup_database_file(&source_db, &backup_path, ExistingFile::Replace).unwrap();
+    assert_protected_owner_only_dacl(&backup_path, false);
+
+    // Restoring into an existing broad directory and into a newly created directory.
+    let restored_in_broad = shared_dir.join("restored.db");
+    restore_database_from_backup(&backup_path, &restored_in_broad).unwrap();
+    assert_protected_owner_only_dacl(&restored_in_broad, false);
+    assert!(
+        shale_store::windows_acl::inspect_path_dacl(&shared_dir)
+            .unwrap()
+            .has_builtin_users_ace
+    );
+
+    let new_restore_dir = shared_dir.join("new_restore_dir");
+    let restored_in_new = new_restore_dir.join("shale.db");
+    restore_database_from_backup(&backup_path, &restored_in_new).unwrap();
+    assert_protected_owner_only_dacl(&new_restore_dir, true);
+    assert_protected_owner_only_dacl(&restored_in_new, false);
 }

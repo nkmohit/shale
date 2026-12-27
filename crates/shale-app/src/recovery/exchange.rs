@@ -446,13 +446,18 @@ impl WorkDir {
         remove_work_dir(db_path)?;
         step()?;
         let path = work_dir_path(db_path);
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
+        #[cfg(windows)]
+        shale_store::windows_acl::create_private_dir(&path)?;
+        #[cfg(not(windows))]
         {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(&path)?;
         }
-        builder.create(&path)?;
         Ok(Self {
             db_path: db_path.to_path_buf(),
             path,
@@ -550,7 +555,17 @@ fn restrict_to_owner(path: &Path) {
             );
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if let Err(err) = shale_store::windows_acl::harden_private_file(path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "could not make the damaged database file readable only by its owner"
+            );
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
 }
 
@@ -588,14 +603,19 @@ pub(super) fn remove_work_dir(db_path: &Path) -> io::Result<()> {
 
 fn write_new_synced_file(path: &Path, content: &[u8]) -> io::Result<()> {
     step()?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
+    #[cfg(windows)]
+    let mut file = shale_store::windows_acl::create_new_private_file(path, false)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(path)?
+    };
     file.write_all(content)?;
     file.sync_all()
 }
