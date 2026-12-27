@@ -616,7 +616,8 @@ impl Store {
                          WHEN ?11 IS NOT NULL THEN ?12
                          ELSE COALESCE(?12, pricing_json) END,
                      status_json = ?5,
-                     status = ?6
+                     status = ?6,
+                     error_kind_json = ?13
                  WHERE id = ?1 AND status IN ('pending', 'streaming')",
                 params![
                     id,
@@ -631,6 +632,11 @@ impl Store {
                     m.model_id,
                     m.fallback_from_model,
                     opt_to_json(&m.pricing)?,
+                    if matches!(m.status, MessageStatus::Error(_)) {
+                        opt_to_json(&m.error_kind)?
+                    } else {
+                        None
+                    },
                 ],
             )?;
             Ok(updated > 0)

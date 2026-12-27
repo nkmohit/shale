@@ -1081,3 +1081,222 @@ fn settle_interrupted_message_preserves_fallback_metadata_and_clears_unpriced_pr
     );
     assert_eq!(reloaded_unpriced.pricing, None);
 }
+
+#[test]
+fn settle_interrupted_message_persists_error_kind_for_errors_and_clears_for_non_errors() {
+    use shale_core::{StopReason, StreamErrorKind};
+
+    let store = mem_store();
+    let conv = Conversation::new("Interrupted error kinds");
+    store.create_conversation(&conv).unwrap();
+
+    // Case 1: Settling a streaming message with MessageStatus::Error persists error_kind.
+    let streaming_err = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "partial",
+        MessageStatus::Streaming,
+    );
+    store.insert_message(&streaming_err).unwrap();
+
+    let mut settled_err = streaming_err.clone();
+    settled_err.status = MessageStatus::Error("stream dropped".into());
+    settled_err.error_kind = Some(StreamErrorKind::Interrupted);
+    assert!(store.settle_interrupted_message(&settled_err).unwrap());
+
+    let reloaded_err = store.get_message(streaming_err.id).unwrap();
+    assert_eq!(
+        reloaded_err.status,
+        MessageStatus::Error("stream dropped".into())
+    );
+    assert_eq!(reloaded_err.error_kind, Some(StreamErrorKind::Interrupted));
+
+    // Once settled, a subsequent call must not overwrite error_kind.
+    let mut second_attempt = settled_err;
+    second_attempt.error_kind = Some(StreamErrorKind::Other);
+    assert!(!store.settle_interrupted_message(&second_attempt).unwrap());
+    assert_eq!(
+        store.get_message(streaming_err.id).unwrap().error_kind,
+        Some(StreamErrorKind::Interrupted)
+    );
+
+    // Case 2: Settling a pending message with a structured StreamErrorKind round-trips it.
+    let pending_err = Message::assistant(
+        conv.id,
+        Some(streaming_err.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "",
+        MessageStatus::Pending,
+    );
+    store.insert_message(&pending_err).unwrap();
+
+    let mut settled_rate_limited = pending_err.clone();
+    settled_rate_limited.status = MessageStatus::Error("HTTP 429".into());
+    settled_rate_limited.error_kind = Some(StreamErrorKind::RateLimited {
+        retry_after_secs: Some(30),
+    });
+    assert!(
+        store
+            .settle_interrupted_message(&settled_rate_limited)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_message(pending_err.id).unwrap().error_kind,
+        Some(StreamErrorKind::RateLimited {
+            retry_after_secs: Some(30),
+        })
+    );
+
+    // Case 3: Settling to Error with error_kind = None clears any stale error_kind_json.
+    let mut stale_err = Message::assistant(
+        conv.id,
+        Some(pending_err.id),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "",
+        MessageStatus::Streaming,
+    );
+    stale_err.error_kind = Some(StreamErrorKind::Overloaded {
+        retry_after_secs: Some(5),
+    });
+    store.insert_message(&stale_err).unwrap();
+
+    let mut cleared_err = stale_err.clone();
+    cleared_err.status = MessageStatus::Error("unclassified failure".into());
+    cleared_err.error_kind = None;
+    assert!(store.settle_interrupted_message(&cleared_err).unwrap());
+    let reloaded_cleared_err = store.get_message(stale_err.id).unwrap();
+    assert_eq!(
+        reloaded_cleared_err.status,
+        MessageStatus::Error("unclassified failure".into())
+    );
+    assert_eq!(reloaded_cleared_err.error_kind, None);
+
+    // Case 4: Settling to non-error statuses (Cancelled / EndedEarly) clears error_kind_json
+    // even if either the stored row or the settling message carried an error_kind.
+    for (status, incoming_kind) in [
+        (MessageStatus::Cancelled, None),
+        (MessageStatus::Cancelled, Some(StreamErrorKind::Interrupted)),
+        (MessageStatus::EndedEarly(StopReason::OutputLimit), None),
+        (
+            MessageStatus::EndedEarly(StopReason::ContextWindow),
+            Some(StreamErrorKind::ContextTooLong),
+        ),
+    ] {
+        let mut msg = Message::assistant(
+            conv.id,
+            Some(stale_err.id),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "partial text",
+            MessageStatus::Streaming,
+        );
+        msg.error_kind = Some(StreamErrorKind::ProviderRejected);
+        store.insert_message(&msg).unwrap();
+
+        let mut settled = msg.clone();
+        settled.status = status.clone();
+        settled.error_kind = incoming_kind;
+        assert!(store.settle_interrupted_message(&settled).unwrap());
+
+        let reloaded = store.get_message(msg.id).unwrap();
+        assert_eq!(reloaded.status, status);
+        assert_eq!(reloaded.error_kind, None);
+    }
+}
+
+#[test]
+fn save_tree_with_counted_usage_persists_multiple_branch_choices() {
+    use std::collections::HashMap;
+
+    let store = mem_store();
+    let conv = Conversation::new("Branched counted usage");
+    let mut tree = ConversationTree::new(conv.clone());
+
+    let at =
+        |secs: i64| Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap() + Duration::seconds(secs);
+    let user_msg = |parent: Option<MessageId>, text: &str, secs: i64| {
+        let mut m = Message::user(conv.id, parent, text);
+        m.created_at = at(secs);
+        m
+    };
+    let assistant_msg = |parent: MessageId, text: &str, secs: i64, with_usage: bool| {
+        let mut m = Message::assistant(
+            conv.id,
+            Some(parent),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            text,
+            MessageStatus::Complete,
+        );
+        m.created_at = at(secs);
+        if with_usage {
+            m.usage = Some(TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 500,
+                ..TokenUsage::default()
+            });
+        }
+        m
+    };
+
+    // Build a tree with three distinct fork points:
+    //   u1 -> a1_first -> u2a -> a2a -> u3a
+    //                                -> u3b
+    //                  -> u2b -> a2b
+    //      -> a1_second
+    let u1 = tree.insert_message(user_msg(None, "u1", 0)).unwrap();
+    let a1_first = tree
+        .insert_message(assistant_msg(u1, "a1 first", 1, true))
+        .unwrap();
+    let u2a = tree
+        .insert_message(user_msg(Some(a1_first), "u2a", 2))
+        .unwrap();
+    let a2a = tree
+        .insert_message(assistant_msg(u2a, "a2a", 3, false))
+        .unwrap();
+    let u3a = tree.insert_message(user_msg(Some(a2a), "u3a", 4)).unwrap();
+    let _u3b = tree.insert_message(user_msg(Some(a2a), "u3b", 5)).unwrap();
+    let u2b = tree
+        .insert_message(user_msg(Some(a1_first), "u2b", 6))
+        .unwrap();
+    let _a2b = tree
+        .insert_message(assistant_msg(u2b, "a2b", 7, false))
+        .unwrap();
+
+    // Select u3a so off-active-path branch choices remember a1_first -> u2a and a2a -> u3a.
+    tree.switch_to_branch(u3a).unwrap();
+    // Add a sibling under u1 so u1 -> a1_second becomes the active choice while both
+    // nested branch choices remain remembered.
+    let a1_second = tree
+        .insert_message(assistant_msg(u1, "a1 second", 8, true))
+        .unwrap();
+
+    let expected_choices: HashMap<MessageId, MessageId> = tree.branch_choices().collect();
+    assert_eq!(expected_choices.len(), 3);
+    assert_eq!(expected_choices.get(&u1), Some(&a1_second));
+    assert_eq!(expected_choices.get(&a1_first), Some(&u2a));
+    assert_eq!(expected_choices.get(&a2a), Some(&u3a));
+
+    store
+        .save_tree_with_counted_usage(&tree, Some("unsent follow-up"))
+        .unwrap();
+
+    let mut reloaded = store.load_tree(conv.id).unwrap();
+    let reloaded_choices: HashMap<MessageId, MessageId> = reloaded.branch_choices().collect();
+    assert_eq!(reloaded_choices, expected_choices);
+    assert_eq!(reloaded.conversation().active_leaf, Some(a1_second));
+    assert_eq!(reloaded.switch_sibling(a1_second, -1).unwrap(), u3a);
+    assert_eq!(
+        store.composer_draft(Some(conv.id)).unwrap().text,
+        "unsent follow-up"
+    );
+    assert_eq!(
+        reloaded.get(a1_first).unwrap().usage.unwrap().input_tokens,
+        1_000
+    );
+    assert_eq!(store.compute_cost_summary().unwrap().total_requests, 0);
+}
