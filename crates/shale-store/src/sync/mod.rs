@@ -46,6 +46,7 @@ use self::log::{
     note_missing,
 };
 pub(crate) use self::records::accept_reset_preferences;
+pub(crate) use self::state::DEFERRED_FOLDER_PARENTS_SETTING_KEY;
 use self::state::{
     OutboxFile, SyncProfile, applied_files, begin_new_log, clear_state, incomplete_conversations,
     joining_time, load_profile, mark_sent, newest_sent_file, pending_files, refetch_lost_rows,

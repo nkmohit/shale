@@ -16,7 +16,8 @@ use super::records::{
 };
 use super::state::{
     ChangeOp, Shadow, SyncProfile, Version, all_shadows, get_shadow, has_backup_content,
-    is_in_backup, load_profile, mark_conversation_absent, put_shadow, save_profile,
+    is_in_backup, load_profile, mark_conversation_absent, put_shadow,
+    remove_deferred_folder_parent, save_profile,
 };
 use super::target::segment_name;
 use super::vault::{MAX_PLAINTEXT_BYTES, Vault, new_blob_id};
@@ -259,6 +260,9 @@ fn capture_record(
                 },
             )?;
         }
+        if key.kind == RecordKind::Folder {
+            remove_deferred_folder_parent(conn, &key.id)?;
+        }
         return Ok(Some(op(true, serde_json::Value::Null)));
     };
     let op = op(false, local.payload);
@@ -272,6 +276,9 @@ fn capture_record(
             absent: false,
         },
     )?;
+    if key.kind == RecordKind::Folder {
+        remove_deferred_folder_parent(conn, &key.id)?;
+    }
     Ok(Some(op))
 }
 

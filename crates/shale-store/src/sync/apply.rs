@@ -21,8 +21,9 @@ use super::records::{
     read_local, row_exists, save_conflict_copy, write_local,
 };
 use super::state::{
-    ChangeOp, Shadow, SyncProfile, Version, absent_records, conversation_shadows, get_shadow,
-    is_own_file, lacks_content, load_profile, mark_conversation_absent, put_shadow, save_profile,
+    ChangeOp, DeferredFolderParent, DeferredFolderParents, Shadow, SyncProfile, Version,
+    absent_records, conversation_shadows, get_shadow, is_own_file, lacks_content, load_profile,
+    mark_conversation_absent, put_shadow, save_profile,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::repo;
@@ -102,8 +103,8 @@ struct Merge<'a> {
     /// Conversations that have to be checked at the end, and whether this file
     /// deletes them.
     touched: BTreeMap<String, bool>,
-    /// Folder records whose `parent_id` was absent when first written in this segment.
-    deferred_folder_parents: BTreeMap<String, (String, Version, Value)>,
+    /// Persisted and newly encountered folder records whose `parent_id` was absent when written.
+    deferred_folder_parents: DeferredFolderParents,
 }
 
 /// Conversation that a change to `key` with this payload belongs to.
@@ -203,9 +204,13 @@ impl Merge<'_> {
             return self.take(&key, conversation_id, &op.payload, hash, incoming);
         };
         if current.hash == hash {
+            let advanced = incoming > current.version;
             let version = current.version.max(incoming);
             if current.absent {
                 return self.take(&key, conversation_id, &op.payload, hash, version);
+            }
+            if key.kind == RecordKind::Folder && advanced {
+                self.deferred_folder_parents.remove(&key.id);
             }
             return put_shadow(
                 self.conn,
@@ -306,17 +311,14 @@ impl Merge<'_> {
                 &mut self.inserted,
             )?;
             if key.kind == RecordKind::Folder {
-                match parent_of(payload) {
-                    Some(parent_id) if !row_exists(conn, "folders", parent_id)? => {
-                        self.deferred_folder_parents.insert(
-                            key.id.clone(),
-                            (parent_id.to_owned(), version, payload.clone()),
-                        );
-                    }
-                    _ => {
-                        self.deferred_folder_parents.remove(&key.id);
-                    }
-                }
+                note_folder_parent(
+                    conn,
+                    &mut self.deferred_folder_parents,
+                    &key.id,
+                    payload,
+                    version,
+                    hash,
+                )?;
             }
             return Ok(());
         }
@@ -411,16 +413,15 @@ impl Merge<'_> {
 
     fn apply_deletion(&mut self, key: &RecordKey, incoming: &Version) -> StoreResult<()> {
         add_deletion(self.conn, key, incoming)?;
-        if key.kind == RecordKind::Folder {
-            self.deferred_folder_parents.remove(&key.id);
-        }
         if key.kind == RecordKind::Conversation {
             self.touched.insert(key.id.clone(), true);
             return Ok(());
         }
-        if !delete_if_covered(self.conn, key, self.changes)?
-            && let Some(local) = read_local(self.conn, key)?
-        {
+        if delete_if_covered(self.conn, key, self.changes)? {
+            if key.kind == RecordKind::Folder {
+                self.deferred_folder_parents.remove(&key.id);
+            }
+        } else if let Some(local) = read_local(self.conn, key)? {
             self.changes.conflicts.push(kept(key, &local.payload));
         }
         Ok(())
@@ -745,61 +746,115 @@ pub(crate) fn wanted_records(conn: &Connection) -> StoreResult<Vec<Wanted>> {
     Ok(wanted)
 }
 
+/// Records or clears a folder's deferred `parent_id` link after `write_record` wrote it.
+fn note_folder_parent(
+    conn: &Connection,
+    deferred: &mut DeferredFolderParents,
+    folder_id: &str,
+    payload: &Value,
+    version: Version,
+    remote_payload_hash: String,
+) -> StoreResult<()> {
+    match parent_of(payload)
+        .map(|raw| repo::parse_id::<shale_core::FolderId>("folder parent", raw))
+        .transpose()?
+    {
+        Some(parent_id) => {
+            let parent_id = parent_id.to_string();
+            if parent_id != folder_id && !row_exists(conn, "folders", &parent_id)? {
+                deferred.insert(
+                    folder_id.to_owned(),
+                    DeferredFolderParent {
+                        parent_id,
+                        version,
+                        payload_hash: remote_payload_hash,
+                    },
+                );
+            } else {
+                deferred.remove(folder_id);
+            }
+        }
+        None => {
+            deferred.remove(folder_id);
+        }
+    }
+    Ok(())
+}
+
 /// Links deferred folder `parent_id` values once all records in a segment or reconciliation
-/// batch have been applied.
+/// batch have been applied, and persists any still-waiting links for later segments.
 ///
-/// - When the parent exists and satisfies cycle/depth constraints, `parent_id` is stored and the
-///   shadow hash is refreshed to match the local row.
+/// - When the parent exists and satisfies cycle/depth constraints, `parent_id` is stored, the
+///   shadow hash is refreshed to match the local row, and the pending entry is cleared.
 /// - When the link violates cycle/depth constraints (`InvalidInput`) or the parent is covered by
-///   a deletion, the shadow keeps the remote hash so the flattening propagates consistently.
+///   a deletion, the shadow keeps the remote hash so the flattening propagates consistently, and
+///   the pending entry is cleared.
+/// - When the child was deleted, superseded by a newer version, or edited locally, the stale
+///   pending entry is cleared without touching the local row.
 /// - When the parent is simply absent and not deleted, the shadow keeps the local hash (`NULL`
-///   parent) so this device does not rebroadcast `parent_id = NULL` and wipe nesting elsewhere.
+///   parent) so this device does not rebroadcast `parent_id = NULL` and wipe nesting elsewhere,
+///   and the pending entry stays persisted until the parent or a superseding change arrives.
 fn resolve_deferred_folder_parents(
     conn: &Connection,
-    deferred: &BTreeMap<String, (String, Version, Value)>,
+    mut deferred: DeferredFolderParents,
 ) -> StoreResult<()> {
     if deferred.is_empty() {
-        return Ok(());
+        return deferred.save(conn);
     }
-    let pairs: Vec<(String, Option<String>)> = deferred
-        .iter()
-        .map(|(id, (parent, _, _))| (id.clone(), Some(parent.clone())))
-        .collect();
+    let pairs = deferred.pairs();
     for folder_id in repo::topo_sort_folder_ids(&pairs) {
-        let Some((parent_id, version, payload)) = deferred.get(&folder_id) else {
+        let Some(entry) = deferred.get(&folder_id).cloned() else {
             continue;
         };
         let key = RecordKey::new(RecordKind::Folder, folder_id.as_str());
-        if !row_exists(conn, "folders", &folder_id)? {
-            continue;
-        }
-        let Some(shadow) = get_shadow(conn, &key)? else {
+        let Some(local) = read_local(conn, &key)? else {
+            deferred.remove(&folder_id);
             continue;
         };
-        if shadow.absent || shadow.version != *version {
+        let Some(shadow) = get_shadow(conn, &key)? else {
+            deferred.remove(&folder_id);
+            continue;
+        };
+        if shadow.absent
+            || shadow.version != entry.version
+            || has_unsent_change(&key, Some(&local), Some(&shadow))?
+        {
+            deferred.remove(&folder_id);
             continue;
         }
-        let fid = repo::parse_id::<shale_core::FolderId>("folder id", &folder_id)?;
-        let pid = repo::parse_id::<shale_core::FolderId>("folder parent", parent_id)?;
-        if row_exists(conn, "folders", parent_id)? {
+        if folder_id == entry.parent_id {
+            deferred.remove(&folder_id);
+            continue;
+        }
+        let Ok(fid) = repo::parse_id::<shale_core::FolderId>("folder id", &folder_id) else {
+            deferred.remove(&folder_id);
+            continue;
+        };
+        let Ok(pid) = repo::parse_id::<shale_core::FolderId>("folder parent", &entry.parent_id)
+        else {
+            deferred.remove(&folder_id);
+            continue;
+        };
+        if row_exists(conn, "folders", &entry.parent_id)? {
             match repo::validate_folder_parent_tx(conn, Some(fid), Some(pid)) {
                 Ok(()) => {
                     conn.execute(
                         "UPDATE folders SET parent_id = ?2 WHERE id = ?1",
-                        params![folder_id, parent_id],
+                        params![folder_id, entry.parent_id],
                     )?;
-                    if let Some(local) = read_local(conn, &key)? {
+                    if let Some(updated) = read_local(conn, &key)? {
                         put_shadow(
                             conn,
                             &key,
                             None,
                             &Shadow {
-                                hash: local.hash,
-                                version: version.clone(),
+                                hash: updated.hash,
+                                version: entry.version,
                                 absent: false,
                             },
                         )?;
                     }
+                    deferred.remove(&folder_id);
                 }
                 Err(StoreError::InvalidInput(_)) => {
                     put_shadow(
@@ -807,33 +862,35 @@ fn resolve_deferred_folder_parents(
                         &key,
                         None,
                         &Shadow {
-                            hash: payload_hash(payload)?,
-                            version: version.clone(),
+                            hash: entry.payload_hash,
+                            version: entry.version,
                             absent: false,
                         },
                     )?;
+                    deferred.remove(&folder_id);
                 }
                 Err(StoreError::NotFound { .. }) => {}
                 Err(err) => return Err(err),
             }
         } else {
-            let parent_key = RecordKey::new(RecordKind::Folder, parent_id.as_str());
+            let parent_key = RecordKey::new(RecordKind::Folder, entry.parent_id.as_str());
             let deletions = deletions_of(conn, &parent_key)?;
-            if !deletions.is_empty() && is_covered(conn, &deletions, version)? {
+            if !deletions.is_empty() && is_covered(conn, &deletions, &entry.version)? {
                 put_shadow(
                     conn,
                     &key,
                     None,
                     &Shadow {
-                        hash: payload_hash(payload)?,
-                        version: version.clone(),
+                        hash: entry.payload_hash,
+                        version: entry.version,
                         absent: false,
                     },
                 )?;
+                deferred.remove(&folder_id);
             }
         }
     }
-    Ok(())
+    deferred.save(conn)
 }
 
 /// Stores such records after they were read from the log.
@@ -866,7 +923,7 @@ pub(crate) fn complete_records(
         .collect();
     ordered_wanted.extend(rest_wanted);
     let mut found = found;
-    let mut deferred_folder_parents: BTreeMap<String, (String, Version, Value)> = BTreeMap::new();
+    let mut deferred_folder_parents = DeferredFolderParents::load(conn)?;
     for Wanted { key, version } in ordered_wanted {
         if let Some((read, payload)) = found.remove(&key)
             && read == version
@@ -881,15 +938,20 @@ pub(crate) fn complete_records(
                 changes,
                 &mut Inserted::new(),
             )?;
-            if key.kind == RecordKind::Folder
-                && let Some(parent_id) = parent_of(&payload)
-                && !row_exists(conn, "folders", parent_id)?
-            {
-                deferred_folder_parents.insert(key.id, (parent_id.to_owned(), version, payload));
+            if key.kind == RecordKind::Folder {
+                let remote_hash = payload_hash(&payload)?;
+                note_folder_parent(
+                    conn,
+                    &mut deferred_folder_parents,
+                    &key.id,
+                    &payload,
+                    version,
+                    remote_hash,
+                )?;
             }
         }
     }
-    resolve_deferred_folder_parents(conn, &deferred_folder_parents)
+    resolve_deferred_folder_parents(conn, deferred_folder_parents)
 }
 
 /// Stores content of an incomplete conversation that was read from the log.
@@ -1128,7 +1190,7 @@ pub(crate) fn apply_segment(
         changes,
         inserted: Vec::new(),
         touched: BTreeMap::new(),
-        deferred_folder_parents: BTreeMap::new(),
+        deferred_folder_parents: DeferredFolderParents::load(conn)?,
     };
     keep_branch_choices(conn, segment.ops.iter().map(|op| (op.kind, &op.payload)))?;
     let mut last_hlc = None;
@@ -1156,7 +1218,7 @@ pub(crate) fn apply_segment(
             }
         }
     }
-    resolve_deferred_folder_parents(conn, &deferred_folder_parents)?;
+    resolve_deferred_folder_parents(conn, deferred_folder_parents)?;
     for (conversation, just_deleted) in touched {
         reconcile(conn, &conversation, just_deleted, changes)?;
     }
