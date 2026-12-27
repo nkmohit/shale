@@ -1247,3 +1247,211 @@ async fn hardened_request_timeout_bounds_proxied_dns_preflight_and_transport() {
 
     srv.abort();
 }
+
+#[test]
+fn azure_openai_host_detection_rejects_spoofing_and_unrelated_hosts() {
+    use super::url::is_azure_openai_host;
+
+    for yes in [
+        "https://contoso.openai.azure.com/openai/v1",
+        "https://CONTOSO-PROD.OPENAI.AZURE.COM/openai/deployments/gpt-4o",
+        "https://contoso.openai.azure.com./openai/v1",
+        "https://contoso.cognitiveservices.azure.com/openai/deployments/gpt-4o",
+        "https://region.contoso.openai.azure.com:443/openai/v1",
+    ] {
+        let parsed = Url::parse(yes).expect("url");
+        assert!(is_azure_openai_host(&parsed), "expected match for {yes}");
+    }
+
+    for no in [
+        "https://openai.azure.com/openai/v1",
+        "https://cognitiveservices.azure.com/openai/v1",
+        "https://evil-openai.azure.com/openai/v1",
+        "https://evil-cognitiveservices.azure.com/openai/v1",
+        "https://fakeopenai.azure.com.evil.example/v1",
+        "https://contoso.openai.azure.com.evil.example/openai/deployments/gpt-4o",
+        "https://models.inference.ai.azure.com/chat/completions",
+        "https://api.openai.com/v1",
+        "https://127.0.0.1:8080/openai/deployments/gpt-4o",
+    ] {
+        let parsed = Url::parse(no).expect("url");
+        assert!(!is_azure_openai_host(&parsed), "expected reject for {no}");
+    }
+}
+
+#[test]
+fn azure_openai_base_url_query_validation_and_join_url() {
+    use super::url::{DEFAULT_AZURE_OPENAI_API_VERSION, join_url, with_azure_api_version};
+
+    // Valid single api-version query on Azure OpenAI hosts is normalized & preserved.
+    let validated = validate_base_url(
+        ProviderKind::OpenAiCompatible,
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o/?api-version=2025-01-01-preview",
+        true,
+    )
+    .expect("valid azure deployment url with api-version");
+    assert_eq!(
+        validated.url,
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2025-01-01-preview"
+    );
+    assert_eq!(
+        with_azure_api_version(join_url(&validated.url, "chat/completions")),
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2025-01-01-preview"
+    );
+
+    // Case-insensitive existing API-VERSION must not be duplicated.
+    let upper = validate_base_url(
+        ProviderKind::OpenAiCompatible,
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?API-VERSION=2024-06-01",
+        true,
+    )
+    .expect("valid azure url with uppercase API-VERSION");
+    assert_eq!(
+        with_azure_api_version(join_url(&upper.url, "chat/completions")),
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o/chat/completions?API-VERSION=2024-06-01"
+    );
+
+    // Missing api-version on deployment URL appends default GA version.
+    assert_eq!(
+        with_azure_api_version(join_url(
+            "https://contoso.openai.azure.com/openai/deployments/gpt-4o",
+            "chat/completions"
+        )),
+        format!(
+            "https://contoso.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version={DEFAULT_AZURE_OPENAI_API_VERSION}"
+        )
+    );
+    assert_eq!(
+        with_azure_api_version(join_url(
+            "https://contoso.cognitiveservices.azure.com/openai/deployments/gpt-4o",
+            "chat/completions"
+        )),
+        format!(
+            "https://contoso.cognitiveservices.azure.com/openai/deployments/gpt-4o/chat/completions?api-version={DEFAULT_AZURE_OPENAI_API_VERSION}"
+        )
+    );
+
+    // Azure /openai/v1 and non-Azure/spoofed deployment paths do not get api-version added.
+    for untouched in [
+        "https://contoso.openai.azure.com/openai/v1/chat/completions",
+        "https://contoso.openai.azure.com/openai/deployments",
+        "https://contoso.openai.azure.com/openai/deployments/",
+        "https://fakeopenai.azure.com.evil.example/openai/deployments/gpt-4o/chat/completions",
+    ] {
+        assert_eq!(
+            with_azure_api_version(untouched.to_owned()),
+            untouched,
+            "{untouched}"
+        );
+    }
+
+    // Disallowed queries, fragments, duplicates, and non-Azure query strings remain rejected.
+    for bad in [
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-key=secret",
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21&key=secret",
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21&api-version=2025-01-01-preview",
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21;key=secret",
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024%26key%3D1",
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=",
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21#frag",
+        "https://fakeopenai.azure.com.evil.example/openai/deployments/gpt-4o?api-version=2024-10-21",
+        "https://api.openai.com/v1?api-version=2024-10-21",
+        "http://contoso.openai.azure.com/openai/deployments/gpt-4o",
+    ] {
+        assert!(
+            validate_base_url(ProviderKind::OpenAiCompatible, bad, true).is_err(),
+            "expected rejection for {bad}"
+        );
+    }
+}
+
+#[test]
+fn insert_openai_auth_header_handles_azure_api_key_jwt_and_bearer_prefix() {
+    use reqwest::header::AUTHORIZATION;
+
+    use super::client::insert_openai_auth_header;
+
+    let azure_dep = "https://contoso.openai.azure.com/openai/deployments/gpt-4o";
+    let azure_v1 = "https://contoso.openai.azure.com/openai/v1";
+    let azure_cog = "https://contoso.cognitiveservices.azure.com/openai/deployments/gpt-4o";
+    let spoofed = "https://fakeopenai.azure.com.evil.example/v1";
+    let github_models = "https://models.inference.ai.azure.com";
+    let entra_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJodHRwczovL2NvZ25pdGl2ZXNlcnZpY2VzLmF6dXJlLmNvbSJ9.signature_part";
+
+    // Azure API keys -> sensitive api-key header only.
+    for url in [azure_dep, azure_v1, azure_cog] {
+        let mut headers = HeaderMap::new();
+        let key = SecretKey::new("azure-api-key-canary-123456");
+        insert_openai_auth_header(&mut headers, url, &key, "OpenAI-Compatible").unwrap();
+        let api_key = headers.get("api-key").expect("api-key header");
+        assert!(api_key.is_sensitive());
+        assert!(!format!("{api_key:?}").contains("azure-api-key-canary-123456"));
+        assert_eq!(api_key.to_str().unwrap(), "azure-api-key-canary-123456");
+        assert!(headers.get(AUTHORIZATION).is_none());
+    }
+
+    // Entra ID JWT -> sensitive Authorization: Bearer <jwt>, no api-key.
+    let mut jwt_headers = HeaderMap::new();
+    insert_openai_auth_header(
+        &mut jwt_headers,
+        azure_dep,
+        &SecretKey::new(entra_jwt),
+        "OpenAI-Compatible",
+    )
+    .unwrap();
+    let auth = jwt_headers.get(AUTHORIZATION).expect("authorization");
+    assert!(auth.is_sensitive());
+    assert_eq!(auth.to_str().unwrap(), format!("Bearer {entra_jwt}"));
+    assert!(jwt_headers.get("api-key").is_none());
+
+    // Explicitly prefixed Bearer token -> single Bearer prefix, no api-key.
+    let mut bearer_headers = HeaderMap::new();
+    insert_openai_auth_header(
+        &mut bearer_headers,
+        azure_dep,
+        &SecretKey::new("bearer explicit-entra-token"),
+        "OpenAI-Compatible",
+    )
+    .unwrap();
+    let auth = bearer_headers.get(AUTHORIZATION).expect("authorization");
+    assert!(auth.is_sensitive());
+    assert_eq!(auth.to_str().unwrap(), "Bearer explicit-entra-token");
+    assert!(bearer_headers.get("api-key").is_none());
+
+    // Empty Bearer prefix is rejected.
+    let mut empty_bearer = HeaderMap::new();
+    assert!(
+        insert_openai_auth_header(
+            &mut empty_bearer,
+            azure_dep,
+            &SecretKey::new("Bearer   "),
+            "OpenAI-Compatible",
+        )
+        .is_err()
+    );
+
+    // Non-ASCII prefix must not panic.
+    let mut utf8_headers = HeaderMap::new();
+    let _ = insert_openai_auth_header(
+        &mut utf8_headers,
+        azure_dep,
+        &SecretKey::new("ééééééé"),
+        "OpenAI-Compatible",
+    );
+
+    // Non-Azure, spoofed host, and GitHub Models keep standard Authorization: Bearer.
+    for url in [spoofed, github_models, "https://api.openai.com/v1"] {
+        let mut headers = HeaderMap::new();
+        insert_openai_auth_header(
+            &mut headers,
+            url,
+            &SecretKey::new("sk-non-azure"),
+            "OpenAI-Compatible",
+        )
+        .unwrap();
+        let auth = headers.get(AUTHORIZATION).expect("authorization");
+        assert!(auth.is_sensitive());
+        assert_eq!(auth.to_str().unwrap(), "Bearer sk-non-azure");
+        assert!(headers.get("api-key").is_none());
+    }
+}

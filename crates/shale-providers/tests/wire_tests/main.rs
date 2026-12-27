@@ -50,6 +50,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 mod anthropic_and_gemini;
+mod azure;
 mod local_models;
 mod local_runtime;
 mod openai;

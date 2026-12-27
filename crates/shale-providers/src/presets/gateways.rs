@@ -11,6 +11,12 @@ use super::{PresetCategory, ProviderPreset};
 /// Renders a validated Azure OpenAI base URL from a resource name (and optional
 /// deployment path segment).
 ///
+/// Requests sent to Azure OpenAI hosts authenticate with `api-key` for API keys
+/// (keeping `Authorization: Bearer` for Entra JWTs or `Bearer `-prefixed
+/// tokens), and requests to `/openai/deployments/{dep}` append a default
+/// `api-version` query parameter when one is not already present in the base
+/// URL.
+///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] if `resource_name` contains invalid
 /// hostname characters or if the resulting URL fails security validation.

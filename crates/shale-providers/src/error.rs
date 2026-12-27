@@ -334,7 +334,8 @@ pub type ProviderResult<T> = Result<T, ProviderError>;
 ///
 /// - Replaces every occurrence of `secret` (when at least 4 bytes long).
 /// - Removes query strings from embedded `http://` / `https://` URLs.
-/// - Redacts tokens following `Bearer `, `key=`, `api_key=` and `x-api-key:`.
+/// - Redacts tokens following `Bearer `, `key=`, `api_key=`, `api-key=`,
+///   `api-key:`, `x-api-key:`, and `x-goog-api-key:`.
 #[must_use]
 pub fn redact(text: &str, secret: Option<&SecretKey>) -> String {
     let mut out = text.to_owned();
@@ -351,10 +352,15 @@ pub fn redact(text: &str, secret: Option<&SecretKey>) -> String {
         "key=",
         "api_key=",
         "apikey=",
+        "api-key=",
         "x-api-key: ",
         "x-api-key:",
         "x-goog-api-key: ",
         "x-goog-api-key:",
+        "api-key: ",
+        "api-key:",
+        "Api-Key: ",
+        "Api-Key:",
     ] {
         out = redact_after_marker(&out, marker);
     }
@@ -1433,5 +1439,26 @@ mod tests {
             assert_eq!(err.is_transient(), expected_transient, "{err:?}");
             assert_eq!(should_fall_back(&err.class()), expected_fallback, "{err:?}");
         }
+    }
+
+    #[test]
+    fn redact_scrubs_azure_api_key_markers() {
+        let raw = "api-key: unmatched-azure-key api-key:compactsecret Api-Key: mixedcase api-key=querysecret x-api-key: anthsecret";
+        let out = redact(raw, None);
+        for secret in [
+            "unmatched-azure-key",
+            "compactsecret",
+            "mixedcase",
+            "querysecret",
+            "anthsecret",
+        ] {
+            assert!(!out.contains(secret), "leaked {secret} in `{out}`");
+        }
+        assert!(out.contains("api-key: [REDACTED]"), "{out}");
+        assert!(out.contains("Api-Key: [REDACTED]"), "{out}");
+        assert!(out.contains("api-key=[REDACTED]"), "{out}");
+        assert!(out.contains("x-api-key: [REDACTED]"), "{out}");
+        // Idempotent when run a second time.
+        assert_eq!(redact(&out, None), out);
     }
 }

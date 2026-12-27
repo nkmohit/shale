@@ -25,7 +25,7 @@ use crate::convert::{MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, attachment_text};
 use crate::error::{ProviderError, redact};
 use crate::http::{
     CONNECT_TIMEOUT, HardenedClient, ProxyMode, ReqCtx, RetryRule, build_hardened_client, join_url,
-    read_body_strict, send_request, send_request_no_redirect_error,
+    read_body_strict, send_request, send_request_no_redirect_error, with_azure_api_version,
 };
 use crate::traits::{ChatRequest, FinishReason, PartStream, StreamPart};
 use crate::url_context::{MAX_URL_REDIRECTS, validate_context_url};
@@ -205,7 +205,7 @@ pub(crate) async fn generate_images(
         ctx,
     } = endpoint;
     let prompt = image_prompt(req, ctx.label)?;
-    let url = join_url(api_base, "images/generations");
+    let url = with_azure_api_version(join_url(api_base, "images/generations"));
     // `response_format` is left out: GPT Image models have no such parameter, and
     // both reply forms are handled below.
     let body = json!({ "model": req.model, "prompt": prompt, "n": 1 });

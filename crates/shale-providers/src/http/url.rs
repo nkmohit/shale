@@ -78,14 +78,107 @@ pub(crate) fn is_local_address(raw: &str) -> bool {
     })
 }
 
+/// Default GA Azure OpenAI REST API version appended to deployment URLs when
+/// `api-version` is omitted from the configured base URL.
+pub(crate) const DEFAULT_AZURE_OPENAI_API_VERSION: &str = "2024-10-21";
+
+/// Returns whether `host` is a strict subdomain of `suffix` with non-empty DNS
+/// labels (rejecting bare apexes, missing dot boundaries, and empty labels).
+fn is_subdomain_of(host: &str, suffix: &str) -> bool {
+    host.strip_suffix(suffix)
+        .and_then(|prefix| prefix.strip_suffix('.'))
+        .is_some_and(|prefix| !prefix.is_empty() && prefix.split('.').all(|l| !l.is_empty()))
+}
+
+/// Returns whether `url` targets an Azure OpenAI resource endpoint
+/// (`*.openai.azure.com` or `*.cognitiveservices.azure.com`).
+///
+/// Unrelated Azure hosts such as `models.inference.ai.azure.com` (GitHub
+/// Models) and spoofing domains such as `evil-openai.azure.com` or
+/// `fakeopenai.azure.com.evil.example` return `false`.
+pub(crate) fn is_azure_openai_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    is_subdomain_of(&host, "openai.azure.com")
+        || is_subdomain_of(&host, "cognitiveservices.azure.com")
+}
+
+/// Returns whether `raw` parses as an Azure OpenAI resource URL.
+pub(crate) fn is_azure_openai_url(raw: &str) -> bool {
+    Url::parse(raw.trim()).is_ok_and(|url| is_azure_openai_host(&url))
+}
+
+/// Returns whether `url`'s path begins with `/openai/deployments/<deployment>`.
+pub(crate) fn is_azure_deployment_path(url: &Url) -> bool {
+    let mut segments = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|seg| !seg.is_empty());
+    matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some(a), Some(b), Some(_))
+            if a.eq_ignore_ascii_case("openai") && b.eq_ignore_ascii_case("deployments")
+    )
+}
+
+fn is_valid_azure_api_version(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn has_only_valid_api_version_query(url: &Url) -> bool {
+    if url.fragment().is_some() {
+        return false;
+    }
+    let Some(query) = url.query() else {
+        return false;
+    };
+    let Some((key, value)) = query.split_once('=') else {
+        return false;
+    };
+    !value.contains('=')
+        && !value.contains('&')
+        && !value.contains(';')
+        && key.eq_ignore_ascii_case("api-version")
+        && is_valid_azure_api_version(value)
+}
+
+/// Appends [`DEFAULT_AZURE_OPENAI_API_VERSION`] to Azure OpenAI deployment
+/// URLs (`/openai/deployments/<deployment>`) when no `api-version` query
+/// parameter is already present. Leaves `/openai/v1` and non-Azure URLs
+/// unchanged.
+pub(crate) fn with_azure_api_version(url_str: String) -> String {
+    let Ok(parsed) = Url::parse(&url_str) else {
+        return url_str;
+    };
+    if !is_azure_openai_host(&parsed) || !is_azure_deployment_path(&parsed) {
+        return url_str;
+    }
+    if parsed
+        .query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("api-version"))
+    {
+        return url_str;
+    }
+    let sep = if parsed.query().is_some() { '&' } else { '?' };
+    format!("{url_str}{sep}api-version={DEFAULT_AZURE_OPENAI_API_VERSION}")
+}
+
 /// Validates and normalizes a provider base URL.
 ///
 /// Rules: must parse; no control characters; scheme `http`/`https`; no
-/// embedded credentials, query, or fragment; no link-local, unspecified,
-/// CGNAT, reserved, transition, multicast, or cloud metadata addresses; plain
-/// `http://` is only allowed for loopback hosts, or for private-network LAN
-/// hosts on local providers (Ollama / LM Studio). All non-loopback custom
-/// endpoints require `https://`.
+/// embedded credentials or fragment; no query string (except a single valid
+/// `api-version` parameter on Azure OpenAI endpoints); no link-local,
+/// unspecified, CGNAT, reserved, transition, multicast, or cloud metadata
+/// addresses; plain `http://` is only allowed for loopback hosts, or for
+/// private-network LAN hosts on local providers (Ollama / LM Studio). All
+/// non-loopback custom endpoints require `https://`.
 pub(crate) fn validate_base_url(
     kind: ProviderKind,
     raw: &str,
@@ -123,10 +216,21 @@ pub(crate) fn validate_base_url(
             "{label}: base URL must not embed credentials; store the key in the keychain"
         )));
     }
-    if url.query().is_some() || url.fragment().is_some() {
+    if url.fragment().is_some() {
         return Err(ProviderError::InvalidConfig(format!(
             "{label}: base URL must not contain a query string or fragment"
         )));
+    }
+    if url.query().is_some() {
+        let allow_azure_api_version =
+            matches!(kind, ProviderKind::OpenAiCompatible | ProviderKind::OpenAi)
+                && is_azure_openai_host(&url)
+                && has_only_valid_api_version_query(&url);
+        if !allow_azure_api_version {
+            return Err(ProviderError::InvalidConfig(format!(
+                "{label}: base URL must not contain a query string or fragment"
+            )));
+        }
     }
     if url.host().is_none() {
         return Err(ProviderError::InvalidConfig(format!(
@@ -151,7 +255,10 @@ pub(crate) fn validate_base_url(
             )));
         }
     }
-    let normalized = candidate.trim_end_matches('/').to_owned();
+    let normalized = match candidate.split_once('?') {
+        Some((path, query)) => format!("{}?{query}", path.trim_end_matches('/')),
+        None => candidate.trim_end_matches('/').to_owned(),
+    };
     Ok(BaseUrl {
         url: normalized,
         host_class,
@@ -167,13 +274,21 @@ pub fn is_loopback_base_url(kind: ProviderKind, raw: &str) -> bool {
     validate_base_url(kind, raw, false).is_ok_and(|base| base.host_class == HostClass::Loopback)
 }
 
-/// Joins a base URL and a path segment with exactly one `/`.
+/// Joins a base URL and a path segment with exactly one `/`, preserving any
+/// query string on `base`.
 pub(crate) fn join_url(base: &str, path: &str) -> String {
-    format!(
-        "{}/{}",
-        base.trim_end_matches('/'),
-        path.trim_start_matches('/')
-    )
+    match base.split_once('?') {
+        Some((prefix, query)) => format!(
+            "{}/{}?{query}",
+            prefix.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        ),
+        None => format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        ),
+    }
 }
 
 /// Whether a URL path segment names an API version (`v1`, `v1beta`, `v0`, ...).

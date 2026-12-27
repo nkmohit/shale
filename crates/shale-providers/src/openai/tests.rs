@@ -1156,3 +1156,54 @@ fn pdf_attachment_is_not_sent_natively_or_as_raw_text_for_fallback_providers() {
         );
     }
 }
+
+#[test]
+fn azure_openai_provider_headers_and_redaction() {
+    let secret = "azure-secret-canary-9630";
+    let dep_cfg = card("https://contoso.openai.azure.com/openai/deployments/gpt-4o");
+    let p = OpenAiProvider::new(&dep_cfg, Some(SecretKey::new(secret))).expect("provider");
+    assert!(!format!("{p:?}").contains(secret));
+    let headers = p.build_headers(true).expect("headers");
+    let api_key = headers.get("api-key").expect("api-key header");
+    assert!(api_key.is_sensitive());
+    assert!(!format!("{api_key:?}").contains(secret));
+    assert_eq!(api_key.to_str().expect("str"), secret);
+    assert!(headers.get("authorization").is_none());
+
+    let custom_cfg = card(
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2025-01-01-preview",
+    );
+    let custom = OpenAiProvider::new(&custom_cfg, Some(SecretKey::new(secret))).expect("provider");
+    assert_eq!(
+        custom.api_base(),
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2025-01-01-preview"
+    );
+
+    let v1_cfg = card("https://contoso.openai.azure.com/openai/v1");
+    let v1 = OpenAiProvider::new(&v1_cfg, Some(SecretKey::new(secret))).expect("provider");
+    let v1_headers = v1.build_headers(true).expect("headers");
+    assert_eq!(
+        v1_headers.get("api-key").and_then(|v| v.to_str().ok()),
+        Some(secret)
+    );
+    assert!(v1_headers.get("authorization").is_none());
+
+    let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_bytes";
+    let jwt_provider = OpenAiProvider::new(&dep_cfg, Some(SecretKey::new(jwt))).expect("provider");
+    let jwt_headers = jwt_provider.build_headers(true).expect("headers");
+    assert!(jwt_headers.get("api-key").is_none());
+    let auth = jwt_headers.get("authorization").expect("authorization");
+    assert!(auth.is_sensitive());
+    assert_eq!(auth.to_str().expect("str"), format!("Bearer {jwt}"));
+
+    let spoof_cfg = card("https://fakeopenai.azure.com.evil.example/v1");
+    let spoof = OpenAiProvider::new(&spoof_cfg, Some(SecretKey::new(secret))).expect("provider");
+    let spoof_headers = spoof.build_headers(true).expect("headers");
+    assert!(spoof_headers.get("api-key").is_none());
+    assert_eq!(
+        spoof_headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {secret}").as_str())
+    );
+}
