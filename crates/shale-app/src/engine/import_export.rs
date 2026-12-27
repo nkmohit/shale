@@ -233,13 +233,9 @@ pub(super) async fn handle_bulk_export_conversations(
     }
     let export_dir_override = state.config.export_dir_override.clone();
     let task_state = Arc::clone(state);
-    let cancel_flag = cancel.flag();
-    let bridge_cancel = cancel.clone();
-    let bridge = tokio::spawn(async move {
-        bridge_cancel.cancelled().await;
-    });
+    let blocking_cancel = cancel.clone();
     let res = tokio::task::spawn_blocking(move || {
-        if cancel_flag.load(Ordering::Acquire) {
+        if blocking_cancel.is_cancelled() {
             return Ok::<_, shale_store::StoreError>(None);
         }
         let base_dir = default_export_dir(export_dir_override.as_deref());
@@ -248,11 +244,12 @@ pub(super) async fn handle_bulk_export_conversations(
         let mut exported = 0usize;
         let mut failed = 0usize;
         let mut first_error: Option<String> = None;
+        let mut total_redactions = RedactionCounts::default();
         for id in unique_ids {
-            if cancel_flag.load(Ordering::Acquire) {
+            if blocking_cancel.is_cancelled() {
                 return Ok(None);
             }
-            let result = (|| -> shale_store::StoreResult<()> {
+            let result = (|| -> shale_store::StoreResult<RedactionCounts> {
                 let mut tree = match task_state.cached_tree_clone(id) {
                     Some(tree) => tree,
                     None => task_state.load_tree_blocking(id)?,
@@ -269,18 +266,21 @@ pub(super) async fn handle_bulk_export_conversations(
                 }
                 let title = export_title(&tree, format);
                 let target = batch_dir.join(sanitize_export_filename(&title, format));
-                let (payload, _redactions) = render_export(&task_state.store, &tree, format)?;
-                if cancel_flag.load(Ordering::Acquire) {
-                    return Ok(());
+                let (payload, redactions) = render_export(&task_state.store, &tree, format)?;
+                if blocking_cancel.is_cancelled() {
+                    return Ok(RedactionCounts::default());
                 }
                 write_generated_file(&target, "conversation", payload.as_bytes(), false)?;
-                Ok(())
+                Ok(redactions)
             })();
-            if cancel_flag.load(Ordering::Acquire) {
+            if blocking_cancel.is_cancelled() {
                 return Ok(None);
             }
             match result {
-                Ok(()) => exported += 1,
+                Ok(redactions) => {
+                    exported += 1;
+                    add_redaction_counts(&mut total_redactions, redactions);
+                }
                 Err(err) => {
                     tracing::warn!(%id, error = %err, "bulk export failed for chat");
                     if first_error.is_none() {
@@ -290,11 +290,15 @@ pub(super) async fn handle_bulk_export_conversations(
                 }
             }
         }
-        Ok(Some((batch_dir, exported, failed, first_error)))
+        Ok(Some((
+            batch_dir,
+            exported,
+            failed,
+            first_error,
+            total_redactions,
+        )))
     })
     .await;
-
-    bridge.abort();
 
     if cancel.is_cancelled() {
         return;
@@ -304,18 +308,20 @@ pub(super) async fn handle_bulk_export_conversations(
     }
     match res {
         Ok(Ok(None)) => {}
-        Ok(Ok(Some((batch_dir, exported, 0, _)))) => {
+        Ok(Ok(Some((batch_dir, exported, 0, _, redactions)))) => {
+            let redaction_note = bulk_html_redaction_note(format, exported, redactions);
             state.notify(
                 NotificationLevel::Success,
                 "Bulk export complete",
                 format!(
-                    "Exported {exported} chat{} to {}.",
+                    "Exported {exported} chat{} to {}.{redaction_note}",
                     if exported == 1 { "" } else { "s" },
                     shown_path(&batch_dir)
                 ),
             );
         }
-        Ok(Ok(Some((batch_dir, exported, failed, first_error)))) => {
+        Ok(Ok(Some((batch_dir, exported, failed, first_error, redactions)))) => {
+            let redaction_note = bulk_html_redaction_note(format, exported, redactions);
             let detail = first_error
                 .map(|err| format!(" First error: {err}"))
                 .unwrap_or_default();
@@ -323,7 +329,7 @@ pub(super) async fn handle_bulk_export_conversations(
                 NotificationLevel::Warning,
                 "Bulk export finished with errors",
                 format!(
-                    "Exported {exported} chat{} to {}, failed {failed}.{detail}",
+                    "Exported {exported} chat{} to {}, failed {failed}.{redaction_note}{detail}",
                     if exported == 1 { "" } else { "s" },
                     shown_path(&batch_dir)
                 ),
@@ -355,13 +361,9 @@ async fn handle_export_conversation(
     let state_for_overlay = Arc::clone(state);
     let export_dir_override = state.config.export_dir_override.clone();
     let flatpak_sandbox = state.config.flatpak_sandbox;
-    let cancel_flag = cancel.flag();
-    let bridge_cancel = cancel.clone();
-    let bridge = tokio::spawn(async move {
-        bridge_cancel.cancelled().await;
-    });
+    let blocking_cancel = cancel.clone();
     let res = tokio::task::spawn_blocking(move || {
-        if cancel_flag.load(Ordering::Acquire) {
+        if blocking_cancel.is_cancelled() {
             return Ok(ExportOutcome::Cancelled);
         }
         // The write would succeed, but only inside the sandbox.
@@ -384,7 +386,7 @@ async fn handle_export_conversation(
             Some(tree) => tree,
             None => state_for_overlay.load_tree_blocking(conversation_id)?,
         };
-        if cancel_flag.load(Ordering::Acquire) {
+        if blocking_cancel.is_cancelled() {
             return Ok(ExportOutcome::Cancelled);
         }
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
@@ -406,7 +408,7 @@ async fn handle_export_conversation(
             ExportDestination::Picked { path, .. } => path.clone(),
         };
         let (payload, redactions) = render_export(&state_for_overlay.store, &tree, format)?;
-        if cancel_flag.load(Ordering::Acquire) {
+        if blocking_cancel.is_cancelled() {
             return Ok(ExportOutcome::Cancelled);
         }
         let result = match &destination {
@@ -445,8 +447,6 @@ async fn handle_export_conversation(
         })
     })
     .await;
-
-    bridge.abort();
 
     if cancel.is_cancelled() {
         return;
@@ -558,6 +558,40 @@ fn report_html_export(
         )
     } else {
         String::new()
+    }
+}
+
+fn add_redaction_counts(total: &mut RedactionCounts, added: RedactionCounts) {
+    let RedactionCounts {
+        keys,
+        folder_paths,
+        mail_addresses,
+        web_address_details,
+    } = added;
+    total.keys = total.keys.saturating_add(keys);
+    total.folder_paths = total.folder_paths.saturating_add(folder_paths);
+    total.mail_addresses = total.mail_addresses.saturating_add(mail_addresses);
+    total.web_address_details = total
+        .web_address_details
+        .saturating_add(web_address_details);
+}
+
+/// Formats the redaction summary appended to a bulk HTML export notification.
+fn bulk_html_redaction_note(
+    format: ExportFormat,
+    exported: usize,
+    redactions: RedactionCounts,
+) -> String {
+    match format {
+        ExportFormat::Html(options) if options.redact && exported > 0 => {
+            let reminder = if exported == 1 {
+                "Read the file before you share it."
+            } else {
+                "Read the files before you share them."
+            };
+            format!(" Redaction replaced: {}. {reminder}", redactions.summary())
+        }
+        _ => String::new(),
     }
 }
 

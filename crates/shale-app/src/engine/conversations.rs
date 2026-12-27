@@ -1045,6 +1045,9 @@ pub(super) async fn handle_add_conversation_tag(
                 .emit_conversation_summary_updated(conversation_id)
                 .await;
         }
+        Ok(Err(shale_store::StoreError::InvalidInput(msg))) => {
+            state.notify(NotificationLevel::Warning, "Cannot Add Tag", msg);
+        }
         Ok(Err(err)) => {
             state.notify(
                 NotificationLevel::Error,
