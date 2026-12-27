@@ -111,12 +111,74 @@ enum ReleaseUrlDecision {
     Block,
 }
 
+/// Returns `true` if the authority of `raw` contains `@`, which marks embedded
+/// credentials even when they are empty (`https://@host`) and `Url::parse`
+/// strips them.
+fn authority_has_at(raw: &str) -> bool {
+    let rest = if let Some(rest) = raw.strip_prefix("//") {
+        rest
+    } else if let Some((_, after_colon)) = raw.split_once(':') {
+        after_colon.trim_start_matches(['/', '\\'])
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    authority.contains('@')
+}
+
+/// Returns `true` if both the raw pre-normalization path and parsed URL path
+/// strictly reside under `/nkmohit/shale/releases` with safe allowlisted
+/// segments (no dot-segments, backslashes, or percent-encoded traversal).
+fn is_safe_official_release_path(raw_url: &str, parsed_path: &str) -> bool {
+    let Some((scheme, after_scheme)) = raw_url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let after_auth_idx = after_scheme
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let after_auth = &after_scheme[after_auth_idx..];
+    if !after_auth.starts_with('/') {
+        return false;
+    }
+    let raw_path_end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
+    let raw_path = &after_auth[..raw_path_end];
+    if raw_path != parsed_path {
+        return false;
+    }
+
+    let Some(rest) = parsed_path.strip_prefix("/nkmohit/shale/releases") else {
+        return false;
+    };
+    if rest.is_empty() || rest == "/" {
+        return true;
+    }
+    let Some(tail) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let tail = tail.strip_suffix('/').unwrap_or(tail);
+    if tail.is_empty() {
+        return false;
+    }
+    tail.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.contains("..")
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    })
+}
+
 fn classify_release_url(raw_url: &str) -> ReleaseUrlDecision {
     if raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return ReleaseUrlDecision::Block;
     }
     let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || authority_has_at(trimmed) {
         return ReleaseUrlDecision::Block;
     }
     let Some(url) = parse_link(trimmed) else {
@@ -125,16 +187,13 @@ fn classify_release_url(raw_url: &str) -> ReleaseUrlDecision {
     if url.scheme() != "https" || has_user_info(&url) {
         return ReleaseUrlDecision::Block;
     }
-    let path = url.path();
-    let is_official_release_path =
-        path == "/nkmohit/shale/releases" || path.starts_with("/nkmohit/shale/releases/");
     if url.port().is_none()
         && let Some(url::Host::Domain(domain)) = url.host()
         && domain
-            .trim_end_matches('.')
+            .strip_suffix('.')
+            .unwrap_or(domain)
             .eq_ignore_ascii_case("github.com")
-        && is_official_release_path
-        && !path.contains('\\')
+        && is_safe_official_release_path(trimmed, url.path())
     {
         return ReleaseUrlDecision::OpenDirectly(url);
     }
@@ -807,23 +866,48 @@ mod tests {
 
     #[test]
     fn release_url_classifier_allows_official_github_and_blocks_unsafe_schemes() {
-        assert!(matches!(
-            classify_release_url("https://github.com/nkmohit/shale/releases/tag/v0.2.0"),
-            ReleaseUrlDecision::OpenDirectly(_)
-        ));
-        assert!(matches!(
-            classify_release_url("https://github.com/nkmohit/shale/releases"),
-            ReleaseUrlDecision::OpenDirectly(_)
-        ));
-        assert!(matches!(
-            classify_release_url("https://releases.example.com/shale/v0.2.0"),
-            ReleaseUrlDecision::ConfirmHttps(_)
-        ));
-        // Path traversal out of /nkmohit/shale/releases/ must not open directly.
-        assert!(matches!(
-            classify_release_url("https://github.com/nkmohit/shale/releases/../../other/repo"),
-            ReleaseUrlDecision::ConfirmHttps(_)
-        ));
+        for direct in [
+            "https://github.com/nkmohit/shale/releases/tag/v0.2.0",
+            "https://github.com/nkmohit/shale/releases/tag/v0.2.0-rc.1+build.4",
+            "https://github.com/nkmohit/shale/releases/latest",
+            "https://github.com/nkmohit/shale/releases",
+            "https://github.com/nkmohit/shale/releases/",
+            "https://github.com./nkmohit/shale/releases/tag/v0.2.0",
+        ] {
+            assert!(
+                matches!(
+                    classify_release_url(direct),
+                    ReleaseUrlDecision::OpenDirectly(_)
+                ),
+                "must open directly: `{direct}`"
+            );
+        }
+
+        // Non-official hosts, multi-dot hosts, and raw or percent-encoded path traversal
+        // out of /nkmohit/shale/releases/ must require confirmation rather than opening directly.
+        for confirm in [
+            "https://releases.example.com/shale/v0.2.0",
+            "https://github.com.evil.com/nkmohit/shale/releases/tag/v0.1.0",
+            "https://github.com../nkmohit/shale/releases/tag/v0.1.0",
+            "https://github.com/nkmohit/shale/releases/../../other/repo",
+            "https://github.com/nkmohit/shale/releases/%2e%2e%2f%2e%2e%2fother/repo",
+            "https://github.com/nkmohit/shale/releases/%2E%2E%5C%2E%2E%5Cother/repo",
+            "https://github.com/nkmohit/shale/releases/..%2f..%2fother/repo",
+            "https://github.com/nkmohit/shale/releases/tag/v1%2f..%2f..%2fother/repo",
+            "https://github.com/nkmohit/shale/releases/tag/v1%252f..%252f..%252fother/repo",
+            "https://github.com/nkmohit/shale/releases/tag/v0.2.0/..",
+            "https://github.com/nkmohit/shale/releases/./tag/v0.2.0",
+            r"https://github.com/nkmohit/shale/releases\tag\v0.2.0",
+        ] {
+            assert!(
+                matches!(
+                    classify_release_url(confirm),
+                    ReleaseUrlDecision::ConfirmHttps(_)
+                ),
+                "must require confirmation (not open directly): `{confirm}`"
+            );
+        }
+
         for blocked in [
             "",
             "http://github.com/nkmohit/shale/releases/tag/v0.2.0",
@@ -831,6 +915,9 @@ mod tests {
             "javascript:alert(1)",
             "mailto:security@example.com",
             "https://user:pass@github.com/nkmohit/shale/releases/tag/v0.2.0",
+            "https://github.com@evil.com/nkmohit/shale/releases/tag/v0.1.0",
+            "https://@github.com/nkmohit/shale/releases/tag/v0.1.0",
+            "https://:@github.com/nkmohit/shale/releases/tag/v0.1.0",
             "https://github.com/nkmohit/shale/releases/tag/v0.2.0\n",
         ] {
             assert_eq!(

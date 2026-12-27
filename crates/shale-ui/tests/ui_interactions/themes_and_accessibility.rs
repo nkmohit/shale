@@ -1640,8 +1640,8 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
         let general_switches = window.find_all_by_role(gpui_kit::Role::Switch);
         assert_eq!(
             general_switches.len(),
-            6,
-            "expected all 6 Settings -> General switches to be observed"
+            7,
+            "expected all 7 Settings -> General switches to be observed"
         );
         assert_all_controls_have_distinct_names(
             &general_switches,
@@ -1674,6 +1674,11 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
                 "general-system-notifications",
                 "System notifications",
                 view.read(cx).state().system_notifications,
+            ),
+            (
+                "general-check-updates-on-startup",
+                "Check for updates on startup",
+                view.read(cx).state().check_updates_on_startup,
             ),
         ];
 
@@ -1738,6 +1743,37 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
         assert_eq!(
             window.find_by_label("Show message timestamps").checked(),
             Some(initial_timestamps)
+        );
+
+        // Scroll to the Updates card and verify keyboard toggling of the startup update switch.
+        window.scroll(
+            "settings-content-pane",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-5000.))),
+            cx,
+        );
+        window.render_frame(cx);
+        let initial_check_updates = view.read(cx).state().check_updates_on_startup;
+        window.click("general-check-updates-on-startup", cx);
+        assert_eq!(
+            view.read(cx).state().check_updates_on_startup,
+            !initial_check_updates
+        );
+        assert_eq!(
+            window
+                .find_by_label("Check for updates on startup")
+                .checked(),
+            Some(!initial_check_updates)
+        );
+        window.press("space", cx);
+        assert_eq!(
+            view.read(cx).state().check_updates_on_startup,
+            initial_check_updates
+        );
+        assert_eq!(
+            window
+                .find_by_label("Check for updates on startup")
+                .checked(),
+            Some(initial_check_updates)
         );
 
         // 2. Audit switches on every Settings tab so no unlabeled switch slips through. The match

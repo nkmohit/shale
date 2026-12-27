@@ -429,3 +429,141 @@ async fn opt_in_check_updates_on_startup_persists_and_respects_local_only_preset
 
     srv.task.abort();
 }
+
+#[tokio::test]
+async fn opt_in_startup_update_check_respects_model_params_local_only_and_fails_closed() {
+    let payload = b"startup-privacy-payload".to_vec();
+    let digest = sha256_hex(&payload);
+    let srv = spawn_mock_signed_release_server(payload, digest).await;
+
+    // 1. Persisted `model_params.local_only = true` without any `ui.active_preset_id`
+    // must suppress the automatic startup update check.
+    {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("local_only_pref.db");
+        let secrets = Arc::new(MemorySecretStore::new());
+        {
+            let store = Store::open(&db_path, secrets.clone()).unwrap();
+            let prefs = AppPreferences {
+                check_updates_on_startup: true,
+                model_params: ModelParams {
+                    local_only: true,
+                    ..ModelParams::default()
+                },
+                ..AppPreferences::default()
+            };
+            store
+                .set_setting_json("ui.preferences.v1", &prefs)
+                .expect("persist preferences");
+        }
+
+        let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+        let cfg = base_test_config()
+            .with_update_endpoint(srv.endpoint.clone())
+            .with_update_public_key(srv.public_key.clone());
+        let (handle, mut rx) =
+            ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+        let prefs = wait_bootstrap(&mut rx).await;
+        assert!(prefs.check_updates_on_startup);
+        assert!(prefs.model_params.local_only);
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            srv.hits.load(Ordering::SeqCst),
+            0,
+            "model_params.local_only=true must suppress automatic startup update check"
+        );
+        handle.shutdown();
+    }
+
+    // 2. Unparseable `ui.active_preset_id` must fail closed and suppress the startup check.
+    {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("unparseable_preset.db");
+        let secrets = Arc::new(MemorySecretStore::new());
+        {
+            let store = Store::open(&db_path, secrets.clone()).unwrap();
+            let prefs = AppPreferences {
+                check_updates_on_startup: true,
+                model_params: ModelParams {
+                    local_only: false,
+                    ..ModelParams::default()
+                },
+                ..AppPreferences::default()
+            };
+            store
+                .set_setting_json("ui.preferences.v1", &prefs)
+                .expect("persist preferences");
+            store
+                .set_setting("ui.active_preset_id", "corrupt-not-a-uuid")
+                .expect("persist invalid preset id");
+        }
+
+        let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+        let cfg = base_test_config()
+            .with_update_endpoint(srv.endpoint.clone())
+            .with_update_public_key(srv.public_key.clone());
+        let (handle, mut rx) =
+            ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+        let prefs = wait_bootstrap(&mut rx).await;
+        assert!(prefs.check_updates_on_startup);
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            srv.hits.load(Ordering::SeqCst),
+            0,
+            "unparseable active preset id must fail closed and suppress startup update check"
+        );
+        handle.shutdown();
+    }
+
+    // 3. Restored local-only startup conversation suppresses the startup check even when
+    // global `model_params.local_only` is false and no preset is active.
+    {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("restored_local_conv.db");
+        let secrets = Arc::new(MemorySecretStore::new());
+        let conv_id;
+        {
+            let store = Store::open(&db_path, secrets.clone()).unwrap();
+            let prefs = AppPreferences {
+                check_updates_on_startup: true,
+                model_params: ModelParams {
+                    local_only: false,
+                    ..ModelParams::default()
+                },
+                ..AppPreferences::default()
+            };
+            store
+                .set_setting_json("ui.preferences.v1", &prefs)
+                .expect("persist preferences");
+            let mut conv = shale_core::Conversation::new("Private local thread");
+            conv.model_params = Some(ModelParams {
+                local_only: true,
+                ..ModelParams::default()
+            });
+            conv_id = conv.id;
+            store.create_conversation(&conv).expect("create local conv");
+        }
+
+        let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+        let mut cfg = base_test_config()
+            .with_update_endpoint(srv.endpoint.clone())
+            .with_update_public_key(srv.public_key.clone());
+        cfg.initial_conversation = shale_app::engine::InitialConversation::Saved(conv_id);
+        let (handle, mut rx) =
+            ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+        let prefs = wait_bootstrap(&mut rx).await;
+        assert!(prefs.check_updates_on_startup);
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            srv.hits.load(Ordering::SeqCst),
+            0,
+            "restored local-only conversation must suppress automatic startup update check"
+        );
+        handle.shutdown();
+    }
+
+    srv.task.abort();
+}

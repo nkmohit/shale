@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use shale_core::{
-    AppPreferences, AssistantPreset, CoreEvent, ImportedZedTheme, ModelPricing, NotificationLevel,
-    PresetId, PromptImportMode, PromptLibrary, PromptTemplate, ProviderPrice, SpendGuardrail,
-    SpendScope, StoredData, UpdateCheckStatus, UpdateDownloadStatus, import_zed_themes,
+    AppPreferences, AssistantPreset, CoreEvent, ImportedZedTheme, LOCAL_PRIVATE_PRESET_ID,
+    ModelPricing, NotificationLevel, PresetId, PromptImportMode, PromptLibrary, PromptTemplate,
+    ProviderPrice, SpendGuardrail, SpendScope, StoredData, UpdateCheckStatus, UpdateDownloadStatus,
+    import_zed_themes,
 };
 use shale_providers::{
     LinuxPackageFormat, UpdateChecker, UpdateDownloadOptions, UpdateDownloadPhase, UpdateError,
@@ -110,37 +111,129 @@ enum UpdateCheckTrigger {
     Startup,
 }
 
-async fn active_preset_stays_local(state: &Arc<EngineState>) -> bool {
-    let store = Arc::clone(&state.store);
-    tokio::task::spawn_blocking(move || {
-        let Ok(Some(active_id)) = store.get_setting(ACTIVE_PRESET_SETTING_KEY) else {
-            return false;
-        };
-        let Ok(preset_id) = active_id.parse::<PresetId>() else {
-            return false;
-        };
-        store.list_presets().is_ok_and(|presets| {
-            presets
-                .iter()
-                .any(|preset| preset.id == preset_id && keeps_voice_local(preset))
-        })
-    })
-    .await
-    .unwrap_or(false)
+/// Fail-closed check for whether the persisted active assistant preset requires
+/// suppressing outbound startup update checks.
+///
+/// Returns `false` only when no active preset is stored (`Ok(None)` or blank)
+/// or when the active preset is cleanly read and does not stay local. Store
+/// errors, unparseable non-empty preset IDs, and missing/unrecognized preset
+/// IDs (including `LOCAL_PRIVATE_PRESET_ID`) return `true`.
+fn active_preset_stays_local_in_store(store: &Store) -> bool {
+    let active_raw = match store.get_setting(ACTIVE_PRESET_SETTING_KEY) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return false,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "could not read active preset setting; skipping startup update check"
+            );
+            return true;
+        }
+    };
+    let trimmed = active_raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(preset_id) = trimmed.parse::<PresetId>() else {
+        tracing::warn!(
+            "stored active preset id could not be parsed; skipping startup update check"
+        );
+        return true;
+    };
+    if preset_id == LOCAL_PRIVATE_PRESET_ID {
+        return true;
+    }
+    match store.get_preset(preset_id) {
+        Ok(preset) => keeps_voice_local(&preset),
+        Err(shale_store::StoreError::NotFound { .. }) => {
+            tracing::warn!(
+                %preset_id,
+                "stored active preset id was not found; skipping startup update check"
+            );
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                %preset_id,
+                "could not read active preset; skipping startup update check"
+            );
+            true
+        }
+    }
 }
 
-/// Runs one opt-in background update check at startup, skipping cleanly if a
-/// local-only preset is active or the engine is shutting down.
-pub(super) fn spawn_startup_update_check(state: &Arc<EngineState>) {
+/// Fail-closed check for whether a restored startup conversation is local-only.
+fn conversation_stays_local_in_store(store: &Store, conversation_id: ConversationId) -> bool {
+    let conversation = match store.get_conversation(conversation_id) {
+        Ok(conversation) => conversation,
+        Err(shale_store::StoreError::NotFound { .. }) => return false,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                %conversation_id,
+                "could not read startup conversation; skipping startup update check"
+            );
+            return true;
+        }
+    };
+    if let Some(params) = conversation.model_params {
+        return params.local_only;
+    }
+    let Some(preset_id) = conversation.preset_id else {
+        return false;
+    };
+    if preset_id == LOCAL_PRIVATE_PRESET_ID {
+        return true;
+    }
+    match store.get_preset(preset_id) {
+        Ok(preset) => keeps_voice_local(&preset),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                %preset_id,
+                "could not read preset for startup conversation; skipping startup update check"
+            );
+            true
+        }
+    }
+}
+
+async fn active_preset_stays_local(
+    state: &Arc<EngineState>,
+    initial_conv_id: Option<ConversationId>,
+) -> bool {
+    let prefs = state.current_preferences();
+    if !prefs.check_updates_on_startup || prefs.model_params.local_only {
+        return true;
+    }
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        active_preset_stays_local_in_store(&store)
+            || initial_conv_id
+                .is_some_and(|conv_id| conversation_stays_local_in_store(&store, conv_id))
+    })
+    .await
+    .unwrap_or(true)
+}
+
+/// Runs one opt-in background update check at startup, skipping cleanly if
+/// local-only preferences, active preset, or restored conversation forbid
+/// outbound checks, if store state is unreadable (fail-closed), or if the
+/// engine is shutting down.
+pub(super) fn spawn_startup_update_check(
+    state: &Arc<EngineState>,
+    initial_conv_id: Option<ConversationId>,
+) {
     let s = Arc::clone(state);
     tokio::spawn(async move {
         tokio::select! {
             biased;
             () = s.shutdown.cancelled() => {}
             () = async {
-                if active_preset_stays_local(&s).await {
+                if active_preset_stays_local(&s, initial_conv_id).await {
                     tracing::debug!(
-                        "skipping opt-in startup update check because active preset stays local"
+                        "skipping opt-in startup update check because local-only privacy mode is active or unreadable"
                     );
                     return;
                 }
@@ -1111,4 +1204,116 @@ pub(super) fn dispatch_hotkey_command(state: &Arc<EngineState>, command: HotkeyC
         let status = reply.status;
         s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_preset_stays_local_fails_closed_on_ambiguous_or_broken_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("startup_local_fail_closed.db");
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = Store::open(&db_path, secrets).expect("open store");
+
+        // 1. No active preset setting -> false.
+        assert!(!active_preset_stays_local_in_store(&store));
+
+        // 2. Non-local built-in preset -> false.
+        let non_local = shale_core::builtin_presets()
+            .into_iter()
+            .find(|preset| !keeps_voice_local(preset))
+            .expect("non-local built-in preset");
+        store
+            .set_setting(ACTIVE_PRESET_SETTING_KEY, &non_local.id.to_string())
+            .expect("set non-local preset");
+        assert!(!active_preset_stays_local_in_store(&store));
+
+        // 3. Unparseable non-empty active preset id -> fail closed (true).
+        store
+            .set_setting(ACTIVE_PRESET_SETTING_KEY, "not-a-valid-preset-uuid")
+            .expect("set invalid preset id");
+        assert!(active_preset_stays_local_in_store(&store));
+
+        // 4. Unrecognized valid UUID not present in presets -> fail closed (true).
+        let unknown_id = PresetId::new();
+        store
+            .set_setting(ACTIVE_PRESET_SETTING_KEY, &unknown_id.to_string())
+            .expect("set unknown preset id");
+        assert!(active_preset_stays_local_in_store(&store));
+
+        // 5. LOCAL_PRIVATE_PRESET_ID stays local even if its row was removed.
+        let _ = store.delete_preset(LOCAL_PRIVATE_PRESET_ID);
+        store
+            .set_setting(
+                ACTIVE_PRESET_SETTING_KEY,
+                &LOCAL_PRIVATE_PRESET_ID.to_string(),
+            )
+            .expect("set local private preset id");
+        assert!(active_preset_stays_local_in_store(&store));
+
+        // 6. Store error reading preset JSON -> fail closed (true).
+        store
+            .set_setting(ACTIVE_PRESET_SETTING_KEY, &non_local.id.to_string())
+            .expect("restore non-local preset id");
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        raw_conn
+            .execute(
+                "UPDATE presets SET data_json = '{corrupt-json' WHERE id = ?1",
+                rusqlite::params![non_local.id.to_string()],
+            )
+            .expect("corrupt preset json");
+        assert!(active_preset_stays_local_in_store(&store));
+
+        // 7. Store error reading app_settings -> fail closed (true).
+        raw_conn
+            .execute("DROP TABLE app_settings", [])
+            .expect("drop app_settings");
+        assert!(active_preset_stays_local_in_store(&store));
+    }
+
+    #[test]
+    fn conversation_stays_local_respects_params_preset_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("startup_conv_local.db");
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = Store::open(&db_path, secrets).expect("open store");
+
+        let mut hosted = shale_core::Conversation::new("Hosted chat");
+        hosted.model_params = Some(ModelParams {
+            local_only: false,
+            ..ModelParams::default()
+        });
+        store.create_conversation(&hosted).expect("create hosted");
+        assert!(!conversation_stays_local_in_store(&store, hosted.id));
+
+        let mut local_conv = shale_core::Conversation::new("Local chat");
+        local_conv.model_params = Some(ModelParams {
+            local_only: true,
+            ..ModelParams::default()
+        });
+        store
+            .create_conversation(&local_conv)
+            .expect("create local");
+        assert!(conversation_stays_local_in_store(&store, local_conv.id));
+
+        let mut preset_only = shale_core::Conversation::new("Local preset chat");
+        preset_only.model_params = None;
+        preset_only.preset_id = Some(LOCAL_PRIVATE_PRESET_ID);
+        store
+            .create_conversation(&preset_only)
+            .expect("create preset-only");
+        assert!(conversation_stays_local_in_store(&store, preset_only.id));
+
+        // Corrupt params_json fails closed (true).
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        raw_conn
+            .execute(
+                "UPDATE conversations SET params_json = '{bad-json' WHERE id = ?1",
+                rusqlite::params![hosted.id.to_string()],
+            )
+            .expect("corrupt params_json");
+        assert!(conversation_stays_local_in_store(&store, hosted.id));
+    }
 }

@@ -3,7 +3,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -423,6 +423,12 @@ fn validate_asset_filename(asset_name: &str) -> Result<&str, UpdateError> {
             "release asset filename is too long".to_owned(),
         ));
     }
+    let mut components = Path::new(trimmed).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return Err(UpdateError::InvalidPayload(
+            "release asset filename must be a single path component".to_owned(),
+        ));
+    }
     let stem = trimmed.split('.').next().unwrap_or(trimmed);
     if is_windows_reserved_device_name(stem) {
         return Err(UpdateError::InvalidPayload(
@@ -433,7 +439,7 @@ fn validate_asset_filename(asset_name: &str) -> Result<&str, UpdateError> {
 }
 
 fn is_windows_reserved_device_name(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
+    let upper = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
     matches!(
         upper.as_str(),
         "CON"
@@ -739,17 +745,48 @@ mod tests {
         assert!(validate_asset_filename("shale-0.2.0-x86_64.AppImage").is_ok());
         for bad in [
             "",
+            ".",
+            "..",
             "../evil.dmg",
             "sub/file.dmg",
             r"sub\file.dmg",
             ".hidden",
+            "C:evil.exe",
+            "D:shale.msi",
+            "shale.msi:stream",
             "CON.dmg",
+            "CON .dmg",
+            "NUL .tar.gz",
             "nul.tar.gz",
+            "COM1 .exe",
+            "AUX..txt",
+            "bad*name.dmg",
+            "bad?name.dmg",
+            "bad\"name.dmg",
+            "bad<name.dmg",
+            "bad>name.dmg",
+            "bad|name.dmg",
+            "trailing ",
             "file.dmg ",
             "file.dmg.",
+            "evil\0.dmg",
         ] {
             assert!(validate_asset_filename(bad).is_err(), "must reject `{bad}`");
         }
+
+        // `parse_sha256_sums` shares `is_safe_artifact_filename` and must also drop
+        // Windows drive-relative, NTFS ADS, and illegal-character filenames.
+        let digest = sha256_hex(b"installer");
+        let manifest = format!(
+            "{digest}  shale-0.2.0.msi\n\
+             {digest}  C:evil.exe\n\
+             {digest}  shale.msi:stream\n\
+             {digest}  bad*name.dmg\n\
+             {digest}  bad|name.dmg\n"
+        );
+        let parsed = crate::updater::parse_sha256_sums(&manifest);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed.contains_key("shale-0.2.0.msi"));
     }
 
     #[tokio::test]
