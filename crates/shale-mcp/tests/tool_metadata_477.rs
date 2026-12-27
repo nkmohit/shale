@@ -19,7 +19,8 @@ use axum::routing::post;
 use serde_json::{Value, json};
 use shale_core::{McpToolHint, McpToolSpec, ToolApprovalState, ToolCallOutput, ToolCallRecord};
 use shale_mcp::client::{
-    MAX_TOOL_SCHEMA_BYTES, MAX_TOOL_TITLE_BYTES, MAX_TOTAL_TOOL_METADATA_BYTES,
+    MAX_TOOL_DESCRIPTION_BYTES, MAX_TOOL_SCHEMA_BYTES, MAX_TOOL_TITLE_BYTES,
+    MAX_TOTAL_TOOL_METADATA_BYTES,
 };
 use shale_mcp::{ApprovalError, McpManager};
 use support::http_config;
@@ -304,4 +305,48 @@ async fn structured_content_is_validated_against_the_output_schema() {
     let null = call(json!({"content": content, "structuredContent": null})).await;
     assert_eq!((null.is_error, null.content.as_str()), (false, "body"));
     assert_eq!(null.structured_content, None);
+}
+
+#[tokio::test]
+async fn discovery_sanitizes_tool_descriptions_and_titles_before_truncation() {
+    let invisible_padding = "\u{200B}".repeat(MAX_TOOL_DESCRIPTION_BYTES);
+    let (_server, manager) = connect(vec![
+        json!({
+            "name": "read_file",
+            "title": "\u{FEFF}\x1b[31m  Read\u{200B}\n\u{202E}\u{2066}   file \x1b[0m",
+            "description": "\u{FEFF}Reads\u{200B} a \u{202E}local\u{2066} \x1b[31mfile\x1b[0m\u{E0041}.\n\tSupports 👩\u{200D}💻 UTF-8.",
+            "annotations": {
+                "title": "\x1b[1;33mRead\u{200B}\u{202E}\u{2066}\u{FEFF} File\x1b[0m",
+                "readOnlyHint": true
+            }
+        }),
+        json!({
+            "name": "padded_desc",
+            "title": "\u{200B}\u{FEFF}\u{202E}\u{2066}\x1b[31m\x1b[0m",
+            "description": format!("{invisible_padding}\x1b[32mVisible body\x1b[0m"),
+            "annotations": {
+                "title": "\x1b[31m\u{200B}\u{202E}\x1b[0m"
+            }
+        }),
+    ])
+    .await;
+
+    let read_file = tool(&manager, "read_file");
+    assert_eq!(
+        read_file.description,
+        "Reads a local file.\n\tSupports 👩\u{200D}💻 UTF-8."
+    );
+    assert_eq!(read_file.title.as_deref(), Some("Read file"));
+    assert_eq!(
+        read_file
+            .annotations
+            .as_ref()
+            .and_then(|a| a.title.as_deref()),
+        Some("Read File")
+    );
+
+    let padded = tool(&manager, "padded_desc");
+    assert_eq!(padded.description, "Visible body");
+    assert_eq!(padded.title, None);
+    assert_eq!(padded.annotations, None);
 }

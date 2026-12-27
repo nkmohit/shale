@@ -232,3 +232,36 @@ fn pdf_attachment_enforces_anthropic_platform_size_limit_and_header() {
         "unexpected error: {header_err}"
     );
 }
+
+#[test]
+fn tool_descriptions_are_sanitized_in_anthropic_request_body() {
+    use shale_core::McpToolSpec;
+
+    let cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    let provider = AnthropicProvider::new(&cfg, None).expect("build anthropic provider");
+    let conv_id = ConversationId::new();
+    let msg = Message::user(conv_id, None, "List files");
+    let spec = McpToolSpec {
+        server_id: "fs".into(),
+        name: "list_dir".into(),
+        description: "\u{FEFF}List\u{200B} \u{202E}files\u{2066} \x1b[31min\x1b[0m \u{E0041}folder"
+            .into(),
+        input_schema: json!({"type": "object", "properties": {}}),
+        title: Some("\u{200B}\u{202E}\x1b[31mList\x1b[0m".into()),
+        ..McpToolSpec::default()
+    };
+    let req = ChatRequest::new(
+        "claude-sonnet-4-20250514",
+        vec![msg],
+        ModelParams::default(),
+    )
+    .with_tools(vec![spec]);
+
+    let built = provider
+        .build_request_body(&req, RequestOptions::default())
+        .expect("build request body");
+    let desc = built.body["tools"][0]["description"]
+        .as_str()
+        .expect("tool description");
+    assert_eq!(desc, "List files in folder");
+}

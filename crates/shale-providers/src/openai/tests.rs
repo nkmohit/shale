@@ -1207,3 +1207,33 @@ fn azure_openai_provider_headers_and_redaction() {
         Some(format!("Bearer {secret}").as_str())
     );
 }
+
+#[test]
+fn tool_descriptions_are_sanitized_in_openai_request_body() {
+    let cfg = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    let prov = provider(&cfg);
+    let conv_id = ConversationId::new();
+    let msg = Message::user(conv_id, None, "List files");
+    let spec = McpToolSpec {
+        server_id: "fs".into(),
+        name: "list_dir".into(),
+        description: "\u{FEFF}List\u{200B} \u{202E}files\u{2066} \x1b[31min\x1b[0m \u{E0041}folder"
+            .into(),
+        input_schema: json!({"type": "object", "properties": {}}),
+        title: Some("\u{200B}\u{202E}\x1b[31mList\x1b[0m".into()),
+        ..McpToolSpec::default()
+    };
+    let req = ChatRequest::new("gpt-4o", vec![msg], ModelParams::default()).with_tools(vec![spec]);
+
+    let body = prov
+        .build_request_body(
+            &req,
+            OpenAiRequestOptions::default(),
+            &ToolImages::default(),
+        )
+        .expect("build request body");
+    let desc = body["tools"][0]["function"]["description"]
+        .as_str()
+        .expect("tool description");
+    assert_eq!(desc, "List files in folder");
+}

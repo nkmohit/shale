@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use shale_core::local_runtime::{
     KeepLoaded, LoadedModel, ModelHost, ServedContext, same_ollama_model,
 };
+use shale_core::outside_text::clean_outside_text;
 use shale_core::provider::ProviderKind;
 use shale_core::tokens::{MESSAGE_OVERHEAD_TOKENS, estimate_tokens};
 use shale_core::tree::{Message, Role};
@@ -458,7 +459,7 @@ fn ollama_chat_body(
                     "type": "function",
                     "function": {
                         "name": wire_name,
-                        "description": spec.description,
+                        "description": clean_outside_text(&spec.description),
                         "parameters": object_schema(&spec.input_schema),
                     }
                 })
@@ -898,5 +899,30 @@ mod tests {
             assert_eq!(parsed >= REFUSES_LONG_PROMPTS_SINCE, refuses, "{version}");
         }
         assert_eq!(parse_version("main"), None);
+    }
+
+    #[test]
+    fn tool_descriptions_are_sanitized_in_local_runtime_request_body() {
+        let conv_id = shale_core::ConversationId::new();
+        let msg = Message::user(conv_id, None, "List files");
+        let spec = shale_core::McpToolSpec {
+            server_id: "fs".into(),
+            name: "list_dir".into(),
+            description:
+                "\u{FEFF}List\u{200B} \u{202E}files\u{2066} \x1b[31min\x1b[0m \u{E0041}folder"
+                    .into(),
+            input_schema: json!({"type": "object", "properties": {}}),
+            title: Some("\u{200B}\u{202E}\x1b[31mList\x1b[0m".into()),
+            ..shale_core::McpToolSpec::default()
+        };
+        let req =
+            ChatRequest::new("llama3.2", vec![msg], Default::default()).with_tools(vec![spec]);
+
+        let body = ollama_chat_body(&req, ModelHost::Ollama, "", &ToolImages::default())
+            .expect("build local runtime request body");
+        let desc = body["tools"][0]["function"]["description"]
+            .as_str()
+            .expect("tool description");
+        assert_eq!(desc, "List files in folder");
     }
 }

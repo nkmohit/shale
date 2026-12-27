@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 use shale_core::{
-    McpPromptArgument, McpPromptSpec, McpResourceSpec, McpResourceTemplateSpec,
+    McpPromptArgument, McpPromptSpec, McpResourceSpec, McpResourceTemplateSpec, clean_outside_text,
     uri_template_variables,
 };
 
@@ -102,11 +102,16 @@ impl DroppedParts {
     }
 }
 
-/// Turns untrusted text into one short line without control or bidi characters.
+/// Turns untrusted text into one short line without invisible, bidi, control,
+/// or terminal escape sequences.
 #[must_use]
 pub fn single_line_label(text: &str, max_bytes: usize) -> String {
-    let clean = text.replace(is_hidden_control, " ");
-    truncate_utf8(clean.trim(), max_bytes).replace('\n', " ")
+    let cleaned = clean_outside_text(text);
+    let single_line = cleaned.replace(
+        |c: char| is_hidden_control(c) || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    );
+    truncate_utf8(single_line.trim(), max_bytes).replace('\n', " ")
 }
 
 /// Catalog entry with the key and size used for deduplication and byte caps.
