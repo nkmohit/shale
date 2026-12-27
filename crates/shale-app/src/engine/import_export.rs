@@ -990,6 +990,7 @@ pub(super) async fn handle_import_auto(
             if !state.shutdown.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
+                state.dispatch_rating_summary();
             }
             emit_partial_import(state, report, "the import was cancelled before the end");
         }
@@ -1005,6 +1006,7 @@ pub(super) async fn handle_import_auto(
             if !state.shutdown.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
+                state.dispatch_rating_summary();
             }
             state.emit(CoreEvent::ImportCompleted { summary });
             state.notify(NotificationLevel::Success, "Import Complete", summary_text);
@@ -1018,6 +1020,7 @@ pub(super) async fn handle_import_auto(
             if !state.shutdown.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
+                state.dispatch_rating_summary();
             }
             let message = err.to_string();
             if let shale_store::StoreError::ImportInterrupted { source, report } = err {

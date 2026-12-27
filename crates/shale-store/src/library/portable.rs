@@ -420,6 +420,8 @@ pub(super) fn clean_params(params: &mut ModelParams) {
 
 /// Leaves out what only this computer needs, and what could hold a secret.
 pub(super) fn redact_arena_run(run: &mut ArenaSession) {
+    // Portable `.shalelibrary` exports intentionally omit all `reply_ratings`
+    // (chat and Arena alike); full database backups preserve Arena ratings.
     run.ratings.clear();
     for column in &mut run.columns {
         // The one of a chat or of the model settings, neither of which is in the file.

@@ -1652,3 +1652,82 @@ fn nested_folders_survive_library_round_trip_and_out_of_order_import() {
     let c2 = folders2.iter().find(|f| f.name == "Alpha").unwrap();
     assert_eq!(c2.parent_id, Some(p2.id));
 }
+
+#[test]
+fn portable_library_exports_intentionally_omit_chat_and_arena_reply_ratings() {
+    use chrono::Utc;
+    use shale_core::{CostPeriod, RatedReply, ReplyRating, Thumb};
+
+    let source = Profile::new();
+    let mut tree = chat("Rated chat", None);
+    let root = tree.conversation().active_leaf.unwrap();
+    let reply = Message::assistant(
+        tree.conversation().id,
+        Some(root),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Rated answer",
+        MessageStatus::Complete,
+    );
+    let reply_id = tree.insert_message(reply).unwrap();
+    source.store.save_tree(&tree).unwrap();
+    source
+        .store
+        .set_reply_rating(
+            RatedReply::Message {
+                conversation_id: tree.conversation().id,
+                message_id: reply_id,
+            },
+            Some(&ReplyRating::new(
+                Thumb::Down,
+                Some("SECRET-CHAT-RATING-NOTE"),
+            )),
+        )
+        .unwrap();
+
+    let mut column = ArenaColumn::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4",
+        ModelParams::default(),
+    );
+    column.content = "Arena answer".into();
+    column.status = MessageStatus::Complete;
+    let session = ArenaSession::new("Compare", vec![column]).unwrap();
+    source.store.save_arena_session(&session).unwrap();
+    source
+        .store
+        .set_reply_rating(
+            RatedReply::ArenaColumn {
+                session_id: session.id,
+                column_index: 0,
+            },
+            Some(&ReplyRating::new(
+                Thumb::Up,
+                Some("SECRET-ARENA-RATING-NOTE"),
+            )),
+        )
+        .unwrap();
+
+    let path = source.export();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("SECRET-CHAT-RATING-NOTE"));
+    assert!(!raw.contains("SECRET-ARENA-RATING-NOTE"));
+
+    let target = Profile::new();
+    target.import(&path, NO).unwrap();
+    let imported_chat = target
+        .store
+        .load_tree(tree.conversation().id.to_foreign())
+        .unwrap();
+    assert_eq!(imported_chat.rating(reply_id.to_foreign()), None);
+    let imported_runs = arena_runs(&target.store);
+    assert_eq!(imported_runs.len(), 1);
+    assert!(imported_runs[0].ratings.is_empty());
+    assert!(
+        target
+            .store
+            .rating_summary(CostPeriod::AllTime, Utc::now())
+            .unwrap()
+            .is_empty()
+    );
+}

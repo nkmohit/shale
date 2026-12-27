@@ -2562,3 +2562,76 @@ async fn a_json_export_says_that_a_chat_is_local_through_its_preset() {
     );
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn json_import_restores_ratings_and_updates_rating_summary_981() {
+    use shale_core::{CostPeriod, ModelRatings, RatedReply, ReplyRating, Thumb};
+
+    let dir = tempdir().unwrap();
+    let source_store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    let conv = shale_core::Conversation::new("Rated Export");
+    let mut tree = shale_core::ConversationTree::new(conv.clone());
+    let q = tree
+        .insert_message(shale_core::Message::user(conv.id, None, "Question"))
+        .unwrap();
+    let reply = shale_core::Message::assistant(
+        conv.id,
+        Some(q),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Answer",
+        shale_core::MessageStatus::Complete,
+    );
+    let reply_id = tree.insert_message(reply).unwrap();
+    source_store.save_tree(&tree).unwrap();
+    let rating = ReplyRating::new(Thumb::Up, Some("Helpful"));
+    source_store
+        .set_reply_rating(
+            RatedReply::Message {
+                conversation_id: conv.id,
+                message_id: reply_id,
+            },
+            Some(&rating),
+        )
+        .unwrap();
+    let json_path = dir.path().join("rated.json");
+    let exported =
+        shale_store::export_conversation_json(&source_store.load_tree(conv.id).unwrap()).unwrap();
+    std::fs::write(&json_path, exported).unwrap();
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let target_store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&target_store),
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut events).await;
+
+    handle
+        .send(AppCommand::ImportAuto {
+            source_path: json_path.display().to_string(),
+        })
+        .unwrap();
+    let summary_models = recv_until(&mut events, Duration::from_secs(20), |event| match event {
+        CoreEvent::RatingSummaryUpdated {
+            period: CostPeriod::AllTime,
+            by_model,
+        } if !by_model.is_empty() => Some(by_model),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        summary_models,
+        vec![ModelRatings {
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            up: 1,
+            down: 0,
+        }]
+    );
+    let loaded = target_store.load_tree(conv.id.to_foreign()).unwrap();
+    assert_eq!(loaded.rating(reply_id.to_foreign()), Some(&rating));
+    handle.shutdown();
+}
