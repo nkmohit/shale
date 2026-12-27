@@ -84,6 +84,48 @@ pub(crate) fn model_markdown(
         .link_tooltip(|url, window, cx| text_tooltip(describe_destination(url))(window, cx))
 }
 
+/// Returns the stream-fade motion policy matching `gpui_kit::component::text::TextView::stream_fade`.
+#[must_use]
+pub(crate) fn stream_fade_motion(enable: bool) -> gpui_kit::base::text::TextViewMotion {
+    use std::time::Duration;
+    if !enable {
+        return gpui_kit::base::text::TextViewMotion::default();
+    }
+    gpui_kit::base::text::TextViewMotion::default()
+        .with_stream_fade(Duration::from_millis(280))
+        .with_stream_fade_stagger(Duration::from_millis(10))
+        .with_stream_fade_easing(gpui_kit::base::Easing::EaseOut)
+}
+
+/// Creates a base [`gpui_kit::base::TextView`] for untrusted Markdown with the link guard
+/// and Shale's fast theme-aware code block highlighter attached.
+pub(crate) fn model_markdown_base(
+    id: impl Into<ElementId>,
+    content: impl Into<SharedString>,
+    cx: &App,
+) -> gpui_kit::base::TextView {
+    gpui_kit::base::TextView::markdown(id, content)
+        .shared_code_block_highlighter(crate::views::thread::shared_code_block_highlighter(
+            &cx.theme().highlight_theme,
+        ))
+        .on_link_click(|url, event, window, cx| follow_link(url, event, window, cx))
+        .link_tooltip(|url, window, cx| text_tooltip(describe_destination(url))(window, cx))
+}
+
+/// Creates a base [`gpui_kit::base::TextView`] backed by an existing managed [`TextViewState`],
+/// with the link guard and Shale's fast theme-aware code block highlighter attached.
+pub(crate) fn model_markdown_base_state(
+    state: &gpui_kit::Entity<gpui_kit::base::text::TextViewState>,
+    cx: &App,
+) -> gpui_kit::base::TextView {
+    gpui_kit::base::TextView::new(state)
+        .shared_code_block_highlighter(crate::views::thread::shared_code_block_highlighter(
+            &cx.theme().highlight_theme,
+        ))
+        .on_link_click(|url, event, window, cx| follow_link(url, event, window, cx))
+        .link_tooltip(|url, window, cx| text_tooltip(describe_destination(url))(window, cx))
+}
+
 /// Whether `event` is one that opens links: a primary or middle click, a tap, or a key press.
 pub(crate) fn is_activation(event: &ClickEvent) -> bool {
     match event {

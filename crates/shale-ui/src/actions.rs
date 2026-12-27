@@ -942,16 +942,55 @@ pub(crate) fn default_shortcut_label(action_name: &str) -> Option<String> {
         .map(|keystroke| format_keystroke(keystroke, is_mac))
 }
 
+static KEYMAP_CACHE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Default)]
+struct ShortcutLabelCache {
+    keymap_ptr: usize,
+    generation: u64,
+    binding_count: usize,
+    labels: std::collections::HashMap<&'static str, Option<String>>,
+}
+
 /// Returns the highest-precedence active shortcut label for `action` from the live GPUI keymap.
 /// Returns `None` when `action` currently has no active binding.
 pub(crate) fn live_shortcut_label(cx: &App, action: &dyn Action) -> Option<String> {
-    let is_mac = cfg!(target_os = "macos");
-    let keymap = cx.key_bindings();
-    let keymap = keymap.borrow();
-    keymap
-        .bindings_for_action(action)
-        .next_back()
-        .map(|binding| format_binding(binding, is_mac))
+    use std::cell::RefCell;
+    use std::sync::atomic::Ordering;
+
+    thread_local! {
+        static CACHE: RefCell<ShortcutLabelCache> = RefCell::new(ShortcutLabelCache::default());
+    }
+
+    let keymap_rc = cx.key_bindings();
+    let keymap_ptr = std::rc::Rc::as_ptr(&keymap_rc) as usize;
+    let generation = KEYMAP_CACHE_GENERATION.load(Ordering::Relaxed);
+    let keymap = keymap_rc.borrow();
+    let binding_count = keymap.bindings().size_hint().0;
+    let action_name = action.name();
+
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.keymap_ptr != keymap_ptr
+            || cache.generation != generation
+            || cache.binding_count != binding_count
+        {
+            cache.keymap_ptr = keymap_ptr;
+            cache.generation = generation;
+            cache.binding_count = binding_count;
+            cache.labels.clear();
+        }
+        if let Some(cached) = cache.labels.get(action_name) {
+            return cached.clone();
+        }
+        let is_mac = cfg!(target_os = "macos");
+        let label = keymap
+            .bindings_for_action(action)
+            .next_back()
+            .map(|binding| format_binding(binding, is_mac));
+        cache.labels.insert(action_name, label.clone());
+        label
+    })
 }
 
 /// Returns the live shortcut label for preset slot `1..=9`.
@@ -1050,6 +1089,7 @@ pub fn apply_keybindings(cx: &mut App, overrides: &[KeymapOverrideBlock]) -> Vec
     cx.clear_key_bindings();
     cx.bind_keys(preserved);
     cx.bind_keys(shale_bindings);
+    KEYMAP_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     crate::menus::refresh_app_menus(cx);
     issues

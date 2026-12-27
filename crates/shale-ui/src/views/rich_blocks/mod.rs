@@ -17,11 +17,12 @@ mod tests;
 
 use std::borrow::Cow;
 
+use gpui_kit::base::text::TextViewState;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    AnyElement, App, ElementId, IntoElement, ParentElement as _, SharedString, StyleRefinement,
-    Styled as _, WeakEntity, px,
+    AnyElement, App, ElementId, Entity, IntoElement, ParentElement as _, SharedString,
+    StyleRefinement, Styled as _, WeakEntity, px,
 };
 use shale_core::markdown::{
     ListTextDedenter, MarkdownBlockKind, RichBlock, escape_math_fences, split_finished_rich_blocks,
@@ -31,10 +32,11 @@ use shale_core::{ArenaSessionId, MessageId};
 
 use crate::theme::{ShalePalette, UiFontScale};
 use crate::views::ShaleRootView;
-use crate::views::model_markdown::model_markdown;
+use crate::views::model_markdown::{
+    model_markdown, model_markdown_base, model_markdown_base_state, stream_fade_motion,
+};
 use crate::views::thread::{
-    build_blockquote_style, build_markdown_style_with_typography, code_block_actions_with_pane,
-    code_block_copy_actions,
+    cached_base_markdown_style, code_block_actions_with_pane, code_block_copy_actions,
 };
 
 use cache::cached_inline_math_block;
@@ -119,6 +121,29 @@ impl RichBodyTarget {
     }
 
     fn finish_markdown(&self, tv: TextView) -> AnyElement {
+        match self {
+            Self::Message {
+                msg_id,
+                workspace: Some(ws),
+                ..
+            } => {
+                let ws = ws.clone();
+                let msg_id = *msg_id;
+                tv.code_block_actions(move |block, window, cx| {
+                    code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
+                })
+                .into_any_element()
+            }
+            Self::Message {
+                workspace: None, ..
+            }
+            | Self::ArenaColumn { .. } => tv
+                .code_block_actions(code_block_copy_actions)
+                .into_any_element(),
+        }
+    }
+
+    fn finish_base_markdown(&self, tv: gpui_kit::base::TextView) -> AnyElement {
         match self {
             Self::Message {
                 msg_id,
@@ -283,21 +308,59 @@ pub(crate) fn may_contain_rich_blocks(content: &str) -> bool {
         && contains_ascii_ignore_case(content.as_bytes(), b"mermaid")
 }
 
-/// Renders a plain Markdown body on the single-`TextView` fast path with zero
-/// UUID `format!` allocations and zero `String` body clones.
-fn render_plain_markdown(
+/// Renders a Markdown chunk using either the base `TextView` (with cached style and fast
+/// code-block highlighter) or the component `TextView` (for Arena callers).
+fn render_markdown_chunk(
     target: &RichBodyTarget,
+    chunk_idx: usize,
     content: SharedString,
-    md_style: TextViewStyle,
-    bq_style: StyleRefinement,
+    style: &RichBodyStyle<'_>,
     enable_stream_fade: bool,
+    managed_state: Option<&Entity<TextViewState>>,
+    cx: &App,
 ) -> AnyElement {
-    let tv = model_markdown(target.markdown_chunk_id(0), content)
-        .style(md_style)
-        .blockquote_style(bq_style)
-        .selectable(true)
-        .stream_fade(enable_stream_fade);
-    target.finish_markdown(tv)
+    match style {
+        RichBodyStyle::Base(base_style) => {
+            let tv = match managed_state {
+                Some(state) if chunk_idx == 0 => model_markdown_base_state(state, cx),
+                _ => model_markdown_base(target.markdown_chunk_id(chunk_idx), content, cx),
+            }
+            .style((*base_style).clone())
+            .selectable(true)
+            .motion(stream_fade_motion(enable_stream_fade));
+            target.finish_base_markdown(tv)
+        }
+        RichBodyStyle::Component { md_style, bq_style } => {
+            let tv = model_markdown(target.markdown_chunk_id(chunk_idx), content)
+                .style((*md_style).clone())
+                .blockquote_style((*bq_style).clone())
+                .selectable(true)
+                .stream_fade(enable_stream_fade);
+            target.finish_markdown(tv)
+        }
+    }
+}
+
+/// Computes the exact first Markdown chunk (`chunk_idx == 0`) that [`render_rich_message_body`]
+/// renders for `content`, so a managed streaming [`TextViewState`] can keep its parsed document
+/// across a plain-to-rich transition without blanking.
+#[must_use]
+pub(crate) fn first_rich_markdown_chunk(content: &str, is_streaming: bool) -> Option<String> {
+    if !may_contain_rich_blocks(content) {
+        return Some(content.to_owned());
+    }
+    let blocks = split_message_blocks(content, is_streaming);
+    let (has_rich_card, has_inline_math, inline_math_rendered) =
+        analyze_rich_blocks(content, &blocks, cached_inline_math_block);
+    if !has_rich_card && !has_inline_math {
+        return Some(escape_math_fences(content).into_owned());
+    }
+    rich_message_parts(content, blocks, inline_math_rendered)
+        .into_iter()
+        .find_map(|part| match part {
+            RichPart::Markdown(chunk) => Some(chunk),
+            RichPart::Card(..) => None,
+        })
 }
 
 /// Scans `blocks` once to detect rich cards and pre-resolve inline math for
@@ -405,6 +468,7 @@ pub(crate) struct RichMessageBodyProps {
     pub(crate) is_streaming: bool,
     pub(crate) reduced_motion: bool,
     pub(crate) workspace: Option<WeakEntity<ShaleRootView>>,
+    pub(crate) managed_stream_state: Option<Entity<TextViewState>>,
     pub(crate) prose_size_px: f32,
     pub(crate) line_height: f32,
     pub(crate) available_width: Option<f32>,
@@ -424,12 +488,20 @@ pub(crate) struct RichArenaColumnBodyProps {
     pub(crate) p: ShalePalette,
 }
 
-struct RichBodyOptions {
+enum RichBodyStyle<'a> {
+    Base(&'a gpui_kit::base::TextViewStyle),
+    Component {
+        md_style: &'a TextViewStyle,
+        bq_style: &'a StyleRefinement,
+    },
+}
+
+struct RichBodyOptions<'a> {
     content: SharedString,
     is_streaming: bool,
     enable_stream_fade: bool,
-    md_style: TextViewStyle,
-    bq_style: StyleRefinement,
+    style: RichBodyStyle<'a>,
+    managed_stream_state: Option<Entity<TextViewState>>,
     available_width: Option<f32>,
     p: ShalePalette,
 }
@@ -446,19 +518,15 @@ pub(crate) fn render_rich_message_body(props: RichMessageBodyProps, cx: &App) ->
         is_streaming,
         reduced_motion,
         workspace,
+        managed_stream_state,
         prose_size_px,
         line_height,
         available_width,
         p,
     } = props;
 
-    let md_style = build_markdown_style_with_typography(
-        p,
-        prose_size_px,
-        line_height,
-        UiFontScale::from_app(cx),
-    );
-    let bq_style = build_blockquote_style(p);
+    let base_style =
+        cached_base_markdown_style(p, prose_size_px, line_height, UiFontScale::from_app(cx), cx);
     let enable_stream_fade = is_assistant && is_streaming && !reduced_motion;
 
     render_rich_body(
@@ -471,8 +539,8 @@ pub(crate) fn render_rich_message_body(props: RichMessageBodyProps, cx: &App) ->
             content,
             is_streaming,
             enable_stream_fade,
-            md_style,
-            bq_style,
+            style: RichBodyStyle::Base(&base_style),
+            managed_stream_state,
             available_width,
             p,
         },
@@ -508,8 +576,11 @@ pub(crate) fn render_rich_arena_column_body(
             content,
             is_streaming,
             enable_stream_fade,
-            md_style,
-            bq_style,
+            style: RichBodyStyle::Component {
+                md_style: &md_style,
+                bq_style: &bq_style,
+            },
+            managed_stream_state: None,
             available_width,
             p,
         },
@@ -517,20 +588,28 @@ pub(crate) fn render_rich_arena_column_body(
     )
 }
 
-fn render_rich_body(target: &RichBodyTarget, opts: RichBodyOptions, cx: &App) -> AnyElement {
+fn render_rich_body(target: &RichBodyTarget, opts: RichBodyOptions<'_>, cx: &App) -> AnyElement {
     let RichBodyOptions {
         content,
         is_streaming,
         enable_stream_fade,
-        md_style,
-        bq_style,
+        style,
+        managed_stream_state,
         available_width,
         p,
     } = opts;
     // O(N) byte-level fast path for plain Markdown bodies (zero Vec/String allocations,
     // skips split_rich_blocks() and find_math_spans() completely on plain text).
     if !may_contain_rich_blocks(content.as_str()) {
-        return render_plain_markdown(target, content, md_style, bq_style, enable_stream_fade);
+        return render_markdown_chunk(
+            target,
+            0,
+            content,
+            &style,
+            enable_stream_fade,
+            managed_stream_state.as_ref(),
+            cx,
+        );
     }
 
     let raw_content = content.as_str();
@@ -546,12 +625,14 @@ fn render_rich_body(target: &RichBodyTarget, opts: RichBodyOptions, cx: &App) ->
             Cow::Owned(escaped) => Some(SharedString::from(escaped)),
             Cow::Borrowed(_) => None,
         };
-        return render_plain_markdown(
+        return render_markdown_chunk(
             target,
+            0,
             escaped.unwrap_or(content),
-            md_style,
-            bq_style,
+            &style,
             enable_stream_fade,
+            managed_stream_state.as_ref(),
+            cx,
         );
     }
 
@@ -562,14 +643,16 @@ fn render_rich_body(target: &RichBodyTarget, opts: RichBodyOptions, cx: &App) ->
     for part in parts {
         match part {
             RichPart::Markdown(chunk) => {
-                let id = target.markdown_chunk_id(md_chunk_idx);
+                children.push(render_markdown_chunk(
+                    target,
+                    md_chunk_idx,
+                    chunk.into(),
+                    &style,
+                    enable_stream_fade,
+                    managed_stream_state.as_ref(),
+                    cx,
+                ));
                 md_chunk_idx += 1;
-                let tv = model_markdown(id, chunk)
-                    .style(md_style.clone())
-                    .blockquote_style(bq_style.clone())
-                    .selectable(true)
-                    .stream_fade(enable_stream_fade);
-                children.push(target.finish_markdown(tv));
             }
             RichPart::Card(block_idx, RichBlock::MathDisplay { source, closed, .. }) => {
                 let progress = BlockProgress::new(closed, is_streaming);

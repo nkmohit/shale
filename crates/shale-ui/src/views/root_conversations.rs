@@ -123,6 +123,7 @@ impl ShaleRootView {
         self.leave_chat_draft(window, cx);
         self.state.highlighted_message_id = None;
         self.state.draft_knowledge_overrides.clear();
+        self.streaming_text_view = None;
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
     }
 

@@ -408,16 +408,23 @@ impl ShaleRootView {
         let keymap = keymap.borrow();
         let resolves_to = |action: &dyn Action| {
             keymap.bindings_for_action(action).any(|binding| {
-                let keystrokes: Vec<Keystroke> = binding
-                    .keystrokes()
-                    .iter()
-                    .map(|k| k.inner().clone())
-                    .collect();
-                keymap
-                    .bindings_for_input(&keystrokes, &context_stack)
-                    .0
-                    .first()
-                    .is_some_and(|resolved| resolved.action().partial_eq(action))
+                let raw = binding.keystrokes();
+                if let [single] = raw {
+                    let ks = [single.inner().clone()];
+                    keymap
+                        .bindings_for_input(&ks, &context_stack)
+                        .0
+                        .first()
+                        .is_some_and(|resolved| resolved.action().partial_eq(action))
+                } else {
+                    let keystrokes: Vec<Keystroke> =
+                        raw.iter().map(|k| k.inner().clone()).collect();
+                    keymap
+                        .bindings_for_input(&keystrokes, &context_stack)
+                        .0
+                        .first()
+                        .is_some_and(|resolved| resolved.action().partial_eq(action))
+                }
             })
         };
         resolves_to(&ApprovePendingTool) && resolves_to(&DenyPendingTool)

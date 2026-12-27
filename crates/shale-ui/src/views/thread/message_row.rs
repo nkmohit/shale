@@ -169,22 +169,15 @@ pub(super) fn render_message_row(
     let mono = cx.theme().mono_font_family.clone();
     let ui = UiFontScale::from_app(cx);
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
-    let rating_prefix = format!("msg-rate-{ix}");
-    let rating_focus = RatingFocus::new(&rating_prefix, window, cx);
-    let rating_focused = rating_focus.is_focused(window);
-
-    // The user-message header buttons are tab stops, so their hover-revealed group must also be
-    // painted while either has focus. Otherwise keyboard focus lands on controls nobody can see.
-    // The handles are created here because `view` stays borrowed from `cx` below.
-    let user_copy_focus = keyed_focus_handle(("focus-user-msg-copy", ix), window, cx);
-    let user_edit_focus = keyed_focus_handle(("focus-user-msg-edit", ix), window, cx);
-    let user_action_focused =
-        user_copy_focus.is_focused(window) || user_edit_focus.is_focused(window);
 
     // Create the focus handles first: they need `&mut App`, and the row borrows its message
     // from the view until it is built. Nothing below this point may need `&mut App`.
     let (
         msg_id,
+        is_user_msg,
+        can_be_rated,
+        has_only_thumbs,
+        has_generated_images,
         has_reasoning,
         has_telemetry,
         citations,
@@ -194,31 +187,73 @@ pub(super) fn render_message_row(
     ) = {
         let root = view.read(cx);
         let state = &root.state;
+        let Some(tree) = state.active_tree.as_ref() else {
+            return div().into_any_element();
+        };
         let Some(msg) = state
             .active_path_node(ix)
-            .and_then(|node| state.active_tree.as_ref()?.get(node.message_id))
+            .and_then(|node| tree.get(node.message_id))
         else {
             return div().into_any_element();
         };
+        let is_user_msg = msg.role == Role::User;
+        let can_be_rated = msg.can_be_rated();
+        let has_only_thumbs = can_be_rated && tree.rating(msg.id).is_none();
+        let has_generated_images = msg.role == Role::Assistant
+            && msg
+                .attachments
+                .iter()
+                .any(|att| att.kind == shale_core::AttachmentKind::Image);
+        let citations = state.citations_for_message(msg);
         (
             msg.id,
+            is_user_msg,
+            can_be_rated,
+            has_only_thumbs,
+            has_generated_images,
             msg.reasoning.is_some(),
             msg.role == Role::Assistant && (msg.latency.is_some() || msg.usage.is_some()),
-            state
-                .citations_for_message(msg)
-                .iter()
-                .map(|cite| (cite.index, cite.url.is_some()))
-                .collect::<Vec<_>>(),
-            msg.tool_calls
-                .iter()
-                .map(|call| call.output.is_some())
-                .collect::<Vec<_>>(),
+            if citations.is_empty() {
+                Vec::new()
+            } else {
+                citations
+                    .iter()
+                    .map(|cite| (cite.index, cite.url.is_some()))
+                    .collect::<Vec<_>>()
+            },
+            if msg.tool_calls.is_empty() {
+                Vec::new()
+            } else {
+                msg.tool_calls
+                    .iter()
+                    .map(|call| call.output.is_some())
+                    .collect::<Vec<_>>()
+            },
             shown_tool_images(&msg.tool_calls),
-            (msg.role == Role::User)
+            (is_user_msg && !msg.attachments.is_empty())
                 .then(|| root.attachment_strip(msg.id, &msg.attachments))
                 .flatten(),
         )
     };
+    let (rating_prefix, rating_focus, rating_focused) = if can_be_rated {
+        let prefix = format!("msg-rate-{ix}");
+        let focus = RatingFocus::new(&prefix, window, cx);
+        let focused = focus.is_focused(window);
+        if has_only_thumbs {
+            focus.leave_note_button(window, cx);
+        }
+        (Some(prefix), Some(focus), focused)
+    } else {
+        (None, None, false)
+    };
+    // The user-message header buttons are tab stops, so their hover-revealed group must also be
+    // painted while either has focus. Otherwise keyboard focus lands on controls nobody can see.
+    let user_focuses = is_user_msg.then(|| {
+        let copy = keyed_focus_handle(("focus-user-msg-copy", ix), window, cx);
+        let edit = keyed_focus_handle(("focus-user-msg-edit", ix), window, cx);
+        let focused = copy.is_focused(window) || edit.is_focused(window);
+        (copy, edit, focused)
+    });
     let reasoning_focus =
         has_reasoning.then(|| keyed_focus_handle(("focus-reasoning-toggle", ix), window, cx));
     let telemetry_focus =
@@ -278,22 +313,13 @@ pub(super) fn render_message_row(
             cx,
         )
     });
-    let images_block = view.update(cx, |this, cx| {
-        this.render_generated_images(ImageOwner::Message(msg_id), cx)
-    });
-    // Rows without thumbs, such as a reply that is still being written, have no control that
-    // could take the focus.
-    let has_only_thumbs = view
-        .read(cx)
-        .state
-        .active_tree
-        .as_ref()
-        .is_some_and(|tree| {
-            tree.rating(msg_id).is_none() && tree.get(msg_id).is_some_and(|msg| msg.can_be_rated())
-        });
-    if has_only_thumbs {
-        rating_focus.leave_note_button(window, cx);
-    }
+    let images_block = has_generated_images
+        .then(|| {
+            view.update(cx, |this, cx| {
+                this.render_generated_images(ImageOwner::Message(msg_id), cx)
+            })
+        })
+        .flatten();
 
     let cx: &App = cx;
 
@@ -413,7 +439,7 @@ pub(super) fn render_message_row(
             Role::Assistant => msg
                 .model_id
                 .as_deref()
-                .map(|id| SharedString::from(friendly_model_name(id)))
+                .map(friendly_model_name)
                 .unwrap_or_else(|| SharedString::new_static("Assistant")),
             Role::System => SharedString::new_static("System"),
             Role::Tool => SharedString::new_static("Tool"),
@@ -667,7 +693,7 @@ pub(super) fn render_message_row(
                         )),
                 );
             }
-        } else if is_user {
+        } else if let Some((user_copy_focus, user_edit_focus, user_action_focused)) = user_focuses {
             let view_copy = view.clone();
             let view_edit = view.clone();
             telemetry = telemetry.child(
@@ -812,6 +838,20 @@ pub(super) fn render_message_row(
             } else {
                 SharedString::from(root.state.message_content_shared(msg_id, &msg.content))
             };
+            let managed_stream_state = root
+                .streaming_text_view
+                .as_ref()
+                .filter(|m| {
+                    m.conversation_id == conv_id
+                        && m.message_id == msg_id
+                        && is_assistant
+                        && is_streaming
+                        && m.synced_len == msg.content.len()
+                })
+                .map(|m| {
+                    m.mounted_once.set(true);
+                    m.state.clone()
+                });
             crate::views::rich_blocks::render_rich_message_body(
                 crate::views::rich_blocks::RichMessageBodyProps {
                     msg_id,
@@ -821,6 +861,7 @@ pub(super) fn render_message_row(
                     is_streaming,
                     reduced_motion,
                     workspace: Some(view.downgrade()),
+                    managed_stream_state,
                     prose_size_px,
                     line_height,
                     available_width: Some(available_card_width),
@@ -1312,13 +1353,13 @@ pub(super) fn render_message_row(
             );
         }
 
-        if msg.can_be_rated() {
+        if let (Some(prefix), Some(focus)) = (&rating_prefix, &rating_focus) {
             secondary_left = secondary_left.child(render_rating_buttons(
                 view,
-                &rating_prefix,
+                prefix,
                 rated_reply,
                 rating,
-                &rating_focus,
+                focus,
             ));
         }
 
