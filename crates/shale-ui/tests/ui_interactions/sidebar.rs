@@ -1545,6 +1545,7 @@ fn every_way_out_of_the_action_tray_gives_the_focus_back_to_the_list(cx: &mut Te
     state.bump_sidebar_generation();
     let actions = [
         "thread-action-pin",
+        "thread-action-select",
         "thread-action-fork",
         "thread-action-new-window",
         "thread-action-move-folder-0",
@@ -2921,4 +2922,538 @@ fn sidebar_cross_parent_folder_drop_and_optimistic_delete_and_tag_limit(cx: &mut
         c,
         AppCommand::AddConversationTag { tag, .. } if tag == "aaa"
     )));
+}
+
+#[gpui_kit::test]
+fn sidebar_keyboard_only_bulk_select_and_move_archive_flow(cx: &mut TestAppContext) {
+    let now = chrono::Utc::now();
+    let folder = shale_core::Folder::new("Sprint", 0);
+    let mut c0 = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Pinned chat".into(),
+        folder_id: None,
+        pinned: true,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now,
+        updated_at: now,
+        message_count: 1,
+        preview: None,
+    };
+    let c1 = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Today chat A".into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now - chrono::Duration::minutes(1),
+        updated_at: now - chrono::Duration::minutes(1),
+        message_count: 1,
+        preview: None,
+    };
+    let c2 = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Today chat B".into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now - chrono::Duration::minutes(2),
+        updated_at: now - chrono::Duration::minutes(2),
+        message_count: 1,
+        preview: None,
+    };
+    let c3 = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Today chat C".into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now - chrono::Duration::minutes(3),
+        updated_at: now - chrono::Duration::minutes(3),
+        message_count: 1,
+        preview: None,
+    };
+    c0.pinned = true;
+
+    let mut state = demo_showcase_state();
+    state.folders = vec![folder.clone()];
+    state.conversations = vec![c0.clone(), c1.clone(), c2.clone(), c3.clone()];
+    // Make c1 the open chat so F6 -> down starts cleanly from c1.
+    let mut active_conv = shale_core::Conversation::new(&c1.title);
+    active_conv.id = c1.id;
+    state.active_tree = Some(shale_core::ConversationTree::new(active_conv));
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Move focus from composer to sidebar list via F6, arrow up to c0, toggle with Space.
+        window.press("f6", cx);
+        window.press("up", cx);
+        // Folder row sits between c0 (pinned) and c1 (today); press up again to reach c0.
+        window.press("up", cx);
+        assert_eq!(view.read(cx).state().sidebar_focus, thread(c0.id));
+
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 1);
+        assert!(
+            view.read(cx)
+                .state()
+                .selected_conversation_ids
+                .contains(&c0.id)
+        );
+        assert!(window.try_find("sidebar-bulk-bar").is_some());
+
+        // Pressing Space a second time deselects c0 and hides the bulk bar.
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+        assert!(window.try_find("sidebar-bulk-bar").is_none());
+
+        // Shift+Down from c0 skips the folder row and selects c0 + c1; another Shift+Down adds c2.
+        window.press("shift-down", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().sidebar_focus, thread(c1.id));
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 2);
+        assert!(
+            view.read(cx)
+                .state()
+                .selected_conversation_ids
+                .contains(&c0.id)
+        );
+        assert!(
+            view.read(cx)
+                .state()
+                .selected_conversation_ids
+                .contains(&c1.id)
+        );
+
+        window.press("shift-down", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().sidebar_focus, thread(c2.id));
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 3);
+        assert!(
+            view.read(cx)
+                .state()
+                .selected_conversation_ids
+                .contains(&c2.id)
+        );
+
+        // Open Shift+F10 action tray on selected chat c2 -> "Deselect" button is reachable via Tab.
+        window.press("shift-f10", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().active_thread_menu_id, Some(c2.id));
+        assert_eq!(
+            window.find("thread-action-select").label(),
+            Some("Deselect chat")
+        );
+        // Tab #1 = Pin, Tab #2 = Select/Deselect.
+        window.press("tab", cx);
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("thread-action-select").focused(), Some(true));
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().active_thread_menu_id, None);
+        assert!(
+            !view
+                .read(cx)
+                .state()
+                .selected_conversation_ids
+                .contains(&c2.id)
+        );
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 2);
+
+        // Open Shift+F10 again on c2 -> label switches back to "Select chat", Enter re-selects it.
+        window.press("shift-f10", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("thread-action-select").label(),
+            Some("Select chat")
+        );
+        window.press("tab", cx);
+        window.press("tab", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .selected_conversation_ids
+                .contains(&c2.id)
+        );
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 3);
+
+        // Tabbing directly onto a sidebar row and pressing Space toggles selection without
+        // opening the chat or moving focus to the composer.
+        tab_to("sidebar-thread-0", window, cx);
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert!(
+            !view
+                .read(cx)
+                .state()
+                .selected_conversation_ids
+                .contains(&c0.id),
+            "Space on a Tab-focused conversation row must toggle selection"
+        );
+        assert!(
+            !view
+                .read(cx)
+                .composer_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "Space on a Tab-focused conversation row must not open the chat into composer"
+        );
+        // Now c1 and c2 are selected. Use keyboard-only Tab + Enter to bulk Move into Sprint.
+        tab_to("sidebar-bulk-move", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().bulk_move_picker_open);
+        tab_to("sidebar-bulk-folder-0", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+        assert!(!view.read(cx).state().bulk_move_picker_open);
+        assert!(
+            view.read(cx)
+                .state()
+                .conversations
+                .iter()
+                .filter(|c| c.id == c1.id || c.id == c2.id)
+                .all(|c| c.folder_id == Some(folder.id))
+        );
+
+        // Focus returned to the sidebar list; select c2 + c3 via keyboard and bulk Archive.
+        view.update(cx, |v, _| {
+            v.state_mut()
+                .focus_sidebar_row(SidebarFocusTarget::Conversation(c3.id));
+        });
+        window.press("shift-up", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .selected_conversation_ids
+                .contains(&c3.id)
+        );
+        assert!(
+            view.read(cx)
+                .state()
+                .selected_conversation_ids
+                .contains(&c2.id)
+        );
+        tab_to("sidebar-bulk-archive", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+        assert!(
+            view.read(cx)
+                .state()
+                .conversations
+                .iter()
+                .filter(|c| c.id == c2.id || c.id == c3.id)
+                .all(|c| c.archived)
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::BulkMoveConversationsToFolder { conversation_ids, folder_id: Some(fid) }
+            if conversation_ids.len() == 2
+                && conversation_ids.contains(&c1.id)
+                && conversation_ids.contains(&c2.id)
+                && *fid == folder.id
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::BulkArchiveConversations { conversation_ids, archived: true }
+            if conversation_ids.len() == 2
+                && conversation_ids.contains(&c2.id)
+                && conversation_ids.contains(&c3.id)
+    )));
+}
+
+#[gpui_kit::test]
+fn sidebar_space_and_shift_arrows_respect_text_inputs_and_buttons(cx: &mut TestAppContext) {
+    let now = chrono::Utc::now();
+    let c0 = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Alpha chat".into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now,
+        updated_at: now,
+        message_count: 1,
+        preview: None,
+    };
+    let c1 = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Beta chat".into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now - chrono::Duration::minutes(1),
+        updated_at: now - chrono::Duration::minutes(1),
+        message_count: 1,
+        preview: None,
+    };
+    let mut state = demo_showcase_state();
+    state.folders.clear();
+    state.conversations = vec![c0.clone(), c1];
+
+    let (handle, view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, _| {
+            v.state_mut()
+                .focus_sidebar_row(SidebarFocusTarget::Conversation(c0.id));
+        });
+
+        // 1. Sidebar search input: Space and Shift+Down/Up must not select conversations.
+        let search = view.read(cx).sidebar_search_input().clone();
+        search.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        window.press("space", cx);
+        window.press("shift-down", cx);
+        window.press("shift-up", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+
+        // 2. Inline rename input: Space and Shift+Down must not select conversations.
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-rename", cx);
+        window.render_frame(cx);
+        window.press("space", cx);
+        window.press("shift-down", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+        window.click("sidebar-rename-cancel", cx);
+        window.render_frame(cx);
+
+        // 3. Inline tag input: Space and Shift+Down must not select conversations.
+        //    Cancelling inline rename leaves the row's action tray open.
+        window.click("thread-action-add-tag", cx);
+        window.render_frame(cx);
+        window.press("space", cx);
+        window.press("shift-down", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 4. Space on a focused bulk bar button activates that button, not row selection.
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 1);
+        tab_to("sidebar-bulk-move", window, cx);
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().bulk_move_picker_open,
+            "Space on focused Move button must open the bulk move picker"
+        );
+        assert_eq!(
+            view.read(cx).state().selected_conversation_ids.len(),
+            1,
+            "Space on focused Move button must not toggle the focused sidebar row"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_double_escape_preserves_selection_from_bulk_move_picker_and_dismiss_overlay_works_across_panes(
+    cx: &mut TestAppContext,
+) {
+    let now = chrono::Utc::now();
+    let folder = shale_core::Folder::new("Work", 0);
+    let c0 = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "First chat".into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now,
+        updated_at: now,
+        message_count: 1,
+        preview: None,
+    };
+    let c1 = shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: "Second chat".into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now - chrono::Duration::minutes(1),
+        updated_at: now - chrono::Duration::minutes(1),
+        message_count: 1,
+        preview: None,
+    };
+    let mut state = demo_showcase_state();
+    state.folders = vec![folder];
+    state.conversations = vec![c0.clone(), c1];
+
+    let (handle, view, _commands) = mount_window(cx, state);
+    let editing_id = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            // 1. Double-Escape flow from sidebar bulk Move picker.
+            window.press("f6", cx);
+            view.update(cx, |v, _| {
+                v.state_mut()
+                    .focus_sidebar_row(SidebarFocusTarget::Conversation(c0.id));
+            });
+            window.press("space", cx);
+            window.press("shift-down", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 2);
+
+            window.click("sidebar-bulk-move", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).state().bulk_move_picker_open);
+            assert!(window.try_find("sidebar-bulk-folder-0").is_some());
+            assert!(window.try_find("sidebar-bulk-unfile").is_some());
+
+            // First Escape closes ONLY bulk_move_picker_open, preserving selection.
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(!view.read(cx).state().bulk_move_picker_open);
+            assert!(window.try_find("sidebar-bulk-folder-0").is_none());
+            assert!(window.try_find("sidebar-bulk-unfile").is_none());
+            assert_eq!(
+                view.read(cx).state().selected_conversation_ids.len(),
+                2,
+                "first Escape from bulk Move picker must preserve selected conversations"
+            );
+            assert!(window.try_find("sidebar-bulk-bar").is_some());
+
+            // Second Escape clears selection.
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+            assert!(window.try_find("sidebar-bulk-bar").is_none());
+
+            // 2. Cross-pane DismissOverlay closes tagging_conversation_id and bulk_move_picker_open
+            //    while focus is outside the sidebar (composer), without discarding Edit & Branch.
+            window.press(&mod_shortcut("e"), cx);
+            window.render_frame(cx);
+            let editing_id = view
+                .read(cx)
+                .state()
+                .editing_message_id
+                .expect("Edit & Branch active");
+
+            // Open tag input, then move focus to composer (outside sidebar).
+            window.hover("sidebar-thread-0", cx);
+            window.click("sidebar-thread-menu-0", cx);
+            window.click("thread-action-add-tag", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).state().tagging_conversation_id, Some(c0.id));
+
+            let composer = view.read(cx).composer_input().clone();
+            composer.update(cx, |input, cx| input.focus(window, cx));
+            window.render_frame(cx);
+            assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+            editing_id
+        })
+        .unwrap();
+
+    // `DismissOverlay` runs on the focused pane (composer, outside sidebar).
+    cx.dispatch_action(handle.into(), shale_ui::actions::DismissOverlay);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().tagging_conversation_id,
+            None,
+            "DismissOverlay must close tagging_conversation_id even when focus is outside sidebar"
+        );
+        assert_eq!(view.read(cx).state().active_thread_menu_id, None);
+        assert_eq!(
+            view.read(cx).state().editing_message_id,
+            Some(editing_id),
+            "DismissOverlay closing tag editor must not also cancel Edit & Branch"
+        );
+
+        // Select both chats, open bulk Move picker, move focus to composer (outside sidebar).
+        view.update(cx, |v, cx| {
+            v.state_mut().select_all_visible_conversations();
+            v.state_mut().bulk_move_picker_open = true;
+            cx.notify();
+        });
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+        assert!(view.read(cx).state().bulk_move_picker_open);
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 2);
+    })
+    .unwrap();
+
+    // First DismissOverlay closes bulk_move_picker_open while preserving selection & edit.
+    cx.dispatch_action(handle.into(), shale_ui::actions::DismissOverlay);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().bulk_move_picker_open,
+            "DismissOverlay must close bulk_move_picker_open even when focus is outside sidebar"
+        );
+        assert_eq!(
+            view.read(cx).state().selected_conversation_ids.len(),
+            2,
+            "DismissOverlay closing bulk Move picker must preserve selected conversations"
+        );
+        assert_eq!(view.read(cx).state().editing_message_id, Some(editing_id));
+    })
+    .unwrap();
+
+    // Second DismissOverlay clears selection without cancelling Edit & Branch.
+    cx.dispatch_action(handle.into(), shale_ui::actions::DismissOverlay);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+        assert_eq!(view.read(cx).state().editing_message_id, Some(editing_id));
+
+        // Also verify literal Escape while focus is in composer follows the same two-step flow.
+        view.update(cx, |v, cx| {
+            v.state_mut().select_all_visible_conversations();
+            v.state_mut().bulk_move_picker_open = true;
+            cx.notify();
+        });
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().bulk_move_picker_open);
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 2);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+    })
+    .unwrap();
 }

@@ -977,8 +977,9 @@ impl ShaleRootView {
                                     .min_h(MIN_POINTER_TARGET)
                                     .icon(IconName::Close)
                                     .accessibility_label("Clear selection")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.state.clear_conversation_selection();
+                                        this.sidebar_list_focus.focus(window, cx);
                                         cx.notify();
                                     })),
                             ),
@@ -1006,7 +1007,7 @@ impl ShaleRootView {
                             .outline()
                             .xsmall()
                             .label(if any_unpinned { "Pin" } else { "Unpin" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 let id_set: std::collections::HashSet<ConversationId> =
                                     ids_pin.iter().copied().collect();
                                 for c in &mut this.state.conversations {
@@ -1025,6 +1026,7 @@ impl ShaleRootView {
                                     pinned: any_unpinned,
                                 });
                                 this.state.clear_conversation_selection();
+                                this.sidebar_list_focus.focus(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -1037,7 +1039,7 @@ impl ShaleRootView {
                             } else {
                                 "Unarchive"
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 let id_set: std::collections::HashSet<ConversationId> =
                                     ids_archive.iter().copied().collect();
                                 for c in &mut this.state.conversations {
@@ -1056,6 +1058,7 @@ impl ShaleRootView {
                                     archived: any_unarchived,
                                 });
                                 this.state.clear_conversation_selection();
+                                this.sidebar_list_focus.focus(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -1064,12 +1067,13 @@ impl ShaleRootView {
                             .outline()
                             .xsmall()
                             .label("Export")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.emit_command(AppCommand::BulkExportConversations {
                                     conversation_ids: ids_export.clone(),
                                     format: ExportFormat::Markdown,
                                 });
                                 this.state.clear_conversation_selection();
+                                this.sidebar_list_focus.focus(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -1102,8 +1106,11 @@ impl ShaleRootView {
                         .xsmall()
                         .icon(IconName::Folder)
                         .label(fname)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.drop_conversations_into_folder(ids_move.clone(), Some(fid), cx);
+                            this.state.clear_conversation_selection();
+                            this.sidebar_list_focus.focus(window, cx);
+                            cx.notify();
                         })),
                 );
             }
@@ -1112,8 +1119,11 @@ impl ShaleRootView {
                     .ghost()
                     .xsmall()
                     .label("Unfile")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.drop_conversations_into_folder(ids_unfile.clone(), None, cx);
+                        this.state.clear_conversation_selection();
+                        this.sidebar_list_focus.focus(window, cx);
+                        cx.notify();
                     })),
             );
             bar = bar.child(picker);
@@ -1868,6 +1878,19 @@ fn render_sidebar_row(
                         .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
                     })
                     .on_click(move |event, window, cx| {
+                        if matches!(
+                            event,
+                            gpui_kit::ClickEvent::Keyboard(kb)
+                                if kb.button == gpui_kit::KeyboardButton::Space
+                        ) {
+                            view_select.update(cx, |this, cx| {
+                                this.state.toggle_select_conversation(conv_id);
+                                this.state
+                                    .focus_sidebar_row(SidebarFocusTarget::Conversation(conv_id));
+                                cx.notify();
+                            });
+                            return;
+                        }
                         let mods = event.modifiers();
                         view_select.update(cx, |this, cx| {
                             if mods.shift {
@@ -1904,6 +1927,32 @@ fn render_sidebar_row(
                             }
                             cx.notify();
                         });
+                    })
+                    .when(row_focus.is_focused(window), |this| {
+                        let view_range = view.clone();
+                        let row_focus_key = row_focus.clone();
+                        this.on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
+                            if !row_focus_key.is_focused(window) {
+                                return;
+                            }
+                            let ks = &event.keystroke;
+                            let shift_vertical = matches!(ks.key.as_str(), "up" | "down")
+                                && ks.modifiers.shift
+                                && !ks.modifiers.control
+                                && !ks.modifiers.platform
+                                && !ks.modifiers.alt;
+                            if !shift_vertical {
+                                return;
+                            }
+                            let forward = ks.key.as_str() == "down";
+                            view_range.update(cx, |root, cx| {
+                                root.state
+                                    .focus_sidebar_row(SidebarFocusTarget::Conversation(conv_id));
+                                root.sidebar_list_focus.focus(window, cx);
+                                root.extend_sidebar_selection(forward, cx);
+                            });
+                            cx.stop_propagation();
+                        })
                     })
                     .when(is_selected, |this| {
                         this.child(
@@ -2032,8 +2081,15 @@ fn render_sidebar_row(
 
                 let can_fork = is_active && active_leaf.is_some();
                 let view_pin = view.clone();
+                let view_select_toggle = view.clone();
                 let view_rename = view.clone();
                 let view_delete = view.clone();
+                let select_label = if is_selected { "Deselect" } else { "Select" };
+                let select_a11y = if is_selected {
+                    "Deselect chat"
+                } else {
+                    "Select chat"
+                };
                 let mut primary_row = h_flex()
                     .gap(px(4.))
                     .flex_wrap()
@@ -2074,6 +2130,26 @@ fn render_sidebar_row(
                                         conversation_id: conv_id,
                                         pinned: next_pinned,
                                     });
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("thread-action-select")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Check)
+                            .label(select_label)
+                            .accessibility_label(select_a11y)
+                            .tooltip(select_a11y)
+                            .on_click(move |_, window, cx| {
+                                view_select_toggle.update(cx, |this, cx| {
+                                    this.state.toggle_select_conversation(conv_id);
+                                    this.state
+                                        .focus_sidebar_row(SidebarFocusTarget::Conversation(
+                                            conv_id,
+                                        ));
+                                    this.close_sidebar_tray(window, cx);
                                     cx.notify();
                                 });
                             }),

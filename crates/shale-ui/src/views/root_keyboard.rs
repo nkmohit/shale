@@ -167,6 +167,18 @@ impl ShaleRootView {
         self.reveal_sidebar_focus(cx);
     }
 
+    pub(super) fn extend_sidebar_selection(
+        &mut self,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.state.extend_sidebar_selection(forward) {
+            return false;
+        }
+        self.reveal_sidebar_focus(cx);
+        true
+    }
+
     /// Scrolls the focused sidebar row into view. A row that is in full view does not move.
     pub(super) fn reveal_sidebar_focus(&mut self, cx: &mut Context<Self>) {
         let row_count = self.state.sidebar_display_rows().len();
@@ -199,6 +211,9 @@ impl ShaleRootView {
                 .as_ref()
                 .is_some_and(|input| input.read(cx).focus_handle(cx).contains_focused(window, cx))
                 || self.new_folder_input.as_ref().is_some_and(|input| {
+                    input.read(cx).focus_handle(cx).contains_focused(window, cx)
+                })
+                || self.tag_input.as_ref().is_some_and(|input| {
                     input.read(cx).focus_handle(cx).contains_focused(window, cx)
                 });
         let sidebar_rows_active = !sidebar_inline_input_focused
@@ -415,6 +430,11 @@ impl ShaleRootView {
             && !ks.modifiers.control
             && !ks.modifiers.platform
             && !ks.modifiers.alt;
+        let shift_vertical_arrow = matches!(key, "up" | "down")
+            && ks.modifiers.shift
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt;
         let alt_arrow = matches!(key, "up" | "down" | "left" | "right")
             && ks.modifiers.alt
             && !ks.modifiers.control
@@ -432,12 +452,12 @@ impl ShaleRootView {
                 return;
             }
         }
-        if !plain && !shift_f10 {
+        if !plain && !shift_f10 && !shift_vertical_arrow {
             return;
         }
 
         if !self.state.pending_open_confirm.is_empty() {
-            if key == "escape" {
+            if plain && key == "escape" {
                 self.cancel_open_confirm(window, cx);
                 cx.stop_propagation();
             }
@@ -445,7 +465,7 @@ impl ShaleRootView {
         }
 
         if self.state.pending_delete.is_some() {
-            if key == "escape" {
+            if plain && key == "escape" {
                 self.cancel_pending_delete(window, cx);
                 cx.stop_propagation();
             }
@@ -453,7 +473,7 @@ impl ShaleRootView {
         }
 
         if self.is_folder_editor_on_top() {
-            if key == "escape" {
+            if plain && key == "escape" {
                 self.dismiss_folder_editor(window, cx);
                 cx.stop_propagation();
             }
@@ -461,7 +481,7 @@ impl ShaleRootView {
         }
 
         if self.state.keyboard_cheatsheet_open {
-            if key == "escape" {
+            if plain && key == "escape" {
                 self.close_keyboard_cheatsheet(window, cx);
                 cx.stop_propagation();
             }
@@ -469,95 +489,103 @@ impl ShaleRootView {
         }
 
         if self.state.notification_history_open {
-            self.handle_notification_history_key(key, window, cx);
+            if plain {
+                self.handle_notification_history_key(key, window, cx);
+            }
             return;
         }
 
         if self.state.model_picker_target.is_some() {
-            match key {
-                "down" => {
-                    self.move_model_picker_selection(1, cx);
-                    cx.stop_propagation();
+            if plain {
+                match key {
+                    "down" => {
+                        self.move_model_picker_selection(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        self.move_model_picker_selection(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        self.apply_selected_model_picker_option(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        self.close_model_picker(window, cx);
+                        self.restore_dialog_overlay_origin(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                "up" => {
-                    self.move_model_picker_selection(-1, cx);
-                    cx.stop_propagation();
-                }
-                "enter" => {
-                    self.apply_selected_model_picker_option(window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
-                "escape" => {
-                    self.close_model_picker(window, cx);
-                    self.restore_dialog_overlay_origin(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                _ => {}
             }
             return;
         }
 
         if self.state.command_palette_open {
-            match key {
-                "down" => {
-                    self.state.command_palette_no_match_feedback = false;
-                    self.move_palette_selection(1, cx);
-                    cx.stop_propagation();
+            if plain {
+                match key {
+                    "down" => {
+                        self.state.command_palette_no_match_feedback = false;
+                        self.move_palette_selection(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        self.state.command_palette_no_match_feedback = false;
+                        self.move_palette_selection(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        self.execute_selected_palette_entry(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        self.close_command_palette(window, cx);
+                        self.restore_dialog_overlay_origin(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ if (matches!(key, "backspace" | "delete") || ks.key_char.is_some())
+                        && self.state.command_palette_no_match_feedback =>
+                    {
+                        self.state.command_palette_no_match_feedback = false;
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                "up" => {
-                    self.state.command_palette_no_match_feedback = false;
-                    self.move_palette_selection(-1, cx);
-                    cx.stop_propagation();
-                }
-                "enter" => {
-                    self.execute_selected_palette_entry(window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
-                "escape" => {
-                    self.close_command_palette(window, cx);
-                    self.restore_dialog_overlay_origin(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                _ if (matches!(key, "backspace" | "delete") || ks.key_char.is_some())
-                    && self.state.command_palette_no_match_feedback =>
-                {
-                    self.state.command_palette_no_match_feedback = false;
-                    cx.notify();
-                }
-                _ => {}
             }
             return;
         }
 
         if self.state.global_search_open {
-            match key {
-                "down" => {
-                    self.move_global_search_selection(1, cx);
-                    cx.stop_propagation();
-                }
-                "up" => {
-                    self.move_global_search_selection(-1, cx);
-                    cx.stop_propagation();
-                }
-                // Enter on a focused filter pill activates that pill, not the selected hit.
-                "enter" if !self.is_global_search_filter_focused(window, cx) => {
-                    if !self.state.displayed_search_hits().is_empty() {
-                        self.open_selected_global_search_hit(window, cx);
-                        window.prevent_default();
+            if plain {
+                match key {
+                    "down" => {
+                        self.move_global_search_selection(1, cx);
                         cx.stop_propagation();
                     }
+                    "up" => {
+                        self.move_global_search_selection(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    // Enter on a focused filter pill activates that pill, not the selected hit.
+                    "enter" if !self.is_global_search_filter_focused(window, cx) => {
+                        if !self.state.displayed_search_hits().is_empty() {
+                            self.open_selected_global_search_hit(window, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }
+                    "escape" => {
+                        self.state.global_search_open = false;
+                        self.restore_dialog_overlay_origin(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                "escape" => {
-                    self.state.global_search_open = false;
-                    self.restore_dialog_overlay_origin(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                _ => {}
             }
             return;
         }
@@ -565,74 +593,76 @@ impl ShaleRootView {
         // The standalone window always shows the card, even after "Open in Arena" clears
         // `quick_ask_open`.
         if self.state.quick_ask_open || self.state.standalone_quick_ask {
-            let input_focused = self
-                .quick_ask_input
-                .as_ref()
-                .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
-            match key {
-                "up" if self.state.quick_ask.history_open => {
-                    self.state.quick_ask.history_selected =
-                        self.state.quick_ask.history_selected.saturating_sub(1);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "down" if self.state.quick_ask.history_open => {
-                    if let Some(last) = self.state.quick_ask.history.len().checked_sub(1) {
+            if plain {
+                let input_focused = self
+                    .quick_ask_input
+                    .as_ref()
+                    .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
+                match key {
+                    "up" if self.state.quick_ask.history_open => {
                         self.state.quick_ask.history_selected =
-                            (self.state.quick_ask.history_selected + 1).min(last);
+                            self.state.quick_ask.history_selected.saturating_sub(1);
+                        cx.stop_propagation();
+                        cx.notify();
                     }
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "enter" if self.state.quick_ask.history_open => {
-                    if let Some(entry_id) = self
-                        .state
-                        .quick_ask
-                        .history
-                        .get(self.state.quick_ask.history_selected)
-                        .map(|entry| entry.id)
+                    "down" if self.state.quick_ask.history_open => {
+                        if let Some(last) = self.state.quick_ask.history.len().checked_sub(1) {
+                            self.state.quick_ask.history_selected =
+                                (self.state.quick_ask.history_selected + 1).min(last);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "enter" if self.state.quick_ask.history_open => {
+                        if let Some(entry_id) = self
+                            .state
+                            .quick_ask
+                            .history
+                            .get(self.state.quick_ask.history_selected)
+                            .map(|entry| entry.id)
+                        {
+                            self.recall_quick_ask_history(entry_id, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "up" if input_focused
+                        && !self.state.quick_ask.model_picker_open
+                        && self.state.quick_ask.question_on_screen().is_none()
+                        && let Some(front) = self.state.quick_ask.history.front()
+                        && self.quick_ask_input.as_ref().is_some_and(|input| {
+                            let val = input.read(cx).value();
+                            val.trim().is_empty() || val.as_ref() == front.prompt.as_str()
+                        }) =>
                     {
+                        let entry_id = front.id;
                         self.recall_quick_ask_history(entry_id, window, cx);
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
-                }
-                "up" if input_focused
-                    && !self.state.quick_ask.model_picker_open
-                    && self.state.quick_ask.question_on_screen().is_none()
-                    && let Some(front) = self.state.quick_ask.history.front()
-                    && self.quick_ask_input.as_ref().is_some_and(|input| {
-                        let val = input.read(cx).value();
-                        val.trim().is_empty() || val.as_ref() == front.prompt.as_str()
-                    }) =>
-                {
-                    let entry_id = front.id;
-                    self.recall_quick_ask_history(entry_id, window, cx);
-                    cx.stop_propagation();
-                }
-                "enter" if input_focused => {
-                    self.submit_quick_ask(window, cx);
-                    cx.stop_propagation();
-                }
-                "escape" => {
-                    if self.dismiss_quick_ask_transient(window, cx) {
-                        window.prevent_default();
-                    } else {
-                        self.dismiss_quick_ask(window, cx);
+                    "enter" if input_focused => {
+                        self.submit_quick_ask(window, cx);
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
+                    "escape" => {
+                        if self.dismiss_quick_ask_transient(window, cx) {
+                            window.prevent_default();
+                        } else {
+                            self.dismiss_quick_ask(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             return;
         }
 
-        if self.state.in_chat_find_open && key == "escape" {
+        if self.state.in_chat_find_open && plain && key == "escape" {
             self.close_in_chat_find(window, cx);
             cx.stop_propagation();
             return;
         }
 
-        if self.state.mode == AppMode::Chat && key == "escape" {
+        if self.state.mode == AppMode::Chat && plain && key == "escape" {
             if self.state.active_thread_menu_id.is_some()
                 || self.state.creating_folder
                 || self.state.renaming_folder_id.is_some()
@@ -653,7 +683,19 @@ impl ShaleRootView {
                 cx.notify();
                 return;
             }
-            if !self.state.selected_conversation_ids.is_empty() {
+            if self.state.bulk_move_picker_open {
+                self.state.bulk_move_picker_open = false;
+                self.sidebar_list_focus.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !self.state.selected_conversation_ids.is_empty()
+                && !self.state.slash_menu_open
+                && !self.state.mention_menu_open
+                && !self.state.context_budget_popover_open
+                && self.state.preview_attachment_id.is_none()
+            {
                 self.state.clear_conversation_selection();
                 self.sidebar_list_focus.focus(window, cx);
                 cx.stop_propagation();
@@ -689,46 +731,69 @@ impl ShaleRootView {
                 && (sidebar_list_active || self.sidebar_list_focus.contains_focused(window, cx));
             if sidebar_any_focused {
                 match key {
-                    "down" => {
+                    "down" if shift_vertical_arrow => {
+                        if sidebar_rows_active && self.extend_sidebar_selection(true, cx) {
+                            cx.stop_propagation();
+                        }
+                    }
+                    "up" if shift_vertical_arrow => {
+                        if sidebar_rows_active && self.extend_sidebar_selection(false, cx) {
+                            cx.stop_propagation();
+                        }
+                    }
+                    "down" if plain => {
                         if !sidebar_list_active {
                             self.sidebar_list_focus.focus(window, cx);
                         }
                         self.move_sidebar_focus(true, cx);
                         cx.stop_propagation();
                     }
-                    "up" => {
+                    "up" if plain => {
                         if !sidebar_list_active {
                             self.sidebar_list_focus.focus(window, cx);
                         }
                         self.move_sidebar_focus(false, cx);
                         cx.stop_propagation();
                     }
+                    "space" if plain && sidebar_rows_active && !event.is_held => {
+                        if let Some(SidebarFocusTarget::Conversation(id)) =
+                            self.state.visible_sidebar_focus()
+                        {
+                            self.state.toggle_select_conversation(id);
+                            self.reveal_sidebar_focus(cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }
                     // Not while it is held, or a folder would open and close with every repeat.
                     "enter"
-                        if sidebar_list_active
+                        if plain
+                            && sidebar_list_active
                             && !event.is_held
                             && self.activate_sidebar_focus(window, cx) =>
                     {
                         cx.stop_propagation();
                     }
                     "left" | "right"
-                        if sidebar_rows_active && self.step_sidebar_tree(key == "right", cx) =>
+                        if plain
+                            && sidebar_rows_active
+                            && self.step_sidebar_tree(key == "right", cx) =>
                     {
                         cx.stop_propagation();
                     }
-                    "f2" if sidebar_rows_active => {
+                    "f2" if plain && sidebar_rows_active => {
                         if self.try_rename_focused_sidebar_target(window, cx) {
                             cx.stop_propagation();
                         }
                     }
                     "menu" | "f10"
-                        if (key == "menu" || shift_f10)
+                        if ((key == "menu" && plain) || shift_f10)
                             && sidebar_rows_active
                             && self.open_focused_sidebar_tray(window, cx) =>
                     {
                         cx.stop_propagation();
                     }
-                    "delete" | "backspace" if sidebar_rows_active && !event.is_held => {
+                    "delete" | "backspace" if plain && sidebar_rows_active && !event.is_held => {
                         if let Some(SidebarFocusTarget::Conversation(id)) =
                             self.state.visible_sidebar_focus()
                         {
