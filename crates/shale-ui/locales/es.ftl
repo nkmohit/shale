@@ -295,3 +295,24 @@ search-archived-only-aria = Solo chats archivados; activar para ocultar chats ar
 search-badge-archived = Archivado
 search-filter-tag-aria = Filtrar por etiqueta { $tag }
 search-filter-folder-aria = Filtrar por carpeta { $folder }
+
+## Settings: Data maintenance
+
+data-maintenance-title = Mantenimiento de la base de datos
+data-maintenance-desc = Compacta bases de datos antiguas para recuperar espacio en disco o revisa el almacenamiento de adjuntos y elimina blobs sin referencias sin perder datos.
+data-maintenance-status-legacy-large = La base de datos antigua ({ $size }) supera el límite automático de 256 MiB. La compactación manual necesita unos { $required } de espacio libre y se puede cancelar.
+data-maintenance-status-legacy = La base de datos antigua ({ $size }) se puede compactar para activar la recuperación automática de espacio (necesita unos { $required } de espacio libre).
+data-maintenance-status-ok = Tamaño de la base de datos: { $size }. La recuperación automática de espacio está activa.
+data-maintenance-compact-btn = Compactar base de datos
+data-maintenance-compacting = Compactando base de datos…
+data-maintenance-cancel-btn = Cancelar
+data-maintenance-gc-btn = Limpiar blobs de adjuntos
+data-maintenance-gc-running = Revisando blobs de adjuntos…
+data-maintenance-compact-done = Compactada de { $before } a { $after }.
+data-maintenance-compact-not-needed = La recuperación automática de espacio ya está activa ({ $pages } páginas libres recuperadas).
+data-maintenance-compact-no-space = Espacio libre insuficiente: se necesitan { $required }, disponibles { $available }.
+data-maintenance-compact-no-space-unknown = Espacio libre insuficiente: se necesitan { $required } (no se pudo comprobar el espacio disponible).
+data-maintenance-compact-cancelled = Compactación cancelada. La base de datos no se modificó.
+data-maintenance-compact-failed = Error al compactar: { $reason }
+data-maintenance-gc-clean = El almacenamiento de adjuntos es consistente ({ $blobs } blobs).
+data-maintenance-gc-summary = Se eliminaron { $deleted } blobs sin uso ({ $reclaimed }), se reconstruyeron { $rebuilt } enlaces, se eliminaron { $stale } enlaces obsoletos, { $dangling } referencias huérfanas.

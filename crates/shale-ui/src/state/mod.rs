@@ -47,17 +47,18 @@ use shale_core::usage_by_day::UsageChart;
 use shale_core::vision::ModelVisionSupport;
 use shale_core::{
     AppCommand, AppPreferences, ArenaSession, ArenaTarget, AssistantPreset, Attachment,
-    AttachmentId, AudioCapability, AutoTitleMode, ConversationId, ConversationSummary,
-    ConversationTree, CostPeriod, CostSummary, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
-    DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME, DiscoveredRuntimeSummary, EndpointClass,
-    Folder, FolderId, GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport, ImportSummary,
-    IndexedFileEntry, KnowledgePreviewHit, McpCatalog, McpServerAuth, McpServerConfig,
-    McpServerStatus, McpToolSpec, MentionTrigger, MessageId, ModelInfo, ModelParams, ModelRatings,
-    NotificationDuration, PresetId, PresetInstance, PromptLibrary, ProviderConfig, ProviderId,
-    ProviderKind, ProviderPrice, Role, SearchArchivedScope, SearchHit, SearchIndexStatus,
-    SearchSort, ShaleThemeTokens, StoredData, SyncStatus, ToolCallId, ToolRefusal, UiLocale,
-    UpdateCheckStatus, UpdateDownloadStatus, VoiceConfig, WindowId, builtin_model_catalog,
-    builtin_presets,
+    AttachmentBlobMaintenanceSummary, AttachmentId, AudioCapability, AutoTitleMode, ConversationId,
+    ConversationSummary, ConversationTree, CostPeriod, CostSummary,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID, DEFAULT_SYSTEM_DARK_THEME,
+    DEFAULT_SYSTEM_LIGHT_THEME, DatabaseCompactionResult, DatabaseMaintenanceStatus,
+    DiscoveredRuntimeSummary, EndpointClass, Folder, FolderId, GlobalHotkeyStatus,
+    HtmlExportOptions, HtmlExportReport, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
+    McpCatalog, McpServerAuth, McpServerConfig, McpServerStatus, McpToolSpec, MentionTrigger,
+    MessageId, ModelInfo, ModelParams, ModelRatings, NotificationDuration, PresetId,
+    PresetInstance, PromptLibrary, ProviderConfig, ProviderId, ProviderKind, ProviderPrice, Role,
+    SearchArchivedScope, SearchHit, SearchIndexStatus, SearchSort, ShaleThemeTokens, StoredData,
+    SyncStatus, ToolCallId, ToolRefusal, UiLocale, UpdateCheckStatus, UpdateDownloadStatus,
+    VoiceConfig, WindowId, builtin_model_catalog, builtin_presets,
 };
 
 use crate::context_gauge::ContextGauge;
@@ -451,6 +452,12 @@ pub struct ShaleUiState {
     pub database_restore_prepared: bool,
     /// Backup that the user chose and has not confirmed yet.
     pub database_restore_candidate: Option<String>,
+    /// Current compaction and attachment-blob maintenance state reported by the engine.
+    pub database_maintenance: DatabaseMaintenanceStatus,
+    /// Outcome of the most recent explicit manual compaction run.
+    pub last_database_compaction: Option<DatabaseCompactionResult>,
+    /// Outcome of the most recent non-destructive attachment-blob audit & GC pass.
+    pub last_attachment_blob_gc: Option<AttachmentBlobMaintenanceSummary>,
     pub presets: Vec<AssistantPreset>,
     /// `false` until the engine has sent the stored presets. `presets` holds the
     /// built-in ones before that.
@@ -857,6 +864,9 @@ impl Default for ShaleUiState {
             last_external_config_import: None,
             database_restore_prepared: false,
             database_restore_candidate: None,
+            database_maintenance: DatabaseMaintenanceStatus::default(),
+            last_database_compaction: None,
+            last_attachment_blob_gc: None,
             presets,
             presets_loaded: false,
             active_preset_id,

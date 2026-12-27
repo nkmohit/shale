@@ -2273,6 +2273,99 @@ async fn database_backup_and_prepared_restore_from_settings_305() {
     assert!(store.conversation_exists(later.id).unwrap());
 }
 
+#[tokio::test]
+async fn database_maintenance_commands_compact_legacy_db_and_gc_orphan_blobs_982() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_engine.db");
+    // Create a legacy DB without incremental auto_vacuum before opening Store.
+    rusqlite::Connection::open(&db_path)
+        .and_then(|conn| conn.execute_batch("CREATE TABLE legacy_marker (id INTEGER);"))
+        .unwrap();
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+    let chat = shale_core::Conversation::new("Attachments");
+    store.create_conversation(&chat).unwrap();
+    let mut msg = shale_core::Message::user(chat.id, None, "keep me");
+    msg.attachments.push(shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: "live.png".into(),
+        mime_type: "image/png".into(),
+        kind: shale_core::AttachmentKind::Image,
+        size_bytes: 9,
+        path: None,
+        data_base64: Some(shale_core::encode_base64(b"KEEP-LIVE")),
+        blob_sha256: None,
+    });
+    store.insert_message(&msg).unwrap();
+    shale_store::checkpoint_store_wal(&store).unwrap();
+
+    // Plant an unreferenced orphan blob directly in SQLite.
+    let orphan_sha = "b".repeat(64);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO attachment_blobs (sha256, mime, size, bytes)
+             VALUES (?1, 'image/png', 6, X'4F525048414E')",
+            rusqlite::params![orphan_sha],
+        )
+        .unwrap();
+    }
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // Initial/synced status reports legacy compaction needed.
+    handle.send(AppCommand::SyncWindowState).unwrap();
+    let initial_status = recv_until(&mut rx, Duration::from_secs(10), |event| match event {
+        CoreEvent::DatabaseMaintenanceStatusUpdated { status } => Some(status),
+        _ => None,
+    })
+    .await;
+    assert!(initial_status.legacy_compaction_needed);
+    assert!(!initial_status.compaction_in_progress);
+
+    // Run non-destructive attachment blob GC via engine command.
+    handle.send(AppCommand::RunAttachmentBlobGc).unwrap();
+    let gc_summary = recv_until(&mut rx, Duration::from_secs(10), |event| match event {
+        CoreEvent::AttachmentBlobGcFinished { summary } => Some(summary),
+        _ => None,
+    })
+    .await;
+    assert_eq!(gc_summary.orphaned_blobs_deleted, 1);
+    assert_eq!(gc_summary.reclaimed_bytes, 6);
+    assert!(store.get_attachment_blob(&orphan_sha).unwrap().is_none());
+    assert!(store.audit_attachment_blobs().unwrap().is_consistent());
+
+    // Run explicit manual compaction via engine command.
+    handle.send(AppCommand::CompactDatabase).unwrap();
+    let compact_result = recv_until(&mut rx, Duration::from_secs(15), |event| match event {
+        CoreEvent::DatabaseCompactionFinished { result } => Some(result),
+        _ => None,
+    })
+    .await;
+    assert!(
+        matches!(
+            compact_result,
+            shale_core::DatabaseCompactionResult::Completed { .. }
+                | shale_core::DatabaseCompactionResult::InsufficientSpace { .. }
+        ),
+        "unexpected compaction result: {compact_result:?}"
+    );
+    if matches!(
+        compact_result,
+        shale_core::DatabaseCompactionResult::Completed { .. }
+    ) {
+        let post_status = store.compaction_status().unwrap();
+        assert!(!post_status.legacy_compaction_needed);
+    }
+}
+
 /// Two windows save from what each of them last saw. A change to one setting must keep what
 /// the other window saved in the meantime, reach both windows, and survive a restart.
 #[tokio::test]

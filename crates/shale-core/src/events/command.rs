@@ -671,6 +671,14 @@ pub enum AppCommand {
     PrepareDatabaseRestore { source_path: String },
     /// Gives up a restore that waits for the next start.
     CancelDatabaseRestore,
+    /// Explicitly compacts the local database (including legacy non-`auto_vacuum`
+    /// databases exceeding 256 MiB) with free-space verification and cancellation.
+    CompactDatabase,
+    /// Requests cooperative cancellation of an in-flight [`Self::CompactDatabase`].
+    CancelDatabaseCompaction,
+    /// Runs a non-destructive attachment-blob consistency audit, link rebuild,
+    /// and orphan blob GC pass without running full salvage.
+    RunAttachmentBlobGc,
     /// Exports usage per day, provider, and model for `period` to a CSV file in the default
     /// export folder. Never replaces an existing file.
     ExportUsageCsv { period: CostPeriod },

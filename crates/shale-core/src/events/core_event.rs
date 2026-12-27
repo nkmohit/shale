@@ -51,6 +51,8 @@ use super::{
 };
 
 /// Events emitted by the background engine and consumed by the UI thread.
+// Events are short-lived and queued in bounded channels, matching `AppCommand`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {
     /// Initial or refreshed list of sidebar conversations and folders.
@@ -687,6 +689,18 @@ pub enum CoreEvent {
     ImportCompleted { summary: ImportSummary },
     /// Whether a database restore now waits for the next start.
     DatabaseRestoreChanged { prepared: bool },
+    /// Current local database compaction and maintenance status for Settings → Data.
+    DatabaseMaintenanceStatusUpdated {
+        status: super::DatabaseMaintenanceStatus,
+    },
+    /// Explicit manual database compaction finished, skipped, failed, or was cancelled.
+    DatabaseCompactionFinished {
+        result: super::DatabaseCompactionResult,
+    },
+    /// Non-destructive attachment-blob audit and orphan GC pass finished.
+    AttachmentBlobGcFinished {
+        summary: super::AttachmentBlobMaintenanceSummary,
+    },
     /// Refreshed cost and token analytics summary for `period`.
     CostSummaryUpdated {
         #[serde(default)]

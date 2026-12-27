@@ -9,6 +9,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
+pub use crate::attachments::{
+    AttachmentBlobAuditReport, AttachmentBlobGcReport, audit_attachment_blobs,
+    audit_attachment_blobs_readonly_path, gc_attachment_blobs,
+};
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
@@ -73,12 +77,13 @@ pub enum IntegrityCheckOutcome {
     NeedsUserAttention { detail: String },
 }
 
-/// Cooperative cancellation handle for background SQLite integrity checks.
+/// Cooperative cancellation handle for background SQLite integrity checks and
+/// maintenance operations (including manual `VACUUM`).
 ///
 /// Calling [`Self::cancel`] prevents subsequent steps from starting and
-/// immediately invokes `sqlite3_interrupt` on any active read-only
-/// `PRAGMA quick_check(1)` connection so application shutdown never blocks on
-/// a full-DB scan.
+/// immediately invokes `sqlite3_interrupt` on every active registered SQLite
+/// connection so shutdown or user cancellation never blocks on a long scan or
+/// compaction.
 #[derive(Clone, Default)]
 pub struct IntegrityCheckCancel {
     inner: Arc<Mutex<IntegrityCheckCancelState>>,
@@ -87,7 +92,8 @@ pub struct IntegrityCheckCancel {
 #[derive(Default)]
 struct IntegrityCheckCancelState {
     cancelled: bool,
-    interrupt_handle: Option<rusqlite::InterruptHandle>,
+    next_id: u64,
+    interrupt_handles: Vec<(u64, rusqlite::InterruptHandle)>,
 }
 
 impl IntegrityCheckCancel {
@@ -97,15 +103,15 @@ impl IntegrityCheckCancel {
         Self::default()
     }
 
-    /// Requests cancellation and immediately interrupts any in-flight SQLite
-    /// `PRAGMA quick_check(1)` query registered with this handle.
+    /// Requests cancellation and immediately interrupts every in-flight SQLite
+    /// query registered with this handle.
     pub fn cancel(&self) {
-        let handle = {
+        let handles = {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             state.cancelled = true;
-            state.interrupt_handle.take()
+            std::mem::take(&mut state.interrupt_handles)
         };
-        if let Some(handle) = handle {
+        for (_id, handle) in handles {
             handle.interrupt();
         }
     }
@@ -119,28 +125,41 @@ impl IntegrityCheckCancel {
             .cancelled
     }
 
-    fn register_interrupt(&self, handle: rusqlite::InterruptHandle) -> bool {
+    /// Registers `handle` for `sqlite3_interrupt` on [`Self::cancel`] and returns
+    /// an RAII guard that removes it on drop. Returns `None` (after interrupting
+    /// `handle`) if cancellation was already requested.
+    pub(crate) fn register_interrupt_guard(
+        &self,
+        handle: rusqlite::InterruptHandle,
+    ) -> Option<InterruptClearGuard<'_>> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.cancelled {
             drop(state);
             handle.interrupt();
-            return false;
+            return None;
         }
-        state.interrupt_handle = Some(handle);
-        true
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.interrupt_handles.push((id, handle));
+        Some(InterruptClearGuard { cancel: self, id })
     }
 
-    fn clear_interrupt(&self) {
+    fn clear_interrupt(&self, id: u64) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.interrupt_handle = None;
+        state
+            .interrupt_handles
+            .retain(|(entry_id, _)| *entry_id != id);
     }
 }
 
-struct InterruptClearGuard<'a>(&'a IntegrityCheckCancel);
+pub(crate) struct InterruptClearGuard<'a> {
+    cancel: &'a IntegrityCheckCancel,
+    id: u64,
+}
 
 impl Drop for InterruptClearGuard<'_> {
     fn drop(&mut self) {
-        self.0.clear_interrupt();
+        self.cancel.clear_interrupt(self.id);
     }
 }
 
@@ -169,13 +188,13 @@ pub fn quick_check_readonly_path(
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
 
     let _clear_guard = if let Some(cancel) = cancel {
-        if !cancel.register_interrupt(conn.get_interrupt_handle()) {
+        let Some(guard) = cancel.register_interrupt_guard(conn.get_interrupt_handle()) else {
             return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
                 Some("integrity check cancelled".to_owned()),
             )));
-        }
-        Some(InterruptClearGuard(cancel))
+        };
+        Some(guard)
     } else {
         None
     };

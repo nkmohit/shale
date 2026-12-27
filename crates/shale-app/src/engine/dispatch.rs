@@ -30,7 +30,8 @@ use super::conversations::{
 };
 use super::costs::handle_update_monthly_budget;
 use super::database_backup::{
-    handle_backup_database, handle_cancel_database_restore, handle_prepare_database_restore,
+    handle_attachment_blob_gc, handle_backup_database, handle_cancel_database_restore,
+    handle_compact_database, handle_prepare_database_restore,
 };
 use super::drafts::{SendOutcome, end_send};
 use super::folder_setup::{handle_accept_imported_folder_setup, handle_save_folder_setup};
@@ -1201,6 +1202,39 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                     NotificationLevel::Info,
                     "Restore In Progress",
                     "A backup is still being checked. Try again in a moment.",
+                );
+            }
+        }
+        AppCommand::CompactDatabase => {
+            let s = Arc::clone(state);
+            if !state.try_spawn_background_task_with_release(
+                BackgroundTaskKey::CompactDatabase,
+                move |cancel, release| async move {
+                    handle_compact_database(&s, cancel, release).await;
+                },
+            ) {
+                state.notify(
+                    NotificationLevel::Info,
+                    "Compaction In Progress",
+                    "Database compaction is already running.",
+                );
+            }
+        }
+        AppCommand::CancelDatabaseCompaction => {
+            state.stop_background_task(BackgroundTaskKey::CompactDatabase);
+        }
+        AppCommand::RunAttachmentBlobGc => {
+            let s = Arc::clone(state);
+            if !state.try_spawn_background_task_with_release(
+                BackgroundTaskKey::AttachmentBlobMaintenance,
+                move |_cancel, release| async move {
+                    handle_attachment_blob_gc(&s, release).await;
+                },
+            ) {
+                state.notify(
+                    NotificationLevel::Info,
+                    "Attachment Check In Progress",
+                    "Attachment blob maintenance is already running.",
                 );
             }
         }

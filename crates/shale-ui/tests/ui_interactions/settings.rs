@@ -3249,6 +3249,142 @@ fn database_restore_asks_before_it_prepares_anything_305(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn database_maintenance_card_drives_manual_compaction_cancel_and_attachment_gc_982(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    state.database_maintenance = shale_core::DatabaseMaintenanceStatus {
+        database_bytes: 300 * 1024 * 1024,
+        free_bytes: 16 * 1024 * 1024,
+        legacy_compaction_needed: true,
+        exceeds_auto_compaction_limit: true,
+        required_db_volume_bytes: 856 * 1024 * 1024,
+        required_temp_volume_bytes: 556 * 1024 * 1024,
+        compaction_in_progress: false,
+        attachment_gc_in_progress: false,
+    };
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(1440.), px(2800.)));
+
+    let sent = || {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    AppCommand::CompactDatabase
+                        | AppCommand::CancelDatabaseCompaction
+                        | AppCommand::RunAttachmentBlobGc
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let status_label = window
+            .find("settings-database-maintenance-status")
+            .label()
+            .expect("legacy >256 MiB banner")
+            .to_string();
+        assert!(
+            status_label.contains("256 MiB"),
+            "expected >256 MiB warning banner, got {status_label:?}"
+        );
+
+        window.click("database-compact-btn", cx);
+        window.render_frame(cx);
+        assert!(matches!(sent()[..], [AppCommand::CompactDatabase]));
+
+        // Simulate compaction starting -> Cancel button appears and emits CancelDatabaseCompaction.
+        view.update(cx, |v, cx| {
+            let mut running = v.state().database_maintenance.clone();
+            running.compaction_in_progress = true;
+            v.apply_core_event(
+                CoreEvent::DatabaseMaintenanceStatusUpdated { status: running },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("settings-database-compacting").is_some());
+        window.click("database-compact-cancel-btn", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            sent()[..],
+            [
+                AppCommand::CompactDatabase,
+                AppCommand::CancelDatabaseCompaction
+            ]
+        ));
+
+        // Simulate cancellation outcome -> result banner renders cleanly and buttons re-enable.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::DatabaseCompactionFinished {
+                    result: shale_core::DatabaseCompactionResult::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("database-compact-cancel-btn").is_none());
+        let cancel_msg = window
+            .find("settings-database-compaction-result")
+            .label()
+            .expect("compaction result label")
+            .to_string();
+        assert!(cancel_msg.contains("cancelled"), "{cancel_msg:?}");
+
+        // Trigger attachment blob GC and verify inline summary renders.
+        window.click("database-gc-attachments-btn", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            sent()[..],
+            [
+                AppCommand::CompactDatabase,
+                AppCommand::CancelDatabaseCompaction,
+                AppCommand::RunAttachmentBlobGc
+            ]
+        ));
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::AttachmentBlobGcFinished {
+                    summary: shale_core::AttachmentBlobMaintenanceSummary {
+                        total_blobs: 5,
+                        total_blob_bytes: 10240,
+                        dangling_blob_refs: 1,
+                        messages_with_dangling_refs: 1,
+                        unreadable_messages: 0,
+                        links_rebuilt: 2,
+                        stale_links_removed: 1,
+                        orphaned_blobs_deleted: 3,
+                        reclaimed_bytes: 4096,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let gc_msg = window
+            .find("settings-attachment-gc-result")
+            .label()
+            .expect("gc result label")
+            .to_string();
+        assert!(gc_msg.contains("3"), "{gc_msg:?}");
+        assert!(gc_msg.contains("2"), "{gc_msg:?}");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn ollama_card_sets_context_size_and_residency_and_unloads(cx: &mut TestAppContext) {
     let state = shale_ui::ShaleUiState::default();
     let card = state

@@ -291,3 +291,24 @@ search-archived-only-aria = アーカイブ済みチャットのみ表示中。�
 search-badge-archived = アーカイブ
 search-filter-tag-aria = タグ { $tag } で絞り込む
 search-filter-folder-aria = フォルダ { $folder } で絞り込む
+
+## Settings: Data maintenance
+
+data-maintenance-title = データベース保守
+data-maintenance-desc = 旧形式のデータベースを圧縮して空き容量を回収したり、データを失わずに添付ストレージを検査して未参照の BLOB を削除します。
+data-maintenance-status-legacy-large = 旧形式のデータベース ({ $size }) は自動圧縮の上限 256 MiB を超えています。手動圧縮には約 { $required } の空き容量が必要で、途中でキャンセルできます。
+data-maintenance-status-legacy = 旧形式のデータベース ({ $size }) を圧縮して自動容量回収を有効にできます (空き容量が約 { $required } 必要です)。
+data-maintenance-status-ok = データベースサイズ: { $size }。自動容量回収が有効です。
+data-maintenance-compact-btn = データベースを圧縮
+data-maintenance-compacting = データベースを圧縮中…
+data-maintenance-cancel-btn = キャンセル
+data-maintenance-gc-btn = 添付 BLOB を整理
+data-maintenance-gc-running = 添付 BLOB を検査中…
+data-maintenance-compact-done = { $before } から { $after } に圧縮しました。
+data-maintenance-compact-not-needed = 自動容量回収はすでに有効です (空きページ { $pages } 件を回収)。
+data-maintenance-compact-no-space = 空き容量が不足しています: 必要 { $required }、利用可能 { $available }。
+data-maintenance-compact-no-space-unknown = 空き容量が不足しています: 必要 { $required } (空き容量を確認できませんでした)。
+data-maintenance-compact-cancelled = 圧縮をキャンセルしました。データベースは変更されていません。
+data-maintenance-compact-failed = 圧縮に失敗しました: { $reason }
+data-maintenance-gc-clean = 添付ストレージは正常です ({ $blobs } 個の BLOB)。
+data-maintenance-gc-summary = 未使用 BLOB { $deleted } 件 ({ $reclaimed }) を削除、リンク { $rebuilt } 件を再構築、古いリンク { $stale } 件を削除、未解決参照 { $dangling } 件。

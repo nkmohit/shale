@@ -12,10 +12,13 @@ use shale_store::secrets::{
     IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
 use shale_store::{
-    BackupReport, DefaultDatabase, DefaultDatabaseStatus, ExistingFile, PendingRestore,
-    PreparedDatabase, RestoreReport, Store, StoreError, StoreResult, backup_database_file,
-    finish_pending_restore, is_restore_prepared, is_windows_network_path,
-    record_former_location_check, restore_database_from_backup,
+    AttachmentBlobAuditReport, AttachmentBlobGcReport, BackupReport, CompactionOutcome,
+    DefaultDatabase, DefaultDatabaseStatus, ExistingFile, IntegrityCheckCancel,
+    ManualCompactionReport, MemorySecretStore, PendingRestore, PreparedDatabase, RestoreReport,
+    Store, StoreError, StoreResult, audit_attachment_blobs_readonly_path, backup_database_file,
+    checkpoint_store_wal, compact_database_with_space_probe, finish_pending_restore,
+    is_restore_prepared, is_windows_network_path, record_former_location_check,
+    restore_database_from_backup,
 };
 
 pub use crate::recovery::{DamagedDatabaseError, DbRecoveryNotice, StartupNotice};
@@ -75,6 +78,18 @@ pub enum CliAction {
         db_path: Option<PathBuf>,
         /// Source backup file path to verify and restore.
         source_path: PathBuf,
+    },
+    AuditAttachments {
+        /// Optional `--db` override; `None` resolves to [`default_db_path`].
+        db_path: Option<PathBuf>,
+    },
+    GcAttachments {
+        /// Optional `--db` override; `None` resolves to [`default_db_path`].
+        db_path: Option<PathBuf>,
+    },
+    CompactDb {
+        /// Optional `--db` override; `None` resolves to [`default_db_path`].
+        db_path: Option<PathBuf>,
     },
     PrintHelp,
     PrintVersion,
@@ -283,6 +298,11 @@ pub fn help_text() -> String {
              --overwrite          Let --backup-db replace an existing file\n\
              --restore-db <PATH>  Replace the database with a backup and exit. Quit Shale first.\n\
                                   The previous database is kept next to it\n\
+             --audit-attachments  Audit attachment blobs and reference links read-only and exit\n\
+             --gc-attachments     Rebuild attachment blob links and delete unreferenced blobs.\n\
+                                  Non-destructive; quit Shale first\n\
+             --compact-db         Explicitly compact the database (including legacy DBs over\n\
+                                  256 MiB) with free-space check and exit. Quit Shale first\n\
              --quick-ask          Launch the centered 680px Quick-Ask floating window\n\
              \x20                    (activates Quick Ask if Shale is already running)\n\
              --demo-seed          Seed showcase conversations if the database is empty\n\
@@ -492,12 +512,45 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    enum DbCommand {
+        Backup(PathBuf),
+        Restore(PathBuf),
+        AuditAttachments,
+        GcAttachments,
+        CompactDb,
+    }
+
+    impl DbCommand {
+        const fn flag(&self) -> &'static str {
+            match self {
+                Self::Backup(_) => "--backup-db",
+                Self::Restore(_) => "--restore-db",
+                Self::AuditAttachments => "--audit-attachments",
+                Self::GcAttachments => "--gc-attachments",
+                Self::CompactDb => "--compact-db",
+            }
+        }
+    }
+
     let mut cfg = CliConfig::default();
-    let mut backup_dest: Option<PathBuf> = None;
-    let mut restore_source: Option<PathBuf> = None;
+    let mut db_command: Option<DbCommand> = None;
     let mut existing = ExistingFile::Keep;
     let mut positional_only = false;
     let mut iter = args.into_iter();
+
+    let set_db_command = |slot: &mut Option<DbCommand>, next: DbCommand| -> Result<(), String> {
+        if let Some(prev) = slot.as_ref()
+            && prev.flag() != next.flag()
+        {
+            return Err(format!(
+                "cannot combine {} and {} in the same invocation",
+                prev.flag(),
+                next.flag()
+            ));
+        }
+        *slot = Some(next);
+        Ok(())
+    };
 
     while let Some(raw) = iter.next() {
         let arg = raw.as_ref();
@@ -535,24 +588,33 @@ where
                     .next()
                     .ok_or_else(|| "missing path value after --backup-db".to_owned())?;
                 let validated = validate_path_arg("--backup-db", value.as_ref(), false)?;
-                backup_dest = Some(validated);
+                set_db_command(&mut db_command, DbCommand::Backup(validated))?;
             }
             other if other.starts_with("--backup-db=") => {
                 let path = &other["--backup-db=".len()..];
                 let validated = validate_path_arg("--backup-db", path, false)?;
-                backup_dest = Some(validated);
+                set_db_command(&mut db_command, DbCommand::Backup(validated))?;
             }
             "--restore-db" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| "missing path value after --restore-db".to_owned())?;
                 let validated = validate_path_arg("--restore-db", value.as_ref(), false)?;
-                restore_source = Some(validated);
+                set_db_command(&mut db_command, DbCommand::Restore(validated))?;
             }
             other if other.starts_with("--restore-db=") => {
                 let path = &other["--restore-db=".len()..];
                 let validated = validate_path_arg("--restore-db", path, false)?;
-                restore_source = Some(validated);
+                set_db_command(&mut db_command, DbCommand::Restore(validated))?;
+            }
+            "--audit-attachments" => {
+                set_db_command(&mut db_command, DbCommand::AuditAttachments)?;
+            }
+            "--gc-attachments" => {
+                set_db_command(&mut db_command, DbCommand::GcAttachments)?;
+            }
+            "--compact-db" => {
+                set_db_command(&mut db_command, DbCommand::CompactDb)?;
             }
             "--bench-latency-out" => {
                 let value = iter
@@ -584,54 +646,47 @@ where
         }
     }
 
-    if existing == ExistingFile::Replace && backup_dest.is_none() {
+    if existing == ExistingFile::Replace && !matches!(db_command, Some(DbCommand::Backup(_))) {
         return Err("--overwrite can only be used with --backup-db".to_owned());
     }
 
-    match (backup_dest, restore_source) {
-        (Some(_), Some(_)) => {
-            Err("cannot combine --backup-db and --restore-db in the same invocation".to_owned())
-        }
-        (Some(dest_path), None) => {
+    match db_command {
+        Some(cmd) => {
+            let flag = cmd.flag();
             if cfg.db_path.as_deref() == Some(Path::new(":memory:")) {
-                return Err("cannot use --backup-db with `--db :memory:`".to_owned());
+                return Err(format!("cannot use {flag} with `--db :memory:`"));
             }
             if cfg.quick_ask
                 || cfg.demo_seed
                 || cfg.bench_latency_out.is_some()
                 || !cfg.open_targets.is_empty()
             {
-                return Err(
-                    "cannot combine --backup-db with GUI launch flags or URL/file arguments"
-                        .to_owned(),
-                );
+                return Err(format!(
+                    "cannot combine {flag} with GUI launch flags or URL/file arguments"
+                ));
             }
-            Ok(CliAction::BackupDb {
-                db_path: cfg.db_path,
-                dest_path,
-                existing,
-            })
+            match cmd {
+                DbCommand::Backup(dest_path) => Ok(CliAction::BackupDb {
+                    db_path: cfg.db_path,
+                    dest_path,
+                    existing,
+                }),
+                DbCommand::Restore(source_path) => Ok(CliAction::RestoreDb {
+                    db_path: cfg.db_path,
+                    source_path,
+                }),
+                DbCommand::AuditAttachments => Ok(CliAction::AuditAttachments {
+                    db_path: cfg.db_path,
+                }),
+                DbCommand::GcAttachments => Ok(CliAction::GcAttachments {
+                    db_path: cfg.db_path,
+                }),
+                DbCommand::CompactDb => Ok(CliAction::CompactDb {
+                    db_path: cfg.db_path,
+                }),
+            }
         }
-        (None, Some(source_path)) => {
-            if cfg.db_path.as_deref() == Some(Path::new(":memory:")) {
-                return Err("cannot use --restore-db with `--db :memory:`".to_owned());
-            }
-            if cfg.quick_ask
-                || cfg.demo_seed
-                || cfg.bench_latency_out.is_some()
-                || !cfg.open_targets.is_empty()
-            {
-                return Err(
-                    "cannot combine --restore-db with GUI launch flags or URL/file arguments"
-                        .to_owned(),
-                );
-            }
-            Ok(CliAction::RestoreDb {
-                db_path: cfg.db_path,
-                source_path,
-            })
-        }
-        (None, None) => {
+        None => {
             if cfg.quick_ask && !cfg.open_targets.is_empty() {
                 return Err(
                     "cannot combine --quick-ask with URL or file arguments (use `shale://quick-ask`)"
@@ -796,6 +851,261 @@ fn restore_prepared_database(
         )
     })?;
     Ok(report)
+}
+
+fn ensure_existing_regular_database(db_path: &Path, action: &str) -> anyhow::Result<()> {
+    let meta = std::fs::symlink_metadata(db_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "database `{}` does not exist (pass `--db <PATH>` to select a database)",
+                db_path.display()
+            )
+        } else {
+            anyhow::anyhow!("cannot inspect database `{}`: {err}", db_path.display())
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        anyhow::bail!(
+            "refusing to {action} symlink or non-regular database path `{}`",
+            db_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Runs a non-destructive read-only attachment-blob consistency audit for the CLI
+/// `--audit-attachments` command without running migrations or full salvage.
+pub fn execute_audit_attachments(
+    db_path: Option<&Path>,
+) -> anyhow::Result<AttachmentBlobAuditReport> {
+    let prepared = prepare_command_database(db_path, prepare_startup_database)?;
+    let source_db = &prepared.database.path;
+    if source_db.as_os_str() == ":memory:" {
+        anyhow::bail!("cannot audit `:memory:` database from CLI");
+    }
+    let lock = lock_database_files(source_db, STARTUP_LOCK_TIMEOUT)?;
+    finish_interrupted_recovery(source_db, &lock)?;
+    ensure_existing_regular_database(source_db, "audit")?;
+
+    audit_attachment_blobs_readonly_path(source_db).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to audit attachment blobs in `{}`: {err}",
+            source_db.display()
+        )
+    })
+}
+
+/// Output of a successful `--audit-attachments`.
+#[must_use]
+pub fn audit_attachments_summary(report: &AttachmentBlobAuditReport) -> String {
+    let status = if report.is_consistent() {
+        "consistent"
+    } else if report.has_repairable_issues() {
+        "repairable issues found (run `shale --gc-attachments` to repair links and remove unreferenced blobs)"
+    } else {
+        "non-repairable metadata issues detected"
+    };
+    format!(
+        "Attachment blob audit ({status}):\n\
+         - Blobs: {} ({} bytes)\n\
+         - Links: {}\n\
+         - Missing links: {}\n\
+         - Stale links: {}\n\
+         - Unreferenced blobs: {} ({} bytes)\n\
+         - Dangling blob_sha256 refs: {} (across {} messages)\n\
+         - Unreadable message attachment rows: {}",
+        report.total_blobs,
+        report.total_blob_bytes,
+        report.total_links,
+        report.missing_links,
+        report.stale_links,
+        report.unreferenced_blobs,
+        report.unreferenced_blob_bytes,
+        report.dangling_blob_refs,
+        report.messages_with_dangling_refs,
+        report.unreadable_messages,
+    )
+}
+
+/// Runs non-destructive attachment-blob link repair and orphan GC for the CLI
+/// `--gc-attachments` command without running full salvage. Refuses while Shale
+/// uses that database.
+pub fn execute_gc_attachments(db_path: Option<&Path>) -> anyhow::Result<AttachmentBlobGcReport> {
+    let prepared = prepare_command_database(db_path, prepare_startup_database)?;
+    let target_db = &prepared.database.path;
+    if target_db.as_os_str() == ":memory:" {
+        anyhow::bail!("cannot run attachment blob GC on `:memory:` database");
+    }
+    let _instance = match InstanceLock::try_acquire(target_db) {
+        Ok(None) => anyhow::bail!("Shale is using `{}`; quit Shale first", target_db.display()),
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot lock the database for attachment GC");
+            None
+        }
+    };
+    let lock = lock_database_files(target_db, STARTUP_LOCK_TIMEOUT)?;
+    finish_interrupted_recovery(target_db, &lock)?;
+    ensure_existing_regular_database(target_db, "run attachment GC on")?;
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Store::open(target_db, secrets)
+        .map_err(|err| anyhow::anyhow!("cannot open database `{}`: {err}", target_db.display()))?;
+    let report = store.gc_attachment_blobs().map_err(|err| {
+        anyhow::anyhow!(
+            "failed to run attachment blob GC on `{}`: {err}",
+            target_db.display()
+        )
+    })?;
+    let _ = checkpoint_store_wal(&store);
+    Ok(report)
+}
+
+/// Output of a successful `--gc-attachments`.
+#[must_use]
+pub fn gc_attachments_summary(report: &AttachmentBlobGcReport) -> String {
+    let mut summary = format!(
+        "Attachment blob GC complete:\n\
+         - Links rebuilt: {}\n\
+         - Stale links removed: {}\n\
+         - Orphaned blobs deleted: {} ({} bytes reclaimed)",
+        report.links_rebuilt,
+        report.stale_links_removed,
+        report.orphaned_blobs_deleted,
+        report.reclaimed_bytes,
+    );
+    if report.audit.dangling_blob_refs > 0 {
+        summary.push_str(&format!(
+            "\n- Dangling blob_sha256 refs left untouched: {} (across {} messages)",
+            report.audit.dangling_blob_refs, report.audit.messages_with_dangling_refs
+        ));
+    }
+    if report.audit.unreadable_messages > 0 {
+        summary.push_str(&format!(
+            "\n- Unreadable message attachment rows preserved: {}",
+            report.audit.unreadable_messages
+        ));
+    }
+    summary
+}
+
+/// Explicitly compacts the database (including legacy non-`auto_vacuum` databases
+/// larger than 256 MiB) for the CLI `--compact-db` command with free-space check
+/// and cooperative cancellation. Refuses while Shale uses that database.
+pub fn execute_compact_db(
+    db_path: Option<&Path>,
+    cancel: &IntegrityCheckCancel,
+) -> anyhow::Result<ManualCompactionReport> {
+    execute_compact_db_with_runner(db_path, |store| {
+        shale_store::compact_database(store, cancel)
+    })
+}
+
+/// Like [`execute_compact_db`], using a custom free-space probe for deterministic testing.
+pub fn execute_compact_db_with_space_probe<F>(
+    db_path: Option<&Path>,
+    cancel: &IntegrityCheckCancel,
+    available_space: F,
+) -> anyhow::Result<ManualCompactionReport>
+where
+    F: Fn(&Path) -> std::io::Result<u64>,
+{
+    execute_compact_db_with_runner(db_path, |store| {
+        compact_database_with_space_probe(store, cancel, &available_space)
+    })
+}
+
+fn execute_compact_db_with_runner(
+    db_path: Option<&Path>,
+    run: impl FnOnce(&Store) -> StoreResult<ManualCompactionReport>,
+) -> anyhow::Result<ManualCompactionReport> {
+    let prepared = prepare_command_database(db_path, prepare_startup_database)?;
+    let target_db = &prepared.database.path;
+    if target_db.as_os_str() == ":memory:" {
+        anyhow::bail!("cannot compact `:memory:` database from CLI");
+    }
+    let _instance = match InstanceLock::try_acquire(target_db) {
+        Ok(None) => anyhow::bail!("Shale is using `{}`; quit Shale first", target_db.display()),
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot lock the database for compaction");
+            None
+        }
+    };
+    let lock = lock_database_files(target_db, STARTUP_LOCK_TIMEOUT)?;
+    finish_interrupted_recovery(target_db, &lock)?;
+    ensure_existing_regular_database(target_db, "compact")?;
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Store::open(target_db, secrets)
+        .map_err(|err| anyhow::anyhow!("cannot open database `{}`: {err}", target_db.display()))?;
+    let report = run(&store).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to compact database `{}`: {err}",
+            target_db.display()
+        )
+    })?;
+
+    match report.outcome {
+        CompactionOutcome::Completed | CompactionOutcome::NotNeeded => Ok(report),
+        CompactionOutcome::InsufficientSpace => {
+            if let Some(req) = &report.insufficient_space {
+                match req.available_bytes {
+                    Some(avail) => anyhow::bail!(
+                        "insufficient free disk space in `{}` to compact `{}` (requires {} bytes, {} bytes available)",
+                        req.directory.display(),
+                        target_db.display(),
+                        req.required_bytes,
+                        avail
+                    ),
+                    None => anyhow::bail!(
+                        "cannot determine free disk space in `{}` to compact `{}` (requires {} bytes)",
+                        req.directory.display(),
+                        target_db.display(),
+                        req.required_bytes
+                    ),
+                }
+            }
+            anyhow::bail!(
+                "insufficient free disk space to compact `{}`",
+                target_db.display()
+            );
+        }
+        CompactionOutcome::Interrupted => {
+            anyhow::bail!(
+                "compaction of `{}` was cancelled; the database was left unchanged",
+                target_db.display()
+            );
+        }
+        CompactionOutcome::TooLarge => {
+            anyhow::bail!(
+                "database `{}` exceeded compaction limit",
+                target_db.display()
+            );
+        }
+    }
+}
+
+/// Output of a successful `--compact-db`.
+#[must_use]
+pub fn compact_db_summary(report: &ManualCompactionReport) -> String {
+    match report.outcome {
+        CompactionOutcome::Completed => format!(
+            "Compacted database ({} bytes -> {} bytes, incremental auto-vacuum enabled, WAL {}).",
+            report.file_bytes_before,
+            report.file_bytes_after,
+            if report.wal_truncated {
+                "truncated"
+            } else {
+                "pending checkpoint"
+            }
+        ),
+        CompactionOutcome::NotNeeded => format!(
+            "Database already uses incremental auto-vacuum ({} bytes -> {} bytes, {} free pages reclaimed).",
+            report.file_bytes_before, report.file_bytes_after, report.released_pages
+        ),
+        _ => format!("Compaction ended with outcome {:?}.", report.outcome),
+    }
 }
 
 /// Result of opening the application SQLite [`Store`] with startup validation
@@ -1959,5 +2269,174 @@ mod tests {
         let decoded: shale_ui::NativeLatencyCapture =
             serde_json::from_str(&raw).expect("parse capture json");
         assert_eq!(decoded, capture);
+    }
+
+    #[test]
+    fn parses_attachment_audit_gc_and_compact_cli_flags_and_rejects_invalid_combinations() {
+        let help = help_text();
+        assert!(help.contains("--audit-attachments"));
+        assert!(help.contains("--gc-attachments"));
+        assert!(help.contains("--compact-db"));
+
+        assert_eq!(
+            parse_args(["--audit-attachments"]),
+            Ok(CliAction::AuditAttachments { db_path: None })
+        );
+        assert_eq!(
+            parse_args(["--db", "/tmp/shale.db", "--audit-attachments"]),
+            Ok(CliAction::AuditAttachments {
+                db_path: Some(PathBuf::from("/tmp/shale.db"))
+            })
+        );
+        assert_eq!(
+            parse_args(["--gc-attachments", "--db=/tmp/shale.db"]),
+            Ok(CliAction::GcAttachments {
+                db_path: Some(PathBuf::from("/tmp/shale.db"))
+            })
+        );
+        assert_eq!(
+            parse_args(["--compact-db", "--db", "/tmp/shale.db"]),
+            Ok(CliAction::CompactDb {
+                db_path: Some(PathBuf::from("/tmp/shale.db"))
+            })
+        );
+
+        // Reject invalid combinations.
+        assert!(parse_args(["--audit-attachments", "--gc-attachments"]).is_err());
+        assert!(parse_args(["--gc-attachments", "--compact-db"]).is_err());
+        assert!(parse_args(["--compact-db", "--backup-db", "/tmp/b.db"]).is_err());
+        assert!(parse_args(["--audit-attachments", "--db", ":memory:"]).is_err());
+        assert!(parse_args(["--gc-attachments", "--db", ":memory:"]).is_err());
+        assert!(parse_args(["--compact-db", "--db", ":memory:"]).is_err());
+        assert!(parse_args(["--audit-attachments", "--quick-ask"]).is_err());
+        assert!(parse_args(["--gc-attachments", "--demo-seed"]).is_err());
+        assert!(parse_args(["--compact-db", "--overwrite"]).is_err());
+        assert!(parse_args(["--compact-db", "shale://open"]).is_err());
+    }
+
+    #[test]
+    fn cli_audit_and_gc_attachments_and_manual_compact_work_end_to_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_cli.db");
+
+        // Create a legacy database without auto_vacuum, then upgrade through Store::open.
+        rusqlite::Connection::open(&db_path)
+            .and_then(|conn| conn.execute_batch("CREATE TABLE legacy_placeholder (id INTEGER);"))
+            .expect("create legacy db");
+        {
+            let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).expect("open");
+            let conv = shale_core::Conversation::new("CLI Maintenance");
+            store.create_conversation(&conv).expect("create conv");
+            let mut msg = shale_core::Message::user(conv.id, None, "attached");
+            msg.attachments.push(shale_core::Attachment {
+                id: shale_core::AttachmentId::new(),
+                name: "live.png".into(),
+                mime_type: "image/png".into(),
+                kind: shale_core::AttachmentKind::Image,
+                size_bytes: 12,
+                path: None,
+                data_base64: Some(shale_core::encode_base64(b"LIVE-BYTES-1")),
+                blob_sha256: None,
+            });
+            store.insert_message(&msg).expect("insert msg");
+            checkpoint_store_wal(&store).expect("checkpoint");
+        }
+
+        // Plant a missing link and an unreferenced orphan blob.
+        let orphan_sha = "a".repeat(64);
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("raw open");
+            conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+                false,
+            )
+            .expect("disable triggers");
+            conn.execute_batch("DELETE FROM message_attachment_blobs;")
+                .expect("drop links");
+            conn.execute(
+                "INSERT INTO attachment_blobs (sha256, mime, size, bytes)
+                 VALUES (?1, 'image/png', 11, X'4F525048414E424C4F4221')",
+                rusqlite::params![orphan_sha],
+            )
+            .expect("insert orphan");
+        }
+
+        // 1. Read-only audit reports issues without modifying the DB.
+        let audit = execute_audit_attachments(Some(&db_path)).expect("cli audit");
+        assert_eq!(audit.missing_links, 1);
+        assert_eq!(audit.unreferenced_blobs, 1);
+        assert!(audit_attachments_summary(&audit).contains("repairable issues found"));
+
+        // 2. Non-destructive GC repairs links and removes the orphan blob.
+        let gc = execute_gc_attachments(Some(&db_path)).expect("cli gc");
+        assert_eq!(gc.links_rebuilt, 1);
+        assert_eq!(gc.orphaned_blobs_deleted, 1);
+        assert!(gc_attachments_summary(&gc).contains("Orphaned blobs deleted: 1"));
+
+        let post_audit = execute_audit_attachments(Some(&db_path)).expect("post audit");
+        assert!(post_audit.is_consistent());
+
+        // 3. Manual compact rejects low disk space and cancelled handle cleanly.
+        let low_space_err = execute_compact_db_with_space_probe(
+            Some(&db_path),
+            &IntegrityCheckCancel::new(),
+            |_| Ok(1024),
+        )
+        .expect_err("low space must fail");
+        assert!(
+            low_space_err
+                .to_string()
+                .contains("insufficient free disk space"),
+            "{low_space_err}"
+        );
+
+        let cancelled = IntegrityCheckCancel::new();
+        cancelled.cancel();
+        let cancelled_err =
+            execute_compact_db_with_space_probe(Some(&db_path), &cancelled, |_| Ok(u64::MAX))
+                .expect_err("cancelled compact must fail");
+        assert!(
+            cancelled_err.to_string().contains("cancelled"),
+            "{cancelled_err}"
+        );
+
+        // 4. Manual compact refuses while another Shale instance holds InstanceLock.
+        let held = InstanceLock::try_acquire(&db_path)
+            .expect("acquire lock")
+            .expect("lock free");
+        let busy_err = execute_compact_db_with_space_probe(
+            Some(&db_path),
+            &IntegrityCheckCancel::new(),
+            |_| Ok(u64::MAX),
+        )
+        .expect_err("busy instance must fail");
+        assert!(
+            busy_err.to_string().contains("quit Shale first"),
+            "{busy_err}"
+        );
+        drop(held);
+
+        // 5. Manual compact succeeds and switches legacy DB to incremental auto_vacuum.
+        let compacted = execute_compact_db_with_space_probe(
+            Some(&db_path),
+            &IntegrityCheckCancel::new(),
+            |_| Ok(u64::MAX),
+        )
+        .expect("cli compact");
+        assert_eq!(compacted.outcome, CompactionOutcome::Completed);
+        assert!(compact_db_summary(&compacted).contains("incremental auto-vacuum enabled"));
+
+        let mode: i64 = rusqlite::Connection::open(&db_path)
+            .expect("reopen")
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .expect("pragma");
+        assert_eq!(mode, 2);
+
+        // 6. Missing database path fails cleanly without creating a new file.
+        let missing = dir.path().join("does_not_exist.db");
+        assert!(execute_audit_attachments(Some(&missing)).is_err());
+        assert!(execute_gc_attachments(Some(&missing)).is_err());
+        assert!(execute_compact_db(Some(&missing), &IntegrityCheckCancel::new()).is_err());
+        assert!(!missing.exists());
     }
 }

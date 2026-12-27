@@ -39,10 +39,13 @@ mod windows_dialog;
 
 pub use cli::{
     APP_VERSION, BENCH_LATENCY_CONFIG_ENV, BENCH_LATENCY_OUT_ENV, BENCH_READY_FILE_ENV, CliAction,
-    CliConfig, ResolvedOpenTarget, backup_summary, bench_ready_file_from_env, default_db_path,
-    execute_backup_db, execute_restore_db, help_text, parse_args, parse_bench_latency_config,
-    resolve_bench_latency_out, resolve_cli_open_targets, resolve_cli_open_targets_from,
-    restore_summary, version_text, write_bench_latency_capture, write_bench_ready_file,
+    CliConfig, ResolvedOpenTarget, audit_attachments_summary, backup_summary,
+    bench_ready_file_from_env, compact_db_summary, default_db_path, execute_audit_attachments,
+    execute_backup_db, execute_compact_db, execute_compact_db_with_space_probe,
+    execute_gc_attachments, execute_restore_db, gc_attachments_summary, help_text, parse_args,
+    parse_bench_latency_config, resolve_bench_latency_out, resolve_cli_open_targets,
+    resolve_cli_open_targets_from, restore_summary, version_text, write_bench_latency_capture,
+    write_bench_ready_file,
 };
 pub use demo::seed_demo_data;
 pub use engine::{

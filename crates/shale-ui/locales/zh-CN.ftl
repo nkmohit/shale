@@ -291,3 +291,24 @@ search-archived-only-aria = 仅显示已归档聊天；激活以隐藏已归档�
 search-badge-archived = 已归档
 search-filter-tag-aria = 按标签 { $tag } 筛选
 search-filter-folder-aria = 按文件夹 { $folder } 筛选
+
+## Settings: Data maintenance
+
+data-maintenance-title = 数据库维护
+data-maintenance-desc = 压缩旧版数据库以回收磁盘空间，或在不丢失数据的前提下检查附件存储并清理未引用的 Blob。
+data-maintenance-status-legacy-large = 旧版数据库 ({ $size }) 超过了 256 MiB 的自动压缩上限。手动压缩约需 { $required } 可用磁盘空间，且可随时取消。
+data-maintenance-status-legacy = 可压缩旧版数据库 ({ $size }) 以启用自动空间回收 (约需 { $required } 可用磁盘空间)。
+data-maintenance-status-ok = 数据库大小: { $size }。自动空间回收已启用。
+data-maintenance-compact-btn = 压缩数据库
+data-maintenance-compacting = 正在压缩数据库…
+data-maintenance-cancel-btn = 取消
+data-maintenance-gc-btn = 清理附件 Blob
+data-maintenance-gc-running = 正在检查附件 Blob…
+data-maintenance-compact-done = 已从 { $before } 压缩至 { $after }。
+data-maintenance-compact-not-needed = 已启用自动空间回收 (回收了 { $pages } 个空闲页)。
+data-maintenance-compact-no-space = 可用磁盘空间不足: 需要 { $required }，当前可用 { $available }。
+data-maintenance-compact-no-space-unknown = 可用磁盘空间不足: 需要 { $required } (无法检测可用空间)。
+data-maintenance-compact-cancelled = 压缩已取消，数据库未被修改。
+data-maintenance-compact-failed = 压缩失败: { $reason }
+data-maintenance-gc-clean = 附件存储状态一致 (共 { $blobs } 个 Blob)。
+data-maintenance-gc-summary = 已清理 { $deleted } 个未引用 Blob ({ $reclaimed })，重建 { $rebuilt } 条链接，移除 { $stale } 条过期链接，发现 { $dangling } 条悬空引用。

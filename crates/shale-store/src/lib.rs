@@ -68,10 +68,11 @@ pub use importers::{
     import_auto_reader,
 };
 pub use integrity::{
-    DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, IntegrityCheckCancel, IntegrityCheckOutcome,
-    LAST_INTEGRITY_CHECK_SETTING_KEY, WalCheckpointReport, checkpoint_store_wal,
-    is_corrupt_store_error, is_interrupted_store_error, is_locked_store_error,
-    quick_check_readonly_path, quick_check_store, repair_store_indexes,
+    AttachmentBlobAuditReport, AttachmentBlobGcReport, DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS,
+    IntegrityCheckCancel, IntegrityCheckOutcome, LAST_INTEGRITY_CHECK_SETTING_KEY,
+    WalCheckpointReport, audit_attachment_blobs, audit_attachment_blobs_readonly_path,
+    checkpoint_store_wal, gc_attachment_blobs, is_corrupt_store_error, is_interrupted_store_error,
+    is_locked_store_error, quick_check_readonly_path, quick_check_store, repair_store_indexes,
     run_throttled_integrity_check, run_throttled_integrity_check_weak,
 };
 pub use knowledge::{
@@ -89,7 +90,12 @@ pub use library::{
     LIBRARY_FORMAT, LIBRARY_VERSION, LibraryExportOutcome, LibraryImportOutcome,
     LibraryImportPreview,
 };
-pub use maintenance::{CompactionOutcome, MaintenanceReport, RemainingData, StorageMaintenance};
+pub use maintenance::{
+    COMPACTION_SPACE_MARGIN, CompactionOutcome, CompactionSpaceRequirement,
+    DatabaseCompactionStatus, MAX_COMPACTION_BYTES, MaintenanceReport, ManualCompactionReport,
+    RemainingData, StorageMaintenance, compact_database, compact_database_with_space_probe,
+    database_compaction_status, required_compaction_space,
+};
 pub use relocate::{
     DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,
     prepare_default_database, record_former_location_check,

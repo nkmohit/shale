@@ -3,17 +3,18 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement,
     ListAlignment, ListState, ParentElement as _, SharedString, Styled as _, Window, div, list,
     prelude::*, px,
 };
-use shale_core::AppCommand;
+use shale_core::{AppCommand, DatabaseCompactionResult};
 
+use crate::i18n::Translate as _;
 use crate::theme::{ShalePalette, count_label, format_number};
-use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView};
 
 /// Import warnings shown at full height. Longer lists scroll inside the import card.
 const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
@@ -231,6 +232,349 @@ impl ShaleRootView {
                 );
         }
         card
+    }
+
+    /// Manual database compaction (including legacy databases over 256 MiB) and
+    /// non-destructive attachment-blob audit & orphan GC.
+    pub(super) fn render_database_maintenance_card(
+        &self,
+        p: ShalePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let l = self.state.language;
+        let status = &self.state.database_maintenance;
+        let busy = status.compaction_in_progress || status.attachment_gc_in_progress;
+
+        let status_banner: Option<(SharedString, bool)> =
+            if status.legacy_compaction_needed && status.exceeds_auto_compaction_limit {
+                Some((
+                    l.t_with(
+                        "data-maintenance-status-legacy-large",
+                        &[
+                            ("size", format_storage_bytes(status.database_bytes).into()),
+                            (
+                                "required",
+                                format_storage_bytes(status.required_db_volume_bytes).into(),
+                            ),
+                        ],
+                    ),
+                    true,
+                ))
+            } else if status.legacy_compaction_needed {
+                Some((
+                    l.t_with(
+                        "data-maintenance-status-legacy",
+                        &[
+                            ("size", format_storage_bytes(status.database_bytes).into()),
+                            (
+                                "required",
+                                format_storage_bytes(status.required_db_volume_bytes).into(),
+                            ),
+                        ],
+                    ),
+                    false,
+                ))
+            } else if status.database_bytes > 0 {
+                Some((
+                    l.t_with(
+                        "data-maintenance-status-ok",
+                        &[("size", format_storage_bytes(status.database_bytes).into())],
+                    ),
+                    false,
+                ))
+            } else {
+                None
+            };
+
+        let compaction_result_text: Option<(SharedString, bool)> = self
+            .state
+            .last_database_compaction
+            .as_ref()
+            .map(|result| match result {
+                DatabaseCompactionResult::Completed {
+                    bytes_before,
+                    bytes_after,
+                    ..
+                } => (
+                    l.t_with(
+                        "data-maintenance-compact-done",
+                        &[
+                            ("before", format_storage_bytes(*bytes_before).into()),
+                            ("after", format_storage_bytes(*bytes_after).into()),
+                        ],
+                    ),
+                    false,
+                ),
+                DatabaseCompactionResult::NotNeeded { released_pages, .. } => (
+                    l.t_with(
+                        "data-maintenance-compact-not-needed",
+                        &[(
+                            "pages",
+                            format_number(u64::try_from(*released_pages).unwrap_or(0)).into(),
+                        )],
+                    ),
+                    false,
+                ),
+                DatabaseCompactionResult::InsufficientSpace {
+                    required_bytes,
+                    available_bytes: Some(available),
+                } => (
+                    l.t_with(
+                        "data-maintenance-compact-no-space",
+                        &[
+                            ("required", format_storage_bytes(*required_bytes).into()),
+                            ("available", format_storage_bytes(*available).into()),
+                        ],
+                    ),
+                    true,
+                ),
+                DatabaseCompactionResult::InsufficientSpace {
+                    required_bytes,
+                    available_bytes: None,
+                } => (
+                    l.t_with(
+                        "data-maintenance-compact-no-space-unknown",
+                        &[("required", format_storage_bytes(*required_bytes).into())],
+                    ),
+                    true,
+                ),
+                DatabaseCompactionResult::Cancelled => {
+                    (l.t("data-maintenance-compact-cancelled"), false)
+                }
+                DatabaseCompactionResult::Failed { reason } => (
+                    l.t_with(
+                        "data-maintenance-compact-failed",
+                        &[("reason", reason.as_str().into())],
+                    ),
+                    true,
+                ),
+            });
+
+        let gc_result_text: Option<(SharedString, bool)> =
+            self.state.last_attachment_blob_gc.as_ref().map(|summary| {
+                let is_clean = summary.orphaned_blobs_deleted == 0
+                    && summary.links_rebuilt == 0
+                    && summary.stale_links_removed == 0
+                    && summary.dangling_blob_refs == 0
+                    && summary.unreadable_messages == 0;
+                if is_clean {
+                    (
+                        l.t_with(
+                            "data-maintenance-gc-clean",
+                            &[("blobs", format_number(summary.total_blobs).into())],
+                        ),
+                        false,
+                    )
+                } else {
+                    (
+                        l.t_with(
+                            "data-maintenance-gc-summary",
+                            &[
+                                (
+                                    "deleted",
+                                    format_number(summary.orphaned_blobs_deleted).into(),
+                                ),
+                                (
+                                    "reclaimed",
+                                    format_storage_bytes(summary.reclaimed_bytes).into(),
+                                ),
+                                ("rebuilt", format_number(summary.links_rebuilt).into()),
+                                ("stale", format_number(summary.stale_links_removed).into()),
+                                ("dangling", format_number(summary.dangling_blob_refs).into()),
+                            ],
+                        ),
+                        summary.dangling_blob_refs > 0 || summary.unreadable_messages > 0,
+                    )
+                }
+            });
+
+        v_flex()
+            .id("settings-database-maintenance-card")
+            .test_support()
+            .role(AccessRole::Group)
+            .aria_label(l.t("data-maintenance-title"))
+            .w_full()
+            .p(px(16.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child(l.t("data-maintenance-title")),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(p.muted_foreground)
+                    .child(l.t("data-maintenance-desc")),
+            )
+            .when_some(status_banner, |this, (text, warn)| {
+                this.child(
+                    div()
+                        .id("settings-database-maintenance-status")
+                        .test_support()
+                        .a11y_static_text(text.clone())
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(if warn {
+                            p.warning.opacity(0.12)
+                        } else {
+                            p.elevated
+                        })
+                        .border_1()
+                        .border_color(if warn {
+                            p.warning.opacity(0.4)
+                        } else {
+                            p.border
+                        })
+                        .text_size(px(12.))
+                        .text_color(p.foreground)
+                        .child(text),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        Button::new("database-compact-btn")
+                            .outline()
+                            .small()
+                            .min_h(MIN_POINTER_TARGET)
+                            .label(l.t("data-maintenance-compact-btn"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, _| {
+                                if event.click_count() <= 1 {
+                                    this.emit_command(AppCommand::CompactDatabase);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("database-gc-attachments-btn")
+                            .outline()
+                            .small()
+                            .min_h(MIN_POINTER_TARGET)
+                            .label(if status.attachment_gc_in_progress {
+                                l.t("data-maintenance-gc-running")
+                            } else {
+                                l.t("data-maintenance-gc-btn")
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, _| {
+                                if event.click_count() <= 1 {
+                                    this.emit_command(AppCommand::RunAttachmentBlobGc);
+                                }
+                            })),
+                    ),
+            )
+            .when(status.compaction_in_progress, |this| {
+                this.child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .id("settings-database-compacting")
+                                .test_support()
+                                .a11y_static_text(l.t("data-maintenance-compacting"))
+                                .text_size(px(12.))
+                                .text_color(p.foreground)
+                                .child(l.t("data-maintenance-compacting")),
+                        )
+                        .child(
+                            Button::new("database-compact-cancel-btn")
+                                .outline()
+                                .small()
+                                .min_h(MIN_POINTER_TARGET)
+                                .label(l.t("data-maintenance-cancel-btn"))
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.emit_command(AppCommand::CancelDatabaseCompaction);
+                                })),
+                        ),
+                )
+            })
+            .when_some(compaction_result_text, |this, (text, warn)| {
+                this.child(
+                    div()
+                        .id("settings-database-compaction-result")
+                        .test_support()
+                        .a11y_static_text(text.clone())
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(if warn {
+                            p.warning.opacity(0.12)
+                        } else {
+                            p.success.opacity(0.12)
+                        })
+                        .border_1()
+                        .border_color(if warn {
+                            p.warning.opacity(0.4)
+                        } else {
+                            p.success.opacity(0.35)
+                        })
+                        .text_size(px(12.))
+                        .text_color(if warn {
+                            p.foreground
+                        } else {
+                            p.success_on_tint
+                        })
+                        .child(text),
+                )
+            })
+            .when_some(gc_result_text, |this, (text, warn)| {
+                this.child(
+                    div()
+                        .id("settings-attachment-gc-result")
+                        .test_support()
+                        .a11y_static_text(text.clone())
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(if warn {
+                            p.warning.opacity(0.12)
+                        } else {
+                            p.success.opacity(0.12)
+                        })
+                        .border_1()
+                        .border_color(if warn {
+                            p.warning.opacity(0.4)
+                        } else {
+                            p.success.opacity(0.35)
+                        })
+                        .text_size(px(12.))
+                        .text_color(if warn {
+                            p.foreground
+                        } else {
+                            p.success_on_tint
+                        })
+                        .child(text),
+                )
+            })
+    }
+}
+
+fn format_storage_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
     }
 }
 
