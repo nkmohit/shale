@@ -174,6 +174,21 @@ general-updates-found = 有可用更新：Shale v{ $version }（{ $tag }）。
 general-updates-failed = 检查更新失败：{ $message }
 general-updates-available = 有可用更新 { $tag }
 general-updates-release = 版本 { $tag }
+general-updates-startup = 启动时检查更新
+general-updates-startup-desc = 默认关闭。开启后，除仅本地预设外，每次启动将检查一次已签名的 GitHub 发布版本。
+general-updates-open-release = 打开发布页面
+general-updates-installer = 安装包：{ $name }
+general-updates-copy-sha256 = 复制 SHA-256
+general-updates-download-verify = 下载并校验
+general-updates-cancel-download = 取消
+general-updates-downloading = 正在下载…
+general-updates-downloading-bytes = 正在下载… { $received }
+general-updates-downloading-progress = 正在下载… { $received } / { $total }
+general-updates-verifying = 正在校验 SHA-256…
+general-updates-verified = SHA-256 校验通过，已保存到 { $path }
+general-updates-reveal-file = 显示文件
+general-updates-download-cancelled = 已取消下载。
+general-updates-download-failed = 下载失败：{ $message }
 
 ## Settings: Appearance
 

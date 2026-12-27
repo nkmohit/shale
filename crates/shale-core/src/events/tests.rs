@@ -166,3 +166,73 @@ fn safe_knowledge_relative_path_rejects_escapes_and_control_chars() {
         );
     }
 }
+
+#[test]
+fn check_updates_on_startup_defaults_to_false_and_fails_closed() {
+    use super::preferences::AppPreferences;
+
+    assert!(!AppPreferences::default().check_updates_on_startup);
+    assert!(!AppPreferences::for_new_profile().check_updates_on_startup);
+
+    // Older blobs without the key decode with check_updates_on_startup = false.
+    let legacy = AppPreferences::decode_stored(r#"{"is_dark": false}"#);
+    assert!(legacy.unreadable_fields.is_empty());
+    assert!(!legacy.preferences.check_updates_on_startup);
+
+    // Explicit true persists across JSON round-trip.
+    let enabled = AppPreferences {
+        check_updates_on_startup: true,
+        ..AppPreferences::default()
+    };
+    let encoded = serde_json::to_string(&enabled).expect("serialize preferences");
+    let decoded = AppPreferences::decode_stored(&encoded);
+    assert!(decoded.unreadable_fields.is_empty());
+    assert!(decoded.preferences.check_updates_on_startup);
+
+    // Malformed value or duplicated keys fail closed to false.
+    let bad = AppPreferences::decode_stored(r#"{"check_updates_on_startup": "always"}"#);
+    assert!(!bad.preferences.check_updates_on_startup);
+    assert_eq!(bad.unreadable_fields, vec!["check_updates_on_startup"]);
+
+    let duplicated = AppPreferences::decode_stored(
+        r#"{"check_updates_on_startup": false, "check_updates_on_startup": true}"#,
+    );
+    assert!(!duplicated.preferences.check_updates_on_startup);
+}
+
+#[test]
+fn update_download_status_roundtrips_through_json() {
+    use super::UpdateDownloadStatus;
+
+    for status in [
+        UpdateDownloadStatus::Downloading {
+            version: "0.2.0".into(),
+            asset_name: "shale-0.2.0-x86_64.AppImage".into(),
+            downloaded_bytes: 1024,
+            total_bytes: Some(4096),
+        },
+        UpdateDownloadStatus::Verifying {
+            version: "0.2.0".into(),
+            asset_name: "shale-0.2.0-x86_64.AppImage".into(),
+        },
+        UpdateDownloadStatus::Verified {
+            version: "0.2.0".into(),
+            asset_name: "shale-0.2.0-x86_64.AppImage".into(),
+            file_path: "/tmp/shale-0.2.0-x86_64.AppImage".into(),
+            sha256: "a".repeat(64),
+        },
+        UpdateDownloadStatus::Cancelled {
+            version: "0.2.0".into(),
+            asset_name: "shale-0.2.0-x86_64.AppImage".into(),
+        },
+        UpdateDownloadStatus::Failed {
+            version: "0.2.0".into(),
+            asset_name: "shale-0.2.0-x86_64.AppImage".into(),
+            message: "SHA-256 mismatch".into(),
+        },
+    ] {
+        let json = serde_json::to_string(&status).expect("serialize status");
+        let parsed: UpdateDownloadStatus = serde_json::from_str(&json).expect("deserialize status");
+        assert_eq!(parsed, status);
+    }
+}

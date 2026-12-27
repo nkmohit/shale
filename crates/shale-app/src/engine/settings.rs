@@ -1,21 +1,28 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use shale_core::{
-    AppPreferences, AssistantPreset, CoreEvent, ImportedZedTheme, ModelPricing, NotificationLevel,
-    PresetId, PromptImportMode, PromptLibrary, PromptTemplate, ProviderPrice, SpendGuardrail,
-    SpendScope, StoredData, UpdateCheckStatus, import_zed_themes,
+    AppPreferences, AssistantPreset, CoreEvent, ImportedZedTheme, LOCAL_PRIVATE_PRESET_ID,
+    ModelPricing, NotificationLevel, PresetId, PromptImportMode, PromptLibrary, PromptTemplate,
+    ProviderPrice, SpendGuardrail, SpendScope, StoredData, UpdateCheckStatus, UpdateDownloadStatus,
+    import_zed_themes,
 };
-use shale_providers::{LinuxPackageFormat, UpdateChecker, UpdateError, UpdateStatus};
+use shale_providers::{
+    LinuxPackageFormat, UpdateChecker, UpdateDownloadOptions, UpdateDownloadPhase, UpdateError,
+    UpdateStatus, download_verified_asset_with_options, update_endpoint_is_loopback,
+};
 
 use crate::cli::{APP_VERSION, acknowledge_startup_notice};
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
+use super::import_export::default_export_dir;
 use super::preferences::{
     edit_stored_preferences, ensure_preferences_loaded, read_preferences,
     reject_change_based_on_defaults,
 };
+use super::scheduler::{BackgroundTaskCancel, BackgroundTaskKey};
 use super::tool_scope::remember_server_limit;
 use super::*;
 
@@ -95,7 +102,155 @@ async fn installed_linux_package_format() -> Option<LinuxPackageFormat> {
     }
 }
 
+/// Minimum interval between progress events emitted during update downloads.
+const UPDATE_PROGRESS_EVENT_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateCheckTrigger {
+    Manual,
+    Startup,
+}
+
+/// Fail-closed check for whether the persisted active assistant preset requires
+/// suppressing outbound startup update checks.
+///
+/// Returns `false` only when no active preset is stored (`Ok(None)` or blank)
+/// or when the active preset is cleanly read and does not stay local. Store
+/// errors, unparseable non-empty preset IDs, and missing/unrecognized preset
+/// IDs (including `LOCAL_PRIVATE_PRESET_ID`) return `true`.
+fn active_preset_stays_local_in_store(store: &Store) -> bool {
+    let active_raw = match store.get_setting(ACTIVE_PRESET_SETTING_KEY) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return false,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "could not read active preset setting; skipping startup update check"
+            );
+            return true;
+        }
+    };
+    let trimmed = active_raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(preset_id) = trimmed.parse::<PresetId>() else {
+        tracing::warn!(
+            "stored active preset id could not be parsed; skipping startup update check"
+        );
+        return true;
+    };
+    if preset_id == LOCAL_PRIVATE_PRESET_ID {
+        return true;
+    }
+    match store.get_preset(preset_id) {
+        Ok(preset) => keeps_voice_local(&preset),
+        Err(shale_store::StoreError::NotFound { .. }) => {
+            tracing::warn!(
+                %preset_id,
+                "stored active preset id was not found; skipping startup update check"
+            );
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                %preset_id,
+                "could not read active preset; skipping startup update check"
+            );
+            true
+        }
+    }
+}
+
+/// Fail-closed check for whether a restored startup conversation is local-only.
+fn conversation_stays_local_in_store(store: &Store, conversation_id: ConversationId) -> bool {
+    let conversation = match store.get_conversation(conversation_id) {
+        Ok(conversation) => conversation,
+        Err(shale_store::StoreError::NotFound { .. }) => return false,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                %conversation_id,
+                "could not read startup conversation; skipping startup update check"
+            );
+            return true;
+        }
+    };
+    if let Some(params) = conversation.model_params {
+        return params.local_only;
+    }
+    let Some(preset_id) = conversation.preset_id else {
+        return false;
+    };
+    if preset_id == LOCAL_PRIVATE_PRESET_ID {
+        return true;
+    }
+    match store.get_preset(preset_id) {
+        Ok(preset) => keeps_voice_local(&preset),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                %preset_id,
+                "could not read preset for startup conversation; skipping startup update check"
+            );
+            true
+        }
+    }
+}
+
+async fn active_preset_stays_local(
+    state: &Arc<EngineState>,
+    initial_conv_id: Option<ConversationId>,
+) -> bool {
+    let prefs = state.current_preferences();
+    if !prefs.check_updates_on_startup || prefs.model_params.local_only {
+        return true;
+    }
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        active_preset_stays_local_in_store(&store)
+            || initial_conv_id
+                .is_some_and(|conv_id| conversation_stays_local_in_store(&store, conv_id))
+    })
+    .await
+    .unwrap_or(true)
+}
+
+/// Runs one opt-in background update check at startup, skipping cleanly if
+/// local-only preferences, active preset, or restored conversation forbid
+/// outbound checks, if store state is unreadable (fail-closed), or if the
+/// engine is shutting down.
+pub(super) fn spawn_startup_update_check(
+    state: &Arc<EngineState>,
+    initial_conv_id: Option<ConversationId>,
+) {
+    let s = Arc::clone(state);
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = s.shutdown.cancelled() => {}
+            () = async {
+                if active_preset_stays_local(&s, initial_conv_id).await {
+                    tracing::debug!(
+                        "skipping opt-in startup update check because local-only privacy mode is active or unreadable"
+                    );
+                    return;
+                }
+                handle_check_for_updates_with_trigger(&s, UpdateCheckTrigger::Startup).await;
+            } => {}
+        }
+    });
+}
+
 pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
+    handle_check_for_updates_with_trigger(state, UpdateCheckTrigger::Manual).await;
+}
+
+async fn handle_check_for_updates_with_trigger(
+    state: &Arc<EngineState>,
+    trigger: UpdateCheckTrigger,
+) {
     let endpoint = state.config.update_endpoint_override.clone();
     let public_key = state.config.update_public_key_override.clone();
     // Reads the OS proxy settings and certificate store, which block.
@@ -115,12 +270,19 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
         Ok(c) => c.with_package_format(installed_linux_package_format().await),
         Err(err) => {
             let message = err.to_string();
-            state.emit(CoreEvent::UpdateCheckCompleted {
-                status: UpdateCheckStatus::Error {
-                    message: message.clone(),
-                },
-            });
-            state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+            match trigger {
+                UpdateCheckTrigger::Manual => {
+                    state.emit(CoreEvent::UpdateCheckCompleted {
+                        status: UpdateCheckStatus::Error {
+                            message: message.clone(),
+                        },
+                    });
+                    state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+                }
+                UpdateCheckTrigger::Startup => {
+                    tracing::debug!(error = %message, "opt-in startup update check could not initialize");
+                }
+            }
             return;
         }
     };
@@ -132,11 +294,13 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
                     current_version: APP_VERSION.to_owned(),
                 },
             });
-            state.notify(
-                NotificationLevel::Success,
-                "Up to Date",
-                format!("Shale v{APP_VERSION} is the latest release."),
-            );
+            if trigger == UpdateCheckTrigger::Manual {
+                state.notify(
+                    NotificationLevel::Success,
+                    "Up to Date",
+                    format!("Shale v{APP_VERSION} is the latest release."),
+                );
+            }
         }
         Ok(UpdateStatus::UpdateAvailable(info)) => {
             let latest_version = info.version.to_string();
@@ -160,12 +324,225 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
         }
         Err(err) => {
             let message = err.to_string();
-            state.emit(CoreEvent::UpdateCheckCompleted {
-                status: UpdateCheckStatus::Error {
+            match trigger {
+                UpdateCheckTrigger::Manual => {
+                    state.emit(CoreEvent::UpdateCheckCompleted {
+                        status: UpdateCheckStatus::Error {
+                            message: message.clone(),
+                        },
+                    });
+                    state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+                }
+                UpdateCheckTrigger::Startup => {
+                    tracing::debug!(error = %message, "opt-in startup update check failed");
+                }
+            }
+        }
+    }
+}
+
+/// Starts a single-flight, cancellable, SHA-256 verified release asset download.
+pub(super) fn dispatch_download_verified_update(
+    state: &Arc<EngineState>,
+    version: String,
+    asset_name: String,
+    asset_url: String,
+    expected_sha256: String,
+) {
+    let s = Arc::clone(state);
+    if !state.try_spawn_background_task(
+        BackgroundTaskKey::DownloadVerifiedUpdate,
+        move |cancel| async move {
+            handle_download_verified_update(
+                &s,
+                version,
+                asset_name,
+                asset_url,
+                expected_sha256,
+                cancel,
+            )
+            .await;
+        },
+    ) && !state.shutdown.is_cancelled()
+    {
+        state.notify(
+            NotificationLevel::Info,
+            "Update Download In Progress",
+            "An update download is already running. Wait for it to finish or cancel it first.",
+        );
+    }
+}
+
+/// Cancels an active update download, if any, so its partial file is removed.
+pub(super) fn cancel_update_download(state: &Arc<EngineState>) {
+    state.cancel_background_task(BackgroundTaskKey::DownloadVerifiedUpdate);
+}
+
+async fn handle_download_verified_update(
+    state: &Arc<EngineState>,
+    version: String,
+    asset_name: String,
+    asset_url: String,
+    expected_sha256: String,
+    cancel: BackgroundTaskCancel,
+) {
+    let destination_dir = default_export_dir(state.config.export_dir_override.as_deref());
+    let allow_loopback = state
+        .config
+        .update_endpoint_override
+        .as_deref()
+        .is_some_and(update_endpoint_is_loopback);
+    let options = UpdateDownloadOptions {
+        allow_loopback,
+        ..UpdateDownloadOptions::default()
+    };
+
+    state.emit(CoreEvent::UpdateDownloadUpdated {
+        status: UpdateDownloadStatus::Downloading {
+            version: version.clone(),
+            asset_name: asset_name.clone(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+        },
+    });
+
+    let mut last_progress_emit = Instant::now();
+    let result = download_verified_asset_with_options(
+        &asset_url,
+        &asset_name,
+        &expected_sha256,
+        &destination_dir,
+        &options,
+        cancel.token().clone(),
+        |phase| match phase {
+            UpdateDownloadPhase::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                if last_progress_emit.elapsed() >= UPDATE_PROGRESS_EVENT_INTERVAL {
+                    last_progress_emit = Instant::now();
+                    state.emit(CoreEvent::UpdateDownloadUpdated {
+                        status: UpdateDownloadStatus::Downloading {
+                            version: version.clone(),
+                            asset_name: asset_name.clone(),
+                            downloaded_bytes,
+                            total_bytes,
+                        },
+                    });
+                }
+            }
+            UpdateDownloadPhase::Verifying => {
+                state.emit(CoreEvent::UpdateDownloadUpdated {
+                    status: UpdateDownloadStatus::Verifying {
+                        version: version.clone(),
+                        asset_name: asset_name.clone(),
+                    },
+                });
+            }
+        },
+    )
+    .await;
+
+    match result {
+        Ok(verified) => {
+            if let Ok(mut guard) = state.verified_update_path.lock() {
+                *guard = Some(verified.path.clone());
+            }
+            let file_path = verified.path.display().to_string();
+            state.emit(CoreEvent::UpdateDownloadUpdated {
+                status: UpdateDownloadStatus::Verified {
+                    version,
+                    asset_name: asset_name.clone(),
+                    file_path: file_path.clone(),
+                    sha256: verified.sha256,
+                },
+            });
+            state.notify(
+                NotificationLevel::Success,
+                "Update Verified",
+                format!("SHA-256 verified for {asset_name}. Saved to {file_path}."),
+            );
+        }
+        Err(UpdateError::Cancelled) => {
+            state.emit(CoreEvent::UpdateDownloadUpdated {
+                status: UpdateDownloadStatus::Cancelled {
+                    version,
+                    asset_name,
+                },
+            });
+        }
+        Err(err) => {
+            let is_mismatch = matches!(err, UpdateError::ChecksumMismatch { .. });
+            let message = if is_mismatch {
+                format!("{err}. The unverified partial file was deleted.")
+            } else {
+                err.to_string()
+            };
+            state.emit(CoreEvent::UpdateDownloadUpdated {
+                status: UpdateDownloadStatus::Failed {
+                    version,
+                    asset_name,
                     message: message.clone(),
                 },
             });
-            state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+            let title = if is_mismatch {
+                "Update Verification Failed"
+            } else {
+                "Update Download Failed"
+            };
+            state.notify(NotificationLevel::Error, title, message);
+        }
+    }
+}
+
+/// Reveals the verified update installer downloaded during this session in the
+/// system file manager. Refuses any path that was not verified by this engine.
+pub(super) async fn handle_reveal_verified_update(state: &Arc<EngineState>, file_path: String) {
+    let expected = state
+        .verified_update_path
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some(verified_path) = expected.filter(|saved| saved == Path::new(&file_path)) else {
+        state.notify(
+            NotificationLevel::Warning,
+            "Could Not Reveal Update",
+            "Only the installer verified during this session can be revealed.",
+        );
+        return;
+    };
+
+    let opener = state.config.knowledge_source_opener.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let meta = std::fs::symlink_metadata(&verified_path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "verified installer path is no longer a regular file",
+            ));
+        }
+        opener.launch(KnowledgeSourceAction::Reveal {
+            path: &verified_path,
+        })
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Could Not Reveal Update",
+                err.to_string(),
+            );
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "reveal verified update task panicked");
+            state.notify(
+                NotificationLevel::Error,
+                "Could Not Reveal Update",
+                "An internal error occurred while revealing the verified installer.",
+            );
         }
     }
 }
@@ -827,4 +1204,116 @@ pub(super) fn dispatch_hotkey_command(state: &Arc<EngineState>, command: HotkeyC
         let status = reply.status;
         s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_preset_stays_local_fails_closed_on_ambiguous_or_broken_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("startup_local_fail_closed.db");
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = Store::open(&db_path, secrets).expect("open store");
+
+        // 1. No active preset setting -> false.
+        assert!(!active_preset_stays_local_in_store(&store));
+
+        // 2. Non-local built-in preset -> false.
+        let non_local = shale_core::builtin_presets()
+            .into_iter()
+            .find(|preset| !keeps_voice_local(preset))
+            .expect("non-local built-in preset");
+        store
+            .set_setting(ACTIVE_PRESET_SETTING_KEY, &non_local.id.to_string())
+            .expect("set non-local preset");
+        assert!(!active_preset_stays_local_in_store(&store));
+
+        // 3. Unparseable non-empty active preset id -> fail closed (true).
+        store
+            .set_setting(ACTIVE_PRESET_SETTING_KEY, "not-a-valid-preset-uuid")
+            .expect("set invalid preset id");
+        assert!(active_preset_stays_local_in_store(&store));
+
+        // 4. Unrecognized valid UUID not present in presets -> fail closed (true).
+        let unknown_id = PresetId::new();
+        store
+            .set_setting(ACTIVE_PRESET_SETTING_KEY, &unknown_id.to_string())
+            .expect("set unknown preset id");
+        assert!(active_preset_stays_local_in_store(&store));
+
+        // 5. LOCAL_PRIVATE_PRESET_ID stays local even if its row was removed.
+        let _ = store.delete_preset(LOCAL_PRIVATE_PRESET_ID);
+        store
+            .set_setting(
+                ACTIVE_PRESET_SETTING_KEY,
+                &LOCAL_PRIVATE_PRESET_ID.to_string(),
+            )
+            .expect("set local private preset id");
+        assert!(active_preset_stays_local_in_store(&store));
+
+        // 6. Store error reading preset JSON -> fail closed (true).
+        store
+            .set_setting(ACTIVE_PRESET_SETTING_KEY, &non_local.id.to_string())
+            .expect("restore non-local preset id");
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        raw_conn
+            .execute(
+                "UPDATE presets SET data_json = '{corrupt-json' WHERE id = ?1",
+                rusqlite::params![non_local.id.to_string()],
+            )
+            .expect("corrupt preset json");
+        assert!(active_preset_stays_local_in_store(&store));
+
+        // 7. Store error reading app_settings -> fail closed (true).
+        raw_conn
+            .execute("DROP TABLE app_settings", [])
+            .expect("drop app_settings");
+        assert!(active_preset_stays_local_in_store(&store));
+    }
+
+    #[test]
+    fn conversation_stays_local_respects_params_preset_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("startup_conv_local.db");
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = Store::open(&db_path, secrets).expect("open store");
+
+        let mut hosted = shale_core::Conversation::new("Hosted chat");
+        hosted.model_params = Some(ModelParams {
+            local_only: false,
+            ..ModelParams::default()
+        });
+        store.create_conversation(&hosted).expect("create hosted");
+        assert!(!conversation_stays_local_in_store(&store, hosted.id));
+
+        let mut local_conv = shale_core::Conversation::new("Local chat");
+        local_conv.model_params = Some(ModelParams {
+            local_only: true,
+            ..ModelParams::default()
+        });
+        store
+            .create_conversation(&local_conv)
+            .expect("create local");
+        assert!(conversation_stays_local_in_store(&store, local_conv.id));
+
+        let mut preset_only = shale_core::Conversation::new("Local preset chat");
+        preset_only.model_params = None;
+        preset_only.preset_id = Some(LOCAL_PRIVATE_PRESET_ID);
+        store
+            .create_conversation(&preset_only)
+            .expect("create preset-only");
+        assert!(conversation_stays_local_in_store(&store, preset_only.id));
+
+        // Corrupt params_json fails closed (true).
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        raw_conn
+            .execute(
+                "UPDATE conversations SET params_json = '{bad-json' WHERE id = ?1",
+                rusqlite::params![hosted.id.to_string()],
+            )
+            .expect("corrupt params_json");
+        assert!(conversation_stays_local_in_store(&store, hosted.id));
+    }
 }

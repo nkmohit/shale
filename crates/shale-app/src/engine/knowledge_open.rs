@@ -44,7 +44,7 @@ impl KnowledgeSourceOpener {
         Self(Arc::new(launcher))
     }
 
-    fn launch(&self, action: KnowledgeSourceAction<'_>) -> io::Result<()> {
+    pub(super) fn launch(&self, action: KnowledgeSourceAction<'_>) -> io::Result<()> {
         (self.0)(action)
     }
 }

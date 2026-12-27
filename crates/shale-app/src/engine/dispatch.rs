@@ -84,10 +84,11 @@ use super::request_snapshots::dispatch_load_message_request;
 use super::resume::{ContinueReplyParams, handle_continue_reply};
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
-    dispatch_hotkey_command, handle_acknowledge_startup_notice, handle_check_for_updates,
-    handle_delete_preset, handle_delete_prompt_template, handle_import_prompt_templates,
-    handle_import_zed_theme, handle_record_prompt_template_use,
-    handle_restore_builtin_prompt_templates, handle_save_preferences_snapshot, handle_save_preset,
+    cancel_update_download, dispatch_download_verified_update, dispatch_hotkey_command,
+    handle_acknowledge_startup_notice, handle_check_for_updates, handle_delete_preset,
+    handle_delete_prompt_template, handle_import_prompt_templates, handle_import_zed_theme,
+    handle_record_prompt_template_use, handle_restore_builtin_prompt_templates,
+    handle_reveal_verified_update, handle_save_preferences_snapshot, handle_save_preset,
     handle_save_prompt_template, handle_save_voice_settings, handle_select_preset,
     handle_set_provider_price,
 };
@@ -1345,6 +1346,29 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             tokio::spawn(async move {
                 handle_check_for_updates(&s).await;
             });
+        }
+        AppCommand::DownloadVerifiedUpdate {
+            version,
+            asset_name,
+            asset_url,
+            expected_sha256,
+        } => {
+            dispatch_download_verified_update(
+                state,
+                version,
+                asset_name,
+                asset_url,
+                expected_sha256,
+            );
+        }
+        AppCommand::CancelUpdateDownload => {
+            cancel_update_download(state);
+        }
+        AppCommand::RevealVerifiedUpdate { file_path } => {
+            let s = Arc::clone(state);
+            tokio::spawn(with_notice_scope(asking_window(window_id), async move {
+                handle_reveal_verified_update(&s, file_path).await;
+            }));
         }
         AppCommand::CheckDatabaseSchema => {
             if let Some((found, supported)) = state.store.schema_changed_underneath() {

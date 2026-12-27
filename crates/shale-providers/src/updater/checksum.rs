@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use super::UpdateError;
 
@@ -287,7 +287,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_sha256_hex(expected_hex: &str) -> Result<([u8; 32], String), UpdateError> {
+pub(super) fn decode_sha256_hex(expected_hex: &str) -> Result<([u8; 32], String), UpdateError> {
     let trimmed = expected_hex.trim();
     if trimmed.len() != 64 || !trimmed.is_ascii() {
         return Err(UpdateError::InvalidChecksumFormat(format!(
@@ -362,12 +362,22 @@ pub fn parse_sha256_sums(contents: &str) -> HashMap<String, String> {
     map
 }
 
-fn is_safe_artifact_filename(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains("..")
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+/// Characters forbidden in Windows filenames (drive prefixes, NTFS ADS, wildcards,
+/// redirection, and quoting).
+const WINDOWS_ILLEGAL_FILENAME_CHARS: [char; 7] = [':', '*', '?', '"', '<', '>', '|'];
+
+pub(super) fn is_safe_artifact_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(WINDOWS_ILLEGAL_FILENAME_CHARS)
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 /// Verifies `bytes` against `expected_hex` using constant-time SHA-256 comparison.

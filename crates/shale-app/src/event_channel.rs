@@ -242,6 +242,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::ContextAttachmentReady { .. }
         | CoreEvent::ContextAttachmentFailed { .. }
         | CoreEvent::UpdateCheckCompleted { .. }
+        | CoreEvent::UpdateDownloadUpdated { .. }
         | CoreEvent::ExternalConfigImported { .. }
         | CoreEvent::ImportCompleted { .. }
         | CoreEvent::ThemesImported { .. }

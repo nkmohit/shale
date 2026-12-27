@@ -489,6 +489,7 @@ fn is_urgent(command: &AppCommand) -> bool {
             | AppCommand::CancelDictation { .. }
             | AppCommand::StopReadAloud { .. }
             | AppCommand::CancelQuickAsk { .. }
+            | AppCommand::CancelUpdateDownload
             | AppCommand::SyncWindowState
             | AppCommand::SelectConversation { .. }
             | AppCommand::RevealMessage { .. }
@@ -966,6 +967,8 @@ struct EngineState {
     sync: sync::SyncRuntime,
     /// Unconfirmed `shale://mcp/install` proposals holding transient secrets off the UI thread.
     pending_mcp_installs: Mutex<open_target::PendingMcpInstalls>,
+    /// Last installer path downloaded and SHA-256 verified during this session.
+    verified_update_path: Mutex<Option<PathBuf>>,
 }
 
 /// Which notices about searches that did not compare all passages were shown.
@@ -1129,6 +1132,7 @@ impl ShaleEngine {
             workspace_tasks_started: AtomicBool::new(false),
             sync: sync::SyncRuntime::default(),
             pending_mcp_installs: Mutex::default(),
+            verified_update_path: Mutex::new(None),
         });
 
         // RSS sampler task: paused, with no timer armed, until a focused, visible window

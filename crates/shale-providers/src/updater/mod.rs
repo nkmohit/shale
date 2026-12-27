@@ -19,6 +19,7 @@
 //! signature verifies against the release key compiled into this crate.
 
 mod checksum;
+mod download;
 mod endpoint;
 mod platform;
 mod version;
@@ -38,6 +39,11 @@ use crate::release_signature::{ReleaseKey, SIGNATURE_SUFFIX};
 
 pub use checksum::{
     Sha256, ct_eq, parse_sha256_sums, sha256, sha256_hex, verify_bytes_sha256, verify_file_sha256,
+};
+pub use download::{
+    MAX_UPDATE_DOWNLOAD_BYTES, UPDATE_DOWNLOAD_CONNECT_TIMEOUT, UPDATE_DOWNLOAD_IDLE_TIMEOUT,
+    UpdateDownloadOptions, UpdateDownloadPhase, VerifiedUpdateFile, download_verified_asset,
+    download_verified_asset_with_options, update_endpoint_is_loopback,
 };
 pub use endpoint::{
     ALLOWED_ASSET_REDIRECT_HOSTS, MAX_ASSET_REDIRECTS, is_allowed_asset_redirect_host,
@@ -113,6 +119,10 @@ pub enum UpdateError {
          so it is not offered for download ({reason})"
     )]
     UnverifiedRelease { version: SemVer, reason: String },
+
+    /// Download was cancelled before verification completed.
+    #[error("update download cancelled")]
+    Cancelled,
 
     /// Local filesystem error while reading an artifact for verification.
     #[error("I/O error while verifying artifact: {0}")]

@@ -2113,6 +2113,247 @@ fn settings_general_update_available_banner_and_error_status(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn settings_general_updates_version_link_sha256_download_and_startup_toggle(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::General;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    let full_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
+    let release_url = "https://github.com/nkmohit/shale/releases/tag/v0.2.0";
+    let asset_name = "shale-v0.2.0-x86_64.AppImage";
+    let asset_url =
+        "https://github.com/nkmohit/shale/releases/download/v0.2.0/shale-v0.2.0-x86_64.AppImage";
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        scroll_to_update_button(window, cx);
+
+        // 1. Version badge renders CARGO_PKG_VERSION (matching shale_core::APP_VERSION).
+        let expected_version = format!("v{}", shale_core::APP_VERSION);
+        assert_eq!(
+            window.find("settings-update-version").label(),
+            Some(expected_version.as_str())
+        );
+
+        // 2. Opt-in startup check toggle defaults to false and persists changes.
+        assert!(!view.read(cx).state().check_updates_on_startup);
+        window.click("general-check-updates-on-startup", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().check_updates_on_startup);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SavePreferences { preferences, .. })
+                if preferences.check_updates_on_startup
+        ));
+
+        // 3. UpdateAvailable renders Open release page, asset name, SHA-256 + Copy, Download & verify.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::UpdateCheckCompleted {
+                    status: shale_core::UpdateCheckStatus::UpdateAvailable {
+                        current_version: shale_core::APP_VERSION.into(),
+                        latest_version: "0.2.0".into(),
+                        tag: "v0.2.0".into(),
+                        release_url: release_url.into(),
+                        release_notes: "Signed installer downloads.".into(),
+                        asset_name: Some(asset_name.into()),
+                        asset_url: Some(asset_url.into()),
+                        expected_sha256: Some(full_sha.into()),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        scroll_to_update_button(window, cx);
+
+        assert!(
+            window
+                .find("settings-update-asset-name")
+                .label()
+                .is_some_and(|label| label.contains(asset_name))
+        );
+        assert!(
+            window
+                .find("settings-update-sha256-text")
+                .label()
+                .is_some_and(|label| label.contains(full_sha))
+        );
+
+        // Every interactive update control must satisfy the 24px minimum pointer target.
+        for id in [
+            "settings-check-updates-btn",
+            "settings-update-open-release-btn",
+            "settings-update-copy-sha256-btn",
+            "settings-update-download-btn",
+        ] {
+            let bounds = window.find(id).bounds();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            assert!(
+                w >= 23.95 && h >= 23.95,
+                "{id} pointer target too small: {w:.1}x{h:.1}"
+            );
+        }
+
+        // Open release page button routes verified GitHub release URL to cx.open_url.
+        window.click("settings-update-open-release-btn", cx);
+
+        // Copy SHA-256 writes full 64-char hex digest to clipboard.
+        window.click("settings-update-copy-sha256-btn", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(full_sha)
+        );
+    })
+    .unwrap();
+    assert_eq!(cx.opened_url().as_deref(), Some(release_url));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Download & verify emits DownloadVerifiedUpdate and switches to in-progress cancel UI.
+        window.click("settings-update-download-btn", cx);
+        window.render_frame(cx);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::DownloadVerifiedUpdate {
+                version,
+                asset_name: name,
+                asset_url: url,
+                expected_sha256: sha,
+            } if version == "0.2.0" && name == asset_name && url == asset_url && sha == full_sha
+        )));
+        assert!(
+            window
+                .try_find("settings-update-cancel-download-btn")
+                .is_some()
+        );
+        window.click("settings-update-cancel-download-btn", cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::CancelUpdateDownload))
+        );
+
+        // Verifying status renders verifying copy.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::UpdateDownloadUpdated {
+                    status: shale_core::UpdateDownloadStatus::Verifying {
+                        version: "0.2.0".into(),
+                        asset_name: asset_name.into(),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("settings-update-download-status")
+                .label()
+                .is_some_and(|label| label.contains("Verifying SHA-256"))
+        );
+
+        // Verified status shows Reveal file button emitting RevealVerifiedUpdate.
+        let saved_path = "/tmp/shale-v0.2.0-x86_64.AppImage";
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::UpdateDownloadUpdated {
+                    status: shale_core::UpdateDownloadStatus::Verified {
+                        version: "0.2.0".into(),
+                        asset_name: asset_name.into(),
+                        file_path: saved_path.into(),
+                        sha256: full_sha.into(),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        scroll_to_update_button(window, cx);
+        assert!(
+            window
+                .find("settings-update-download-status")
+                .label()
+                .is_some_and(|label| label.contains(saved_path))
+        );
+        window.click("settings-update-reveal-btn", cx);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::RevealVerifiedUpdate { file_path } if file_path == saved_path
+        )));
+
+        // Failed mismatch status shows diagnostic and restores Download & verify button.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::UpdateDownloadUpdated {
+                    status: shale_core::UpdateDownloadStatus::Failed {
+                        version: "0.2.0".into(),
+                        asset_name: asset_name.into(),
+                        message: "SHA-256 checksum mismatch".into(),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("settings-update-download-status")
+                .label()
+                .is_some_and(|label| label.contains("SHA-256 checksum mismatch"))
+        );
+        assert!(window.try_find("settings-update-download-btn").is_some());
+
+        // Non-HTTPS release_url is blocked cleanly and never opens.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::UpdateCheckCompleted {
+                    status: shale_core::UpdateCheckStatus::UpdateAvailable {
+                        current_version: shale_core::APP_VERSION.into(),
+                        latest_version: "0.2.1".into(),
+                        tag: "v0.2.1".into(),
+                        release_url: "http://evil.example/release".into(),
+                        release_notes: String::new(),
+                        asset_name: None,
+                        asset_url: None,
+                        expected_sha256: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        scroll_to_update_button(window, cx);
+        window.click("settings-update-open-release-btn", cx);
+    })
+    .unwrap();
+
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some(release_url),
+        "unsafe http:// release_url must not replace opened_url"
+    );
+    let (title, _) = cx
+        .pending_prompt()
+        .expect("unsafe release URL must show blocked prompt");
+    assert_eq!(title, "Link blocked");
+    cx.simulate_prompt_answer("OK");
+}
+
+#[gpui_kit::test]
 fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
 

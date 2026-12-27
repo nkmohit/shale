@@ -47,7 +47,7 @@ use super::preferences::{AppPreferences, PreferenceChange};
 use super::{
     ArenaRequest, ConversationSummary, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyStatus,
     ImportSummary, IndexedFileEntry, NotificationLevel, SearchIndexStatus, StoredData, SyncStatus,
-    TokenMeasurement, ToolRefusal, UpdateCheckStatus,
+    TokenMeasurement, ToolRefusal, UpdateCheckStatus, UpdateDownloadStatus,
 };
 
 /// Events emitted by the background engine and consumed by the UI thread.
@@ -667,6 +667,8 @@ pub enum CoreEvent {
     },
     /// Manual opt-in release update check completed.
     UpdateCheckCompleted { status: UpdateCheckStatus },
+    /// Progress or terminal outcome of a SHA-256 verified update download.
+    UpdateDownloadUpdated { status: UpdateDownloadStatus },
     /// Updated global hotkey daemon status, active backend, and diagnostics.
     GlobalHotkeyStatusUpdated { status: GlobalHotkeyStatus },
     /// Local loopback inference runtimes discovered.

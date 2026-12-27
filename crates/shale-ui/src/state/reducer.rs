@@ -1909,6 +1909,7 @@ impl ShaleUiState {
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
                 self.notification_duration = preferences.notification_duration;
                 self.system_notifications = preferences.system_notifications;
+                self.check_updates_on_startup = preferences.check_updates_on_startup;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
                 let keybindings_changed = first_load || self.keybindings != preferences.keybindings;
@@ -2250,6 +2251,7 @@ impl ShaleUiState {
             }
             CoreEvent::UpdateCheckCompleted { status } => {
                 self.update_check_result = Some(status.clone());
+                self.update_download_status = None;
                 self.update_check_status = Some(match status {
                     UpdateCheckStatus::UpToDate { current_version } => format!(
                         "You are up to date (Shale v{current_version} · SHA-256 verified release channel)."
@@ -2263,6 +2265,9 @@ impl ShaleUiState {
                         format!("Update check failed: {message}")
                     }
                 });
+            }
+            CoreEvent::UpdateDownloadUpdated { status } => {
+                self.update_download_status = Some(status);
             }
             CoreEvent::GlobalHotkeyStatusUpdated { status } => {
                 if status.state == GlobalHotkeyState::Error {

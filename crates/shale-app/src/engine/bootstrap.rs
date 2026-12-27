@@ -254,6 +254,7 @@ pub(super) fn spawn_bootstrap(
     let (initial_models_ready_tx, initial_models_ready_rx) = watch::channel(false);
     let (themes_ready_tx, themes_ready_rx) = watch::channel(false);
     let (loaded_themes_tx, loaded_themes_rx) = oneshot::channel();
+    let (initial_conv_tx, initial_conv_rx) = oneshot::channel::<Option<ConversationId>>();
     // The initial tree is for the primary window, so only that window's own
     // selection may pre-empt it.
     let initial_selection = state.current_selection(None);
@@ -301,6 +302,17 @@ pub(super) fn spawn_bootstrap(
             }
 
             let conversation_ids = conv_state.emit_conversations_loaded().await;
+            let initial_conv_id = if conv_state.config.quick_ask_mode {
+                None
+            } else {
+                match conv_state.config.initial_conversation {
+                    InitialConversation::First => conversation_ids.first().copied(),
+                    // A chat deleted since then leaves the window on an empty new chat.
+                    InitialConversation::Saved(id) => conversation_ids.contains(&id).then_some(id),
+                    InitialConversation::NewChat => None,
+                }
+            };
+            let _ = initial_conv_tx.send(initial_conv_id);
             let _ = convs_ready_tx.send(true);
             if conv_state.shutdown.is_cancelled() {
                 let _ = initial_models_ready_tx.send(true);
@@ -325,12 +337,6 @@ pub(super) fn spawn_bootstrap(
                 return;
             }
 
-            let initial_conv_id = match conv_state.config.initial_conversation {
-                InitialConversation::First => conversation_ids.first().copied(),
-                // A chat deleted since then leaves the window on an empty new chat.
-                InitialConversation::Saved(id) => conversation_ids.contains(&id).then_some(id),
-                InitialConversation::NewChat => None,
-            };
             if let Some(initial_conv_id) = initial_conv_id
                 && conv_state.is_current_selection(initial_selection)
             {
@@ -372,7 +378,18 @@ pub(super) fn spawn_bootstrap(
             }
             // After a failed load the windows keep the defaults they start with. Sending them
             // defaults as loaded preferences would let them save those over the stored ones.
-            load_preferences(&pref_state).await;
+            if load_preferences(&pref_state).await && !pref_state.config.quick_ask_mode {
+                let prefs = pref_state.current_preferences();
+                if prefs.check_updates_on_startup && !prefs.model_params.local_only {
+                    let Ok(initial_conv_id) = initial_conv_rx.await else {
+                        tracing::debug!(
+                            "skipping opt-in startup update check because initial conversation state was unavailable"
+                        );
+                        return;
+                    };
+                    super::settings::spawn_startup_update_check(&pref_state, initial_conv_id);
+                }
+            }
         });
     }
 
@@ -536,7 +553,7 @@ pub(super) fn spawn_bootstrap(
     // Probes run immediately in parallel, while catalog updates and event emission wait until
     // both `ConversationsLoaded` and built-in `ModelsUpdated` have been emitted so discovery
     // never precedes `ConversationsLoaded` or gets clobbered by the built-in model snapshot.
-    // Note: UpdateChecker is strictly manual/opt-in and is NEVER invoked during bootstrap.
+    // Note: UpdateChecker is strictly opt-in (manual or `check_updates_on_startup`, default off).
     if state.config.auto_detect_local {
         let detect_state = Arc::clone(state);
         let mut models_ready_rx = initial_models_ready_rx;

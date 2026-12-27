@@ -55,8 +55,8 @@ use shale_core::{
     McpServerStatus, McpToolSpec, MentionTrigger, MessageId, ModelInfo, ModelParams, ModelRatings,
     NotificationDuration, PresetId, PresetInstance, PromptLibrary, ProviderConfig, ProviderId,
     ProviderKind, ProviderPrice, Role, SearchHit, SearchIndexStatus, SearchSort, ShaleThemeTokens,
-    StoredData, SyncStatus, ToolCallId, ToolRefusal, UiLocale, UpdateCheckStatus, VoiceConfig,
-    WindowId, builtin_model_catalog, builtin_presets,
+    StoredData, SyncStatus, ToolCallId, ToolRefusal, UiLocale, UpdateCheckStatus,
+    UpdateDownloadStatus, VoiceConfig, WindowId, builtin_model_catalog, builtin_presets,
 };
 
 use crate::context_gauge::ContextGauge;
@@ -330,6 +330,7 @@ pub struct ShaleUiState {
     pub timestamp_offset: Option<FixedOffset>,
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
+    pub update_download_status: Option<UpdateDownloadStatus>,
     pub global_quick_ask_shortcut: String,
     /// User-customized in-app keybinding overrides persisted in `AppPreferences::keybindings`.
     pub keybindings: Vec<shale_core::shortcut::KeymapOverrideBlock>,
@@ -612,6 +613,8 @@ pub struct ShaleUiState {
     pub notification_duration: NotificationDuration,
     /// Whether the user allows system notifications while Shale is not in front.
     pub system_notifications: bool,
+    /// Opt-in startup update check preference (defaults to `false`).
+    pub check_updates_on_startup: bool,
     /// Replies, waiting tools and Arena results in every conversation, also those not open here.
     pub(crate) activity: ActivityTracker,
     /// Set while another window or application is in front, which also suspends toast countdowns.
@@ -775,6 +778,7 @@ impl Default for ShaleUiState {
             timestamp_offset: None,
             update_check_status: None,
             update_check_result: None,
+            update_download_status: None,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keybindings: Vec::new(),
             file_keybindings: Vec::new(),
@@ -950,6 +954,7 @@ impl Default for ShaleUiState {
             notifications: Vec::new(),
             notification_duration: NotificationDuration::default(),
             system_notifications: false,
+            check_updates_on_startup: false,
             activity: ActivityTracker::default(),
             window_inactive: false,
             notification_log: VecDeque::new(),

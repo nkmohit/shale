@@ -216,6 +216,7 @@ impl ShaleUiState {
             auto_title_mode: self.auto_title_mode,
             notification_duration: self.notification_duration,
             system_notifications: self.system_notifications,
+            check_updates_on_startup: self.check_updates_on_startup,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keybindings: self.keybindings.clone(),

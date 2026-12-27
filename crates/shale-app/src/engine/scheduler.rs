@@ -365,6 +365,8 @@ pub(super) enum BackgroundTaskKey {
     },
     /// One model download per local runtime.
     PullLocalModel(ProviderId),
+    /// Single-flight SHA-256 verified update installer download.
+    DownloadVerifiedUpdate,
     CostSummary,
 }
 
