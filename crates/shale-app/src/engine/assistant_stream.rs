@@ -423,6 +423,9 @@ fn fallback_reason_label(err: &ProviderError) -> &'static str {
         ProviderError::Auth { .. } => "authentication failed",
         ProviderError::Http { status: 402, .. } => "out of quota",
         ProviderError::Http { .. } if err.class() == ProviderErrorClass::Quota => "out of quota",
+        ProviderError::Http { .. } if err.class() == ProviderErrorClass::RateLimit => {
+            "rate limited"
+        }
         ProviderError::Http { status, .. } if (500..=599).contains(status) => "unavailable",
         ProviderError::ContextLength { .. } => "context too long",
         _ => "failed",
@@ -2502,8 +2505,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 #[cfg(test)]
 mod tests {
     use shale_core::{Attachment, AttachmentId, AttachmentKind, ConversationId, Message, Role};
+    use shale_providers::ProviderError;
 
-    use super::omit_images_for_text_only_model;
+    use super::{fallback_reason_label, omit_images_for_text_only_model};
 
     #[test]
     fn only_images_that_would_be_sent_are_replaced() {
@@ -2536,5 +2540,43 @@ mod tests {
         assert_eq!(omit_images_for_text_only_model(&mut history), 1);
         assert!(history[0].attachments.is_empty());
         assert!(history[0].content.contains("does not accept images"));
+    }
+
+    #[test]
+    fn fallback_reason_label_distinguishes_http_rate_limit_and_quota() {
+        for status in [400, 413, 422] {
+            for message in [
+                "too many tokens per minute",
+                "Request too large for gpt-4o on tokens per min (TPM): Limit 30000, Requested 45000.",
+                "rate_limit_exceeded: token limit exceeded",
+                "RESOURCE_EXHAUSTED: token limit exceeded",
+                "too many tokens per day",
+            ] {
+                let err = ProviderError::Http {
+                    status,
+                    message: message.into(),
+                };
+                assert_eq!(fallback_reason_label(&err), "rate limited", "{err:?}");
+            }
+        }
+
+        for (status, message) in [
+            (402, "Insufficient credits: token limit exceeded"),
+            (400, "Insufficient credits: too many tokens"),
+            (413, "Your credit balance is too low: request too large"),
+            (422, "Billing hard limit reached: token limit exceeded"),
+            (400, "quota exceeded: token limit exceeded"),
+        ] {
+            let err = ProviderError::Http {
+                status,
+                message: message.into(),
+            };
+            assert_eq!(fallback_reason_label(&err), "out of quota", "{err:?}");
+        }
+
+        let context_err = ProviderError::ContextLength {
+            message: "This model's maximum context length is 128000 tokens.".into(),
+        };
+        assert_eq!(fallback_reason_label(&context_err), "context too long");
     }
 }

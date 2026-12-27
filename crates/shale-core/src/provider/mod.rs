@@ -25,7 +25,11 @@ pub use catalog::{
     DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_FAST_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, builtin_model_catalog,
 };
-pub use fallback::{MAX_FALLBACK_ATTEMPTS, ProviderErrorClass, should_fall_back};
+pub use fallback::{
+    MAX_FALLBACK_ATTEMPTS, ProviderErrorClass, is_quota_message, is_quota_message_lower,
+    is_rate_limit_message, is_rate_limit_message_lower, is_rate_limit_or_quota_message,
+    is_rate_limit_or_quota_message_lower, should_fall_back,
+};
 pub use price_table::{
     default_model_pricing, default_model_pricing_at, pricing_change_instants,
     scheduled_model_pricing_at,

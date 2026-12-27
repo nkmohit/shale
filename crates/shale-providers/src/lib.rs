@@ -65,7 +65,10 @@ pub use convert::{
     ToolImageReport, image_limits, image_limits_for_request,
 };
 pub use embeddings::{MAX_EMBEDDING_BATCH_SIZE, OpenAiEmbeddingClient, resolve_embeddings_url};
-pub use error::{ProviderError, ProviderResult, redact};
+pub use error::{
+    ProviderError, ProviderResult, is_context_too_long_message, is_quota_message,
+    is_rate_limit_message, is_rate_limit_or_quota_message, redact,
+};
 pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
 };
