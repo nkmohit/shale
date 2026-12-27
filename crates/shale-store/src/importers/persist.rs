@@ -201,13 +201,16 @@ pub(crate) fn persist_tree_tx(
         set_local_only_tx(tx, conv.id, true)?;
     }
     write_messages(tx, &messages, notes)?;
+    let mut ratings_imported = 0u64;
     // They refer to the messages, and a caller that writes those itself has none.
     if notes.unwritten.is_none() {
         insert_branch_choices_tx(tx, &tree)?;
         if format == ImportSourceFormat::ShaleJson {
             for msg in &messages {
-                if let Some(rating) = tree.rating(msg.id) {
-                    insert_message_rating_tx(tx, conv.id, msg.id, rating)?;
+                if let Some(rating) = tree.rating(msg.id)
+                    && insert_message_rating_tx(tx, conv.id, msg.id, rating)?
+                {
+                    ratings_imported += 1;
                 }
             }
         }
@@ -218,6 +221,7 @@ pub(crate) fn persist_tree_tx(
     }
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;
+    report.ratings_imported += ratings_imported;
     notes.cancelled += cancelled.len() as u64;
     Ok(())
 }
@@ -374,7 +378,6 @@ fn merge_new_messages_tx(
         .filter(|m| cancelled.contains(&m.id))
         .count() as u64;
     let stored_id = |id: MessageId| stored.get(&id).copied().unwrap_or(id.to_foreign());
-    new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     let mut new_ratings: Vec<(MessageId, &ReplyRating)> = Vec::new();
     for msg in &mut new_messages {
         let orig_id = msg.id;
@@ -415,9 +418,12 @@ fn merge_new_messages_tx(
             .collect(),
         stored: stored.values().copied().collect(),
     };
+    let mut ratings_imported = 0u64;
     if notes.unwritten.is_none() {
         for (message_id, rating) in new_ratings {
-            insert_message_rating_tx(tx, conv.id, message_id, rating)?;
+            if insert_message_rating_tx(tx, conv.id, message_id, rating)? {
+                ratings_imported += 1;
+            }
         }
         position.apply(tx)?;
     } else {
@@ -425,6 +431,7 @@ fn merge_new_messages_tx(
     }
 
     report.messages_merged += new_messages.len() as u64;
+    report.ratings_imported += ratings_imported;
     notes.differing += differing;
     notes.cancelled += cancelled_count;
     if !report.merged_conversations.contains(&conv.id) {

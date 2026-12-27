@@ -190,6 +190,9 @@ pub struct ImportReport {
     /// Number of messages added to [`Self::merged_conversations`].
     #[serde(default)]
     pub messages_merged: u64,
+    /// Number of reply ratings persisted across imported and merged messages.
+    #[serde(default)]
+    pub ratings_imported: u64,
     /// Number of conversations or records skipped (existing duplicates, empty, or malformed).
     pub skipped: u64,
     /// Number of warnings beyond the limit of [`Self::warnings`].
@@ -212,6 +215,7 @@ impl ImportReport {
             messages_imported: 0,
             merged_conversations: Vec::new(),
             messages_merged: 0,
+            ratings_imported: 0,
             skipped: 0,
             warnings_not_listed: 0,
             warnings: Vec::new(),

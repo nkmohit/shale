@@ -421,7 +421,12 @@ impl<'a> Page<'a> {
             message.created_at.format("%Y-%m-%d %H:%M UTC")
         );
         if self.options.model_and_cost {
-            let has_model = if let Some(model) = &message.model_id {
+            let has_model = if let Some(model) = message
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
                 let model = self.redact(model);
                 self.out.push_str(" · ");
                 push_visible(&mut self.out, &model);

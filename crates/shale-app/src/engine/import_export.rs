@@ -977,6 +977,7 @@ pub(super) async fn handle_import_auto(
 
     match res {
         Ok(Ok(Some(report))) if report.cancelled => {
+            let ratings_imported = report.ratings_imported;
             state.clear_tree_cache();
             state.notify(
                 NotificationLevel::Warning,
@@ -990,11 +991,14 @@ pub(super) async fn handle_import_auto(
             if !state.shutdown.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
-                state.dispatch_rating_summary();
+                if ratings_imported > 0 {
+                    state.dispatch_rating_summary();
+                }
             }
             emit_partial_import(state, report, "the import was cancelled before the end");
         }
         Ok(Ok(Some(report))) => {
+            let ratings_imported = report.ratings_imported;
             state.clear_tree_cache();
             state.clear_deletion_marks_of_stored_conversations().await;
             let mut summary_text = report.summary();
@@ -1006,7 +1010,9 @@ pub(super) async fn handle_import_auto(
             if !state.shutdown.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
-                state.dispatch_rating_summary();
+                if ratings_imported > 0 {
+                    state.dispatch_rating_summary();
+                }
             }
             state.emit(CoreEvent::ImportCompleted { summary });
             state.notify(NotificationLevel::Success, "Import Complete", summary_text);
@@ -1017,10 +1023,18 @@ pub(super) async fn handle_import_auto(
             // earlier ones can be stored already.
             state.clear_tree_cache();
             state.clear_deletion_marks_of_stored_conversations().await;
+            let ratings_imported = match &err {
+                shale_store::StoreError::ImportInterrupted { report, .. } => {
+                    report.ratings_imported
+                }
+                _ => 0,
+            };
             if !state.shutdown.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
-                state.dispatch_rating_summary();
+                if ratings_imported > 0 {
+                    state.dispatch_rating_summary();
+                }
             }
             let message = err.to_string();
             if let shale_store::StoreError::ImportInterrupted { source, report } = err {

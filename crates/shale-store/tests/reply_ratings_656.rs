@@ -333,6 +333,7 @@ fn shale_json_import_remaps_ratings_across_foreign_copy_collision_merge_and_lega
         .import_auto(v1_json.as_bytes(), ImportOptions::default())
         .unwrap();
     assert_eq!(r1.conversations_imported, 1);
+    assert_eq!(r1.ratings_imported, 2);
     let imported_id = conv.id.to_foreign();
     let loaded = target_store.load_tree(imported_id).unwrap();
     assert_eq!(loaded.rating(replies[0].id.to_foreign()), Some(&up));
@@ -356,6 +357,7 @@ fn shale_json_import_remaps_ratings_across_foreign_copy_collision_merge_and_lega
         )
         .unwrap();
     assert_eq!(r_copy.conversations_imported, 1);
+    assert_eq!(r_copy.ratings_imported, 2);
     let all_convs = target_store.list_conversations().unwrap();
     assert_eq!(all_convs.len(), 2);
     let copy_id = all_convs.iter().find(|c| c.id != imported_id).unwrap().id;
@@ -375,6 +377,7 @@ fn shale_json_import_remaps_ratings_across_foreign_copy_collision_merge_and_lega
         .import_auto(colliding_json.as_bytes(), ImportOptions::default())
         .unwrap();
     assert_eq!(r_collide.conversations_imported, 1);
+    assert_eq!(r_collide.ratings_imported, 2);
     let collided_tree = target_store
         .load_tree(colliding_conv_id.to_foreign())
         .unwrap();
@@ -418,6 +421,7 @@ fn shale_json_import_remaps_ratings_across_foreign_copy_collision_merge_and_lega
         .import_auto(v2_json.as_bytes(), ImportOptions::default())
         .unwrap();
     assert_eq!(r_merge.messages_merged, 1);
+    assert_eq!(r_merge.ratings_imported, 1);
     let merged_tree = target_store.load_tree(imported_id).unwrap();
     assert_eq!(
         merged_tree.rating(follow_up.id.to_foreign()),
@@ -440,7 +444,59 @@ fn shale_json_import_remaps_ratings_across_foreign_copy_collision_merge_and_lega
         .unwrap();
     assert_eq!(r_legacy.conversations_imported, 1);
     assert_eq!(r_legacy.messages_imported, 3);
+    assert_eq!(r_legacy.ratings_imported, 0);
     assert!(summary(&legacy_store, CostPeriod::AllTime).is_empty());
+}
+
+#[test]
+fn shale_json_import_strips_invisible_bidi_and_control_chars_from_rating_notes() {
+    let source = mem_store();
+    let (conv, replies) = save_chat(
+        &source,
+        &[
+            (ProviderKind::OpenAi, "gpt-4o", 1),
+            (ProviderKind::Anthropic, "claude-sonnet-4", 0),
+        ],
+    );
+    let mut exported: serde_json::Value = serde_json::from_str(
+        &export_conversation_json(&source.load_tree(conv.id).unwrap()).unwrap(),
+    )
+    .unwrap();
+    for msg in exported["messages"].as_array_mut().unwrap() {
+        if msg["id"] == replies[0].id.to_string() {
+            msg["rating"] = serde_json::json!({
+                "thumb": "up",
+                "note": "Good\u{202E}\u{200B}\u{0000}\u{0007}\u{009B}\u{001B}[31m note\n\tLine 2"
+            });
+        } else if msg["id"] == replies[1].id.to_string() {
+            msg["rating"] = serde_json::json!({
+                "thumb": "down",
+                "note": "\u{202E}\u{200B}\u{0000}\u{0085}   "
+            });
+        }
+    }
+
+    let target_store = mem_store();
+    let report = target_store
+        .import_auto(exported.to_string().as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.ratings_imported, 2);
+
+    let imported = target_store.load_tree(conv.id.to_foreign()).unwrap();
+    assert_eq!(
+        imported.rating(replies[0].id.to_foreign()),
+        Some(&ReplyRating {
+            thumb: Thumb::Up,
+            note: Some("Good note\n\tLine 2".into()),
+        })
+    );
+    assert_eq!(
+        imported.rating(replies[1].id.to_foreign()),
+        Some(&ReplyRating {
+            thumb: Thumb::Down,
+            note: None,
+        })
+    );
 }
 
 /// The worst case for 100,000 messages is that every one of them is rated.

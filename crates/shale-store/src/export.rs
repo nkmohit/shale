@@ -375,10 +375,8 @@ pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
         if let Some(rating) = rating
             && message_accepts_rating(&message)
         {
-            ratings.push((
-                message.id,
-                ReplyRating::new(rating.thumb, rating.note.as_deref()),
-            ));
+            let note = rating.note.as_deref().map(shale_core::clean_outside_text);
+            ratings.push((message.id, ReplyRating::new(rating.thumb, note.as_deref())));
         }
         messages.push(message);
     }

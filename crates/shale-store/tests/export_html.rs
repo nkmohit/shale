@@ -1071,19 +1071,32 @@ fn citations_and_fallback_model_escape_hostile_html_and_honor_redaction_and_opti
     assert!(!no_model.html.contains("fallback from"));
     assert!(!no_model.html.contains("primary.gguf"));
 
-    // Edge cases: fallback_from_model without model_id, and blank fallback_from_model.
+    // Edge cases: fallback_from_model without model_id, with empty/blank model_id,
+    // and with blank fallback_from_model.
     let mut no_model_id = assistant("Fallback without model_id");
     no_model_id.model_id = None;
     no_model_id.fallback_from_model = Some("claude-sonnet-4".into());
+    let mut empty_model_id = assistant("Fallback with empty model_id");
+    empty_model_id.model_id = Some(String::new());
+    empty_model_id.fallback_from_model = Some("claude-opus-4".into());
+    let mut blank_model_id = assistant("Fallback with blank model_id");
+    blank_model_id.model_id = Some("   ".into());
+    blank_model_id.fallback_from_model = Some("gemini-2.5-pro".into());
     let mut blank_fallback = assistant("Blank fallback");
     blank_fallback.model_id = Some("gpt-4.1".into());
     blank_fallback.fallback_from_model = Some("   \t  ".into());
     let edge_html = export(
-        &tree_with("Edge cases", vec![no_model_id, blank_fallback]),
+        &tree_with(
+            "Edge cases",
+            vec![no_model_id, empty_model_id, blank_model_id, blank_fallback],
+        ),
         &EVERYTHING,
     )
     .html;
     assert!(edge_html.contains("UTC · fallback from claude-sonnet-4</footer>"));
+    assert!(edge_html.contains("UTC · fallback from claude-opus-4</footer>"));
+    assert!(edge_html.contains("UTC · fallback from gemini-2.5-pro</footer>"));
     assert!(edge_html.contains("UTC · gpt-4.1</footer>"));
+    assert!(!edge_html.contains("UTC ·  (fallback from"));
     assert!(!edge_html.contains("(fallback from )"));
 }
