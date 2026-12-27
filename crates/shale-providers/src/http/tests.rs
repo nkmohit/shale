@@ -30,7 +30,9 @@ use super::retry::{
     take_retry,
 };
 use super::stream::{DriveState, Flow, SseDecoder, StreamRequest};
-use super::url::{HostClass, validate_base_url, with_api_version};
+use super::url::{
+    HostClass, canonical_origin, is_same_origin, validate_base_url, with_api_version,
+};
 use super::{
     CONNECT_TIMEOUT, MAX_AUTO_RETRY_WAIT_SECS, MAX_ERROR_BODY_BYTES, MAX_RETRY_AFTER_SECS,
     MAX_TRANSIENT_RETRIES, METADATA_TIMEOUT,
@@ -1454,4 +1456,87 @@ fn insert_openai_auth_header_handles_azure_api_key_jwt_and_bearer_prefix() {
         assert_eq!(auth.to_str().unwrap(), "Bearer sk-non-azure");
         assert!(headers.get("api-key").is_none());
     }
+}
+
+#[test]
+fn canonical_origin_and_is_same_origin_compare_scheme_host_and_port() {
+    assert_eq!(
+        canonical_origin("https://API.OPENAI.COM:443/v1/"),
+        Some("https://api.openai.com".to_owned())
+    );
+    assert_eq!(
+        canonical_origin("http://127.0.0.1:80/v1"),
+        Some("http://127.0.0.1".to_owned())
+    );
+    assert_eq!(
+        canonical_origin("http://[::1]:11434/v1"),
+        Some("http://[::1]:11434".to_owned())
+    );
+    assert_eq!(
+        canonical_origin(
+            "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21"
+        ),
+        Some("https://contoso.openai.azure.com".to_owned())
+    );
+
+    assert!(is_same_origin(
+        "https://API.OPENAI.COM:443/custom",
+        "https://api.openai.com/v1"
+    ));
+    assert!(is_same_origin(
+        "http://127.0.0.1:80/v1",
+        "http://127.0.0.1/other"
+    ));
+    assert!(is_same_origin(
+        "http://[::1]:11434",
+        "http://[::1]:11434/v1"
+    ));
+    assert!(is_same_origin(
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21",
+        "https://contoso.openai.azure.com/openai/v1"
+    ));
+
+    for (a, b) in [
+        ("http://api.openai.com/v1", "https://api.openai.com/v1"),
+        (
+            "https://api.openai.com:8443/v1",
+            "https://api.openai.com/v1",
+        ),
+        (
+            "https://api.openai.com.evil.example/v1",
+            "https://api.openai.com/v1",
+        ),
+        (
+            "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21",
+            "https://api.openai.com/v1",
+        ),
+        (
+            "https://contoso.cognitiveservices.azure.com/openai/deployments/gpt-4o",
+            "https://api.openai.com/v1",
+        ),
+        ("https://api.openai.com./v1", "https://api.openai.com/v1"),
+        (
+            "https://api.openai.com@evil.example/v1",
+            "https://api.openai.com/v1",
+        ),
+        ("https://@api.openai.com/v1", "https://api.openai.com/v1"),
+        (
+            "https://user:secret@api.openai.com/v1",
+            "https://api.openai.com/v1",
+        ),
+        ("http://localhost:8080/v1", "http://127.0.0.1:8080/v1"),
+        ("https://api.openai.com/v1\n", "https://api.openai.com/v1"),
+        ("https://api.openai.com/\r\nv1", "https://api.openai.com/v1"),
+        ("ftp://api.openai.com/v1", "ftp://api.openai.com/v1"),
+        ("", ""),
+        ("not-a-url", "not-a-url"),
+    ] {
+        assert!(!is_same_origin(a, b), "expected {a:?} != {b:?}");
+    }
+    assert_eq!(
+        canonical_origin("https://user:secret@api.openai.com/v1"),
+        None
+    );
+    assert_eq!(canonical_origin("ftp://api.openai.com/v1"), None);
+    assert_eq!(canonical_origin("file:///etc/passwd"), None);
 }

@@ -74,8 +74,8 @@ pub use gemini::{
 };
 pub use html_text::strip_html_to_text;
 pub use http::{
-    HttpClientPool, ProxySettings, honors_proxy_settings, is_local_network_url,
-    is_loopback_base_url,
+    HttpClientPool, ProxySettings, canonical_origin, honors_proxy_settings, is_local_network_url,
+    is_loopback_base_url, is_same_origin,
 };
 pub use images::MAX_GENERATED_IMAGES_PER_TURN;
 pub use local_detect::{

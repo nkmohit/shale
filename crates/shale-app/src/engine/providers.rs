@@ -6,8 +6,9 @@ use shale_core::{
     ProviderConfig, ProviderId, ProviderKind, SecretKey, resolve_provider_card,
 };
 use shale_providers::{
-    ProxySettings, build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
-    honors_proxy_settings, is_endpoint_keychain_account, read_api_key_with, sha256,
+    ProxySettings, build_provider_with_pool, canonical_origin, find_provider_preset,
+    find_provider_preset_by_url, honors_proxy_settings, is_endpoint_keychain_account,
+    is_same_origin, read_api_key_with, sha256,
 };
 use shale_store::Store;
 use tokio::sync::watch;
@@ -226,12 +227,27 @@ pub(super) fn resolve_env_api_key_with(
     if is_endpoint_keychain_account(&cfg.keychain_account) {
         return None;
     }
-    if let Some(env_var) = cfg.kind.env_var_name()
-        && let Some(key) = read_api_key_with(env_var, &lookup)
-    {
-        return Some(key);
+    let raw_url = cfg.base_url.as_str();
+    let is_blank = raw_url.trim_matches(' ').is_empty();
+    if let Some(env_var) = cfg.kind.env_var_name() {
+        let default_url = cfg.kind.default_base_url();
+        if !is_blank && !is_same_origin(raw_url, default_url) {
+            return None;
+        }
+        return read_api_key_with(env_var, &lookup);
     }
-    resolve_preset_for_config(cfg)?.read_env_api_key_with(&lookup)
+    let preset = resolve_preset_for_config(cfg)?;
+    let effective_url = if is_blank {
+        cfg.kind.default_base_url()
+    } else {
+        raw_url
+    };
+    // Never forward a preset's environment key to a different origin (e.g. when a preset
+    // card was edited or matched only via `keychain_account` or `display_name`).
+    if !is_same_origin(effective_url, &preset.base_url) {
+        return None;
+    }
+    preset.read_env_api_key_with(&lookup)
 }
 
 /// `new_key_is_being_saved` tells that a `SaveApiKey` command for this provider is
@@ -260,14 +276,19 @@ pub(super) async fn handle_save_provider_config(
         {
             config.id = matched.id;
         }
-        let old_kind = existing
-            .iter()
-            .find(|c| c.id == config.id && (c.base_url != config.base_url || c.kind != config.kind))
+        let previous = existing.iter().find(|c| c.id == config.id);
+        let old_kind = previous
+            .filter(|c| c.base_url != config.base_url || c.kind != config.kind)
             .map(|c| c.kind);
+        let origin_changed = previous.and_then(|c| {
+            let new_origin = canonical_origin(config.effective_base_url())?;
+            (canonical_origin(c.effective_base_url()).as_deref() != Some(new_origin.as_str()))
+                .then_some(new_origin)
+        });
         store.upsert_provider_config(&config)?;
         let changed_server = old_kind.map(|old_kind| (config.id, config.kind, old_kind));
         if new_key_is_being_saved {
-            return Ok((config, Ok(None), changed_server));
+            return Ok((config, Ok(None), changed_server, None));
         }
         // The form keeps an existing key without showing it. If the keychain
         // rejected that key earlier, it must be written now or reported.
@@ -279,11 +300,31 @@ pub(super) async fn handle_save_provider_config(
                 })
                 .map(SessionOnly::notice)
             });
-        Ok::<_, shale_store::StoreError>((config, kept_key, changed_server))
+        let origin_changed_with_key = match origin_changed {
+            Some(new_origin) => match secrets.has(&config.keychain_account) {
+                Ok(true) => Some(new_origin),
+                Ok(false) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        provider_id = %config.id,
+                        error = %err,
+                        "could not check for a saved API key after base URL change"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        Ok::<_, shale_store::StoreError>((
+            config,
+            kept_key,
+            changed_server,
+            origin_changed_with_key,
+        ))
     })
     .await
     {
-        Ok(Ok((saved, kept_key, changed_server))) => {
+        Ok(Ok((saved, kept_key, changed_server, origin_changed_with_key))) => {
             state.invalidate_provider_cache();
             state.forget_sizes_of_other_server(&saved);
             if let Some((provider_id, kind, old_kind)) = changed_server {
@@ -302,25 +343,34 @@ pub(super) async fn handle_save_provider_config(
             state.emit_providers_updated().await;
             state.resize_ollama_catalogs();
             state.refresh_session_only_keys();
-            match kept_key {
-                Ok(None) => state.notify(
+            let (mut level, title, mut message) = match kept_key {
+                Ok(None) => (
                     NotificationLevel::Success,
                     "Provider Saved",
                     format!("Updated {name} settings."),
                 ),
-                Ok(Some(notice)) => state.notify(
+                Ok(Some(notice)) => (
                     NotificationLevel::Warning,
                     "Provider Saved (Session Only)",
                     format!("Updated {name} settings. {notice}"),
                 ),
-                Err(err) => state.notify(
+                Err(err) => (
                     NotificationLevel::Error,
                     "Keychain Error",
                     format!(
                         "Updated {name} settings, but the last change to its API key could not be saved and will be lost on restart: {err}"
                     ),
                 ),
+            };
+            if let Some(new_origin) = origin_changed_with_key {
+                if level == NotificationLevel::Success {
+                    level = NotificationLevel::Warning;
+                }
+                message = format!(
+                    "{message} The base URL changed to {new_origin}, so the stored API key will now be sent to this host. Remove or replace the key if that was not intended."
+                );
             }
+            state.notify(level, title, message);
         }
         Ok(Err(err)) => {
             state.notify(

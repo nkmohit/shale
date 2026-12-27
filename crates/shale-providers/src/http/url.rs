@@ -274,6 +274,46 @@ pub fn is_loopback_base_url(kind: ProviderKind, raw: &str) -> bool {
     validate_base_url(kind, raw, false).is_ok_and(|base| base.host_class == HostClass::Loopback)
 }
 
+/// Returns the canonical tuple origin of an `http` or `https` URL, rejecting
+/// control characters, embedded credentials, and malformed or non-HTTP(S) URLs.
+fn http_origin(raw: &str) -> Option<url::Origin> {
+    if has_control_chars(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || authority_has_at(trimmed) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host().is_none()
+    {
+        return None;
+    }
+    let origin = parsed.origin();
+    origin.is_tuple().then_some(origin)
+}
+
+/// Returns the canonical origin (`scheme://host[:port]`) of an `http`/`https`
+/// base URL, or `None` if it is empty, malformed, uses another scheme, or
+/// contains control characters or embedded credentials.
+#[must_use]
+pub fn canonical_origin(raw: &str) -> Option<String> {
+    http_origin(raw).map(|origin| origin.ascii_serialization())
+}
+
+/// Returns whether two `http`/`https` base URLs share the same canonical origin
+/// (scheme, normalized host, and effective port).
+#[must_use]
+pub fn is_same_origin(a: &str, b: &str) -> bool {
+    let Some(origin_a) = http_origin(a) else {
+        return false;
+    };
+    http_origin(b) == Some(origin_a)
+}
+
 /// Joins a base URL and a path segment with exactly one `/`, preserving any
 /// query string on `base`.
 pub(crate) fn join_url(base: &str, path: &str) -> String {

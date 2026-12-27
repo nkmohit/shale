@@ -22,8 +22,8 @@ use super::preferences::{
     write_preferences,
 };
 use super::providers::{
-    ProviderCacheKey, handle_install_provider_preset, resolve_env_api_key_with,
-    resolve_preset_for_config, select_provider_config,
+    ProviderCacheKey, handle_install_provider_preset, handle_save_provider_config,
+    resolve_env_api_key_with, resolve_preset_for_config, select_provider_config,
 };
 use super::quick_ask::{PromoteQuickAskRequest, handle_promote_quick_ask};
 use super::resume::{ResumedReply, RunUsage, TurnProgress};
@@ -145,6 +145,249 @@ fn imported_custom_endpoints_never_use_a_key_from_the_environment() {
         })
         .collect();
     assert_eq!(env_keys, [true, false, false]);
+}
+
+#[test]
+fn resolve_env_api_key_binds_builtin_and_preset_keys_to_official_origin() {
+    let env_map = |name: &str| match name {
+        "OPENAI_API_KEY" => Some("sk-openai".to_owned()),
+        "ANTHROPIC_API_KEY" => Some("sk-anthropic".to_owned()),
+        "GEMINI_API_KEY" => Some("sk-gemini".to_owned()),
+        "OPENROUTER_API_KEY" => Some("sk-openrouter".to_owned()),
+        "GROQ_API_KEY" => Some("sk-groq".to_owned()),
+        "DEEPSEEK_API_KEY" => Some("sk-deepseek".to_owned()),
+        "AZURE_OPENAI_API_KEY" => Some("sk-azure".to_owned()),
+        _ => None,
+    };
+
+    // Built-in kinds resolve their env key only for empty/blank or canonical default origins.
+    for (kind, expected_key, official_url, alternate_path, wrong_port, wrong_scheme) in [
+        (
+            ProviderKind::OpenAi,
+            "sk-openai",
+            "https://API.OPENAI.COM:443/v1/",
+            "https://api.openai.com/custom",
+            "https://api.openai.com:8443/v1",
+            "http://api.openai.com/v1",
+        ),
+        (
+            ProviderKind::Anthropic,
+            "sk-anthropic",
+            "https://API.ANTHROPIC.COM:443/v1/",
+            "https://api.anthropic.com/custom",
+            "https://api.anthropic.com:8443/v1",
+            "http://api.anthropic.com/v1",
+        ),
+        (
+            ProviderKind::Google,
+            "sk-gemini",
+            "https://GENERATIVELANGUAGE.GOOGLEAPIS.COM:443/v1beta/",
+            "https://generativelanguage.googleapis.com/v1",
+            "https://generativelanguage.googleapis.com:8443/v1beta",
+            "http://generativelanguage.googleapis.com/v1beta",
+        ),
+        (
+            ProviderKind::OpenRouter,
+            "sk-openrouter",
+            "https://OPENROUTER.AI:443/api/v1/",
+            "https://openrouter.ai/custom",
+            "https://openrouter.ai:8443/api/v1",
+            "http://openrouter.ai/api/v1",
+        ),
+    ] {
+        for base_url in [
+            "",
+            "   ",
+            kind.default_base_url(),
+            official_url,
+            alternate_path,
+        ] {
+            let mut cfg = ProviderConfig::for_kind(kind);
+            cfg.base_url = base_url.to_owned();
+            let resolved = resolve_env_api_key_with(&cfg, env_map);
+            assert_eq!(
+                resolved.as_ref().map(shale_core::SecretKey::expose),
+                Some(expected_key),
+                "{kind:?} with base_url={base_url:?}"
+            );
+        }
+        for base_url in [
+            "https://proxy.example/v1",
+            wrong_port,
+            wrong_scheme,
+            "https://api.groq.com/openai/v1",
+            "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21",
+            "https://contoso.cognitiveservices.azure.com/openai/deployments/gpt-4o",
+            "https://api.openai.com@proxy.example/v1",
+            "not-a-url",
+        ] {
+            let mut cfg = ProviderConfig::for_kind(kind);
+            cfg.base_url = base_url.to_owned();
+            assert!(
+                resolve_env_api_key_with(&cfg, env_map).is_none(),
+                "{kind:?} must not forward env key to base_url={base_url:?}"
+            );
+        }
+    }
+
+    // Built-in card renamed to a preset must not pick up the preset key at its own origin.
+    let mut openai_named_groq = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    openai_named_groq.display_name = "Groq".to_owned();
+    assert!(
+        resolve_env_api_key_with(&openai_named_groq, |name| {
+            (name == "GROQ_API_KEY").then(|| "sk-groq".to_owned())
+        })
+        .is_none()
+    );
+
+    // Preset card resolves its env key at its canonical origin only.
+    for base_url in [
+        "https://api.groq.com/openai/v1",
+        "https://API.GROQ.COM:443/openai/v1/",
+    ] {
+        let groq = ProviderConfig {
+            id: ProviderId::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Groq".to_owned(),
+            base_url: base_url.to_owned(),
+            enabled: true,
+            keychain_account: "provider:groq".to_owned(),
+        };
+        assert_eq!(
+            resolve_env_api_key_with(&groq, env_map)
+                .as_ref()
+                .map(shale_core::SecretKey::expose),
+            Some("sk-groq"),
+            "groq preset at {base_url:?}"
+        );
+    }
+
+    // Changing a preset's base_url blocks env key lookup even when both keychain_account
+    // and display_name match the preset (or when base_url is empty / points to another preset).
+    for (keychain_account, base_url) in [
+        ("provider:groq", "https://proxy.example/v1"),
+        ("provider:groq", "http://api.groq.com/openai/v1"),
+        ("provider:groq", "https://api.groq.com:8443/openai/v1"),
+        ("provider:groq", "https://api.deepseek.com/v1"),
+        ("provider:groq", ""),
+        ("custom:groq-clone", "https://proxy.example/v1"),
+        ("custom:groq-clone", ""),
+    ] {
+        let cfg = ProviderConfig {
+            id: ProviderId::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Groq".to_owned(),
+            base_url: base_url.to_owned(),
+            enabled: true,
+            keychain_account: keychain_account.to_owned(),
+        };
+        assert!(
+            resolve_env_api_key_with(&cfg, env_map).is_none(),
+            "preset card ({keychain_account}, {base_url:?}) must not resolve env key"
+        );
+    }
+
+    // Azure OpenAI deployments use resource-specific hosts, so neither OPENAI_API_KEY
+    // nor AZURE_OPENAI_API_KEY is silently forwarded via preset matching alone.
+    for base_url in [
+        "https://contoso.openai.azure.com/openai/v1",
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21",
+        "https://contoso.cognitiveservices.azure.com/openai/deployments/gpt-4o",
+    ] {
+        let cfg = ProviderConfig {
+            id: ProviderId::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Azure OpenAI".to_owned(),
+            base_url: base_url.to_owned(),
+            enabled: true,
+            keychain_account: "provider:azure-openai".to_owned(),
+        };
+        assert!(
+            resolve_env_api_key_with(&cfg, env_map).is_none(),
+            "azure deployment ({base_url:?}) must not silently forward host env keys"
+        );
+    }
+
+    // A local card named after a hosted preset with empty base_url must not resolve preset env key.
+    let local_named_groq = ProviderConfig {
+        id: ProviderId::new(),
+        kind: ProviderKind::Ollama,
+        display_name: "Groq".to_owned(),
+        base_url: String::new(),
+        enabled: true,
+        keychain_account: "custom:local".to_owned(),
+    };
+    assert!(resolve_env_api_key_with(&local_named_groq, env_map).is_none());
+}
+
+#[tokio::test]
+async fn save_provider_config_warns_when_origin_changes_with_stored_key() {
+    let drain_notification = |rx: &mut CoreEventReceiver| {
+        let mut found = None;
+        while let Ok(event) = rx.try_recv() {
+            if let CoreEvent::Notification {
+                level,
+                title,
+                message,
+            } = event
+            {
+                found = Some((level, title, message));
+            }
+        }
+        found.expect("save notification")
+    };
+
+    let (state, mut event_rx) = test_engine_state();
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    cfg.base_url = "https://api.openai.com/v1".to_owned();
+    state
+        .store
+        .upsert_provider_config(&cfg)
+        .expect("seed provider");
+    state
+        .secrets
+        .set(
+            &cfg.keychain_account,
+            &shale_core::SecretKey::new("sk-saved-secret"),
+        )
+        .expect("store key");
+
+    // Same origin (path/case/default port change only): no warning.
+    cfg.base_url = "https://API.OPENAI.COM:443/v2".to_owned();
+    handle_save_provider_config(&state, cfg.clone(), false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Success, "{message}");
+    assert_eq!(title, "Provider Saved");
+
+    // Origin changed while a new key is being saved simultaneously: no stale-key warning.
+    cfg.base_url = "https://gateway-a.example/v1".to_owned();
+    handle_save_provider_config(&state, cfg.clone(), true).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Success, "{message}");
+    assert_eq!(title, "Provider Saved");
+
+    // Origin changed with stored key kept attached: emits warning naming the new origin.
+    cfg.base_url = "https://gateway-b.example:8443/v1".to_owned();
+    handle_save_provider_config(&state, cfg.clone(), false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Warning, "{message}");
+    assert_eq!(title, "Provider Saved");
+    assert!(
+        message.contains("https://gateway-b.example:8443"),
+        "{message}"
+    );
+    assert!(!message.contains("sk-saved-secret"), "{message}");
+
+    // Origin changed with no stored key: no warning.
+    state
+        .secrets
+        .delete(&cfg.keychain_account)
+        .expect("delete key");
+    cfg.base_url = "https://gateway-c.example/v1".to_owned();
+    handle_save_provider_config(&state, cfg, false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Success, "{message}");
+    assert_eq!(title, "Provider Saved");
 }
 
 #[test]
