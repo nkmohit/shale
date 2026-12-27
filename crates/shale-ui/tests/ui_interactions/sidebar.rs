@@ -3454,6 +3454,30 @@ fn sidebar_double_escape_preserves_selection_from_bulk_move_picker_and_dismiss_o
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+
+        // When the sidebar is collapsed, Escape must fall back to the root focus handle rather
+        // than targeting the unmounted sidebar list focus handle.
+        view.update(cx, |v, cx| {
+            v.state_mut().select_all_visible_conversations();
+            v.state_mut().bulk_move_picker_open = true;
+            v.state_mut().sidebar_collapsed = true;
+            cx.notify();
+        });
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().bulk_move_picker_open);
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 2);
+        assert!(
+            view.read(cx).focus_handle(cx).is_focused(window),
+            "Escape with collapsed sidebar must focus root focus_handle instead of unmounted sidebar list"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+        assert!(view.read(cx).focus_handle(cx).is_focused(window));
     })
     .unwrap();
 }

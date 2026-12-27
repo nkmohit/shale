@@ -250,13 +250,23 @@ impl ShaleRootView {
         true
     }
 
+    /// Moves focus to the sidebar list when the sidebar is expanded, or falls back to the root
+    /// focus handle when the sidebar is collapsed so focus never targets an unmounted handle.
+    fn focus_sidebar_list_or_root(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.sidebar_collapsed {
+            self.focus_handle.focus(window, cx);
+        } else {
+            self.sidebar_list_focus.focus(window, cx);
+        }
+    }
+
     /// Closes the action tray under a sidebar row and gives the focus back to the list. The
     /// focused tray button is no longer drawn, and without a drawn focus target no key would
     /// reach this view.
     pub(crate) fn close_sidebar_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.active_thread_menu_id = None;
         self.state.tagging_conversation_id = None;
-        self.sidebar_list_focus.focus(window, cx);
+        self.focus_sidebar_list_or_root(window, cx);
     }
 
     /// Opens the focused conversation or toggles the focused folder. Returns `false` if the
@@ -678,14 +688,14 @@ impl ShaleRootView {
                 if was_creating_folder {
                     self.state.bump_sidebar_generation();
                 }
-                self.sidebar_list_focus.focus(window, cx);
+                self.focus_sidebar_list_or_root(window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
             }
             if self.state.bulk_move_picker_open {
                 self.state.bulk_move_picker_open = false;
-                self.sidebar_list_focus.focus(window, cx);
+                self.focus_sidebar_list_or_root(window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -697,7 +707,7 @@ impl ShaleRootView {
                 && self.state.preview_attachment_id.is_none()
             {
                 self.state.clear_conversation_selection();
-                self.sidebar_list_focus.focus(window, cx);
+                self.focus_sidebar_list_or_root(window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
