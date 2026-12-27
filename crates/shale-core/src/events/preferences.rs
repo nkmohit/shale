@@ -288,6 +288,10 @@ pub struct AppPreferences {
     pub notification_duration: NotificationDuration,
     /// Whether Shale may post system notifications while it is not in front.
     pub system_notifications: bool,
+    /// Whether Shale checks signed GitHub releases once in the background on startup.
+    /// Defaults to `false` so local/offline privacy is preserved unless the user opts in.
+    #[serde(default)]
+    pub check_updates_on_startup: bool,
     pub knowledge_rag_enabled: bool,
     /// Canonical portable accelerator string for the global Quick Ask shortcut
     /// (e.g. `"CmdOrCtrl+Shift+Space"` or `"Alt+Space"`).
@@ -384,6 +388,7 @@ impl Default for AppPreferences {
             auto_title_mode: AutoTitleMode::ActiveModel,
             notification_duration: NotificationDuration::Standard,
             system_notifications: false,
+            check_updates_on_startup: false,
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keybindings: Vec::new(),
@@ -532,6 +537,7 @@ impl AppPreferences {
     /// Fields whose fallback must not grant more than the user agreed to.
     const GUARDED_FIELDS: &'static [&'static str] = &[
         "always_allow_tools",
+        "check_updates_on_startup",
         "confirm_over_budget_send",
         "knowledge_rag_enabled",
     ];
@@ -543,6 +549,7 @@ impl AppPreferences {
         match field {
             // Drop the whole list rather than guess which grants were meant.
             "always_allow_tools" => self.always_allow_tools.clear(),
+            "check_updates_on_startup" => self.check_updates_on_startup = false,
             "confirm_over_budget_send" => self.confirm_over_budget_send = true,
             "knowledge_rag_enabled" => self.knowledge_rag_enabled = false,
             // The default kind is a hosted service. Shale asks instead of sending anything there.

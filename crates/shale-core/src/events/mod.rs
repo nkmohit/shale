@@ -174,6 +174,37 @@ pub enum UpdateCheckStatus {
     },
 }
 
+/// Progress and outcome of downloading and SHA-256 verifying a release installer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpdateDownloadStatus {
+    /// Installer bytes are streaming to a private temporary `.part` file.
+    Downloading {
+        version: String,
+        asset_name: String,
+        downloaded_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+    },
+    /// Download finished streaming and the SHA-256 digest is being verified.
+    Verifying { version: String, asset_name: String },
+    /// SHA-256 matched the signed manifest and the installer was saved atomically.
+    Verified {
+        version: String,
+        asset_name: String,
+        file_path: String,
+        sha256: String,
+    },
+    /// Download was cancelled by the user and any partial file was removed.
+    Cancelled { version: String, asset_name: String },
+    /// Download or SHA-256 verification failed and any partial file was removed.
+    Failed {
+        version: String,
+        asset_name: String,
+        message: String,
+    },
+}
+
 /// Summary of a local loopback inference runtime discovered on the host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveredRuntimeSummary {

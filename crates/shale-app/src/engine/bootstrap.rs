@@ -372,7 +372,12 @@ pub(super) fn spawn_bootstrap(
             }
             // After a failed load the windows keep the defaults they start with. Sending them
             // defaults as loaded preferences would let them save those over the stored ones.
-            load_preferences(&pref_state).await;
+            if load_preferences(&pref_state).await
+                && !pref_state.config.quick_ask_mode
+                && pref_state.current_preferences().check_updates_on_startup
+            {
+                super::settings::spawn_startup_update_check(&pref_state);
+            }
         });
     }
 
@@ -536,7 +541,7 @@ pub(super) fn spawn_bootstrap(
     // Probes run immediately in parallel, while catalog updates and event emission wait until
     // both `ConversationsLoaded` and built-in `ModelsUpdated` have been emitted so discovery
     // never precedes `ConversationsLoaded` or gets clobbered by the built-in model snapshot.
-    // Note: UpdateChecker is strictly manual/opt-in and is NEVER invoked during bootstrap.
+    // Note: UpdateChecker is strictly opt-in (manual or `check_updates_on_startup`, default off).
     if state.config.auto_detect_local {
         let detect_state = Arc::clone(state);
         let mut models_ready_rx = initial_models_ready_rx;

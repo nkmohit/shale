@@ -287,7 +287,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_sha256_hex(expected_hex: &str) -> Result<([u8; 32], String), UpdateError> {
+pub(super) fn decode_sha256_hex(expected_hex: &str) -> Result<([u8; 32], String), UpdateError> {
     let trimmed = expected_hex.trim();
     if trimmed.len() != 64 || !trimmed.is_ascii() {
         return Err(UpdateError::InvalidChecksumFormat(format!(
@@ -362,7 +362,7 @@ pub fn parse_sha256_sums(contents: &str) -> HashMap<String, String> {
     map
 }
 
-fn is_safe_artifact_filename(name: &str) -> bool {
+pub(super) fn is_safe_artifact_filename(name: &str) -> bool {
     !name.is_empty()
         && !name.contains("..")
         && !name.contains('/')

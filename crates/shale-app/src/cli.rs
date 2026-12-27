@@ -26,7 +26,7 @@ use crate::recovery::{
 use crate::single_instance::InstanceLock;
 
 /// Application version string reported by `--version`.
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = shale_core::APP_VERSION;
 
 /// Parsed runtime options when launching Shale.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

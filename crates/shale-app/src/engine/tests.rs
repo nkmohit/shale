@@ -395,6 +395,7 @@ fn test_engine_state_with_store_config_and_notices(
         workspace_tasks_started: AtomicBool::new(true),
         sync: super::sync::SyncRuntime::default(),
         pending_mcp_installs: Mutex::default(),
+        verified_update_path: Mutex::new(None),
     });
     (state, event_rx, notice_rx)
 }

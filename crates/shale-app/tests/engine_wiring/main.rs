@@ -49,6 +49,7 @@ mod preferences_and_import_export;
 mod providers_and_rag;
 mod sidebar_organization;
 mod sync;
+mod updater;
 
 async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
 where

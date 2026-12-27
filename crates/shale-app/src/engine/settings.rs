@@ -1,21 +1,27 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use shale_core::{
     AppPreferences, AssistantPreset, CoreEvent, ImportedZedTheme, ModelPricing, NotificationLevel,
     PresetId, PromptImportMode, PromptLibrary, PromptTemplate, ProviderPrice, SpendGuardrail,
-    SpendScope, StoredData, UpdateCheckStatus, import_zed_themes,
+    SpendScope, StoredData, UpdateCheckStatus, UpdateDownloadStatus, import_zed_themes,
 };
-use shale_providers::{LinuxPackageFormat, UpdateChecker, UpdateError, UpdateStatus};
+use shale_providers::{
+    LinuxPackageFormat, UpdateChecker, UpdateDownloadOptions, UpdateDownloadPhase, UpdateError,
+    UpdateStatus, download_verified_asset_with_options, update_endpoint_is_loopback,
+};
 
 use crate::cli::{APP_VERSION, acknowledge_startup_notice};
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
+use super::import_export::default_export_dir;
 use super::preferences::{
     edit_stored_preferences, ensure_preferences_loaded, read_preferences,
     reject_change_based_on_defaults,
 };
+use super::scheduler::{BackgroundTaskCancel, BackgroundTaskKey};
 use super::tool_scope::remember_server_limit;
 use super::*;
 
@@ -95,7 +101,63 @@ async fn installed_linux_package_format() -> Option<LinuxPackageFormat> {
     }
 }
 
+/// Minimum interval between progress events emitted during update downloads.
+const UPDATE_PROGRESS_EVENT_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateCheckTrigger {
+    Manual,
+    Startup,
+}
+
+async fn active_preset_stays_local(state: &Arc<EngineState>) -> bool {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let Ok(Some(active_id)) = store.get_setting(ACTIVE_PRESET_SETTING_KEY) else {
+            return false;
+        };
+        let Ok(preset_id) = active_id.parse::<PresetId>() else {
+            return false;
+        };
+        store.list_presets().is_ok_and(|presets| {
+            presets
+                .iter()
+                .any(|preset| preset.id == preset_id && keeps_voice_local(preset))
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Runs one opt-in background update check at startup, skipping cleanly if a
+/// local-only preset is active or the engine is shutting down.
+pub(super) fn spawn_startup_update_check(state: &Arc<EngineState>) {
+    let s = Arc::clone(state);
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = s.shutdown.cancelled() => {}
+            () = async {
+                if active_preset_stays_local(&s).await {
+                    tracing::debug!(
+                        "skipping opt-in startup update check because active preset stays local"
+                    );
+                    return;
+                }
+                handle_check_for_updates_with_trigger(&s, UpdateCheckTrigger::Startup).await;
+            } => {}
+        }
+    });
+}
+
 pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
+    handle_check_for_updates_with_trigger(state, UpdateCheckTrigger::Manual).await;
+}
+
+async fn handle_check_for_updates_with_trigger(
+    state: &Arc<EngineState>,
+    trigger: UpdateCheckTrigger,
+) {
     let endpoint = state.config.update_endpoint_override.clone();
     let public_key = state.config.update_public_key_override.clone();
     // Reads the OS proxy settings and certificate store, which block.
@@ -115,12 +177,19 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
         Ok(c) => c.with_package_format(installed_linux_package_format().await),
         Err(err) => {
             let message = err.to_string();
-            state.emit(CoreEvent::UpdateCheckCompleted {
-                status: UpdateCheckStatus::Error {
-                    message: message.clone(),
-                },
-            });
-            state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+            match trigger {
+                UpdateCheckTrigger::Manual => {
+                    state.emit(CoreEvent::UpdateCheckCompleted {
+                        status: UpdateCheckStatus::Error {
+                            message: message.clone(),
+                        },
+                    });
+                    state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+                }
+                UpdateCheckTrigger::Startup => {
+                    tracing::debug!(error = %message, "opt-in startup update check could not initialize");
+                }
+            }
             return;
         }
     };
@@ -132,11 +201,13 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
                     current_version: APP_VERSION.to_owned(),
                 },
             });
-            state.notify(
-                NotificationLevel::Success,
-                "Up to Date",
-                format!("Shale v{APP_VERSION} is the latest release."),
-            );
+            if trigger == UpdateCheckTrigger::Manual {
+                state.notify(
+                    NotificationLevel::Success,
+                    "Up to Date",
+                    format!("Shale v{APP_VERSION} is the latest release."),
+                );
+            }
         }
         Ok(UpdateStatus::UpdateAvailable(info)) => {
             let latest_version = info.version.to_string();
@@ -160,12 +231,225 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
         }
         Err(err) => {
             let message = err.to_string();
-            state.emit(CoreEvent::UpdateCheckCompleted {
-                status: UpdateCheckStatus::Error {
+            match trigger {
+                UpdateCheckTrigger::Manual => {
+                    state.emit(CoreEvent::UpdateCheckCompleted {
+                        status: UpdateCheckStatus::Error {
+                            message: message.clone(),
+                        },
+                    });
+                    state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+                }
+                UpdateCheckTrigger::Startup => {
+                    tracing::debug!(error = %message, "opt-in startup update check failed");
+                }
+            }
+        }
+    }
+}
+
+/// Starts a single-flight, cancellable, SHA-256 verified release asset download.
+pub(super) fn dispatch_download_verified_update(
+    state: &Arc<EngineState>,
+    version: String,
+    asset_name: String,
+    asset_url: String,
+    expected_sha256: String,
+) {
+    let s = Arc::clone(state);
+    if !state.try_spawn_background_task(
+        BackgroundTaskKey::DownloadVerifiedUpdate,
+        move |cancel| async move {
+            handle_download_verified_update(
+                &s,
+                version,
+                asset_name,
+                asset_url,
+                expected_sha256,
+                cancel,
+            )
+            .await;
+        },
+    ) && !state.shutdown.is_cancelled()
+    {
+        state.notify(
+            NotificationLevel::Info,
+            "Update Download In Progress",
+            "An update download is already running. Wait for it to finish or cancel it first.",
+        );
+    }
+}
+
+/// Cancels an active update download, if any, so its partial file is removed.
+pub(super) fn cancel_update_download(state: &Arc<EngineState>) {
+    state.cancel_background_task(BackgroundTaskKey::DownloadVerifiedUpdate);
+}
+
+async fn handle_download_verified_update(
+    state: &Arc<EngineState>,
+    version: String,
+    asset_name: String,
+    asset_url: String,
+    expected_sha256: String,
+    cancel: BackgroundTaskCancel,
+) {
+    let destination_dir = default_export_dir(state.config.export_dir_override.as_deref());
+    let allow_loopback = state
+        .config
+        .update_endpoint_override
+        .as_deref()
+        .is_some_and(update_endpoint_is_loopback);
+    let options = UpdateDownloadOptions {
+        allow_loopback,
+        ..UpdateDownloadOptions::default()
+    };
+
+    state.emit(CoreEvent::UpdateDownloadUpdated {
+        status: UpdateDownloadStatus::Downloading {
+            version: version.clone(),
+            asset_name: asset_name.clone(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+        },
+    });
+
+    let mut last_progress_emit = Instant::now();
+    let result = download_verified_asset_with_options(
+        &asset_url,
+        &asset_name,
+        &expected_sha256,
+        &destination_dir,
+        &options,
+        cancel.token().clone(),
+        |phase| match phase {
+            UpdateDownloadPhase::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                if last_progress_emit.elapsed() >= UPDATE_PROGRESS_EVENT_INTERVAL {
+                    last_progress_emit = Instant::now();
+                    state.emit(CoreEvent::UpdateDownloadUpdated {
+                        status: UpdateDownloadStatus::Downloading {
+                            version: version.clone(),
+                            asset_name: asset_name.clone(),
+                            downloaded_bytes,
+                            total_bytes,
+                        },
+                    });
+                }
+            }
+            UpdateDownloadPhase::Verifying => {
+                state.emit(CoreEvent::UpdateDownloadUpdated {
+                    status: UpdateDownloadStatus::Verifying {
+                        version: version.clone(),
+                        asset_name: asset_name.clone(),
+                    },
+                });
+            }
+        },
+    )
+    .await;
+
+    match result {
+        Ok(verified) => {
+            if let Ok(mut guard) = state.verified_update_path.lock() {
+                *guard = Some(verified.path.clone());
+            }
+            let file_path = verified.path.display().to_string();
+            state.emit(CoreEvent::UpdateDownloadUpdated {
+                status: UpdateDownloadStatus::Verified {
+                    version,
+                    asset_name: asset_name.clone(),
+                    file_path: file_path.clone(),
+                    sha256: verified.sha256,
+                },
+            });
+            state.notify(
+                NotificationLevel::Success,
+                "Update Verified",
+                format!("SHA-256 verified for {asset_name}. Saved to {file_path}."),
+            );
+        }
+        Err(UpdateError::Cancelled) => {
+            state.emit(CoreEvent::UpdateDownloadUpdated {
+                status: UpdateDownloadStatus::Cancelled {
+                    version,
+                    asset_name,
+                },
+            });
+        }
+        Err(err) => {
+            let is_mismatch = matches!(err, UpdateError::ChecksumMismatch { .. });
+            let message = if is_mismatch {
+                format!("{err}. The unverified partial file was deleted.")
+            } else {
+                err.to_string()
+            };
+            state.emit(CoreEvent::UpdateDownloadUpdated {
+                status: UpdateDownloadStatus::Failed {
+                    version,
+                    asset_name,
                     message: message.clone(),
                 },
             });
-            state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+            let title = if is_mismatch {
+                "Update Verification Failed"
+            } else {
+                "Update Download Failed"
+            };
+            state.notify(NotificationLevel::Error, title, message);
+        }
+    }
+}
+
+/// Reveals the verified update installer downloaded during this session in the
+/// system file manager. Refuses any path that was not verified by this engine.
+pub(super) async fn handle_reveal_verified_update(state: &Arc<EngineState>, file_path: String) {
+    let expected = state
+        .verified_update_path
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some(verified_path) = expected.filter(|saved| saved == Path::new(&file_path)) else {
+        state.notify(
+            NotificationLevel::Warning,
+            "Could Not Reveal Update",
+            "Only the installer verified during this session can be revealed.",
+        );
+        return;
+    };
+
+    let opener = state.config.knowledge_source_opener.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let meta = std::fs::symlink_metadata(&verified_path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "verified installer path is no longer a regular file",
+            ));
+        }
+        opener.launch(KnowledgeSourceAction::Reveal {
+            path: &verified_path,
+        })
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Could Not Reveal Update",
+                err.to_string(),
+            );
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "reveal verified update task panicked");
+            state.notify(
+                NotificationLevel::Error,
+                "Could Not Reveal Update",
+                "An internal error occurred while revealing the verified installer.",
+            );
         }
     }
 }

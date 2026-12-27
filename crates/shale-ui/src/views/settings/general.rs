@@ -7,22 +7,26 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, div, prelude::*, px,
+    ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, div, prelude::*, px,
 };
 use shale_core::{
     AppCommand, AutoContextMode, AutoTitleMode, MAX_AUTO_COMPACT_THRESHOLD_PCT,
     MAX_MAX_TOOL_ROUNDS, MIN_AUTO_COMPACT_THRESHOLD_PCT, MIN_MAX_TOOL_ROUNDS, NotificationDuration,
-    UpdateCheckStatus,
+    UiLocale, UpdateCheckStatus, UpdateDownloadStatus,
 };
 
 use crate::i18n::Translate as _;
 use crate::state::SendMode;
 use crate::theme::{ShaleFocusRingExt as _, ShalePalette, tabular_mono_features};
-use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
+use crate::views::model_markdown::{describe_destination, open_verified_release_url};
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView};
 
 use super::settings_page_heading;
+
+/// Display version shown in the Settings -> General Updates card.
+const APP_VERSION_DISPLAY: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// GPUI cannot tell whether the system blocks notifications, so the setting says where to look.
 const SYSTEM_NOTIFICATIONS_HELP: &str = if cfg!(target_os = "macos") {
@@ -1000,151 +1004,494 @@ impl ShaleRootView {
                             ),
                     ),
             )
-            .child({
-                let update_result = self.state.update_check_result.clone();
-                let status_color = match &update_result {
-                    Some(UpdateCheckStatus::UpToDate { .. }) => p.success,
-                    Some(UpdateCheckStatus::UpdateAvailable { .. }) => p.primary,
-                    Some(UpdateCheckStatus::Error { .. }) => p.danger,
-                    None => p.muted_foreground,
-                };
-                let release_meta = match &update_result {
-                    Some(UpdateCheckStatus::UpdateAvailable {
-                        tag,
-                        release_url,
-                        release_notes,
-                        ..
-                    }) => Some((tag.clone(), release_url.clone(), release_notes.clone())),
-                    _ => None,
-                };
+            .child(self.render_updates_card(p, l, mono, update_status, cx))
+            // Last, because it is by far the tallest card of the page.
+            .child(self.render_voice_settings(cx))
+    }
 
-                v_flex()
-                    .id("settings-update-card")
-                    .role(AccessRole::Group)
-                    .test_support()
-                    .aria_label(l.t("general-updates-label"))
-                    .p(px(14.))
-                    .gap(px(10.))
-                    .rounded(px(8.))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border)
+    #[inline(never)]
+    fn render_updates_card(
+        &self,
+        p: ShalePalette,
+        l: UiLocale,
+        mono: SharedString,
+        update_status: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let update_result = self.state.update_check_result.clone();
+        let status_color = match &update_result {
+            Some(UpdateCheckStatus::UpToDate { .. }) => p.success,
+            Some(UpdateCheckStatus::UpdateAvailable { .. }) => p.primary,
+            Some(UpdateCheckStatus::Error { .. }) => p.danger,
+            None => p.muted_foreground,
+        };
+        let available_release = match &update_result {
+            Some(UpdateCheckStatus::UpdateAvailable {
+                latest_version,
+                tag,
+                release_url,
+                release_notes,
+                asset_name,
+                asset_url,
+                expected_sha256,
+                ..
+            }) => Some(UpdateAvailableDisplay {
+                latest_version: latest_version.clone(),
+                tag: tag.clone(),
+                release_url: release_url.clone(),
+                release_notes: release_notes.clone(),
+                asset_name: asset_name.clone(),
+                asset_url: asset_url.clone(),
+                expected_sha256: expected_sha256.clone(),
+            }),
+            _ => None,
+        };
+
+        v_flex()
+            .id("settings-update-card")
+            .role(AccessRole::Group)
+            .test_support()
+            .aria_label(l.t("general-updates-label"))
+            .p(px(14.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
                     .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
+                        v_flex()
+                            .gap(px(3.))
+                            .min_w_0()
+                            .flex_1()
                             .child(
-                                v_flex()
-                                    .gap(px(3.))
-                                    .min_w_0()
-                                    .flex_1()
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
                                     .child(
-                                        h_flex()
-                                            .gap(px(8.))
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.foreground)
-                                                    .child(l.t("general-updates")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .font_family(mono.clone())
-                                                    .font_features(tabular_mono_features())
-                                                    .text_color(p.tertiary)
-                                                    .child("v0.1.0"),
-                                            ),
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .child(l.t("general-updates")),
                                     )
                                     .child(
                                         div()
-                                            .id("settings-update-status-text")
+                                            .id("settings-update-version")
                                             .test_support()
-                                            .a11y_static_text(
-                                                update_status.clone().unwrap_or_else(|| {
-                                                    l.t("general-updates-local")
-                                                }),
-                                            )
-                                            .text_size(px(12.))
-                                            .text_color(status_color)
-                                            .child(update_status.unwrap_or_else(|| {
-                                                l.t("general-updates-local-desc")
-                                            })),
+                                            .a11y_static_text(APP_VERSION_DISPLAY)
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_family(mono.clone())
+                                            .font_features(tabular_mono_features())
+                                            .text_color(p.tertiary)
+                                            .child(APP_VERSION_DISPLAY),
                                     ),
                             )
                             .child(
-                                Button::new("settings-check-updates-btn")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .label(l.t("general-updates-check"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.update_check_result = None;
-                                        this.state.update_check_status = Some(
-                                            "Checking GitHub releases (SHA-256 verified)…".into(),
-                                        );
-                                        this.emit_command(AppCommand::CheckForUpdates);
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .id("settings-update-status-text")
+                                    .test_support()
+                                    .a11y_static_text(
+                                        update_status
+                                            .clone()
+                                            .unwrap_or_else(|| l.t("general-updates-local")),
+                                    )
+                                    .text_size(px(12.))
+                                    .text_color(status_color)
+                                    .child(
+                                        update_status
+                                            .unwrap_or_else(|| l.t("general-updates-local-desc")),
+                                    ),
                             ),
                     )
-                    .when_some(release_meta, |this, (tag, release_url, notes)| {
-                        this.child(
-                            v_flex()
-                                .id("settings-update-available-banner")
-                                .role(AccessRole::Group)
-                                .test_support()
-                                .aria_label(l.t_with(
-                                    "general-updates-available",
-                                    &[("tag", tag.as_str().into())],
-                                ))
-                                .p(px(10.))
-                                .gap(px(4.))
-                                .rounded(px(6.))
-                                .bg(p.primary.opacity(0.10))
-                                .border_1()
-                                .border_color(p.primary.opacity(0.35))
-                                .child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .font_family(mono.clone())
-                                                .text_color(p.primary_on_tint)
-                                                .child(l.t_with(
-                                                    "general-updates-release",
-                                                    &[("tag", tag.as_str().into())],
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .font_family(mono)
-                                                .text_color(p.muted_foreground)
-                                                .truncate()
-                                                .child(release_url),
-                                        ),
-                                )
-                                .when(!notes.trim().is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(p.muted_foreground)
-                                            .child(notes),
-                                    )
+                    .child(
+                        Button::new("settings-check-updates-btn")
+                            .outline()
+                            .small()
+                            .min_h(MIN_POINTER_TARGET)
+                            .icon(IconName::RefreshCw)
+                            .label(l.t("general-updates-check"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update_check_result = None;
+                                this.state.update_download_status = None;
+                                this.state.update_check_status =
+                                    Some("Checking GitHub releases (SHA-256 verified)…".into());
+                                this.emit_command(AppCommand::CheckForUpdates);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .pt(px(10.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.foreground)
+                                    .child(l.t("general-updates-startup")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.muted_foreground)
+                                    .child(l.t("general-updates-startup-desc")),
+                            ),
+                    )
+                    .child(
+                        Switch::new("general-check-updates-on-startup")
+                            .small()
+                            .accessibility_label(l.t("general-updates-startup"))
+                            .checked(self.state.check_updates_on_startup)
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.state.check_updates_on_startup = *checked;
+                                this.persist_preferences();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(available_release, |this, release| {
+                this.child(self.render_update_available_banner(p, l, mono, release, cx))
+            })
+    }
+
+    #[inline(never)]
+    fn render_update_available_banner(
+        &self,
+        p: ShalePalette,
+        l: UiLocale,
+        mono: SharedString,
+        release: UpdateAvailableDisplay,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let download_status = self.state.update_download_status.clone();
+        let in_progress = matches!(
+            download_status,
+            Some(UpdateDownloadStatus::Downloading { .. } | UpdateDownloadStatus::Verifying { .. })
+        );
+        let verified_path = match &download_status {
+            Some(UpdateDownloadStatus::Verified { file_path, .. }) => Some(file_path.clone()),
+            _ => None,
+        };
+        let has_verified_path = verified_path.is_some();
+        let downloadable = match (
+            &release.asset_name,
+            &release.asset_url,
+            &release.expected_sha256,
+        ) {
+            (Some(name), Some(url), Some(sha)) => Some((
+                release.latest_version.clone(),
+                name.clone(),
+                url.clone(),
+                sha.clone(),
+            )),
+            _ => None,
+        };
+        let download_status_line = download_status
+            .as_ref()
+            .map(|status| format_download_status(status, l, p));
+
+        let open_url = release.release_url;
+        let has_release_url = !open_url.trim().is_empty();
+        let release_tooltip = describe_destination(&open_url);
+
+        v_flex()
+            .id("settings-update-available-banner")
+            .role(AccessRole::Group)
+            .test_support()
+            .aria_label(l.t_with(
+                "general-updates-available",
+                &[("tag", release.tag.as_str().into())],
+            ))
+            .p(px(10.))
+            .gap(px(8.))
+            .rounded(px(6.))
+            .bg(p.primary.opacity(0.10))
+            .border_1()
+            .border_color(p.primary.opacity(0.35))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(mono.clone())
+                            .text_color(p.primary_on_tint)
+                            .child(l.t_with(
+                                "general-updates-release",
+                                &[("tag", release.tag.as_str().into())],
+                            )),
+                    )
+                    .when(has_release_url, |el| {
+                        el.child(
+                            Button::new("settings-update-open-release-btn")
+                                .outline()
+                                .small()
+                                .min_h(MIN_POINTER_TARGET)
+                                .icon(IconName::ExternalLink)
+                                .label(l.t("general-updates-open-release"))
+                                .tooltip(release_tooltip)
+                                .on_click(move |event, window, cx| {
+                                    open_verified_release_url(&open_url, event, window, cx);
                                 }),
                         )
-                    })
+                    }),
+            )
+            .when_some(release.asset_name, |el, name| {
+                let installer_text = l.t_with(
+                    "general-updates-installer",
+                    &[("name", name.as_str().into())],
+                );
+                el.child(
+                    div()
+                        .id("settings-update-asset-name")
+                        .test_support()
+                        .a11y_static_text(installer_text.clone())
+                        .text_size(px(11.5))
+                        .font_family(mono.clone())
+                        .text_color(p.foreground)
+                        .child(installer_text),
+                )
             })
-            // Last, because it is by far the tallest card of the page.
-            .child(self.render_voice_settings(cx))
+            .when_some(release.expected_sha256, |el, digest| {
+                let short_sha = truncate_sha256_preview(&digest);
+                let full_sha_text = format!("SHA-256: {digest}");
+                let short_sha_text = format!("SHA-256: {short_sha}");
+                el.child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .id("settings-update-sha256-text")
+                                .test_support()
+                                .a11y_static_text(full_sha_text)
+                                .text_size(px(11.))
+                                .font_family(mono)
+                                .font_features(tabular_mono_features())
+                                .text_color(p.muted_foreground)
+                                .child(short_sha_text),
+                        )
+                        .child(
+                            Button::new("settings-update-copy-sha256-btn")
+                                .outline()
+                                .small()
+                                .min_h(MIN_POINTER_TARGET)
+                                .icon(IconName::Copy)
+                                .label(l.t("general-updates-copy-sha256"))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        digest.clone(),
+                                    ));
+                                }),
+                        ),
+                )
+            })
+            .when(
+                in_progress || has_verified_path || downloadable.is_some(),
+                |el| {
+                    el.child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_wrap()
+                            .when(in_progress, |row| {
+                                row.child(
+                                    Button::new("settings-update-cancel-download-btn")
+                                        .outline()
+                                        .small()
+                                        .min_h(MIN_POINTER_TARGET)
+                                        .icon(IconName::Close)
+                                        .label(l.t("general-updates-cancel-download"))
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.emit_command(AppCommand::CancelUpdateDownload);
+                                        })),
+                                )
+                            })
+                            .when(!in_progress, |row| {
+                                row.when_some(verified_path, |row, file_path| {
+                                    row.child(
+                                        Button::new("settings-update-reveal-btn")
+                                            .outline()
+                                            .small()
+                                            .min_h(MIN_POINTER_TARGET)
+                                            .icon(IconName::FolderOpen)
+                                            .label(l.t("general-updates-reveal-file"))
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.emit_command(
+                                                    AppCommand::RevealVerifiedUpdate {
+                                                        file_path: file_path.clone(),
+                                                    },
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when(!has_verified_path, |row| {
+                                    row.when_some(
+                                        downloadable,
+                                        |row, (version, asset_name, asset_url, expected_sha256)| {
+                                            row.child(
+                                                Button::new("settings-update-download-btn")
+                                                    .primary()
+                                                    .small()
+                                                    .min_h(MIN_POINTER_TARGET)
+                                                    .icon(IconName::Inbox)
+                                                    .label(l.t("general-updates-download-verify"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.state.update_download_status = Some(
+                                                            UpdateDownloadStatus::Downloading {
+                                                                version: version.clone(),
+                                                                asset_name: asset_name.clone(),
+                                                                downloaded_bytes: 0,
+                                                                total_bytes: None,
+                                                            },
+                                                        );
+                                                        this.emit_command(
+                                                            AppCommand::DownloadVerifiedUpdate {
+                                                                version: version.clone(),
+                                                                asset_name: asset_name.clone(),
+                                                                asset_url: asset_url.clone(),
+                                                                expected_sha256: expected_sha256
+                                                                    .clone(),
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        },
+                                    )
+                                })
+                            }),
+                    )
+                },
+            )
+            .when_some(download_status_line, |el, (status_text, status_color)| {
+                el.child(
+                    div()
+                        .id("settings-update-download-status")
+                        .test_support()
+                        .a11y_static_text(status_text.clone())
+                        .text_size(px(11.5))
+                        .text_color(status_color)
+                        .child(status_text),
+                )
+            })
+            .when(!release.release_notes.trim().is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.muted_foreground)
+                        .child(release.release_notes),
+                )
+            })
+    }
+}
+
+struct UpdateAvailableDisplay {
+    latest_version: String,
+    tag: String,
+    release_url: String,
+    release_notes: String,
+    asset_name: Option<String>,
+    asset_url: Option<String>,
+    expected_sha256: Option<String>,
+}
+
+fn truncate_sha256_preview(digest: &str) -> String {
+    let trimmed = digest.trim();
+    let total = trimmed.chars().count();
+    if total <= 24 {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(16).collect();
+    let suffix: String = trimmed.chars().skip(total - 8).collect();
+    format!("{prefix}…{suffix}")
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    }
+}
+
+fn format_download_status(
+    status: &UpdateDownloadStatus,
+    l: UiLocale,
+    p: ShalePalette,
+) -> (SharedString, gpui_kit::Hsla) {
+    match status {
+        UpdateDownloadStatus::Downloading {
+            downloaded_bytes,
+            total_bytes,
+            ..
+        } => {
+            let text = if *downloaded_bytes == 0 {
+                l.t("general-updates-downloading")
+            } else if let Some(total) = total_bytes {
+                let received = format_byte_size(*downloaded_bytes);
+                let total_str = format_byte_size(*total);
+                l.t_with(
+                    "general-updates-downloading-progress",
+                    &[
+                        ("received", received.as_str().into()),
+                        ("total", total_str.as_str().into()),
+                    ],
+                )
+            } else {
+                let received = format_byte_size(*downloaded_bytes);
+                l.t_with(
+                    "general-updates-downloading-bytes",
+                    &[("received", received.as_str().into())],
+                )
+            };
+            (text, p.muted_foreground)
+        }
+        UpdateDownloadStatus::Verifying { .. } => (l.t("general-updates-verifying"), p.primary),
+        UpdateDownloadStatus::Verified { file_path, .. } => (
+            l.t_with(
+                "general-updates-verified",
+                &[("path", file_path.as_str().into())],
+            ),
+            p.success,
+        ),
+        UpdateDownloadStatus::Cancelled { .. } => (
+            l.t("general-updates-download-cancelled"),
+            p.muted_foreground,
+        ),
+        UpdateDownloadStatus::Failed { message, .. } => (
+            l.t_with(
+                "general-updates-download-failed",
+                &[("message", message.as_str().into())],
+            ),
+            p.danger,
+        ),
     }
 }
 

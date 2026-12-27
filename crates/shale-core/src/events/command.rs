@@ -734,6 +734,20 @@ pub enum AppCommand {
     ListIndexedFiles { query: String, limit: usize },
     /// Runs an explicit, manual opt-in check for newer Shale releases.
     CheckForUpdates,
+    /// Downloads a platform installer from a verified release, verifies its SHA-256
+    /// digest against `expected_sha256`, deletes any partial file on mismatch or
+    /// cancellation, and saves it atomically without overwriting existing files.
+    DownloadVerifiedUpdate {
+        version: String,
+        asset_name: String,
+        asset_url: String,
+        expected_sha256: String,
+    },
+    /// Cancels an in-flight update download and deletes any partial `.part` file.
+    CancelUpdateDownload,
+    /// Reveals the last SHA-256 verified update installer downloaded during this
+    /// session in the system file manager.
+    RevealVerifiedUpdate { file_path: String },
     /// Persists user workspace preferences under `ui.preferences.v1`.
     ///
     /// `preferences.voice` is ignored: a window can hold an outdated copy, and

@@ -179,6 +179,21 @@ general-updates-found = Update available: Shale v{ $version } ({ $tag }).
 general-updates-failed = Update check failed: { $message }
 general-updates-available = Update available { $tag }
 general-updates-release = Release { $tag }
+general-updates-startup = Check for updates on startup
+general-updates-startup-desc = Off by default. Checks signed GitHub releases once on startup unless a local-only preset is active.
+general-updates-open-release = Open release page
+general-updates-installer = Installer: { $name }
+general-updates-copy-sha256 = Copy SHA-256
+general-updates-download-verify = Download & verify
+general-updates-cancel-download = Cancel
+general-updates-downloading = Downloading…
+general-updates-downloading-bytes = Downloading… { $received }
+general-updates-downloading-progress = Downloading… { $received } / { $total }
+general-updates-verifying = Verifying SHA-256…
+general-updates-verified = SHA-256 verified and saved to { $path }
+general-updates-reveal-file = Reveal file
+general-updates-download-cancelled = Download cancelled.
+general-updates-download-failed = Download failed: { $message }
 
 ## Settings: Appearance
 

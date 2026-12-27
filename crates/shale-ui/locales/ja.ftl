@@ -174,6 +174,21 @@ general-updates-found = 更新があります: Shale v{ $version }（{ $tag }）
 general-updates-failed = 更新の確認に失敗しました: { $message }
 general-updates-available = 更新があります { $tag }
 general-updates-release = リリース { $tag }
+general-updates-startup = 起動時に更新を確認
+general-updates-startup-desc = 既定ではオフです。有効にすると、ローカル専用プリセット使用時を除き起動時に一度だけ署名済み GitHub リリースを確認します。
+general-updates-open-release = リリースページを開く
+general-updates-installer = インストーラー: { $name }
+general-updates-copy-sha256 = SHA-256 をコピー
+general-updates-download-verify = ダウンロードして検証
+general-updates-cancel-download = キャンセル
+general-updates-downloading = ダウンロード中…
+general-updates-downloading-bytes = ダウンロード中… { $received }
+general-updates-downloading-progress = ダウンロード中… { $received } / { $total }
+general-updates-verifying = SHA-256 を検証中…
+general-updates-verified = SHA-256 を検証して保存しました: { $path }
+general-updates-reveal-file = ファイルを表示
+general-updates-download-cancelled = ダウンロードをキャンセルしました。
+general-updates-download-failed = ダウンロードに失敗しました: { $message }
 
 ## Settings: Appearance
 
