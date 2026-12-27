@@ -10,7 +10,9 @@ use crate::events::KnowledgeCitation;
 use crate::ids::{ConversationId, MessageId};
 use crate::mcp::ToolCallRecord;
 use crate::outside_text::TextOrigin;
-use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
+use crate::provider::{
+    ProviderKind, ResponseLatency, TokenUsage, is_quota_message_lower, is_rate_limit_message_lower,
+};
 use crate::reply_pricing::{ReplyPricing, reply_cost_usd};
 
 use super::attachment::{Attachment, count_images};
@@ -179,23 +181,29 @@ impl StreamErrorKind {
                 missing_key: false,
             };
         }
+        let is_quota = is_quota_message_lower(&lower);
+        let rate_or_quota = is_quota
+            || is_rate_limit_message_lower(&lower)
+            || lower.contains("http 429")
+            || lower.contains("http 402");
+        if is_quota || lower.contains("http 429") || lower.contains("http 402") {
+            return Self::RateLimited {
+                retry_after_secs: extract_retry_after_secs(&lower),
+            };
+        }
         if lower.contains("context_length_exceeded")
             || lower.contains("maximum context length")
             || lower.contains("prompt is too long")
             || lower.contains("exceeds the context length")
             || lower.contains("longer than the context length")
             || lower.contains("exceeds the available context")
-            || (lower.contains("input token count") && lower.contains("exceeds"))
-            || lower.contains("http 413")
+            || (!rate_or_quota
+                && ((lower.contains("input token count") && lower.contains("exceeds"))
+                    || lower.contains("http 413")))
         {
             return Self::ContextTooLong;
         }
-        if lower.contains("rate limit")
-            || lower.contains("rate_limit")
-            || lower.contains("insufficient_quota")
-            || lower.contains("resource_exhausted")
-            || lower.contains("http 429")
-        {
+        if rate_or_quota {
             return Self::RateLimited {
                 retry_after_secs: extract_retry_after_secs(&lower),
             };
@@ -626,5 +634,63 @@ pub fn turn_request_count(last_tool_round: Option<u32>, answered: bool) -> u64 {
     match last_tool_round {
         Some(round) => u64::from(round) + 1 + u64::from(answered),
         None => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_legacy_message_prefers_rate_limit_and_quota_over_ambiguous_context_signals() {
+        for msg in [
+            "Gateway: rate limit exceeded (HTTP 413)",
+            "Gateway: too many tokens per minute (HTTP 413)",
+            "Gateway: Request too large for gpt-4o in organization org-123 on tokens per min (TPM): Limit 30000, Requested 45000. (HTTP 413)",
+            "Gateway: Input token count (50000) exceeds rate limit of 30000 tokens per minute (HTTP 400)",
+            "OpenRouter: Insufficient credits: token limit exceeded (HTTP 402)",
+            "Gateway: Insufficient credits (HTTP 413)",
+            "Gateway: Your credit balance is too low: token limit exceeded (HTTP 400)",
+            "Gateway: Billing hard limit reached: token limit exceeded (HTTP 400)",
+            "Gateway: rate_limit_exceeded: token limit exceeded (HTTP 400)",
+            "Gateway: rate-limit exceeded: token limit exceeded (HTTP 400)",
+            "Gateway: RESOURCE_EXHAUSTED: token limit exceeded (HTTP 400)",
+            "Gateway: too many requests: token limit exceeded (HTTP 400)",
+            "Gateway: too many tokens per day (HTTP 400)",
+            "Gateway: token limit exceeded for quota (HTTP 413)",
+        ] {
+            assert_eq!(
+                StreamErrorKind::classify_legacy_message(msg, None),
+                StreamErrorKind::RateLimited {
+                    retry_after_secs: None,
+                },
+                "expected RateLimited for: {msg}"
+            );
+        }
+
+        assert_eq!(
+            StreamErrorKind::classify_legacy_message(
+                "Gateway: too many tokens per minute (HTTP 413) (retry after 30s)",
+                None,
+            ),
+            StreamErrorKind::RateLimited {
+                retry_after_secs: Some(30),
+            }
+        );
+
+        for msg in [
+            "OpenAI: This model's maximum context length is 128000 tokens.",
+            "Anthropic: prompt is too long: 210345 tokens > 200000 maximum",
+            "Google Gemini: The input token count (2000000) exceeds the maximum number of tokens allowed (1048576). (HTTP 400)",
+            "Anthropic: Request exceeds the maximum size (HTTP 413)",
+            "Ollama: request (9000 tokens) exceeds the available context size (4096 tokens)",
+            "OpenAI: context_length_exceeded",
+        ] {
+            assert_eq!(
+                StreamErrorKind::classify_legacy_message(msg, None),
+                StreamErrorKind::ContextTooLong,
+                "expected ContextTooLong for: {msg}"
+            );
+        }
     }
 }
