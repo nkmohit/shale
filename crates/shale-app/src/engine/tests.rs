@@ -862,6 +862,7 @@ fn test_engine_state_with_store_config_and_notices(
         tool_refusals: Mutex::new(HashSet::new()),
         last_runtime_scan: Mutex::new(None),
         provider_cache: Mutex::new(ProviderClientCache::default()),
+        known_snapshot_secrets: Mutex::new(request_snapshots::KnownSnapshotSecrets::default()),
         key_saves: Arc::default(),
         session_only_keys_shown: AtomicBool::new(false),
         session_only_web_search_keys_shown: AtomicBool::new(false),

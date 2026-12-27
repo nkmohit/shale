@@ -35,8 +35,8 @@ use super::mcp::{
 };
 use super::notices::with_notice_scope;
 use super::request_snapshots::{
-    build_request_snapshot, capture_round_snapshot, load_existing_request_snapshot,
-    save_request_snapshot,
+    append_round_snapshot, build_request_snapshot, collect_snapshot_secrets,
+    load_existing_request_snapshot, save_request_snapshot,
 };
 use super::resume::{
     ResumePoint, ResumedReply, RunUsage, TurnProgress, only_user_prompt, push_resume_context,
@@ -1371,16 +1371,23 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
                 let capture_round_index =
                     u32::try_from(resume_point.first_round_index + round).unwrap_or(u32::MAX);
+                let snapshot_secrets = collect_snapshot_secrets(&state).await;
                 match request_snapshot.as_mut() {
                     None => {
                         request_snapshot = Some(build_request_snapshot(
                             provider_kind,
                             &chat_req,
                             capture_round_index,
+                            &snapshot_secrets,
                         ));
                     }
                     Some(snap) => {
-                        snap.append_round(capture_round_snapshot(&chat_req, capture_round_index));
+                        append_round_snapshot(
+                            snap,
+                            &chat_req,
+                            capture_round_index,
+                            &snapshot_secrets,
+                        );
                     }
                 }
 

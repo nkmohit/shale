@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::provider::{ModelParams, ProviderKind};
+use crate::provider::{ModelParams, ProviderKind, SecretKey};
 use crate::tree::{AttachmentKind, Role};
 
 /// Hard ceiling on the serialized JSON size (in bytes) of a single message request snapshot.
@@ -153,6 +153,7 @@ const SENSITIVE_HEADER_SUFFIXES: &[&str] = &[
 const SENSITIVE_JSON_KEYS_NORMALIZED: &[&str] = &[
     "ocpapimsubscriptionkey",
     "proxyauthorization",
+    "secretaccesskey",
     "anthropicapikey",
     "subscriptionkey",
     "authorization",
@@ -184,7 +185,65 @@ const SENSITIVE_JSON_KEYS_NORMALIZED: &[&str] = &[
     "secret",
     "password",
     "passwd",
+    "token",
 ];
+
+/// Case-insensitive suffixes identifying standalone `.env` / `KEY=VALUE` credential assignments.
+const SENSITIVE_ENV_KEY_SUFFIXES: &[&str] = &[
+    "-secret-access-key",
+    "_secret_access_key",
+    "-subscription-key",
+    "_subscription_key",
+    "-session-token",
+    "_session_token",
+    "-refresh-token",
+    "_refresh_token",
+    "-access-token",
+    "_access_token",
+    "-bearer-token",
+    "_bearer_token",
+    "-client-secret",
+    "_client_secret",
+    "-private-key",
+    "_private_key",
+    "-secret-key",
+    "_secret_key",
+    "-access-key",
+    "_access_key",
+    "-auth-token",
+    "_auth_token",
+    "-csrf-token",
+    "_csrf_token",
+    "-xsrf-token",
+    "_xsrf_token",
+    "-api-secret",
+    "_api_secret",
+    "-api-token",
+    "_api_token",
+    "-id-token",
+    "_id_token",
+    "-credentials",
+    "_credentials",
+    "-credential",
+    "_credential",
+    "-password",
+    "_password",
+    "-api-key",
+    "_api_key",
+    "-apikey",
+    "_apikey",
+    "-passwd",
+    "_passwd",
+    "-secret",
+    "_secret",
+    "-token",
+    "_token",
+    "-auth",
+    "_auth",
+];
+
+/// Shorter exact-match secret values are not scrubbed to avoid corrupting ordinary prose.
+const MIN_EXACT_SECRET_LEN: usize = 4;
 
 /// Suffixes on normalized (lowercased, no `-`/`_`) JSON object keys whose scalar values are redacted.
 const SENSITIVE_JSON_KEY_SUFFIXES: &[&str] = &[
@@ -516,6 +575,52 @@ impl MessageRequestSnapshot {
         serde_json::to_string_pretty(&sanitized).unwrap_or_else(|_| "{}".to_owned())
     }
 
+    /// Replaces exact known credential values across all snapshot fields before pattern
+    /// redaction or truncation can split them.
+    pub fn scrub_known_secrets<I, S>(&mut self, values: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let scrubber = RequestSecretScrubber::new(values);
+        if scrubber.is_empty() {
+            return;
+        }
+        self.model = scrubber.scrub_text(&self.model);
+        if let Some(ref mut sp) = self.params.system_prompt {
+            *sp = scrubber.scrub_text(sp);
+        }
+        if let Some(ref mut sp) = self.system_prompt {
+            *sp = scrubber.scrub_text(sp);
+        }
+        for round in &mut self.rounds {
+            for msg in &mut round.messages {
+                msg.content = scrubber.scrub_text(&msg.content);
+                if let Some(ref mut r) = msg.reasoning {
+                    *r = scrubber.scrub_text(r);
+                }
+                for att in &mut msg.attachments {
+                    att.name = scrubber.scrub_text(&att.name);
+                }
+                for tc in &mut msg.tool_calls {
+                    tc.server_id = scrubber.scrub_text(&tc.server_id);
+                    tc.tool_name = scrubber.scrub_text(&tc.tool_name);
+                    scrubber.scrub_value(&mut tc.arguments);
+                    if let Some(ref mut out) = tc.output {
+                        *out = scrubber.scrub_text(out);
+                    }
+                }
+            }
+            for tool in &mut round.tools {
+                tool.wire_name = scrubber.scrub_text(&tool.wire_name);
+                tool.server_id = scrubber.scrub_text(&tool.server_id);
+                tool.name = scrubber.scrub_text(&tool.name);
+                tool.description = scrubber.scrub_text(&tool.description);
+                scrubber.scrub_value(&mut tool.input_schema);
+            }
+        }
+    }
+
     fn redact_all(&mut self) {
         self.model = redact_request_text(&self.model);
         if let Some(ref mut sp) = self.params.system_prompt {
@@ -845,6 +950,104 @@ pub fn redact_request_text(input: &str) -> String {
     redact_inline_request_secrets(&pem_scrubbed)
 }
 
+/// Exact-value credential scrubber zeroized on drop, mirroring `shale-mcp`'s `SecretScrubber`.
+struct RequestSecretScrubber {
+    /// Longest first so compound values (e.g. `Bearer <tok>`) are replaced before their parts.
+    secrets: Vec<SecretKey>,
+}
+
+impl RequestSecretScrubber {
+    fn new<I, S>(values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut raw: Vec<String> = Vec::new();
+        for value in values {
+            let trimmed = value.as_ref().trim();
+            if trimmed.is_empty() || trimmed.starts_with("[REDACTED") {
+                continue;
+            }
+            let token = ["Bearer ", "bearer ", "Basic ", "basic "]
+                .iter()
+                .find_map(|scheme| trimmed.strip_prefix(scheme))
+                .map(str::trim);
+            for secret in std::iter::once(trimmed).chain(token) {
+                if secret.len() >= MIN_EXACT_SECRET_LEN && !secret.starts_with("[REDACTED") {
+                    raw.push(secret.to_owned());
+                    if let Ok(encoded) = serde_json::to_string(secret)
+                        && let Some(inner) =
+                            encoded.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                        && inner != secret
+                        && inner.len() >= MIN_EXACT_SECRET_LEN
+                    {
+                        raw.push(inner.to_owned());
+                    }
+                }
+            }
+        }
+        raw.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        raw.dedup();
+        Self {
+            secrets: raw.into_iter().map(SecretKey::new).collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+    }
+
+    fn scrub_text(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for secret in &self.secrets {
+            let needle = secret.expose();
+            if out.contains(needle) {
+                out = out.replace(needle, REDACTED);
+            }
+        }
+        out
+    }
+
+    fn scrub_value(&self, value: &mut Value) {
+        match value {
+            Value::String(s) => {
+                let scrubbed = self.scrub_text(s);
+                if scrubbed != *s {
+                    *s = scrubbed;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.scrub_value(item);
+                }
+            }
+            Value::Object(map) => {
+                let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+                for (key, mut val) in entries {
+                    let scrubbed_key = self.scrub_text(&key);
+                    self.scrub_value(&mut val);
+                    map.insert(scrubbed_key, val);
+                }
+            }
+            Value::Number(num) => {
+                let text = num.to_string();
+                let scrubbed = self.scrub_text(&text);
+                if scrubbed != text {
+                    *value = Value::String(scrubbed);
+                }
+            }
+            Value::Null | Value::Bool(_) => {}
+        }
+    }
+}
+
+fn is_redacted_placeholder(bytes: &[u8]) -> bool {
+    bytes == REDACTED.as_bytes()
+        || bytes == REDACTED_SECRET.as_bytes()
+        || bytes == REDACTED_TOKEN.as_bytes()
+        || bytes == REDACTED_PRIVATE_KEY.as_bytes()
+}
+
 fn redact_pem_private_keys(input: &str) -> String {
     const BEGIN_MARKER: &str = "-----BEGIN ";
     const END_MARKER: &str = "-----END ";
@@ -909,12 +1112,20 @@ fn redact_pem_private_keys(input: &str) -> String {
         let mut scan = header_end;
         if let Some(nl_rel) = input[scan..].find('\n') {
             let line_rest = &input[scan..scan + nl_rel];
-            if let Some(quote_rel) = line_rest.find('"') {
+            let next_line_start = scan + nl_rel + 1;
+            let next_line_end = input[next_line_start..]
+                .find('\n')
+                .map_or(input.len(), |rel| next_line_start + rel);
+            let next_line = input[next_line_start..next_line_end].trim();
+            // Only treat `"` as closing a JSON string when no PEM continuation line follows `\n`.
+            if let Some(quote_rel) = line_rest.find('"')
+                && !is_pem_continuation_line(next_line, false)
+            {
                 cursor = scan + quote_rel;
                 continue;
             }
             out.push('\n');
-            scan = scan + nl_rel + 1;
+            scan = next_line_start;
         } else {
             cursor = input.len();
             break;
@@ -978,7 +1189,9 @@ fn redact_inline_request_secrets(input: &str) -> String {
         }
 
         let matched = match_sensitive_header(bytes, i)
+            .or_else(|| match_sensitive_json_kv(bytes, i))
             .or_else(|| match_sensitive_query_param(bytes, i))
+            .or_else(|| match_sensitive_env_assignment(bytes, i))
             .or_else(|| match_url_credentials(bytes, i))
             .or_else(|| match_bearer_or_basic(bytes, i))
             .or_else(|| match_secret_prefix_or_jwt(bytes, i));
@@ -1039,11 +1252,136 @@ fn is_sensitive_header_name(header: &[u8]) -> bool {
     })
 }
 
+fn is_sensitive_env_assignment_name(key: &[u8]) -> bool {
+    let normalized: String = key
+        .iter()
+        .copied()
+        .filter(|b| !matches!(b, b'-' | b'_'))
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    if SENSITIVE_JSON_KEYS_NORMALIZED.contains(&normalized.as_str()) {
+        return true;
+    }
+    SENSITIVE_ENV_KEY_SUFFIXES.iter().any(|suffix| {
+        let s = suffix.as_bytes();
+        key.len() > s.len() && key[key.len() - s.len()..].eq_ignore_ascii_case(s)
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeaderQuote {
     Double,
     Single,
     EscapedDouble,
+}
+
+fn opening_quote_before(bytes: &[u8], i: usize) -> Option<HeaderQuote> {
+    if i >= 2 && bytes[i - 2] == b'\\' && bytes[i - 1] == b'"' {
+        Some(HeaderQuote::EscapedDouble)
+    } else if i >= 1 && bytes[i - 1] == b'"' {
+        Some(HeaderQuote::Double)
+    } else if i >= 1 && bytes[i - 1] == b'\'' {
+        Some(HeaderQuote::Single)
+    } else {
+        None
+    }
+}
+
+fn consume_opening_quote(bytes: &[u8], mut pos: usize) -> (usize, Option<HeaderQuote>) {
+    if pos + 1 < bytes.len() && bytes[pos] == b'\\' && bytes[pos + 1] == b'"' {
+        pos += 2;
+        (pos, Some(HeaderQuote::EscapedDouble))
+    } else if pos < bytes.len() && bytes[pos] == b'"' {
+        pos += 1;
+        (pos, Some(HeaderQuote::Double))
+    } else if pos < bytes.len() && bytes[pos] == b'\'' {
+        pos += 1;
+        (pos, Some(HeaderQuote::Single))
+    } else {
+        (pos, None)
+    }
+}
+
+fn count_backslashes(bytes: &[u8], pos: usize) -> usize {
+    let mut count = 0usize;
+    while pos + count < bytes.len() && bytes[pos + count] == b'\\' {
+        count += 1;
+    }
+    count
+}
+
+/// Scans to the end of a quoted value, skipping escaped quotes (`\"`, `\'`, and `\\\"`
+/// inside JSON-escaped strings).
+fn scan_quoted_value_end(bytes: &[u8], val_start: usize, quote: HeaderQuote) -> usize {
+    let mut val_end = val_start;
+    while val_end < bytes.len() {
+        let c = bytes[val_end];
+        if matches!(c, b'\r' | b'\n') {
+            break;
+        }
+        match quote {
+            HeaderQuote::Double => {
+                if c == b'\\'
+                    && val_end + 1 < bytes.len()
+                    && !matches!(bytes[val_end + 1], b'\r' | b'\n')
+                {
+                    val_end += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    break;
+                }
+                val_end += 1;
+            }
+            HeaderQuote::Single => {
+                if c == b'\\'
+                    && val_end + 1 < bytes.len()
+                    && !matches!(bytes[val_end + 1], b'\r' | b'\n')
+                {
+                    val_end += 2;
+                    continue;
+                }
+                if c == b'\'' {
+                    break;
+                }
+                val_end += 1;
+            }
+            HeaderQuote::EscapedDouble => {
+                if c == b'\\' {
+                    let bs = count_backslashes(bytes, val_end);
+                    if bytes.get(val_end + bs) == Some(&b'"') {
+                        if bs % 4 == 3 {
+                            // Escaped quote inside a JSON-escaped string (e.g. `\\\"`).
+                            val_end += bs + 1;
+                            continue;
+                        }
+                        if bs % 4 == 1 {
+                            // Closing `\"` preceded by `bs - 1` escaped backslashes.
+                            val_end += bs - 1;
+                            break;
+                        }
+                        // Even backslashes before an unescaped `"`: outer string ended.
+                        val_end += bs;
+                        break;
+                    }
+                    if bs == 1
+                        && val_end + 1 < bytes.len()
+                        && !matches!(bytes[val_end + 1], b'\r' | b'\n')
+                    {
+                        val_end += 2;
+                    } else {
+                        val_end += bs;
+                    }
+                    continue;
+                }
+                if c == b'"' {
+                    break;
+                }
+                val_end += 1;
+            }
+        }
+    }
+    val_end
 }
 
 fn match_sensitive_header(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
@@ -1057,13 +1395,8 @@ fn match_sensitive_header(bytes: &[u8], i: usize) -> Option<(usize, usize, &'sta
     if name_end == i || !is_sensitive_header_name(&bytes[i..name_end]) {
         return None;
     }
-    let mut pos = name_end;
-    // Optional closing quote (including JSON-escaped `\"`) for `"Authorization": "..."` text.
-    if pos + 1 < bytes.len() && bytes[pos] == b'\\' && bytes[pos + 1] == b'"' {
-        pos += 2;
-    } else if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
-        pos += 1;
-    }
+    let key_quoted = opening_quote_before(bytes, i).is_some();
+    let (mut pos, _) = consume_opening_quote(bytes, name_end);
     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
@@ -1074,82 +1407,158 @@ fn match_sensitive_header(bytes: &[u8], i: usize) -> Option<(usize, usize, &'sta
     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
-    let quote = if pos + 1 < bytes.len() && bytes[pos] == b'\\' && bytes[pos + 1] == b'"' {
-        pos += 2;
-        Some(HeaderQuote::EscapedDouble)
-    } else if pos < bytes.len() && bytes[pos] == b'"' {
-        pos += 1;
-        Some(HeaderQuote::Double)
-    } else if pos < bytes.len() && bytes[pos] == b'\'' {
-        pos += 1;
-        Some(HeaderQuote::Single)
+    let (val_start, quote) = consume_opening_quote(bytes, pos);
+    if quote.is_none() && key_quoted && bytes.get(val_start) == Some(&b'{') {
+        return None;
+    }
+    let val_end = if let Some(q) = quote {
+        scan_quoted_value_end(bytes, val_start, q)
     } else {
-        None
-    };
-    let val_start = pos;
-    let mut val_end = val_start;
-    let mut open_brackets = 0usize;
-    while val_end < bytes.len() {
-        let c = bytes[val_end];
-        if matches!(c, b'\r' | b'\n') {
-            break;
-        }
-        if c == b'\\' && val_end + 1 < bytes.len() && matches!(bytes[val_end + 1], b'n' | b'r') {
-            break;
-        }
-        if c == b'\\'
-            && val_end + 1 < bytes.len()
-            && bytes[val_end + 1] == b'"'
-            && matches!(quote, Some(HeaderQuote::EscapedDouble) | None)
-        {
-            break;
-        }
-        match quote {
-            Some(HeaderQuote::Double) if c == b'"' => break,
-            Some(HeaderQuote::Single) if c == b'\'' => break,
-            Some(HeaderQuote::EscapedDouble) => {}
-            Some(_) => {}
-            None => {
-                if c == b'[' {
-                    open_brackets += 1;
-                } else if c == b']' {
-                    if let Some(next) = open_brackets.checked_sub(1) {
-                        open_brackets = next;
-                    } else {
+        let mut end = val_start;
+        let mut open_brackets = 0usize;
+        while end < bytes.len() {
+            let c = bytes[end];
+            if matches!(c, b'\r' | b'\n') {
+                break;
+            }
+            if c == b'\\' && end + 1 < bytes.len() && matches!(bytes[end + 1], b'n' | b'r') {
+                break;
+            }
+            if c == b'\\' {
+                let bs = count_backslashes(bytes, end);
+                if bytes.get(end + bs) == Some(&b'"') {
+                    if bs % 4 == 3 {
+                        end += bs + 1;
+                        continue;
+                    }
+                    if bs % 4 == 1 {
+                        end += bs - 1;
                         break;
                     }
-                } else if matches!(c, b'"' | b'}') {
+                    end += bs;
                     break;
                 }
             }
+            if c == b'[' {
+                open_brackets += 1;
+            } else if c == b']' {
+                if let Some(next) = open_brackets.checked_sub(1) {
+                    open_brackets = next;
+                } else {
+                    break;
+                }
+            } else if matches!(c, b'"' | b'}') {
+                break;
+            }
+            end += 1;
         }
-        val_end += 1;
-    }
-    while val_end > val_start && matches!(bytes[val_end - 1], b' ' | b'\t' | b',' | b';') {
-        val_end -= 1;
-    }
-    if val_end == val_start {
-        return None;
-    }
-    let slice = &bytes[val_start..val_end];
-    if slice == REDACTED.as_bytes() {
+        while end > val_start && matches!(bytes[end - 1], b' ' | b'\t' | b',' | b';') {
+            end -= 1;
+        }
+        end
+    };
+    if val_end <= val_start || is_redacted_placeholder(&bytes[val_start..val_end]) {
         return None;
     }
     Some((val_start, val_end, REDACTED))
 }
 
-fn match_sensitive_query_param(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
-    let prev = i.checked_sub(1).map(|idx| bytes[idx])?;
-    if !matches!(prev, b'?' | b'&' | b'#') {
+/// Redacts bare/camelCase sensitive JSON key-value pairs inside text blobs (both normal and
+/// JSON-escaped `\"key\": \"value\"`), preserving JSON Schema objects and harmless prose.
+fn match_sensitive_json_kv(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
+    if !is_header_boundary_before(bytes, i) {
         return None;
     }
-    let rest = &bytes[i..];
-    let param = SENSITIVE_QUERY_PARAMS.iter().find(|name| {
-        rest.len() > name.len()
-            && rest[..name.len()].eq_ignore_ascii_case(name.as_bytes())
-            && rest[name.len()] == b'='
-    })?;
-    let val_start = i + param.len() + 1;
+    let key_quote = opening_quote_before(bytes, i);
+    let mut name_end = i;
+    while name_end < bytes.len() && name_end - i < 128 && is_key_byte(bytes[name_end]) {
+        name_end += 1;
+    }
+    if name_end == i {
+        return None;
+    }
+    let key_str = std::str::from_utf8(&bytes[i..name_end]).ok()?;
+    if !is_sensitive_json_key(key_str) {
+        return None;
+    }
+    let mut pos = match key_quote {
+        Some(HeaderQuote::EscapedDouble) => {
+            if bytes.get(name_end) == Some(&b'\\') && bytes.get(name_end + 1) == Some(&b'"') {
+                name_end + 2
+            } else {
+                return None;
+            }
+        }
+        Some(HeaderQuote::Double) => {
+            if bytes.get(name_end) == Some(&b'"') {
+                name_end + 1
+            } else {
+                return None;
+            }
+        }
+        Some(HeaderQuote::Single) => {
+            if bytes.get(name_end) == Some(&b'\'') {
+                name_end + 1
+            } else {
+                return None;
+            }
+        }
+        None => name_end,
+    };
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b':' {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let (val_start, val_quote) = consume_opening_quote(bytes, pos);
+    // For unquoted keys (e.g. JS/YAML `apiKey: "secret"`), require a quoted value so prose
+    // like `secret: keep it safe` is never misclassified.
+    if key_quote.is_none() && val_quote.is_none() {
+        return None;
+    }
+    let val_end = if let Some(q) = val_quote {
+        scan_quoted_value_end(bytes, val_start, q)
+    } else {
+        if matches!(bytes.get(val_start), Some(b'{' | b'[')) {
+            return None;
+        }
+        let mut end = val_start;
+        while end < bytes.len() {
+            let c = bytes[end];
+            if c.is_ascii_whitespace()
+                || matches!(c, b',' | b'}' | b']' | b')' | b';' | b'"' | b'\'')
+            {
+                break;
+            }
+            if c == b'\\'
+                && end + 1 < bytes.len()
+                && matches!(bytes[end + 1], b'n' | b'r' | b't' | b'"')
+            {
+                break;
+            }
+            end += 1;
+        }
+        let slice = &bytes[val_start..end];
+        if slice.eq_ignore_ascii_case(b"null")
+            || slice.eq_ignore_ascii_case(b"true")
+            || slice.eq_ignore_ascii_case(b"false")
+        {
+            return None;
+        }
+        end
+    };
+    if val_end == val_start || is_redacted_placeholder(&bytes[val_start..val_end]) {
+        return None;
+    }
+    Some((val_start, val_end, REDACTED))
+}
+
+fn scan_unquoted_assignment_end(bytes: &[u8], val_start: usize) -> usize {
     let mut val_end = val_start;
     let mut open_brackets = 0usize;
     while val_end < bytes.len() {
@@ -1171,18 +1580,79 @@ fn match_sensitive_query_param(bytes: &[u8], i: usize) -> Option<(usize, usize, 
                 break;
             }
         }
-        if c == b'\\'
-            && val_end + 1 < bytes.len()
-            && matches!(bytes[val_end + 1], b'n' | b'r' | b't')
-        {
-            break;
+        if c == b'\\' {
+            if val_end + 1 < bytes.len() && matches!(bytes[val_end + 1], b'n' | b'r' | b't') {
+                break;
+            }
+            let bs = count_backslashes(bytes, val_end);
+            if bytes.get(val_end + bs) == Some(&b'"') {
+                if bs % 4 == 3 {
+                    val_end += bs + 1;
+                    continue;
+                }
+                if bs % 4 == 1 {
+                    val_end += bs - 1;
+                    break;
+                }
+                val_end += bs;
+                break;
+            }
         }
         val_end += 1;
     }
-    if val_end == val_start {
+    val_end
+}
+
+fn match_sensitive_query_param(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
+    let prev = i.checked_sub(1).map(|idx| bytes[idx])?;
+    if !matches!(prev, b'?' | b'&' | b'#') {
         return None;
     }
-    if &bytes[val_start..val_end] == REDACTED.as_bytes() {
+    let rest = &bytes[i..];
+    let param = SENSITIVE_QUERY_PARAMS.iter().find(|name| {
+        rest.len() > name.len()
+            && rest[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+            && rest[name.len()] == b'='
+    })?;
+    let val_start = i + param.len() + 1;
+    let val_end = scan_unquoted_assignment_end(bytes, val_start);
+    if val_end == val_start || is_redacted_placeholder(&bytes[val_start..val_end]) {
+        return None;
+    }
+    Some((val_start, val_end, REDACTED))
+}
+
+/// Redacts standalone `.env` / `KEY=VALUE` assignments without requiring `?`, `&`, or `#`.
+fn match_sensitive_env_assignment(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
+    if !is_header_boundary_before(bytes, i) {
+        return None;
+    }
+    let mut name_end = i;
+    while name_end < bytes.len() && name_end - i < 128 && is_key_byte(bytes[name_end]) {
+        name_end += 1;
+    }
+    if name_end == i
+        || bytes.get(name_end) != Some(&b'=')
+        || bytes.get(name_end + 1) == Some(&b'=')
+        || !is_sensitive_env_assignment_name(&bytes[i..name_end])
+    {
+        return None;
+    }
+    let (val_start, quote) = consume_opening_quote(bytes, name_end + 1);
+    let val_end = if let Some(q) = quote {
+        scan_quoted_value_end(bytes, val_start, q)
+    } else {
+        let end = scan_unquoted_assignment_end(bytes, val_start);
+        let slice = &bytes[val_start..end];
+        if slice.eq_ignore_ascii_case(b"null")
+            || slice.eq_ignore_ascii_case(b"true")
+            || slice.eq_ignore_ascii_case(b"false")
+        {
+            return None;
+        }
+        end
+    };
+    if val_end == val_start || is_redacted_placeholder(&bytes[val_start..val_end]) {
         return None;
     }
     Some((val_start, val_end, REDACTED))
@@ -1260,6 +1730,12 @@ fn match_bearer_or_basic(bytes: &[u8], i: usize) -> Option<(usize, usize, &'stat
     should_redact.then_some((token_start, token_end, REDACTED_TOKEN))
 }
 
+fn is_title_case_word(token: &[u8]) -> bool {
+    token.len() >= 2
+        && token[0].is_ascii_uppercase()
+        && token[1..].iter().all(u8::is_ascii_lowercase)
+}
+
 fn looks_like_bearer_secret(token: &[u8]) -> bool {
     if token.len() < 4 {
         return false;
@@ -1267,7 +1743,7 @@ fn looks_like_bearer_secret(token: &[u8]) -> bool {
     if token.len() >= 16 {
         return true;
     }
-    has_mixed_token_chars(token)
+    !is_title_case_word(token) && has_mixed_token_chars(token)
 }
 
 fn looks_like_basic_credential(token: &[u8]) -> bool {
@@ -1277,7 +1753,7 @@ fn looks_like_basic_credential(token: &[u8]) -> bool {
     let all_b64 = token
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'));
-    all_b64 && (token.len() >= 16 || has_mixed_token_chars(token))
+    all_b64 && (token.len() >= 16 || (!is_title_case_word(token) && has_mixed_token_chars(token)))
 }
 
 fn has_mixed_token_chars(token: &[u8]) -> bool {
@@ -1622,5 +2098,164 @@ mod tests {
         assert_eq!(payload["headers"]["Accept"], "application/json");
         assert_eq!(payload["env"]["MY_SERVICE_TOKEN"], "[REDACTED]");
         assert_eq!(payload["env"]["NODE_ENV"], "production");
+    }
+
+    #[test]
+    fn redacts_json_keys_and_env_assignments_in_text_idempotently() {
+        // Bare and camelCase JSON keys in normal text.
+        assert_redacts_idempotently(
+            r#"{"token":"opaque-1","password":"pw1","passwd":"pw2","secret":"sec1","apiKey":"ak1","accessToken":"at1","refreshToken":"rt1","sessionToken":"st1","clientSecret":"cs1","privateKey":"pk1","page":2,"max_tokens":512}"#,
+            r#"{"token":"[REDACTED]","password":"[REDACTED]","passwd":"[REDACTED]","secret":"[REDACTED]","apiKey":"[REDACTED]","accessToken":"[REDACTED]","refreshToken":"[REDACTED]","sessionToken":"[REDACTED]","clientSecret":"[REDACTED]","privateKey":"[REDACTED]","page":2,"max_tokens":512}"#,
+        );
+
+        // JSON-escaped bare and camelCase keys inside text logs.
+        assert_redacts_idempotently(
+            r#"{\"token\": \"opaque-esc\", \"apiKey\": \"ak-esc\", \"clientSecret\": \"cs-esc\", \"ok\": true}"#,
+            r#"{\"token\": \"[REDACTED]\", \"apiKey\": \"[REDACTED]\", \"clientSecret\": \"[REDACTED]\", \"ok\": true}"#,
+        );
+
+        // Single-quoted dict and unquoted JS/YAML key with quoted value.
+        assert_redacts_idempotently(
+            "{'token': 'single-tok', apiKey: \"yaml-key\"}",
+            "{'token': '[REDACTED]', apiKey: \"[REDACTED]\"}",
+        );
+
+        // Numeric scalar under quoted sensitive key is redacted; null/bool/object schemas stay intact.
+        assert_redacts_idempotently(
+            r#"{"token": 123456, "password": null, "secret": false, "properties": {"token": {"type": "string"}, "authorization": {"type": "string"}}}"#,
+            r#"{"token": [REDACTED], "password": null, "secret": false, "properties": {"token": {"type": "string"}, "authorization": {"type": "string"}}}"#,
+        );
+
+        // Standalone `.env`-style assignments without `?`, `&`, or `#`.
+        assert_redacts_idempotently(
+            "OPENAI_API_KEY=custom_prefixless_99\nexport AWS_SECRET_ACCESS_KEY=\"raw\\\"aws\"\nMY_SERVICE_TOKEN=svc-tok\nAPP_SECRET='sec with spaces'\npassword=hunter2\nNODE_ENV=production\nENABLE_AUTH=false\nPATH=/usr/bin",
+            "OPENAI_API_KEY=[REDACTED]\nexport AWS_SECRET_ACCESS_KEY=\"[REDACTED]\"\nMY_SERVICE_TOKEN=[REDACTED]\nAPP_SECRET='[REDACTED]'\npassword=[REDACTED]\nNODE_ENV=production\nENABLE_AUTH=false\nPATH=/usr/bin",
+        );
+        // Comparison operator `==` is not treated as assignment.
+        assert_redacts_idempotently(
+            "if password == expected_hash { ok }",
+            "if password == expected_hash { ok }",
+        );
+
+        // Harmless prose including Title-Case `Bearer Token` and `Basic Auth` stays intact.
+        assert_redacts_idempotently(
+            "Configure Bearer Token or Basic Auth in settings; secret: keep it safe",
+            "Configure Bearer Token or Basic Auth in settings; secret: keep it safe",
+        );
+        // Mixed-case non-Title-Case short tokens still get redacted.
+        assert_redacts_idempotently("Bearer xYzAbC", "Bearer [REDACTED_TOKEN]");
+    }
+
+    #[test]
+    fn redacts_headers_with_escaped_quotes_and_quoted_unclosed_pem_blocks() {
+        // Double-quoted header containing escaped quotes and escaped trailing backslash.
+        assert_redacts_idempotently(
+            r#"{"Authorization": "Bearer abc\"trailing-secret", "Accept": "application/json"}"#,
+            r#"{"Authorization": "[REDACTED]", "Accept": "application/json"}"#,
+        );
+        assert_redacts_idempotently(
+            r#"{"x-api-key": "part1\\\"part2", "ok": 1}"#,
+            r#"{"x-api-key": "[REDACTED]", "ok": 1}"#,
+        );
+
+        // JSON-escaped Double header containing `\\\"` and trailing `\\\\\"`.
+        assert_redacts_idempotently(
+            r#"{\"x-api-key\": \"first\\\"second-secret\", \"ok\": 1}"#,
+            r#"{\"x-api-key\": \"[REDACTED]\", \"ok\": 1}"#,
+        );
+        assert_redacts_idempotently(
+            r#"{\"x-api-key\": \"ends-with-slash\\\\\", \"ok\": 1}"#,
+            r#"{\"x-api-key\": \"[REDACTED]\", \"ok\": 1}"#,
+        );
+
+        // Single-quoted header containing escaped quote.
+        assert_redacts_idempotently(
+            r#"{'x-api-key': 'one\'two-secret', 'ok': 1}"#,
+            r#"{'x-api-key': '[REDACTED]', 'ok': 1}"#,
+        );
+
+        // Quoted unclosed PEM header followed by base64 continuation line after `\n`.
+        let quoted_pem = "before\n-----BEGIN PRIVATE KEY----- \"note\"\nMIIEvQIBADANBgkqhkiG9w0BAQE\nAQAB==\nafter line";
+        let scrubbed = redact_request_text(quoted_pem);
+        assert!(scrubbed.contains(REDACTED_PRIVATE_KEY), "{scrubbed}");
+        assert!(!scrubbed.contains("MIIEvQIBADAN"), "{scrubbed}");
+        assert!(!scrubbed.contains("AQAB=="), "{scrubbed}");
+        assert!(scrubbed.ends_with("after line"), "{scrubbed}");
+        assert_eq!(redact_request_text(&scrubbed), scrubbed);
+
+        // Single-line JSON-encoded unclosed PEM still closes cleanly at `"` when next line is prose.
+        assert_redacts_idempotently(
+            "{\"k\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQE\"}\nnormal next line",
+            "{\"k\": \"[REDACTED_PRIVATE_KEY]\"}\nnormal next line",
+        );
+    }
+
+    #[test]
+    fn scrub_known_secrets_respects_min_length_strips_schemes_and_runs_before_truncation() {
+        let huge = "a".repeat(MAX_REQUEST_TEXT_FIELD_BYTES - 10);
+        let boundary_secret = "proxy-opaque-9f8e7d6c5b4a";
+        let mut snap = MessageRequestSnapshot {
+            provider: ProviderKind::OpenAiCompatible,
+            model: "local-model".into(),
+            params: ModelParams {
+                system_prompt: Some(format!("use {boundary_secret} and tiny abc")),
+                ..ModelParams::default()
+            },
+            system_prompt: None,
+            native_web_search: false,
+            supports_vision: false,
+            image_output: None,
+            discovered_max_output_tokens: None,
+            num_ctx: None,
+            tools_rejected: false,
+            captured_at: Utc::now(),
+            rounds: vec![RequestRoundSnapshot {
+                round_index: 0,
+                messages: vec![RequestMessageSnapshot {
+                    role: Role::User,
+                    content: format!("{huge}{boundary_secret} trailing"),
+                    reasoning: Some("quoted\"secret echoed".into()),
+                    attachments: Vec::new(),
+                    tool_calls: vec![RequestToolCallSnapshot {
+                        server_id: "srv".into(),
+                        tool_name: "fetch".into(),
+                        arguments: json!({"note": "tok-via-bearer", "98765432": 98_765_432}),
+                        output: Some("raw err: escaped\\\"secret".into()),
+                        is_error: true,
+                        image_count: 0,
+                        truncated: false,
+                    }],
+                    truncated: false,
+                }],
+                omitted_messages: 0,
+                tools: Vec::new(),
+                omitted_tools: 0,
+                replay_state_entries: 0,
+                truncated: false,
+            }],
+            omitted_rounds: 0,
+            truncated: false,
+        };
+
+        snap.scrub_known_secrets([
+            boundary_secret,
+            "abc",
+            "Bearer tok-via-bearer",
+            "quoted\"secret",
+            "escaped\"secret",
+            "98765432",
+        ]);
+        snap.sanitize_and_bound();
+        let json = snap.to_redacted_pretty_json();
+        assert!(!json.contains(boundary_secret), "{json}");
+        assert!(!json.contains("proxy-opaque"), "{json}");
+        assert!(!json.contains("tok-via-bearer"), "{json}");
+        assert!(!json.contains("quoted\\\"secret"), "{json}");
+        assert!(!json.contains("escaped"), "{json}");
+        assert!(!json.contains("98765432"), "{json}");
+        assert!(
+            json.contains("tiny abc"),
+            "short strings must not be scrubbed: {json}"
+        );
     }
 }

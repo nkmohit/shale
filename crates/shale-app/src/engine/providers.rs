@@ -36,6 +36,7 @@ impl ProviderCacheKey {
 
 pub(super) struct CachedProviderEntry {
     config: ProviderConfig,
+    api_key: Option<SecretKey>,
     key_fingerprint: Option<[u8; 32]>,
     /// Proxy settings `client` was built with, or `None` when it never uses a
     /// proxy. The settings of the OS can change while the app runs.
@@ -424,11 +425,12 @@ pub(super) async fn handle_save_api_key(
         let session_only = SessionOnly::check(secrets.as_ref(), || {
             secrets.is_session_only(&resolved_account)
         });
-        Ok::<_, shale_core::CoreError>((label, session_only))
+        Ok::<_, shale_core::CoreError>((label, session_only, resolved_account, api_key))
     })
     .await
     {
-        Ok(Ok((label, session_only))) => {
+        Ok(Ok((label, session_only, resolved_account, api_key))) => {
+            state.remember_provider_secret(resolved_account, api_key);
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
             // A keyring created for this key also saves search keys declined earlier.
@@ -481,11 +483,12 @@ pub(super) async fn handle_delete_api_key(
         let (resolved_account, label) =
             resolve_api_key_target(&store, provider_id, provider, account);
         secrets.delete(&resolved_account)?;
-        Ok::<_, shale_core::CoreError>(label)
+        Ok::<_, shale_core::CoreError>((label, resolved_account))
     })
     .await
     {
-        Ok(Ok(label)) => {
+        Ok(Ok((label, resolved_account))) => {
+            state.forget_provider_secret(&resolved_account);
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
             state.refresh_session_only_keys();
@@ -904,7 +907,7 @@ impl EngineState {
         let proxy_fingerprint = proxy_fingerprint(&cfg, proxy.as_ref());
         let http_pool = Arc::clone(&self.http_client_pool);
         let cfg_for_build = cfg.clone();
-        let (key_fingerprint, client) = tokio::task::spawn_blocking(move || {
+        let (api_key, key_fingerprint, client) = tokio::task::spawn_blocking(move || {
             let mut key = secrets
                 .get(&cfg_for_build.keychain_account)
                 .ok()
@@ -915,12 +918,13 @@ impl EngineState {
                 key = resolve_env_api_key(&cfg_for_build);
             }
             let key_fingerprint = key.as_ref().map(|k| sha256(k.expose().as_bytes()));
+            let cached_key = key.clone();
             // The client must have the settings it is cached under.
             let pinned_pool = proxy.map(|proxy| http_pool.with_proxy_settings(proxy));
             let pool = pinned_pool.as_ref().unwrap_or(&http_pool);
             let client =
                 build_provider_with_pool(&cfg_for_build, key, pool).map_err(|e| e.to_string())?;
-            Ok::<_, String>((key_fingerprint, client))
+            Ok::<_, String>((cached_key, key_fingerprint, client))
         })
         .await
         .map_err(|e| format!("failed to load provider config: {e}"))??;
@@ -935,6 +939,7 @@ impl EngineState {
                     cache_key,
                     CachedProviderEntry {
                         config: cfg.clone(),
+                        api_key,
                         key_fingerprint,
                         proxy_fingerprint,
                         client: Arc::clone(&client),
@@ -943,5 +948,17 @@ impl EngineState {
             }
         }
         Ok((cfg, client))
+    }
+
+    pub(super) fn cached_provider_secrets(&self) -> Vec<SecretKey> {
+        let cache = self
+            .provider_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .entries
+            .values()
+            .filter_map(|entry| entry.api_key.clone())
+            .collect()
     }
 }
