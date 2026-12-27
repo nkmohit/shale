@@ -57,7 +57,7 @@ pub(crate) use prompts::{
 };
 pub(crate) use providers::upsert_provider_config_tx;
 pub(crate) use row_check::{KEYED_ROW_CHECKS, ROW_CHECKS, RowCheck};
-pub(crate) use settings::{get_setting_tx, set_setting_tx};
+pub(crate) use settings::{delete_setting_tx, get_setting_tx, set_setting_tx};
 pub(crate) use usage_ledger::{mark_message_usage_counted_tx, mark_received_usage_counted_tx};
 
 // ---------------------------------------------------------------------------

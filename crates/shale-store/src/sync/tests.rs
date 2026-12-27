@@ -1205,3 +1205,764 @@ fn sync_out_of_order_folder_segment_and_absent_parent_do_not_flatten() {
         "absent non-deleted parent must not queue a flattening broadcast: {unsent:?}"
     );
 }
+
+#[test]
+fn sync_deferred_folder_parent_relinks_across_segments_and_restart() {
+    use super::records::{RecordKey, RecordKind};
+
+    let rig = Rig::new();
+    let db_path = rig.root.path().join("a").join("shale.db");
+    let a = rig.device("a");
+    let secrets = Arc::clone(a.secrets());
+    let parent_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(100));
+    let child_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(101));
+
+    let seg1 = super::log::Segment {
+        version: 1,
+        device_id: "remote-device".to_owned(),
+        seq: 1,
+        file_id: "seg-child-only".to_owned(),
+        causes: super::log::Causes::default(),
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: child_id.to_string(),
+            hlc: 10,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Child",
+                "sort_order": 0,
+                "parent_id": parent_id.to_string(),
+            }),
+        }],
+    };
+
+    let mut changes = Changes::default();
+    let outcome = a
+        .with_tx(|tx| apply_segment(tx, &seg1, &mut changes))
+        .unwrap();
+    assert_eq!(outcome, ApplyOutcome::Applied);
+
+    let folders = a.list_folders().unwrap();
+    assert_eq!(
+        folders.iter().find(|f| f.id == child_id).unwrap().parent_id,
+        None
+    );
+    let unsent_after_seg1 = a.with_read_conn(capture::changed_keys).unwrap();
+    assert!(
+        !unsent_after_seg1
+            .iter()
+            .any(|k| k.kind == RecordKind::Folder && k.id == child_id.to_string()),
+        "waiting for an absent parent must not rebroadcast parent_id = NULL: {unsent_after_seg1:?}"
+    );
+    assert!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY)
+            .unwrap()
+            .is_some(),
+        "unresolved folder parent link must be persisted durably"
+    );
+
+    // Simulate an app restart between segment 1 and segment 2.
+    drop(a);
+    let a = Store::open(&db_path, secrets).unwrap();
+
+    let seg2 = super::log::Segment {
+        version: 1,
+        device_id: "remote-device".to_owned(),
+        seq: 2,
+        file_id: "seg-parent-arrives".to_owned(),
+        causes: super::log::Causes {
+            previous: Some(super::log::Tip {
+                device: "remote-device".to_owned(),
+                lineage: vec![(1, "seg-child-only".to_owned())],
+                missing: Vec::new(),
+            }),
+            seen: Vec::new(),
+        },
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: parent_id.to_string(),
+            hlc: 20,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Parent",
+                "sort_order": 1,
+                "parent_id": null,
+            }),
+        }],
+    };
+
+    let outcome = a
+        .with_tx(|tx| apply_segment(tx, &seg2, &mut changes))
+        .unwrap();
+    assert_eq!(outcome, ApplyOutcome::Applied);
+
+    let folders = a.list_folders().unwrap();
+    assert_eq!(
+        folders.iter().find(|f| f.id == child_id).unwrap().parent_id,
+        Some(parent_id),
+        "child must re-link once parent arrives in a later segment after restart"
+    );
+
+    // Shadow hash must match the re-linked local row, with zero spurious outbound changes.
+    let child_key = RecordKey::new(RecordKind::Folder, child_id.to_string());
+    let (local_hash, shadow_hash) = a
+        .with_read_conn(|conn| {
+            let local = records::read_local(conn, &child_key)?.unwrap();
+            let shadow = state::get_shadow(conn, &child_key)?.unwrap();
+            Ok((local.hash, shadow.hash))
+        })
+        .unwrap();
+    assert_eq!(shadow_hash, local_hash);
+
+    let unsent_after_seg2 = a.with_read_conn(capture::changed_keys).unwrap();
+    assert!(
+        !unsent_after_seg2
+            .iter()
+            .any(|k| k.kind == RecordKind::Folder),
+        "re-linking must not leave spurious folder changes queued: {unsent_after_seg2:?}"
+    );
+    assert_eq!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY).unwrap(),
+        None,
+        "resolved deferred link must be pruned from persisted metadata"
+    );
+}
+
+#[test]
+fn sync_deferred_folder_parent_cleared_by_newer_child_or_covering_parent_deletion() {
+    use super::records::RecordKind;
+
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let parent1_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(200));
+    let child1_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(201));
+    let parent2_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(202));
+    let child2_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(203));
+
+    // Segment 1: both children reference absent parents.
+    let seg1 = super::log::Segment {
+        version: 1,
+        device_id: "remote-device".to_owned(),
+        seq: 1,
+        file_id: "seg-clear-1".to_owned(),
+        causes: super::log::Causes::default(),
+        restored_from: None,
+        ops: vec![
+            super::state::ChangeOp {
+                kind: RecordKind::Folder,
+                id: child1_id.to_string(),
+                hlc: 10,
+                deleted: false,
+                payload: serde_json::json!({
+                    "name": "Child One",
+                    "sort_order": 0,
+                    "parent_id": parent1_id.to_string(),
+                }),
+            },
+            super::state::ChangeOp {
+                kind: RecordKind::Folder,
+                id: child2_id.to_string(),
+                hlc: 11,
+                deleted: false,
+                payload: serde_json::json!({
+                    "name": "Child Two",
+                    "sort_order": 1,
+                    "parent_id": parent2_id.to_string(),
+                }),
+            },
+        ],
+    };
+
+    let mut changes = Changes::default();
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg1, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    assert!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY)
+            .unwrap()
+            .is_some()
+    );
+
+    // Segment 2:
+    // - child1 gets a newer version explicitly moving it to top-level with identical other fields
+    //   (matching the current local hash with parent_id = NULL).
+    // - parent2 receives a covering deletion (causally after seg1).
+    let seg2 = super::log::Segment {
+        version: 1,
+        device_id: "remote-device".to_owned(),
+        seq: 2,
+        file_id: "seg-clear-2".to_owned(),
+        causes: super::log::Causes {
+            previous: Some(super::log::Tip {
+                device: "remote-device".to_owned(),
+                lineage: vec![(1, "seg-clear-1".to_owned())],
+                missing: Vec::new(),
+            }),
+            seen: Vec::new(),
+        },
+        restored_from: None,
+        ops: vec![
+            super::state::ChangeOp {
+                kind: RecordKind::Folder,
+                id: child1_id.to_string(),
+                hlc: 20,
+                deleted: false,
+                payload: serde_json::json!({
+                    "name": "Child One",
+                    "sort_order": 0,
+                    "parent_id": null,
+                    "instructions": null,
+                    "default_preset_id": null,
+                }),
+            },
+            super::state::ChangeOp {
+                kind: RecordKind::Folder,
+                id: parent2_id.to_string(),
+                hlc: 21,
+                deleted: true,
+                payload: serde_json::Value::Null,
+            },
+        ],
+    };
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg2, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY).unwrap(),
+        None,
+        "both newer child version and covering parent deletion must clear pending links"
+    );
+
+    // child2's shadow hash should now carry the remote hash so the flattening propagates,
+    // while child1's explicit NULL update matches local state cleanly.
+    let unsent = a.with_read_conn(capture::changed_keys).unwrap();
+    assert!(
+        !unsent
+            .iter()
+            .any(|k| k.kind == RecordKind::Folder && k.id == child1_id.to_string()),
+        "child1 explicitly moved to root must not be marked dirty: {unsent:?}"
+    );
+    assert!(
+        unsent
+            .iter()
+            .any(|k| k.kind == RecordKind::Folder && k.id == child2_id.to_string()),
+        "child2 whose parent deletion covered it must propagate flattening: {unsent:?}"
+    );
+
+    // Segment 3: parent1 finally arrives; child1 must stay at top-level.
+    let seg3 = super::log::Segment {
+        version: 1,
+        device_id: "remote-device".to_owned(),
+        seq: 3,
+        file_id: "seg-clear-3".to_owned(),
+        causes: super::log::Causes {
+            previous: Some(super::log::Tip {
+                device: "remote-device".to_owned(),
+                lineage: vec![(2, "seg-clear-2".to_owned()), (1, "seg-clear-1".to_owned())],
+                missing: Vec::new(),
+            }),
+            seen: Vec::new(),
+        },
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: parent1_id.to_string(),
+            hlc: 30,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Parent One",
+                "sort_order": 2,
+                "parent_id": null,
+            }),
+        }],
+    };
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg3, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    let folders = a.list_folders().unwrap();
+    assert_eq!(
+        folders
+            .iter()
+            .find(|f| f.id == child1_id)
+            .unwrap()
+            .parent_id,
+        None,
+        "superseded deferred link must not re-attach child1 when parent1 arrives later"
+    );
+    assert_eq!(
+        folders
+            .iter()
+            .find(|f| f.id == child2_id)
+            .unwrap()
+            .parent_id,
+        None
+    );
+}
+
+#[test]
+fn sync_deferred_folder_parent_multilevel_nesting_across_segments() {
+    use super::records::RecordKind;
+
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let root_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(300));
+    let child_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(301));
+    let grandchild_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(302));
+
+    let seg1 = super::log::Segment {
+        version: 1,
+        device_id: "remote-device".to_owned(),
+        seq: 1,
+        file_id: "seg-multi-1".to_owned(),
+        causes: super::log::Causes::default(),
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: grandchild_id.to_string(),
+            hlc: 10,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Grandchild",
+                "sort_order": 0,
+                "parent_id": child_id.to_string(),
+            }),
+        }],
+    };
+    let seg2 = super::log::Segment {
+        version: 1,
+        device_id: "remote-device".to_owned(),
+        seq: 2,
+        file_id: "seg-multi-2".to_owned(),
+        causes: super::log::Causes {
+            previous: Some(super::log::Tip {
+                device: "remote-device".to_owned(),
+                lineage: vec![(1, "seg-multi-1".to_owned())],
+                missing: Vec::new(),
+            }),
+            seen: Vec::new(),
+        },
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: child_id.to_string(),
+            hlc: 20,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Child",
+                "sort_order": 1,
+                "parent_id": root_id.to_string(),
+            }),
+        }],
+    };
+    let seg3 = super::log::Segment {
+        version: 1,
+        device_id: "remote-device".to_owned(),
+        seq: 3,
+        file_id: "seg-multi-3".to_owned(),
+        causes: super::log::Causes {
+            previous: Some(super::log::Tip {
+                device: "remote-device".to_owned(),
+                lineage: vec![(2, "seg-multi-2".to_owned()), (1, "seg-multi-1".to_owned())],
+                missing: Vec::new(),
+            }),
+            seen: Vec::new(),
+        },
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: root_id.to_string(),
+            hlc: 30,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Root",
+                "sort_order": 2,
+                "parent_id": null,
+            }),
+        }],
+    };
+
+    let mut changes = Changes::default();
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg1, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg2, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    let folders_after_seg2 = a.list_folders().unwrap();
+    assert_eq!(
+        folders_after_seg2
+            .iter()
+            .find(|f| f.id == grandchild_id)
+            .unwrap()
+            .parent_id,
+        Some(child_id)
+    );
+    assert_eq!(
+        folders_after_seg2
+            .iter()
+            .find(|f| f.id == child_id)
+            .unwrap()
+            .parent_id,
+        None
+    );
+    assert!(
+        !a.with_read_conn(capture::changed_keys)
+            .unwrap()
+            .iter()
+            .any(|k| k.kind == RecordKind::Folder)
+    );
+
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg3, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    let folders_after_seg3 = a.list_folders().unwrap();
+    assert_eq!(
+        folders_after_seg3
+            .iter()
+            .find(|f| f.id == root_id)
+            .unwrap()
+            .parent_id,
+        None
+    );
+    assert_eq!(
+        folders_after_seg3
+            .iter()
+            .find(|f| f.id == child_id)
+            .unwrap()
+            .parent_id,
+        Some(root_id)
+    );
+    assert_eq!(
+        folders_after_seg3
+            .iter()
+            .find(|f| f.id == grandchild_id)
+            .unwrap()
+            .parent_id,
+        Some(child_id)
+    );
+    assert!(
+        !a.with_read_conn(capture::changed_keys)
+            .unwrap()
+            .iter()
+            .any(|k| k.kind == RecordKind::Folder)
+    );
+    assert_eq!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn sync_deferred_folder_parent_cycles_completion_local_edits_and_cleanup() {
+    use super::records::{RecordKey, RecordKind};
+
+    let rig = Rig::new();
+    let a = rig.device("a");
+
+    // 1. Cross-segment cycle is rejected cleanly and cleared from deferred metadata.
+    let cyc_a = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(400));
+    let cyc_b = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(401));
+    let seg_cyc1 = super::log::Segment {
+        version: 1,
+        device_id: "remote-cyc".to_owned(),
+        seq: 1,
+        file_id: "seg-cyc-1".to_owned(),
+        causes: super::log::Causes::default(),
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: cyc_a.to_string(),
+            hlc: 10,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Cycle A",
+                "sort_order": 0,
+                "parent_id": cyc_b.to_string(),
+            }),
+        }],
+    };
+    let seg_cyc2 = super::log::Segment {
+        version: 1,
+        device_id: "remote-cyc".to_owned(),
+        seq: 2,
+        file_id: "seg-cyc-2".to_owned(),
+        causes: super::log::Causes {
+            previous: Some(super::log::Tip {
+                device: "remote-cyc".to_owned(),
+                lineage: vec![(1, "seg-cyc-1".to_owned())],
+                missing: Vec::new(),
+            }),
+            seen: Vec::new(),
+        },
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: cyc_b.to_string(),
+            hlc: 20,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Cycle B",
+                "sort_order": 1,
+                "parent_id": cyc_a.to_string(),
+            }),
+        }],
+    };
+    let mut changes = Changes::default();
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg_cyc1, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg_cyc2, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    let folders = a.list_folders().unwrap();
+    assert_eq!(
+        folders.iter().find(|f| f.id == cyc_b).unwrap().parent_id,
+        Some(cyc_a)
+    );
+    assert_eq!(
+        folders.iter().find(|f| f.id == cyc_a).unwrap().parent_id,
+        None
+    );
+    assert_eq!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY).unwrap(),
+        None
+    );
+    let unsent = a.with_read_conn(capture::changed_keys).unwrap();
+    assert!(
+        unsent
+            .iter()
+            .any(|k| k.kind == RecordKind::Folder && k.id == cyc_a.to_string()),
+        "cycle-rejected deferred link must propagate flattening: {unsent:?}"
+    );
+
+    // 2. Parent arriving via `complete_records` re-links a previously deferred child.
+    let parent_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(410));
+    let child_id = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(411));
+    let seg_child = super::log::Segment {
+        version: 1,
+        device_id: "remote-complete".to_owned(),
+        seq: 1,
+        file_id: "seg-comp-child".to_owned(),
+        causes: super::log::Causes::default(),
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: child_id.to_string(),
+            hlc: 30,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Deferred Child",
+                "sort_order": 2,
+                "parent_id": parent_id.to_string(),
+            }),
+        }],
+    };
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg_child, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    assert!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY)
+            .unwrap()
+            .is_some()
+    );
+
+    let parent_key = RecordKey::new(RecordKind::Folder, parent_id.to_string());
+    let parent_version = state::Version {
+        hlc: 31,
+        file_id: "seg-comp-parent".to_owned(),
+    };
+    let parent_payload = serde_json::json!({
+        "name": "Completed Parent",
+        "sort_order": 3,
+        "parent_id": null,
+    });
+    a.with_tx(|tx| {
+        state::put_shadow(
+            tx,
+            &parent_key,
+            None,
+            &state::Shadow {
+                hash: records::payload_hash(&parent_payload)?,
+                version: parent_version.clone(),
+                absent: true,
+            },
+        )?;
+        let mut found = HashMap::new();
+        found.insert(parent_key.clone(), (parent_version.clone(), parent_payload));
+        complete_records(tx, found, &mut changes)
+    })
+    .unwrap();
+    let folders = a.list_folders().unwrap();
+    assert_eq!(
+        folders.iter().find(|f| f.id == child_id).unwrap().parent_id,
+        Some(parent_id),
+        "parent restored via complete_records must re-link persisted deferred child"
+    );
+    assert_eq!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY).unwrap(),
+        None
+    );
+
+    // 3. Local child deletion and local child edit before parent arrives are never clobbered.
+    let parent_local = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(420));
+    let child_deleted = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(421));
+    let child_edited = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(422));
+    let seg_local_1 = super::log::Segment {
+        version: 1,
+        device_id: "remote-local".to_owned(),
+        seq: 1,
+        file_id: "seg-local-1".to_owned(),
+        causes: super::log::Causes::default(),
+        restored_from: None,
+        ops: vec![
+            super::state::ChangeOp {
+                kind: RecordKind::Folder,
+                id: child_deleted.to_string(),
+                hlc: 40,
+                deleted: false,
+                payload: serde_json::json!({
+                    "name": "Will Delete Locally",
+                    "sort_order": 4,
+                    "parent_id": parent_local.to_string(),
+                }),
+            },
+            super::state::ChangeOp {
+                kind: RecordKind::Folder,
+                id: child_edited.to_string(),
+                hlc: 41,
+                deleted: false,
+                payload: serde_json::json!({
+                    "name": "Will Edit Locally",
+                    "sort_order": 5,
+                    "parent_id": parent_local.to_string(),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg_local_1, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    assert!(a.delete_folder(child_deleted).unwrap());
+    a.move_folder(child_edited, Some(parent_id)).unwrap();
+
+    let seg_local_2 = super::log::Segment {
+        version: 1,
+        device_id: "remote-local".to_owned(),
+        seq: 2,
+        file_id: "seg-local-2".to_owned(),
+        causes: super::log::Causes {
+            previous: Some(super::log::Tip {
+                device: "remote-local".to_owned(),
+                lineage: vec![(1, "seg-local-1".to_owned())],
+                missing: Vec::new(),
+            }),
+            seen: Vec::new(),
+        },
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: parent_local.to_string(),
+            hlc: 42,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Late Parent",
+                "sort_order": 6,
+                "parent_id": null,
+            }),
+        }],
+    };
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg_local_2, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    let folders = a.list_folders().unwrap();
+    assert!(folders.iter().all(|f| f.id != child_deleted));
+    assert_eq!(
+        folders
+            .iter()
+            .find(|f| f.id == child_edited)
+            .unwrap()
+            .parent_id,
+        Some(parent_id),
+        "locally re-parented folder must not be clobbered when deferred parent arrives"
+    );
+    assert_eq!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY).unwrap(),
+        None
+    );
+
+    // 4. Salvage and disable_sync both clear stale persisted deferred links cleanly.
+    let stale_child = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(430));
+    let stale_parent = shale_core::FolderId::from_uuid(uuid::Uuid::from_u128(431));
+    let seg_stale = super::log::Segment {
+        version: 1,
+        device_id: "remote-stale".to_owned(),
+        seq: 1,
+        file_id: "seg-stale-1".to_owned(),
+        causes: super::log::Causes::default(),
+        restored_from: None,
+        ops: vec![super::state::ChangeOp {
+            kind: RecordKind::Folder,
+            id: stale_child.to_string(),
+            hlc: 50,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Stale Pending",
+                "sort_order": 7,
+                "parent_id": stale_parent.to_string(),
+            }),
+        }],
+    };
+    assert_eq!(
+        a.with_tx(|tx| apply_segment(tx, &seg_stale, &mut changes))
+            .unwrap(),
+        ApplyOutcome::Applied
+    );
+    assert!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY)
+            .unwrap()
+            .is_some()
+    );
+
+    let salvage_dir = rig.root.path().join("salvage-work");
+    std::fs::create_dir(&salvage_dir).unwrap();
+    let salvaged = crate::salvage_database(a.path().unwrap(), &salvage_dir).unwrap();
+    let salvaged_store = Store::open(&salvaged.path, Arc::new(MemorySecretStore::new())).unwrap();
+    assert_eq!(
+        salvaged_store
+            .get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY)
+            .unwrap(),
+        None,
+        "salvaged database must not inherit stale sync deferred folder parent metadata"
+    );
+
+    a.disable_sync().unwrap();
+    assert_eq!(
+        a.get_setting(DEFERRED_FOLDER_PARENTS_SETTING_KEY).unwrap(),
+        None,
+        "disable_sync must clear persisted deferred folder parent metadata"
+    );
+}

@@ -2,7 +2,7 @@
 //! record, and the outbox. It lives in the same database as the data it
 //! describes, so both always commit, roll back and get restored together.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,14 @@ use super::log::{Restored, newest_file};
 use super::records::{RecordKey, RecordKind};
 use crate::error::StoreResult;
 use crate::repo;
+
+/// `app_settings` key persisting unresolved synced folder `parent_id` links across
+/// sync segments and application restarts.
+pub(crate) const DEFERRED_FOLDER_PARENTS_SETTING_KEY: &str = "sync.deferred_folder_parents.v1";
+
+/// Upper bound on persisted unresolved folder parent links so a damaged or hostile
+/// sync vault cannot grow `app_settings` without bound.
+const MAX_DEFERRED_FOLDER_PARENTS: usize = 1024;
 
 /// This device's sync setup. Absent while sync is off.
 #[derive(Debug, Clone)]
@@ -39,10 +47,135 @@ pub(crate) struct SyncProfile {
 /// Version of a record: a hybrid logical timestamp plus the file that holds the
 /// change. The derived order (time first, file id as tie breaker) picks the
 /// winner of concurrent edits identically on every device.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Version {
     pub(crate) hlc: i64,
     pub(crate) file_id: String,
+}
+
+/// A synced folder whose `parent_id` was absent when written and is waiting for
+/// that parent folder to arrive in a later segment or record-completion batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeferredFolderParent {
+    pub(crate) parent_id: String,
+    pub(crate) version: Version,
+    pub(crate) payload_hash: String,
+}
+
+/// Transactional handle for persisted deferred folder parent links in `app_settings`.
+///
+/// Only writes to SQLite when the pending set actually changed (or an unreadable/empty
+/// entry needs cleanup), avoiding unnecessary writes on ordinary sync segments.
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredFolderParents {
+    entries: BTreeMap<String, DeferredFolderParent>,
+    initial: BTreeMap<String, DeferredFolderParent>,
+    dirty: bool,
+}
+
+impl DeferredFolderParents {
+    pub(crate) fn load(conn: &Connection) -> StoreResult<Self> {
+        let Some(raw) = repo::get_setting_tx(conn, DEFERRED_FOLDER_PARENTS_SETTING_KEY)? else {
+            return Ok(Self {
+                entries: BTreeMap::new(),
+                initial: BTreeMap::new(),
+                dirty: false,
+            });
+        };
+        let Ok(mut entries) = serde_json::from_str::<BTreeMap<String, DeferredFolderParent>>(&raw)
+        else {
+            tracing::warn!(
+                key = DEFERRED_FOLDER_PARENTS_SETTING_KEY,
+                "ignoring unreadable deferred sync folder parent state"
+            );
+            return Ok(Self {
+                entries: BTreeMap::new(),
+                initial: BTreeMap::new(),
+                dirty: true,
+            });
+        };
+        let raw_len = entries.len();
+        entries.retain(|folder_id, entry| {
+            repo::parse_id::<shale_core::FolderId>("folder id", folder_id).is_ok()
+                && repo::parse_id::<shale_core::FolderId>("folder parent", &entry.parent_id).is_ok()
+                && folder_id != &entry.parent_id
+                && !entry.version.file_id.is_empty()
+                && !entry.payload_hash.is_empty()
+        });
+        let dirty = entries.len() != raw_len || entries.is_empty();
+        let initial = entries.clone();
+        Ok(Self {
+            entries,
+            initial,
+            dirty,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn get(&self, folder_id: &str) -> Option<&DeferredFolderParent> {
+        self.entries.get(folder_id)
+    }
+
+    pub(crate) fn insert(&mut self, folder_id: String, entry: DeferredFolderParent) {
+        self.entries.insert(folder_id, entry);
+    }
+
+    pub(crate) fn remove(&mut self, folder_id: &str) {
+        self.entries.remove(folder_id);
+    }
+
+    pub(crate) fn pairs(&self) -> Vec<(String, Option<String>)> {
+        self.entries
+            .iter()
+            .map(|(id, entry)| (id.clone(), Some(entry.parent_id.clone())))
+            .collect()
+    }
+
+    pub(crate) fn save(mut self, conn: &Connection) -> StoreResult<()> {
+        if self.entries.len() > MAX_DEFERRED_FOLDER_PARENTS {
+            let overflow = self.entries.len() - MAX_DEFERRED_FOLDER_PARENTS;
+            let mut by_age: Vec<(Version, String)> = self
+                .entries
+                .iter()
+                .map(|(folder_id, entry)| (entry.version.clone(), folder_id.clone()))
+                .collect();
+            by_age.sort();
+            for (_, folder_id) in by_age.into_iter().take(overflow) {
+                self.entries.remove(&folder_id);
+            }
+            tracing::warn!(
+                dropped = overflow,
+                limit = MAX_DEFERRED_FOLDER_PARENTS,
+                "evicted oldest deferred sync folder parent links to stay within bound"
+            );
+        }
+        if !self.dirty && self.entries == self.initial {
+            return Ok(());
+        }
+        if self.entries.is_empty() {
+            clear_deferred_folder_parents(conn)
+        } else {
+            repo::set_setting_tx(
+                conn,
+                DEFERRED_FOLDER_PARENTS_SETTING_KEY,
+                &serde_json::to_string(&self.entries)?,
+            )
+        }
+    }
+}
+
+pub(crate) fn clear_deferred_folder_parents(conn: &Connection) -> StoreResult<()> {
+    repo::delete_setting_tx(conn, DEFERRED_FOLDER_PARENTS_SETTING_KEY)?;
+    Ok(())
+}
+
+pub(crate) fn remove_deferred_folder_parent(conn: &Connection, folder_id: &str) -> StoreResult<()> {
+    let mut deferred = DeferredFolderParents::load(conn)?;
+    deferred.remove(folder_id);
+    deferred.save(conn)
 }
 
 /// Last synced state of a record: its winning change.
@@ -163,6 +296,7 @@ pub(crate) fn clear_state(conn: &Connection) -> StoreResult<()> {
          DELETE FROM sync_records;
          DELETE FROM sync_outbox;",
     )?;
+    clear_deferred_folder_parents(conn)?;
     Ok(())
 }
 

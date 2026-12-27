@@ -337,6 +337,12 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
             dest.execute("DELETE FROM app_settings WHERE key = ?1", [seed_flag])?;
         }
     }
+    // Salvage does not copy `sync_*` bookkeeping tables, so drop any persisted
+    // deferred sync folder parent links copied from `app_settings`.
+    dest.execute(
+        "DELETE FROM app_settings WHERE key = ?1",
+        [crate::sync::DEFERRED_FOLDER_PARENTS_SETTING_KEY],
+    )?;
 
     if messages_predate_v6 {
         dest.execute_batch(BACKFILL_V6_MESSAGE_COLUMNS)?;
