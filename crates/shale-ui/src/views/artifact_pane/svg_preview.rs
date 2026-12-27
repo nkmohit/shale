@@ -195,7 +195,7 @@ pub(crate) fn sanitize_svg_for_preview(raw: &str) -> Result<SanitizedSvg, SvgFal
 
     let intrinsic_size = validate_and_extract_svg_size(root)?;
     let id_map = collect_id_nodes(root)?;
-    let validated_styles = validate_svg_references(root, &id_map)?;
+    let validated_css = validate_svg_references(root, &id_map)?;
 
     let max_output_bytes = MAX_SVG_PREVIEW_BYTES.saturating_mul(2);
     let mut xml = String::with_capacity(trimmed.len().min(64 * 1024) + 64);
@@ -204,7 +204,7 @@ pub(crate) fn sanitize_svg_for_preview(raw: &str) -> Result<SanitizedSvg, SvgFal
         0,
         true,
         &id_map,
-        &validated_styles,
+        &validated_css,
         max_output_bytes,
         &mut xml,
     )?;
@@ -257,6 +257,38 @@ fn is_allowed_svg_namespace(ns: Option<&str>) -> bool {
     matches!(ns, None | Some(SVG_NS))
 }
 
+/// Returns the value of an unprefixed (no-namespace) attribute on `node`.
+///
+/// Never call `roxmltree::Node::attribute(&str)` directly, because it matches
+/// attributes in *any* XML namespace by local name and returns the first match,
+/// allowing foreign-namespace decoys (e.g. `x:class`, `x:width`, `x:points`,
+/// `x:type`) stripped by `serialize_node` to shadow real unprefixed attributes.
+fn unprefixed_attr<'a>(node: Node<'a, 'a>, local_name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attr| attr.namespace().is_none() && attr.name() == local_name)
+        .map(|attr| attr.value())
+}
+
+/// Matches the exact 5 ASCII whitespace bytes skipped by `simplecss::Stream::skip_spaces`.
+fn is_css_ascii_whitespace_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')
+}
+
+/// Trims leading and trailing ASCII CSS whitespace (`' ' | '\t' | '\n' | '\r' | '\x0C'`),
+/// matching `simplecss` rather than Unicode `str::trim()`.
+fn trim_css_ascii(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && is_css_ascii_whitespace_byte(bytes[start]) {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && is_css_ascii_whitespace_byte(bytes[end - 1]) {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
 /// Maximum recursion depth for nested CSS at-rules (`@media`, `@supports`, etc.).
 const MAX_CSS_NESTING_DEPTH: usize = 8;
 
@@ -268,6 +300,9 @@ const MAX_CSS_SELECTORS: usize = 8_192;
 
 /// Maximum total CSS declarations parsed across all `<style>` elements in one SVG.
 const MAX_CSS_DECLARATIONS: usize = 8_192;
+
+/// Maximum total CSS declarations parsed across all inline `style="..."` attributes in one SVG.
+const MAX_INLINE_STYLE_DECLARATIONS: usize = 16_384;
 
 /// Maximum total `(selector, effect)` entries expanded across all `<style>` elements.
 const MAX_CSS_RULE_ENTRIES: usize = 4_096;
@@ -318,8 +353,8 @@ fn is_allowed_element(local_name: &str) -> bool {
 }
 
 fn is_css_style_element(node: Node<'_, '_>) -> bool {
-    node.attribute("type")
-        .is_none_or(|ty| ty.trim().eq_ignore_ascii_case("text/css"))
+    unprefixed_attr(node, "type")
+        .is_none_or(|ty| trim_css_ascii(ty).eq_ignore_ascii_case("text/css"))
 }
 
 /// Returns `true` if `node` is an allowed SVG element that survives sanitization.
@@ -358,21 +393,15 @@ fn is_leaf_non_rendering_element(local_name: &str) -> bool {
     matches!(local_name, "style" | "title" | "desc" | "stop")
 }
 
-fn receives_inherited_paint(local_name: &str) -> bool {
+fn is_markerable_shape(local_name: &str) -> bool {
     matches!(
         local_name,
-        "path"
-            | "rect"
-            | "circle"
-            | "ellipse"
-            | "line"
-            | "polyline"
-            | "polygon"
-            | "text"
-            | "tspan"
-            | "textPath"
-            | "use"
+        "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
     )
+}
+
+fn is_paint_receiving_leaf(local_name: &str) -> bool {
+    is_markerable_shape(local_name) || matches!(local_name, "text" | "tspan" | "textPath")
 }
 
 /// Explicit allowlist of non-namespaced SVG attributes safe for static preview.
@@ -381,7 +410,7 @@ fn receives_inherited_paint(local_name: &str) -> bool {
 /// HTML attributes, and any unknown/future attributes are excluded by default.
 fn is_allowed_attribute(element_name: &str, attr_name: &str, value: &str) -> bool {
     if attr_name == "type" {
-        return element_name == "style" && value.trim().eq_ignore_ascii_case("text/css");
+        return element_name == "style" && trim_css_ascii(value).eq_ignore_ascii_case("text/css");
     }
     matches!(
         attr_name,
@@ -510,14 +539,13 @@ fn extract_href_fragment<'a>(
         return None;
     }
     // SVG 2 / usvg precedence: unprefixed `href` takes precedence over `xlink:href`.
-    let raw = node
-        .attributes()
-        .find(|attr| is_href_attr(attr.name()) && attr.namespace().is_none())
+    let raw = unprefixed_attr(node, "href")
         .or_else(|| {
             node.attributes()
                 .find(|attr| is_href_attr(attr.name()) && attr.namespace() == Some(XLINK_NS))
+                .map(|attr| attr.value())
         })
-        .map(|attr| attr.value().trim())?;
+        .map(trim_css_ascii)?;
     let id = raw.strip_prefix('#')?;
     (is_safe_fragment_id(id) && id_map.is_none_or(|map| map.contains_key(id))).then_some(id)
 }
@@ -544,7 +572,7 @@ fn collect_id_nodes_preorder<'a>(
     if !is_kept_element(node) {
         return Ok(());
     }
-    if let Some(id) = node.attribute("id")
+    if let Some(id) = unprefixed_attr(node, "id")
         && is_safe_fragment_id(id)
     {
         map.entry(id).or_insert(node);
@@ -579,54 +607,64 @@ enum DirectSlot {
     ClipPath = 1,
 }
 
-/// Normalizes a CSS property name to match `simplecss::consume_declaration`,
-/// which strips a single leading `*` (IE7 property hack).
-fn normalize_css_prop_name(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed.strip_prefix('*').unwrap_or(trimmed)
-}
-
-/// Maps a normalized property name to the inheritable paint/marker slots it affects.
+/// Maps a property name (with any IE7 `*` prefix already stripped by CSS parsing)
+/// to the inheritable paint/marker slots it affects.
 ///
 /// The `marker` shorthand expands into all three marker slots (`marker-start`,
-/// `marker-mid`, `marker-end`) matching `usvg`.
+/// `marker-mid`, `marker-end`) matching `usvg` CSS declaration expansion.
 fn inheritable_slots_for_name(name: &str) -> &'static [InheritableSlot] {
-    let norm = normalize_css_prop_name(name);
-    if norm.eq_ignore_ascii_case("fill") {
+    if name.eq_ignore_ascii_case("fill") {
         &[InheritableSlot::Fill]
-    } else if norm.eq_ignore_ascii_case("stroke") {
+    } else if name.eq_ignore_ascii_case("stroke") {
         &[InheritableSlot::Stroke]
-    } else if norm.eq_ignore_ascii_case("marker") {
+    } else if name.eq_ignore_ascii_case("marker") {
         &[
             InheritableSlot::MarkerStart,
             InheritableSlot::MarkerMid,
             InheritableSlot::MarkerEnd,
         ]
-    } else if norm.eq_ignore_ascii_case("marker-start") {
+    } else if name.eq_ignore_ascii_case("marker-start") {
         &[InheritableSlot::MarkerStart]
-    } else if norm.eq_ignore_ascii_case("marker-mid") {
+    } else if name.eq_ignore_ascii_case("marker-mid") {
         &[InheritableSlot::MarkerMid]
-    } else if norm.eq_ignore_ascii_case("marker-end") {
+    } else if name.eq_ignore_ascii_case("marker-end") {
         &[InheritableSlot::MarkerEnd]
     } else {
         &[]
     }
 }
 
-/// Returns `true` only for exact lowercase inheritable property names recognized by `usvg`,
-/// so mixed-case property names cannot clear an inherited paint server.
-fn is_exact_lowercase_inheritable_prop(norm: &str) -> bool {
+/// Returns `true` only for exact lowercase XML presentation attributes recognized
+/// by `usvg` (`AId::from_str`).
+///
+/// Deliberately excludes `"marker"`, because `usvg` has no `AId::Marker` and
+/// ignores XML `marker="..."` attributes (expanding `marker` only inside CSS
+/// declarations). Allowing XML `marker="none"` to clear inherited `marker-*`
+/// would let inherited marker chains bypass cycle and amplification checks.
+fn is_exact_lowercase_xml_inheritable_prop(name: &str) -> bool {
     matches!(
-        norm,
+        name,
+        "fill" | "stroke" | "marker-start" | "marker-mid" | "marker-end"
+    )
+}
+
+/// Returns `true` only for exact lowercase CSS inheritable property names recognized
+/// by `usvg` (`write_declaration`), including the CSS `marker` shorthand.
+fn is_exact_lowercase_css_inheritable_prop(name: &str) -> bool {
+    matches!(
+        name,
         "fill" | "stroke" | "marker" | "marker-start" | "marker-mid" | "marker-end"
     )
 }
 
+fn is_context_paint_value(val: &str) -> bool {
+    val.eq_ignore_ascii_case("context-fill") || val.eq_ignore_ascii_case("context-stroke")
+}
+
 fn direct_slot_for_name(name: &str) -> Option<DirectSlot> {
-    let norm = normalize_css_prop_name(name);
-    if norm.eq_ignore_ascii_case("mask") {
+    if name.eq_ignore_ascii_case("mask") {
         Some(DirectSlot::Mask)
-    } else if norm.eq_ignore_ascii_case("clip-path") {
+    } else if name.eq_ignore_ascii_case("clip-path") {
         Some(DirectSlot::ClipPath)
     } else {
         None
@@ -651,6 +689,7 @@ enum CssRuleEffect {
         prop: CssRefProp,
         important: bool,
     },
+    ContextPaint,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -756,30 +795,94 @@ impl CssRuleIndex {
     }
 }
 
+/// Validated CSS payloads shared verbatim between validation and XML serialization
+/// so `usvg` / `simplecss` can only ever see the exact CSS analyzed by the validator.
 #[derive(Default)]
+struct ValidatedCssCache {
+    style_elements: HashMap<NodeId, String>,
+    inline_styles: HashMap<NodeId, String>,
+}
+
 struct CssParseBudget {
     blocks: usize,
     selectors: usize,
     declarations: usize,
+    inline_declarations: usize,
     rule_pairs: usize,
+    max_font_size: f64,
 }
 
-#[derive(Default)]
+impl Default for CssParseBudget {
+    fn default() -> Self {
+        Self {
+            blocks: 0,
+            selectors: 0,
+            declarations: 0,
+            inline_declarations: 0,
+            rule_pairs: 0,
+            max_font_size: 16.0,
+        }
+    }
+}
+
+impl CssParseBudget {
+    fn record_font_size(&mut self, raw: &str) {
+        let bound = parse_arc_length_upper_bound(raw, self.max_font_size);
+        if !bound.is_finite() {
+            self.max_font_size = f64::INFINITY;
+        } else if bound > self.max_font_size {
+            self.max_font_size = bound;
+        }
+    }
+}
+
+struct UseEdgeRecord {
+    node_id: NodeId,
+    target_node_id: Option<NodeId>,
+    child_inherited: [Vec<NodeId>; NUM_INHERITABLE_SLOTS],
+    self_direct: [Vec<NodeId>; NUM_DIRECT_SLOTS],
+}
+
+struct ShapeContextPaintRecord {
+    node_id: NodeId,
+    paint_targets: Vec<NodeId>,
+    marker_refs: Vec<(NodeId, usize)>,
+}
+
 struct RefCollectCtx {
     refs: HashMap<NodeId, Vec<(NodeId, usize)>>,
     total_ref_edges: usize,
     total_css_matches: usize,
-    use_mid_memo: HashMap<NodeId, usize>,
+    node_inherits_direct: HashMap<NodeId, [bool; NUM_DIRECT_SLOTS]>,
+    node_uses_context_paint: HashSet<NodeId>,
+    use_records: Vec<UseEdgeRecord>,
+    shape_context_checks: Vec<ShapeContextPaintRecord>,
+    max_font_size: f64,
+}
+
+impl RefCollectCtx {
+    fn new(max_font_size: f64) -> Self {
+        Self {
+            refs: HashMap::new(),
+            total_ref_edges: 0,
+            total_css_matches: 0,
+            node_inherits_direct: HashMap::new(),
+            node_uses_context_paint: HashSet::new(),
+            use_records: Vec::new(),
+            shape_context_checks: Vec::new(),
+            max_font_size,
+        }
+    }
 }
 
 fn validate_svg_references<'a>(
     root: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
-) -> Result<HashMap<NodeId, String>, SvgFallbackReason> {
+) -> Result<ValidatedCssCache, SvgFallbackReason> {
     let mut use_count = 0usize;
     let mut css_index = CssRuleIndex::default();
     let mut css_budget = CssParseBudget::default();
-    let mut validated_styles: HashMap<NodeId, String> = HashMap::new();
+    let mut validated_css = ValidatedCssCache::default();
 
     collect_uses_and_styles(
         root,
@@ -788,21 +891,23 @@ fn validate_svg_references<'a>(
         &mut use_count,
         &mut css_index,
         &mut css_budget,
-        &mut validated_styles,
+        &mut validated_css,
     )?;
 
-    let mut ctx = RefCollectCtx::default();
+    let mut ctx = RefCollectCtx::new(css_budget.max_font_size);
     let empty_inherited: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
     let empty_direct: [Vec<NodeId>; NUM_DIRECT_SLOTS] = Default::default();
     collect_node_references(
         root,
         id_map,
         &css_index,
+        &validated_css,
         &empty_inherited,
         &empty_direct,
         0,
         &mut ctx,
     )?;
+    finalize_use_and_context_edges(root.document(), id_map, &mut ctx)?;
 
     let mut memo: HashMap<NodeId, (usize, usize, usize)> = HashMap::new();
     let mut visiting: HashSet<NodeId> = HashSet::new();
@@ -811,7 +916,7 @@ fn validate_svg_references<'a>(
     if expanded_nodes > MAX_SVG_EXPANDED_NODES {
         return Err(SvgFallbackReason::UnsafeStructure);
     }
-    Ok(validated_styles)
+    Ok(validated_css)
 }
 
 fn collect_uses_and_styles<'a>(
@@ -821,7 +926,7 @@ fn collect_uses_and_styles<'a>(
     use_count: &mut usize,
     css_index: &mut CssRuleIndex,
     css_budget: &mut CssParseBudget,
-    validated_styles: &mut HashMap<NodeId, String>,
+    validated_css: &mut ValidatedCssCache,
 ) -> Result<(), SvgFallbackReason> {
     if depth > MAX_SVG_DEPTH {
         return Err(SvgFallbackReason::UnsafeStructure);
@@ -840,9 +945,19 @@ fn collect_uses_and_styles<'a>(
         if let Some(stripped_css) =
             parse_style_element_rules(&raw_css, id_map, css_budget, css_index)?
         {
-            validated_styles.insert(node.id(), stripped_css);
+            validated_css.style_elements.insert(node.id(), stripped_css);
         }
         return Ok(());
+    }
+    if let Some(fs) = unprefixed_attr(node, "font-size") {
+        css_budget.record_font_size(fs);
+    }
+    if let Some(raw_style) = unprefixed_attr(node, "style")
+        && let Some(canonical_style) = sanitize_inline_style(raw_style, css_budget)?
+    {
+        validated_css
+            .inline_styles
+            .insert(node.id(), canonical_style);
     }
     for child in node.children() {
         if child.is_element() {
@@ -853,7 +968,7 @@ fn collect_uses_and_styles<'a>(
                 use_count,
                 css_index,
                 css_budget,
-                validated_styles,
+                validated_css,
             )?;
         }
     }
@@ -887,12 +1002,15 @@ fn push_bounded_target(targets: &mut Vec<NodeId>, target: NodeId) -> Result<(), 
 
 /// Builds the resolved `href` and `url(#id)` adjacency list across all kept
 /// elements in SVG/CSS cascade order: presentation attributes -> `<style>` rules
-/// -> inline `style="..."`, tracking inheritable paint/marker properties and
-/// direct-parent `mask`/`clip-path` inheritance.
+/// -> canonicalized inline `style="..."`, tracking inheritable paint/marker
+/// properties, direct-parent `mask`/`clip-path` inheritance, and `context-fill`/
+/// `context-stroke` usage.
+#[allow(clippy::too_many_arguments)]
 fn collect_node_references<'a>(
     node: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
     css_index: &CssRuleIndex,
+    validated_css: &ValidatedCssCache,
     parent_inherited: &[Vec<NodeId>; NUM_INHERITABLE_SLOTS],
     parent_direct: &[Vec<NodeId>; NUM_DIRECT_SLOTS],
     depth: usize,
@@ -910,19 +1028,26 @@ fn collect_node_references<'a>(
         return Ok(());
     }
 
+    // Reject extreme arc-subdivision radii before `usvg`/`svgtypes` converts them via kurbo.
+    if estimate_shape_arc_cubics(node, ctx.max_font_size) > MAX_SVG_EXPANDED_NODES {
+        return Err(SvgFallbackReason::UnsafeStructure);
+    }
+
     let mut node_edges: Vec<(NodeId, usize)> = Vec::new();
     let mut layer1_urls: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
-    let mut layer1_cleared = [false; NUM_INHERITABLE_SLOTS];
+    let mut layer1_overrides_parent = [false; NUM_INHERITABLE_SLOTS];
     let mut layer1_inherited = [false; NUM_INHERITABLE_SLOTS];
     let mut css_urls: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
     let mut css_important_url = [false; NUM_INHERITABLE_SLOTS];
     let mut css_inherited = [false; NUM_INHERITABLE_SLOTS];
     let mut css_important_inherit = [false; NUM_INHERITABLE_SLOTS];
     let mut style_urls: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
-    let mut style_cleared = [false; NUM_INHERITABLE_SLOTS];
+    let mut style_overrides_parent = [false; NUM_INHERITABLE_SLOTS];
+    let mut style_overrides_lower = [false; NUM_INHERITABLE_SLOTS];
     let mut style_inherited = [false; NUM_INHERITABLE_SLOTS];
-    let mut saw_invalid_decl_in_style = false;
     let mut self_direct: [Vec<NodeId>; NUM_DIRECT_SLOTS] = Default::default();
+    let mut inherits_direct = [false; NUM_DIRECT_SLOTS];
+    let mut uses_context_paint = false;
     let mut extra_edges: Vec<NodeId> = Vec::new();
 
     let mut use_target_node: Option<Node<'a, 'a>> = None;
@@ -940,19 +1065,14 @@ fn collect_node_references<'a>(
         )?;
     }
 
-    // Layer 1: XML presentation attributes (defer inline `style` to Layer 3).
-    let mut inline_style_raw: Option<&str> = None;
+    // Layer 1: Unprefixed XML presentation attributes (inline `style` is deferred to Layer 3).
     for attr in node.attributes() {
         if attr.namespace().is_some() {
             continue;
         }
         let attr_name = attr.name();
         let attr_val = attr.value();
-        if !is_allowed_attribute(local_name, attr_name, attr_val) {
-            continue;
-        }
-        if attr_name == "style" {
-            inline_style_raw = Some(attr_val);
+        if !is_allowed_attribute(local_name, attr_name, attr_val) || attr_name == "style" {
             continue;
         }
         let sanitized_opt = if attribute_needs_css_check(attr_name, attr_val) {
@@ -964,7 +1084,7 @@ fn collect_node_references<'a>(
             None
         };
         let val_str = sanitized_opt.as_deref().unwrap_or(attr_val);
-        let trimmed = val_str.trim();
+        let trimmed = trim_css_ascii(val_str);
         let urls = if sanitized_opt.is_some() {
             extract_url_fragment_ids(val_str)
         } else {
@@ -973,21 +1093,35 @@ fn collect_node_references<'a>(
 
         let inh_slots = inheritable_slots_for_name(attr_name);
         if !inh_slots.is_empty() {
-            if trimmed.eq_ignore_ascii_case("inherit") {
+            let xml_recognized = is_exact_lowercase_xml_inheritable_prop(attr_name);
+            if val_str.trim().eq_ignore_ascii_case("inherit") {
                 for &slot in inh_slots {
                     layer1_inherited[slot as usize] = true;
                 }
+            } else if is_context_paint_value(trimmed) {
+                if matches!(attr_name, "fill" | "stroke") {
+                    uses_context_paint = true;
+                }
+                if xml_recognized {
+                    for &slot in inh_slots {
+                        layer1_overrides_parent[slot as usize] = true;
+                    }
+                }
             } else if !urls.is_empty() {
                 for &slot in inh_slots {
+                    let idx = slot as usize;
+                    if xml_recognized {
+                        layer1_overrides_parent[idx] = true;
+                    }
                     for frag in &urls {
                         if let Some(&target_node) = id_map.get(*frag) {
-                            push_bounded_target(&mut layer1_urls[slot as usize], target_node.id())?;
+                            push_bounded_target(&mut layer1_urls[idx], target_node.id())?;
                         }
                     }
                 }
-            } else if !trimmed.is_empty() && is_exact_lowercase_inheritable_prop(attr_name) {
+            } else if !trimmed.is_empty() && xml_recognized {
                 for &slot in inh_slots {
-                    layer1_cleared[slot as usize] = true;
+                    layer1_overrides_parent[slot as usize] = true;
                 }
             }
             continue;
@@ -995,7 +1129,8 @@ fn collect_node_references<'a>(
 
         if let Some(dslot) = direct_slot_for_name(attr_name) {
             let d_idx = dslot as usize;
-            if trimmed.eq_ignore_ascii_case("inherit") {
+            if val_str.trim().eq_ignore_ascii_case("inherit") {
+                inherits_direct[d_idx] = true;
                 for &target_id in &parent_direct[d_idx] {
                     push_bounded_target(&mut self_direct[d_idx], target_id)?;
                 }
@@ -1015,13 +1150,11 @@ fn collect_node_references<'a>(
         }
     }
 
-    // Layer 2: Matching `<style>` CSS rules (using the deduplicated winning `id` only).
-    let classes: Vec<&str> = node
-        .attribute("class")
+    // Layer 2: Matching `<style>` CSS rules (using unprefixed `class` and winning `id` only).
+    let classes: Vec<&str> = unprefixed_attr(node, "class")
         .map(|raw| raw.split_ascii_whitespace().collect())
         .unwrap_or_default();
-    let effective_id = node
-        .attribute("id")
+    let effective_id = unprefixed_attr(node, "id")
         .filter(|id| id_map.get(id).is_some_and(|n| n.id() == node.id()));
     let mut matched_css = Vec::new();
     css_index.collect_matching(
@@ -1067,82 +1200,87 @@ fn collect_node_references<'a>(
                 }
                 CssRefProp::Direct(dslot) => {
                     let d_idx = *dslot as usize;
+                    inherits_direct[d_idx] = true;
                     for &target_id in &parent_direct[d_idx] {
                         push_bounded_target(&mut self_direct[d_idx], target_id)?;
                     }
                 }
                 CssRefProp::AnyElement => {}
             },
+            CssRuleEffect::ContextPaint => {
+                uses_context_paint = true;
+            }
         }
     }
 
-    // Layer 3: Inline `style="..."` attribute (highest precedence except `!important` CSS).
-    if let Some(attr_val) = inline_style_raw
-        && let Some(stripped) = sanitize_inline_style(attr_val)
-    {
+    // Layer 3: Canonicalized inline `style="..."` declarations (guaranteed to match
+    // what `serialize_node` emits and what `simplecss::DeclarationTokenizer` parses).
+    if let Some(canonical_style) = validated_css.inline_styles.get(&node.id()) {
+        let parsed = parse_simplecss_declarations(canonical_style, None)?;
         let mut saw_url_in_style = [false; NUM_INHERITABLE_SLOTS];
         let mut saw_inherit_in_style = [false; NUM_INHERITABLE_SLOTS];
 
-        for decl in split_css_declarations(&stripped) {
-            let trimmed_decl = decl.trim();
-            if trimmed_decl.is_empty() {
-                continue;
-            }
-            let Some((prop_raw, val_raw)) = trimmed_decl.split_once(':') else {
-                saw_invalid_decl_in_style = true;
-                for frag in extract_url_fragment_ids(trimmed_decl) {
-                    if let Some(&target_node) = id_map.get(frag) {
-                        extra_edges.push(target_node.id());
-                    }
-                }
-                continue;
-            };
-            let decl_valid = is_simplecss_valid_declaration(prop_raw, val_raw);
-            if !decl_valid {
-                saw_invalid_decl_in_style = true;
-            }
-            let prop_norm = normalize_css_prop_name(prop_raw);
-            let (val_clean, _) = split_css_important(val_raw);
-            let urls = extract_url_fragment_ids(val_clean);
+        for decl in parsed.declarations {
+            let css_recognized = is_exact_lowercase_css_inheritable_prop(decl.name);
+            let urls = extract_url_fragment_ids(decl.value);
+            let inh_slots = inheritable_slots_for_name(decl.name);
 
-            let inh_slots = inheritable_slots_for_name(prop_norm);
             if !inh_slots.is_empty() {
-                if val_clean.eq_ignore_ascii_case("inherit") {
+                if decl.value.eq_ignore_ascii_case("inherit") {
                     for &slot in inh_slots {
                         let idx = slot as usize;
                         style_inherited[idx] = true;
                         saw_inherit_in_style[idx] = true;
-                        style_cleared[idx] = false;
+                        style_overrides_parent[idx] = false;
+                        if css_recognized {
+                            style_overrides_lower[idx] = true;
+                        }
+                    }
+                } else if is_context_paint_value(decl.value) {
+                    if matches!(decl.name, "fill" | "stroke") {
+                        uses_context_paint = true;
+                    }
+                    if css_recognized {
+                        for &slot in inh_slots {
+                            let idx = slot as usize;
+                            if !saw_url_in_style[idx] && !saw_inherit_in_style[idx] {
+                                style_overrides_parent[idx] = true;
+                                style_overrides_lower[idx] = true;
+                            }
+                        }
                     }
                 } else if !urls.is_empty() {
                     for &slot in inh_slots {
                         let idx = slot as usize;
                         saw_url_in_style[idx] = true;
-                        style_cleared[idx] = false;
+                        if css_recognized {
+                            if !saw_inherit_in_style[idx] {
+                                style_overrides_parent[idx] = true;
+                            }
+                            style_overrides_lower[idx] = true;
+                        }
                         for frag in &urls {
                             if let Some(&target_node) = id_map.get(*frag) {
                                 push_bounded_target(&mut style_urls[idx], target_node.id())?;
                             }
                         }
                     }
-                } else if !val_clean.is_empty()
-                    && decl_valid
-                    && !saw_invalid_decl_in_style
-                    && is_exact_lowercase_inheritable_prop(prop_norm)
-                {
+                } else if !decl.value.is_empty() && css_recognized {
                     for &slot in inh_slots {
                         let idx = slot as usize;
                         if !saw_url_in_style[idx] && !saw_inherit_in_style[idx] {
-                            style_cleared[idx] = true;
+                            style_overrides_parent[idx] = true;
+                            style_overrides_lower[idx] = true;
                         }
                     }
                 }
                 continue;
             }
 
-            if let Some(dslot) = direct_slot_for_name(prop_norm) {
+            if let Some(dslot) = direct_slot_for_name(decl.name) {
                 let d_idx = dslot as usize;
-                if val_clean.eq_ignore_ascii_case("inherit") {
+                if decl.value.eq_ignore_ascii_case("inherit") {
+                    inherits_direct[d_idx] = true;
                     for &target_id in &parent_direct[d_idx] {
                         push_bounded_target(&mut self_direct[d_idx], target_id)?;
                     }
@@ -1163,23 +1301,30 @@ fn collect_node_references<'a>(
         }
     }
 
+    if inherits_direct.iter().any(|&v| v) {
+        ctx.node_inherits_direct.insert(node.id(), inherits_direct);
+    }
+    if uses_context_paint {
+        ctx.node_uses_context_paint.insert(node.id());
+    }
+
     // Combine cascade layers conservatively so our target sets are always a superset of `usvg`.
+    // Note: `layer1_inherited` / `css_inherited` always keep `inherits_parent = true` because
+    // `usvg`'s `resolve_inherit` copies an ancestor's `important: true` flag onto the node,
+    // which then outranks even inline `style="..."` declarations.
     let mut child_inherited: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
     let mut own_inheritable: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
     for idx in 0..NUM_INHERITABLE_SLOTS {
-        let style_set_url = !style_urls[idx].is_empty();
-        let layer1_set_url = !layer1_urls[idx].is_empty();
-        let clean_style_override =
-            !saw_invalid_decl_in_style && (style_cleared[idx] || style_set_url);
-
-        let inherits_parent = if style_inherited[idx] || css_important_inherit[idx] {
+        let inherits_parent = if style_inherited[idx]
+            || css_important_inherit[idx]
+            || css_inherited[idx]
+            || layer1_inherited[idx]
+        {
             true
-        } else if clean_style_override {
+        } else if style_overrides_parent[idx] {
             false
-        } else if css_inherited[idx] || layer1_inherited[idx] {
-            true
         } else {
-            !layer1_cleared[idx] && !layer1_set_url
+            !layer1_overrides_parent[idx]
         };
 
         if inherits_parent {
@@ -1188,15 +1333,13 @@ fn collect_node_references<'a>(
             }
         }
 
-        let style_cleanly_replaces_lower = !saw_invalid_decl_in_style
-            && (style_cleared[idx] || style_set_url || style_inherited[idx]);
-        if !style_cleanly_replaces_lower {
+        if !style_overrides_lower[idx] {
             for &target_id in &layer1_urls[idx] {
                 push_bounded_target(&mut child_inherited[idx], target_id)?;
                 push_bounded_target(&mut own_inheritable[idx], target_id)?;
             }
         }
-        if css_important_url[idx] || !style_cleanly_replaces_lower {
+        if css_important_url[idx] || !style_overrides_lower[idx] {
             for &target_id in &css_urls[idx] {
                 push_bounded_target(&mut child_inherited[idx], target_id)?;
                 push_bounded_target(&mut own_inheritable[idx], target_id)?;
@@ -1208,24 +1351,68 @@ fn collect_node_references<'a>(
         }
     }
 
-    let mid_slot_idx = InheritableSlot::MarkerMid as usize;
-    let needs_mid_mult =
-        receives_inherited_paint(local_name) && !child_inherited[mid_slot_idx].is_empty();
-    let mid_mult = if needs_mid_mult {
-        if let Some(target_node) = use_target_node {
-            estimate_use_mid_count(target_node, id_map, &mut ctx.use_mid_memo)
+    if local_name == "use" {
+        // Defer `<use>` paint/marker/mask/clip-path edge multiplication until Phase 2,
+        // once `node_inherits_direct` and `node_uses_context_paint` are populated for
+        // forward-referenced targets across the entire document.
+        ctx.use_records.push(UseEdgeRecord {
+            node_id: node.id(),
+            target_node_id: use_target_node.map(|n| n.id()),
+            child_inherited: child_inherited.clone(),
+            self_direct: self_direct.clone(),
+        });
+    } else if is_paint_receiving_leaf(local_name) {
+        let mid_slot_idx = InheritableSlot::MarkerMid as usize;
+        let mid_mult = if !child_inherited[mid_slot_idx].is_empty() {
+            estimate_marker_mid_count(node, ctx.max_font_size)
         } else {
-            estimate_marker_mid_count(node)
-        }
-    } else {
-        1
-    };
+            1
+        };
 
-    if receives_inherited_paint(local_name) {
         for (idx, targets) in child_inherited.iter().enumerate() {
             let mult = if idx == mid_slot_idx { mid_mult } else { 1 };
             for &target_id in targets {
                 push_ref_edge(&mut node_edges, target_id, mult, &mut ctx.total_ref_edges)?;
+            }
+        }
+        for targets in &self_direct {
+            for &target_id in targets {
+                push_ref_edge(&mut node_edges, target_id, 1, &mut ctx.total_ref_edges)?;
+            }
+        }
+
+        if is_markerable_shape(local_name) {
+            let mut paint_targets = Vec::new();
+            for slot in [InheritableSlot::Fill, InheritableSlot::Stroke] {
+                for &tid in &child_inherited[slot as usize] {
+                    if !paint_targets.contains(&tid) {
+                        paint_targets.push(tid);
+                    }
+                }
+            }
+            if !paint_targets.is_empty() {
+                let mut marker_refs = Vec::new();
+                for slot in [
+                    InheritableSlot::MarkerStart,
+                    InheritableSlot::MarkerMid,
+                    InheritableSlot::MarkerEnd,
+                ] {
+                    let mult = if slot == InheritableSlot::MarkerMid {
+                        mid_mult
+                    } else {
+                        1
+                    };
+                    for &mid in &child_inherited[slot as usize] {
+                        marker_refs.push((mid, mult));
+                    }
+                }
+                if !marker_refs.is_empty() {
+                    ctx.shape_context_checks.push(ShapeContextPaintRecord {
+                        node_id: node.id(),
+                        paint_targets,
+                        marker_refs,
+                    });
+                }
             }
         }
     } else if !is_non_rendering_element(local_name) {
@@ -1234,9 +1421,6 @@ fn collect_node_references<'a>(
                 push_ref_edge(&mut node_edges, target_id, 1, &mut ctx.total_ref_edges)?;
             }
         }
-    }
-
-    if !is_non_rendering_element(local_name) {
         for targets in &self_direct {
             for &target_id in targets {
                 push_ref_edge(&mut node_edges, target_id, 1, &mut ctx.total_ref_edges)?;
@@ -1263,6 +1447,7 @@ fn collect_node_references<'a>(
                 child,
                 id_map,
                 css_index,
+                validated_css,
                 &child_inherited,
                 &self_direct,
                 depth + 1,
@@ -1273,49 +1458,369 @@ fn collect_node_references<'a>(
     Ok(())
 }
 
+/// Phase 2: Resolves multiplicative reference weights for `<use>` elements
+/// (inheriting `fill`/`stroke` into multi-shape targets, `marker-start`/`mid`/`end`
+/// into multi-shape/multi-vertex targets, and `mask="inherit"`/`clip-path="inherit"`
+/// propagated through `<use>` cloning) as well as `context-fill`/`context-stroke`
+/// paint amplification inside `<marker>` subtrees.
+fn finalize_use_and_context_edges<'a>(
+    doc: &'a Document<'a>,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    ctx: &mut RefCollectCtx,
+) -> Result<(), SvgFallbackReason> {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
+
+    let mut paint_shape_memo: HashMap<NodeId, usize> = HashMap::new();
+    let mut marker_shape_memo: HashMap<NodeId, usize> = HashMap::new();
+    let mut mid_memo: HashMap<NodeId, usize> = HashMap::new();
+    let mut direct_inherit_memos: [HashMap<NodeId, usize>; NUM_DIRECT_SLOTS] = Default::default();
+    let mut context_paint_memo: HashMap<NodeId, usize> = HashMap::new();
+    let has_context_paint = !ctx.node_uses_context_paint.is_empty();
+
+    let use_records = std::mem::take(&mut ctx.use_records);
+    for record in use_records {
+        let target_node = record.target_node_id.and_then(|id| doc.get_node(id));
+
+        let has_paint = !record.child_inherited[InheritableSlot::Fill as usize].is_empty()
+            || !record.child_inherited[InheritableSlot::Stroke as usize].is_empty();
+        let has_end_marker = !record.child_inherited[InheritableSlot::MarkerStart as usize]
+            .is_empty()
+            || !record.child_inherited[InheritableSlot::MarkerEnd as usize].is_empty();
+        let has_mid_marker =
+            !record.child_inherited[InheritableSlot::MarkerMid as usize].is_empty();
+
+        let mut paint_mult = if has_paint {
+            if let Some(target) = target_node {
+                estimate_use_paint_shape_count(target, id_map, &mut paint_shape_memo)
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        let marker_shape_mult = if has_end_marker {
+            if let Some(target) = target_node {
+                estimate_use_marker_shape_count(target, id_map, &mut marker_shape_memo)
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        let mid_mult = if has_mid_marker {
+            if let Some(target) = target_node {
+                estimate_use_mid_count(target, id_map, ctx.max_font_size, &mut mid_memo)
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+
+        if has_context_paint && has_paint {
+            let mut extra_cf = 0usize;
+            if let Some(target) = target_node {
+                let target_cf = estimate_context_paint_count(
+                    target,
+                    id_map,
+                    &ctx.refs,
+                    &ctx.node_uses_context_paint,
+                    &mut context_paint_memo,
+                );
+                extra_cf = extra_cf.saturating_add(target_cf).min(CAP);
+            }
+            if has_end_marker || has_mid_marker {
+                for slot in [
+                    InheritableSlot::MarkerStart,
+                    InheritableSlot::MarkerMid,
+                    InheritableSlot::MarkerEnd,
+                ] {
+                    let m_mult = if slot == InheritableSlot::MarkerMid {
+                        mid_mult
+                    } else {
+                        marker_shape_mult
+                    };
+                    for &mid in &record.child_inherited[slot as usize] {
+                        if let Some(marker_node) = doc.get_node(mid) {
+                            let cf = estimate_context_paint_count(
+                                marker_node,
+                                id_map,
+                                &ctx.refs,
+                                &ctx.node_uses_context_paint,
+                                &mut context_paint_memo,
+                            );
+                            extra_cf = extra_cf.saturating_add(m_mult.saturating_mul(cf)).min(CAP);
+                        }
+                    }
+                }
+            }
+            paint_mult = paint_mult.saturating_add(extra_cf).min(CAP);
+        }
+
+        let node_edges = ctx.refs.entry(record.node_id).or_default();
+        for (idx, targets) in record.child_inherited.iter().enumerate() {
+            let mult = match idx {
+                0 | 1 => paint_mult,
+                2 | 4 => marker_shape_mult,
+                3 => mid_mult,
+                _ => 1,
+            };
+            for &target_id in targets {
+                push_ref_edge(node_edges, target_id, mult, &mut ctx.total_ref_edges)?;
+            }
+        }
+
+        for (d_idx, targets) in record.self_direct.iter().enumerate() {
+            if targets.is_empty() {
+                continue;
+            }
+            let inherited_count = if let Some(target) = target_node {
+                estimate_use_direct_inherit_count(
+                    target,
+                    d_idx,
+                    id_map,
+                    &ctx.node_inherits_direct,
+                    &mut direct_inherit_memos[d_idx],
+                )
+            } else {
+                0
+            };
+            let mult = 1usize.saturating_add(inherited_count).min(CAP);
+            for &target_id in targets {
+                push_ref_edge(node_edges, target_id, mult, &mut ctx.total_ref_edges)?;
+            }
+        }
+    }
+
+    if has_context_paint {
+        let shape_checks = std::mem::take(&mut ctx.shape_context_checks);
+        for record in shape_checks {
+            let mut extra_cf = 0usize;
+            for &(marker_id, marker_mult) in &record.marker_refs {
+                if let Some(marker_node) = doc.get_node(marker_id) {
+                    let cf = estimate_context_paint_count(
+                        marker_node,
+                        id_map,
+                        &ctx.refs,
+                        &ctx.node_uses_context_paint,
+                        &mut context_paint_memo,
+                    );
+                    extra_cf = extra_cf
+                        .saturating_add(marker_mult.saturating_mul(cf))
+                        .min(CAP);
+                }
+            }
+            if extra_cf > 0 {
+                let node_edges = ctx.refs.entry(record.node_id).or_default();
+                for &paint_id in &record.paint_targets {
+                    push_ref_edge(node_edges, paint_id, extra_cf, &mut ctx.total_ref_edges)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Computes an upper bound on cubic Bezier segments emitted by
+/// `kurbo::Arc::to_cubic_beziers(0.1)` for `quarter_arcs` quarter-ellipses of
+/// radius `max_radius` (matching `usvg::parser::shapes` and
+/// `svgtypes::SimplifyingPathParser`).
+fn estimate_arc_cubics(max_radius: f64, quarter_arcs: usize) -> usize {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
+    if quarter_arcs == 0 {
+        return 0;
+    }
+    if !max_radius.is_finite() || max_radius < 0.0 {
+        return CAP;
+    }
+    let scaled_err = max_radius / 0.1;
+    if !scaled_err.is_finite() {
+        return CAP;
+    }
+    let n_err = (1.1163 * scaled_err).powf(1.0 / 6.0).max(4.0);
+    if !n_err.is_finite() || n_err >= CAP as f64 {
+        return CAP;
+    }
+    let per_quarter = (n_err * 0.25).ceil().max(1.0);
+    let total = (per_quarter * quarter_arcs as f64).ceil();
+    if !total.is_finite() || total >= CAP as f64 {
+        CAP
+    } else {
+        (total as usize).min(CAP)
+    }
+}
+
+/// Parses an SVG length attribute into a conservative user-unit upper bound
+/// for arc subdivision estimation.
+fn parse_arc_length_upper_bound(raw: &str, max_font_size: f64) -> f64 {
+    let trimmed = trim_css_ascii(raw);
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    if let Some(pct) = trimmed.strip_suffix('%') {
+        let Ok(v) = trim_css_ascii(pct).parse::<f64>() else {
+            return 0.0;
+        };
+        if !v.is_finite() {
+            return f64::INFINITY;
+        }
+        return if v <= 0.0 {
+            0.0
+        } else {
+            v * (MAX_SVG_DIMENSION as f64 / 100.0)
+        };
+    }
+    let (numeric, unit_suffix) = ["px", "pt", "pc", "cm", "mm", "in", "em", "rem", "ex", "ch"]
+        .iter()
+        .copied()
+        .find_map(|u| {
+            let split = trimmed.len().checked_sub(u.len())?;
+            if split == 0 {
+                return None;
+            }
+            let tail = trimmed.get(split..)?;
+            tail.eq_ignore_ascii_case(u)
+                .then_some((trimmed.get(..split)?, Some(u)))
+        })
+        .unwrap_or((trimmed, None));
+    let Ok(v) = trim_css_ascii(numeric).parse::<f64>() else {
+        return 0.0;
+    };
+    if !v.is_finite() {
+        return f64::INFINITY;
+    }
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let factor = match unit_suffix {
+        Some(u) if u.eq_ignore_ascii_case("pt") => 96.0 / 72.0,
+        Some(u) if u.eq_ignore_ascii_case("pc") => 16.0,
+        Some(u) if u.eq_ignore_ascii_case("in") => 96.0,
+        Some(u) if u.eq_ignore_ascii_case("cm") => 96.0 / 2.54,
+        Some(u) if u.eq_ignore_ascii_case("mm") => 96.0 / 25.4,
+        Some(u)
+            if u.eq_ignore_ascii_case("em")
+                || u.eq_ignore_ascii_case("rem")
+                || u.eq_ignore_ascii_case("ex")
+                || u.eq_ignore_ascii_case("ch") =>
+        {
+            max_font_size.max(16.0)
+        }
+        _ => 1.0,
+    };
+    v * factor
+}
+
+/// Estimates the total cubic Bezier segments produced by arc conversion on `node`
+/// so extreme radii (`r="1e30"`, `A 1e100 1e100 ...`) are bounded even without markers.
+fn estimate_shape_arc_cubics(node: Node<'_, '_>, max_font_size: f64) -> usize {
+    match node.tag_name().name() {
+        "circle" => {
+            let r = unprefixed_attr(node, "r")
+                .map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
+            if r == 0.0 {
+                0
+            } else {
+                estimate_arc_cubics(r, 4)
+            }
+        }
+        "ellipse" => {
+            let rx = unprefixed_attr(node, "rx")
+                .map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
+            let ry = unprefixed_attr(node, "ry")
+                .map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
+            let max_r = rx.max(ry);
+            if max_r == 0.0 {
+                0
+            } else {
+                estimate_arc_cubics(max_r, 4)
+            }
+        }
+        "rect" => {
+            let rx_raw = unprefixed_attr(node, "rx");
+            let ry_raw = unprefixed_attr(node, "ry");
+            if rx_raw.is_none() && ry_raw.is_none() {
+                return 0;
+            }
+            let mut rx = rx_raw.map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
+            let mut ry = ry_raw.map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
+            if rx_raw.is_some() && ry_raw.is_none() {
+                ry = rx;
+            } else if ry_raw.is_some() && rx_raw.is_none() {
+                rx = ry;
+            }
+            if let Some(w_raw) = unprefixed_attr(node, "width") {
+                let half_w = parse_arc_length_upper_bound(w_raw, max_font_size) * 0.5;
+                if half_w.is_finite() && half_w > 0.0 {
+                    rx = rx.min(half_w);
+                }
+            }
+            if let Some(h_raw) = unprefixed_attr(node, "height") {
+                let half_h = parse_arc_length_upper_bound(h_raw, max_font_size) * 0.5;
+                if half_h.is_finite() && half_h > 0.0 {
+                    ry = ry.min(half_h);
+                }
+            }
+            let max_r = rx.max(ry);
+            if max_r == 0.0 {
+                0
+            } else {
+                estimate_arc_cubics(max_r, 4)
+            }
+        }
+        "path" => unprefixed_attr(node, "d").map_or(0, estimate_path_arc_cubics),
+        _ => 0,
+    }
+}
+
 /// Computes a conservative upper bound on the number of `marker-mid` instances
 /// `usvg` will draw for `node` (at least 1 so cycle detection always stays active).
-fn estimate_marker_mid_count(node: Node<'_, '_>) -> usize {
+fn estimate_marker_mid_count(node: Node<'_, '_>, max_font_size: f64) -> usize {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
     match node.tag_name().name() {
         "line" => 1,
-        "circle" | "ellipse" => 4,
+        "circle" | "ellipse" => estimate_shape_arc_cubics(node, max_font_size).max(4),
         "rect" => {
-            if node.attribute("rx").is_some() || node.attribute("ry").is_some() {
-                20
+            if unprefixed_attr(node, "rx").is_some() || unprefixed_attr(node, "ry").is_some() {
+                4usize
+                    .saturating_add(estimate_shape_arc_cubics(node, max_font_size).max(4))
+                    .min(CAP)
             } else {
                 4
             }
         }
         "polyline" | "polygon" => {
-            let pts = node.attribute("points").unwrap_or("");
-            let verts = count_svg_numbers(pts).saturating_div(2);
+            let pts = unprefixed_attr(node, "points").unwrap_or("");
+            let (num_count, _) = scan_svg_numbers(pts);
+            let verts = num_count.saturating_div(2);
             let segments = if node.tag_name().name() == "polygon" {
                 verts.saturating_add(1)
             } else {
                 verts
             };
-            segments.saturating_sub(2).max(1)
+            segments.saturating_sub(2).clamp(1, CAP)
         }
         "path" => {
-            let d = node.attribute("d").unwrap_or("");
-            estimate_path_segments(d).saturating_sub(2).max(1)
+            let d = unprefixed_attr(node, "d").unwrap_or("");
+            estimate_path_segments(d).saturating_sub(2).clamp(1, CAP)
         }
         _ => 1,
     }
 }
 
-/// Estimates the total `marker-mid` vertex multiplicity across all shapes reachable
-/// through a `<use>` target subtree (memoized and capped at `MAX_SVG_EXPANDED_NODES + 1`).
-fn estimate_use_mid_count<'a>(
+/// Estimates the total reachable paint-receiving shapes/text inside a `<use>`
+/// target subtree (memoized and capped at `MAX_SVG_EXPANDED_NODES + 1`).
+fn estimate_use_paint_shape_count<'a>(
     node: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
     memo: &mut HashMap<NodeId, usize>,
 ) -> usize {
     let mut visiting = HashSet::new();
-    estimate_use_mid_count_rec(node, id_map, memo, &mut visiting, 0).max(1)
+    estimate_use_paint_shape_count_rec(node, id_map, memo, &mut visiting, 0).max(1)
 }
 
-fn estimate_use_mid_count_rec<'a>(
+fn estimate_use_paint_shape_count_rec<'a>(
     node: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
     memo: &mut HashMap<NodeId, usize>,
@@ -1335,33 +1840,33 @@ fn estimate_use_mid_count_rec<'a>(
     }
 
     let name = node.tag_name().name();
-    let mut total = match name {
-        "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
-            estimate_marker_mid_count(node)
+    let mut total = if is_paint_receiving_leaf(name) {
+        1
+    } else if name == "use" {
+        if let Some(frag) = extract_href_fragment(node, Some(id_map))
+            && let Some(&target) = id_map.get(frag)
+        {
+            estimate_use_paint_shape_count_rec(target, id_map, memo, visiting, depth + 1)
+        } else {
+            0
         }
-        "use" => {
-            if let Some(frag) = extract_href_fragment(node, Some(id_map))
-                && let Some(&target) = id_map.get(frag)
-            {
-                estimate_use_mid_count_rec(target, id_map, memo, visiting, depth + 1)
-            } else {
-                0
-            }
-        }
-        _ => 0,
+    } else {
+        0
     };
 
-    for child in node.children() {
-        if child.is_element() {
-            total = total
-                .saturating_add(estimate_use_mid_count_rec(
-                    child,
-                    id_map,
-                    memo,
-                    visiting,
-                    depth + 1,
-                ))
-                .min(CAP);
+    if name != "style" {
+        for child in node.children() {
+            if child.is_element() {
+                total = total
+                    .saturating_add(estimate_use_paint_shape_count_rec(
+                        child,
+                        id_map,
+                        memo,
+                        visiting,
+                        depth + 1,
+                    ))
+                    .min(CAP);
+            }
         }
     }
 
@@ -1370,10 +1875,342 @@ fn estimate_use_mid_count_rec<'a>(
     total
 }
 
-fn count_svg_numbers(s: &str) -> usize {
+/// Estimates the total reachable markerable shapes inside a `<use>` target subtree
+/// (memoized and capped at `MAX_SVG_EXPANDED_NODES + 1`).
+fn estimate_use_marker_shape_count<'a>(
+    node: Node<'a, 'a>,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    memo: &mut HashMap<NodeId, usize>,
+) -> usize {
+    let mut visiting = HashSet::new();
+    estimate_use_marker_shape_count_rec(node, id_map, memo, &mut visiting, 0).max(1)
+}
+
+fn estimate_use_marker_shape_count_rec<'a>(
+    node: Node<'a, 'a>,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    memo: &mut HashMap<NodeId, usize>,
+    visiting: &mut HashSet<NodeId>,
+    depth: usize,
+) -> usize {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
+    if depth > MAX_SVG_DEPTH || !is_kept_element(node) {
+        return 0;
+    }
+    let node_id = node.id();
+    if let Some(&cached) = memo.get(&node_id) {
+        return cached;
+    }
+    if !visiting.insert(node_id) {
+        return CAP;
+    }
+
+    let name = node.tag_name().name();
+    let mut total = if is_markerable_shape(name) {
+        1
+    } else if name == "use" {
+        if let Some(frag) = extract_href_fragment(node, Some(id_map))
+            && let Some(&target) = id_map.get(frag)
+        {
+            estimate_use_marker_shape_count_rec(target, id_map, memo, visiting, depth + 1)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    if name != "style" {
+        for child in node.children() {
+            if child.is_element() {
+                total = total
+                    .saturating_add(estimate_use_marker_shape_count_rec(
+                        child,
+                        id_map,
+                        memo,
+                        visiting,
+                        depth + 1,
+                    ))
+                    .min(CAP);
+            }
+        }
+    }
+
+    visiting.remove(&node_id);
+    memo.insert(node_id, total);
+    total
+}
+
+/// Estimates the total `marker-mid` vertex multiplicity across all shapes reachable
+/// through a `<use>` target subtree (memoized and capped at `MAX_SVG_EXPANDED_NODES + 1`).
+fn estimate_use_mid_count<'a>(
+    node: Node<'a, 'a>,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    max_font_size: f64,
+    memo: &mut HashMap<NodeId, usize>,
+) -> usize {
+    let mut visiting = HashSet::new();
+    estimate_use_mid_count_rec(node, id_map, max_font_size, memo, &mut visiting, 0).max(1)
+}
+
+fn estimate_use_mid_count_rec<'a>(
+    node: Node<'a, 'a>,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    max_font_size: f64,
+    memo: &mut HashMap<NodeId, usize>,
+    visiting: &mut HashSet<NodeId>,
+    depth: usize,
+) -> usize {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
+    if depth > MAX_SVG_DEPTH || !is_kept_element(node) {
+        return 0;
+    }
+    let node_id = node.id();
+    if let Some(&cached) = memo.get(&node_id) {
+        return cached;
+    }
+    if !visiting.insert(node_id) {
+        return CAP;
+    }
+
+    let name = node.tag_name().name();
+    let mut total = if is_markerable_shape(name) {
+        estimate_marker_mid_count(node, max_font_size)
+    } else if name == "use" {
+        if let Some(frag) = extract_href_fragment(node, Some(id_map))
+            && let Some(&target) = id_map.get(frag)
+        {
+            estimate_use_mid_count_rec(target, id_map, max_font_size, memo, visiting, depth + 1)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    if name != "style" {
+        for child in node.children() {
+            if child.is_element() {
+                total = total
+                    .saturating_add(estimate_use_mid_count_rec(
+                        child,
+                        id_map,
+                        max_font_size,
+                        memo,
+                        visiting,
+                        depth + 1,
+                    ))
+                    .min(CAP);
+            }
+        }
+    }
+
+    visiting.remove(&node_id);
+    memo.insert(node_id, total);
+    total
+}
+
+/// Counts elements reachable from a `<use>` target along contiguous
+/// `mask="inherit"` / `clip-path="inherit"` chains (including nested `<use>`
+/// elements that also specify `inherit`), modeling `usvg::parse_svg_use_element`.
+fn estimate_use_direct_inherit_count<'a>(
+    node: Node<'a, 'a>,
+    slot_idx: usize,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    node_inherits_direct: &HashMap<NodeId, [bool; NUM_DIRECT_SLOTS]>,
+    memo: &mut HashMap<NodeId, usize>,
+) -> usize {
+    let mut visiting = HashSet::new();
+    estimate_use_direct_inherit_count_rec(
+        node,
+        slot_idx,
+        id_map,
+        node_inherits_direct,
+        memo,
+        &mut visiting,
+        0,
+    )
+}
+
+fn estimate_use_direct_inherit_count_rec<'a>(
+    node: Node<'a, 'a>,
+    slot_idx: usize,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    node_inherits_direct: &HashMap<NodeId, [bool; NUM_DIRECT_SLOTS]>,
+    memo: &mut HashMap<NodeId, usize>,
+    visiting: &mut HashSet<NodeId>,
+    depth: usize,
+) -> usize {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
+    if depth > MAX_SVG_DEPTH || !is_kept_element(node) {
+        return 0;
+    }
+    let node_id = node.id();
+    if !node_inherits_direct
+        .get(&node_id)
+        .is_some_and(|flags| flags[slot_idx])
+    {
+        return 0;
+    }
+    if let Some(&cached) = memo.get(&node_id) {
+        return cached;
+    }
+    if !visiting.insert(node_id) {
+        return CAP;
+    }
+
+    let name = node.tag_name().name();
+    let mut total = 1usize;
+    if name == "use"
+        && let Some(frag) = extract_href_fragment(node, Some(id_map))
+        && let Some(&target) = id_map.get(frag)
+    {
+        total = total
+            .saturating_add(estimate_use_direct_inherit_count_rec(
+                target,
+                slot_idx,
+                id_map,
+                node_inherits_direct,
+                memo,
+                visiting,
+                depth + 1,
+            ))
+            .min(CAP);
+    }
+
+    if name != "style" {
+        for child in node.children() {
+            if child.is_element() {
+                total = total
+                    .saturating_add(estimate_use_direct_inherit_count_rec(
+                        child,
+                        slot_idx,
+                        id_map,
+                        node_inherits_direct,
+                        memo,
+                        visiting,
+                        depth + 1,
+                    ))
+                    .min(CAP);
+            }
+        }
+    }
+
+    visiting.remove(&node_id);
+    memo.insert(node_id, total);
+    total
+}
+
+/// Counts reachable elements using `context-fill`/`context-stroke` inside a
+/// `<marker>` (or `<use>` target) subtree, including nested marker edges, so
+/// `usvg`'s `process_context_paint` pattern cloning cannot amplify exponentially.
+fn estimate_context_paint_count<'a>(
+    node: Node<'a, 'a>,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    refs: &HashMap<NodeId, Vec<(NodeId, usize)>>,
+    node_uses_context_paint: &HashSet<NodeId>,
+    memo: &mut HashMap<NodeId, usize>,
+) -> usize {
+    let mut visiting = HashSet::new();
+    estimate_context_paint_count_rec(
+        node,
+        id_map,
+        refs,
+        node_uses_context_paint,
+        memo,
+        &mut visiting,
+        0,
+    )
+}
+
+fn estimate_context_paint_count_rec<'a>(
+    node: Node<'a, 'a>,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    refs: &HashMap<NodeId, Vec<(NodeId, usize)>>,
+    node_uses_context_paint: &HashSet<NodeId>,
+    memo: &mut HashMap<NodeId, usize>,
+    visiting: &mut HashSet<NodeId>,
+    depth: usize,
+) -> usize {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
+    if depth > MAX_SVG_DEPTH || !is_kept_element(node) {
+        return 0;
+    }
+    let node_id = node.id();
+    if let Some(&cached) = memo.get(&node_id) {
+        return cached;
+    }
+    if !visiting.insert(node_id) {
+        return CAP;
+    }
+
+    let name = node.tag_name().name();
+    let mut total = usize::from(node_uses_context_paint.contains(&node_id));
+    if name == "use"
+        && let Some(frag) = extract_href_fragment(node, Some(id_map))
+        && let Some(&target) = id_map.get(frag)
+    {
+        total = total
+            .saturating_add(estimate_context_paint_count_rec(
+                target,
+                id_map,
+                refs,
+                node_uses_context_paint,
+                memo,
+                visiting,
+                depth + 1,
+            ))
+            .min(CAP);
+    }
+    if let Some(edges) = refs.get(&node_id) {
+        let doc = node.document();
+        for &(target_id, mult) in edges {
+            if let Some(target_node) = doc.get_node(target_id)
+                && target_node.tag_name().name() == "marker"
+            {
+                let nested = estimate_context_paint_count_rec(
+                    target_node,
+                    id_map,
+                    refs,
+                    node_uses_context_paint,
+                    memo,
+                    visiting,
+                    depth + 1,
+                );
+                total = total.saturating_add(nested.saturating_mul(mult)).min(CAP);
+            }
+        }
+    }
+    if name != "style" {
+        for child in node.children() {
+            if child.is_element() {
+                total = total
+                    .saturating_add(estimate_context_paint_count_rec(
+                        child,
+                        id_map,
+                        refs,
+                        node_uses_context_paint,
+                        memo,
+                        visiting,
+                        depth + 1,
+                    ))
+                    .min(CAP);
+            }
+        }
+    }
+
+    visiting.remove(&node_id);
+    memo.insert(node_id, total);
+    total
+}
+
+/// Scans SVG numeric tokens in `s`, returning `(count, sum_abs)` where `sum_abs`
+/// bounds both explicit radii and cumulative relative path displacements.
+fn scan_svg_numbers(s: &str) -> (usize, f64) {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut count = 0usize;
+    let mut sum_abs = 0.0f64;
     while i < bytes.len() {
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
@@ -1416,9 +2253,17 @@ fn count_svg_numbers(s: &str) -> usize {
                 i = exp_start;
             }
         }
+        if let Some(num_str) = s.get(start..i) {
+            let val = num_str.parse::<f64>().unwrap_or(f64::INFINITY).abs();
+            sum_abs = if val.is_finite() && sum_abs.is_finite() {
+                sum_abs + val
+            } else {
+                f64::INFINITY
+            };
+        }
         count = count.saturating_add(1);
     }
-    count
+    (count, sum_abs)
 }
 
 fn is_svg_path_cmd(b: u8) -> bool {
@@ -1446,10 +2291,66 @@ fn is_svg_path_cmd(b: u8) -> bool {
     )
 }
 
-/// Computes an upper bound on the number of path segments `usvg` creates for `d`
-/// (including `Close` segments and arc-to-cubic subdivisions).
-fn estimate_path_segments(d: &str) -> usize {
+/// Estimates cubic Bezier segments generated only by `A`/`a` arc commands in `d`,
+/// accounting for `kurbo::Arc::to_cubic_beziers(0.1)` radius & chord scaling.
+fn estimate_path_arc_cubics(d: &str) -> usize {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
     let bytes = d.as_bytes();
+    if !bytes.iter().any(|&b| matches!(b, b'A' | b'a')) {
+        return 0;
+    }
+    let (_, path_sum_abs) = scan_svg_numbers(d);
+    let max_eff_radius = if path_sum_abs.is_finite() {
+        path_sum_abs * 2.0
+    } else {
+        f64::INFINITY
+    };
+    let per_arc_cubics = estimate_arc_cubics(max_eff_radius, 4);
+
+    let mut i = 0usize;
+    let mut arc_cubics = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !is_svg_path_cmd(bytes[i]) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let cmd = bytes[i];
+        i += 1;
+        let args_start = i;
+        while i < bytes.len() && !is_svg_path_cmd(bytes[i]) {
+            i += 1;
+        }
+        if matches!(cmd, b'A' | b'a') {
+            let (nums, _) = scan_svg_numbers(&d[args_start..i]);
+            let arcs = nums.div_ceil(5);
+            arc_cubics = arc_cubics
+                .saturating_add(arcs.saturating_mul(per_arc_cubics))
+                .min(CAP);
+        }
+    }
+    arc_cubics
+}
+
+/// Computes an upper bound on the number of path segments `usvg` creates for `d`
+/// (including `Close` segments and large-radius arc-to-cubic subdivisions).
+fn estimate_path_segments(d: &str) -> usize {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
+    let bytes = d.as_bytes();
+    let has_arc = bytes.iter().any(|&b| matches!(b, b'A' | b'a'));
+    let per_arc_cubics = if has_arc {
+        let (_, path_sum_abs) = scan_svg_numbers(d);
+        let max_eff_radius = if path_sum_abs.is_finite() {
+            path_sum_abs * 2.0
+        } else {
+            f64::INFINITY
+        };
+        estimate_arc_cubics(max_eff_radius, 4)
+    } else {
+        0
+    };
+
     let mut i = 0usize;
     let mut segments = 0usize;
     while i < bytes.len() {
@@ -1466,20 +2367,21 @@ fn estimate_path_segments(d: &str) -> usize {
             i += 1;
         }
         if matches!(cmd, b'Z' | b'z') {
-            segments = segments.saturating_add(1);
+            segments = segments.saturating_add(1).min(CAP);
             continue;
         }
-        let nums = count_svg_numbers(&d[args_start..i]);
+        let (nums, _) = scan_svg_numbers(&d[args_start..i]);
         let added = match cmd {
             b'H' | b'h' | b'V' | b'v' => nums,
             b'M' | b'm' | b'L' | b'l' | b'T' | b't' => nums.div_ceil(2),
             b'Q' | b'q' | b'S' | b's' => nums.div_ceil(4),
             b'C' | b'c' => nums.div_ceil(6),
-            // Each arc consumes >=5 numeric tokens (even with glued flags) and yields <=4 cubics.
-            b'A' | b'a' => nums,
+            // Each arc consumes >=5 numeric tokens (even with glued flags) and yields
+            // up to `per_arc_cubics` cubics via `kurbo::Arc::to_cubic_beziers(0.1)`.
+            b'A' | b'a' => nums.div_ceil(5).saturating_mul(per_arc_cubics),
             _ => 0,
         };
-        segments = segments.saturating_add(added);
+        segments = segments.saturating_add(added).min(CAP);
     }
     segments
 }
@@ -1584,15 +2486,15 @@ fn measure_node_weight(
 fn validate_and_extract_svg_size(
     root: Node<'_, '_>,
 ) -> Result<Option<(f32, f32)>, SvgFallbackReason> {
-    let view_box = match root.attribute("viewBox") {
+    let view_box = match unprefixed_attr(root, "viewBox") {
         Some(raw) => Some(parse_view_box(raw)?),
         None => None,
     };
-    let width = match root.attribute("width") {
+    let width = match unprefixed_attr(root, "width") {
         Some(raw) => Some(parse_svg_length(raw)?),
         None => None,
     };
-    let height = match root.attribute("height") {
+    let height = match unprefixed_attr(root, "height") {
         Some(raw) => Some(parse_svg_length(raw)?),
         None => None,
     };
@@ -1643,10 +2545,9 @@ fn parse_view_box(raw: &str) -> Result<(f32, f32), SvgFallbackReason> {
 }
 
 fn parse_svg_length(raw: &str) -> Result<SvgLen, SvgFallbackReason> {
-    let trimmed = raw.trim();
+    let trimmed = trim_css_ascii(raw);
     if let Some(pct) = trimmed.strip_suffix('%') {
-        let value: f32 = pct
-            .trim()
+        let value: f32 = trim_css_ascii(pct)
             .parse()
             .map_err(|_| SvgFallbackReason::OversizedDimensions)?;
         if !value.is_finite() || value <= 0.0 || value > 1_000.0 {
@@ -1668,8 +2569,7 @@ fn parse_svg_length(raw: &str) -> Result<SvgLen, SvgFallbackReason> {
                 .then_some((trimmed.get(..split)?, Some(u)))
         })
         .unwrap_or((trimmed, None));
-    let value: f32 = numeric
-        .trim()
+    let value: f32 = trim_css_ascii(numeric)
         .parse()
         .map_err(|_| SvgFallbackReason::OversizedDimensions)?;
     if !value.is_finite() || value <= 0.0 || value > MAX_SVG_DIMENSION {
@@ -1690,11 +2590,53 @@ fn parse_svg_length(raw: &str) -> Result<SvgLen, SvgFallbackReason> {
     Ok(SvgLen::Absolute(px_value))
 }
 
-/// Sanitizes an inline `style="..."` attribute value, returning comment-stripped
-/// validated CSS or `None` if unsafe or structurally malformed.
-fn sanitize_inline_style(raw: &str) -> Option<String> {
-    let stripped = strip_css_comments(raw, false)?;
-    is_safe_css_stripped(&stripped).then_some(stripped)
+/// Sanitizes and canonicalizes an inline `style="..."` attribute value using the
+/// exact `simplecss 0.2.2` declaration grammar so `usvg` can only ever see the
+/// exact clean declarations analyzed by the validator.
+///
+/// Returns `Ok(None)` if the style is unsafe, empty, or fails before yielding any
+/// valid ASCII-named declaration (e.g. leading `;` or non-ASCII space before name).
+fn sanitize_inline_style(
+    raw: &str,
+    budget: &mut CssParseBudget,
+) -> Result<Option<String>, SvgFallbackReason> {
+    let Some(stripped) = strip_css_comments(raw, false) else {
+        return Ok(None);
+    };
+    if !is_safe_css_stripped(&stripped) {
+        return Ok(None);
+    }
+    let parsed = parse_simplecss_declarations(&stripped, None)?;
+    budget.inline_declarations = budget
+        .inline_declarations
+        .saturating_add(parsed.declarations.len());
+    if budget.inline_declarations > MAX_INLINE_STYLE_DECLARATIONS {
+        return Err(SvgFallbackReason::UnsafeStructure);
+    }
+    let mut canonical = String::new();
+    for decl in parsed.declarations {
+        if decl.name.eq_ignore_ascii_case("filter") {
+            return Ok(None);
+        }
+        if decl.name.eq_ignore_ascii_case("font-size") {
+            budget.record_font_size(decl.value);
+        }
+        // `usvg` only recognizes ASCII property names (`AId::from_str`, `marker`, `font`).
+        // Dropping non-ASCII names (e.g. `\u{2000}fill`) prevents parser differentials.
+        if !decl.name.is_ascii() {
+            continue;
+        }
+        if !canonical.is_empty() {
+            canonical.push_str("; ");
+        }
+        canonical.push_str(decl.name);
+        canonical.push_str(": ");
+        canonical.push_str(decl.value);
+        if decl.important {
+            canonical.push_str(" !important");
+        }
+    }
+    Ok((!canonical.is_empty()).then_some(canonical))
 }
 
 /// Sanitizes a CSS-checked presentation attribute value (such as `fill="url(#g)"`),
@@ -1751,8 +2693,8 @@ fn is_safe_css_stripped(stripped: &str) -> bool {
         let Some(close_rel) = rest.find(')') else {
             return false;
         };
-        let inner = rest[..close_rel].trim();
-        let unquoted = strip_matching_quotes(inner);
+        let inner = trim_css_ascii(&rest[..close_rel]);
+        let unquoted = strip_matching_quotes_ascii(inner);
         if !is_safe_fragment_ref(unquoted) {
             return false;
         }
@@ -1761,7 +2703,17 @@ fn is_safe_css_stripped(stripped: &str) -> bool {
     true
 }
 
-fn strip_matching_quotes(inner: &str) -> &str {
+fn strip_matching_quotes_ascii(inner: &str) -> &str {
+    if let Some(s) = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        trim_css_ascii(s)
+    } else if let Some(s) = inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        trim_css_ascii(s)
+    } else {
+        inner
+    }
+}
+
+fn strip_matching_quotes_loose(inner: &str) -> &str {
     if let Some(s) = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         s.trim()
     } else if let Some(s) = inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
@@ -1769,20 +2721,6 @@ fn strip_matching_quotes(inner: &str) -> &str {
     } else {
         inner
     }
-}
-
-/// Splits an optional trailing `!important` priority suffix from a CSS value.
-fn split_css_important(val_raw: &str) -> (&str, bool) {
-    let trimmed = val_raw.trim();
-    if let Some(prefix_len) = trimmed.len().checked_sub("important".len())
-        && let Some(tail) = trimmed.get(prefix_len..)
-        && tail.eq_ignore_ascii_case("important")
-        && let Some(before_word) = trimmed.get(..prefix_len)
-        && let Some(before_bang) = before_word.trim_end().strip_suffix('!')
-    {
-        return (before_bang.trim_end(), true);
-    }
-    (trimmed, false)
 }
 
 fn is_simplecss_name_start(ch: char) -> bool {
@@ -1793,31 +2731,9 @@ fn is_simplecss_name_char(ch: char) -> bool {
     matches!(ch, '_' | 'a'..='z' | 'A'..='Z' | '0'..='9' | '-') || (ch as u32) > 237
 }
 
-fn consume_simplecss_ident(s: &str, mut pos: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let start = pos;
-    if bytes.get(pos) == Some(&b'-') {
-        pos += 1;
-    }
-    let mut chars = s.get(pos..)?.chars();
-    let first = chars.next()?;
-    if !is_simplecss_name_start(first) {
-        return None;
-    }
-    pos += first.len_utf8();
-    for ch in chars {
-        if is_simplecss_name_char(ch) {
-            pos += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    (pos > start).then_some(pos)
-}
-
 fn skip_simplecss_spaces(bytes: &[u8], mut pos: usize) -> usize {
     while let Some(&b) = bytes.get(pos) {
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C') {
+        if is_css_ascii_whitespace_byte(b) {
             pos += 1;
         } else {
             break;
@@ -1826,120 +2742,247 @@ fn skip_simplecss_spaces(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// Returns `true` iff `(prop_raw, val_raw)` would be accepted without error by
-/// `simplecss::consume_declaration` (matching its exact ident, term, and
-/// case-sensitive `!important` grammar so malformed inline declarations cannot
-/// falsely clear inherited paints).
-fn is_simplecss_valid_declaration(prop_raw: &str, val_raw: &str) -> bool {
-    let prop = normalize_css_prop_name(prop_raw);
-    let Some(prop_end) = consume_simplecss_ident(prop, 0) else {
+/// Mirrors `simplecss::Stream::consume_ident` (including advancing past a leading
+/// `'-'` before rejecting non-name-start bytes, so term boundary behavior matches
+/// `simplecss 0.2.2` byte-for-byte).
+fn consume_simplecss_ident<'a>(s: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let start = *pos;
+    let bytes = s.as_bytes();
+    if bytes.get(*pos) == Some(&b'-') {
+        *pos += 1;
+    }
+    let mut iter = s.get(*pos..)?.chars();
+    if let Some(c) = iter.next() {
+        if is_simplecss_name_start(c) {
+            *pos += c.len_utf8();
+        } else {
+            return None;
+        }
+    }
+    for c in iter {
+        if is_simplecss_name_char(c) {
+            *pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if start == *pos {
+        return None;
+    }
+    s.get(start..*pos)
+}
+
+fn consume_simplecss_string(s: &str, pos: &mut usize) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&quote) = bytes.get(*pos) else {
         return false;
     };
-    if prop_end != prop.len() {
-        return false;
-    }
-
-    let trimmed_val = val_raw.trim();
-    // `simplecss` only recognizes exact lowercase `important`.
-    let value_part = if let Some(prefix_len) = trimmed_val.len().checked_sub("important".len())
-        && trimmed_val.get(prefix_len..) == Some("important")
-        && let Some(before_word) = trimmed_val.get(..prefix_len)
-        && let Some(before_bang) = before_word.trim_end().strip_suffix('!')
-    {
-        before_bang.trim_end()
-    } else {
-        trimmed_val
-    };
-    if value_part.is_empty() {
-        return false;
-    }
-
-    let bytes = value_part.as_bytes();
-    let mut pos = skip_simplecss_spaces(bytes, 0);
-    let mut terms = 0usize;
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        match b {
-            b'#' => {
-                pos += 1;
-                if let Some(next_pos) = consume_simplecss_ident(value_part, pos) {
-                    pos = next_pos;
-                } else {
-                    while let Some(&c) = bytes.get(pos) {
-                        if c.is_ascii_hexdigit() {
-                            pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
+    if quote == b'\'' || quote == b'"' {
+        let mut prev = quote;
+        *pos += 1;
+        while let Some(&curr) = bytes.get(*pos) {
+            if curr == quote && prev != b'\\' {
+                break;
             }
-            b'+' | b'-' | b'0'..=b'9' | b'.' => {
-                pos += 1;
-                while let Some(&c) = bytes.get(pos) {
-                    if c.is_ascii_digit() {
-                        pos += 1;
+            prev = curr;
+            *pos += 1;
+        }
+        if bytes.get(*pos) != Some(&quote) {
+            return false;
+        }
+        *pos += 1;
+        true
+    } else {
+        consume_simplecss_ident(s, pos).is_some()
+    }
+}
+
+fn consume_simplecss_term(s: &str, pos: &mut usize) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&b) = bytes.get(*pos) else {
+        return false;
+    };
+    match b {
+        b'#' => {
+            *pos += 1;
+            if consume_simplecss_ident(s, pos).is_none() {
+                while let Some(&c) = bytes.get(*pos) {
+                    if c.is_ascii_hexdigit() {
+                        *pos += 1;
                     } else {
                         break;
                     }
                 }
-                if bytes.get(pos) == Some(&b'.') {
-                    pos += 1;
-                    while let Some(&c) = bytes.get(pos) {
-                        if c.is_ascii_digit() {
-                            pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                if bytes.get(pos) == Some(&b'%') {
-                    pos += 1;
-                } else if let Some(next_pos) = consume_simplecss_ident(value_part, pos) {
-                    pos = next_pos;
+            }
+        }
+        b'+' | b'-' | b'0'..=b'9' | b'.' => {
+            *pos += 1;
+            while let Some(&c) = bytes.get(*pos) {
+                if c.is_ascii_digit() {
+                    *pos += 1;
+                } else {
+                    break;
                 }
             }
-            b'\'' | b'"' => {
-                pos += 1;
-                let mut closed = false;
-                while let Some(&c) = bytes.get(pos) {
-                    pos += 1;
-                    if c == b {
-                        closed = true;
+            if bytes.get(*pos) == Some(&b'.') {
+                *pos += 1;
+                while let Some(&c) = bytes.get(*pos) {
+                    if c.is_ascii_digit() {
+                        *pos += 1;
+                    } else {
                         break;
                     }
                 }
-                if !closed {
-                    return false;
-                }
             }
-            b',' => {
-                pos += 1;
-            }
-            _ => {
-                let Some(next_pos) = consume_simplecss_ident(value_part, pos) else {
-                    return false;
-                };
-                pos = next_pos;
-                if bytes.get(pos) == Some(&b'(') {
-                    pos += 1;
-                    while let Some(&c) = bytes.get(pos) {
-                        if c == b')' {
-                            break;
-                        }
-                        pos += 1;
-                    }
-                    if bytes.get(pos) != Some(&b')') {
-                        return false;
-                    }
-                    pos += 1;
-                }
+            if bytes.get(*pos) == Some(&b'%') {
+                *pos += 1;
+            } else {
+                let _ = consume_simplecss_ident(s, pos);
             }
         }
-        terms += 1;
-        pos = skip_simplecss_spaces(bytes, pos);
+        b'\'' | b'"' => {
+            if !consume_simplecss_string(s, pos) {
+                return false;
+            }
+        }
+        b',' => {
+            *pos += 1;
+        }
+        _ => {
+            if consume_simplecss_ident(s, pos).is_none() {
+                return false;
+            }
+            if bytes.get(*pos) == Some(&b'(') {
+                while let Some(&c) = bytes.get(*pos) {
+                    if c == b')' {
+                        break;
+                    }
+                    *pos += 1;
+                }
+                if bytes.get(*pos) != Some(&b')') {
+                    return false;
+                }
+                *pos += 1;
+            }
+        }
     }
-    terms > 0
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedCssDecl<'a> {
+    name: &'a str,
+    value: &'a str,
+    important: bool,
+}
+
+struct ParsedCssDeclList<'a> {
+    declarations: Vec<ParsedCssDecl<'a>>,
+    had_error: bool,
+    unparsed_tail: &'a str,
+}
+
+/// Mirrors `simplecss::consume_declaration` (v0.2.2) on comment-stripped input:
+/// - Skips ASCII spaces only (`' ' | '\t' | '\n' | '\r' | '\x0C'`).
+/// - Strips a single optional leading `*` (IE7 property hack).
+/// - Parses `ident : term* [! [important]] ;*` without requiring `;` between
+///   declarations after `!`, `!important`, or before `*prop`.
+/// - Trims the parsed value span identically to `simplecss` and rejects empty values.
+fn consume_simplecss_declaration<'a>(s: &'a str, pos: &mut usize) -> Option<ParsedCssDecl<'a>> {
+    let bytes = s.as_bytes();
+    *pos = skip_simplecss_spaces(bytes, *pos);
+
+    if bytes.get(*pos) == Some(&b'*') {
+        *pos += 1;
+    }
+    let name = consume_simplecss_ident(s, pos)?;
+
+    *pos = skip_simplecss_spaces(bytes, *pos);
+    if bytes.get(*pos) != Some(&b':') {
+        return None;
+    }
+    *pos += 1;
+    *pos = skip_simplecss_spaces(bytes, *pos);
+
+    let start = *pos;
+    let mut end = *pos;
+    while consume_simplecss_term(s, pos) {
+        end = *pos;
+        *pos = skip_simplecss_spaces(bytes, *pos);
+    }
+    let value = s.get(start..end)?.trim();
+
+    *pos = skip_simplecss_spaces(bytes, *pos);
+    let mut important = false;
+    if bytes.get(*pos) == Some(&b'!') {
+        *pos += 1;
+        *pos = skip_simplecss_spaces(bytes, *pos);
+        if s.get(*pos..)
+            .is_some_and(|tail| tail.starts_with("important"))
+        {
+            *pos += "important".len();
+            important = true;
+        }
+    }
+
+    *pos = skip_simplecss_spaces(bytes, *pos);
+    while bytes.get(*pos) == Some(&b';') {
+        *pos += 1;
+        *pos = skip_simplecss_spaces(bytes, *pos);
+    }
+    *pos = skip_simplecss_spaces(bytes, *pos);
+
+    if value.is_empty() {
+        return None;
+    }
+
+    Some(ParsedCssDecl {
+        name,
+        value,
+        important,
+    })
+}
+
+/// Tokenizes a declaration list (either a `<style>` block body or an inline
+/// `style="..."` value) identically to `simplecss::DeclarationTokenizer` /
+/// `simplecss::consume_declarations`, stopping at the first invalid token.
+fn parse_simplecss_declarations<'a>(
+    input: &'a str,
+    mut stylesheet_budget: Option<&mut CssParseBudget>,
+) -> Result<ParsedCssDeclList<'a>, SvgFallbackReason> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let mut declarations = Vec::new();
+    let mut had_error = false;
+    let mut unparsed_tail = "";
+
+    loop {
+        pos = skip_simplecss_spaces(bytes, pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        let decl_start = pos;
+        let Some(decl) = consume_simplecss_declaration(input, &mut pos) else {
+            had_error = true;
+            unparsed_tail = input.get(decl_start..).unwrap_or("");
+            break;
+        };
+        if let Some(ref mut budget) = stylesheet_budget {
+            budget.declarations = budget.declarations.saturating_add(1);
+            if budget.declarations > MAX_CSS_DECLARATIONS {
+                return Err(SvgFallbackReason::UnsafeStructure);
+            }
+        } else if declarations.len() >= MAX_INLINE_STYLE_DECLARATIONS {
+            return Err(SvgFallbackReason::UnsafeStructure);
+        }
+        declarations.push(decl);
+    }
+
+    Ok(ParsedCssDeclList {
+        declarations,
+        had_error,
+        unparsed_tail,
+    })
 }
 
 fn extract_url_fragment_ids(css: &str) -> Vec<&str> {
@@ -1955,7 +2998,7 @@ fn extract_url_fragment_ids(css: &str) -> Vec<&str> {
             break;
         };
         let inner = rest[..close_rel].trim();
-        let unquoted = strip_matching_quotes(inner);
+        let unquoted = strip_matching_quotes_loose(inner);
         if let Some(id) = unquoted.strip_prefix('#')
             && is_safe_fragment_id(id)
         {
@@ -1999,7 +3042,8 @@ fn is_valid_at_rule_prelude(trimmed_prelude: &str) -> bool {
     let Some(after_at) = trimmed_prelude.strip_prefix('@') else {
         return false;
     };
-    consume_simplecss_ident(after_at, 0).is_some()
+    let mut pos = 0usize;
+    consume_simplecss_ident(after_at, &mut pos).is_some()
 }
 
 fn parse_css_block_rules<'a>(
@@ -2016,6 +3060,12 @@ fn parse_css_block_rules<'a>(
         return Ok(false);
     };
     for stmt in statements {
+        let trimmed_stmt = trim_css_ascii(stmt);
+        // Top-level `;`-terminated statements in CSS 2.1 must be `@`-rules; a stray `;`
+        // inside a selector prelude causes `simplecss::consume_rule_set` to skip to `{`.
+        if !trimmed_stmt.is_empty() && !trimmed_stmt.starts_with('@') {
+            return Ok(false);
+        }
         for frag in extract_url_fragment_ids(stmt) {
             budget.rule_pairs = budget.rule_pairs.saturating_add(1);
             if budget.rule_pairs > MAX_CSS_RULE_ENTRIES {
@@ -2044,7 +3094,7 @@ fn parse_css_block_rules<'a>(
             return Err(SvgFallbackReason::UnsafeStructure);
         }
 
-        let trimmed_prelude = prelude.trim();
+        let trimmed_prelude = trim_css_ascii(prelude);
         if trimmed_prelude.starts_with('@') {
             if !is_valid_at_rule_prelude(trimmed_prelude) {
                 return Ok(false);
@@ -2096,6 +3146,10 @@ fn parse_css_block_rules<'a>(
             continue;
         }
 
+        let Some(selectors) = split_css_selectors(trimmed_prelude, budget)? else {
+            return Ok(false);
+        };
+
         let mut seen_effects: HashSet<CssRuleEffect> = HashSet::new();
         let mut unique_effects: Vec<CssRuleEffect> = Vec::new();
         let mut push_effect = |effect: CssRuleEffect| {
@@ -2104,63 +3158,55 @@ fn parse_css_block_rules<'a>(
             }
         };
 
-        for decl in split_css_declarations(body) {
-            let trimmed_decl = decl.trim();
-            if trimmed_decl.is_empty() {
-                continue;
+        let parsed_decls = parse_simplecss_declarations(body, Some(budget))?;
+        for decl in parsed_decls.declarations {
+            if decl.name.eq_ignore_ascii_case("filter") {
+                return Ok(false);
             }
-            budget.declarations = budget.declarations.saturating_add(1);
-            if budget.declarations > MAX_CSS_DECLARATIONS {
-                return Err(SvgFallbackReason::UnsafeStructure);
+            if decl.name.eq_ignore_ascii_case("font-size") {
+                budget.record_font_size(decl.value);
             }
-            let Some((prop_raw, val_raw)) = trimmed_decl.split_once(':') else {
-                for frag in extract_url_fragment_ids(trimmed_decl) {
-                    push_effect(CssRuleEffect::Url {
-                        target_id: frag.to_owned(),
-                        prop: CssRefProp::AnyElement,
-                        important: false,
-                    });
-                }
-                continue;
-            };
-            let prop_norm = normalize_css_prop_name(prop_raw);
-            let (val_clean, important) = split_css_important(val_raw);
-            let urls = extract_url_fragment_ids(val_clean);
+            let urls = extract_url_fragment_ids(decl.value);
+            let inh_slots = inheritable_slots_for_name(decl.name);
 
-            let inh_slots = inheritable_slots_for_name(prop_norm);
             if !inh_slots.is_empty() {
-                if val_clean.eq_ignore_ascii_case("inherit") {
+                if decl.value.eq_ignore_ascii_case("inherit") {
                     for &slot in inh_slots {
                         push_effect(CssRuleEffect::Inherit {
                             prop: CssRefProp::Inheritable(slot),
-                            important,
+                            important: decl.important,
                         });
                     }
+                } else if is_context_paint_value(decl.value)
+                    && (decl.name.eq_ignore_ascii_case("fill")
+                        || decl.name.eq_ignore_ascii_case("stroke"))
+                {
+                    push_effect(CssRuleEffect::ContextPaint);
                 }
                 for frag in urls {
                     for &slot in inh_slots {
                         push_effect(CssRuleEffect::Url {
                             target_id: frag.to_owned(),
                             prop: CssRefProp::Inheritable(slot),
-                            important,
+                            important: decl.important,
                         });
                     }
                 }
                 continue;
             }
 
-            if let Some(dslot) = direct_slot_for_name(prop_norm) {
-                if val_clean.eq_ignore_ascii_case("inherit") {
+            if let Some(dslot) = direct_slot_for_name(decl.name) {
+                if decl.value.eq_ignore_ascii_case("inherit") {
                     push_effect(CssRuleEffect::Inherit {
                         prop: CssRefProp::Direct(dslot),
-                        important,
+                        important: decl.important,
                     });
                 }
                 for frag in urls {
                     push_effect(CssRuleEffect::Url {
                         target_id: frag.to_owned(),
                         prop: CssRefProp::Direct(dslot),
-                        important,
+                        important: decl.important,
                     });
                 }
                 continue;
@@ -2170,14 +3216,20 @@ fn parse_css_block_rules<'a>(
                 push_effect(CssRuleEffect::Url {
                     target_id: frag.to_owned(),
                     prop: CssRefProp::AnyElement,
-                    important,
+                    important: decl.important,
+                });
+            }
+        }
+        if parsed_decls.had_error && !parsed_decls.unparsed_tail.is_empty() {
+            for frag in extract_url_fragment_ids(parsed_decls.unparsed_tail) {
+                push_effect(CssRuleEffect::Url {
+                    target_id: frag.to_owned(),
+                    prop: CssRefProp::AnyElement,
+                    important: false,
                 });
             }
         }
 
-        let Some(selectors) = split_css_selectors(trimmed_prelude, budget)? else {
-            return Ok(false);
-        };
         if unique_effects.is_empty() {
             continue;
         }
@@ -2190,7 +3242,7 @@ fn parse_css_block_rules<'a>(
             for effect in unique_effects {
                 let keep = match &effect {
                     CssRuleEffect::Url { target_id, .. } => id_map.contains_key(target_id.as_str()),
-                    CssRuleEffect::Inherit { .. } => true,
+                    CssRuleEffect::Inherit { .. } | CssRuleEffect::ContextPaint => true,
                 };
                 if keep {
                     css_index.insert(SubjectMatcher::default(), effect)?;
@@ -2218,7 +3270,7 @@ fn parse_css_block_rules<'a>(
             for effect in &unique_effects {
                 let keep = match effect {
                     CssRuleEffect::Url { target_id, .. } => id_map.contains_key(target_id.as_str()),
-                    CssRuleEffect::Inherit { .. } => true,
+                    CssRuleEffect::Inherit { .. } | CssRuleEffect::ContextPaint => true,
                 };
                 if keep {
                     css_index.insert(matcher.clone(), effect.clone())?;
@@ -2308,10 +3360,6 @@ fn css_has_top_level_brace(css: &str) -> bool {
     false
 }
 
-fn split_css_declarations(block: &str) -> Vec<&str> {
-    split_css_outside_delims(block, b';')
-}
-
 fn split_css_selectors<'a>(
     prelude: &'a str,
     budget: &mut CssParseBudget,
@@ -2344,11 +3392,17 @@ fn split_css_selectors<'a>(
                 };
                 bracket_depth = next;
             }
+            // In `simplecss::SelectorTokenizer`, a bare `/` (not `/*`) finishes the
+            // selector without error and `consume_rule_set` skips everything up to `{`.
+            // Comments are already stripped, so reject bare `/` in selector preludes.
+            b'/' if paren_depth == 0 && bracket_depth == 0 => {
+                return Ok(None);
+            }
             b',' if paren_depth == 0 && bracket_depth == 0 => {
                 let Some(slice) = prelude.get(start..i) else {
                     return Ok(None);
                 };
-                let piece = slice.trim();
+                let piece = trim_css_ascii(slice);
                 if !piece.is_empty() {
                     budget.selectors = budget.selectors.saturating_add(1);
                     if budget.selectors > MAX_CSS_SELECTORS {
@@ -2367,7 +3421,7 @@ fn split_css_selectors<'a>(
     let Some(tail) = prelude.get(start..) else {
         return Ok(None);
     };
-    let last = tail.trim();
+    let last = trim_css_ascii(tail);
     if !last.is_empty() {
         budget.selectors = budget.selectors.saturating_add(1);
         if budget.selectors > MAX_CSS_SELECTORS {
@@ -2378,49 +3432,11 @@ fn split_css_selectors<'a>(
     Ok(Some(out))
 }
 
-fn split_css_outside_delims(input: &str, delim: u8) -> Vec<&str> {
-    let mut quote: Option<u8> = None;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    for (i, b) in input.bytes().enumerate() {
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => paren_depth += 1,
-            b')' => paren_depth = paren_depth.saturating_sub(1),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            ch if ch == delim && paren_depth == 0 && bracket_depth == 0 => {
-                if let Some(piece) = input.get(start..i) {
-                    out.push(piece);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if let Some(last) = input.get(start..) {
-        out.push(last);
-    }
-    out
-}
-
-fn is_css_ident_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '-' || ch == '_'
-}
-
-/// Conservatively parses the subject (rightmost) compound selector so matching
-/// is always a superset of actual CSS selector matches (ignoring ancestor
-/// combinators, attribute selectors, and pseudo-classes/pseudo-elements).
+/// Conservatively parses the subject (rightmost) compound selector using
+/// `simplecss` ASCII combinator boundaries and `is_simplecss_name_char`
+/// identifiers so matching is always a superset of actual `simplecss` matches.
 fn parse_subject_matcher(selector: &str) -> SubjectMatcher {
-    let trimmed = selector.trim();
+    let trimmed = trim_css_ascii(selector);
     let mut quote: Option<u8> = None;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -2494,7 +3510,7 @@ fn parse_subject_matcher(selector: &str) -> SubjectMatcher {
                     chars.next();
                 }
                 while let Some(&(_, c)) = chars.peek() {
-                    if is_css_ident_char(c) {
+                    if is_simplecss_name_char(c) {
                         chars.next();
                     } else {
                         break;
@@ -2531,7 +3547,7 @@ fn parse_subject_matcher(selector: &str) -> SubjectMatcher {
             '.' => {
                 let mut ident = String::new();
                 while let Some(&(_, c)) = chars.peek() {
-                    if is_css_ident_char(c) {
+                    if is_simplecss_name_char(c) {
                         ident.push(c);
                         chars.next();
                     } else {
@@ -2546,7 +3562,7 @@ fn parse_subject_matcher(selector: &str) -> SubjectMatcher {
             '#' => {
                 let mut ident = String::new();
                 while let Some(&(_, c)) = chars.peek() {
-                    if is_css_ident_char(c) {
+                    if is_simplecss_name_char(c) {
                         ident.push(c);
                         chars.next();
                     } else {
@@ -2558,11 +3574,11 @@ fn parse_subject_matcher(selector: &str) -> SubjectMatcher {
                 }
                 matcher.ids.push(ident);
             }
-            c if c.is_alphabetic() || c == '_' || c == '-' => {
+            c if is_simplecss_name_start(c) || c == '-' => {
                 let mut ident = String::new();
                 ident.push(c);
                 while let Some(&(_, next_c)) = chars.peek() {
-                    if is_css_ident_char(next_c) {
+                    if is_simplecss_name_char(next_c) {
                         ident.push(next_c);
                         chars.next();
                     } else {
@@ -2575,7 +3591,6 @@ fn parse_subject_matcher(selector: &str) -> SubjectMatcher {
                 }
                 matcher.tag = Some(ident.to_ascii_lowercase());
             }
-            c if c.is_whitespace() => {}
             _ => return SubjectMatcher::default(),
         }
     }
@@ -2752,7 +3767,7 @@ fn serialize_node<'a>(
     depth: usize,
     is_root: bool,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
-    validated_styles: &HashMap<NodeId, String>,
+    validated_css: &ValidatedCssCache,
     max_output_bytes: usize,
     out: &mut String,
 ) -> Result<(), SvgFallbackReason> {
@@ -2774,7 +3789,7 @@ fn serialize_node<'a>(
                 return Ok(());
             }
             let validated_style_css = if local_name == "style" {
-                let Some(css) = validated_styles.get(&node.id()) else {
+                let Some(css) = validated_css.style_elements.get(&node.id()) else {
                     return Ok(());
                 };
                 Some(css.as_str())
@@ -2820,12 +3835,17 @@ fn serialize_node<'a>(
                             }
                             continue;
                         }
+                        // `usvg` ignores XML `marker="..."` (only CSS `marker` shorthand
+                        // inside `<style>` / `style="..."` is active); drop it canonically.
+                        if attr_name == "marker" {
+                            continue;
+                        }
                         if !is_allowed_attribute(local_name, attr_name, attr.value()) {
                             continue;
                         }
                         if attr_name == "style" {
-                            if let Some(clean_style) = sanitize_inline_style(attr.value()) {
-                                push_xml_attr(out, "style", &clean_style);
+                            if let Some(clean_style) = validated_css.inline_styles.get(&node.id()) {
+                                push_xml_attr(out, "style", clean_style);
                             }
                             continue;
                         }
@@ -2851,10 +3871,9 @@ fn serialize_node<'a>(
                     }
                     Some(XML_NS) => {
                         // Allow xml:space only; explicitly drop xml:base and xml:id.
-                        if attr_name == "space"
-                            && matches!(attr.value().trim(), "default" | "preserve")
-                        {
-                            push_xml_attr(out, "xml:space", attr.value().trim());
+                        let trimmed_space = trim_css_ascii(attr.value());
+                        if attr_name == "space" && matches!(trimmed_space, "default" | "preserve") {
+                            push_xml_attr(out, "xml:space", trimmed_space);
                         }
                     }
                     Some(_) => {}
@@ -2871,7 +3890,7 @@ fn serialize_node<'a>(
                         depth + 1,
                         false,
                         id_map,
-                        validated_styles,
+                        validated_css,
                         max_output_bytes,
                         out,
                     )?;
@@ -3901,5 +4920,529 @@ mod tests {
         assert!(!sanitized.xml.contains(".unused"));
         assert!(!sanitized.xml.contains("sneaky"));
         assert!(sanitized.xml.contains(".ok { fill: #22c55e; }"));
+    }
+
+    #[test]
+    fn prevents_foreign_namespace_attribute_shadowing() {
+        // 1a. `x:class` decoy must not hide real unprefixed `class` in CSS cycle or DAG checks.
+        let ns_class_cycle = r##"<svg xmlns:x="urn:x" viewBox="0 0 10 10">
+            <defs>
+                <pattern id="p" width="4" height="4">
+                    <rect x:class="decoy" class="boom" width="4" height="4"/>
+                </pattern>
+            </defs>
+            <style>.boom { fill: url(#p); }</style>
+            <rect width="10" height="10" fill="url(#p)"/>
+        </svg>"##;
+        assert_eq!(
+            sanitize_svg_for_preview(ns_class_cycle),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        let mut ns_class_dag = String::from(
+            r#"<svg xmlns:x="urn:x" viewBox="0 0 20 20"><defs><pattern id="s0" width="2" height="2"><rect width="1" height="1"/></pattern>"#,
+        );
+        let mut css = String::new();
+        for level in 1..=16 {
+            let prev = level - 1;
+            ns_class_dag.push_str(&format!(
+                r#"<pattern id="s{level}" width="2" height="2"><rect x:class="decoy" class="l{level}" width="2" height="2"/></pattern>"#
+            ));
+            css.push_str(&format!(
+                ".l{level} {{ fill: url(#s{prev}); stroke: url(#s{prev}); }} "
+            ));
+        }
+        ns_class_dag.push_str(&format!(
+            r##"</defs><style>{css}</style><rect x:class="decoy" class="l16" width="20" height="20"/></svg>"##
+        ));
+        assert_eq!(
+            sanitize_svg_for_preview(&ns_class_dag),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 1b. `x:points` and `x:d` decoys must not hide real vertex counts for `marker-mid`.
+        let mut marker_def = String::from(r#"<defs><marker id="k0">"#);
+        for _ in 0..400 {
+            marker_def.push_str(r#"<rect width="1" height="1"/>"#);
+        }
+        marker_def.push_str("</marker></defs>");
+
+        let mut poly_pts = String::new();
+        let mut path_d = String::from("M0 0");
+        for v in 0..50 {
+            if v > 0 {
+                poly_pts.push(' ');
+                path_d.push_str(&format!(" L{v} {v}"));
+            }
+            poly_pts.push_str(&format!("{v},{v}"));
+        }
+        let ns_points = format!(
+            r##"<svg xmlns:x="urn:x" viewBox="0 0 20 20">{marker_def}<polyline x:points="" points="{poly_pts}" marker-mid="url(#k0)"/></svg>"##
+        );
+        assert_eq!(
+            sanitize_svg_for_preview(&ns_points),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+        let ns_path_d = format!(
+            r##"<svg xmlns:x="urn:x" viewBox="0 0 20 20">{marker_def}<path x:d="" d="{path_d}" marker-mid="url(#k0)"/></svg>"##
+        );
+        assert_eq!(
+            sanitize_svg_for_preview(&ns_path_d),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 1c. `x:width`/`x:height`/`x:viewBox` decoys must not bypass `MAX_SVG_DIMENSION`.
+        let ns_dims = r#"<svg xmlns:x="urn:x" x:width="10" x:height="10" x:viewBox="0 0 10 10" width="999999" height="999999" viewBox="0 0 999999 999999"><rect width="10" height="10"/></svg>"#;
+        assert_eq!(
+            sanitize_svg_for_preview(ns_dims),
+            Err(SvgFallbackReason::OversizedDimensions)
+        );
+
+        // 1d. `x:type="text/css"` decoy must not activate `<style type="text/javascript">`.
+        let ns_style_type = r##"<svg xmlns:x="urn:x" viewBox="0 0 20 20">
+            <style x:type="text/css" type="text/javascript">.bad { fill: #f00; }</style>
+            <rect class="bad" width="20" height="20"/>
+        </svg>"##;
+        let sanitized = sanitize_svg_for_preview(ns_style_type).expect("sanitized");
+        assert!(!sanitized.xml.contains("<style"));
+        assert!(!sanitized.xml.contains(".bad"));
+
+        // 1e. `x:id` decoy must not hide real `id` in cycle detection.
+        let ns_id_cycle = r##"<svg xmlns:x="urn:x" viewBox="0 0 10 10">
+            <defs><pattern x:id="decoy" id="p" width="4" height="4"><rect width="4" height="4" fill="url(#p)"/></pattern></defs>
+            <rect width="10" height="10" fill="url(#p)"/>
+        </svg>"##;
+        assert_eq!(
+            sanitize_svg_for_preview(ns_id_cycle),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 1f. `x:r` decoy must not hide huge radius `r="1e18"` in arc subdivision checks.
+        let ns_radius = format!(
+            r##"<svg xmlns:x="urn:x" viewBox="0 0 20 20">{marker_def}<circle x:r="1" r="1e18" marker-mid="url(#k0)"/></svg>"##
+        );
+        assert_eq!(
+            sanitize_svg_for_preview(&ns_radius),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+    }
+
+    #[test]
+    fn closes_simplecss_declaration_and_selector_parser_differentials() {
+        // 2a. Declarations without `;` after `!`, `!important`, `!important<prop>`, or before `*prop`.
+        let no_semi_cycles = [
+            r##"<svg viewBox="0 0 10 10" mask="url(#m)"><defs style="a: 1 ! mask: inherit"><mask id="m" style="a: 1 ! mask: inherit"><rect width="10" height="10"/></mask></defs></svg>"##,
+            r##"<svg viewBox="0 0 10 10" mask="url(#m)"><defs style="a: 1 !important mask: inherit"><mask id="m" style="a: 1 !important mask: inherit"><rect width="10" height="10"/></mask></defs></svg>"##,
+            r##"<svg viewBox="0 0 10 10" mask="url(#m)"><defs style="a: 1 !importantmask: inherit"><mask id="m" style="a: 1 !importantmask: inherit"><rect width="10" height="10"/></mask></defs></svg>"##,
+            r##"<svg viewBox="0 0 10 10" mask="url(#m)"><defs style="a: 1 *mask: inherit"><mask id="m" style="a: 1 *mask: inherit"><rect width="10" height="10"/></mask></defs></svg>"##,
+            r##"<svg viewBox="0 0 10 10" clip-path="url(#c)"><defs style="a: 1 ! clip-path: inherit"><clipPath id="c" style="a: 1 *clip-path: inherit"><rect width="10" height="10"/></clipPath></defs></svg>"##,
+            // `<style>` rule smuggling `fill: inherit !important` after `!`.
+            r##"<svg viewBox="0 0 10 10" fill="url(#p)"><defs><pattern id="p" width="4" height="4"><rect class="c" width="4" height="4" style="fill: #000"/></pattern></defs><style>.c { a: 1 ! fill: inherit !important }</style><rect width="10" height="10"/></svg>"##,
+            // `<style>` rule smuggling `*fill: inherit !important`.
+            r##"<svg viewBox="0 0 10 10" fill="url(#p)"><defs><pattern id="p" width="4" height="4"><rect class="c" width="4" height="4" style="fill: #000"/></pattern></defs><style>.c { a: 1 *fill: inherit !important }</style><rect width="10" height="10"/></svg>"##,
+        ];
+        for payload in no_semi_cycles {
+            assert_eq!(
+                sanitize_svg_for_preview(payload),
+                Err(SvgFallbackReason::UnsafeStructure),
+                "expected no-semicolon smuggling rejection for: {payload}"
+            );
+        }
+
+        // 2a (DAG): `3^16` mask inherit DAG smuggled after `!` and `*`.
+        let mut smuggled_mask_dag = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><mask id="m0"><rect width="2" height="2"/></mask>"#,
+        );
+        for level in 1..=16 {
+            let prev = level - 1;
+            smuggled_mask_dag.push_str(&format!(
+                r##"<mask id="m{level}"><g mask="url(#m{prev})"><rect width="2" height="2" style="a: 1 ! mask: inherit"/><rect width="2" height="2" style="a: 1 *mask: inherit"/></g></mask>"##
+            ));
+        }
+        smuggled_mask_dag
+            .push_str(r##"</defs><rect width="20" height="20" mask="url(#m16)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&smuggled_mask_dag),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 2a (DAG): inherited paint DAG smuggled after `!` and `*`.
+        let mut smuggled_pat_dag = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><pattern id="p0" width="2" height="2"><rect width="1" height="1"/></pattern>"#,
+        );
+        for level in 1..=16 {
+            let prev = level - 1;
+            smuggled_pat_dag.push_str(&format!(
+                r##"<pattern id="p{level}" width="2" height="2"><g style="a: 1 ! fill: url(#p{prev})"><rect width="1" height="1"/><rect width="1" height="1"/></g></pattern>"##
+            ));
+        }
+        smuggled_pat_dag
+            .push_str(r##"</defs><rect width="20" height="20" fill="url(#p16)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&smuggled_pat_dag),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 2a (`marker-mid`): vertex amplification smuggled after `!` / `*` in inline style & `<style>`.
+        let mut marker_def = String::from(r#"<defs><marker id="k0">"#);
+        for _ in 0..400 {
+            marker_def.push_str(r#"<rect width="1" height="1"/>"#);
+        }
+        marker_def.push_str("</marker></defs>");
+        let mut pts = String::new();
+        for v in 0..40 {
+            if v > 0 {
+                pts.push(' ');
+            }
+            pts.push_str(&format!("{v},{v}"));
+        }
+        for smuggled_mid in [
+            format!(
+                r##"<svg viewBox="0 0 20 20">{marker_def}<polyline points="{pts}" style="a: 1 ! marker-mid: url(#k0)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20">{marker_def}<polyline points="{pts}" style="a: 1 *marker-mid: url(#k0)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20">{marker_def}<style>polyline {{ a: 1 ! marker-mid: url(#k0) }}</style><polyline points="{pts}"/></svg>"##
+            ),
+        ] {
+            assert_eq!(
+                sanitize_svg_for_preview(&smuggled_mid),
+                Err(SvgFallbackReason::UnsafeStructure)
+            );
+        }
+
+        // 2b. Leading `;` in inline `style` aborts `simplecss::DeclarationTokenizer` and must not clear.
+        let leading_semi_cycle = r##"<svg viewBox="0 0 10 10" fill="url(#p)"><defs><pattern id="p" width="4" height="4"><rect width="4" height="4" style="; fill: #000"/></pattern></defs><rect width="10" height="10"/></svg>"##;
+        assert_eq!(
+            sanitize_svg_for_preview(leading_semi_cycle),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        let mut leading_semi_dag = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><pattern id="p0" width="2" height="2"><rect width="1" height="1"/></pattern>"#,
+        );
+        for level in 1..=20 {
+            let prev = level - 1;
+            leading_semi_dag.push_str(&format!(
+                r##"<pattern id="p{level}" width="2" height="2"><g fill="url(#p{prev})" style="; fill: #000"><rect width="1" height="1"/><rect width="1" height="1"/></g></pattern>"##
+            ));
+        }
+        leading_semi_dag
+            .push_str(r##"</defs><rect width="20" height="20" fill="url(#p20)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&leading_semi_dag),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 2c. Non-ASCII Unicode whitespace (`&#xa0;`, `&#x2000;`) and invalid `/` tokens must not falsely clear.
+        let unicode_ws_bypasses = [
+            r##"<svg viewBox="0 0 10 10" fill="url(#p)"><defs><pattern id="p" width="4" height="4"><rect width="4" height="4" style="&#xa0;fill: #000"/></pattern></defs><rect width="10" height="10"/></svg>"##,
+            r##"<svg viewBox="0 0 10 10" fill="url(#p)"><defs><pattern id="p" width="4" height="4"><rect width="4" height="4" style="fill&#xa0;: #000"/></pattern></defs><rect width="10" height="10"/></svg>"##,
+            r##"<svg viewBox="0 0 10 10" fill="url(#p)"><defs><pattern id="p" width="4" height="4"><rect width="4" height="4" style="&#x2000;fill: #000"/></pattern></defs><rect width="10" height="10"/></svg>"##,
+            r##"<svg viewBox="0 0 10 10" fill="url(#p)"><defs><pattern id="p" width="4" height="4"><rect width="4" height="4" style="a: 1&#xa0;; fill: #000"/></pattern></defs><rect width="10" height="10"/></svg>"##,
+            r##"<svg viewBox="0 0 10 10" fill="url(#p)"><defs><pattern id="p" width="4" height="4"><rect width="4" height="4" style="a: 1/2; fill: #000"/></pattern></defs><rect width="10" height="10"/></svg>"##,
+            // Non-ASCII `\u{2000}` before `inherit` IS trimmed by `simplecss` value `.trim()`.
+            r##"<svg viewBox="0 0 10 10" mask="url(#m)"><defs style="mask: &#x2000;inherit"><mask id="m" style="mask: &#x2000;inherit"><rect width="10" height="10"/></mask></defs></svg>"##,
+            // Non-ASCII `\u{2000}` inside a CSS class selector must still match the class in `<style>`.
+            r##"<svg viewBox="0 0 10 10"><defs><pattern id="p" width="4" height="4"><rect class="a&#x2000;b" width="4" height="4"/></pattern></defs><style>.a&#x2000;b { fill: url(#p); }</style><rect width="10" height="10"/></svg>"##,
+            // Uppercase `FILL: url(#harmless)` / `FILL: inherit` ignored by `usvg` must not wipe inherited/XML paint.
+            r##"<svg viewBox="0 0 10 10" fill="url(#p)"><defs><pattern id="h" width="2" height="2"><rect width="1" height="1" fill="#000"/></pattern><pattern id="p" width="4" height="4"><rect width="4" height="4" style="FILL: url(#h)"/></pattern></defs><rect width="10" height="10"/></svg>"##,
+            r##"<svg viewBox="0 0 10 10"><defs><pattern id="p" width="4" height="4"><g fill="url(#p)" style="FILL: inherit"><rect width="4" height="4"/></g></pattern></defs><rect width="10" height="10"/></svg>"##,
+            // `resolve_inherit` copies `!important` from an ancestor onto XML `fill="inherit"`.
+            r##"<svg viewBox="0 0 10 10"><defs><pattern id="p" width="4" height="4"><g style="fill: url(#p) !important"><rect width="4" height="4" fill="inherit" style="fill: #000"/></g></pattern></defs><rect width="10" height="10"/></svg>"##,
+        ];
+        for payload in unicode_ws_bypasses {
+            assert_eq!(
+                sanitize_svg_for_preview(payload),
+                Err(SvgFallbackReason::UnsafeStructure),
+                "expected rejection for simplecss/usvg differential: {payload}"
+            );
+        }
+
+        // 2d. `<style>` selector truncation via bare `/` or stray top-level `;` must drop `<style>`.
+        for broken_style in [
+            r##"<svg viewBox="0 0 10 10"><defs><pattern id="p" width="4" height="4"><rect width="4" height="4"/></pattern></defs><style>rect/ .decoy { fill: url(#p); }</style><rect width="10" height="10"/></svg>"##,
+            r##"<svg viewBox="0 0 10 10"><defs><pattern id="p" width="4" height="4"><rect width="4" height="4"/></pattern></defs><style>rect; .decoy { fill: url(#p); }</style><rect width="10" height="10"/></svg>"##,
+        ] {
+            let sanitized = sanitize_svg_for_preview(broken_style).expect("sanitized");
+            assert!(
+                !sanitized.xml.contains("<style"),
+                "broken selector <style> must be dropped: {}",
+                sanitized.xml
+            );
+        }
+
+        // Canonical serialization normalizes benign styles and strips leading-semicolon styles.
+        let benign = r##"<svg viewBox="0 0 20 20">
+            <rect width="10" height="10" style="a: 1 ! fill: #123456"/>
+            <rect width="10" height="10" style="; fill: #000"/>
+        </svg>"##;
+        let sanitized = sanitize_svg_for_preview(benign).expect("sanitized");
+        assert!(sanitized.xml.contains(r#"style="a: 1; fill: #123456""#));
+        assert!(!sanitized.xml.contains("; fill: #000"));
+    }
+
+    #[test]
+    fn ignores_xml_marker_presentation_attribute_for_inheritance_clearing() {
+        // 3a. Nested `<marker>` depth & `2^26` `marker-mid` bypass using `<defs>` + XML `marker="none"`.
+        let mut defs_marker_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><marker id="k0"><path d="M0 0 L1 1"/></marker></defs>"#,
+        );
+        for level in 1..=25 {
+            let prev = level - 1;
+            defs_marker_bomb.push_str(&format!(
+                r##"<defs marker-mid="url(#k{prev})"><marker id="k{level}"><path d="M0 0 L1 1 L2 2 L3 3" marker="none"/></marker></defs>"##
+            ));
+        }
+        defs_marker_bomb.push_str(
+            r##"<g marker-mid="url(#k25)"><path d="M0 0 L1 1 L2 2 L3 3" marker="none"/></g></svg>"##,
+        );
+        assert_eq!(
+            sanitize_svg_for_preview(&defs_marker_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 3b. Same bypass using XML `marker="url(#harmless)"` must also fail to suppress inheritance.
+        let mut defs_marker_url_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><marker id="harmless"/><marker id="k0"><path d="M0 0 L1 1"/></marker></defs>"#,
+        );
+        for level in 1..=10 {
+            let prev = level - 1;
+            defs_marker_url_bomb.push_str(&format!(
+                r##"<defs marker-mid="url(#k{prev})"><marker id="k{level}"><path d="M0 0 L1 1 L2 2 L3 3" marker="url(#harmless)"/></marker></defs>"##
+            ));
+        }
+        defs_marker_url_bomb.push_str(
+            r##"<g marker-mid="url(#k10)"><path d="M0 0 L1 1 L2 2 L3 3" marker="url(#harmless)"/></g></svg>"##,
+        );
+        assert_eq!(
+            sanitize_svg_for_preview(&defs_marker_url_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 3c. Single-level flat `marker-mid` vertex bypass using XML `marker="none"`.
+        let mut flat_xml_marker_none =
+            String::from(r#"<svg viewBox="0 0 20 20"><defs><marker id="k0">"#);
+        for _ in 0..400 {
+            flat_xml_marker_none.push_str(r#"<rect width="1" height="1"/>"#);
+        }
+        flat_xml_marker_none
+            .push_str(r##"</marker></defs><g marker-mid="url(#k0)"><polyline points=""##);
+        for v in 0..50 {
+            if v > 0 {
+                flat_xml_marker_none.push(' ');
+            }
+            flat_xml_marker_none.push_str(&format!("{v},{v}"));
+        }
+        flat_xml_marker_none.push_str(r#"" marker="none"/></g></svg>"#);
+        assert_eq!(
+            sanitize_svg_for_preview(&flat_xml_marker_none),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 3d. Benign SVG drops ignored XML `marker="none"` while keeping CSS `marker` shorthand.
+        let benign = r##"<svg viewBox="0 0 20 20">
+            <defs><marker id="dot"><circle r="1"/></marker></defs>
+            <path d="M0 0 L10 10" marker="none" style="marker: url(#dot)"/>
+        </svg>"##;
+        let sanitized = sanitize_svg_for_preview(benign).expect("sanitized");
+        assert!(!sanitized.xml.contains(r#"marker="none""#));
+        assert!(sanitized.xml.contains(r#"style="marker: url(#dot)""#));
+    }
+
+    #[test]
+    fn bounds_use_multiplicative_amplification_and_context_paint_bombs() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        // 4a. `<use>` inheriting `fill` into multi-shape target (`2^24` `<pattern>` deep-clone bomb).
+        let mut use_pat_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><g id="two"><rect width="1" height="1"/><rect width="1" height="1"/></g><pattern id="p0" width="2" height="2"><rect width="1" height="1"/></pattern>"#,
+        );
+        for level in 1..=24 {
+            let prev = level - 1;
+            use_pat_bomb.push_str(&format!(
+                r##"<pattern id="p{level}" width="2" height="2"><use href="#two" fill="url(#p{prev})"/></pattern>"##
+            ));
+        }
+        use_pat_bomb.push_str(r##"</defs><rect width="20" height="20" fill="url(#p24)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&use_pat_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 4b-1. 1-level `<use>` inheriting `marker-end` onto 2,000 lines × 2,000 rects = 4,000,000 rects.
+        let mut use_marker_1 = String::from(r#"<svg viewBox="0 0 20 20"><defs><marker id="k0">"#);
+        for _ in 0..2_000 {
+            use_marker_1.push_str(r#"<rect width="1" height="1"/>"#);
+        }
+        use_marker_1.push_str(r#"</marker><g id="lines">"#);
+        for _ in 0..2_000 {
+            use_marker_1.push_str(r#"<line x1="0" y1="0" x2="1" y2="1"/>"#);
+        }
+        use_marker_1.push_str(r##"</g></defs><use href="#lines" marker-end="url(#k0)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&use_marker_1),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 4b-2. 2-level `<use>` inheriting `marker-start` & `marker-end` (`marker_depth = 2`).
+        let mut use_marker_2 = String::from(r#"<svg viewBox="0 0 20 20"><defs><marker id="k0">"#);
+        for _ in 0..500 {
+            use_marker_2.push_str(r#"<rect width="1" height="1"/>"#);
+        }
+        use_marker_2.push_str(r#"</marker><g id="lines">"#);
+        for _ in 0..500 {
+            use_marker_2.push_str(r#"<line x1="0" y1="0" x2="1" y2="1"/>"#);
+        }
+        use_marker_2.push_str(
+            r##"</g><marker id="k1"><use href="#lines" marker-start="url(#k0)" marker-end="url(#k0)"/></marker></defs><use href="#lines" marker-start="url(#k1)" marker-end="url(#k1)"/></svg>"##,
+        );
+        assert_eq!(
+            sanitize_svg_for_preview(&use_marker_2),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 4c-1. `<use>` propagating `mask="inherit"` into target subtree (`4^16` bomb, including forward ref).
+        let mut use_mask_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><mask id="m0"><rect width="2" height="2"/></mask>"#,
+        );
+        for level in 1..=16 {
+            let prev = level - 1;
+            use_mask_bomb.push_str(&format!(
+                r##"<mask id="m{level}"><use href="#wrap" mask="url(#m{prev})"/></mask>"##
+            ));
+        }
+        use_mask_bomb.push_str(
+            r##"<g id="wrap" mask="inherit"><rect width="2" height="2" mask="inherit"/><rect width="2" height="2" mask="inherit"/></g></defs><rect width="20" height="20" mask="url(#m16)"/></svg>"##,
+        );
+        assert_eq!(
+            sanitize_svg_for_preview(&use_mask_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 4c-2. `<use>` propagating `clip-path="inherit"` via `<style>` (`4^16` bomb).
+        let mut use_clip_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><clipPath id="c0" clipPathUnits="objectBoundingBox"><rect width="1" height="1"/></clipPath><g id="cwrap" class="ci"><rect width="1" height="1" class="ci"/><rect width="1" height="1" class="ci"/></g>"#,
+        );
+        for level in 1..=16 {
+            let prev = level - 1;
+            use_clip_bomb.push_str(&format!(
+                r##"<clipPath id="c{level}" clipPathUnits="objectBoundingBox"><use href="#cwrap" clip-path="url(#c{prev})"/></clipPath>"##
+            ));
+        }
+        use_clip_bomb.push_str(
+            r##"</defs><style>.ci { clip-path: inherit; }</style><rect width="20" height="20" clip-path="url(#c16)"/></svg>"##,
+        );
+        assert_eq!(
+            sanitize_svg_for_preview(&use_clip_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 4d. `context-fill` inside `<marker>` (`3^24` pattern deep-clone bomb directly and via `<use>`).
+        let mut cf_marker_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><marker id="two_cf"><rect width="1" height="1" fill="context-fill"/><rect width="1" height="1" fill="context-fill"/></marker><pattern id="p0" width="2" height="2"><rect width="1" height="1"/></pattern>"#,
+        );
+        for level in 1..=20 {
+            let prev = level - 1;
+            cf_marker_bomb.push_str(&format!(
+                r##"<pattern id="p{level}" width="2" height="2"><path d="M0 0 L2 2" fill="url(#p{prev})" marker-end="url(#two_cf)"/></pattern>"##
+            ));
+        }
+        cf_marker_bomb
+            .push_str(r##"</defs><rect width="20" height="20" fill="url(#p20)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&cf_marker_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        let mut use_cf_marker_bomb = String::from(
+            r##"<svg viewBox="0 0 20 20"><defs><marker id="two_cf"><rect width="1" height="1" fill="context-fill"/><rect width="1" height="1" fill="context-fill"/></marker><g id="one"><path d="M0 0 L2 2" marker-end="url(#two_cf)"/></g><pattern id="p0" width="2" height="2"><rect width="1" height="1"/></pattern>"##,
+        );
+        for level in 1..=20 {
+            let prev = level - 1;
+            use_cf_marker_bomb.push_str(&format!(
+                r##"<pattern id="p{level}" width="2" height="2"><use href="#one" fill="url(#p{prev})"/></pattern>"##
+            ));
+        }
+        use_cf_marker_bomb
+            .push_str(r##"</defs><rect width="20" height="20" fill="url(#p20)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&use_cf_marker_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // Benign `<use>` with gradient fill, mask, and marker remains allowed and rasterizes cleanly.
+        let benign = r##"<svg width="48" height="48" viewBox="0 0 48 48">
+            <defs>
+                <linearGradient id="g"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient>
+                <mask id="fade"><rect width="48" height="48" fill="#fff"/></mask>
+                <marker id="dot"><circle r="1" fill="#000"/></marker>
+                <g id="icon"><rect x="4" y="4" width="16" height="16"/><line x1="24" y1="8" x2="40" y2="40" stroke="#000"/></g>
+            </defs>
+            <use href="#icon" fill="url(#g)" mask="url(#fade)" marker-end="url(#dot)"/>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn bounds_large_radius_arc_subdivision_for_markers_and_paths() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let mut marker_def = String::from(r#"<defs><marker id="k0">"#);
+        for _ in 0..10 {
+            marker_def.push_str(r#"<rect width="1" height="1"/>"#);
+        }
+        marker_def.push_str("</marker></defs>");
+
+        // Large-radius circle, ellipse, rounded rect, and path arcs with `marker-mid`
+        // (kurbo subdivides `r=1e18` into ~1,496 cubics × 11 marker weight > 10,000).
+        let huge_arc_payloads = [
+            format!(
+                r##"<svg viewBox="0 0 20 20">{marker_def}<circle cx="10" cy="10" r="1e18" marker-mid="url(#k0)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20">{marker_def}<ellipse cx="10" cy="10" rx="1e18" ry="10" marker-mid="url(#k0)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20">{marker_def}<rect width="1e18" height="1e18" rx="1e18" marker-mid="url(#k0)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20">{marker_def}<path d="M 0 0 A 1e18 1e18 0 1 1 1 0" marker-mid="url(#k0)"/></svg>"##
+            ),
+            // Huge chord distance scales small `rx`/`ry` up to `1e18` inside `kurbo::Arc::from_svg_arc`.
+            format!(
+                r##"<svg viewBox="0 0 20 20">{marker_def}<path d="M -1e18 0 A 1 1 0 1 1 1e18 0" marker-mid="url(#k0)"/></svg>"##
+            ),
+            // Direct `kurbo::Arc::to_cubic_beziers(0.1)` OOM bomb without any markers.
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 A 1e100 1e100 0 1 1 1 0"/></svg>"#
+                .to_owned(),
+            r#"<svg viewBox="0 0 20 20"><circle r="1em" font-size="1e24"/></svg>"#.to_owned(),
+        ];
+        for payload in huge_arc_payloads {
+            assert_eq!(
+                sanitize_svg_for_preview(&payload),
+                Err(SvgFallbackReason::UnsafeStructure),
+                "expected large-radius arc rejection for: {payload}"
+            );
+        }
+
+        // Benign circles, pill-shaped rounded rects (`rx="999"` clamped to `width/2`),
+        // and normal path arcs with `marker-mid` remain allowed and rasterize cleanly.
+        let benign = r##"<svg width="64" height="64" viewBox="0 0 64 64">
+            <defs><marker id="dot"><circle r="1" fill="#000"/></marker></defs>
+            <circle cx="20" cy="20" r="12" fill="none" stroke="#000" marker-mid="url(#dot)"/>
+            <rect x="4" y="40" width="56" height="16" rx="999" fill="#3b82f6" marker-mid="url(#dot)"/>
+            <path d="M 10 32 A 20 20 0 0 1 50 32" fill="none" stroke="#000" marker-mid="url(#dot)"/>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
     }
 }
