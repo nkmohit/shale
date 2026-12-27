@@ -351,6 +351,7 @@ fn test_engine_state_with_store_config_and_notices(
         search: SearchCoordinator::new(),
         drafts: DraftBook::default(),
         selection_seqs: Mutex::new(HashMap::new()),
+        citation_check_seqs: Mutex::default(),
         active_arenas: Mutex::new(HashMap::new()),
         active_arena_count: Arc::new(AtomicUsize::new(0)),
         active_quick_asks: Mutex::new(HashMap::new()),

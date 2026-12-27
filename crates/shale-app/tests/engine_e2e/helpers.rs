@@ -84,12 +84,14 @@ pub(super) async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;
+    let mut got_prefs = false;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !(got_convs && got_providers && got_cost) {
+        while !(got_convs && got_providers && got_cost && got_prefs) {
             match rx.recv().await.expect("channel closed during bootstrap") {
                 CoreEvent::ConversationsLoaded { .. } => got_convs = true,
                 CoreEvent::ProvidersUpdated { .. } => got_providers = true,
                 CoreEvent::CostSummaryUpdated { .. } => got_cost = true,
+                CoreEvent::PreferencesLoaded { .. } => got_prefs = true,
                 _ => {}
             }
         }

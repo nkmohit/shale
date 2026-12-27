@@ -1493,6 +1493,16 @@ mcpServers:
     handle.shutdown();
     drop(store);
     std::fs::remove_file(&path).unwrap();
+    const RAW_NEEDLES: &[&str] = &[
+        "canary-",
+        STORED_KEY,
+        "${{ secrets.",
+        "${{ inputs.",
+        "secrets.GATEWAY_URL",
+        "inputs.TITLE",
+        "secrets.MISTRAL",
+        "secrets.TOKEN",
+    ];
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let path = entry.unwrap().path();
         // The lock file is always empty, and Windows refuses to read it while the engine runs.
@@ -1503,12 +1513,56 @@ mcpServers:
             continue;
         }
         let bytes = std::fs::read(&path).unwrap();
-        for needle in ["canary-", "${", STORED_KEY] {
+        for needle in RAW_NEEDLES {
             assert!(
                 !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
                 "`{needle}` found in {}",
                 path.display()
             );
+        }
+    }
+    // Check stored SQLite values directly for the short `${` sequence without
+    // colliding against arbitrary binary bytes in SQLite/WAL pages.
+    let db_path = dir.path().join("shale.db");
+    let conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let table_names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for table in table_names {
+        let quoted = table.replace('"', "\"\"");
+        let sql = format!("SELECT * FROM \"{quoted}\"");
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let column_count = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for col in 0..column_count {
+                match row.get_ref(col).unwrap() {
+                    rusqlite::types::ValueRef::Text(bytes) => {
+                        let text = std::str::from_utf8(bytes).unwrap();
+                        for needle in ["canary-", "${", STORED_KEY] {
+                            assert!(
+                                !text.contains(needle),
+                                "`{needle}` found in table `{table}` column {col}: {text}"
+                            );
+                        }
+                    }
+                    rusqlite::types::ValueRef::Blob(bytes) => {
+                        for needle in RAW_NEEDLES {
+                            assert!(
+                                !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                                "`{needle}` found in blob of table `{table}` column {col}"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }

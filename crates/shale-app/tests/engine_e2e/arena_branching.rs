@@ -744,6 +744,12 @@ async fn retry_respects_a_chat_that_was_marked_local_after_the_run() {
             config: card.clone(),
         })
         .unwrap();
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| p.id == card.id))
+        .then_some(())
+    })
+    .await;
     h.handle
         .send(AppCommand::RunArenaFromConversation {
             window_id: WindowId::new(),

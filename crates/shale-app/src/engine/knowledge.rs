@@ -402,16 +402,43 @@ pub(super) fn cited_messages(tree: &ConversationTree) -> Vec<(MessageId, Vec<Kno
 pub(super) fn spawn_citation_check(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
-    mut cited: Vec<(MessageId, Vec<KnowledgeCitation>)>,
+    cited: Vec<(MessageId, Vec<KnowledgeCitation>)>,
 ) {
+    let _ = spawn_citation_check_inner(
+        state,
+        conversation_id,
+        cited,
+        #[cfg(test)]
+        None,
+    );
+}
+
+pub(super) fn spawn_citation_check_inner(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    mut cited: Vec<(MessageId, Vec<KnowledgeCitation>)>,
+    #[cfg(test)] after_check: Option<Box<dyn FnOnce() + Send>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    // Advance even when empty so an earlier in-flight check for this conversation
+    // cannot emit after citations are cleared.
+    let generation = state.begin_citation_check(conversation_id);
     if cited.is_empty() {
-        return;
+        return None;
     }
     let state = Arc::clone(state);
-    tokio::task::spawn_blocking(move || {
+    Some(tokio::task::spawn_blocking(move || {
         let all_citations = cited.iter_mut().flat_map(|(_, citations)| citations);
         if let Err(err) = state.store.check_citation_files(all_citations) {
             tracing::warn!(error = %err, "could not compare cited files with the files on disk");
+        }
+        #[cfg(test)]
+        if let Some(hook) = after_check {
+            hook();
+        }
+        if state.is_conversation_deleted(conversation_id)
+            || !state.is_current_citation_check(conversation_id, generation)
+        {
+            return;
         }
         let folder_names = knowledge_folder_names(&state.store);
         for (message_id, mut citations) in cited {
@@ -420,16 +447,12 @@ pub(super) fn spawn_citation_check(
                     citation.folder_name.clone_from(name);
                 }
             }
-            if state.is_conversation_deleted(conversation_id) {
+            if !state.emit_citations_if_current(conversation_id, generation, message_id, citations)
+            {
                 return;
             }
-            state.emit(CoreEvent::KnowledgeCitationsLoaded {
-                conversation_id,
-                message_id,
-                citations,
-            });
         }
-    });
+    }))
 }
 
 pub(super) struct TokioEmbeddingAdapter {
@@ -2283,5 +2306,126 @@ mod folder_change_tests {
             _ => None,
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn stale_citation_check_cannot_overwrite_newer_result() {
+        use shale_core::KnowledgeFileStatus;
+
+        let (state, mut rx) = test_engine_state();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _folder = index_docs(&state, dir.path());
+        let mut reply = new_reply();
+        in_time(retrieve_for(&state, &mut reply))
+            .await
+            .expect("a citation");
+        let conv_a = ConversationId::new();
+        let conv_b = ConversationId::new();
+        let cited = vec![(reply.id, reply.citations.clone())];
+
+        // Pause check #1 right after it computes `Unchanged`.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slow_check = spawn_citation_check_inner(
+            &state,
+            conv_a,
+            cited.clone(),
+            Some(Box::new(move || {
+                entered_tx.send(()).expect("signal entered");
+                release_rx.recv().expect("wait for release");
+            })),
+        )
+        .expect("spawn slow check");
+        tokio::task::spawn_blocking(move || entered_rx.recv().expect("wait for check #1"))
+            .await
+            .expect("join entered wait");
+
+        // Edit the cited file and run a newer check on conv_a plus an independent check on conv_b.
+        std::fs::write(
+            dir.path().join("reactor.md"),
+            "Zirconium reactor manual, modified.\n",
+        )
+        .expect("modify doc");
+        spawn_citation_check_inner(&state, conv_a, cited.clone(), None)
+            .expect("spawn fresh check")
+            .await
+            .expect("join fresh check");
+        let status_a = next_event(&mut rx, |event| match event {
+            CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id,
+                message_id,
+                citations,
+            } if conversation_id == conv_a && message_id == reply.id => {
+                Some(citations[0].file_status)
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(status_a, KnowledgeFileStatus::Changed);
+
+        spawn_citation_check_inner(&state, conv_b, cited.clone(), None)
+            .expect("spawn conv_b check")
+            .await
+            .expect("join conv_b check");
+        let status_b = next_event(&mut rx, |event| match event {
+            CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id,
+                message_id,
+                citations,
+            } if conversation_id == conv_b && message_id == reply.id => {
+                Some(citations[0].file_status)
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(status_b, KnowledgeFileStatus::Changed);
+
+        // Release check #1; its stale `Unchanged` result must be discarded.
+        release_tx.send(()).expect("release check #1");
+        slow_check.await.expect("join check #1");
+        while let Ok(event) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    CoreEvent::KnowledgeCitationsLoaded {
+                        conversation_id,
+                        ..
+                    } if conversation_id == conv_a
+                ),
+                "stale check emitted an event for conv_a: {event:?}"
+            );
+        }
+
+        // An empty citation check must also supersede an earlier in-flight check.
+        let (entered2_tx, entered2_rx) = std::sync::mpsc::channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        let superseded = spawn_citation_check_inner(
+            &state,
+            conv_a,
+            cited,
+            Some(Box::new(move || {
+                entered2_tx.send(()).expect("signal entered 2");
+                release2_rx.recv().expect("wait for release 2");
+            })),
+        )
+        .expect("spawn superseded check");
+        tokio::task::spawn_blocking(move || entered2_rx.recv().expect("wait for check #3"))
+            .await
+            .expect("join entered2 wait");
+        assert!(spawn_citation_check_inner(&state, conv_a, Vec::new(), None).is_none());
+        release2_tx.send(()).expect("release check #3");
+        superseded.await.expect("join check #3");
+        while let Ok(event) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    CoreEvent::KnowledgeCitationsLoaded {
+                        conversation_id,
+                        ..
+                    } if conversation_id == conv_a
+                ),
+                "superseded check emitted after empty check: {event:?}"
+            );
+        }
     }
 }

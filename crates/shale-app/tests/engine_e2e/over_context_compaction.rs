@@ -353,7 +353,7 @@ async fn proactive_chunking_splits_known_window_without_hitting_400() {
                             "message": { "role": "assistant", "content": content },
                             "done": true,
                             "done_reason": "stop",
-                            "prompt_eval_count": 500,
+                            "prompt_eval_count": shale_core::estimate_tokens(&prompt),
                             "eval_count": 10,
                         })
                     }
@@ -404,8 +404,17 @@ async fn proactive_chunking_splits_known_window_without_hitting_400() {
             base: None,
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(3), |ev| {
-        matches!(ev, CoreEvent::PreferencesLoaded { .. }).then_some(())
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences }
+            if preferences
+                .ollama
+                .get(&card_id)
+                .and_then(|settings| settings.context_tokens)
+                == Some(4_096) =>
+        {
+            Some(())
+        }
+        _ => None,
     })
     .await;
 

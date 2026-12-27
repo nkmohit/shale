@@ -276,6 +276,7 @@ pub(super) async fn handle_delete_conversation(
             }
             state.forget_unsaved_replies(conversation_id).await;
             state.forget_drafts(conversation_id);
+            state.forget_citation_checks(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
             state.dispatch_rating_summary();
         }

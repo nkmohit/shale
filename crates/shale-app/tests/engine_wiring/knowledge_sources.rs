@@ -157,7 +157,10 @@ async fn sources_of_a_reply_survive_restart_regenerate_compaction_and_fork_633()
         &tokio::runtime::Handle::current(),
         store,
         secrets,
-        base_test_config(),
+        EngineConfig {
+            initial_conversation: shale_app::engine::InitialConversation::NewChat,
+            ..base_test_config()
+        },
     );
     wait_bootstrap(&mut rx).await;
     let (tree, reported) = open_cited_conversation(&handle, &mut rx, conversation_id, 1).await;

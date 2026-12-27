@@ -207,9 +207,9 @@ async fn save_address(
     .await
 }
 
-fn start_engine() -> (EngineHandle, CoreEventReceiver) {
+async fn start_engine() -> (EngineHandle, CoreEventReceiver) {
     let secrets = Arc::new(MemorySecretStore::new());
-    ShaleEngine::spawn_on(
+    let (handle, mut rx) = ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
         Arc::new(Store::open_in_memory(secrets.clone()).expect("store")),
         secrets,
@@ -217,13 +217,31 @@ fn start_engine() -> (EngineHandle, CoreEventReceiver) {
             auto_detect_local: false,
             ..EngineConfig::default()
         },
-    )
+    );
+    let mut got_convs = false;
+    let mut got_providers = false;
+    let mut got_cost = false;
+    let mut got_prefs = false;
+    tokio::time::timeout(TIMEOUT, async {
+        while !(got_convs && got_providers && got_cost && got_prefs) {
+            match rx.recv().await.expect("channel closed during bootstrap") {
+                CoreEvent::ConversationsLoaded { .. } => got_convs = true,
+                CoreEvent::ProvidersUpdated { .. } => got_providers = true,
+                CoreEvent::CostSummaryUpdated { .. } => got_cost = true,
+                CoreEvent::PreferencesLoaded { .. } => got_prefs = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bootstrap did not complete in time");
+    (handle, rx)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_model_is_downloaded_offered_and_deleted() {
     let (base, mock) = MockOllama::start().await;
-    let (handle, mut rx) = start_engine();
+    let (handle, mut rx) = start_engine().await;
     let provider_id = use_ollama_at(&handle, &mut rx, &base).await;
     assert_eq!(mock.requests(), Vec::<String>::new(), "nothing by itself");
 
@@ -288,7 +306,7 @@ async fn a_model_is_downloaded_offered_and_deleted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_a_download_closes_its_connection() {
     let (base, mock) = MockOllama::start().await;
-    let (handle, mut rx) = start_engine();
+    let (handle, mut rx) = start_engine().await;
     let provider_id = use_ollama_at(&handle, &mut rx, &base).await;
     handle
         .send(AppCommand::PullLocalModel {
@@ -327,7 +345,7 @@ async fn stopping_a_download_closes_its_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_window_sees_a_download_that_stands_still() {
     let (base, _mock) = MockOllama::start().await;
-    let (handle, mut rx) = start_engine();
+    let (handle, mut rx) = start_engine().await;
     let provider_id = use_ollama_at(&handle, &mut rx, &base).await;
     handle
         .send(AppCommand::PullLocalModel {
@@ -340,6 +358,9 @@ async fn a_new_window_sees_a_download_that_stands_still() {
         CoreEvent::LocalModelPullProgressed {
             model, progress, ..
         } => Some((model, progress.completed_bytes)),
+        CoreEvent::LocalModelPullEnded { outcome, .. } => {
+            panic!("download ended unexpectedly: {outcome:?}")
+        }
         _ => None,
     };
     // Nothing is sent after this one, because nothing changes any more.
@@ -351,7 +372,9 @@ async fn a_new_window_sees_a_download_that_stands_still() {
         next_event(&mut rx, progress).await,
         ("stalled".to_owned(), 39)
     );
-    let synced = |event| matches!(event, CoreEvent::PresetsUpdated { .. }).then_some(());
+    // `ConversationsLoaded` is emitted strictly after `resend_local_model_pulls` in the same
+    // task; `PresetsUpdated` runs on a separate lane and can arrive before the progress event.
+    let synced = |event| matches!(event, CoreEvent::ConversationsLoaded { .. }).then_some(());
     next_event(&mut rx, synced).await;
 
     // Once the download has ended, there is nothing left to repeat.
@@ -365,8 +388,8 @@ async fn a_new_window_sees_a_download_that_stands_still() {
     handle.send(AppCommand::SyncWindowState).expect("send");
     let repeated = next_event(&mut rx, |event| match event {
         CoreEvent::LocalModelPullProgressed { .. } => Some(true),
-        // Sent after the downloads would have been.
-        CoreEvent::PresetsUpdated { .. } => Some(false),
+        // Emitted strictly after `resend_local_model_pulls` in the same task.
+        CoreEvent::ConversationsLoaded { .. } => Some(false),
         _ => None,
     })
     .await;
@@ -377,7 +400,7 @@ async fn a_new_window_sees_a_download_that_stands_still() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hosted_server_is_refused() {
     let base = "https://ollama.com".to_owned();
-    let (handle, mut rx) = start_engine();
+    let (handle, mut rx) = start_engine().await;
     let provider_id = use_ollama_at(&handle, &mut rx, &base).await;
     handle
         .send(AppCommand::ListLocalModels { provider_id })
@@ -420,7 +443,7 @@ async fn nothing_is_sent_to_a_server_that_the_user_did_not_see() {
             .expect("installed")
             .push("tiny".into());
     }
-    let (handle, mut rx) = start_engine();
+    let (handle, mut rx) = start_engine().await;
     let config = ProviderConfig::for_kind(ProviderKind::Ollama);
     let provider_id = save_address(&handle, &mut rx, config.clone(), &old_base).await;
     let delete_at = |base_url: &str| {
