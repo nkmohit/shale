@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use shale_core::{McpToolAnnotations, McpToolSpec};
+use shale_core::{McpToolAnnotations, McpToolSpec, clean_outside_text};
 
 use crate::context::{CatalogEntry, parse_prompt, parse_resource, parse_resource_template};
 use crate::error::{McpError, McpResult};
@@ -26,35 +26,12 @@ fn is_valid_tool_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-/// Characters that paint nothing or reorder surrounding text.
-fn is_invisible_or_bidi(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'..='\u{1160}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
-}
-
 /// Reduces a server-provided title to one short line of visible text, or `None`
 /// when nothing is left.
 fn sanitize_title(raw: &str) -> Option<String> {
+    let cleaned = clean_outside_text(raw);
     let mut title = String::new();
-    for ch in raw.chars() {
-        if is_invisible_or_bidi(ch) {
-            continue;
-        }
+    for ch in cleaned.chars() {
         if ch.is_whitespace() || ch.is_control() {
             // Collapse runs, so padding cannot push text out of view.
             if !title.is_empty() && !title.ends_with(' ') {
@@ -188,7 +165,8 @@ impl McpClient {
                     continue;
                 }
                 let raw_desc = raw.get("description").and_then(Value::as_str).unwrap_or("");
-                let description = truncate_utf8(raw_desc, MAX_TOOL_DESCRIPTION_BYTES);
+                let cleaned_desc = clean_outside_text(raw_desc);
+                let description = truncate_utf8(&cleaned_desc, MAX_TOOL_DESCRIPTION_BYTES);
                 let input_schema = raw
                     .get("inputSchema")
                     .filter(|v| v.is_object())

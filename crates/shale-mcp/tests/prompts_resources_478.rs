@@ -153,7 +153,7 @@ async fn lists_follow_pagination_and_skip_invalid_entries() {
     assert_eq!(names, ["review", "second"]);
     let review = &catalog.prompts[0];
     assert_eq!(review.server_id, "srv");
-    assert_eq!(review.title.as_deref(), Some("Review  code"));
+    assert_eq!(review.title.as_deref(), Some("Review code"));
     assert!(review.description.len() <= 1024);
     assert_eq!(review.arguments.len(), 2);
     assert!(review.arguments[0].required && !review.arguments[1].required);
@@ -542,4 +542,76 @@ async fn list_from_a_session_replaced_meanwhile_is_fetched_again() {
     )
     .await;
     wait_for(&client, |c| c.prompts.iter().any(|p| p.name == "new")).await;
+}
+
+#[tokio::test]
+async fn catalog_sanitizes_prompt_and_resource_descriptions_and_titles() {
+    let (client, _transport, _events) = connect(
+        "2025-06-18",
+        json!({"prompts": {}, "resources": {}}),
+        |method, _| {
+            Ok(match method {
+                "prompts/list" => json!({
+                    "prompts": [
+                        {
+                            "name": "audit",
+                            "title": "\u{FEFF}\x1b[31mAudit\u{200B}\u{202E}\u{2066} code\x1b[0m",
+                            "description": "\u{200B}Check\u{FEFF} \u{202E}security\u{2066} \x1b[33mrules\x1b[0m",
+                            "arguments": [{
+                                "name": "target",
+                                "description": "\u{200B}Target\u{202E} \x1b[31mpath\x1b[0m\u{FEFF}"
+                            }]
+                        },
+                        {
+                            "name": "blank_meta",
+                            "title": "\u{200B}\u{FEFF}\u{202E}\x1b[31m\x1b[0m",
+                            "description": "\u{200B}\u{2066}\x1b[0m"
+                        }
+                    ]
+                }),
+                "resources/list" => json!({
+                    "resources": [{
+                        "uri": "docs://guide.md",
+                        "name": "\u{200B}\x1b[31mGuide\x1b[0m\u{202E}",
+                        "title": "\u{FEFF}User\u{200B} \u{2066}Guide\x1b[0m",
+                        "description": "\x1b[32mRead\u{200B} \u{202E}first\u{FEFF}\x1b[0m"
+                    }]
+                }),
+                "resources/templates/list" => json!({
+                    "resourceTemplates": [{
+                        "uriTemplate": "db://{table}",
+                        "name": "\u{200B}Table\u{202E}\x1b[31m\x1b[0m",
+                        "title": "\u{FEFF}\x1b[36mDB\u{200B} \u{2066}Table\x1b[0m",
+                        "description": "\u{200B}Query\u{202E} \x1b[31mrows\x1b[0m\u{FEFF}"
+                    }]
+                }),
+                _ => json!({}),
+            })
+        },
+    )
+    .await;
+
+    let catalog = wait_for(&client, |c| {
+        c.prompts.len() == 2 && !c.resources.is_empty() && !c.resource_templates.is_empty()
+    })
+    .await;
+
+    let audit = &catalog.prompts[0];
+    assert_eq!(audit.title.as_deref(), Some("Audit code"));
+    assert_eq!(audit.description, "Check security rules");
+    assert_eq!(audit.arguments[0].description, "Target path");
+
+    let blank = &catalog.prompts[1];
+    assert_eq!(blank.title, None);
+    assert_eq!(blank.description, "");
+
+    let res = &catalog.resources[0];
+    assert_eq!(res.name, "Guide");
+    assert_eq!(res.title.as_deref(), Some("User Guide"));
+    assert_eq!(res.description, "Read first");
+
+    let tpl = &catalog.resource_templates[0];
+    assert_eq!(tpl.name, "Table");
+    assert_eq!(tpl.title.as_deref(), Some("DB Table"));
+    assert_eq!(tpl.description, "Query rows");
 }

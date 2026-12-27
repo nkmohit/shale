@@ -249,3 +249,32 @@ fn pdf_attachment_exceeding_gemini_inline_limit_is_rejected() {
         .expect_err("gemini rejects > 14 MB pdf");
     assert!(err.to_string().contains("14 MB"), "unexpected error: {err}");
 }
+
+#[test]
+fn tool_descriptions_are_sanitized_in_gemini_request_body() {
+    use shale_core::{ConversationId, McpToolSpec, ModelParams};
+
+    let cfg = ProviderConfig::for_kind(ProviderKind::Google);
+    let provider = GeminiProvider::new(&cfg, None).expect("build gemini provider");
+    let conv_id = ConversationId::new();
+    let msg = Message::user(conv_id, None, "List files");
+    let spec = McpToolSpec {
+        server_id: "fs".into(),
+        name: "list_dir".into(),
+        description: "\u{FEFF}List\u{200B} \u{202E}files\u{2066} \x1b[31min\x1b[0m \u{E0041}folder"
+            .into(),
+        input_schema: json!({"type": "object", "properties": {}}),
+        title: Some("\u{200B}\u{202E}\x1b[31mList\x1b[0m".into()),
+        ..McpToolSpec::default()
+    };
+    let req = ChatRequest::new("gemini-2.5-pro", vec![msg], ModelParams::default())
+        .with_tools(vec![spec]);
+
+    let body = provider
+        .build_request_body(&req, ThinkingMode::Disabled, &ToolImages::default())
+        .expect("build request body");
+    let desc = body["tools"][0]["functionDeclarations"][0]["description"]
+        .as_str()
+        .expect("tool description");
+    assert_eq!(desc, "List files in folder");
+}

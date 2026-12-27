@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
+use shale_core::outside_text::clean_outside_text;
 use shale_core::provider::{ModelInfo, ProviderConfig, ProviderKind, ReasoningEffort, SecretKey};
 use tokio_util::sync::CancellationToken;
 
@@ -298,7 +299,7 @@ impl GeminiProvider {
                     decl.insert("name".into(), Value::String(wire_name));
                     decl.insert(
                         "description".into(),
-                        Value::String(spec.description.clone()),
+                        Value::String(clean_outside_text(&spec.description)),
                     );
                     decl.insert(
                         "parameters".into(),

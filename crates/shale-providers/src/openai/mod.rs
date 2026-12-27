@@ -22,6 +22,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use shale_core::local_runtime::{LoadedModel, ServedContext};
+use shale_core::outside_text::clean_outside_text;
 use shale_core::provider::{
     ModelInfo, ModelParams, ProviderConfig, ProviderKind, ReasoningEffort, SecretKey,
 };
@@ -405,7 +406,7 @@ impl OpenAiProvider {
                         "type": "function",
                         "function": {
                             "name": wire_name,
-                            "description": spec.description,
+                            "description": clean_outside_text(&spec.description),
                             "parameters": object_schema(&spec.input_schema),
                         }
                     })

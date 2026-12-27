@@ -16,6 +16,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use shale_core::outside_text::clean_outside_text;
 use shale_core::provider::{ModelInfo, ProviderConfig, ProviderKind, SecretKey};
 use tokio_util::sync::CancellationToken;
 
@@ -339,7 +340,7 @@ impl AnthropicProvider {
                 .map(|(wire_name, spec)| {
                     json!({
                         "name": wire_name,
-                        "description": spec.description,
+                        "description": clean_outside_text(&spec.description),
                         "input_schema": object_schema(&spec.input_schema),
                     })
                 })
