@@ -331,7 +331,10 @@ impl ShaleRootView {
             return;
         }
         input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.emit_command(AppCommand::ImportAuto { source_path });
+        self.emit_command(AppCommand::ImportAuto {
+            source_path,
+            expected_file: None,
+        });
         cx.notify();
     }
 
@@ -353,7 +356,10 @@ impl ShaleRootView {
             return;
         }
         input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.emit_command(AppCommand::ImportExternalConfig { source_path });
+        self.emit_command(AppCommand::ImportExternalConfig {
+            source_path,
+            expected_file: None,
+        });
         cx.notify();
     }
 

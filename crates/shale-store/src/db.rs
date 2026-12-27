@@ -98,6 +98,118 @@ pub(crate) fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
     }
 }
 
+/// Opens `path` as a regular file for reading without following symbolic links,
+/// verifying the opened file descriptor's type and identity.
+///
+/// On Unix, opens with [`o_nofollow_flag`] (`O_NOFOLLOW`) and checks that the
+/// opened descriptor's `(dev, ino)` matches the pre-open `symlink_metadata`.
+/// On Windows, opens non-reparse files with `FILE_FLAG_OPEN_REPARSE_POINT` so a
+/// symlink or junction swapped in at open time is caught on the opened handle.
+///
+/// When `expected` is `Some`, verifies that the opened descriptor's
+/// [`FileIdentity`] (including `(dev, ino)` on Unix and
+/// `(volume_serial_number, file_index)` on Windows) matches `expected`.
+pub fn open_regular_file_nofollow(
+    path: &Path,
+    expected: Option<&FileIdentity>,
+) -> std::io::Result<(std::fs::File, FileIdentity)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to open symbolic link: {}", path.display()),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to open non-regular file: {}", path.display()),
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(o_nofollow_flag());
+    }
+    #[cfg(windows)]
+    let pre_open_is_reparse = {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if !is_reparse {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        is_reparse
+    };
+
+    let file = opts.open(path)?;
+    let file_meta = file.metadata()?;
+    if file_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to open symbolic link: {}", path.display()),
+        ));
+    }
+    if !file_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to open non-regular file: {}", path.display()),
+        ));
+    }
+
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.dev() != file_meta.dev() || meta.ino() != file_meta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("file changed while opening: {}", path.display()),
+            ));
+        }
+        Some((file_meta.dev(), file_meta.ino()))
+    };
+    #[cfg(windows)]
+    let file_id = {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if !pre_open_is_reparse && (file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to open symbolic link: {}", path.display()),
+            ));
+        }
+        winapi_util::file::information(&file)
+            .ok()
+            .map(|info| (info.volume_serial_number(), info.file_index()))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file_id = None;
+
+    let identity = FileIdentity {
+        file_id,
+        size: file_meta.len(),
+        modified: file_meta.modified().ok(),
+    };
+    if let Some(expected) = expected
+        && identity != *expected
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "file changed after inspection; open it again: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok((file, identity))
+}
+
 /// Whether `dir` is Shale's own data directory, the parent of
 /// [`default_db_path`], rather than a directory chosen with `--db`.
 #[cfg(unix)]
@@ -2822,5 +2934,66 @@ mod tests {
             store.set_setting("blocked", "no"),
             Err(StoreError::SchemaChangedUnderneath { .. })
         ));
+    }
+
+    #[test]
+    fn open_regular_file_nofollow_verifies_identity_and_rejects_swaps_and_symlinks() {
+        use super::open_regular_file_nofollow;
+
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("export.json");
+        std::fs::write(&file_path, r#"{"hello":"world"}"#).unwrap();
+
+        let (file, identity) = open_regular_file_nofollow(&file_path, None).unwrap();
+        #[cfg(any(unix, windows))]
+        assert!(identity.file_id.is_some());
+        drop(file);
+
+        // Unchanged file matches its recorded identity.
+        let (_, reopened_identity) =
+            open_regular_file_nofollow(&file_path, Some(&identity)).unwrap();
+        assert_eq!(reopened_identity, identity);
+
+        // Directories are refused as non-regular files.
+        let dir_err = open_regular_file_nofollow(dir.path(), None).unwrap_err();
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(dir_err.to_string().contains("non-regular file"));
+
+        // Modifying the file in place invalidates the recorded identity.
+        std::fs::write(&file_path, r#"{"hello":"world-updated"}"#).unwrap();
+        let mod_err = open_regular_file_nofollow(&file_path, Some(&identity)).unwrap_err();
+        assert_eq!(mod_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(mod_err.to_string().contains("changed after inspection"));
+
+        // Replacing with a new regular file of identical length changes (dev, ino) / file_index.
+        let original_path = dir.path().join("original.json");
+        let replacement_path = dir.path().join("replacement.json");
+        std::fs::write(&original_path, "aaaa-1111").unwrap();
+        let (_, orig_id) = open_regular_file_nofollow(&original_path, None).unwrap();
+        std::fs::write(&replacement_path, "bbbb-2222").unwrap();
+        std::fs::rename(&replacement_path, &original_path).unwrap();
+        let swap_err = open_regular_file_nofollow(&original_path, Some(&orig_id)).unwrap_err();
+        assert_eq!(swap_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(swap_err.to_string().contains("changed after inspection"));
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("secret.json");
+            std::fs::write(&target, "secret").unwrap();
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let link_err = open_regular_file_nofollow(&link, None).unwrap_err();
+            assert_eq!(link_err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(link_err.to_string().contains("symbolic link"));
+
+            // Swapping an inspected regular file for a symlink is rejected too.
+            std::fs::remove_file(&original_path).unwrap();
+            std::os::unix::fs::symlink(&target, &original_path).unwrap();
+            let swapped_link_err =
+                open_regular_file_nofollow(&original_path, Some(&orig_id)).unwrap_err();
+            assert_eq!(swapped_link_err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(swapped_link_err.to_string().contains("symbolic link"));
+        }
     }
 }

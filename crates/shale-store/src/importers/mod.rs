@@ -44,17 +44,17 @@ mod zip;
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::ConversationTree;
 
-use crate::db::Store;
+use crate::db::{Store, open_regular_file_nofollow};
 use crate::error::{StoreError, StoreResult};
 use crate::import_chatgpt::{
     StreamEvent, already_stored_warning, collect_input_files, import_chatgpt_in_tx,
-    skip_bom_and_whitespace, stream_export_files,
+    skip_bom_and_whitespace, stream_export_files, stream_export_open_file,
 };
 use crate::library::refuse_library_file;
 
@@ -139,6 +139,29 @@ impl Store {
     ) -> StoreResult<ImportReport> {
         import_path(self, path.as_ref(), options, cancel, &mut progress)
     }
+
+    /// Imports an already-opened regular `file` without reopening `path_hint`,
+    /// closing symlink and rename TOCTOU windows between caller verification and parsing.
+    ///
+    /// `path_hint` is used only for format/extension hints (`.zip`) and fallback
+    /// conversation titles; all bytes are read exclusively from `file`.
+    pub fn import_auto_open_file_with_progress_cancellable(
+        &self,
+        file: File,
+        path_hint: impl AsRef<Path>,
+        options: ImportOptions,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(&ImportReport),
+    ) -> StoreResult<ImportReport> {
+        import_open_file(
+            self,
+            file,
+            path_hint.as_ref(),
+            options,
+            cancel,
+            &mut progress,
+        )
+    }
 }
 
 /// Auto-detects the export format and imports conversations into `store`.
@@ -203,7 +226,7 @@ pub fn import_auto_file(
 fn import_path(
     store: &Store,
     path: &Path,
-    mut options: ImportOptions,
+    options: ImportOptions,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&ImportReport),
 ) -> StoreResult<ImportReport> {
@@ -211,7 +234,13 @@ fn import_path(
     let max_depth = options.effective_max_depth();
     let max_messages = options.effective_max_messages();
 
-    let meta = std::fs::metadata(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to import symbolic link: {}", path.display()),
+        )));
+    }
     if meta.is_dir() {
         if !has_chatgpt_shards(path)? {
             let sessions = chatbox_session_files(path)?;
@@ -225,7 +254,8 @@ fn import_path(
                 store,
                 sessions,
                 |path, remaining| {
-                    let file = File::open(path).map_err(StoreError::from)?;
+                    let (file, _) =
+                        open_regular_file_nofollow(&path, None).map_err(StoreError::from)?;
                     Ok(read_bounded(file, remaining)?)
                 },
                 &options,
@@ -243,30 +273,67 @@ fn import_path(
         }
         return import_directory(store, path, &options, max_bytes, max_depth, max_messages);
     }
-    if meta.is_file() {
-        let mut file = File::open(path)?;
-        let mut signature = Vec::with_capacity(4);
-        file.by_ref().take(4).read_to_end(&mut signature)?;
-        let has_zip_extension = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-        if has_zip_extension || has_zip_signature(&signature) {
-            // Read from the file directly: only session entries count towards the byte
-            // limit, so bundled images do not make a backup too large.
-            return import_zip(store, file, &options, cancel);
-        }
+
+    let (file, _) = open_regular_file_nofollow(path, None)?;
+    import_open_file(store, file, path, options, cancel, progress)
+}
+
+fn import_open_file(
+    store: &Store,
+    mut file: File,
+    path_hint: &Path,
+    mut options: ImportOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&ImportReport),
+) -> StoreResult<ImportReport> {
+    let max_bytes = options.effective_max_bytes();
+    let max_depth = options.effective_max_depth();
+    let max_messages = options.effective_max_messages();
+
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to import non-regular file: {}",
+                path_hint.display()
+            ),
+        )));
     }
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut signature = Vec::with_capacity(4);
+    file.by_ref().take(4).read_to_end(&mut signature)?;
+    let has_zip_extension = path_hint
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if has_zip_extension || has_zip_signature(&signature) {
+        // Read from the file directly: only session entries count towards the byte
+        // limit, so bundled images do not make a backup too large.
+        file.seek(SeekFrom::Start(0))?;
+        return import_zip(store, file, &options, cancel);
+    }
+
     // The size limit protects the whole-file parsers below, so classify the file
     // first and let ChatGPT exports of any size take the streaming importer.
-    if meta.is_file() && options.allows_chatgpt_streaming() {
+    if options.allows_chatgpt_streaming() {
         let sniffed = match options.format_override {
             Some(format) => Ok(Some(format)),
-            None => sniff_file_format(path),
+            None => {
+                file.seek(SeekFrom::Start(0))?;
+                sniff_reader_format(&mut file)
+            }
         };
         match sniffed {
             Ok(Some(ImportSourceFormat::ChatGpt)) => {
-                let files = [path.to_path_buf()];
-                return stream_chatgpt_files(store, &files, options.optimize_fts, cancel, progress);
+                file.seek(SeekFrom::Start(0))?;
+                return stream_chatgpt_open_file(
+                    store,
+                    file,
+                    options.optimize_fts,
+                    cancel,
+                    progress,
+                );
             }
             Ok(Some(format)) => {
                 if cancel.load(Ordering::Acquire) {
@@ -287,8 +354,9 @@ fn import_path(
     let max_bytes = if meta.len() > max_bytes as u64 {
         // Only an oversized file needs the look at its start that may raise its limit.
         // The extra bytes let the sniffer see that the content continues.
+        file.seek(SeekFrom::Start(0))?;
         let mut start = Vec::new();
-        File::open(path)?
+        file.by_ref()
             .take(2 * FORMAT_SNIFF_PREFIX_BYTES as u64)
             .read_to_end(&mut start)?;
         refuse_library_file(&start)?;
@@ -304,22 +372,22 @@ fn import_path(
         )));
     }
     if options.default_title.is_none()
-        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && let Some(stem) = path_hint.file_stem().and_then(|s| s.to_str())
     {
         let trimmed = stem.trim();
         if !trimmed.is_empty() {
             options.default_title = Some(trimmed.to_owned());
         }
     }
-    let file = File::open(path)?;
+    file.seek(SeekFrom::Start(0))?;
     let bytes = read_input_bounded(file, max_bytes, &options)?;
     import_bytes(store, Cow::Owned(bytes), &options, max_depth, max_messages)
 }
 
-/// Detects the format of `path` from a bounded prefix, or returns `None` when the
-/// file holds nothing but whitespace.
-fn sniff_file_format(path: &Path) -> StoreResult<Option<ImportSourceFormat>> {
-    let mut reader = BufReader::new(File::open(path)?);
+/// Detects the format of `reader` from a bounded prefix, or returns `None` when the
+/// input holds nothing but whitespace.
+fn sniff_reader_format<R: Read>(reader: R) -> StoreResult<Option<ImportSourceFormat>> {
+    let mut reader = BufReader::new(reader);
     if skip_bom_and_whitespace(&mut reader)?.is_none() {
         return Ok(None);
     }
@@ -330,6 +398,13 @@ fn sniff_file_format(path: &Path) -> StoreResult<Option<ImportSourceFormat>> {
         .take(FORMAT_SNIFF_PREFIX_BYTES as u64 + 1)
         .read_to_end(&mut prefix)?;
     detect_import_format(&prefix).map(Some)
+}
+
+/// Detects the format of `path` from a bounded prefix, or returns `None` when the
+/// file holds nothing but whitespace.
+fn sniff_file_format(path: &Path) -> StoreResult<Option<ImportSourceFormat>> {
+    let (file, _) = open_regular_file_nofollow(path, None)?;
+    sniff_reader_format(file)
 }
 
 fn sniff_first_non_blank_file(files: &[PathBuf]) -> StoreResult<ImportSourceFormat> {
@@ -352,8 +427,8 @@ fn ensure_directory_format(format: ImportSourceFormat) -> StoreResult<()> {
     Ok(())
 }
 
-/// Runs the streaming ChatGPT importer and translates its totals and skip
-/// reasons into the universal [`ImportReport`].
+/// Runs the streaming ChatGPT importer on `files` and translates its totals and
+/// skip reasons into the universal [`ImportReport`].
 fn stream_chatgpt_files(
     store: &Store,
     files: &[PathBuf],
@@ -371,6 +446,36 @@ fn stream_chatgpt_files(
             report.push_warning(text);
         }
     });
+    finish_chatgpt_stream(store, report, result, optimize_fts)
+}
+
+/// Runs the streaming ChatGPT importer on a single already-opened verified `file`.
+fn stream_chatgpt_open_file(
+    store: &Store,
+    file: File,
+    optimize_fts: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&ImportReport),
+) -> StoreResult<ImportReport> {
+    let mut report = ImportReport::new(ImportSourceFormat::ChatGpt);
+    let result = stream_export_open_file(store, file, cancel, false, &mut |event| match event {
+        StreamEvent::Progress(totals) => {
+            report.set_chatgpt_totals(totals);
+            progress(&report);
+        }
+        StreamEvent::SkippedInvalid(text) | StreamEvent::Warning(text) => {
+            report.push_warning(text);
+        }
+    });
+    finish_chatgpt_stream(store, report, result, optimize_fts)
+}
+
+fn finish_chatgpt_stream(
+    store: &Store,
+    mut report: ImportReport,
+    result: Result<crate::import_chatgpt::ImportReport, crate::import_chatgpt::InterruptedImport>,
+    optimize_fts: bool,
+) -> StoreResult<ImportReport> {
     let (totals, error) = match result {
         Ok(totals) => (totals, None),
         Err(interrupted) => (interrupted.totals, Some(interrupted.source)),
@@ -507,7 +612,8 @@ fn import_directory(
     let mut shards: Vec<Vec<u8>> = Vec::with_capacity(files.len());
     for file_path in &files {
         let remaining = max_bytes.saturating_sub(total_bytes);
-        let bytes = read_bounded(File::open(file_path)?, remaining)?;
+        let (file, _) = open_regular_file_nofollow(file_path, None)?;
+        let bytes = read_bounded(file, remaining)?;
         total_bytes = total_bytes.saturating_add(bytes.len());
         let stripped = strip_utf8_bom(&bytes);
         check_json_depth(stripped, max_depth)?;

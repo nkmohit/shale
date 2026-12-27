@@ -646,6 +646,7 @@ async fn tree_cache_invalidation_on_delete_folder_delete_and_import() {
     handle
         .send(AppCommand::ImportAuto {
             source_path: import_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .expect("import auto");
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -712,6 +713,7 @@ async fn tree_cache_invalidation_on_delete_folder_delete_and_import() {
     handle
         .send(AppCommand::ImportAuto {
             source_path: import_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .expect("import newer export");
     let summary = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -744,6 +746,7 @@ async fn tree_cache_invalidation_on_delete_folder_delete_and_import() {
     handle
         .send(AppCommand::ImportAuto {
             source_path: import_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .expect("import broken file");
     let mut sidebar_refreshed = false;

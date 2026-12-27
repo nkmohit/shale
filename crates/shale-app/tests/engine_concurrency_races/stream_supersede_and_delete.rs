@@ -629,6 +629,7 @@ async fn deleted_chat_opens_in_every_window_after_it_is_imported_again() {
         handle
             .send(AppCommand::ImportAuto {
                 source_path: path.to_string_lossy().into_owned(),
+                expected_file: None,
             })
             .expect("send ImportAuto");
         for window in &mut windows {

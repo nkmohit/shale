@@ -397,7 +397,7 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
     );
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/custom-mcp.json"
+        AppCommand::ImportExternalConfig { source_path, .. } if source_path == "/tmp/custom-mcp.json"
     )));
 }
 

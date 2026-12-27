@@ -1230,8 +1230,8 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         cmds.iter()
             .any(|c| matches!(c, AppCommand::RemoveKnowledgeFolder { .. }))
     );
-    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportAuto { source_path } if source_path == "/tmp/claude_export.json")));
-    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/claude_desktop_config.json")));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportAuto { source_path, .. } if source_path == "/tmp/claude_export.json")));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path, .. } if source_path == "/tmp/claude_desktop_config.json")));
     assert!(cmds.iter().any(|c| matches!(
         c,
         AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, .. }
@@ -1501,8 +1501,8 @@ fn data_settings_browse_buttons_fill_paths_from_native_pickers_426(cx: &mut Test
     click(cx, "settings-import-config-btn");
     click(cx, "export-md-btn");
     let cmds = commands.lock().unwrap();
-    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportAuto { source_path } if source_path == "/tmp/picked/conversations.json")));
-    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/picked/mcp.json")));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportAuto { source_path, .. } if source_path == "/tmp/picked/conversations.json")));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path, .. } if source_path == "/tmp/picked/mcp.json")));
     assert!(cmds.iter().any(|c| matches!(c, AppCommand::ExportConversationToConfirmedPath { destination, .. } if destination.as_os_str() == export_path)));
 }
 

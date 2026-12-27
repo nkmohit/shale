@@ -1160,6 +1160,12 @@ impl ShaleEngine {
             Arc::clone(&state),
         ));
 
+        // Evicts unclaimed windowless MCP install proposals once their TTL elapses,
+        // zeroizing transient secrets without arming idle timers.
+        rt.spawn(open_target::run_pending_mcp_install_expiry(Arc::clone(
+            &state,
+        )));
+
         // Main command loop + startup bootstrap.
         let loop_state = Arc::clone(&state);
         let refused_tx = commands.refused_tx.clone();

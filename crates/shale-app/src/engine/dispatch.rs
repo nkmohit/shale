@@ -67,8 +67,8 @@ use super::mcp_context::{
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
 use super::notices::{asking_window, with_notice_scope};
 use super::open_target::{
-    handle_cancel_mcp_install, handle_confirm_mcp_install, handle_import_file, handle_open_url,
-    handle_window_closed_mcp_installs,
+    handle_cancel_mcp_install, handle_claim_mcp_install, handle_confirm_mcp_install,
+    handle_import_file, handle_open_url, handle_window_closed_mcp_installs,
 };
 use super::preferences::{handle_save_preference_changes, reject_change_based_on_defaults};
 use super::providers::{
@@ -1200,12 +1200,15 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 );
             }
         }
-        AppCommand::ImportAuto { source_path } => {
+        AppCommand::ImportAuto {
+            source_path,
+            expected_file,
+        } => {
             let s = Arc::clone(state);
             if !state.try_spawn_background_task(
                 BackgroundTaskKey::ImportAuto,
                 move |cancel| async move {
-                    handle_import_auto(&s, source_path, cancel).await;
+                    handle_import_auto(&s, source_path, expected_file, cancel).await;
                 },
             ) {
                 state.notify(
@@ -1215,10 +1218,13 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 );
             }
         }
-        AppCommand::ImportExternalConfig { source_path } => {
+        AppCommand::ImportExternalConfig {
+            source_path,
+            expected_file,
+        } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Mcp, async move {
-                handle_import_external_config(&s, source_path).await;
+                handle_import_external_config(&s, source_path, expected_file).await;
             });
         }
         AppCommand::ImportDefaultExternalConfig { app } => {
@@ -1582,10 +1588,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         AppCommand::SyncWindowState => {
             dispatch_sync_window_state(state);
         }
-        AppCommand::WindowClosed { window_id } => {
-            state.forget_window_searches(window_id);
+        AppCommand::WindowClosed {
+            window_id: closed_window_id,
+        } => {
+            state.forget_window_searches(closed_window_id);
             state.forget_shown_conversation(selection.window_id);
-            handle_window_closed_mcp_installs(state, window_id);
+            handle_window_closed_mcp_installs(state, selection.window_id, closed_window_id);
         }
         AppCommand::CompactBranch {
             conversation_id,
@@ -1715,6 +1723,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             tokio::spawn(async move {
                 handle_import_file(&s, window_id, path).await;
             });
+        }
+        AppCommand::ClaimMcpInstall {
+            proposal_id,
+            window_id: claiming_window_id,
+        } => {
+            handle_claim_mcp_install(state, &proposal_id, claiming_window_id);
         }
         AppCommand::ConfirmMcpInstall { proposal_id } => {
             let s = Arc::clone(state);

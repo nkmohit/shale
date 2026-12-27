@@ -235,6 +235,37 @@ pub(crate) fn stream_export_files(
     }
 }
 
+/// Streams a single already-opened verified export `file`, one SQLite transaction per
+/// conversation, without reopening the path.
+pub(crate) fn stream_export_open_file(
+    store: &Store,
+    file: File,
+    cancel: &AtomicBool,
+    optimize_fts: bool,
+    on_event: &mut dyn FnMut(StreamEvent<'_>),
+) -> Result<ImportReport, InterruptedImport> {
+    let mut totals = ImportReport::default();
+    let mut result = if cancel.load(Ordering::Acquire) {
+        totals.cancelled = true;
+        Ok(())
+    } else {
+        let reader = BufReader::with_capacity(256 * 1024, file);
+        run_import(store, reader, Some(cancel), &mut totals, on_event)
+    };
+    if result.is_ok() && optimize_fts && !totals.cancelled && totals.imported_messages > 0 {
+        result = store.optimize_fts();
+    }
+    match result {
+        Ok(()) => Ok(totals),
+        Err(source) => {
+            if totals.processed() > 0 {
+                on_event(StreamEvent::Progress(&totals));
+            }
+            Err(InterruptedImport { source, totals })
+        }
+    }
+}
+
 fn stream_export_file(
     store: &Store,
     file: &Path,
@@ -285,35 +316,21 @@ pub fn import_chatgpt_reader<R: Read>(store: &Store, reader: R) -> StoreResult<I
 }
 
 fn open_regular_file_nofollow(path: &Path) -> StoreResult<File> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(StoreError::Import(format!(
-            "refusing to import symlink file: {}",
-            path.display()
-        )));
+    match crate::db::open_regular_file_nofollow(path, None) {
+        Ok((file, _)) => Ok(file),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+            let msg = err.to_string();
+            if msg.contains("symbolic link") {
+                Err(StoreError::Import(format!(
+                    "refusing to import symlink file: {}",
+                    path.display()
+                )))
+            } else {
+                Err(StoreError::Import(msg))
+            }
+        }
+        Err(err) => Err(StoreError::Io(err)),
     }
-    if !meta.file_type().is_file() {
-        return Err(StoreError::Import(format!(
-            "refusing to import non-regular file: {}",
-            path.display()
-        )));
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::db::o_nofollow_flag());
-    }
-    let file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(StoreError::Import(format!(
-            "refusing to import non-regular file: {}",
-            path.display()
-        )));
-    }
-    Ok(file)
 }
 
 fn is_conversations_shard_name(path: &Path) -> bool {

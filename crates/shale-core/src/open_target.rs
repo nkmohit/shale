@@ -15,6 +15,7 @@ use url::Url;
 use crate::ids::ConversationId;
 use crate::mcp::{McpTransport, REDACTED_PLACEHOLDER};
 use crate::mention::decode_base64;
+use crate::save::FileIdentity;
 
 /// Registered custom URL scheme.
 pub const SHALE_URL_SCHEME: &str = "shale";
@@ -219,6 +220,11 @@ pub struct ImportFileProposal {
     pub file_name: String,
     pub suggested_kind: ImportFileKind,
     pub summary: String,
+    /// Identity of the regular file that was inspected (`(dev, ino)` on Unix,
+    /// volume/file index on Windows, plus size and mtime) so confirmation
+    /// refuses to import a swapped or modified file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_file: Option<FileIdentity>,
 }
 
 /// Redacted confirmation prompt payload for a `shale://mcp/install` request.

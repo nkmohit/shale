@@ -762,6 +762,7 @@ async fn import_auto_streams_chatgpt_export_above_whole_file_limit() {
     handle
         .send(AppCommand::ImportAuto {
             source_path: export_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .expect("send import");
 
@@ -804,6 +805,7 @@ async fn cancelling_import_auto_keeps_committed_chatgpt_conversations_consistent
     handle
         .send(AppCommand::ImportAuto {
             source_path: export_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .expect("send import");
     wait_for_import_progress(&mut rx).await;

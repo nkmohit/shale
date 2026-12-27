@@ -276,6 +276,7 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
     handle
         .send(AppCommand::ImportAuto {
             source_path: md_import.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .unwrap();
     let summary = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -373,6 +374,7 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
     handle
         .send(AppCommand::ImportExternalConfig {
             source_path: zed_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .unwrap();
 
@@ -444,6 +446,7 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
     handle
         .send(AppCommand::ImportExternalConfig {
             source_path: continue_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .unwrap();
     let warning = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -530,6 +533,7 @@ async fn external_config_import_skips_a_refused_url_and_names_the_server() {
     handle
         .send(AppCommand::ImportExternalConfig {
             source_path: config_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .unwrap();
 
@@ -758,6 +762,7 @@ async fn external_config_import_reports_warnings_and_never_stores_placeholders()
     handle
         .send(AppCommand::ImportExternalConfig {
             source_path: config_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .unwrap();
 
@@ -838,6 +843,7 @@ async fn external_config_import_keeps_a_working_provider_key_over_a_placeholder(
         handle
             .send(AppCommand::ImportExternalConfig {
                 source_path: config_path.to_string_lossy().into_owned(),
+                expected_file: None,
             })
             .unwrap();
         let message = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -874,6 +880,7 @@ async fn import_external_config(
     handle
         .send(AppCommand::ImportExternalConfig {
             source_path: path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .unwrap();
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
