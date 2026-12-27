@@ -831,7 +831,8 @@ impl ShaleUiState {
         self.sidebar_cache.borrow().available_tags.clone()
     }
 
-    /// Toggles a single conversation in the multi-selection set (Cmd/Ctrl-click).
+    /// Toggles a single conversation in the multi-selection set (`Cmd/Ctrl+Click`, `Space`, or
+    /// action tray toggle).
     pub fn toggle_select_conversation(&mut self, id: ConversationId) {
         if !self.selected_conversation_ids.remove(&id) {
             self.selected_conversation_ids.insert(id);
@@ -843,7 +844,7 @@ impl ShaleUiState {
     }
 
     /// Selects the contiguous visible range between `last_selected_conversation_id` and `target`
-    /// (Shift-click).
+    /// (`Shift+Click` / `Shift+Arrow`).
     pub fn select_conversation_range(&mut self, target: ConversationId) {
         let visible = self.visible_sidebar_conversation_ids();
         let Some(target_idx) = visible.iter().position(|id| *id == target) else {
@@ -863,6 +864,88 @@ impl ShaleUiState {
             self.selected_conversation_ids.insert(id);
         }
         self.last_selected_conversation_id = Some(target);
+    }
+
+    /// Extends multi-selection one visible conversation row upward (`!forward`) or downward
+    /// (`forward`), updating [`Self::sidebar_focus`] and [`Self::last_selected_conversation_id`].
+    ///
+    /// Skips non-conversation rows (such as folders) and clamps at the ends of the visible
+    /// conversation list rather than wrapping around. Returns whether any conversation was
+    /// focused and selected.
+    pub fn extend_sidebar_selection(&mut self, forward: bool) -> bool {
+        self.ensure_sidebar_cache();
+        let visible = self.visible_sidebar_conversation_ids();
+        if visible.is_empty() {
+            return false;
+        }
+
+        let (anchor_id, target_id) =
+            match self.visible_sidebar_focus() {
+                Some(SidebarFocusTarget::Conversation(current_id)) => {
+                    let Some(current_idx) = visible.iter().position(|&id| id == current_id) else {
+                        return false;
+                    };
+                    let next_idx = if forward {
+                        (current_idx + 1).min(visible.len() - 1)
+                    } else {
+                        current_idx.saturating_sub(1)
+                    };
+                    (current_id, visible[next_idx])
+                }
+                Some(SidebarFocusTarget::Folder(folder_id)) => {
+                    let target_conv =
+                        {
+                            let cache = self.sidebar_cache.borrow();
+                            let folder_pos = cache.focus_targets.iter().position(|(target, _)| {
+                                *target == SidebarFocusTarget::Folder(folder_id)
+                            });
+                            match folder_pos {
+                                Some(pos) if forward => cache.focus_targets[pos + 1..]
+                                    .iter()
+                                    .find_map(|(target, _)| match *target {
+                                        SidebarFocusTarget::Conversation(id) => Some(id),
+                                        SidebarFocusTarget::Folder(_) => None,
+                                    }),
+                                Some(pos) => cache.focus_targets[..pos].iter().rev().find_map(
+                                    |(target, _)| match *target {
+                                        SidebarFocusTarget::Conversation(id) => Some(id),
+                                        SidebarFocusTarget::Folder(_) => None,
+                                    },
+                                ),
+                                None => None,
+                            }
+                        };
+                    let Some(next_id) = target_conv else {
+                        return false;
+                    };
+                    (next_id, next_id)
+                }
+                None => {
+                    let active_idx = self.active_tree.as_ref().and_then(|tree| {
+                        let active_id = tree.conversation().id;
+                        visible.iter().position(|&id| id == active_id)
+                    });
+                    match active_idx {
+                        Some(idx) => {
+                            let next_idx = if forward {
+                                (idx + 1).min(visible.len() - 1)
+                            } else {
+                                idx.saturating_sub(1)
+                            };
+                            (visible[idx], visible[next_idx])
+                        }
+                        None => {
+                            let idx = if forward { 0 } else { visible.len() - 1 };
+                            (visible[idx], visible[idx])
+                        }
+                    }
+                }
+            };
+
+        self.last_selected_conversation_id = Some(anchor_id);
+        self.select_conversation_range(target_id);
+        self.focus_sidebar_row(SidebarFocusTarget::Conversation(target_id));
+        true
     }
 
     /// Selects all currently visible conversations matching the active filter.

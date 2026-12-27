@@ -680,6 +680,8 @@ impl Render for ShaleRootView {
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
                     || this.state.active_thread_menu_id.is_some()
+                    || this.state.tagging_conversation_id.is_some()
+                    || this.state.bulk_move_picker_open
                     || this.state.in_chat_find_open;
                 // Only when `Esc` had nothing else to close, so that it cannot also discard fields.
                 let cancels_prompt_fields = !dismissed_other
@@ -722,6 +724,8 @@ impl Render for ShaleRootView {
                 this.state.renaming_folder_id = None;
                 this.state.renaming_conversation_id = None;
                 this.state.active_thread_menu_id = None;
+                this.state.tagging_conversation_id = None;
+                this.state.bulk_move_picker_open = false;
                 if this.state.in_chat_find_open {
                     this.close_in_chat_find_state(cx);
                 }
@@ -731,7 +735,12 @@ impl Render for ShaleRootView {
                     return;
                 }
                 let mut closed_artifact_list = false;
-                if !dismissed_transient && this.state.editing_message_id.is_some() {
+                if !dismissed_transient
+                    && this.state.mode == AppMode::Chat
+                    && !this.state.selected_conversation_ids.is_empty()
+                {
+                    this.state.clear_conversation_selection();
+                } else if !dismissed_transient && this.state.editing_message_id.is_some() {
                     this.cancel_edit_and_branch(window, cx);
                 } else if !dismissed_transient
                     && this.state.mode == AppMode::Chat

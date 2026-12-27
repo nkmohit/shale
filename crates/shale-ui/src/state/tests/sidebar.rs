@@ -793,3 +793,77 @@ fn tag_filter_and_multi_select_helpers_work() {
     state.clear_conversation_selection();
     assert!(state.selected_conversation_ids.is_empty());
 }
+
+#[test]
+fn extend_sidebar_selection_steps_across_visible_conversations_and_skips_folders() {
+    let now = Utc::now();
+    let folder = Folder::new("Projects", 0);
+    let mut c1 = sidebar_summary("Pinned", now);
+    c1.pinned = true;
+    let mut c2 = sidebar_summary("In folder", now - Duration::minutes(1));
+    c2.folder_id = Some(folder.id);
+    let c3 = sidebar_summary("Today", now - Duration::minutes(2));
+
+    let mut state = ShaleUiState {
+        folders: vec![folder.clone()],
+        conversations: vec![c1.clone(), c2.clone(), c3.clone()],
+        ..ShaleUiState::default()
+    };
+
+    // Starting from the pinned chat, Shift+Down skips the folder row and selects both c1 and c2.
+    state.focus_sidebar_row(SidebarFocusTarget::Conversation(c1.id));
+    assert!(state.extend_sidebar_selection(true));
+    assert_eq!(
+        state.sidebar_focus,
+        Some(SidebarFocusTarget::Conversation(c2.id))
+    );
+    assert_eq!(state.last_selected_conversation_id, Some(c2.id));
+    assert!(state.selected_conversation_ids.contains(&c1.id));
+    assert!(state.selected_conversation_ids.contains(&c2.id));
+    assert_eq!(state.selected_conversation_ids.len(), 2);
+
+    // Extending again reaches c3; extending past the end clamps rather than wrapping.
+    assert!(state.extend_sidebar_selection(true));
+    assert_eq!(
+        state.sidebar_focus,
+        Some(SidebarFocusTarget::Conversation(c3.id))
+    );
+    assert_eq!(state.selected_conversation_ids.len(), 3);
+    assert!(state.extend_sidebar_selection(true));
+    assert_eq!(
+        state.sidebar_focus,
+        Some(SidebarFocusTarget::Conversation(c3.id))
+    );
+
+    // Clear and extend upward from c3 -> selects c3 and c2; clamps at c1.
+    state.clear_conversation_selection();
+    assert!(state.extend_sidebar_selection(false));
+    assert_eq!(
+        state.sidebar_focus,
+        Some(SidebarFocusTarget::Conversation(c2.id))
+    );
+    assert_eq!(state.selected_conversation_ids.len(), 2);
+    assert!(state.selected_conversation_ids.contains(&c2.id));
+    assert!(state.selected_conversation_ids.contains(&c3.id));
+
+    // Starting from a folder row moves into the nearest conversation in that direction.
+    state.clear_conversation_selection();
+    state.focus_sidebar_row(SidebarFocusTarget::Folder(folder.id));
+    assert!(state.extend_sidebar_selection(true));
+    assert_eq!(
+        state.sidebar_focus,
+        Some(SidebarFocusTarget::Conversation(c2.id))
+    );
+    assert_eq!(state.selected_conversation_ids.len(), 1);
+    assert!(state.selected_conversation_ids.contains(&c2.id));
+
+    // Starting with no sidebar_focus selects the first (forward) or last (backward) conversation.
+    state.clear_conversation_selection();
+    state.sidebar_focus = None;
+    assert!(state.extend_sidebar_selection(true));
+    assert_eq!(
+        state.sidebar_focus,
+        Some(SidebarFocusTarget::Conversation(c1.id))
+    );
+    assert!(state.selected_conversation_ids.contains(&c1.id));
+}
