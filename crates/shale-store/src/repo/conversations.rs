@@ -699,7 +699,7 @@ impl Store {
             if let Some(draft) = draft {
                 set_setting_tx(tx, &composer_draft_key(Some(tree.conversation().id)), draft)?;
             }
-            insert_branch_choices_tx(tx, tree)
+            Ok(())
         })
     }
 
