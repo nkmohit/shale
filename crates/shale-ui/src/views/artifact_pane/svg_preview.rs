@@ -43,6 +43,10 @@ const MAX_SVG_EXPANDED_NODES: usize = 10_000;
 /// Maximum numeric `width`, `height`, or `viewBox` side length accepted.
 const MAX_SVG_DIMENSION: f32 = 16_384.0;
 
+/// Maximum effective compounded `font-size` in CSS pixels accepted across DOM,
+/// CSS `<style>`, inline `style`, and `<use>` inheritance chains.
+const MAX_SVG_FONT_SIZE: f64 = 100_000.0;
+
 /// Maximum width of the rasterized preview texture in device pixels.
 const MAX_SVG_RASTER_WIDTH: f32 = 960.0;
 
@@ -193,9 +197,8 @@ pub(crate) fn sanitize_svg_for_preview(raw: &str) -> Result<SanitizedSvg, SvgFal
         return Err(SvgFallbackReason::Malformed);
     }
 
-    let intrinsic_size = validate_and_extract_svg_size(root)?;
     let id_map = collect_id_nodes(root)?;
-    let validated_css = validate_svg_references(root, &id_map)?;
+    let (intrinsic_size, validated_css) = validate_svg_references(root, &id_map)?;
 
     let max_output_bytes = MAX_SVG_PREVIEW_BYTES.saturating_mul(2);
     let mut xml = String::with_capacity(trimmed.len().min(64 * 1024) + 64);
@@ -658,7 +661,8 @@ fn is_exact_lowercase_css_inheritable_prop(name: &str) -> bool {
 }
 
 fn is_context_paint_value(val: &str) -> bool {
-    val.eq_ignore_ascii_case("context-fill") || val.eq_ignore_ascii_case("context-stroke")
+    let trimmed = val.trim();
+    trimmed.eq_ignore_ascii_case("context-fill") || trimmed.eq_ignore_ascii_case("context-stroke")
 }
 
 fn direct_slot_for_name(name: &str) -> Option<DirectSlot> {
@@ -689,7 +693,41 @@ enum CssRuleEffect {
         prop: CssRefProp,
         important: bool,
     },
-    ContextPaint,
+    ContextPaint {
+        slot: InheritableSlot,
+        important: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FontSizeSpec {
+    AbsolutePx(f64),
+    RelativeFactor(f64),
+}
+
+impl FontSizeSpec {
+    fn into_css_effect(self) -> FontCssEffect {
+        let canonical = |v: f64| {
+            if !v.is_finite() {
+                f64::INFINITY.to_bits()
+            } else if v == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        match self {
+            Self::AbsolutePx(px) => FontCssEffect::AbsolutePxBits(canonical(px)),
+            Self::RelativeFactor(factor) => FontCssEffect::RelativeFactorBits(canonical(factor)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FontCssEffect {
+    AbsolutePxBits(u64),
+    RelativeFactorBits(u64),
+    Inherit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -715,26 +753,37 @@ impl SubjectMatcher {
     }
 }
 
-struct CssRuleEntry {
+struct CssRuleEntry<E> {
     matcher: SubjectMatcher,
-    effect: CssRuleEffect,
+    effect: E,
 }
 
-#[derive(Default)]
-struct CssRuleIndex {
-    seen: HashSet<(SubjectMatcher, CssRuleEffect)>,
-    by_id: HashMap<String, Vec<CssRuleEntry>>,
-    by_class: HashMap<String, Vec<CssRuleEntry>>,
-    by_tag: HashMap<String, Vec<CssRuleEntry>>,
-    wildcard: Vec<CssRuleEntry>,
+struct CssRuleIndex<E> {
+    seen: HashSet<(SubjectMatcher, E)>,
+    by_id: HashMap<String, Vec<CssRuleEntry<E>>>,
+    by_class: HashMap<String, Vec<CssRuleEntry<E>>>,
+    by_tag: HashMap<String, Vec<CssRuleEntry<E>>>,
+    wildcard: Vec<CssRuleEntry<E>>,
 }
 
-impl CssRuleIndex {
-    fn insert(
-        &mut self,
-        matcher: SubjectMatcher,
-        effect: CssRuleEffect,
-    ) -> Result<(), SvgFallbackReason> {
+impl<E> Default for CssRuleIndex<E> {
+    fn default() -> Self {
+        Self {
+            seen: HashSet::new(),
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            wildcard: Vec::new(),
+        }
+    }
+}
+
+impl<E: Clone + Eq + Hash> CssRuleIndex<E> {
+    fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    fn insert(&mut self, matcher: SubjectMatcher, effect: E) -> Result<(), SvgFallbackReason> {
         let key = (matcher.clone(), effect.clone());
         if !self.seen.insert(key) {
             return Ok(());
@@ -761,10 +810,10 @@ impl CssRuleIndex {
         classes: &[&str],
         id: Option<&str>,
         total_matches: &mut usize,
-        out: &mut Vec<&'a CssRuleEffect>,
+        out: &mut Vec<&'a E>,
     ) -> Result<(), SvgFallbackReason> {
         let tag_lower = tag_name.to_ascii_lowercase();
-        let mut check_bucket = |rules: &'a [CssRuleEntry]| -> Result<(), SvgFallbackReason> {
+        let mut check_bucket = |rules: &'a [CssRuleEntry<E>]| -> Result<(), SvgFallbackReason> {
             for rule in rules {
                 *total_matches = total_matches.saturating_add(1);
                 if *total_matches > MAX_TOTAL_CSS_MATCHES {
@@ -803,37 +852,492 @@ struct ValidatedCssCache {
     inline_styles: HashMap<NodeId, String>,
 }
 
+#[derive(Default)]
 struct CssParseBudget {
     blocks: usize,
     selectors: usize,
     declarations: usize,
     inline_declarations: usize,
     rule_pairs: usize,
-    max_font_size: f64,
 }
 
-impl Default for CssParseBudget {
-    fn default() -> Self {
-        Self {
-            blocks: 0,
-            selectors: 0,
-            declarations: 0,
-            inline_declarations: 0,
-            rule_pairs: 0,
-            max_font_size: 16.0,
-        }
+fn f64_max_fail_closed(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        f64::INFINITY
+    } else {
+        a.max(b)
     }
 }
 
-impl CssParseBudget {
-    fn record_font_size(&mut self, raw: &str) {
-        let bound = parse_arc_length_upper_bound(raw, self.max_font_size);
-        if !bound.is_finite() {
-            self.max_font_size = f64::INFINITY;
-        } else if bound > self.max_font_size {
-            self.max_font_size = bound;
+fn parse_font_size_spec(raw: &str) -> Option<FontSizeSpec> {
+    let trimmed = trim_css_ascii(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    // `usvg::parser::units::convert_named_font_size` scales every named keyword
+    // relative to `parent_font_size` (`1.2^factor`), including `xx-large` (`1.2^3`).
+    if trimmed.eq_ignore_ascii_case("large") || trimmed.eq_ignore_ascii_case("larger") {
+        return Some(FontSizeSpec::RelativeFactor(1.2));
+    }
+    if trimmed.eq_ignore_ascii_case("x-large") {
+        return Some(FontSizeSpec::RelativeFactor(1.44));
+    }
+    if trimmed.eq_ignore_ascii_case("xx-large") {
+        return Some(FontSizeSpec::RelativeFactor(1.728));
+    }
+    if trimmed.eq_ignore_ascii_case("medium")
+        || trimmed.eq_ignore_ascii_case("small")
+        || trimmed.eq_ignore_ascii_case("x-small")
+        || trimmed.eq_ignore_ascii_case("xx-small")
+        || trimmed.eq_ignore_ascii_case("smaller")
+    {
+        return Some(FontSizeSpec::RelativeFactor(1.0));
+    }
+
+    if let Some(pct) = trimmed.strip_suffix('%') {
+        let num_str = trim_css_ascii(pct);
+        if !num_str
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-'))
+        {
+            return None;
+        }
+        let v = num_str.parse::<f64>().ok()?;
+        if v.is_nan() || v <= 0.0 {
+            return None;
+        }
+        if !v.is_finite() {
+            return Some(FontSizeSpec::AbsolutePx(f64::INFINITY));
+        }
+        return Some(FontSizeSpec::RelativeFactor(v / 100.0));
+    }
+
+    let (numeric, unit_suffix) = ["px", "pt", "pc", "cm", "mm", "in", "em", "rem", "ex", "ch"]
+        .iter()
+        .copied()
+        .find_map(|u| {
+            let split = trimmed.len().checked_sub(u.len())?;
+            if split == 0 {
+                return None;
+            }
+            let tail = trimmed.get(split..)?;
+            tail.eq_ignore_ascii_case(u)
+                .then_some((trimmed.get(..split)?, Some(u)))
+        })
+        .unwrap_or((trimmed, None));
+    let num_str = trim_css_ascii(numeric);
+    if !num_str
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-'))
+    {
+        return None;
+    }
+    let v = num_str.parse::<f64>().ok()?;
+    if v.is_nan() || v <= 0.0 {
+        return None;
+    }
+    if !v.is_finite() {
+        return Some(FontSizeSpec::AbsolutePx(f64::INFINITY));
+    }
+    match unit_suffix {
+        Some(u)
+            if u.eq_ignore_ascii_case("em")
+                || u.eq_ignore_ascii_case("rem")
+                || u.eq_ignore_ascii_case("ex")
+                || u.eq_ignore_ascii_case("ch") =>
+        {
+            Some(FontSizeSpec::RelativeFactor(v))
+        }
+        Some(u) if u.eq_ignore_ascii_case("pt") => {
+            Some(FontSizeSpec::AbsolutePx(v * (96.0 / 72.0)))
+        }
+        Some(u) if u.eq_ignore_ascii_case("pc") => Some(FontSizeSpec::AbsolutePx(v * 16.0)),
+        Some(u) if u.eq_ignore_ascii_case("in") => Some(FontSizeSpec::AbsolutePx(v * 96.0)),
+        Some(u) if u.eq_ignore_ascii_case("cm") => {
+            Some(FontSizeSpec::AbsolutePx(v * (96.0 / 2.54)))
+        }
+        Some(u) if u.eq_ignore_ascii_case("mm") => {
+            Some(FontSizeSpec::AbsolutePx(v * (96.0 / 25.4)))
+        }
+        _ => Some(FontSizeSpec::AbsolutePx(v)),
+    }
+}
+
+fn is_font_shorthand_prefix_keyword(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("normal")
+        || tok.eq_ignore_ascii_case("small-caps")
+        || tok.eq_ignore_ascii_case("italic")
+        || tok.eq_ignore_ascii_case("oblique")
+        || tok.eq_ignore_ascii_case("bold")
+        || tok.eq_ignore_ascii_case("bolder")
+        || tok.eq_ignore_ascii_case("lighter")
+        || tok.eq_ignore_ascii_case("ultra-condensed")
+        || tok.eq_ignore_ascii_case("extra-condensed")
+        || tok.eq_ignore_ascii_case("condensed")
+        || tok.eq_ignore_ascii_case("semi-condensed")
+        || tok.eq_ignore_ascii_case("semi-expanded")
+        || tok.eq_ignore_ascii_case("expanded")
+        || tok.eq_ignore_ascii_case("extra-expanded")
+        || tok.eq_ignore_ascii_case("ultra-expanded")
+}
+
+fn is_font_weight_number(tok: &str) -> bool {
+    matches!(
+        tok,
+        "100" | "200" | "300" | "400" | "500" | "600" | "700" | "800" | "900"
+    )
+}
+
+/// Extracts the `<font-size>` token from a CSS `font` shorthand declaration,
+/// matching `svgtypes::FontShorthand::from_str` (`usvg` expands `font` into `AId::FontSize`).
+fn extract_font_shorthand_size_spec(raw: &str) -> Option<FontSizeSpec> {
+    let tokens: Vec<&str> = raw.split_ascii_whitespace().collect();
+    let mut idx = 0usize;
+    let mut skipped = 0usize;
+    while idx < tokens.len() && skipped < 4 {
+        let tok = tokens[idx];
+        if is_font_shorthand_prefix_keyword(tok) {
+            idx += 1;
+            skipped += 1;
+        } else if is_font_weight_number(tok) {
+            let next_is_size = tokens
+                .get(idx + 1)
+                .and_then(|next| parse_font_size_spec(next.split('/').next().unwrap_or("")))
+                .is_some();
+            if next_is_size {
+                idx += 1;
+                skipped += 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
         }
     }
+    let size_tok = tokens.get(idx)?.split('/').next()?;
+    parse_font_size_spec(size_tok)
+}
+
+struct FontViewportBounds {
+    intrinsic_size: Option<(f32, f32)>,
+    node_font_sizes: HashMap<NodeId, f64>,
+    max_viewport_dim: f64,
+}
+
+fn collect_kept_elements_preorder<'a>(
+    node: Node<'a, 'a>,
+    depth: usize,
+    out: &mut Vec<Node<'a, 'a>>,
+) -> Result<(), SvgFallbackReason> {
+    if depth > MAX_SVG_DEPTH {
+        return Err(SvgFallbackReason::UnsafeStructure);
+    }
+    if !is_kept_element(node) {
+        return Ok(());
+    }
+    out.push(node);
+    if node.tag_name().name() == "style" {
+        return Ok(());
+    }
+    for child in node.children() {
+        if child.is_element() {
+            collect_kept_elements_preorder(child, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_node_font_effects<'a>(
+    node: Node<'a, 'a>,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    font_css_index: &CssRuleIndex<FontCssEffect>,
+    validated_css: &ValidatedCssCache,
+    total_css_matches: &mut usize,
+) -> Result<(Vec<FontSizeSpec>, bool, bool), SvgFallbackReason> {
+    let mut specs = Vec::new();
+    let mut has_inherit = false;
+    let mut has_unrecognized = false;
+
+    if let Some(raw_fs) = unprefixed_attr(node, "font-size") {
+        let trimmed = trim_css_ascii(raw_fs);
+        if raw_fs.trim().eq_ignore_ascii_case("inherit") {
+            has_inherit = true;
+        } else if let Some(spec) = parse_font_size_spec(trimmed) {
+            specs.push(spec);
+        } else if !trimmed.is_empty() {
+            has_unrecognized = true;
+        }
+    }
+
+    if !font_css_index.is_empty() {
+        let classes: Vec<&str> = unprefixed_attr(node, "class")
+            .map(|raw| raw.split_ascii_whitespace().collect())
+            .unwrap_or_default();
+        let effective_id = unprefixed_attr(node, "id")
+            .filter(|id| id_map.get(id).is_some_and(|n| n.id() == node.id()));
+        let mut matched = Vec::new();
+        font_css_index.collect_matching(
+            node.tag_name().name(),
+            &classes,
+            effective_id,
+            total_css_matches,
+            &mut matched,
+        )?;
+        for effect in matched {
+            match *effect {
+                FontCssEffect::AbsolutePxBits(bits) => {
+                    specs.push(FontSizeSpec::AbsolutePx(f64::from_bits(bits)));
+                }
+                FontCssEffect::RelativeFactorBits(bits) => {
+                    specs.push(FontSizeSpec::RelativeFactor(f64::from_bits(bits)));
+                }
+                FontCssEffect::Inherit => {
+                    has_inherit = true;
+                }
+            }
+        }
+    }
+
+    if let Some(canonical_style) = validated_css.inline_styles.get(&node.id()) {
+        let parsed = parse_simplecss_declarations(canonical_style, None)?;
+        for decl in parsed.declarations {
+            if decl.name.eq_ignore_ascii_case("font-size") {
+                if decl.value.eq_ignore_ascii_case("inherit") {
+                    has_inherit = true;
+                } else if let Some(spec) = parse_font_size_spec(decl.value) {
+                    specs.push(spec);
+                } else if !decl.value.is_empty() {
+                    has_unrecognized = true;
+                }
+            } else if decl.name.eq_ignore_ascii_case("font")
+                && let Some(spec) = extract_font_shorthand_size_spec(decl.value)
+            {
+                specs.push(spec);
+            }
+        }
+    }
+
+    Ok((specs, has_inherit, has_unrecognized))
+}
+
+fn resolve_node_font_state(
+    in_font: f64,
+    in_rel: f64,
+    specs: &[FontSizeSpec],
+    has_inherit: bool,
+    has_unrecognized: bool,
+) -> (f64, f64) {
+    if specs.is_empty() && !has_inherit {
+        return (in_font, in_rel);
+    }
+    let mut out_font = 0.0f64;
+    let mut out_rel = 1.0f64;
+    if has_inherit {
+        // `usvg::resolve_inherit` copies the raw ancestor `font-size` string (e.g. `"1000em"`),
+        // causing `units::resolve_font_size` to apply the relative multiplier again at this node.
+        let inherited_compounded = if in_font.is_finite() && in_rel.is_finite() {
+            in_font * in_rel
+        } else {
+            f64::INFINITY
+        };
+        out_font =
+            f64_max_fail_closed(out_font, f64_max_fail_closed(in_font, inherited_compounded));
+        out_rel = f64_max_fail_closed(out_rel, in_rel);
+    }
+    if has_unrecognized {
+        out_font = f64_max_fail_closed(out_font, in_font);
+        out_rel = f64_max_fail_closed(out_rel, in_rel);
+    }
+    for &spec in specs {
+        match spec {
+            FontSizeSpec::AbsolutePx(px) => {
+                out_font = f64_max_fail_closed(out_font, px);
+            }
+            FontSizeSpec::RelativeFactor(factor) => {
+                let scaled = if in_font.is_finite() && factor.is_finite() {
+                    in_font * factor
+                } else {
+                    f64::INFINITY
+                };
+                out_font = f64_max_fail_closed(out_font, scaled);
+                out_rel = f64_max_fail_closed(out_rel, factor);
+            }
+        }
+    }
+    if out_font == 0.0 {
+        out_font = in_font;
+    }
+    (out_font, out_rel)
+}
+
+/// Computes compounded `font-size` and active viewport dimension upper bounds
+/// across all kept elements in `O(V + E)` topological order over DOM parent->child
+/// and `<use>`->target edges.
+///
+/// Rejects `<use>`+DOM cycles, oversized root or nested `<svg>`/`<symbol>`/`<use>`
+/// viewports (`> MAX_SVG_DIMENSION`), and compounded font-size blowups
+/// (`> MAX_SVG_FONT_SIZE`).
+fn compute_font_and_viewport_bounds<'a>(
+    root: Node<'a, 'a>,
+    id_map: &HashMap<&'a str, Node<'a, 'a>>,
+    font_css_index: &CssRuleIndex<FontCssEffect>,
+    validated_css: &ValidatedCssCache,
+) -> Result<FontViewportBounds, SvgFallbackReason> {
+    let mut nodes = Vec::new();
+    collect_kept_elements_preorder(root, 0, &mut nodes)?;
+    let n = nodes.len();
+    if n == 0 {
+        return Err(SvgFallbackReason::Malformed);
+    }
+
+    let mut total_css_matches = 0usize;
+    let (root_specs, root_inh, root_unrec) = collect_node_font_effects(
+        root,
+        id_map,
+        font_css_index,
+        validated_css,
+        &mut total_css_matches,
+    )?;
+    let (root_font_size, root_rel_factor) =
+        resolve_node_font_state(16.0, 1.0, &root_specs, root_inh, root_unrec);
+    let (intrinsic_size, root_viewport_dim) = validate_and_extract_svg_size(root, root_font_size)?;
+    if !root_font_size.is_finite() || root_font_size > MAX_SVG_FONT_SIZE {
+        return Err(SvgFallbackReason::UnsafeStructure);
+    }
+
+    let mut node_to_idx: HashMap<NodeId, usize> = HashMap::with_capacity(n);
+    for (idx, node) in nodes.iter().enumerate() {
+        node_to_idx.insert(node.id(), idx);
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+    for (u_idx, &node) in nodes.iter().enumerate() {
+        let tag = node.tag_name().name();
+        if tag != "style" {
+            for child in node.children() {
+                if child.is_element()
+                    && let Some(&v_idx) = node_to_idx.get(&child.id())
+                {
+                    adj[u_idx].push(v_idx);
+                    in_degree[v_idx] += 1;
+                }
+            }
+        }
+        if tag == "use"
+            && let Some(frag) = extract_href_fragment(node, Some(id_map))
+            && let Some(&target) = id_map.get(frag)
+            && let Some(&v_idx) = node_to_idx.get(&target.id())
+        {
+            adj[u_idx].push(v_idx);
+            in_degree[v_idx] += 1;
+        }
+    }
+
+    let mut in_font = vec![0.0f64; n];
+    let mut in_rel = vec![1.0f64; n];
+    let mut in_vp = vec![0.0f64; n];
+    in_font[0] = 16.0;
+    in_vp[0] = root_viewport_dim;
+
+    let mut queue = VecDeque::new();
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            if idx != 0 {
+                in_font[idx] = 16.0;
+                in_vp[idx] = root_viewport_dim;
+            }
+            queue.push_back(idx);
+        }
+    }
+
+    let mut visited = 0usize;
+    let mut node_font_sizes: HashMap<NodeId, f64> = HashMap::with_capacity(n);
+    let mut max_viewport_dim = root_viewport_dim;
+
+    while let Some(u_idx) = queue.pop_front() {
+        visited += 1;
+        let node = nodes[u_idx];
+        let (out_font, out_rel, out_vp) = if u_idx == 0 {
+            (root_font_size, root_rel_factor, root_viewport_dim)
+        } else {
+            let (specs, has_inh, has_unrec) = collect_node_font_effects(
+                node,
+                id_map,
+                font_css_index,
+                validated_css,
+                &mut total_css_matches,
+            )?;
+            let (out_font, out_rel) =
+                resolve_node_font_state(in_font[u_idx], in_rel[u_idx], &specs, has_inh, has_unrec);
+            if !out_font.is_finite() || out_font > MAX_SVG_FONT_SIZE {
+                return Err(SvgFallbackReason::UnsafeStructure);
+            }
+
+            let mut out_vp = in_vp[u_idx];
+            let tag = node.tag_name().name();
+            if matches!(tag, "svg" | "symbol") {
+                if let Some(vb_raw) = unprefixed_attr(node, "viewBox")
+                    && let Some((vw, vh)) = parse_svg_viewbox_dims(vb_raw)
+                {
+                    out_vp = f64_max_fail_closed(out_vp, f64_max_fail_closed(vw, vh));
+                }
+                if let Some(w_raw) = unprefixed_attr(node, "width")
+                    && let Some(w) = parse_positive_arc_length(w_raw, out_font, in_vp[u_idx])
+                {
+                    out_vp = f64_max_fail_closed(out_vp, w);
+                }
+                if let Some(h_raw) = unprefixed_attr(node, "height")
+                    && let Some(h) = parse_positive_arc_length(h_raw, out_font, in_vp[u_idx])
+                {
+                    out_vp = f64_max_fail_closed(out_vp, h);
+                }
+                if !out_vp.is_finite() || out_vp > f64::from(MAX_SVG_DIMENSION) {
+                    return Err(SvgFallbackReason::OversizedDimensions);
+                }
+            } else if tag == "use" {
+                if let Some(w_raw) = unprefixed_attr(node, "width")
+                    && let Some(w) = parse_positive_arc_length(w_raw, out_font, in_vp[u_idx])
+                {
+                    out_vp = f64_max_fail_closed(out_vp, w);
+                }
+                if let Some(h_raw) = unprefixed_attr(node, "height")
+                    && let Some(h) = parse_positive_arc_length(h_raw, out_font, in_vp[u_idx])
+                {
+                    out_vp = f64_max_fail_closed(out_vp, h);
+                }
+                if !out_vp.is_finite() || out_vp > f64::from(MAX_SVG_DIMENSION) {
+                    return Err(SvgFallbackReason::OversizedDimensions);
+                }
+            }
+            (out_font, out_rel, out_vp)
+        };
+
+        node_font_sizes.insert(node.id(), out_font);
+        max_viewport_dim = f64_max_fail_closed(max_viewport_dim, out_vp);
+
+        for &v_idx in &adj[u_idx] {
+            in_font[v_idx] = f64_max_fail_closed(in_font[v_idx], out_font);
+            in_rel[v_idx] = f64_max_fail_closed(in_rel[v_idx], out_rel);
+            in_vp[v_idx] = f64_max_fail_closed(in_vp[v_idx], out_vp);
+            in_degree[v_idx] = in_degree[v_idx].saturating_sub(1);
+            if in_degree[v_idx] == 0 {
+                queue.push_back(v_idx);
+            }
+        }
+    }
+
+    if visited < n {
+        return Err(SvgFallbackReason::UnsafeStructure);
+    }
+
+    Ok(FontViewportBounds {
+        intrinsic_size,
+        node_font_sizes,
+        max_viewport_dim,
+    })
 }
 
 struct UseEdgeRecord {
@@ -854,33 +1358,44 @@ struct RefCollectCtx {
     total_ref_edges: usize,
     total_css_matches: usize,
     node_inherits_direct: HashMap<NodeId, [bool; NUM_DIRECT_SLOTS]>,
-    node_uses_context_paint: HashSet<NodeId>,
+    leaf_context_paint_slots: HashMap<NodeId, usize>,
+    use_context_paint_slots: HashMap<NodeId, usize>,
+    node_extra_arc_weight: HashMap<NodeId, usize>,
     use_records: Vec<UseEdgeRecord>,
     shape_context_checks: Vec<ShapeContextPaintRecord>,
-    max_font_size: f64,
+    node_font_sizes: HashMap<NodeId, f64>,
+    max_viewport_dim: f64,
 }
 
 impl RefCollectCtx {
-    fn new(max_font_size: f64) -> Self {
+    fn new(node_font_sizes: HashMap<NodeId, f64>, max_viewport_dim: f64) -> Self {
         Self {
             refs: HashMap::new(),
             total_ref_edges: 0,
             total_css_matches: 0,
             node_inherits_direct: HashMap::new(),
-            node_uses_context_paint: HashSet::new(),
+            leaf_context_paint_slots: HashMap::new(),
+            use_context_paint_slots: HashMap::new(),
+            node_extra_arc_weight: HashMap::new(),
             use_records: Vec::new(),
             shape_context_checks: Vec::new(),
-            max_font_size,
+            node_font_sizes,
+            max_viewport_dim,
         }
+    }
+
+    fn font_size_for(&self, node_id: NodeId) -> f64 {
+        self.node_font_sizes.get(&node_id).copied().unwrap_or(16.0)
     }
 }
 
 fn validate_svg_references<'a>(
     root: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
-) -> Result<ValidatedCssCache, SvgFallbackReason> {
+) -> Result<(Option<(f32, f32)>, ValidatedCssCache), SvgFallbackReason> {
     let mut use_count = 0usize;
-    let mut css_index = CssRuleIndex::default();
+    let mut css_index = CssRuleIndex::<CssRuleEffect>::default();
+    let mut font_css_index = CssRuleIndex::<FontCssEffect>::default();
     let mut css_budget = CssParseBudget::default();
     let mut validated_css = ValidatedCssCache::default();
 
@@ -890,11 +1405,15 @@ fn validate_svg_references<'a>(
         id_map,
         &mut use_count,
         &mut css_index,
+        &mut font_css_index,
         &mut css_budget,
         &mut validated_css,
     )?;
 
-    let mut ctx = RefCollectCtx::new(css_budget.max_font_size);
+    let bounds = compute_font_and_viewport_bounds(root, id_map, &font_css_index, &validated_css)?;
+    let intrinsic_size = bounds.intrinsic_size;
+
+    let mut ctx = RefCollectCtx::new(bounds.node_font_sizes, bounds.max_viewport_dim);
     let empty_inherited: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
     let empty_direct: [Vec<NodeId>; NUM_DIRECT_SLOTS] = Default::default();
     collect_node_references(
@@ -903,6 +1422,7 @@ fn validate_svg_references<'a>(
         &css_index,
         &validated_css,
         &empty_inherited,
+        [false; 2],
         &empty_direct,
         0,
         &mut ctx,
@@ -911,20 +1431,29 @@ fn validate_svg_references<'a>(
 
     let mut memo: HashMap<NodeId, (usize, usize, usize)> = HashMap::new();
     let mut visiting: HashSet<NodeId> = HashSet::new();
-    let (expanded_nodes, _, _) =
-        measure_node_weight(root, &ctx.refs, &mut memo, &mut visiting, 0, 0)?;
+    let (expanded_nodes, _, _) = measure_node_weight(
+        root,
+        &ctx.refs,
+        &ctx.node_extra_arc_weight,
+        &mut memo,
+        &mut visiting,
+        0,
+        0,
+    )?;
     if expanded_nodes > MAX_SVG_EXPANDED_NODES {
         return Err(SvgFallbackReason::UnsafeStructure);
     }
-    Ok(validated_css)
+    Ok((intrinsic_size, validated_css))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_uses_and_styles<'a>(
     node: Node<'a, 'a>,
     depth: usize,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
     use_count: &mut usize,
-    css_index: &mut CssRuleIndex,
+    css_index: &mut CssRuleIndex<CssRuleEffect>,
+    font_css_index: &mut CssRuleIndex<FontCssEffect>,
     css_budget: &mut CssParseBudget,
     validated_css: &mut ValidatedCssCache,
 ) -> Result<(), SvgFallbackReason> {
@@ -943,14 +1472,11 @@ fn collect_uses_and_styles<'a>(
     } else if name == "style" {
         let raw_css = collect_style_text(node);
         if let Some(stripped_css) =
-            parse_style_element_rules(&raw_css, id_map, css_budget, css_index)?
+            parse_style_element_rules(&raw_css, id_map, css_budget, css_index, font_css_index)?
         {
             validated_css.style_elements.insert(node.id(), stripped_css);
         }
         return Ok(());
-    }
-    if let Some(fs) = unprefixed_attr(node, "font-size") {
-        css_budget.record_font_size(fs);
     }
     if let Some(raw_style) = unprefixed_attr(node, "style")
         && let Some(canonical_style) = sanitize_inline_style(raw_style, css_budget)?
@@ -967,6 +1493,7 @@ fn collect_uses_and_styles<'a>(
                 id_map,
                 use_count,
                 css_index,
+                font_css_index,
                 css_budget,
                 validated_css,
             )?;
@@ -1003,15 +1530,16 @@ fn push_bounded_target(targets: &mut Vec<NodeId>, target: NodeId) -> Result<(), 
 /// Builds the resolved `href` and `url(#id)` adjacency list across all kept
 /// elements in SVG/CSS cascade order: presentation attributes -> `<style>` rules
 /// -> canonicalized inline `style="..."`, tracking inheritable paint/marker
-/// properties, direct-parent `mask`/`clip-path` inheritance, and `context-fill`/
-/// `context-stroke` usage.
+/// properties, inherited `context-fill`/`context-stroke` paint slots, and
+/// direct-parent `mask`/`clip-path` inheritance.
 #[allow(clippy::too_many_arguments)]
 fn collect_node_references<'a>(
     node: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
-    css_index: &CssRuleIndex,
+    css_index: &CssRuleIndex<CssRuleEffect>,
     validated_css: &ValidatedCssCache,
     parent_inherited: &[Vec<NodeId>; NUM_INHERITABLE_SLOTS],
+    parent_context_paint: [bool; 2],
     parent_direct: &[Vec<NodeId>; NUM_DIRECT_SLOTS],
     depth: usize,
     ctx: &mut RefCollectCtx,
@@ -1028,26 +1556,36 @@ fn collect_node_references<'a>(
         return Ok(());
     }
 
-    // Reject extreme arc-subdivision radii before `usvg`/`svgtypes` converts them via kurbo.
-    if estimate_shape_arc_cubics(node, ctx.max_font_size) > MAX_SVG_EXPANDED_NODES {
+    // Reject extreme arc-subdivision radii before `usvg`/`svgtypes` converts them via kurbo,
+    // and fold excess arc-cubic counts into `measure_node_weight` so multi-shape / `<use>`
+    // amplification of large-radius arcs is also bounded.
+    let node_font_size = ctx.font_size_for(node.id());
+    let arc_cubics = estimate_shape_arc_cubics(node, node_font_size, ctx.max_viewport_dim);
+    if arc_cubics > MAX_SVG_EXPANDED_NODES {
         return Err(SvgFallbackReason::UnsafeStructure);
+    }
+    if arc_cubics > 16 {
+        ctx.node_extra_arc_weight.insert(node.id(), arc_cubics - 16);
     }
 
     let mut node_edges: Vec<(NodeId, usize)> = Vec::new();
     let mut layer1_urls: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
     let mut layer1_overrides_parent = [false; NUM_INHERITABLE_SLOTS];
     let mut layer1_inherited = [false; NUM_INHERITABLE_SLOTS];
+    let mut layer1_context_paint = [false; 2];
     let mut css_urls: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
     let mut css_important_url = [false; NUM_INHERITABLE_SLOTS];
     let mut css_inherited = [false; NUM_INHERITABLE_SLOTS];
     let mut css_important_inherit = [false; NUM_INHERITABLE_SLOTS];
+    let mut css_context_paint = [false; 2];
+    let mut css_important_context_paint = [false; 2];
     let mut style_urls: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
     let mut style_overrides_parent = [false; NUM_INHERITABLE_SLOTS];
     let mut style_overrides_lower = [false; NUM_INHERITABLE_SLOTS];
     let mut style_inherited = [false; NUM_INHERITABLE_SLOTS];
+    let mut style_context_paint = [false; 2];
     let mut self_direct: [Vec<NodeId>; NUM_DIRECT_SLOTS] = Default::default();
     let mut inherits_direct = [false; NUM_DIRECT_SLOTS];
-    let mut uses_context_paint = false;
     let mut extra_edges: Vec<NodeId> = Vec::new();
 
     let mut use_target_node: Option<Node<'a, 'a>> = None;
@@ -1098,13 +1636,14 @@ fn collect_node_references<'a>(
                 for &slot in inh_slots {
                     layer1_inherited[slot as usize] = true;
                 }
-            } else if is_context_paint_value(trimmed) {
-                if matches!(attr_name, "fill" | "stroke") {
-                    uses_context_paint = true;
-                }
-                if xml_recognized {
-                    for &slot in inh_slots {
-                        layer1_overrides_parent[slot as usize] = true;
+            } else if is_context_paint_value(val_str) {
+                for &slot in inh_slots {
+                    let idx = slot as usize;
+                    if idx < 2 {
+                        layer1_context_paint[idx] = true;
+                    }
+                    if xml_recognized {
+                        layer1_overrides_parent[idx] = true;
                     }
                 }
             } else if !urls.is_empty() {
@@ -1207,8 +1746,14 @@ fn collect_node_references<'a>(
                 }
                 CssRefProp::AnyElement => {}
             },
-            CssRuleEffect::ContextPaint => {
-                uses_context_paint = true;
+            CssRuleEffect::ContextPaint { slot, important } => {
+                let idx = *slot as usize;
+                if idx < 2 {
+                    css_context_paint[idx] = true;
+                    if *important {
+                        css_important_context_paint[idx] = true;
+                    }
+                }
             }
         }
     }
@@ -1237,16 +1782,14 @@ fn collect_node_references<'a>(
                         }
                     }
                 } else if is_context_paint_value(decl.value) {
-                    if matches!(decl.name, "fill" | "stroke") {
-                        uses_context_paint = true;
-                    }
-                    if css_recognized {
-                        for &slot in inh_slots {
-                            let idx = slot as usize;
-                            if !saw_url_in_style[idx] && !saw_inherit_in_style[idx] {
-                                style_overrides_parent[idx] = true;
-                                style_overrides_lower[idx] = true;
-                            }
+                    for &slot in inh_slots {
+                        let idx = slot as usize;
+                        if idx < 2 {
+                            style_context_paint[idx] = true;
+                        }
+                        if css_recognized && !saw_url_in_style[idx] && !saw_inherit_in_style[idx] {
+                            style_overrides_parent[idx] = true;
+                            style_overrides_lower[idx] = true;
                         }
                     }
                 } else if !urls.is_empty() {
@@ -1268,7 +1811,8 @@ fn collect_node_references<'a>(
                 } else if !decl.value.is_empty() && css_recognized {
                     for &slot in inh_slots {
                         let idx = slot as usize;
-                        if !saw_url_in_style[idx] && !saw_inherit_in_style[idx] {
+                        let saw_cf = idx < 2 && style_context_paint[idx];
+                        if !saw_url_in_style[idx] && !saw_inherit_in_style[idx] && !saw_cf {
                             style_overrides_parent[idx] = true;
                             style_overrides_lower[idx] = true;
                         }
@@ -1304,9 +1848,6 @@ fn collect_node_references<'a>(
     if inherits_direct.iter().any(|&v| v) {
         ctx.node_inherits_direct.insert(node.id(), inherits_direct);
     }
-    if uses_context_paint {
-        ctx.node_uses_context_paint.insert(node.id());
-    }
 
     // Combine cascade layers conservatively so our target sets are always a superset of `usvg`.
     // Note: `layer1_inherited` / `css_inherited` always keep `inherits_parent = true` because
@@ -1314,6 +1855,7 @@ fn collect_node_references<'a>(
     // which then outranks even inline `style="..."` declarations.
     let mut child_inherited: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
     let mut own_inheritable: [Vec<NodeId>; NUM_INHERITABLE_SLOTS] = Default::default();
+    let mut child_context_paint = [false; 2];
     for idx in 0..NUM_INHERITABLE_SLOTS {
         let inherits_parent = if style_inherited[idx]
             || css_important_inherit[idx]
@@ -1331,12 +1873,18 @@ fn collect_node_references<'a>(
             for &target_id in &parent_inherited[idx] {
                 push_bounded_target(&mut child_inherited[idx], target_id)?;
             }
+            if idx < 2 && parent_context_paint[idx] {
+                child_context_paint[idx] = true;
+            }
         }
 
         if !style_overrides_lower[idx] {
             for &target_id in &layer1_urls[idx] {
                 push_bounded_target(&mut child_inherited[idx], target_id)?;
                 push_bounded_target(&mut own_inheritable[idx], target_id)?;
+            }
+            if idx < 2 && layer1_context_paint[idx] {
+                child_context_paint[idx] = true;
             }
         }
         if css_important_url[idx] || !style_overrides_lower[idx] {
@@ -1345,15 +1893,36 @@ fn collect_node_references<'a>(
                 push_bounded_target(&mut own_inheritable[idx], target_id)?;
             }
         }
+        if idx < 2
+            && (css_important_context_paint[idx] || !style_overrides_lower[idx])
+            && css_context_paint[idx]
+        {
+            child_context_paint[idx] = true;
+        }
         for &target_id in &style_urls[idx] {
             push_bounded_target(&mut child_inherited[idx], target_id)?;
             push_bounded_target(&mut own_inheritable[idx], target_id)?;
+        }
+        if idx < 2 && style_context_paint[idx] {
+            child_context_paint[idx] = true;
+        }
+    }
+
+    let context_paint_slot_count =
+        usize::from(child_context_paint[0]) + usize::from(child_context_paint[1]);
+    if context_paint_slot_count > 0 {
+        if local_name == "use" {
+            ctx.use_context_paint_slots
+                .insert(node.id(), context_paint_slot_count);
+        } else if is_paint_receiving_leaf(local_name) {
+            ctx.leaf_context_paint_slots
+                .insert(node.id(), context_paint_slot_count);
         }
     }
 
     if local_name == "use" {
         // Defer `<use>` paint/marker/mask/clip-path edge multiplication until Phase 2,
-        // once `node_inherits_direct` and `node_uses_context_paint` are populated for
+        // once `node_inherits_direct` and inherited context-paint maps are populated for
         // forward-referenced targets across the entire document.
         ctx.use_records.push(UseEdgeRecord {
             node_id: node.id(),
@@ -1364,7 +1933,7 @@ fn collect_node_references<'a>(
     } else if is_paint_receiving_leaf(local_name) {
         let mid_slot_idx = InheritableSlot::MarkerMid as usize;
         let mid_mult = if !child_inherited[mid_slot_idx].is_empty() {
-            estimate_marker_mid_count(node, ctx.max_font_size)
+            estimate_marker_mid_count(node, node_font_size, ctx.max_viewport_dim)
         } else {
             1
         };
@@ -1449,6 +2018,7 @@ fn collect_node_references<'a>(
                 css_index,
                 validated_css,
                 &child_inherited,
+                child_context_paint,
                 &self_direct,
                 depth + 1,
                 ctx,
@@ -1461,8 +2031,14 @@ fn collect_node_references<'a>(
 /// Phase 2: Resolves multiplicative reference weights for `<use>` elements
 /// (inheriting `fill`/`stroke` into multi-shape targets, `marker-start`/`mid`/`end`
 /// into multi-shape/multi-vertex targets, and `mask="inherit"`/`clip-path="inherit"`
-/// propagated through `<use>` cloning) as well as `context-fill`/`context-stroke`
-/// paint amplification inside `<marker>` subtrees.
+/// propagated through `<use>` cloning) in two ordered sub-phases:
+///
+/// - **Pass A**: Insert all base `<use>` `fill`/`stroke`, `marker-*`, and
+///   `mask`/`clip-path` edges into `ctx.refs` across the entire document first so
+///   forward-referenced nested `<use>` chains have complete outgoing edges.
+/// - **Pass B**: Evaluate `estimate_context_paint_count` across the now-complete
+///   reference graph for `<use>` elements and marked shapes, adding the resulting
+///   `context-fill`/`context-stroke` clone multiplicity to their paint edges.
 fn finalize_use_and_context_edges<'a>(
     doc: &'a Document<'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
@@ -1474,9 +2050,17 @@ fn finalize_use_and_context_edges<'a>(
     let mut marker_shape_memo: HashMap<NodeId, usize> = HashMap::new();
     let mut mid_memo: HashMap<NodeId, usize> = HashMap::new();
     let mut direct_inherit_memos: [HashMap<NodeId, usize>; NUM_DIRECT_SLOTS] = Default::default();
-    let mut context_paint_memo: HashMap<NodeId, usize> = HashMap::new();
-    let has_context_paint = !ctx.node_uses_context_paint.is_empty();
+    let has_context_paint =
+        !ctx.leaf_context_paint_slots.is_empty() || !ctx.use_context_paint_slots.is_empty();
 
+    struct PendingUseContextCheck {
+        record: UseEdgeRecord,
+        marker_shape_mult: usize,
+        mid_mult: usize,
+    }
+    let mut pending_use_context_checks: Vec<PendingUseContextCheck> = Vec::new();
+
+    // Pass A: Populate all `<use>` reference edges across the entire document first.
     let use_records = std::mem::take(&mut ctx.use_records);
     for record in use_records {
         let target_node = record.target_node_id.and_then(|id| doc.get_node(id));
@@ -1489,7 +2073,7 @@ fn finalize_use_and_context_edges<'a>(
         let has_mid_marker =
             !record.child_inherited[InheritableSlot::MarkerMid as usize].is_empty();
 
-        let mut paint_mult = if has_paint {
+        let paint_mult = if has_paint {
             if let Some(target) = target_node {
                 estimate_use_paint_shape_count(target, id_map, &mut paint_shape_memo)
             } else {
@@ -1509,53 +2093,19 @@ fn finalize_use_and_context_edges<'a>(
         };
         let mid_mult = if has_mid_marker {
             if let Some(target) = target_node {
-                estimate_use_mid_count(target, id_map, ctx.max_font_size, &mut mid_memo)
+                estimate_use_mid_count(
+                    target,
+                    id_map,
+                    &ctx.node_font_sizes,
+                    ctx.max_viewport_dim,
+                    &mut mid_memo,
+                )
             } else {
                 1
             }
         } else {
             1
         };
-
-        if has_context_paint && has_paint {
-            let mut extra_cf = 0usize;
-            if let Some(target) = target_node {
-                let target_cf = estimate_context_paint_count(
-                    target,
-                    id_map,
-                    &ctx.refs,
-                    &ctx.node_uses_context_paint,
-                    &mut context_paint_memo,
-                );
-                extra_cf = extra_cf.saturating_add(target_cf).min(CAP);
-            }
-            if has_end_marker || has_mid_marker {
-                for slot in [
-                    InheritableSlot::MarkerStart,
-                    InheritableSlot::MarkerMid,
-                    InheritableSlot::MarkerEnd,
-                ] {
-                    let m_mult = if slot == InheritableSlot::MarkerMid {
-                        mid_mult
-                    } else {
-                        marker_shape_mult
-                    };
-                    for &mid in &record.child_inherited[slot as usize] {
-                        if let Some(marker_node) = doc.get_node(mid) {
-                            let cf = estimate_context_paint_count(
-                                marker_node,
-                                id_map,
-                                &ctx.refs,
-                                &ctx.node_uses_context_paint,
-                                &mut context_paint_memo,
-                            );
-                            extra_cf = extra_cf.saturating_add(m_mult.saturating_mul(cf)).min(CAP);
-                        }
-                    }
-                }
-            }
-            paint_mult = paint_mult.saturating_add(extra_cf).min(CAP);
-        }
 
         let node_edges = ctx.refs.entry(record.node_id).or_default();
         for (idx, targets) in record.child_inherited.iter().enumerate() {
@@ -1590,9 +2140,103 @@ fn finalize_use_and_context_edges<'a>(
                 push_ref_edge(node_edges, target_id, mult, &mut ctx.total_ref_edges)?;
             }
         }
+
+        if has_context_paint && has_paint {
+            pending_use_context_checks.push(PendingUseContextCheck {
+                record,
+                marker_shape_mult,
+                mid_mult,
+            });
+        }
     }
 
+    // Pass B: Evaluate `context-fill`/`context-stroke` clone multiplicity on the
+    // now-complete reference graph (including forward-referenced nested `<use>`+`<marker>`).
     if has_context_paint {
+        let mut context_paint_memo: HashMap<NodeId, usize> = HashMap::new();
+
+        for pending in pending_use_context_checks {
+            let mut extra_cf = 0usize;
+            if let Some(target) = pending
+                .record
+                .target_node_id
+                .and_then(|id| doc.get_node(id))
+            {
+                let target_cf = estimate_context_paint_count(
+                    target,
+                    id_map,
+                    &ctx.refs,
+                    &ctx.leaf_context_paint_slots,
+                    &ctx.use_context_paint_slots,
+                    &mut paint_shape_memo,
+                    &mut context_paint_memo,
+                );
+                extra_cf = extra_cf.saturating_add(target_cf).min(CAP);
+            }
+
+            for slot in [
+                InheritableSlot::MarkerStart,
+                InheritableSlot::MarkerMid,
+                InheritableSlot::MarkerEnd,
+            ] {
+                let m_mult = if slot == InheritableSlot::MarkerMid {
+                    pending.mid_mult
+                } else {
+                    pending.marker_shape_mult
+                };
+                for &mid in &pending.record.child_inherited[slot as usize] {
+                    if let Some(marker_node) = doc.get_node(mid) {
+                        let cf = estimate_context_paint_count(
+                            marker_node,
+                            id_map,
+                            &ctx.refs,
+                            &ctx.leaf_context_paint_slots,
+                            &ctx.use_context_paint_slots,
+                            &mut paint_shape_memo,
+                            &mut context_paint_memo,
+                        );
+                        extra_cf = extra_cf.saturating_add(m_mult.saturating_mul(cf)).min(CAP);
+                    }
+                }
+            }
+
+            for &mask_id in &pending.record.self_direct[DirectSlot::Mask as usize] {
+                if let Some(mask_node) = doc.get_node(mask_id)
+                    && mask_node.tag_name().name() == "mask"
+                {
+                    let cf = estimate_context_paint_count(
+                        mask_node,
+                        id_map,
+                        &ctx.refs,
+                        &ctx.leaf_context_paint_slots,
+                        &ctx.use_context_paint_slots,
+                        &mut paint_shape_memo,
+                        &mut context_paint_memo,
+                    );
+                    extra_cf = extra_cf.saturating_add(cf).min(CAP);
+                }
+            }
+
+            if extra_cf > 0 {
+                let mut paint_targets = Vec::new();
+                for slot in [InheritableSlot::Fill, InheritableSlot::Stroke] {
+                    for &tid in &pending.record.child_inherited[slot as usize] {
+                        if !paint_targets.contains(&tid) {
+                            paint_targets.push(tid);
+                        }
+                    }
+                }
+                let node_edges = ctx.refs.entry(pending.record.node_id).or_default();
+                for paint_id in paint_targets {
+                    if let Some((_, mult)) = node_edges.iter_mut().find(|(id, _)| *id == paint_id) {
+                        *mult = mult.saturating_add(extra_cf).min(CAP);
+                    } else {
+                        push_ref_edge(node_edges, paint_id, extra_cf, &mut ctx.total_ref_edges)?;
+                    }
+                }
+            }
+        }
+
         let shape_checks = std::mem::take(&mut ctx.shape_context_checks);
         for record in shape_checks {
             let mut extra_cf = 0usize;
@@ -1602,7 +2246,9 @@ fn finalize_use_and_context_edges<'a>(
                         marker_node,
                         id_map,
                         &ctx.refs,
-                        &ctx.node_uses_context_paint,
+                        &ctx.leaf_context_paint_slots,
+                        &ctx.use_context_paint_slots,
+                        &mut paint_shape_memo,
                         &mut context_paint_memo,
                     );
                     extra_cf = extra_cf
@@ -1613,7 +2259,11 @@ fn finalize_use_and_context_edges<'a>(
             if extra_cf > 0 {
                 let node_edges = ctx.refs.entry(record.node_id).or_default();
                 for &paint_id in &record.paint_targets {
-                    push_ref_edge(node_edges, paint_id, extra_cf, &mut ctx.total_ref_edges)?;
+                    if let Some((_, mult)) = node_edges.iter_mut().find(|(id, _)| *id == paint_id) {
+                        *mult = mult.saturating_add(extra_cf).min(CAP);
+                    } else {
+                        push_ref_edge(node_edges, paint_id, extra_cf, &mut ctx.total_ref_edges)?;
+                    }
                 }
             }
         }
@@ -1651,25 +2301,32 @@ fn estimate_arc_cubics(max_radius: f64, quarter_arcs: usize) -> usize {
     }
 }
 
-/// Parses an SVG length attribute into a conservative user-unit upper bound
-/// for arc subdivision estimation.
-fn parse_arc_length_upper_bound(raw: &str, max_font_size: f64) -> f64 {
+/// Parses an SVG length attribute into a positive user-unit upper bound, returning
+/// `None` when missing, unparseable, `NaN`, or `<= 0` (matching `usvg::parser::shapes::resolve_rx_ry`
+/// where negative/invalid lengths are treated as absent), and `Some(f64::INFINITY)` on overflow.
+fn parse_positive_arc_length(raw: &str, font_size: f64, viewport_dim: f64) -> Option<f64> {
     let trimmed = trim_css_ascii(raw);
     if trimmed.is_empty() {
-        return 0.0;
+        return None;
     }
     if let Some(pct) = trimmed.strip_suffix('%') {
-        let Ok(v) = trim_css_ascii(pct).parse::<f64>() else {
-            return 0.0;
-        };
-        if !v.is_finite() {
-            return f64::INFINITY;
+        let num_str = trim_css_ascii(pct);
+        if !num_str
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-'))
+        {
+            return None;
         }
-        return if v <= 0.0 {
-            0.0
-        } else {
-            v * (MAX_SVG_DIMENSION as f64 / 100.0)
-        };
+        let v = num_str.parse::<f64>().ok()?;
+        if v.is_nan() || v <= 0.0 {
+            return None;
+        }
+        if !v.is_finite() || !viewport_dim.is_finite() {
+            return Some(f64::INFINITY);
+        }
+        let res = v * (viewport_dim / 100.0);
+        return Some(if res.is_finite() { res } else { f64::INFINITY });
     }
     let (numeric, unit_suffix) = ["px", "pt", "pc", "cm", "mm", "in", "em", "rem", "ex", "ch"]
         .iter()
@@ -1684,14 +2341,20 @@ fn parse_arc_length_upper_bound(raw: &str, max_font_size: f64) -> f64 {
                 .then_some((trimmed.get(..split)?, Some(u)))
         })
         .unwrap_or((trimmed, None));
-    let Ok(v) = trim_css_ascii(numeric).parse::<f64>() else {
-        return 0.0;
-    };
-    if !v.is_finite() {
-        return f64::INFINITY;
+    let num_str = trim_css_ascii(numeric);
+    if !num_str
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-'))
+    {
+        return None;
     }
-    if v <= 0.0 {
-        return 0.0;
+    let v = num_str.parse::<f64>().ok()?;
+    if v.is_nan() || v <= 0.0 {
+        return None;
+    }
+    if !v.is_finite() {
+        return Some(f64::INFINITY);
     }
     let factor = match unit_suffix {
         Some(u) if u.eq_ignore_ascii_case("pt") => 96.0 / 72.0,
@@ -1705,69 +2368,74 @@ fn parse_arc_length_upper_bound(raw: &str, max_font_size: f64) -> f64 {
                 || u.eq_ignore_ascii_case("ex")
                 || u.eq_ignore_ascii_case("ch") =>
         {
-            max_font_size.max(16.0)
+            f64_max_fail_closed(font_size, 16.0)
         }
         _ => 1.0,
     };
-    v * factor
+    if !factor.is_finite() {
+        return Some(f64::INFINITY);
+    }
+    let res = v * factor;
+    Some(if res.is_finite() { res } else { f64::INFINITY })
 }
 
 /// Estimates the total cubic Bezier segments produced by arc conversion on `node`
-/// so extreme radii (`r="1e30"`, `A 1e100 1e100 ...`) are bounded even without markers.
-fn estimate_shape_arc_cubics(node: Node<'_, '_>, max_font_size: f64) -> usize {
+/// so extreme radii (`r="1e30"`, `A 1e22 2e-5 ...`) are bounded even without markers.
+fn estimate_shape_arc_cubics(node: Node<'_, '_>, font_size: f64, viewport_dim: f64) -> usize {
     match node.tag_name().name() {
         "circle" => {
-            let r = unprefixed_attr(node, "r")
-                .map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
-            if r == 0.0 {
-                0
-            } else {
-                estimate_arc_cubics(r, 4)
-            }
+            let Some(r) = unprefixed_attr(node, "r")
+                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim))
+            else {
+                return 0;
+            };
+            estimate_arc_cubics(r, 4)
         }
         "ellipse" => {
             let rx = unprefixed_attr(node, "rx")
-                .map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
+                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim));
             let ry = unprefixed_attr(node, "ry")
-                .map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
-            let max_r = rx.max(ry);
-            if max_r == 0.0 {
-                0
-            } else {
-                estimate_arc_cubics(max_r, 4)
-            }
+                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim));
+            let max_r = match (rx, ry) {
+                (None, None) => return 0,
+                (Some(x), None) => x,
+                (None, Some(y)) => y,
+                (Some(x), Some(y)) => f64_max_fail_closed(x, y),
+            };
+            estimate_arc_cubics(max_r, 4)
         }
         "rect" => {
-            let rx_raw = unprefixed_attr(node, "rx");
-            let ry_raw = unprefixed_attr(node, "ry");
-            if rx_raw.is_none() && ry_raw.is_none() {
-                return 0;
-            }
-            let mut rx = rx_raw.map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
-            let mut ry = ry_raw.map_or(0.0, |v| parse_arc_length_upper_bound(v, max_font_size));
-            if rx_raw.is_some() && ry_raw.is_none() {
-                ry = rx;
-            } else if ry_raw.is_some() && rx_raw.is_none() {
-                rx = ry;
-            }
-            if let Some(w_raw) = unprefixed_attr(node, "width") {
-                let half_w = parse_arc_length_upper_bound(w_raw, max_font_size) * 0.5;
+            // Match `usvg::parser::shapes::resolve_rx_ry`: negative, zero, or unparseable
+            // `rx`/`ry` is treated as absent (`None`), copying the other radius before
+            // clamping to `width / 2` and `height / 2`.
+            let rx = unprefixed_attr(node, "rx")
+                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim));
+            let ry = unprefixed_attr(node, "ry")
+                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim));
+            let (mut rx_val, mut ry_val) = match (rx, ry) {
+                (None, None) => return 0,
+                (Some(x), None) => (x, x),
+                (None, Some(y)) => (y, y),
+                (Some(x), Some(y)) => (x, y),
+            };
+            if let Some(w_raw) = unprefixed_attr(node, "width")
+                && let Some(w) = parse_positive_arc_length(w_raw, font_size, viewport_dim)
+            {
+                let half_w = w * 0.5;
                 if half_w.is_finite() && half_w > 0.0 {
-                    rx = rx.min(half_w);
+                    rx_val = rx_val.min(half_w);
                 }
             }
-            if let Some(h_raw) = unprefixed_attr(node, "height") {
-                let half_h = parse_arc_length_upper_bound(h_raw, max_font_size) * 0.5;
+            if let Some(h_raw) = unprefixed_attr(node, "height")
+                && let Some(h) = parse_positive_arc_length(h_raw, font_size, viewport_dim)
+            {
+                let half_h = h * 0.5;
                 if half_h.is_finite() && half_h > 0.0 {
-                    ry = ry.min(half_h);
+                    ry_val = ry_val.min(half_h);
                 }
             }
-            let max_r = rx.max(ry);
-            if max_r == 0.0 {
-                0
-            } else {
-                estimate_arc_cubics(max_r, 4)
-            }
+            let max_r = f64_max_fail_closed(rx_val, ry_val);
+            estimate_arc_cubics(max_r, 4)
         }
         "path" => unprefixed_attr(node, "d").map_or(0, estimate_path_arc_cubics),
         _ => 0,
@@ -1776,16 +2444,15 @@ fn estimate_shape_arc_cubics(node: Node<'_, '_>, max_font_size: f64) -> usize {
 
 /// Computes a conservative upper bound on the number of `marker-mid` instances
 /// `usvg` will draw for `node` (at least 1 so cycle detection always stays active).
-fn estimate_marker_mid_count(node: Node<'_, '_>, max_font_size: f64) -> usize {
+fn estimate_marker_mid_count(node: Node<'_, '_>, font_size: f64, viewport_dim: f64) -> usize {
     const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
     match node.tag_name().name() {
         "line" => 1,
-        "circle" | "ellipse" => estimate_shape_arc_cubics(node, max_font_size).max(4),
+        "circle" | "ellipse" => estimate_shape_arc_cubics(node, font_size, viewport_dim).max(4),
         "rect" => {
-            if unprefixed_attr(node, "rx").is_some() || unprefixed_attr(node, "ry").is_some() {
-                4usize
-                    .saturating_add(estimate_shape_arc_cubics(node, max_font_size).max(4))
-                    .min(CAP)
+            let arc_cubics = estimate_shape_arc_cubics(node, font_size, viewport_dim);
+            if arc_cubics > 0 {
+                4usize.saturating_add(arc_cubics.max(4)).min(CAP)
             } else {
                 4
             }
@@ -1828,8 +2495,11 @@ fn estimate_use_paint_shape_count_rec<'a>(
     depth: usize,
 ) -> usize {
     const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
-    if depth > MAX_SVG_DEPTH || !is_kept_element(node) {
+    if !is_kept_element(node) {
         return 0;
+    }
+    if depth > MAX_SVG_DEPTH {
+        return CAP;
     }
     let node_id = node.id();
     if let Some(&cached) = memo.get(&node_id) {
@@ -1894,8 +2564,11 @@ fn estimate_use_marker_shape_count_rec<'a>(
     depth: usize,
 ) -> usize {
     const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
-    if depth > MAX_SVG_DEPTH || !is_kept_element(node) {
+    if !is_kept_element(node) {
         return 0;
+    }
+    if depth > MAX_SVG_DEPTH {
+        return CAP;
     }
     let node_id = node.id();
     if let Some(&cached) = memo.get(&node_id) {
@@ -1946,24 +2619,38 @@ fn estimate_use_marker_shape_count_rec<'a>(
 fn estimate_use_mid_count<'a>(
     node: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
-    max_font_size: f64,
+    node_font_sizes: &HashMap<NodeId, f64>,
+    viewport_dim: f64,
     memo: &mut HashMap<NodeId, usize>,
 ) -> usize {
     let mut visiting = HashSet::new();
-    estimate_use_mid_count_rec(node, id_map, max_font_size, memo, &mut visiting, 0).max(1)
+    estimate_use_mid_count_rec(
+        node,
+        id_map,
+        node_font_sizes,
+        viewport_dim,
+        memo,
+        &mut visiting,
+        0,
+    )
+    .max(1)
 }
 
 fn estimate_use_mid_count_rec<'a>(
     node: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
-    max_font_size: f64,
+    node_font_sizes: &HashMap<NodeId, f64>,
+    viewport_dim: f64,
     memo: &mut HashMap<NodeId, usize>,
     visiting: &mut HashSet<NodeId>,
     depth: usize,
 ) -> usize {
     const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
-    if depth > MAX_SVG_DEPTH || !is_kept_element(node) {
+    if !is_kept_element(node) {
         return 0;
+    }
+    if depth > MAX_SVG_DEPTH {
+        return CAP;
     }
     let node_id = node.id();
     if let Some(&cached) = memo.get(&node_id) {
@@ -1975,12 +2662,21 @@ fn estimate_use_mid_count_rec<'a>(
 
     let name = node.tag_name().name();
     let mut total = if is_markerable_shape(name) {
-        estimate_marker_mid_count(node, max_font_size)
+        let font_size = node_font_sizes.get(&node_id).copied().unwrap_or(16.0);
+        estimate_marker_mid_count(node, font_size, viewport_dim)
     } else if name == "use" {
         if let Some(frag) = extract_href_fragment(node, Some(id_map))
             && let Some(&target) = id_map.get(frag)
         {
-            estimate_use_mid_count_rec(target, id_map, max_font_size, memo, visiting, depth + 1)
+            estimate_use_mid_count_rec(
+                target,
+                id_map,
+                node_font_sizes,
+                viewport_dim,
+                memo,
+                visiting,
+                depth + 1,
+            )
         } else {
             0
         }
@@ -1995,7 +2691,8 @@ fn estimate_use_mid_count_rec<'a>(
                     .saturating_add(estimate_use_mid_count_rec(
                         child,
                         id_map,
-                        max_font_size,
+                        node_font_sizes,
+                        viewport_dim,
                         memo,
                         visiting,
                         depth + 1,
@@ -2042,8 +2739,11 @@ fn estimate_use_direct_inherit_count_rec<'a>(
     depth: usize,
 ) -> usize {
     const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
-    if depth > MAX_SVG_DEPTH || !is_kept_element(node) {
+    if !is_kept_element(node) {
         return 0;
+    }
+    if depth > MAX_SVG_DEPTH {
+        return CAP;
     }
     let node_id = node.id();
     if !node_inherits_direct
@@ -2101,14 +2801,19 @@ fn estimate_use_direct_inherit_count_rec<'a>(
     total
 }
 
-/// Counts reachable elements using `context-fill`/`context-stroke` inside a
-/// `<marker>` (or `<use>` target) subtree, including nested marker edges, so
-/// `usvg`'s `process_context_paint` pattern cloning cannot amplify exponentially.
+/// Counts reachable paint-slot invocations of `context-fill`/`context-stroke`
+/// inside a `<marker>`, `<mask>`, or `<use>` target subtree — including inherited
+/// `context-fill`/`context-stroke` across DOM/CSS ancestors, `<use>` targets
+/// inheriting context paint, and nested `<marker>`/`<mask>`/`<pattern>` edges —
+/// so `usvg`'s `process_context_paint` pattern cloning cannot amplify exponentially.
+#[allow(clippy::too_many_arguments)]
 fn estimate_context_paint_count<'a>(
     node: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
     refs: &HashMap<NodeId, Vec<(NodeId, usize)>>,
-    node_uses_context_paint: &HashSet<NodeId>,
+    leaf_context_paint_slots: &HashMap<NodeId, usize>,
+    use_context_paint_slots: &HashMap<NodeId, usize>,
+    paint_shape_memo: &mut HashMap<NodeId, usize>,
     memo: &mut HashMap<NodeId, usize>,
 ) -> usize {
     let mut visiting = HashSet::new();
@@ -2116,25 +2821,33 @@ fn estimate_context_paint_count<'a>(
         node,
         id_map,
         refs,
-        node_uses_context_paint,
+        leaf_context_paint_slots,
+        use_context_paint_slots,
+        paint_shape_memo,
         memo,
         &mut visiting,
         0,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_context_paint_count_rec<'a>(
     node: Node<'a, 'a>,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
     refs: &HashMap<NodeId, Vec<(NodeId, usize)>>,
-    node_uses_context_paint: &HashSet<NodeId>,
+    leaf_context_paint_slots: &HashMap<NodeId, usize>,
+    use_context_paint_slots: &HashMap<NodeId, usize>,
+    paint_shape_memo: &mut HashMap<NodeId, usize>,
     memo: &mut HashMap<NodeId, usize>,
     visiting: &mut HashSet<NodeId>,
     depth: usize,
 ) -> usize {
     const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
-    if depth > MAX_SVG_DEPTH || !is_kept_element(node) {
+    if !is_kept_element(node) {
         return 0;
+    }
+    if depth > MAX_SVG_DEPTH {
+        return CAP;
     }
     let node_id = node.id();
     if let Some(&cached) = memo.get(&node_id) {
@@ -2145,17 +2858,25 @@ fn estimate_context_paint_count_rec<'a>(
     }
 
     let name = node.tag_name().name();
-    let mut total = usize::from(node_uses_context_paint.contains(&node_id));
+    let mut total = leaf_context_paint_slots.get(&node_id).copied().unwrap_or(0);
     if name == "use"
         && let Some(frag) = extract_href_fragment(node, Some(id_map))
         && let Some(&target) = id_map.get(frag)
     {
+        if let Some(&slots) = use_context_paint_slots.get(&node_id) {
+            let target_shapes = estimate_use_paint_shape_count(target, id_map, paint_shape_memo);
+            total = total
+                .saturating_add(slots.saturating_mul(target_shapes))
+                .min(CAP);
+        }
         total = total
             .saturating_add(estimate_context_paint_count_rec(
                 target,
                 id_map,
                 refs,
-                node_uses_context_paint,
+                leaf_context_paint_slots,
+                use_context_paint_slots,
+                paint_shape_memo,
                 memo,
                 visiting,
                 depth + 1,
@@ -2166,13 +2887,15 @@ fn estimate_context_paint_count_rec<'a>(
         let doc = node.document();
         for &(target_id, mult) in edges {
             if let Some(target_node) = doc.get_node(target_id)
-                && target_node.tag_name().name() == "marker"
+                && matches!(target_node.tag_name().name(), "marker" | "mask" | "pattern")
             {
                 let nested = estimate_context_paint_count_rec(
                     target_node,
                     id_map,
                     refs,
-                    node_uses_context_paint,
+                    leaf_context_paint_slots,
+                    use_context_paint_slots,
+                    paint_shape_memo,
                     memo,
                     visiting,
                     depth + 1,
@@ -2189,7 +2912,9 @@ fn estimate_context_paint_count_rec<'a>(
                         child,
                         id_map,
                         refs,
-                        node_uses_context_paint,
+                        leaf_context_paint_slots,
+                        use_context_paint_slots,
+                        paint_shape_memo,
                         memo,
                         visiting,
                         depth + 1,
@@ -2204,8 +2929,7 @@ fn estimate_context_paint_count_rec<'a>(
     total
 }
 
-/// Scans SVG numeric tokens in `s`, returning `(count, sum_abs)` where `sum_abs`
-/// bounds both explicit radii and cumulative relative path displacements.
+/// Scans SVG numeric tokens in `s`, returning `(count, sum_abs)` for `<polyline>`/`<polygon>`.
 fn scan_svg_numbers(s: &str) -> (usize, f64) {
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -2291,99 +3015,427 @@ fn is_svg_path_cmd(b: u8) -> bool {
     )
 }
 
-/// Estimates cubic Bezier segments generated only by `A`/`a` arc commands in `d`,
-/// accounting for `kurbo::Arc::to_cubic_beziers(0.1)` radius & chord scaling.
-fn estimate_path_arc_cubics(d: &str) -> usize {
+/// Streaming SVG number/flag reader matching `svgtypes::Stream` (`v0.16.2`)
+/// whitespace, list-separator, number, and arc-flag grammar byte-for-byte.
+struct SvgNumberStream<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SvgNumberStream<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn curr_byte(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_spaces(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_digits(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Option<f64> {
+        self.skip_spaces();
+        let start = self.pos;
+        let mut c = self.curr_byte()?;
+        if matches!(c, b'+' | b'-') {
+            self.pos += 1;
+            c = self.curr_byte()?;
+        }
+        match c {
+            b'0'..=b'9' => self.skip_digits(),
+            b'.' => {}
+            _ => return None,
+        }
+        if self.curr_byte() == Some(b'.') {
+            self.pos += 1;
+            self.skip_digits();
+        }
+        if let Some(b'e' | b'E') = self.curr_byte() {
+            let next = self.bytes.get(self.pos + 1).copied()?;
+            if next != b'm' && next != b'x' {
+                self.pos += 1;
+                match self.curr_byte()? {
+                    b'+' | b'-' => {
+                        self.pos += 1;
+                        self.skip_digits();
+                    }
+                    b'0'..=b'9' => self.skip_digits(),
+                    _ => return None,
+                }
+            }
+        }
+        let slice = self.text.get(start..self.pos)?;
+        let n = slice.parse::<f64>().ok()?;
+        n.is_finite().then_some(n)
+    }
+
+    fn parse_list_number(&mut self) -> Option<f64> {
+        if self.at_end() {
+            return None;
+        }
+        let n = self.parse_number()?;
+        self.skip_spaces();
+        if self.curr_byte() == Some(b',') {
+            self.pos += 1;
+        }
+        Some(n)
+    }
+
+    fn parse_flag(&mut self) -> Option<bool> {
+        self.skip_spaces();
+        let c = self.curr_byte()?;
+        match c {
+            b'0' | b'1' => {
+                self.pos += 1;
+                if self.curr_byte() == Some(b',') {
+                    self.pos += 1;
+                }
+                self.skip_spaces();
+                Some(c == b'1')
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Parses nested `<svg>`/`<symbol>` `viewBox` dimensions matching
+/// `svgtypes::ViewBox::from_str` (including sign-separated numbers and trailing text).
+fn parse_svg_viewbox_dims(raw: &str) -> Option<(f64, f64)> {
+    let mut s = SvgNumberStream::new(raw);
+    let _x = s.parse_list_number()?;
+    let _y = s.parse_list_number()?;
+    let w = s.parse_list_number()?;
+    let h = s.parse_list_number()?;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// Computes a conservative upper bound on cubic Bezier segments emitted by
+/// `kurbo::Arc::from_svg_arc` + `to_cubic_beziers(0.1)` for one SVG `A`/`a` arc,
+/// capturing exact SVG F.6.6.2 anisotropic `rf.sqrt()` radius-ratio scaling and
+/// intermediate square overflow.
+fn estimate_single_svg_arc_cubics(
+    from_x: f64,
+    from_y: f64,
+    to_x: f64,
+    to_y: f64,
+    rx: f64,
+    ry: f64,
+    x_rot_deg: f64,
+) -> usize {
     const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
-    let bytes = d.as_bytes();
-    if !bytes.iter().any(|&b| matches!(b, b'A' | b'a')) {
+    if !from_x.is_finite()
+        || !from_y.is_finite()
+        || !to_x.is_finite()
+        || !to_y.is_finite()
+        || !rx.is_finite()
+        || !ry.is_finite()
+        || !x_rot_deg.is_finite()
+    {
+        return CAP;
+    }
+    let arx = rx.abs();
+    let ary = ry.abs();
+    // Matches `kurbo::SvgArc::is_straight_line` (`<= 1e-5` emits a single `LineTo`).
+    if arx <= 1e-5 || ary <= 1e-5 {
         return 0;
     }
-    let (_, path_sum_abs) = scan_svg_numbers(d);
-    let max_eff_radius = if path_sum_abs.is_finite() {
-        path_sum_abs * 2.0
-    } else {
-        f64::INFINITY
-    };
-    let per_arc_cubics = estimate_arc_cubics(max_eff_radius, 4);
 
-    let mut i = 0usize;
+    let xr = x_rot_deg.to_radians() % (2.0 * std::f64::consts::PI);
+    if !xr.is_finite() {
+        return CAP;
+    }
+    let (sin_phi, cos_phi) = xr.sin_cos();
+    let hd_x = (from_x - to_x) * 0.5;
+    let hd_y = (from_y - to_y) * 0.5;
+    if !hd_x.is_finite() || !hd_y.is_finite() {
+        return CAP;
+    }
+    let px = cos_phi * hd_x + sin_phi * hd_y;
+    let py = -sin_phi * hd_x + cos_phi * hd_y;
+    if !px.is_finite() || !py.is_finite() {
+        return CAP;
+    }
+
+    // Account for tiny endpoint rounding drift accumulated after prior arcs in
+    // `SimplifyingPathParser` (`self.prev_x = p.x`) without skipping `from == to`.
+    let coord_scale = from_x
+        .abs()
+        .max(from_y.abs())
+        .max(to_x.abs())
+        .max(to_y.abs());
+    let drift = coord_scale * 1e-13;
+    let px_hi = px.abs() + drift;
+    let py_hi = py.abs() + drift;
+
+    // Mirror `kurbo::Arc::from_svg_arc` F.6.6.2 directly (checking both direct squares
+    // for overflow to Inf/NaN and `hypot` for overflow-free lower-order scaling).
+    let rf_kurbo = (px_hi * px_hi) / (arx * arx) + (py_hi * py_hi) / (ary * ary);
+    let scale_hypot = (px_hi / arx).hypot(py_hi / ary);
+    if !rf_kurbo.is_finite() || !scale_hypot.is_finite() {
+        return CAP;
+    }
+    let scale = rf_kurbo.sqrt().max(scale_hypot).max(1.0);
+    let eff_r = (arx * scale).max(ary * scale);
+    estimate_arc_cubics(eff_r, 4)
+}
+
+/// Parses an SVG `d` path string matching `svgtypes::PathParser` and
+/// `svgtypes::SimplifyingPathParser`, returning `(total_segments, arc_cubics)`.
+fn analyze_svg_path(d: &str) -> (usize, usize) {
+    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
+    let mut s = SvgNumberStream::new(d);
+    let mut prev_cmd: Option<u8> = None;
+    let mut prev_x = 0.0f64;
+    let mut prev_y = 0.0f64;
+    let mut prev_mx = 0.0f64;
+    let mut prev_my = 0.0f64;
+    let mut prev_was_close = false;
+    let mut segments = 0usize;
     let mut arc_cubics = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && !is_svg_path_cmd(bytes[i]) {
-            i += 1;
+
+    loop {
+        s.skip_spaces();
+        let Some(first) = s.curr_byte() else {
+            break;
+        };
+        let Some(prev) = prev_cmd else {
+            if !matches!(first, b'M' | b'm') {
+                break;
+            }
+            s.pos += 1;
+            let (Some(x), Some(y)) = (s.parse_list_number(), s.parse_list_number()) else {
+                break;
+            };
+            prev_x = x;
+            prev_y = y;
+            prev_mx = x;
+            prev_my = y;
+            prev_was_close = false;
+            segments = segments.saturating_add(1).min(CAP);
+            prev_cmd = Some(first);
+            continue;
+        };
+
+        let (cmd, is_implicit_move_to) = if is_svg_path_cmd(first) {
+            s.pos += 1;
+            (first, false)
+        } else if matches!(first, b'0'..=b'9' | b'.' | b'-' | b'+') {
+            if matches!(prev, b'Z' | b'z') {
+                break;
+            }
+            if prev == b'M' {
+                (b'L', true)
+            } else if prev == b'm' {
+                (b'l', true)
+            } else {
+                (prev, false)
+            }
+        } else {
+            break;
+        };
+
+        let abs = matches!(
+            cmd,
+            b'M' | b'Z' | b'L' | b'H' | b'V' | b'C' | b'S' | b'Q' | b'T' | b'A'
+        );
+        let cmdl = cmd.to_ascii_lowercase();
+
+        match cmdl {
+            b'm' => {
+                let (Some(mut x), Some(mut y)) = (s.parse_list_number(), s.parse_list_number())
+                else {
+                    break;
+                };
+                if !abs {
+                    if prev_was_close {
+                        x += prev_mx;
+                        y += prev_my;
+                    } else {
+                        x += prev_x;
+                        y += prev_y;
+                    }
+                }
+                prev_x = x;
+                prev_y = y;
+                prev_mx = x;
+                prev_my = y;
+                prev_was_close = false;
+                segments = segments.saturating_add(1).min(CAP);
+            }
+            b'z' => {
+                if !prev_was_close {
+                    segments = segments.saturating_add(1).min(CAP);
+                    prev_x = prev_mx;
+                    prev_y = prev_my;
+                    prev_was_close = true;
+                }
+            }
+            b'l' | b't' => {
+                let (Some(x), Some(y)) = (s.parse_list_number(), s.parse_list_number()) else {
+                    break;
+                };
+                if prev_was_close {
+                    segments = segments.saturating_add(1).min(CAP);
+                    prev_x = prev_mx;
+                    prev_y = prev_my;
+                    prev_was_close = false;
+                }
+                prev_x = if abs { x } else { prev_x + x };
+                prev_y = if abs { y } else { prev_y + y };
+                segments = segments.saturating_add(1).min(CAP);
+            }
+            b'h' => {
+                let Some(x) = s.parse_list_number() else {
+                    break;
+                };
+                if prev_was_close {
+                    segments = segments.saturating_add(1).min(CAP);
+                    prev_x = prev_mx;
+                    prev_y = prev_my;
+                    prev_was_close = false;
+                }
+                prev_x = if abs { x } else { prev_x + x };
+                segments = segments.saturating_add(1).min(CAP);
+            }
+            b'v' => {
+                let Some(y) = s.parse_list_number() else {
+                    break;
+                };
+                if prev_was_close {
+                    segments = segments.saturating_add(1).min(CAP);
+                    prev_x = prev_mx;
+                    prev_y = prev_my;
+                    prev_was_close = false;
+                }
+                prev_y = if abs { y } else { prev_y + y };
+                segments = segments.saturating_add(1).min(CAP);
+            }
+            b'q' | b's' => {
+                let (Some(_), Some(_), Some(x), Some(y)) = (
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                ) else {
+                    break;
+                };
+                if prev_was_close {
+                    segments = segments.saturating_add(1).min(CAP);
+                    prev_x = prev_mx;
+                    prev_y = prev_my;
+                    prev_was_close = false;
+                }
+                prev_x = if abs { x } else { prev_x + x };
+                prev_y = if abs { y } else { prev_y + y };
+                segments = segments.saturating_add(1).min(CAP);
+            }
+            b'c' => {
+                let (Some(_), Some(_), Some(_), Some(_), Some(x), Some(y)) = (
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                ) else {
+                    break;
+                };
+                if prev_was_close {
+                    segments = segments.saturating_add(1).min(CAP);
+                    prev_x = prev_mx;
+                    prev_y = prev_my;
+                    prev_was_close = false;
+                }
+                prev_x = if abs { x } else { prev_x + x };
+                prev_y = if abs { y } else { prev_y + y };
+                segments = segments.saturating_add(1).min(CAP);
+            }
+            b'a' => {
+                let (Some(rx), Some(ry), Some(x_rot), Some(_large), Some(_sweep), Some(x), Some(y)) = (
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                    s.parse_flag(),
+                    s.parse_flag(),
+                    s.parse_list_number(),
+                    s.parse_list_number(),
+                ) else {
+                    break;
+                };
+                if prev_was_close {
+                    segments = segments.saturating_add(1).min(CAP);
+                    prev_x = prev_mx;
+                    prev_y = prev_my;
+                    prev_was_close = false;
+                }
+                let tx = if abs { x } else { prev_x + x };
+                let ty = if abs { y } else { prev_y + y };
+                let cubics = estimate_single_svg_arc_cubics(prev_x, prev_y, tx, ty, rx, ry, x_rot);
+                arc_cubics = arc_cubics.saturating_add(cubics).min(CAP);
+                segments = segments.saturating_add(cubics.max(1)).min(CAP);
+                prev_x = tx;
+                prev_y = ty;
+            }
+            _ => break,
         }
-        if i >= bytes.len() {
+
+        prev_cmd = Some(if is_implicit_move_to {
+            if abs { b'M' } else { b'm' }
+        } else {
+            cmd
+        });
+
+        if segments >= CAP && arc_cubics >= CAP {
             break;
         }
-        let cmd = bytes[i];
-        i += 1;
-        let args_start = i;
-        while i < bytes.len() && !is_svg_path_cmd(bytes[i]) {
-            i += 1;
-        }
-        if matches!(cmd, b'A' | b'a') {
-            let (nums, _) = scan_svg_numbers(&d[args_start..i]);
-            let arcs = nums.div_ceil(5);
-            arc_cubics = arc_cubics
-                .saturating_add(arcs.saturating_mul(per_arc_cubics))
-                .min(CAP);
-        }
     }
-    arc_cubics
+
+    (segments, arc_cubics)
+}
+
+/// Estimates cubic Bezier segments generated by `A`/`a` arc commands in `d`,
+/// accounting for `kurbo::Arc::from_svg_arc` anisotropic `rf.sqrt()` scaling.
+fn estimate_path_arc_cubics(d: &str) -> usize {
+    if !d.as_bytes().iter().any(|&b| matches!(b, b'A' | b'a')) {
+        return 0;
+    }
+    analyze_svg_path(d).1
 }
 
 /// Computes an upper bound on the number of path segments `usvg` creates for `d`
-/// (including `Close` segments and large-radius arc-to-cubic subdivisions).
+/// (including `Close` segments, implicit `MoveTo`s, and arc-to-cubic subdivisions).
 fn estimate_path_segments(d: &str) -> usize {
-    const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
-    let bytes = d.as_bytes();
-    let has_arc = bytes.iter().any(|&b| matches!(b, b'A' | b'a'));
-    let per_arc_cubics = if has_arc {
-        let (_, path_sum_abs) = scan_svg_numbers(d);
-        let max_eff_radius = if path_sum_abs.is_finite() {
-            path_sum_abs * 2.0
-        } else {
-            f64::INFINITY
-        };
-        estimate_arc_cubics(max_eff_radius, 4)
-    } else {
-        0
-    };
-
-    let mut i = 0usize;
-    let mut segments = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && !is_svg_path_cmd(bytes[i]) {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let cmd = bytes[i];
-        i += 1;
-        let args_start = i;
-        while i < bytes.len() && !is_svg_path_cmd(bytes[i]) {
-            i += 1;
-        }
-        if matches!(cmd, b'Z' | b'z') {
-            segments = segments.saturating_add(1).min(CAP);
-            continue;
-        }
-        let (nums, _) = scan_svg_numbers(&d[args_start..i]);
-        let added = match cmd {
-            b'H' | b'h' | b'V' | b'v' => nums,
-            b'M' | b'm' | b'L' | b'l' | b'T' | b't' => nums.div_ceil(2),
-            b'Q' | b'q' | b'S' | b's' => nums.div_ceil(4),
-            b'C' | b'c' => nums.div_ceil(6),
-            // Each arc consumes >=5 numeric tokens (even with glued flags) and yields
-            // up to `per_arc_cubics` cubics via `kurbo::Arc::to_cubic_beziers(0.1)`.
-            b'A' | b'a' => nums.div_ceil(5).saturating_mul(per_arc_cubics),
-            _ => 0,
-        };
-        segments = segments.saturating_add(added).min(CAP);
-    }
-    segments
+    analyze_svg_path(d).0
 }
 
 /// Computes `(expanded_element_count, max_subtree_height, max_marker_depth)` for
@@ -2392,6 +3444,7 @@ fn estimate_path_segments(d: &str) -> usize {
 fn measure_node_weight(
     node: Node<'_, '_>,
     refs: &HashMap<NodeId, Vec<(NodeId, usize)>>,
+    extra_arc_weight: &HashMap<NodeId, usize>,
     memo: &mut HashMap<NodeId, (usize, usize, usize)>,
     visiting: &mut HashSet<NodeId>,
     depth: usize,
@@ -2425,7 +3478,11 @@ fn measure_node_weight(
         return Err(SvgFallbackReason::UnsafeStructure);
     }
 
-    let mut weight = 1usize;
+    let mut weight = 1usize.saturating_add(extra_arc_weight.get(&node_id).copied().unwrap_or(0));
+    if weight > MAX_SVG_EXPANDED_NODES {
+        visiting.remove(&node_id);
+        return Err(SvgFallbackReason::UnsafeStructure);
+    }
     let mut max_height = 0usize;
     let mut max_sub_marker_depth = 0usize;
 
@@ -2436,6 +3493,7 @@ fn measure_node_weight(
                 let (nested_weight, nested_height, nested_marker_depth) = measure_node_weight(
                     target_node,
                     refs,
+                    extra_arc_weight,
                     memo,
                     visiting,
                     depth + 1,
@@ -2457,8 +3515,15 @@ fn measure_node_weight(
             if !child.is_element() {
                 continue;
             }
-            let (child_weight, child_height, child_marker_depth) =
-                measure_node_weight(child, refs, memo, visiting, depth + 1, next_marker_depth)?;
+            let (child_weight, child_height, child_marker_depth) = measure_node_weight(
+                child,
+                refs,
+                extra_arc_weight,
+                memo,
+                visiting,
+                depth + 1,
+                next_marker_depth,
+            )?;
             if child_weight == 0 {
                 continue;
             }
@@ -2485,29 +3550,47 @@ fn measure_node_weight(
 
 fn validate_and_extract_svg_size(
     root: Node<'_, '_>,
-) -> Result<Option<(f32, f32)>, SvgFallbackReason> {
+    root_font_size: f64,
+) -> Result<(Option<(f32, f32)>, f64), SvgFallbackReason> {
     let view_box = match unprefixed_attr(root, "viewBox") {
         Some(raw) => Some(parse_view_box(raw)?),
         None => None,
     };
     let width = match unprefixed_attr(root, "width") {
-        Some(raw) => Some(parse_svg_length(raw)?),
+        Some(raw) => Some(parse_svg_length(raw, root_font_size)?),
         None => None,
     };
     let height = match unprefixed_attr(root, "height") {
-        Some(raw) => Some(parse_svg_length(raw)?),
+        Some(raw) => Some(parse_svg_length(raw, root_font_size)?),
         None => None,
     };
 
-    match (width, height) {
-        (Some(SvgLen::Absolute(w)), Some(SvgLen::Absolute(h))) => Ok(Some((w, h))),
-        _ => Ok(view_box),
-    }
+    let intrinsic_size = match (width, height) {
+        (Some(SvgLen::Absolute(w)), Some(SvgLen::Absolute(h))) => Some((w, h)),
+        _ => view_box,
+    };
+
+    let root_viewport_dim = if let Some((vw, vh)) = view_box {
+        f64::from(vw).max(f64::from(vh))
+    } else {
+        let fallback_base = f64::from(MAX_SVG_RASTER_WIDTH);
+        let resolve_dim = |len: Option<SvgLen>| match len {
+            Some(SvgLen::Absolute(v)) => f64::from(v),
+            Some(SvgLen::Percent(p)) => {
+                (f64::from(p) / 100.0 * fallback_base).min(f64::from(MAX_SVG_DIMENSION))
+            }
+            None => fallback_base,
+        };
+        resolve_dim(width).max(resolve_dim(height)).max(100.0)
+    };
+
+    Ok((intrinsic_size, root_viewport_dim))
 }
 
+#[derive(Clone, Copy)]
 enum SvgLen {
     Absolute(f32),
-    Percent,
+    Percent(f32),
 }
 
 fn parse_view_box(raw: &str) -> Result<(f32, f32), SvgFallbackReason> {
@@ -2544,7 +3627,7 @@ fn parse_view_box(raw: &str) -> Result<(f32, f32), SvgFallbackReason> {
     Ok((w, h))
 }
 
-fn parse_svg_length(raw: &str) -> Result<SvgLen, SvgFallbackReason> {
+fn parse_svg_length(raw: &str, root_font_size: f64) -> Result<SvgLen, SvgFallbackReason> {
     let trimmed = trim_css_ascii(raw);
     if let Some(pct) = trimmed.strip_suffix('%') {
         let value: f32 = trim_css_ascii(pct)
@@ -2553,7 +3636,7 @@ fn parse_svg_length(raw: &str) -> Result<SvgLen, SvgFallbackReason> {
         if !value.is_finite() || value <= 0.0 || value > 1_000.0 {
             return Err(SvgFallbackReason::OversizedDimensions);
         }
-        return Ok(SvgLen::Percent);
+        return Ok(SvgLen::Percent(value));
     }
 
     let (numeric, unit_suffix) = ["px", "pt", "pc", "cm", "mm", "in", "em", "rem", "ex", "ch"]
@@ -2569,25 +3652,43 @@ fn parse_svg_length(raw: &str) -> Result<SvgLen, SvgFallbackReason> {
                 .then_some((trimmed.get(..split)?, Some(u)))
         })
         .unwrap_or((trimmed, None));
-    let value: f32 = trim_css_ascii(numeric)
+    let value: f64 = trim_css_ascii(numeric)
         .parse()
         .map_err(|_| SvgFallbackReason::OversizedDimensions)?;
-    if !value.is_finite() || value <= 0.0 || value > MAX_SVG_DIMENSION {
+    if !value.is_finite() || value <= 0.0 || value > f64::from(MAX_SVG_DIMENSION) {
         return Err(SvgFallbackReason::OversizedDimensions);
     }
+    let font_px = f64_max_fail_closed(root_font_size, 16.0);
     let px_value = match unit_suffix {
         Some(u) if u.eq_ignore_ascii_case("pt") => value * (96.0 / 72.0),
         Some(u) if u.eq_ignore_ascii_case("pc") => value * 16.0,
         Some(u) if u.eq_ignore_ascii_case("in") => value * 96.0,
         Some(u) if u.eq_ignore_ascii_case("cm") => value * (96.0 / 2.54),
         Some(u) if u.eq_ignore_ascii_case("mm") => value * (96.0 / 25.4),
-        Some(u) if u.eq_ignore_ascii_case("em") || u.eq_ignore_ascii_case("rem") => value * 16.0,
+        Some(u)
+            if u.eq_ignore_ascii_case("em")
+                || u.eq_ignore_ascii_case("rem")
+                || u.eq_ignore_ascii_case("ch") =>
+        {
+            if font_px.is_finite() {
+                value * font_px
+            } else {
+                f64::INFINITY
+            }
+        }
+        Some(u) if u.eq_ignore_ascii_case("ex") => {
+            if font_px.is_finite() {
+                value * (font_px * 0.5)
+            } else {
+                f64::INFINITY
+            }
+        }
         _ => value,
     };
-    if !px_value.is_finite() || px_value <= 0.0 || px_value > MAX_SVG_DIMENSION {
+    if !px_value.is_finite() || px_value <= 0.0 || px_value > f64::from(MAX_SVG_DIMENSION) {
         return Err(SvgFallbackReason::OversizedDimensions);
     }
-    Ok(SvgLen::Absolute(px_value))
+    Ok(SvgLen::Absolute(px_value as f32))
 }
 
 /// Sanitizes and canonicalizes an inline `style="..."` attribute value using the
@@ -2617,9 +3718,6 @@ fn sanitize_inline_style(
     for decl in parsed.declarations {
         if decl.name.eq_ignore_ascii_case("filter") {
             return Ok(None);
-        }
-        if decl.name.eq_ignore_ascii_case("font-size") {
-            budget.record_font_size(decl.value);
         }
         // `usvg` only recognizes ASCII property names (`AId::from_str`, `marker`, `font`).
         // Dropping non-ASCII names (e.g. `\u{2000}fill`) prevents parser differentials.
@@ -3027,12 +4125,13 @@ fn parse_style_element_rules<'a>(
     raw: &str,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
     budget: &mut CssParseBudget,
-    css_index: &mut CssRuleIndex,
+    css_index: &mut CssRuleIndex<CssRuleEffect>,
+    font_css_index: &mut CssRuleIndex<FontCssEffect>,
 ) -> Result<Option<String>, SvgFallbackReason> {
     let Some(stripped) = sanitize_stylesheet_css(raw) else {
         return Ok(None);
     };
-    if !parse_css_block_rules(&stripped, 0, id_map, budget, css_index)? {
+    if !parse_css_block_rules(&stripped, 0, id_map, budget, css_index, font_css_index)? {
         return Ok(None);
     }
     Ok(Some(stripped))
@@ -3051,7 +4150,8 @@ fn parse_css_block_rules<'a>(
     depth: usize,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
     budget: &mut CssParseBudget,
-    css_index: &mut CssRuleIndex,
+    css_index: &mut CssRuleIndex<CssRuleEffect>,
+    font_css_index: &mut CssRuleIndex<FontCssEffect>,
 ) -> Result<bool, SvgFallbackReason> {
     if depth > MAX_CSS_NESTING_DEPTH {
         return Ok(false);
@@ -3115,35 +4215,16 @@ fn parse_css_block_rules<'a>(
                     )?;
                 }
             }
-            if !parse_css_block_rules(body, depth + 1, id_map, budget, css_index)? {
+            if !parse_css_block_rules(body, depth + 1, id_map, budget, css_index, font_css_index)? {
                 return Ok(false);
             }
             continue;
         }
 
         if css_has_top_level_brace(body) {
-            // Conservatively attach nested CSS rule url(#id) refs to all elements.
-            let mut seen_nested: HashSet<&str> = HashSet::new();
-            for frag in extract_url_fragment_ids(body) {
-                if !seen_nested.insert(frag) {
-                    continue;
-                }
-                budget.rule_pairs = budget.rule_pairs.saturating_add(1);
-                if budget.rule_pairs > MAX_CSS_RULE_ENTRIES {
-                    return Err(SvgFallbackReason::UnsafeStructure);
-                }
-                if id_map.contains_key(frag) {
-                    css_index.insert(
-                        SubjectMatcher::default(),
-                        CssRuleEffect::Url {
-                            target_id: frag.to_owned(),
-                            prop: CssRefProp::AnyElement,
-                            important: false,
-                        },
-                    )?;
-                }
-            }
-            continue;
+            // Non-`@` CSS nesting is invalid in CSS 2.1 / `simplecss`; drop the stylesheet
+            // rather than risking partial declaration parsing before the nested `{`.
+            return Ok(false);
         }
 
         let Some(selectors) = split_css_selectors(trimmed_prelude, budget)? else {
@@ -3157,6 +4238,13 @@ fn parse_css_block_rules<'a>(
                 unique_effects.push(effect);
             }
         };
+        let mut seen_font_effects: HashSet<FontCssEffect> = HashSet::new();
+        let mut unique_font_effects: Vec<FontCssEffect> = Vec::new();
+        let mut push_font_effect = |effect: FontCssEffect| {
+            if seen_font_effects.insert(effect) {
+                unique_font_effects.push(effect);
+            }
+        };
 
         let parsed_decls = parse_simplecss_declarations(body, Some(budget))?;
         for decl in parsed_decls.declarations {
@@ -3164,7 +4252,15 @@ fn parse_css_block_rules<'a>(
                 return Ok(false);
             }
             if decl.name.eq_ignore_ascii_case("font-size") {
-                budget.record_font_size(decl.value);
+                if decl.value.eq_ignore_ascii_case("inherit") {
+                    push_font_effect(FontCssEffect::Inherit);
+                } else if let Some(spec) = parse_font_size_spec(decl.value) {
+                    push_font_effect(spec.into_css_effect());
+                }
+            } else if decl.name.eq_ignore_ascii_case("font")
+                && let Some(spec) = extract_font_shorthand_size_spec(decl.value)
+            {
+                push_font_effect(spec.into_css_effect());
             }
             let urls = extract_url_fragment_ids(decl.value);
             let inh_slots = inheritable_slots_for_name(decl.name);
@@ -3177,11 +4273,15 @@ fn parse_css_block_rules<'a>(
                             important: decl.important,
                         });
                     }
-                } else if is_context_paint_value(decl.value)
-                    && (decl.name.eq_ignore_ascii_case("fill")
-                        || decl.name.eq_ignore_ascii_case("stroke"))
-                {
-                    push_effect(CssRuleEffect::ContextPaint);
+                } else if is_context_paint_value(decl.value) {
+                    for &slot in inh_slots {
+                        if matches!(slot, InheritableSlot::Fill | InheritableSlot::Stroke) {
+                            push_effect(CssRuleEffect::ContextPaint {
+                                slot,
+                                important: decl.important,
+                            });
+                        }
+                    }
                 }
                 for frag in urls {
                     for &slot in inh_slots {
@@ -3230,23 +4330,29 @@ fn parse_css_block_rules<'a>(
             }
         }
 
-        if unique_effects.is_empty() {
+        if unique_effects.is_empty() && unique_font_effects.is_empty() {
             continue;
         }
 
+        let total_block_effects = unique_effects
+            .len()
+            .saturating_add(unique_font_effects.len());
         if selectors.is_empty() {
-            budget.rule_pairs = budget.rule_pairs.saturating_add(unique_effects.len());
+            budget.rule_pairs = budget.rule_pairs.saturating_add(total_block_effects);
             if budget.rule_pairs > MAX_CSS_RULE_ENTRIES {
                 return Err(SvgFallbackReason::UnsafeStructure);
             }
             for effect in unique_effects {
                 let keep = match &effect {
                     CssRuleEffect::Url { target_id, .. } => id_map.contains_key(target_id.as_str()),
-                    CssRuleEffect::Inherit { .. } | CssRuleEffect::ContextPaint => true,
+                    CssRuleEffect::Inherit { .. } | CssRuleEffect::ContextPaint { .. } => true,
                 };
                 if keep {
                     css_index.insert(SubjectMatcher::default(), effect)?;
                 }
+            }
+            for effect in unique_font_effects {
+                font_css_index.insert(SubjectMatcher::default(), effect)?;
             }
             continue;
         }
@@ -3260,7 +4366,7 @@ fn parse_css_block_rules<'a>(
             }
         }
 
-        let product = unique_matchers.len().saturating_mul(unique_effects.len());
+        let product = unique_matchers.len().saturating_mul(total_block_effects);
         budget.rule_pairs = budget.rule_pairs.saturating_add(product);
         if budget.rule_pairs > MAX_CSS_RULE_ENTRIES {
             return Err(SvgFallbackReason::UnsafeStructure);
@@ -3270,11 +4376,14 @@ fn parse_css_block_rules<'a>(
             for effect in &unique_effects {
                 let keep = match effect {
                     CssRuleEffect::Url { target_id, .. } => id_map.contains_key(target_id.as_str()),
-                    CssRuleEffect::Inherit { .. } | CssRuleEffect::ContextPaint => true,
+                    CssRuleEffect::Inherit { .. } | CssRuleEffect::ContextPaint { .. } => true,
                 };
                 if keep {
                     css_index.insert(matcher.clone(), effect.clone())?;
                 }
+            }
+            for &effect in &unique_font_effects {
+                font_css_index.insert(matcher.clone(), effect)?;
             }
         }
     }
@@ -5438,6 +6547,283 @@ mod tests {
             <circle cx="20" cy="20" r="12" fill="none" stroke="#000" marker-mid="url(#dot)"/>
             <rect x="4" y="40" width="56" height="16" rx="999" fill="#3b82f6" marker-mid="url(#dot)"/>
             <path d="M 10 32 A 20 20 0 0 1 50 32" fill="none" stroke="#000" marker-mid="url(#dot)"/>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn bounds_inherited_context_paint_and_forward_use_marker_chains() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        // 1a. Inherited `<defs fill="context-fill">` -> `<marker>` -> `3^24` pattern DAG bomb.
+        let mut defs_cf_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs fill="context-fill"><marker id="two_cf"><rect width="1" height="1"/><rect width="1" height="1"/></marker></defs><defs><pattern id="p0" width="2" height="2"><rect width="1" height="1"/></pattern>"#,
+        );
+        for level in 1..=24 {
+            let prev = level - 1;
+            defs_cf_bomb.push_str(&format!(
+                r##"<pattern id="p{level}" width="2" height="2"><path d="M0 0 L2 2" fill="url(#p{prev})" marker-end="url(#two_cf)"/></pattern>"##
+            ));
+        }
+        defs_cf_bomb.push_str(r##"</defs><rect width="20" height="20" fill="url(#p24)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&defs_cf_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 1b. Inherited `<marker fill="context-fill">`, `<g fill="context-fill">`, and
+        // `<use fill="context-fill"/>` / `<marker fill="context-fill"><use href="#rects"/></marker>`
+        // single-level 1,500 × 1,500 = 2,250,000 deep pattern-clone bombs.
+        let mut rects_1500 = String::new();
+        for _ in 0..1_500 {
+            rects_1500.push_str(r#"<rect width="1" height="1"/>"#);
+        }
+        let inherited_marker_bombs = [
+            format!(
+                r##"<svg viewBox="0 0 20 20"><defs><marker id="m_cf" fill="context-fill">{rects_1500}</marker><pattern id="p0" width="2" height="2" patternUnits="userSpaceOnUse">{rects_1500}</pattern></defs><path d="M0 0 L2 2" fill="url(#p0)" marker-end="url(#m_cf)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20"><defs><marker id="m_cf"><g fill="context-fill">{rects_1500}</g></marker><pattern id="p0" width="2" height="2" patternUnits="userSpaceOnUse">{rects_1500}</pattern></defs><path d="M0 0 L2 2" fill="url(#p0)" marker-end="url(#m_cf)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20"><defs><g id="rects">{rects_1500}</g><marker id="m_cf"><use href="#rects" fill="context-fill"/></marker><pattern id="p0" width="2" height="2" patternUnits="userSpaceOnUse">{rects_1500}</pattern></defs><path d="M0 0 L2 2" fill="url(#p0)" marker-end="url(#m_cf)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20"><defs><g id="rects">{rects_1500}</g><marker id="m_cf" fill="context-fill"><use href="#rects"/></marker><pattern id="p0" width="2" height="2" patternUnits="userSpaceOnUse">{rects_1500}</pattern></defs><path d="M0 0 L2 2" fill="url(#p0)" marker-end="url(#m_cf)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20"><style>marker {{ fill: context-fill; }}</style><defs><marker id="m_cf">{rects_1500}</marker><pattern id="p0" width="2" height="2" patternUnits="userSpaceOnUse">{rects_1500}</pattern></defs><path d="M0 0 L2 2" fill="url(#p0)" marker-end="url(#m_cf)"/></svg>"##
+            ),
+            format!(
+                r##"<svg viewBox="0 0 20 20"><defs><marker id="m_cf" fill="&#x2000;context-fill">{rects_1500}</marker><pattern id="p0" width="2" height="2" patternUnits="userSpaceOnUse">{rects_1500}</pattern></defs><path d="M0 0 L2 2" fill="url(#p0)" marker-end="url(#m_cf)"/></svg>"##
+            ),
+        ];
+        for payload in inherited_marker_bombs {
+            assert_eq!(
+                sanitize_svg_for_preview(&payload),
+                Err(SvgFallbackReason::UnsafeStructure)
+            );
+        }
+
+        // 1c. Dual-slot leaf (`fill="context-fill" stroke="context-stroke"`) counts as 2 clones.
+        let mut dual_slot_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><marker id="dual_cf"><rect width="1" height="1" fill="context-fill" stroke="context-stroke"/></marker><pattern id="p0" width="2" height="2"><rect width="1" height="1"/></pattern>"#,
+        );
+        for level in 1..=20 {
+            let prev = level - 1;
+            dual_slot_bomb.push_str(&format!(
+                r##"<pattern id="p{level}" width="2" height="2"><path d="M0 0 L2 2" fill="url(#p{prev})" stroke="url(#p{prev})" marker-end="url(#dual_cf)"/></pattern>"##
+            ));
+        }
+        dual_slot_bomb
+            .push_str(r##"</defs><rect width="20" height="20" fill="url(#p20)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&dual_slot_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 1d. Forward-referenced nested `<use>` carrying `marker-end="url(#two_cf)"` (`3^20` bomb).
+        let mut fwd_use_cf_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><marker id="two_cf"><rect width="1" height="1" fill="context-fill"/><rect width="1" height="1" fill="context-fill"/></marker><pattern id="p0" width="2" height="2"><rect width="1" height="1"/></pattern>"#,
+        );
+        for level in 1..=20 {
+            let prev = level - 1;
+            fwd_use_cf_bomb.push_str(&format!(
+                r##"<pattern id="p{level}" width="2" height="2"><use href="#outer" fill="url(#p{prev})"/></pattern>"##
+            ));
+        }
+        fwd_use_cf_bomb.push_str(
+            r##"<g id="outer"><use href="#line_only" marker-end="url(#two_cf)"/></g><path id="line_only" d="M0 0 L2 2"/></defs><rect width="20" height="20" fill="url(#p20)"/></svg>"##,
+        );
+        assert_eq!(
+            sanitize_svg_for_preview(&fwd_use_cf_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // 1e. Context-paint inside a `<mask>` attached to `<use fill="url(#p{prev})"/>`.
+        let mut mask_cf_bomb = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><mask id="mk_cf"><rect width="2" height="2" fill="context-fill"/><rect width="2" height="2" fill="context-fill"/></mask><rect id="r" width="2" height="2"/><pattern id="p0" width="2" height="2"><rect width="1" height="1"/></pattern>"#,
+        );
+        for level in 1..=20 {
+            let prev = level - 1;
+            mask_cf_bomb.push_str(&format!(
+                r##"<pattern id="p{level}" width="2" height="2"><use href="#r" fill="url(#p{prev})" mask="url(#mk_cf)"/></pattern>"##
+            ));
+        }
+        mask_cf_bomb.push_str(r##"</defs><rect width="20" height="20" fill="url(#p20)"/></svg>"##);
+        assert_eq!(
+            sanitize_svg_for_preview(&mask_cf_bomb),
+            Err(SvgFallbackReason::UnsafeStructure)
+        );
+
+        // Benign inherited `context-stroke` arrow marker remains allowed and rasterizes cleanly.
+        let benign = r##"<svg width="48" height="48" viewBox="0 0 48 48">
+            <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto" fill="context-stroke">
+                    <path d="M 0 0 L 10 5 L 0 10 Z"/>
+                </marker>
+            </defs>
+            <path d="M 6 24 L 40 24" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow)"/>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn bounds_anisotropic_path_arc_scaling_and_multi_arc_weight() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        let anisotropic_payloads = [
+            // Exact 72-byte OOM repro (`rf.sqrt()` scales `rx` to `2.5e48` -> 87M cubics).
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 A 1e22 2e-5 0 1 1 0 1e22"/></svg>"#,
+            // Smaller anisotropic scaling bomb (`rx_new = 2.5e28` -> ~40k cubics).
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 A 1e12 2e-5 0 1 1 0 1e12"/></svg>"#,
+            // Relative `a` with glued flags (`110` -> large_arc=1, sweep=1, x=0).
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 a 1e22 2e-5 0 110 1e22"/></svg>"#,
+            // Rotated anisotropic arc.
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 A 1e22 2e-5 45 1 1 1e22 1e22"/></svg>"#,
+            // Intermediate `px*px / (rx*rx)` overflow to `Inf/Inf = NaN`.
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 A 1e200 1e200 0 1 1 0 1e200"/></svg>"#,
+            // Endpoint rounding-drift amplification (`from == to` at huge coordinates).
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 L 1e16 1e16 A 1e22 2e-5 0 1 1 1e16 1e16"/></svg>"#,
+            // Multiple sub-threshold huge-radius arcs whose combined cubics exceed budget.
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 A 1e22 1e22 0 1 1 1 0"/><path d="M 0 0 A 1e22 1e22 0 1 1 1 0"/></svg>"#,
+            // `<use>` cloning a sub-threshold huge-radius arc twice.
+            r##"<svg viewBox="0 0 20 20"><defs><path id="p" d="M 0 0 A 1e22 1e22 0 1 1 1 0"/></defs><use href="#p"/><use href="#p"/></svg>"##,
+        ];
+        for payload in anisotropic_payloads {
+            assert_eq!(
+                sanitize_svg_for_preview(payload),
+                Err(SvgFallbackReason::UnsafeStructure),
+                "expected anisotropic/large arc rejection for: {payload}"
+            );
+        }
+
+        // Benign small arcs including glued flags remain allowed and rasterize cleanly.
+        let benign = r##"<svg width="48" height="48" viewBox="0 0 48 48">
+            <path d="M 3.5 8 a .5 .5 0 01.5-.5 h 8 a .5 .5 0 010 1 H 4 a .5 .5 0 01-.5-.5 z" fill="#10b981"/>
+            <path d="M 6 30 A 18 8 15 0 1 42 30" fill="none" stroke="#2563eb" stroke-width="2"/>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn bounds_nested_viewports_font_shorthand_compounding_and_negative_rect_radii() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        // 3a. Nested `<svg>` / `<symbol>` / `<use>` huge viewports and font-relative root `<svg>`.
+        let oversized_viewport_payloads = [
+            r#"<svg viewBox="0 0 20 20"><svg viewBox="0 0 1e35 1e35"><circle cx="0" cy="0" r="50%"/></svg></svg>"#.to_owned(),
+            r#"<svg viewBox="0 0 20 20"><svg viewBox="0-0 1e35 1e35"><circle cx="0" cy="0" r="50%"/></svg></svg>"#.to_owned(),
+            r#"<svg viewBox="0 0 20 20"><svg width="1e35" height="1e35"><circle r="50%"/></svg></svg>"#.to_owned(),
+            r##"<svg viewBox="0 0 20 20"><defs><symbol id="sym"><circle r="50%"/></symbol></defs><use width="1e35" height="1e35" href="#sym"/></svg>"##.to_owned(),
+            r#"<svg width="1em" height="1em" font-size="1e35"><circle r="50%"/></svg>"#.to_owned(),
+            r#"<svg width="1ex" height="1ex" font-size="1e35"><circle r="50%"/></svg>"#.to_owned(),
+            r#"<svg width="1em" height="1em" style="font: 1e35px serif"><circle r="50%"/></svg>"#.to_owned(),
+            r#"<svg width="1em" height="1em"><style>svg { font-size: 1e35px; }</style><circle r="50%"/></svg>"#.to_owned(),
+            // Compounding nested `<svg width="1000%" height="1000%">` (20 * 10^6 = 2e7 > MAX_SVG_DIMENSION).
+            format!(
+                r#"<svg viewBox="0 0 20 20">{}<circle r="50%"/>{}</svg>"#,
+                r#"<svg width="1000%" height="1000%">"#.repeat(6),
+                "</svg>".repeat(6)
+            ),
+        ];
+        for payload in oversized_viewport_payloads {
+            assert_eq!(
+                sanitize_svg_for_preview(&payload),
+                Err(SvgFallbackReason::OversizedDimensions),
+                "expected oversized viewport rejection for: {payload}"
+            );
+        }
+
+        // 3b. CSS `font` shorthand, compounding `%` / `em` / `<style>` / `<use>` / `inherit` /
+        // `xx-large` font sizes, and negative/invalid `<rect rx`/`ry>`.
+        let nested_pct_font = format!(
+            r#"<svg viewBox="0 0 20 20">{}<circle r="1em"/>{}</svg>"#,
+            r#"<g font-size="10000%">"#.repeat(18),
+            "</g>".repeat(18)
+        );
+        let nested_css_em_font = format!(
+            r#"<svg viewBox="0 0 20 20"><style>.b {{ font-size: 1000em; }}</style>{}<circle r="1em"/>{}</svg>"#,
+            r#"<g class="b">"#.repeat(12),
+            "</g>".repeat(12)
+        );
+        let nested_xx_large = format!(
+            r#"<svg viewBox="0 0 20 20">{}<circle r="1em"/>{}</svg>"#,
+            r#"<g font-size="xx-large">"#.repeat(24),
+            "</g>".repeat(24)
+        );
+        let mut use_chained_font = String::from(
+            r#"<svg viewBox="0 0 20 20"><defs><g id="f0" font-size="1000em"><circle r="1em"/></g>"#,
+        );
+        for level in 1..=6 {
+            let prev = level - 1;
+            use_chained_font.push_str(&format!(
+                r##"<g id="f{level}" font-size="1000em"><use href="#f{prev}"/></g>"##
+            ));
+        }
+        use_chained_font.push_str(r##"</defs><use href="#f6"/></svg>"##);
+
+        let unsafe_font_and_rect_payloads = [
+            r#"<svg viewBox="0 0 20 20"><circle r="1em" style="font: 1e35px serif"/></svg>"#
+                .to_owned(),
+            r#"<svg viewBox="0 0 20 20"><circle r="1em" style="font: bold 700 1e35px serif"/></svg>"#
+                .to_owned(),
+            r#"<svg viewBox="0 0 20 20"><style>.f { font: 1e35px serif; }</style><circle class="f" r="1em"/></svg>"#
+                .to_owned(),
+            nested_pct_font,
+            nested_css_em_font,
+            nested_xx_large,
+            use_chained_font,
+            // `usvg::resolve_inherit` copies raw `"1000em"` onto child `<g font-size="inherit">`.
+            r#"<svg viewBox="0 0 20 20" font-size="1000em"><g font-size="inherit"><circle r="1em"/></g></svg>"#
+                .to_owned(),
+            // Negative / invalid / `-0` `<rect rx`/`ry>` copies the other radius before clamping.
+            r#"<svg viewBox="0 0 20 20"><rect width="1e38" height="10" rx="-1" ry="1e38"/></svg>"#
+                .to_owned(),
+            r#"<svg viewBox="0 0 20 20"><rect width="1e38" height="10" rx="invalid" ry="1e38"/></svg>"#
+                .to_owned(),
+            r#"<svg viewBox="0 0 20 20"><rect width="1e38" height="10" rx="-0" ry="1e38"/></svg>"#
+                .to_owned(),
+            r#"<svg viewBox="0 0 20 20"><rect width="10" height="1e38" rx="1e38" ry="-1"/></svg>"#
+                .to_owned(),
+        ];
+        for payload in unsafe_font_and_rect_payloads {
+            assert_eq!(
+                sanitize_svg_for_preview(&payload),
+                Err(SvgFallbackReason::UnsafeStructure),
+                "expected font/rect arc rejection for: {payload}"
+            );
+        }
+
+        // Legitimate nested `<svg>`, `<symbol>`+`<use>`, rounded `<rect>`, CSS `font` shorthand,
+        // and modest `em`/`%` font sizes remain allowed and rasterize cleanly.
+        let benign = r##"<svg width="64" height="64" viewBox="0 0 64 64">
+            <defs>
+                <symbol id="badge" viewBox="0 0 16 16">
+                    <circle cx="8" cy="8" r="40%" fill="#10b981"/>
+                </symbol>
+            </defs>
+            <svg x="0" y="0" width="32" height="32" viewBox="0 0 100 100">
+                <circle cx="50" cy="50" r="30%" fill="#3b82f6"/>
+            </svg>
+            <use x="32" y="0" width="32" height="32" href="#badge"/>
+            <rect x="4" y="38" width="56" height="20" rx="4" fill="#1e293b"/>
+            <rect x="8" y="42" width="48" height="12" rx="-1" ry="4" fill="#f8fafc"/>
+            <g font-size="120%">
+                <text x="12" y="52" style="font: bold 700 10px sans-serif" font-size="1.1em">OK</text>
+            </g>
         </svg>"##;
         assert!(sanitize_svg_for_preview(benign).is_ok());
         assert!(matches!(
