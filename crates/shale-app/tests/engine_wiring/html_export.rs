@@ -247,3 +247,169 @@ async fn html_export_removes_metadata_from_older_pictures_655() {
     );
     handle.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_html_export_reports_aggregated_redactions_and_review_reminder() {
+    let export_dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+
+    let c1 = shale_core::Conversation::new("Notes for alice@example.com");
+    store.create_conversation(&c1).unwrap();
+    store
+        .insert_message(&shale_core::Message::user(
+            c1.id,
+            None,
+            "Look in /Users/alice/work",
+        ))
+        .unwrap();
+
+    let c2 = shale_core::Conversation::new("Summary for bob@example.com");
+    store.create_conversation(&c2).unwrap();
+    store
+        .insert_message(&shale_core::Message::user(
+            c2.id,
+            None,
+            "Connect postgres://app:hunter2@db.example.com/main and https://example.com/item?token=abc",
+        ))
+        .unwrap();
+
+    let cfg = base_test_config().with_export_dir(export_dir.path());
+    let (handle, mut rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+    wait_bootstrap(&mut rx).await;
+
+    // Redacted bulk HTML export aggregates counts across chats and reminds the user to review.
+    handle
+        .send(AppCommand::BulkExportConversations {
+            conversation_ids: vec![c1.id, c2.id],
+            format: ExportFormat::Html(HtmlExportOptions::default()),
+        })
+        .unwrap();
+    let message = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Success,
+            title,
+            message,
+        } if title == "Bulk export complete" => Some(message),
+        _ => None,
+    })
+    .await;
+    assert!(message.contains("Exported 2 chats"), "{message}");
+    assert!(
+        message.contains(
+            "Redaction replaced: 1 key or token, 1 folder path, 2 mail addresses, 1 web address detail."
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("Read the files before you share them."),
+        "{message}"
+    );
+
+    let batch_dirs: Vec<_> = std::fs::read_dir(export_dir.path())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(batch_dirs.len(), 1);
+    let html_files: Vec<_> = std::fs::read_dir(batch_dirs[0].path())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(html_files.len(), 2);
+    for entry in html_files {
+        let html = std::fs::read_to_string(entry.path()).unwrap();
+        assert!(!html.contains("alice@example.com"));
+        assert!(!html.contains("bob@example.com"));
+        assert!(!html.contains("hunter2"));
+    }
+
+    // Unredacted bulk HTML export omits the redaction summary and review reminder.
+    handle
+        .send(AppCommand::BulkExportConversations {
+            conversation_ids: vec![c1.id, c2.id],
+            format: ExportFormat::Html(HtmlExportOptions {
+                redact: false,
+                ..HtmlExportOptions::default()
+            }),
+        })
+        .unwrap();
+    let unredacted_message = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Success,
+            title,
+            message,
+        } if title == "Bulk export complete" => Some(message),
+        _ => None,
+    })
+    .await;
+    assert!(
+        !unredacted_message.contains("Redaction replaced:"),
+        "{unredacted_message}"
+    );
+    assert!(
+        !unredacted_message.contains("before you share"),
+        "{unredacted_message}"
+    );
+
+    // Partial failure with one exported chat still reports that chat's redactions and reminder.
+    handle
+        .send(AppCommand::BulkExportConversations {
+            conversation_ids: vec![c1.id, ConversationId::new()],
+            format: ExportFormat::Html(HtmlExportOptions::default()),
+        })
+        .unwrap();
+    let partial_message = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            title,
+            message,
+        } if title == "Bulk export finished with errors" => Some(message),
+        _ => None,
+    })
+    .await;
+    assert!(
+        partial_message.contains("Exported 1 chat"),
+        "{partial_message}"
+    );
+    assert!(partial_message.contains("failed 1"), "{partial_message}");
+    assert!(
+        partial_message.contains("Redaction replaced: 1 folder path, 1 mail address."),
+        "{partial_message}"
+    );
+    assert!(
+        partial_message.contains("Read the file before you share it."),
+        "{partial_message}"
+    );
+    assert!(
+        partial_message.contains("First error:"),
+        "{partial_message}"
+    );
+
+    // All-failed export writes no files, so it omits the redaction summary.
+    handle
+        .send(AppCommand::BulkExportConversations {
+            conversation_ids: vec![ConversationId::new()],
+            format: ExportFormat::Html(HtmlExportOptions::default()),
+        })
+        .unwrap();
+    let all_failed_message = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            title,
+            message,
+        } if title == "Bulk export finished with errors" => Some(message),
+        _ => None,
+    })
+    .await;
+    assert!(
+        all_failed_message.contains("Exported 0 chats"),
+        "{all_failed_message}"
+    );
+    assert!(
+        !all_failed_message.contains("Redaction replaced:"),
+        "{all_failed_message}"
+    );
+
+    handle.shutdown_and_wait().await;
+}

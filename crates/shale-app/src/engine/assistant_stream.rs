@@ -1031,6 +1031,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         }
                     }
                     Err(err) => {
+                        fallback.restore_primary_if_unannounced(&mut assistant_msg);
                         persist_and_emit_stream_error(
                             &state,
                             &mut assistant_msg,

@@ -321,3 +321,53 @@ async fn sidebar_organization_commands_dispatch_and_update_events() {
 
     handle.shutdown_and_wait().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_conversation_tag_at_limit_emits_warning_notification() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let conversation = shale_core::Conversation::new("Tagged Chat");
+    store.create_conversation(&conversation).unwrap();
+    let initial_tags: Vec<String> = (0..shale_core::MAX_TAGS_PER_CONVERSATION)
+        .map(|i| format!("tag-{i:02}"))
+        .collect();
+    store
+        .set_conversation_tags(conversation.id, &initial_tags)
+        .unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::AddConversationTag {
+            conversation_id: conversation.id,
+            tag: "overflow-tag".into(),
+        })
+        .unwrap();
+    let (level, title, message) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::Notification {
+            level,
+            title,
+            message,
+        } => Some((level, title, message)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(level, NotificationLevel::Warning);
+    assert_eq!(title, "Cannot Add Tag");
+    assert!(
+        message.contains(&shale_core::MAX_TAGS_PER_CONVERSATION.to_string()),
+        "{message}"
+    );
+
+    let loaded = store.get_conversation(conversation.id).unwrap();
+    assert_eq!(loaded.tags.len(), shale_core::MAX_TAGS_PER_CONVERSATION);
+    assert!(!loaded.tags.contains(&"overflow-tag".to_owned()));
+
+    handle.shutdown_and_wait().await;
+}
