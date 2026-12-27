@@ -291,7 +291,10 @@ impl ShaleRootView {
             return;
         }
         self.state.artifact_pane.pending_html_preview_confirm = None;
-        let allow_scripts = self.state.artifact_pane.html_preview_allow_scripts;
+        let allow_scripts = self
+            .state
+            .artifact_pane
+            .allows_html_preview_scripts_for(&rev);
         self.emit_command(AppCommand::PreviewArtifact {
             revision: rev,
             allow_scripts,
@@ -309,8 +312,13 @@ impl ShaleRootView {
             cx.notify();
             return;
         };
-        if active.kind == ArtifactKind::Html && html_preview_revisions_match(&pending, &active) {
-            let allow_scripts = self.state.artifact_pane.html_preview_allow_scripts;
+        if active.kind == ArtifactKind::Html
+            && ArtifactPaneState::html_preview_revisions_match(&pending, &active)
+        {
+            let allow_scripts = self
+                .state
+                .artifact_pane
+                .allows_html_preview_scripts_for(&active);
             self.emit_command(AppCommand::PreviewArtifact {
                 revision: active,
                 allow_scripts,
@@ -756,11 +764,4 @@ impl ShaleRootView {
         self.other_branch_versions = Some((key, answer));
         answer
     }
-}
-
-pub(super) fn html_preview_revisions_match(a: &ArtifactRevision, b: &ArtifactRevision) -> bool {
-    a.message_id == b.message_id
-        && a.block_index == b.block_index
-        && a.version == b.version
-        && a.content == b.content
 }

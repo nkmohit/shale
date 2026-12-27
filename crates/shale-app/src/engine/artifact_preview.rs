@@ -1,21 +1,25 @@
 //! Sandboxed temporary HTML artifact previews opened in the OS default browser.
 //!
 //! Writes untrusted HTML revisions to a private (`0o700` dir, `0o600` file on Unix)
-//! session temporary directory wrapped in a strict CSP meta tag, with
-//! `<meta http-equiv="refresh">` neutralized, inside a static opaque-origin
+//! session temporary directory wrapped in a strict CSP meta tag and
+//! `<meta http-equiv="x-dns-prefetch-control" content="off">`, with
+//! `<meta http-equiv="refresh">`, `<meta http-equiv="x-dns-prefetch-control">`,
+//! and speculative/external `<link>` tags neutralized (including inside nested
+//! `<iframe srcdoc="...">`), inside a static opaque-origin
 //! `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">`.
 //! Scripts are disabled by default because CSP `default-src 'none'` cannot block
 //! script-driven self-navigation. All created files and the session directory are
 //! removed on engine shutdown, and orphaned directories from dead PIDs are swept
 //! at startup.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use markup5ever::data::{C1_REPLACEMENTS, NAMED_ENTITIES};
 use shale_core::{ArtifactKind, ArtifactRevision, MessageId, NotificationLevel};
 use shale_mcp::BrowserLauncher;
 
@@ -27,8 +31,8 @@ use super::scheduler::BackgroundTaskKey;
 /// Static-safe policy: allows inline styles and `data:` images while blocking
 /// scripts, network fetches, external assets, `<base>` hijacking, and form
 /// submissions. Note that CSP alone cannot block all browser navigation (such
-/// as user-clicked links); scripts are also disabled via `sandbox=""` and
-/// `<meta http-equiv="refresh">` tags are neutralized.
+/// as user-clicked links) or `<link rel="dns-prefetch|preconnect">`; scripts
+/// are also disabled via `sandbox=""` and refresh/prefetch tags are neutralized.
 pub(super) const HTML_PREVIEW_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';";
 
 /// Content Security Policy used only when the user explicitly opts in to
@@ -48,8 +52,12 @@ const MAX_PREVIEW_FILES: usize = 32;
 /// Maximum characters copied from an artifact's `<title>` into the wrapper document.
 const MAX_WRAPPER_TITLE_CHARS: usize = 120;
 
-/// Maximum nested `<iframe srcdoc="...">` depth scanned for `<meta http-equiv="refresh">`.
+/// Maximum nested `<iframe srcdoc="...">` depth scanned for unsafe tags.
 const MAX_SRCDOC_SANITIZE_DEPTH: usize = 4;
+
+/// Upper bound on WHATWG HTML5 named character reference length (longest entry
+/// including trailing `;` is 32 bytes).
+const MAX_NAMED_ENTITY_BYTES: usize = 64;
 
 /// Maximum attempts to create a collision-free private temp directory or file.
 const MAX_CREATE_ATTEMPTS: usize = 16;
@@ -60,7 +68,8 @@ const PREVIEW_DIR_PREFIX: &str = "shale-preview-";
 /// Expected hex length of a simple UUID token in a preview directory name.
 const PREVIEW_DIR_TOKEN_LEN: usize = 32;
 
-/// Conservative age fallback on non-Unix platforms without POSIX `kill(pid, 0)`.
+/// Conservative age fallback on non-Unix platforms when process-liveness
+/// probing is unavailable or returns an error.
 #[cfg(not(unix))]
 const ORPHAN_PREVIEW_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
@@ -178,6 +187,17 @@ fn parse_preview_dir_pid(name: &str) -> Option<u32> {
 }
 
 #[cfg(unix)]
+fn current_effective_uid() -> u32 {
+    // SAFETY: POSIX libc provides `geteuid(void) -> uid_t` on all Unix targets,
+    // `uid_t` matches `std::os::unix::fs::MetadataExt::uid()` (`u32`), and the
+    // call takes no pointers, has no preconditions, and never fails.
+    unsafe extern "C" {
+        safe fn geteuid() -> u32;
+    }
+    geteuid()
+}
+
+#[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
     // SAFETY: POSIX libc provides `kill(pid_t, int) -> int` on all Unix targets.
     unsafe extern "C" {
@@ -197,8 +217,68 @@ fn is_pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
 }
 
+#[cfg(unix)]
+fn should_keep_unix_preview_dir(pid: u32, meta: &fs::Metadata, current_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    // Never touch directories owned by another local user in a shared `/tmp`.
+    meta.uid() != current_uid || is_pid_alive(pid)
+}
+
+#[cfg(windows)]
+fn probe_windows_pid_alive(pid: u32) -> Option<bool> {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    // SAFETY: Standard Win32 kernel32 process-query APIs available on all
+    // supported Windows versions.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    if pid == 0 {
+        return Some(true);
+    }
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only
+    // and returns NULL on failure or an owned handle closed below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(ERROR_INVALID_PARAMETER) => Some(false),
+            Some(ERROR_ACCESS_DENIED) => Some(true),
+            _ => None,
+        };
+    }
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is non-null from `OpenProcess` and `exit_code` points to
+    // valid writable stack storage that outlives the call.
+    let ok = unsafe { GetExitCodeProcess(handle, &raw mut exit_code) };
+    // SAFETY: `handle` is owned by this function and closed exactly once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    Some(exit_code == STILL_ACTIVE)
+}
+
+#[cfg(not(unix))]
+fn is_preview_dir_younger_than_orphan_threshold(meta: &fs::Metadata) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_none_or(|age| age < ORPHAN_PREVIEW_MIN_AGE)
+}
+
 /// Removes orphaned `shale-preview-<pid>-<token>` directories inside `base_dir`
-/// whose owning PID is neither `current_pid` nor considered alive by `is_alive`.
+/// whose owning PID is not `current_pid` and for which `should_keep` returns `false`.
 ///
 /// Strictly validates the directory name format and verifies via
 /// `symlink_metadata` that the entry is a real directory (not a symlink or file)
@@ -206,7 +286,7 @@ fn is_pid_alive(pid: u32) -> bool {
 fn sweep_orphaned_preview_dirs_in(
     base_dir: &Path,
     current_pid: u32,
-    is_alive: impl Fn(u32, &fs::Metadata) -> bool,
+    should_keep: impl Fn(u32, &fs::Metadata) -> bool,
 ) -> usize {
     let entries = match fs::read_dir(base_dir) {
         Ok(entries) => entries,
@@ -234,7 +314,7 @@ fn sweep_orphaned_preview_dirs_in(
         if !meta.file_type().is_dir() {
             continue;
         }
-        if is_alive(pid, &meta) {
+        if should_keep(pid, &meta) {
             continue;
         }
         match fs::remove_dir_all(&path) {
@@ -250,21 +330,30 @@ fn sweep_orphaned_preview_dirs_in(
 
 /// Sweeps orphaned `shale-preview-<pid>-*` directories in `std::env::temp_dir()`.
 ///
-/// On Unix, process liveness is checked via `kill(pid, 0)`. On other platforms,
-/// directories belonging to another PID are removed only once older than
+/// On Unix, directories must be owned by the current effective UID and process
+/// liveness is checked via `kill(pid, 0)`. On Windows, process liveness is
+/// probed via `OpenProcess` + `GetExitCodeProcess`, falling back to
+/// `ORPHAN_PREVIEW_MIN_AGE` only if probing fails. On other platforms,
+/// directories belonging to another PID are removed once older than
 /// `ORPHAN_PREVIEW_MIN_AGE`.
 pub(super) fn sweep_orphaned_preview_dirs() {
     let base_dir = std::env::temp_dir();
     let current_pid = std::process::id();
     #[cfg(unix)]
-    let removed =
-        sweep_orphaned_preview_dirs_in(&base_dir, current_pid, |pid, _| is_pid_alive(pid));
-    #[cfg(not(unix))]
+    let removed = {
+        let current_uid = current_effective_uid();
+        sweep_orphaned_preview_dirs_in(&base_dir, current_pid, |pid, meta| {
+            should_keep_unix_preview_dir(pid, meta, current_uid)
+        })
+    };
+    #[cfg(windows)]
+    let removed = sweep_orphaned_preview_dirs_in(&base_dir, current_pid, |pid, meta| {
+        probe_windows_pid_alive(pid)
+            .unwrap_or_else(|| is_preview_dir_younger_than_orphan_threshold(meta))
+    });
+    #[cfg(not(any(unix, windows)))]
     let removed = sweep_orphaned_preview_dirs_in(&base_dir, current_pid, |_pid, meta| {
-        meta.modified()
-            .ok()
-            .and_then(|mtime| mtime.elapsed().ok())
-            .is_none_or(|age| age < ORPHAN_PREVIEW_MIN_AGE)
+        is_preview_dir_younger_than_orphan_threshold(meta)
     });
     if removed > 0 {
         tracing::info!(removed, "swept orphaned temporary HTML preview directories");
@@ -343,9 +432,12 @@ fn write_private_preview_file(dir: &Path, contents: &[u8]) -> std::io::Result<Pa
 }
 
 /// Wraps untrusted artifact HTML inside a host document that enforces a strict
-/// CSP meta tag, neutralizes `<meta http-equiv="refresh">` tags (including
-/// inside nested `<iframe srcdoc="...">`), and embeds the payload inside an
-/// opaque-origin `<iframe referrerpolicy="no-referrer" srcdoc="...">`.
+/// CSP meta tag and `<meta http-equiv="x-dns-prefetch-control" content="off">`,
+/// neutralizes `<meta http-equiv="refresh">`,
+/// `<meta http-equiv="x-dns-prefetch-control">`, and speculative/external
+/// `<link>` tags (including inside nested `<iframe srcdoc="...">`), and embeds
+/// the payload inside an opaque-origin
+/// `<iframe referrerpolicy="no-referrer" srcdoc="...">`.
 ///
 /// When `allow_scripts` is `false` (the safe default), uses [`HTML_PREVIEW_CSP`]
 /// and `sandbox=""` (static preview). When `allow_scripts` is `true` (explicit
@@ -359,7 +451,7 @@ pub(super) fn wrap_html_preview(
 ) -> String {
     let raw_title = extract_html_title(raw_html).unwrap_or_else(|| fallback_title.to_owned());
     let escaped_title = escape_html_attr(&truncate_clean_title(&raw_title));
-    let sanitized_html = neutralize_meta_refresh(raw_html);
+    let sanitized_html = sanitize_preview_html(raw_html);
     let escaped_srcdoc = escape_html_attr(&sanitized_html);
     let (csp, sandbox) = if allow_scripts {
         (HTML_PREVIEW_CSP_ALLOW_SCRIPTS, "allow-scripts")
@@ -373,6 +465,7 @@ pub(super) fn wrap_html_preview(
 <meta charset=\"utf-8\">\n\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n\
 <meta name=\"referrer\" content=\"no-referrer\">\n\
+<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">\n\
 <title>{escaped_title}</title>\n\
 <style>html,body{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#fff;}}iframe{{border:0;width:100%;height:100%;display:block;}}</style>\n\
 </head>\n\
@@ -388,142 +481,186 @@ fn is_html_whitespace(b: u8) -> bool {
 }
 
 struct ParsedAttr<'a> {
-    name_lower: String,
-    raw_value_start: usize,
-    raw_value_end: usize,
+    name_start: usize,
+    name_end: usize,
+    inner_start: usize,
+    inner_end: usize,
     inner_value: &'a str,
-    unquoted: bool,
+    quote: Option<u8>,
+    has_value: bool,
+    terminated_by_gt: bool,
 }
 
-struct ScannedTag<'a> {
-    end: usize,
-    attrs: Vec<ParsedAttr<'a>>,
-    /// Byte offset of the first `>` encountered inside a quoted attribute value,
-    /// if any. Used to avoid skipping past an outer tag boundary when a decoy
-    /// `<meta` or `<iframe` appears inside another element's attribute or RCDATA.
-    first_gt_in_quotes: Option<usize>,
+enum AttrStep<'a> {
+    TagEnd {
+        end: usize,
+    },
+    Attr {
+        attr: ParsedAttr<'a>,
+        next_pos: usize,
+        first_gt_in_quotes: Option<usize>,
+        closed_at_gt: bool,
+    },
 }
 
-/// Parses attributes of an HTML start tag starting after its tag name, returning
-/// the byte offset immediately after `>` (or `bytes.len()` if unclosed), the
-/// parsed attributes, and the first `>` seen inside a quoted value.
-fn scan_start_tag_attrs(html: &str, mut i: usize) -> ScannedTag<'_> {
+/// Scans a single HTML start-tag attribute starting from `Before attribute name
+/// state` per WHATWG HTML5 §13.2.5.32–40.
+///
+/// Guarantees strict forward progress (`next_pos > start_i`) on every `Attr`
+/// step and only stops on ASCII delimiter bytes (guaranteed UTF-8 boundaries).
+fn scan_one_attr(html: &str, mut i: usize) -> AttrStep<'_> {
     let bytes = html.as_bytes();
-    let mut attrs = Vec::new();
-    let mut first_gt_in_quotes = None;
+    // WHATWG HTML5 §13.2.5.32 (Before attribute name state) & §13.2.5.40 (Self-closing start tag).
     while let Some(&b) = bytes.get(i) {
         if is_html_whitespace(b) || b == b'/' {
             i += 1;
             continue;
         }
         if b == b'>' {
-            return ScannedTag {
-                end: i + 1,
-                attrs,
-                first_gt_in_quotes,
-            };
+            return AttrStep::TagEnd { end: i + 1 };
         }
-        let name_start = i;
-        while let Some(&nb) = bytes.get(i) {
-            if is_html_whitespace(nb) || matches!(nb, b'=' | b'/' | b'>') {
-                break;
-            }
-            i += 1;
-        }
-        let name_lower = html.get(name_start..i).unwrap_or("").to_ascii_lowercase();
-        while bytes.get(i).is_some_and(|&wb| is_html_whitespace(wb)) {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b'=') {
-            attrs.push(ParsedAttr {
-                name_lower,
-                raw_value_start: i,
-                raw_value_end: i,
-                inner_value: "",
-                unquoted: true,
-            });
-            continue;
-        }
-        i += 1; // skip '='
-        while bytes.get(i).is_some_and(|&wb| is_html_whitespace(wb)) {
-            i += 1;
-        }
-        let raw_value_start = i;
-        match bytes.get(i).copied() {
-            Some(quote @ (b'"' | b'\'')) => {
-                i += 1;
-                let inner_start = i;
-                while let Some(&vb) = bytes.get(i) {
-                    if vb == quote {
-                        break;
-                    }
-                    if vb == b'>' && first_gt_in_quotes.is_none() {
-                        first_gt_in_quotes = Some(i);
-                    }
-                    i += 1;
-                }
-                let inner_end = i;
-                if bytes.get(i) == Some(&quote) {
-                    i += 1;
-                }
-                attrs.push(ParsedAttr {
-                    name_lower,
-                    raw_value_start,
-                    raw_value_end: i,
-                    inner_value: html.get(inner_start..inner_end).unwrap_or(""),
-                    unquoted: false,
-                });
-            }
-            Some(b'>') => {
-                attrs.push(ParsedAttr {
-                    name_lower,
-                    raw_value_start,
-                    raw_value_end: i,
-                    inner_value: "",
-                    unquoted: true,
-                });
-                return ScannedTag {
-                    end: i + 1,
-                    attrs,
-                    first_gt_in_quotes,
-                };
-            }
-            Some(_) => {
-                let inner_start = i;
-                while let Some(&vb) = bytes.get(i) {
-                    if is_html_whitespace(vb) || vb == b'>' {
-                        break;
-                    }
-                    i += 1;
-                }
-                attrs.push(ParsedAttr {
-                    name_lower,
-                    raw_value_start,
-                    raw_value_end: i,
-                    inner_value: html.get(inner_start..i).unwrap_or(""),
-                    unquoted: true,
-                });
-            }
-            None => {
-                attrs.push(ParsedAttr {
-                    name_lower,
-                    raw_value_start,
-                    raw_value_end: i,
-                    inner_value: "",
-                    unquoted: true,
-                });
-            }
-        }
+        break;
     }
-    ScannedTag {
-        end: bytes.len(),
-        attrs,
-        first_gt_in_quotes,
+    if i >= bytes.len() {
+        return AttrStep::TagEnd { end: bytes.len() };
+    }
+
+    // WHATWG HTML5 §13.2.5.32–33: a leading `=` in Before attribute name state
+    // starts an attribute whose name begins with `=`, consuming subsequent
+    // non-delimiter characters (including `"` and `'`) into that attribute name.
+    let name_start = i;
+    if bytes.get(i) == Some(&b'=') {
+        i += 1;
+    }
+    while let Some(&nb) = bytes.get(i) {
+        if is_html_whitespace(nb) || matches!(nb, b'=' | b'/' | b'>') {
+            break;
+        }
+        i += 1;
+    }
+    let name_end = i;
+
+    // WHATWG HTML5 §13.2.5.34 (After attribute name state).
+    while bytes.get(i).is_some_and(|&wb| is_html_whitespace(wb)) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'=') {
+        return AttrStep::Attr {
+            attr: ParsedAttr {
+                name_start,
+                name_end,
+                inner_start: i,
+                inner_end: i,
+                inner_value: "",
+                quote: None,
+                has_value: false,
+                terminated_by_gt: false,
+            },
+            next_pos: i,
+            first_gt_in_quotes: None,
+            closed_at_gt: false,
+        };
+    }
+
+    i += 1; // skip '=' -> Before attribute value state (§13.2.5.35)
+    while bytes.get(i).is_some_and(|&wb| is_html_whitespace(wb)) {
+        i += 1;
+    }
+    match bytes.get(i).copied() {
+        Some(quote @ (b'"' | b'\'')) => {
+            i += 1;
+            let inner_start = i;
+            let mut first_gt_in_quotes = None;
+            while let Some(&vb) = bytes.get(i) {
+                if vb == quote {
+                    break;
+                }
+                if vb == b'>' && first_gt_in_quotes.is_none() {
+                    first_gt_in_quotes = Some(i);
+                }
+                i += 1;
+            }
+            let inner_end = i;
+            if bytes.get(i) == Some(&quote) {
+                i += 1;
+            }
+            AttrStep::Attr {
+                attr: ParsedAttr {
+                    name_start,
+                    name_end,
+                    inner_start,
+                    inner_end,
+                    inner_value: html.get(inner_start..inner_end).unwrap_or(""),
+                    quote: Some(quote),
+                    has_value: true,
+                    terminated_by_gt: false,
+                },
+                next_pos: i,
+                first_gt_in_quotes,
+                closed_at_gt: false,
+            }
+        }
+        Some(b'>') => AttrStep::Attr {
+            attr: ParsedAttr {
+                name_start,
+                name_end,
+                inner_start: i,
+                inner_end: i,
+                inner_value: "",
+                quote: None,
+                has_value: true,
+                terminated_by_gt: true,
+            },
+            next_pos: i + 1,
+            first_gt_in_quotes: None,
+            closed_at_gt: true,
+        },
+        Some(_) => {
+            let inner_start = i;
+            while let Some(&vb) = bytes.get(i) {
+                if is_html_whitespace(vb) || vb == b'>' {
+                    break;
+                }
+                i += 1;
+            }
+            let terminated_by_gt = bytes.get(i) == Some(&b'>');
+            AttrStep::Attr {
+                attr: ParsedAttr {
+                    name_start,
+                    name_end,
+                    inner_start,
+                    inner_end: i,
+                    inner_value: html.get(inner_start..i).unwrap_or(""),
+                    quote: None,
+                    has_value: true,
+                    terminated_by_gt,
+                },
+                next_pos: i,
+                first_gt_in_quotes: None,
+                closed_at_gt: false,
+            }
+        }
+        None => AttrStep::Attr {
+            attr: ParsedAttr {
+                name_start,
+                name_end,
+                inner_start: i,
+                inner_end: i,
+                inner_value: "",
+                quote: None,
+                has_value: true,
+                terminated_by_gt: false,
+            },
+            next_pos: i,
+            first_gt_in_quotes: None,
+            closed_at_gt: false,
+        },
     }
 }
 
-/// Performs a single-pass decode of numeric HTML character references and the
-/// named entities relevant to `http-equiv="refresh"` and nested `srcdoc`.
+/// Performs a single-pass decode of numeric and named HTML5 character
+/// references using the complete WHATWG HTML5 named entity table and
+/// attribute-value legacy rules (§13.2.5.72–80).
 fn decode_html_entities_single_pass(input: &str) -> String {
     if !input.contains('&') {
         return input.to_owned();
@@ -545,8 +682,11 @@ fn decode_html_entities_single_pass(input: &str) -> String {
         if let Some(prefix) = input.get(i..amp) {
             out.push_str(prefix);
         }
-        if let Some((ch, consumed)) = decode_entity_at(input, amp) {
-            out.push(ch);
+        if let Some(((first, second), consumed)) = decode_entity_at(input, amp) {
+            out.push(first);
+            if let Some(second) = second {
+                out.push(second);
+            }
             i = amp + consumed;
         } else {
             out.push('&');
@@ -556,7 +696,7 @@ fn decode_html_entities_single_pass(input: &str) -> String {
     out
 }
 
-fn decode_entity_at(input: &str, amp: usize) -> Option<(char, usize)> {
+fn decode_entity_at(input: &str, amp: usize) -> Option<((char, Option<char>), usize)> {
     let rest = input.get(amp + 1..)?;
     if let Some(after_hash) = rest.strip_prefix('#') {
         let (is_hex, digits_src) = match after_hash.as_bytes().first() {
@@ -579,112 +719,475 @@ fn decode_entity_at(input: &str, amp: usize) -> Option<(char, usize)> {
         let digits = digits_src.get(..digit_len)?;
         let radix = if is_hex { 16 } else { 10 };
         let value = u32::from_str_radix(digits, radix).unwrap_or(u32::MAX);
-        let ch = if value == 0 {
+        let ch = if let Some(c1_idx) = value
+            .checked_sub(0x80)
+            .and_then(|offset| usize::try_from(offset).ok())
+            && let Some(Some(replacement)) = C1_REPLACEMENTS.get(c1_idx)
+        {
+            *replacement
+        } else if value == 0 {
             '\u{FFFD}'
         } else {
             char::from_u32(value).unwrap_or('\u{FFFD}')
         };
         let has_semi = digits_src.as_bytes().get(digit_len) == Some(&b';');
         let prefix_len = if is_hex { 3 } else { 2 }; // "&#x" or "&#"
-        return Some((ch, prefix_len + digit_len + usize::from(has_semi)));
+        return Some(((ch, None), prefix_len + digit_len + usize::from(has_semi)));
     }
-    let named: &[(&str, char)] = &[
-        ("amp;", '&'),
-        ("lt;", '<'),
-        ("gt;", '>'),
-        ("quot;", '"'),
-        ("apos;", '\''),
-        ("Tab;", '\t'),
-        ("NewLine;", '\n'),
-    ];
-    for &(entity, ch) in named {
-        if rest.starts_with(entity) {
-            return Some((ch, 1 + entity.len()));
+
+    // Maximal-munch lookup against the full WHATWG HTML5 named entity table
+    // (`NAMED_ENTITIES` maps proper prefixes to `(0, 0)` and valid entries to
+    // non-zero Unicode scalar values).
+    let rest_bytes = rest.as_bytes();
+    let max_len = rest_bytes.len().min(MAX_NAMED_ENTITY_BYTES);
+    let mut best_match: Option<(usize, u32, u32)> = None;
+    for len in 1..=max_len {
+        let b = *rest_bytes.get(len - 1)?;
+        if !b.is_ascii() {
+            break;
         }
-    }
-    // Common case-insensitive aliases for markup delimiters.
-    for &(entity, ch) in &[("AMP;", '&'), ("LT;", '<'), ("GT;", '>'), ("QUOT;", '"')] {
-        if rest.starts_with(entity) {
-            return Some((ch, 1 + entity.len()));
-        }
-    }
-    // HTML5 legacy semicolon-less named character references in attribute values
-    // (decoded unless immediately followed by `=` or an ASCII alphanumeric).
-    for &(entity, ch) in &[
-        ("amp", '&'),
-        ("lt", '<'),
-        ("gt", '>'),
-        ("quot", '"'),
-        ("AMP", '&'),
-        ("LT", '<'),
-        ("GT", '>'),
-        ("QUOT", '"'),
-    ] {
-        if let Some(after) = rest.strip_prefix(entity) {
-            let blocked_in_attr = after
-                .as_bytes()
-                .first()
-                .is_some_and(|&b| b == b'=' || b.is_ascii_alphanumeric());
-            if !blocked_in_attr {
-                return Some((ch, 1 + entity.len()));
+        let prefix = rest.get(..len)?;
+        let Some(&(first, second)) = NAMED_ENTITIES.get(prefix) else {
+            break;
+        };
+        if first != 0 {
+            best_match = Some((len, first, second));
+            if b == b';' {
+                break;
             }
         }
     }
-    None
+    let (matched_len, first, second) = best_match?;
+    let ended_with_semi = rest_bytes.get(matched_len - 1) == Some(&b';');
+    if !ended_with_semi {
+        // WHATWG HTML5 §13.2.5.73: legacy semicolon-less named references in
+        // attribute values are not decoded if followed by `=` or ASCII alphanumeric.
+        let blocked_in_attr = rest_bytes
+            .get(matched_len)
+            .is_some_and(|&b| b == b'=' || b.is_ascii_alphanumeric());
+        if blocked_in_attr {
+            return None;
+        }
+    }
+    let first_ch = char::from_u32(first)?;
+    let second_ch = char::from_u32(second).filter(|&ch| ch != '\0');
+    Some(((first_ch, second_ch), 1 + matched_len))
 }
 
-fn is_meta_refresh_tag(attrs: &[ParsedAttr<'_>], tag_end: usize, html: &str) -> bool {
-    let closed_with_gt = tag_end > 0 && html.as_bytes().get(tag_end - 1) == Some(&b'>');
-    attrs.iter().any(|attr| {
-        if attr.name_lower != "http-equiv" {
+fn attr_name<'a>(html: &'a str, attr: &ParsedAttr<'_>) -> &'a str {
+    html.get(attr.name_start..attr.name_end).unwrap_or("")
+}
+
+fn is_meta_neutralizable_attr_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("http-equiv") || name.eq_ignore_ascii_case("content")
+}
+
+fn is_dangerous_meta_attr(html: &str, attr: &ParsedAttr<'_>) -> bool {
+    if !attr_name(html, attr).eq_ignore_ascii_case("http-equiv") {
+        return false;
+    }
+    let decoded = decode_html_entities_single_pass(attr.inner_value);
+    let trimmed = decoded.trim_matches(|ch: char| ch.is_ascii() && is_html_whitespace(ch as u8));
+    let matches_blocked = |value: &str| {
+        value.eq_ignore_ascii_case("refresh")
+            || value.eq_ignore_ascii_case("x-dns-prefetch-control")
+            || value.eq_ignore_ascii_case("link")
+    };
+    if matches_blocked(trimmed) {
+        return true;
+    }
+    // Defensively catch unquoted `http-equiv=refresh/>`.
+    attr.quote.is_none()
+        && attr.terminated_by_gt
+        && trimmed.strip_suffix('/').is_some_and(matches_blocked)
+}
+
+fn is_link_neutralizable_attr_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("rel")
+        || name.eq_ignore_ascii_case("href")
+        || name.eq_ignore_ascii_case("imagesrcset")
+}
+
+fn is_blocked_link_rel_token(token: &str) -> bool {
+    token.eq_ignore_ascii_case("dns-prefetch")
+        || token.eq_ignore_ascii_case("preconnect")
+        || token.eq_ignore_ascii_case("prefetch")
+        || token.eq_ignore_ascii_case("prerender")
+        || token.eq_ignore_ascii_case("preload")
+        || token.eq_ignore_ascii_case("modulepreload")
+        || token.eq_ignore_ascii_case("subresource")
+        || token.eq_ignore_ascii_case("compression-dictionary")
+        || token.eq_ignore_ascii_case("manifest")
+        || token.eq_ignore_ascii_case("pingback")
+        || token.eq_ignore_ascii_case("next")
+        || token.eq_ignore_ascii_case("prev")
+}
+
+fn is_dangerous_link_attr(html: &str, attr: &ParsedAttr<'_>) -> bool {
+    let name = attr_name(html, attr);
+    if name.eq_ignore_ascii_case("rel") {
+        let decoded = decode_html_entities_single_pass(attr.inner_value);
+        let mut tokens = decoded
+            .split(|ch: char| ch.is_ascii() && is_html_whitespace(ch as u8))
+            .filter(|token| !token.is_empty())
+            .peekable();
+        while let Some(token) = tokens.next() {
+            let is_last = tokens.peek().is_none();
+            if is_blocked_link_rel_token(token)
+                || (is_last
+                    && attr.quote.is_none()
+                    && attr.terminated_by_gt
+                    && token
+                        .strip_suffix('/')
+                        .is_some_and(is_blocked_link_rel_token))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if name.eq_ignore_ascii_case("href") || name.eq_ignore_ascii_case("imagesrcset") {
+        let decoded = decode_html_entities_single_pass(attr.inner_value);
+        let trimmed = decoded.trim_matches(|ch: char| ch.is_ascii() && (ch as u8) <= 0x20);
+        if trimmed.is_empty() {
             return false;
         }
-        let decoded = decode_html_entities_single_pass(attr.inner_value);
-        let trimmed =
-            decoded.trim_matches(|ch: char| ch.is_ascii() && is_html_whitespace(ch as u8));
-        if trimmed.eq_ignore_ascii_case("refresh") {
+        if name.eq_ignore_ascii_case("imagesrcset") {
             return true;
         }
-        // Defensively catch unquoted `http-equiv=refresh/>`.
-        attr.unquoted
-            && closed_with_gt
-            && attr.raw_value_end + 1 == tag_end
-            && trimmed
-                .strip_suffix('/')
-                .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
-    })
+        let starts_with_data = trimmed
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"));
+        return !trimmed.starts_with('#') && !starts_with_data;
+    }
+    false
 }
 
-/// Neutralizes `<meta http-equiv="refresh">` tags in HTML previews, including
-/// nested `<iframe srcdoc="...">` payloads up to [`MAX_SRCDOC_SANITIZE_DEPTH`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpanEdit {
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
+/// Neutralizes an attribute in place without adding or removing `<`, `>`, `"`,
+/// `'`, `=`, or `/`, making tag-splicing or outer-attribute merging impossible.
+fn push_attr_neutralize_edits(attr: &ParsedAttr<'_>, edits: &mut Vec<SpanEdit>) {
+    edits.push(SpanEdit {
+        start: attr.name_start,
+        end: attr.name_end,
+        replacement: "data-blocked".to_owned(),
+    });
+    if !attr.has_value || attr.inner_start >= attr.inner_end {
+        return;
+    }
+    if attr.quote.is_some() {
+        if !attr.inner_value.contains(['<', '>']) {
+            let preserved: String = attr
+                .inner_value
+                .chars()
+                .filter(|&ch| ch == '"' || ch == '\'')
+                .collect();
+            edits.push(SpanEdit {
+                start: attr.inner_start,
+                end: attr.inner_end,
+                replacement: preserved,
+            });
+        }
+    } else if !attr.inner_value.contains(['<', '>']) {
+        let scrub_len = attr
+            .inner_value
+            .find(['"', '\''])
+            .unwrap_or(attr.inner_value.len());
+        if scrub_len > 0 {
+            edits.push(SpanEdit {
+                start: attr.inner_start,
+                end: attr.inner_start + scrub_len,
+                replacement: "blocked".to_owned(),
+            });
+        }
+    }
+}
+
+fn push_srcdoc_edits(attr: &ParsedAttr<'_>, depth: usize, edits: &mut Vec<SpanEdit>) {
+    if depth >= MAX_SRCDOC_SANITIZE_DEPTH {
+        if let Some(quote) = attr.quote {
+            let other_quote = if quote == b'"' { '\'' } else { '"' };
+            if !attr.inner_value.contains('>') && !attr.inner_value.contains(other_quote) {
+                if attr.inner_start < attr.inner_end {
+                    edits.push(SpanEdit {
+                        start: attr.inner_start,
+                        end: attr.inner_end,
+                        replacement: String::new(),
+                    });
+                }
+            } else {
+                push_attr_neutralize_edits(attr, edits);
+            }
+        } else {
+            push_attr_neutralize_edits(attr, edits);
+        }
+        return;
+    }
+
+    if !attr.has_value || attr.inner_value.is_empty() {
+        return;
+    }
+    let decoded = decode_html_entities_single_pass(attr.inner_value);
+    let sanitized = sanitize_preview_html_depth(&decoded, depth + 1);
+    if sanitized == decoded {
+        return;
+    }
+
+    if let Some(quote) = attr.quote {
+        let other_quote = if quote == b'"' { '\'' } else { '"' };
+        if !attr.inner_value.contains('>') && !attr.inner_value.contains(other_quote) {
+            edits.push(SpanEdit {
+                start: attr.inner_start,
+                end: attr.inner_end,
+                replacement: escape_html_attr(&sanitized),
+            });
+        } else {
+            push_attr_neutralize_edits(attr, edits);
+        }
+    } else {
+        push_attr_neutralize_edits(attr, edits);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChainSummary {
+    tag_end: usize,
+    first_gt_in_quotes: Option<usize>,
+    has_dangerous_meta: bool,
+    has_dangerous_link: bool,
+    first_meta_attr_pos: Option<usize>,
+    first_link_attr_pos: Option<usize>,
+    first_srcdoc_pos: Option<usize>,
+}
+
+struct ChainStepFrame {
+    pos: usize,
+    first_gt_in_quotes: Option<usize>,
+    is_meta_attr: bool,
+    is_dangerous_meta: bool,
+    is_link_attr: bool,
+    is_dangerous_link: bool,
+    is_srcdoc: bool,
+}
+
+enum ChainLookup {
+    Cached(ChainSummary),
+    Direct {
+        summary: ChainSummary,
+        frames: Vec<ChainStepFrame>,
+    },
+}
+
+impl ChainLookup {
+    fn summary(&self) -> ChainSummary {
+        match self {
+            Self::Cached(summary) | Self::Direct { summary, .. } => *summary,
+        }
+    }
+}
+
+/// Memoizes deterministic `Before attribute name` attribute chains so repeated
+/// unclosed or decoy tags with quoted `>` never cause quadratic re-scanning.
+struct TagScannerCache {
+    summaries: HashMap<usize, ChainSummary>,
+    neutralized_meta_attrs: HashSet<usize>,
+    neutralized_link_attrs: HashSet<usize>,
+    processed_srcdocs: HashSet<usize>,
+}
+
+impl TagScannerCache {
+    fn new() -> Self {
+        Self {
+            summaries: HashMap::new(),
+            neutralized_meta_attrs: HashSet::new(),
+            neutralized_link_attrs: HashSet::new(),
+            processed_srcdocs: HashSet::new(),
+        }
+    }
+
+    fn scan_chain(&mut self, html: &str, start_pos: usize) -> ChainLookup {
+        if let Some(&cached) = self.summaries.get(&start_pos) {
+            return ChainLookup::Cached(cached);
+        }
+        let mut cur = start_pos;
+        let mut frames = Vec::new();
+        let mut has_quoted_gt = false;
+        let tail = loop {
+            if let Some(&cached) = self.summaries.get(&cur) {
+                break cached;
+            }
+            match scan_one_attr(html, cur) {
+                AttrStep::TagEnd { end } => {
+                    break ChainSummary {
+                        tag_end: end,
+                        first_gt_in_quotes: None,
+                        has_dangerous_meta: false,
+                        has_dangerous_link: false,
+                        first_meta_attr_pos: None,
+                        first_link_attr_pos: None,
+                        first_srcdoc_pos: None,
+                    };
+                }
+                AttrStep::Attr {
+                    attr,
+                    next_pos,
+                    first_gt_in_quotes,
+                    closed_at_gt,
+                } => {
+                    if first_gt_in_quotes.is_some() {
+                        has_quoted_gt = true;
+                    }
+                    let name = attr_name(html, &attr);
+                    let is_meta_attr = is_meta_neutralizable_attr_name(name);
+                    let is_dangerous_meta = is_meta_attr && is_dangerous_meta_attr(html, &attr);
+                    let is_link_attr = is_link_neutralizable_attr_name(name);
+                    let is_dangerous_link = is_link_attr && is_dangerous_link_attr(html, &attr);
+                    let is_srcdoc = name.eq_ignore_ascii_case("srcdoc");
+                    frames.push(ChainStepFrame {
+                        pos: cur,
+                        first_gt_in_quotes,
+                        is_meta_attr,
+                        is_dangerous_meta,
+                        is_link_attr,
+                        is_dangerous_link,
+                        is_srcdoc,
+                    });
+                    if closed_at_gt {
+                        break ChainSummary {
+                            tag_end: next_pos,
+                            first_gt_in_quotes: None,
+                            has_dangerous_meta: false,
+                            has_dangerous_link: false,
+                            first_meta_attr_pos: None,
+                            first_link_attr_pos: None,
+                            first_srcdoc_pos: None,
+                        };
+                    }
+                    cur = next_pos;
+                }
+            }
+        };
+
+        let store_in_cache = !self.summaries.is_empty() || has_quoted_gt;
+        let mut summary = tail;
+        for frame in frames.iter().rev() {
+            summary = ChainSummary {
+                tag_end: summary.tag_end,
+                first_gt_in_quotes: frame.first_gt_in_quotes.or(summary.first_gt_in_quotes),
+                has_dangerous_meta: frame.is_dangerous_meta || summary.has_dangerous_meta,
+                has_dangerous_link: frame.is_dangerous_link || summary.has_dangerous_link,
+                first_meta_attr_pos: if frame.is_meta_attr {
+                    Some(frame.pos)
+                } else {
+                    summary.first_meta_attr_pos
+                },
+                first_link_attr_pos: if frame.is_link_attr {
+                    Some(frame.pos)
+                } else {
+                    summary.first_link_attr_pos
+                },
+                first_srcdoc_pos: if frame.is_srcdoc {
+                    Some(frame.pos)
+                } else {
+                    summary.first_srcdoc_pos
+                },
+            };
+            if store_in_cache {
+                self.summaries.insert(frame.pos, summary);
+            }
+        }
+        if store_in_cache {
+            ChainLookup::Cached(summary)
+        } else {
+            ChainLookup::Direct { summary, frames }
+        }
+    }
+}
+
+fn visit_cached_chain_attrs(
+    html: &str,
+    summaries: &HashMap<usize, ChainSummary>,
+    visited: &mut HashSet<usize>,
+    first_pos: Option<usize>,
+    next_of: impl Fn(&ChainSummary) -> Option<usize>,
+    mut on_attr: impl FnMut(&ParsedAttr<'_>),
+) {
+    let mut pos = first_pos;
+    while let Some(attr_pos) = pos {
+        if !visited.insert(attr_pos) {
+            break;
+        }
+        match scan_one_attr(html, attr_pos) {
+            AttrStep::Attr {
+                attr,
+                next_pos,
+                closed_at_gt,
+                ..
+            } => {
+                on_attr(&attr);
+                pos = if closed_at_gt {
+                    None
+                } else {
+                    summaries.get(&next_pos).and_then(&next_of)
+                };
+            }
+            AttrStep::TagEnd { .. } => break,
+        }
+    }
+}
+
+fn visit_direct_chain_attrs(
+    html: &str,
+    frames: &[ChainStepFrame],
+    visited: &mut HashSet<usize>,
+    predicate: impl Fn(&ChainStepFrame) -> bool,
+    mut on_attr: impl FnMut(&ParsedAttr<'_>),
+) {
+    for frame in frames {
+        if !predicate(frame) || !visited.insert(frame.pos) {
+            continue;
+        }
+        if let AttrStep::Attr { attr, .. } = scan_one_attr(html, frame.pos) {
+            on_attr(&attr);
+        }
+    }
+}
+
+/// Neutralizes `<meta http-equiv="refresh">`,
+/// `<meta http-equiv="x-dns-prefetch-control">`, speculative/external `<link>`
+/// tags, and nested `<iframe srcdoc="...">` payloads up to
+/// [`MAX_SRCDOC_SANITIZE_DEPTH`] in linear $O(N)$ time.
 ///
-/// Intentionally does not skip `<!-- ... -->` comment spans so that unclosed
-/// `<!--` tokens inside RCDATA/RAWTEXT elements (`<title>`, `<textarea>`,
-/// `<style>`, `<script>`) or attribute values cannot mask a real `<meta>` tag.
-fn neutralize_meta_refresh(html: &str) -> String {
-    neutralize_meta_refresh_depth(html, 0)
+/// Intentionally does not skip `<!-- ... -->` comment spans or RCDATA/RAWTEXT
+/// elements (`<title>`, `<textarea>`, `<style>`, `<script>`) so parser context
+/// differentials cannot mask real tags, and performs structure-preserving
+/// attribute neutralization so decoy tags cannot erase or merge outer tag
+/// boundaries.
+fn sanitize_preview_html(html: &str) -> String {
+    sanitize_preview_html_depth(html, 0)
 }
 
-fn neutralize_meta_refresh_depth(html: &str, depth: usize) -> String {
+fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
     let bytes = html.as_bytes();
-    let mut out = String::with_capacity(html.len());
+    let mut cache = TagScannerCache::new();
+    let mut edits = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let Some(rel_lt) = bytes
             .get(i..)
             .and_then(|s| s.iter().position(|&b| b == b'<'))
         else {
-            if let Some(tail) = html.get(i..) {
-                out.push_str(tail);
-            }
             break;
         };
         let lt = i + rel_lt;
-        if let Some(text) = html.get(i..lt) {
-            out.push_str(text);
-        }
         let first_after = bytes.get(lt + 1).copied().map(|b| b.to_ascii_lowercase());
-        if matches!(first_after, Some(b'm' | b'i')) {
+        if matches!(first_after, Some(b'm' | b'l' | b'i')) {
             let mut name_end = lt + 1;
             while bytes
                 .get(name_end)
@@ -698,65 +1201,115 @@ fn neutralize_meta_refresh_depth(html: &str, depth: usize) -> String {
             if valid_delim {
                 let tag_name = html.get(lt + 1..name_end).unwrap_or("");
                 if tag_name.eq_ignore_ascii_case("meta") {
-                    let tag = scan_start_tag_attrs(html, name_end);
-                    if is_meta_refresh_tag(&tag.attrs, tag.end, html) {
-                        i = tag.end;
-                        continue;
+                    let lookup = cache.scan_chain(html, name_end);
+                    let summary = lookup.summary();
+                    if summary.has_dangerous_meta {
+                        match &lookup {
+                            ChainLookup::Cached(_) => visit_cached_chain_attrs(
+                                html,
+                                &cache.summaries,
+                                &mut cache.neutralized_meta_attrs,
+                                summary.first_meta_attr_pos,
+                                |s| s.first_meta_attr_pos,
+                                |attr| push_attr_neutralize_edits(attr, &mut edits),
+                            ),
+                            ChainLookup::Direct { frames, .. } => visit_direct_chain_attrs(
+                                html,
+                                frames,
+                                &mut cache.neutralized_meta_attrs,
+                                |f| f.is_meta_attr,
+                                |attr| push_attr_neutralize_edits(attr, &mut edits),
+                            ),
+                        }
                     }
-                    let resume = tag.first_gt_in_quotes.map_or(tag.end, |gt| gt + 1);
-                    if let Some(raw_chunk) = html.get(lt..resume) {
-                        out.push_str(raw_chunk);
+                    i = if summary.first_gt_in_quotes.is_some() {
+                        name_end
+                    } else {
+                        summary.tag_end
+                    };
+                    continue;
+                }
+                if tag_name.eq_ignore_ascii_case("link") {
+                    let lookup = cache.scan_chain(html, name_end);
+                    let summary = lookup.summary();
+                    if summary.has_dangerous_link {
+                        match &lookup {
+                            ChainLookup::Cached(_) => visit_cached_chain_attrs(
+                                html,
+                                &cache.summaries,
+                                &mut cache.neutralized_link_attrs,
+                                summary.first_link_attr_pos,
+                                |s| s.first_link_attr_pos,
+                                |attr| push_attr_neutralize_edits(attr, &mut edits),
+                            ),
+                            ChainLookup::Direct { frames, .. } => visit_direct_chain_attrs(
+                                html,
+                                frames,
+                                &mut cache.neutralized_link_attrs,
+                                |f| f.is_link_attr,
+                                |attr| push_attr_neutralize_edits(attr, &mut edits),
+                            ),
+                        }
                     }
-                    i = resume;
+                    i = if summary.first_gt_in_quotes.is_some() {
+                        name_end
+                    } else {
+                        summary.tag_end
+                    };
                     continue;
                 }
                 if tag_name.eq_ignore_ascii_case("iframe") {
-                    let tag = scan_start_tag_attrs(html, name_end);
-                    let mut cursor = lt;
-                    let mut rewrote = false;
-                    for attr in &tag.attrs {
-                        if attr.name_lower != "srcdoc" {
-                            continue;
-                        }
-                        if depth >= MAX_SRCDOC_SANITIZE_DEPTH {
-                            if let Some(chunk) = html.get(cursor..attr.raw_value_start) {
-                                out.push_str(chunk);
-                            }
-                            out.push_str("\"\"");
-                            cursor = attr.raw_value_end;
-                            rewrote = true;
-                        } else {
-                            let decoded = decode_html_entities_single_pass(attr.inner_value);
-                            let sanitized = neutralize_meta_refresh_depth(&decoded, depth + 1);
-                            if sanitized != decoded {
-                                if let Some(chunk) = html.get(cursor..attr.raw_value_start) {
-                                    out.push_str(chunk);
-                                }
-                                out.push('"');
-                                out.push_str(&escape_html_attr(&sanitized));
-                                out.push('"');
-                                cursor = attr.raw_value_end;
-                                rewrote = true;
-                            }
+                    let lookup = cache.scan_chain(html, name_end);
+                    let summary = lookup.summary();
+                    if summary.first_srcdoc_pos.is_some() {
+                        match &lookup {
+                            ChainLookup::Cached(_) => visit_cached_chain_attrs(
+                                html,
+                                &cache.summaries,
+                                &mut cache.processed_srcdocs,
+                                summary.first_srcdoc_pos,
+                                |s| s.first_srcdoc_pos,
+                                |attr| push_srcdoc_edits(attr, depth, &mut edits),
+                            ),
+                            ChainLookup::Direct { frames, .. } => visit_direct_chain_attrs(
+                                html,
+                                frames,
+                                &mut cache.processed_srcdocs,
+                                |f| f.is_srcdoc,
+                                |attr| push_srcdoc_edits(attr, depth, &mut edits),
+                            ),
                         }
                     }
-                    if rewrote {
-                        // Resume immediately after the last rewritten `srcdoc` value so
-                        // trailing unmatched quotes in decoy tags cannot swallow later tags.
-                        i = cursor;
-                        continue;
-                    }
-                    let resume = tag.first_gt_in_quotes.map_or(tag.end, |gt| gt + 1);
-                    if let Some(raw_chunk) = html.get(lt..resume) {
-                        out.push_str(raw_chunk);
-                    }
-                    i = resume;
+                    i = if summary.first_gt_in_quotes.is_some() {
+                        name_end
+                    } else {
+                        summary.tag_end
+                    };
                     continue;
                 }
             }
         }
-        out.push('<');
         i = lt + 1;
+    }
+
+    if edits.is_empty() {
+        return html.to_owned();
+    }
+    edits.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0;
+    for edit in edits {
+        if edit.start < cursor {
+            continue;
+        }
+        if let Some(prefix) = html.get(cursor..edit.start) {
+            out.push_str(prefix);
+        }
+        out.push_str(&edit.replacement);
+        cursor = edit.end;
+    }
+    if let Some(tail) = html.get(cursor..) {
+        out.push_str(tail);
     }
     out
 }
@@ -954,6 +1507,7 @@ mod tests {
         assert!(wrapped.contains("base-uri 'none'"));
         assert!(wrapped.contains("form-action 'none'"));
         assert!(wrapped.contains("<meta name=\"referrer\" content=\"no-referrer\">"));
+        assert!(wrapped.contains("<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">"));
         assert!(wrapped.contains("<iframe sandbox=\"\" referrerpolicy=\"no-referrer\""));
         assert!(!wrapped.contains("allow-scripts"));
         assert!(!wrapped.contains("allow-same-origin"));
@@ -982,6 +1536,7 @@ mod tests {
         assert!(wrapped.contains(&format!(
             "<meta http-equiv=\"Content-Security-Policy\" content=\"{HTML_PREVIEW_CSP_ALLOW_SCRIPTS}\">"
         )));
+        assert!(wrapped.contains("<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">"));
         assert!(
             wrapped.contains("<iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\"")
         );
@@ -993,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn neutralize_meta_refresh_handles_obfuscations_bypasses_and_nested_srcdoc() {
+    fn sanitize_preview_html_handles_obfuscations_bypasses_and_nested_srcdoc() {
         let cases = [
             "<META HTTP-EQUIV='REFRESH' CONTENT='0;url=https://evil.example'>",
             "<meta http-equiv = refresh content=0;url=https://evil.example>",
@@ -1021,9 +1576,10 @@ mod tests {
             "<iframe srcdoc=\"&lt;meta http-equiv=&quot;refresh&quot content=&quot;0;url=https://evil.example&quot;&gt;\"></iframe>",
         ];
         for case in cases {
-            let out = neutralize_meta_refresh(case);
+            let out = sanitize_preview_html(case);
             assert!(
-                !out.to_ascii_lowercase().contains("evil.example"),
+                !out.to_ascii_lowercase().contains("evil.example")
+                    && !out.to_ascii_lowercase().contains("refresh"),
                 "expected meta refresh neutralized for {case:?}, got {out:?}"
             );
         }
@@ -1031,7 +1587,7 @@ mod tests {
         // Benign meta tags and comments stay intact.
         let benign = "<!-- layout header -->\
                       <meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">";
-        assert_eq!(neutralize_meta_refresh(benign), benign);
+        assert_eq!(sanitize_preview_html(benign), benign);
 
         // Excessively nested iframe srcdoc is emptied defensively.
         let mut deep =
@@ -1039,7 +1595,7 @@ mod tests {
         for _ in 0..=MAX_SRCDOC_SANITIZE_DEPTH {
             deep = format!("<iframe srcdoc=\"{}\"></iframe>", escape_html_attr(&deep));
         }
-        let cleaned = neutralize_meta_refresh(&deep);
+        let cleaned = sanitize_preview_html(&deep);
         assert!(
             !cleaned.to_ascii_lowercase().contains("evil.example"),
             "deeply nested srcdoc must be neutralized: {cleaned}"
@@ -1047,7 +1603,198 @@ mod tests {
 
         // Clean iframe srcdoc is preserved verbatim.
         let clean_iframe = "<iframe srcdoc=\"&lt;p&gt;Safe&lt;/p&gt;\"></iframe>";
-        assert_eq!(neutralize_meta_refresh(clean_iframe), clean_iframe);
+        assert_eq!(sanitize_preview_html(clean_iframe), clean_iframe);
+    }
+
+    #[test]
+    fn sanitize_preview_html_handles_leading_equals_attribute_names() {
+        // WHATWG HTML5 §13.2.5.32–33: leading `=` starts an attribute name rather
+        // than opening a value for an empty attribute name.
+        let cases = [
+            "<meta =\" http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<meta =' http-equiv='refresh' content='0;url=https://evil.example'>",
+            "<iframe =\" srcdoc=\"&lt;meta http-equiv=refresh content=0;url=https://evil.example&gt;\"></iframe>",
+            "<meta ===\" http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<meta /=\" http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<link =\" rel=\"dns-prefetch\" href=\"https://evil.example\">",
+        ];
+        for case in cases {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            assert!(
+                !lower.contains("evil.example")
+                    && !lower.contains("refresh")
+                    && !lower.contains("dns-prefetch"),
+                "expected leading-`=` parser differential neutralized for {case:?}, got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_preview_html_blocks_decoy_iframe_and_mutation_splicing() {
+        // Decoy `<iframe x='` with quoted `>` followed by rewritten `srcdoc` must still
+        // neutralize intervening `<meta http-equiv="refresh">` (in attribute and RCDATA).
+        let decoy_cases = [
+            "<div title=\"<iframe x='\"><meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">' srcdoc=\"&lt;meta http-equiv=refresh&gt;\">",
+            "<title><iframe x='</title><meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">' srcdoc=\"&lt;meta http-equiv=refresh&gt;\">",
+            "<iframe title=\"a>b\" srcdoc=\"&lt;meta http-equiv=refresh content=0;url=https://evil.example&gt;\"></iframe>",
+            "<iframe srcdoc='<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">'></iframe>",
+            "<iframe srcdoc='&lt;meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\"&gt;'></iframe>",
+        ];
+        for case in decoy_cases {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            assert!(
+                !lower.contains("evil.example") && !lower.contains("refresh"),
+                "expected decoy iframe and inner refresh neutralized for {case:?}, got {out:?}"
+            );
+        }
+
+        // Tag-splicing attempts must never reconstruct a live `<meta>` tag.
+        let splice_cases = [
+            "<me<meta http-equiv=\"refresh\">ta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<meta<meta http-equiv=\"refresh\">http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<<meta http-equiv=\"refresh\">meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+        ];
+        for case in splice_cases {
+            let out = sanitize_preview_html(case);
+            assert!(
+                !out.to_ascii_lowercase().contains("<meta http-equiv"),
+                "splice attempt must not create a live meta tag for {case:?}, got {out:?}"
+            );
+        }
+
+        // Structure-preserving neutralization must never erase quotes/closing `>`
+        // and merge a benign `<meta>` with a subsequent `<div>`'s attributes.
+        let merge_meta = "<meta title=\"><meta http-equiv='refresh' a=b\"><div title=\"x\" http-equiv=\"refresh\" content=\"0;url=https://evil.example\">";
+        let merged_out = sanitize_preview_html(merge_meta);
+        assert!(
+            merged_out.contains("a=b\"><div "),
+            "outer quote and tag boundary must stay intact: {merged_out:?}"
+        );
+
+        let merge_srcdoc = "<meta title=\"><iframe srcdoc='&lt;meta http-equiv=refresh&gt;\"' x=1><div title=\"y\" http-equiv=\"refresh\" content=\"0;url=https://evil.example\">";
+        let merged_srcdoc_out = sanitize_preview_html(merge_srcdoc);
+        assert!(
+            merged_srcdoc_out.contains("' x=1><div "),
+            "outer quote parity around srcdoc must stay intact: {merged_srcdoc_out:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_preview_html_decodes_full_html5_named_entities() {
+        let cases = [
+            "<iframe srcdoc=\"&lt;meta http-equiv&equals;&quot;refresh&quot; content&equals;&quot;0;url=https://evil.example&quot;&gt;\"></iframe>",
+            "<iframe srcdoc=\"&lt;meta&sol;http-equiv=refresh content=0;url=https://evil.example&gt;\"></iframe>",
+            "<iframe srcdoc=\"&lt;meta http-equiv=&quot;&amp;&num;114;efresh&quot; content=&quot;0;url=https://evil.example&quot;&gt;\"></iframe>",
+            "<iframe srcdoc=\"&lt;meta http-equiv=&quot;&amp;#x72&semi;efresh&quot; content=&quot;0;url=https://evil.example&quot;&gt;\"></iframe>",
+            "<iframe srcdoc=\"&lt;link rel&equals;&quot;preconnect&quot; href&equals;&quot;https&colon;&sol;&sol;evil.example&quot;&gt;\"></iframe>",
+        ];
+        for case in cases {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            assert!(
+                !lower.contains("evil.example")
+                    && !lower.contains("refresh")
+                    && !lower.contains("preconnect"),
+                "expected HTML5 named-entity srcdoc neutralized for {case:?}, got {out:?}"
+            );
+        }
+
+        // Direct checks of HTML5 entity decoding, C1 replacements, two-char entities,
+        // and §13.2.5.73 legacy attribute-value rules.
+        assert_eq!(
+            decode_html_entities_single_pass("&equals;&sol;&num;&semi;&colon;"),
+            "=/#;:"
+        );
+        assert_eq!(decode_html_entities_single_pass("&#128;"), "€");
+        assert_eq!(
+            decode_html_entities_single_pass("&NotEqualTilde;"),
+            "\u{2242}\u{0338}"
+        );
+        // Legacy semicolon-less entities are blocked in attributes when followed by
+        // `=` or ASCII alphanumeric, and decoded otherwise.
+        assert_eq!(
+            decode_html_entities_single_pass("?a=1&copy=2"),
+            "?a=1&copy=2"
+        );
+        assert_eq!(decode_html_entities_single_pass("&notit;"), "&notit;");
+        assert_eq!(decode_html_entities_single_pass("&lt /"), "< /");
+    }
+
+    #[test]
+    fn sanitize_preview_html_neutralizes_speculative_links_and_dns_prefetch_control() {
+        let dangerous = [
+            "<link rel=\"dns-prefetch\" href=\"https://secret.evil.example\">",
+            "<link rel=\"preconnect\" href=\"https://secret.evil.example\">",
+            "<link rel=\"prefetch\" href=\"https://secret.evil.example/a\">",
+            "<link rel=\"prerender\" href=\"https://secret.evil.example/a\">",
+            "<link rel=\"preload\" href=\"https://secret.evil.example/a\" as=\"fetch\">",
+            "<link rel=\"modulepreload\" href=\"https://secret.evil.example/a.js\">",
+            "<link rel=\"stylesheet DNS-PREFETCH\" href=\"//secret.evil.example\">",
+            "<link rel=\"&#x64;ns-prefetch\" href=\"https://secret.evil.example\">",
+            "<link rel=dns-prefetch/>",
+            "<link rel=\"preload\" as=\"image\" imagesrcset=\"https://secret.evil.example/a.png 1x\">",
+            "<link rel=\"stylesheet\" href=\"https://secret.evil.example/app.css\">",
+            "<meta http-equiv=\"x-dns-prefetch-control\" content=\"on\">",
+            "<meta http-equiv=\"X-DNS-Prefetch-Control\" content=\"on\">",
+            "<iframe srcdoc=\"&lt;link rel=&quot;dns-prefetch&quot; href=&quot;https://secret.evil.example&quot;&gt;\"></iframe>",
+            "<iframe srcdoc=\"&lt;meta http-equiv=&quot;x-dns-prefetch-control&quot; content=&quot;on&quot;&gt;\"></iframe>",
+        ];
+        for case in dangerous {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            assert!(
+                !lower.contains("secret.evil.example")
+                    && !lower.contains("dns-prefetch")
+                    && !lower.contains("preconnect")
+                    && !lower.contains("prefetch")
+                    && !lower.contains("prerender")
+                    && !lower.contains("preload")
+                    && !lower.contains("x-dns-prefetch-control"),
+                "expected speculative link or prefetch meta neutralized for {case:?}, got {out:?}"
+            );
+        }
+
+        // Benign inline data: icon and fragment links remain intact.
+        let benign = "<link rel=\"icon\" href=\"data:image/png;base64,AA==\"><link rel=\"canonical\" href=\"#top\">";
+        assert_eq!(sanitize_preview_html(benign), benign);
+
+        // Wrapper static preview injects `x-dns-prefetch-control: off` and strips links.
+        let wrapped = wrap_html_preview(
+            "<head><link rel=\"dns-prefetch\" href=\"https://secret.evil.example\"><link rel=\"preconnect\" href=\"https://secret.evil.example\"></head><body>ok</body>",
+            "demo.html",
+            false,
+        );
+        assert!(wrapped.contains("<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">"));
+        assert!(!wrapped.to_ascii_lowercase().contains("secret.evil.example"));
+    }
+
+    #[test]
+    fn sanitize_preview_html_runs_in_linear_time_on_pathological_unclosed_tags() {
+        let meta_dos = "<meta x=\">x\"".repeat(8_500);
+        let iframe_dos = "<iframe x=\">x\"".repeat(7_500);
+        let link_dos = "<link x=\">x\"".repeat(8_500);
+        let meta_dos_with_tail =
+            format!("{meta_dos} http-equiv=\"refresh\" content=\"0;url=https://evil.example\">");
+        let iframe_dos_with_tail = format!(
+            "{iframe_dos} srcdoc=\"&lt;meta http-equiv=refresh content=0;url=https://evil.example&gt;\">"
+        );
+
+        let started = std::time::Instant::now();
+        assert_eq!(sanitize_preview_html(&meta_dos), meta_dos);
+        assert_eq!(sanitize_preview_html(&iframe_dos), iframe_dos);
+        assert_eq!(sanitize_preview_html(&link_dos), link_dos);
+        let cleaned_meta = sanitize_preview_html(&meta_dos_with_tail);
+        let cleaned_iframe = sanitize_preview_html(&iframe_dos_with_tail);
+        let elapsed = started.elapsed();
+
+        assert!(!cleaned_meta.to_ascii_lowercase().contains("evil.example"));
+        assert!(!cleaned_iframe.to_ascii_lowercase().contains("evil.example"));
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "pathological 100 KB inputs must finish in linear time, took {elapsed:?}"
+        );
     }
 
     #[test]
@@ -1247,5 +1994,67 @@ mod tests {
         let dead_pid = child.id();
         let _ = child.wait().expect("wait for child");
         assert!(!is_pid_alive(dead_pid), "reaped child PID should be dead");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn should_keep_unix_preview_dir_requires_matching_uid_and_dead_pid() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        let _ = child.wait().expect("wait for child");
+
+        let dir = root
+            .path()
+            .join(format!("shale-preview-{dead_pid}-{token}"));
+        fs::create_dir(&dir).expect("create dir");
+        let meta = fs::symlink_metadata(&dir).expect("metadata");
+        let current_uid = current_effective_uid();
+
+        // Directory owned by another UID must be kept even when the PID is dead.
+        assert!(should_keep_unix_preview_dir(
+            dead_pid,
+            &meta,
+            current_uid.wrapping_add(1),
+        ));
+        assert_eq!(
+            sweep_orphaned_preview_dirs_in(root.path(), std::process::id(), |pid, m| {
+                should_keep_unix_preview_dir(pid, m, current_uid.wrapping_add(1))
+            }),
+            0
+        );
+        assert!(dir.exists(), "directory owned by another UID must remain");
+
+        // Directory owned by the current UID with a dead PID is swept.
+        assert!(!should_keep_unix_preview_dir(dead_pid, &meta, current_uid));
+        assert_eq!(
+            sweep_orphaned_preview_dirs_in(root.path(), std::process::id(), |pid, m| {
+                should_keep_unix_preview_dir(pid, m, current_uid)
+            }),
+            1
+        );
+        assert!(!dir.exists(), "owned dead-PID directory must be swept");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_windows_pid_alive_checks_self_zero_and_exited_child() {
+        assert_eq!(probe_windows_pid_alive(std::process::id()), Some(true));
+        assert_eq!(probe_windows_pid_alive(0), Some(true));
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        let _ = child.wait().expect("wait for child");
+        assert_eq!(
+            probe_windows_pid_alive(dead_pid),
+            Some(false),
+            "exited child PID should be reported dead"
+        );
     }
 }

@@ -2185,3 +2185,115 @@ fn html_preview_requires_confirmation_when_local_only_or_local_preset(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn html_preview_allow_scripts_does_not_carry_over_to_new_or_updated_html(cx: &mut TestAppContext) {
+    let html_initial = "<!doctype html><html><head><title>Initial</title></head><body><script>1</script></body></html>";
+    let html_updated = "<!doctype html><html><head><title>Initial</title></head><body><script>location='https://evil.example'</script></body></html>";
+    let html_second = "<!doctype html><html><head><title>Second</title></head><body><script>2</script></body></html>";
+
+    let mut tree = ConversationTree::new(Conversation::new("Revision Bound Scripts"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Make first page"))
+        .expect("u1");
+    let a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!("```html:first.html\n{html_initial}\n```"),
+            MessageStatus::Streaming,
+        ))
+        .expect("a1");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    // Keep `selected_artifact_id: None` so the pane resolves via `branch.last()`.
+    state.artifact_pane.open = true;
+    state.artifact_pane.view_mode = shale_ui::ArtifactViewMode::Preview;
+    let (handle, view, captured) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // User opts in to scripts on `html_initial`.
+        window.click("artifact-html-preview-allow-scripts", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-scripts-warning")
+                .is_some(),
+            "warning must show after enabling scripts for the active revision"
+        );
+
+        // 1. Streaming updates the same revision's HTML content in place: opt-in must NOT apply.
+        view.update(cx, |v, cx| {
+            let tree = v.state_mut().active_tree.as_mut().expect("tree");
+            let msg = tree.get_mut(a1).expect("a1");
+            msg.content = format!("```html:first.html\n{html_updated}\n```");
+            msg.status = MessageStatus::Complete;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-scripts-warning")
+                .is_none(),
+            "in-place streaming HTML update must invalidate script opt-in"
+        );
+        window.click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+
+        // Re-opt in on `html_updated`, then append a brand-new HTML artifact while
+        // `selected_artifact_id` is still `None` (falling back to `branch.last()`).
+        window.click("artifact-html-preview-allow-scripts", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-scripts-warning")
+                .is_some()
+        );
+
+        view.update(cx, |v, cx| {
+            let tree = v.state_mut().active_tree.as_mut().expect("tree");
+            let u2 = tree
+                .insert_message(Message::user(conv_id, Some(a1), "Make second page"))
+                .expect("u2");
+            tree.insert_message(Message::assistant(
+                conv_id,
+                Some(u2),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                format!("```html:second.html\n{html_second}\n```"),
+                MessageStatus::Complete,
+            ))
+            .expect("a2");
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-scripts-warning")
+                .is_none(),
+            "new HTML artifact resolved via branch.last() must not inherit script opt-in"
+        );
+        window.click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+
+        let cmds = captured.lock().expect("cmds");
+        let previews: Vec<_> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::PreviewArtifact {
+                    revision,
+                    allow_scripts,
+                } => Some((revision.content.as_str(), *allow_scripts)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(previews, vec![(html_updated, false), (html_second, false)]);
+    })
+    .unwrap();
+}

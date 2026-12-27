@@ -177,13 +177,18 @@ impl ShaleRootView {
 
         if rev.kind == ArtifactKind::Html {
             let (badge, summary_title, details) = summarize_html_preview(&rev.content);
-            let allow_scripts = self.state.artifact_pane.html_preview_allow_scripts;
+            let allow_scripts = self
+                .state
+                .artifact_pane
+                .allows_html_preview_scripts_for(rev);
             let awaiting_local_confirm = self
                 .state
                 .artifact_pane
                 .pending_html_preview_confirm
                 .as_ref()
-                .is_some_and(|pending| super::html_preview_revisions_match(pending, rev));
+                .is_some_and(|pending| {
+                    crate::state::ArtifactPaneState::html_preview_revisions_match(pending, rev)
+                });
 
             let mut action_stack = v_flex().w_full().min_w_0().gap(px(10.)).child(
                 h_flex().w_full().min_w_0().items_center().child(
@@ -191,7 +196,14 @@ impl ShaleRootView {
                         .label("Allow scripts in preview")
                         .checked(allow_scripts)
                         .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.state.artifact_pane.html_preview_allow_scripts = *checked;
+                            this.state.artifact_pane.html_preview_allow_scripts = if *checked {
+                                this.state
+                                    .active_artifact_revision()
+                                    .map(|(_, active)| active)
+                                    .filter(|active| active.kind == ArtifactKind::Html)
+                            } else {
+                                None
+                            };
                             this.state.artifact_pane.pending_html_preview_confirm = None;
                             cx.notify();
                         })),

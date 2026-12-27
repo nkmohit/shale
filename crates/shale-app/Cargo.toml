@@ -35,6 +35,7 @@ flate2.workspace = true
 futures.workspace = true
 gpui-kit.workspace = true
 image = { workspace = true, features = ["bmp", "gif", "jpeg", "tiff", "webp"] }
+markup5ever.workspace = true
 open.workspace = true
 serde.workspace = true
 serde_json.workspace = true

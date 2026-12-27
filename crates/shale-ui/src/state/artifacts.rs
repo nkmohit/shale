@@ -48,9 +48,10 @@ pub struct ArtifactPaneState {
     /// while the active chat or preset is set to local only.
     pub pending_html_preview_confirm: Option<ArtifactRevision>,
     /// Explicit per-preview opt-in to enable `sandbox="allow-scripts"` when opening
-    /// an HTML artifact in the browser. Always defaults to `false` (static preview)
-    /// and resets whenever the active artifact, revision, view mode, or chat changes.
-    pub html_preview_allow_scripts: bool,
+    /// an HTML artifact in the browser, bound to the exact revision and content
+    /// approved by the user. Always defaults to `None` (static preview) and resets
+    /// whenever the active artifact, revision, content, view mode, or chat changes.
+    pub html_preview_allow_scripts: Option<ArtifactRevision>,
 }
 
 impl Default for ArtifactPaneState {
@@ -69,7 +70,7 @@ impl Default for ArtifactPaneState {
             restore_inspector_on_close: false,
             resizing_anchor: None,
             pending_html_preview_confirm: None,
-            html_preview_allow_scripts: false,
+            html_preview_allow_scripts: None,
         }
     }
 }
@@ -109,11 +110,30 @@ impl ArtifactPaneState {
         self.selection_end_line = None;
     }
 
+    /// Returns `true` when two HTML artifact revisions identify the exact same
+    /// message, code block, version, and HTML content.
+    #[must_use]
+    pub fn html_preview_revisions_match(a: &ArtifactRevision, b: &ArtifactRevision) -> bool {
+        a.message_id == b.message_id
+            && a.block_index == b.block_index
+            && a.version == b.version
+            && a.content == b.content
+    }
+
+    /// Returns `true` only when scripts have been explicitly enabled for the exact
+    /// `revision` (matching message, block, version, and HTML content).
+    #[must_use]
+    pub fn allows_html_preview_scripts_for(&self, revision: &ArtifactRevision) -> bool {
+        self.html_preview_allow_scripts
+            .as_ref()
+            .is_some_and(|approved| Self::html_preview_revisions_match(approved, revision))
+    }
+
     /// Clears any staged HTML preview confirmation and resets script opt-in back
     /// to the safe static default.
     pub fn clear_html_preview_state(&mut self) {
         self.pending_html_preview_confirm = None;
-        self.html_preview_allow_scripts = false;
+        self.html_preview_allow_scripts = None;
     }
 
     /// Clamps and updates the pane width in logical pixels (`360px..=680px`).
