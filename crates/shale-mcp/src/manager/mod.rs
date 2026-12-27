@@ -12,6 +12,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -45,7 +46,9 @@ struct ServerEntry {
     /// Present for HTTP servers without a configured `Authorization` header.
     auth: Option<Arc<OAuthSession>>,
     client: Option<Arc<McpClient>>,
-    connecting: bool,
+    /// Identifier of the in-flight [`McpManager::connect`] attempt, if any.
+    /// Guards and completions only clear or mutate the entry when their id matches.
+    connecting: Option<u64>,
     last_error: Option<String>,
     consecutive_failures: u32,
     /// The last connection used the legacy protocol, so the next one can skip
@@ -59,7 +62,7 @@ impl ServerEntry {
     }
 
     fn status(&self) -> McpServerStatus {
-        if self.connecting {
+        if self.connecting.is_some() {
             return McpServerStatus::Connecting;
         }
         if let Some(client) = &self.client {
@@ -79,6 +82,7 @@ impl ServerEntry {
 
 struct Inner {
     servers: Mutex<Vec<ServerEntry>>,
+    next_connect_attempt: AtomicU64,
     gate: ApprovalGate,
     elicitations: ElicitationBroker,
     changes: watch::Sender<u64>,
@@ -101,6 +105,10 @@ impl Inner {
         self.servers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn next_connect_attempt(&self) -> u64 {
+        self.next_connect_attempt.fetch_add(1, Ordering::Relaxed)
     }
 
     fn bump(&self) {
@@ -190,6 +198,7 @@ impl McpManager {
         Self {
             inner: Arc::new(Inner {
                 servers: Mutex::new(Vec::new()),
+                next_connect_attempt: AtomicU64::new(1),
                 gate: ApprovalGate::new(),
                 elicitations: ElicitationBroker::default(),
                 changes,

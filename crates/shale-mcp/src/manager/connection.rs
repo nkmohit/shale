@@ -10,7 +10,47 @@ use crate::client::{CallHealth, McpClient};
 use crate::error::{McpError, McpResult};
 use crate::redact::SecretScrubber;
 
-use super::{MAX_CONSECUTIVE_FAILURES, McpManager, ServerEntry};
+use super::{Inner, MAX_CONSECUTIVE_FAILURES, McpManager, ServerEntry};
+
+/// Clears [`ServerEntry::connecting`] when a [`McpManager::connect`] future is
+/// cancelled or panics before its finalization block runs.
+///
+/// The guard only clears the slot when it still holds this attempt's id, so a
+/// dropped stale attempt can never clear a newer attempt started after
+/// `upsert_server` or `remove_server`.
+struct ConnectGuard<'a> {
+    inner: &'a Inner,
+    server_id: &'a str,
+    attempt: u64,
+    armed: bool,
+}
+
+impl ConnectGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConnectGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let cleared = {
+            let mut servers = self.inner.servers();
+            match servers.iter_mut().find(|s| s.config.id == self.server_id) {
+                Some(entry) if entry.connecting == Some(self.attempt) => {
+                    entry.connecting = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if cleared {
+            self.inner.bump();
+        }
+    }
+}
 
 /// Scrubs configured secret env values, argument credentials, HTTP header
 /// values, and URL path / query / fragment / userinfo credentials from server
@@ -126,6 +166,7 @@ impl McpManager {
             if let Some(entry) = servers.iter_mut().find(|s| s.config.id == server_id) {
                 entry.config = config;
                 entry.auth = auth;
+                entry.connecting = None;
                 entry.last_error = None;
                 entry.consecutive_failures = 0;
                 entry.known_legacy = false;
@@ -134,7 +175,7 @@ impl McpManager {
                     config,
                     auth,
                     client: None,
-                    connecting: false,
+                    connecting: None,
                     last_error: None,
                     consecutive_failures: 0,
                     known_legacy: false,
@@ -184,7 +225,7 @@ impl McpManager {
                 "server id `{server_id}` is reserved for built-in tools"
             )));
         }
-        let (config, auth, previous, known_legacy) = {
+        let (config, auth, previous, known_legacy, attempt, mut connect_guard) = {
             let mut servers = self.inner.servers();
             let entry = servers
                 .iter_mut()
@@ -195,19 +236,27 @@ impl McpManager {
                     "server `{server_id}` is disabled"
                 )));
             }
-            if entry.connecting {
+            if entry.connecting.is_some() {
                 return Err(McpError::Protocol(
                     "a connection attempt is in progress".into(),
                 ));
             }
-            entry.connecting = true;
+            // Clone before arming the guard so no allocation runs while both
+            // `servers` and an armed `ConnectGuard` are live on the stack.
+            let config = entry.config.clone();
+            let auth = entry.auth.clone();
+            let previous = entry.client.take();
+            let known_legacy = entry.known_legacy;
+            let attempt = self.inner.next_connect_attempt();
+            entry.connecting = Some(attempt);
             entry.last_error = None;
-            (
-                entry.config.clone(),
-                entry.auth.clone(),
-                entry.client.take(),
-                entry.known_legacy,
-            )
+            let guard = ConnectGuard {
+                inner: &self.inner,
+                server_id,
+                attempt,
+                armed: true,
+            };
+            (config, auth, previous, known_legacy, attempt, guard)
         };
         self.inner.bump();
         if let Some(previous) = previous {
@@ -221,12 +270,13 @@ impl McpManager {
             known_legacy,
         )
         .await;
+        let mut updated = false;
         let outcome = {
             let mut servers = self.inner.servers();
-            match servers.iter_mut().find(|s| s.config.id == server_id) {
-                None => result.map(|client| Some((client, false))),
-                Some(entry) => {
-                    entry.connecting = false;
+            let outcome = match servers.iter_mut().find(|s| s.config.id == server_id) {
+                Some(entry) if entry.connecting == Some(attempt) => {
+                    entry.connecting = None;
+                    updated = true;
                     match result {
                         Ok(client) if entry.config.enabled && entry.config == config => {
                             entry.client = Some(Arc::clone(&client));
@@ -243,14 +293,19 @@ impl McpManager {
                         }
                     }
                 }
-            }
+                _ => result.map(|client| Some((client, false))),
+            };
+            connect_guard.disarm();
+            outcome
         };
         if let Ok(Some((ref client, true))) = outcome {
             self.inner
                 .gate
                 .reconcile_server_tools(server_id, &client.tools());
         }
-        self.inner.bump();
+        if updated {
+            self.inner.bump();
+        }
         match outcome {
             Ok(Some((client, true))) => {
                 self.forward_changes(server_id.to_owned(), &client);
