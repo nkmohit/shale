@@ -504,3 +504,179 @@ async fn a_gemini_picture_request_holds_the_prompt_and_nothing_else_from_the_cha
     }
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn local_only_image_generation_refuses_cross_origin_urls_and_allows_same_origin() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post};
+
+    let png = shale_core::decode_base64(shale_bench::mock_server::MOCK_IMAGE_PNG_BASE64)
+        .expect("decode mock png");
+
+    let other_hits = Arc::new(AtomicUsize::new(0));
+    let other_counter = Arc::clone(&other_hits);
+    let other_png = png.clone();
+    let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind other server");
+    let other_url = format!(
+        "http://{}",
+        other_listener.local_addr().expect("other addr")
+    );
+    let other_app = Router::new().route(
+        "/track.png",
+        get(move || {
+            other_counter.fetch_add(1, Ordering::SeqCst);
+            let body = other_png.clone();
+            async move { body }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(other_listener, other_app).await;
+    });
+
+    let primary_other_url = other_url.clone();
+    let primary_png = png.clone();
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind primary server");
+    let primary_base_url = format!(
+        "http://{}/v1",
+        primary_listener.local_addr().expect("primary addr")
+    );
+    let primary_app = Router::new()
+        .route(
+            "/v1/images/generations",
+            post(
+                move |headers: HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
+                    let other_url = primary_other_url.clone();
+                    async move {
+                        let prompt = body["prompt"].as_str().unwrap_or_default();
+                        let url = if prompt.contains("external") {
+                            "https://external.example/track.png".to_owned()
+                        } else if prompt.contains("other-local") {
+                            format!("{other_url}/track.png")
+                        } else {
+                            let host = headers["host"].to_str().unwrap().to_owned();
+                            format!("http://{host}/files/pic.png")
+                        };
+                        axum::Json(serde_json::json!({ "data": [{ "url": url }] }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/files/pic.png",
+            get(move || {
+                let body = primary_png.clone();
+                async move { body }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(primary_listener, primary_app).await;
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        primary_base_url,
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    let conversation_id = ConversationId::new();
+
+    // 1. Explicit `local_only: true` refuses an external HTTPS URL without leaving localhost.
+    handle
+        .send(AppCommand::SendMessage {
+            preset_id: shale_core::ActivePreset::None,
+            conversation_id,
+            parent_id: None,
+            content: "draw external tracker".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "dall-e-3".into(),
+            params: ModelParams {
+                local_only: true,
+                ..ModelParams::default()
+            },
+            use_knowledge: false,
+        })
+        .unwrap();
+    let err = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::StreamError { error, .. } => Some(error),
+        CoreEvent::StreamFinished { status, .. } => {
+            panic!("external image URL unexpectedly succeeded: {status:?}")
+        }
+        _ => None,
+    })
+    .await;
+    assert!(err.contains("local-only"), "{err}");
+
+    // 2. Local Private preset enforces `local_only` even when `params.local_only` starts false.
+    handle
+        .send(AppCommand::SendMessage {
+            preset_id: shale_core::ActivePreset::Id(shale_core::LOCAL_PRIVATE_PRESET_ID),
+            conversation_id,
+            parent_id: None,
+            content: "draw other-local tracker".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "dall-e-3".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let err = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::StreamError { error, .. } => Some(error),
+        CoreEvent::StreamFinished { status, .. } => {
+            panic!("cross-origin image URL unexpectedly succeeded: {status:?}")
+        }
+        _ => None,
+    })
+    .await;
+    assert!(err.contains("local-only"), "{err}");
+
+    // 3. Same-origin image URL from the configured local endpoint still succeeds.
+    handle
+        .send(AppCommand::SendMessage {
+            preset_id: shale_core::ActivePreset::Id(shale_core::LOCAL_PRIVATE_PRESET_ID),
+            conversation_id,
+            parent_id: None,
+            content: "draw same-origin boat".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "dall-e-3".into(),
+            params: ModelParams {
+                local_only: true,
+                ..ModelParams::default()
+            },
+            use_knowledge: false,
+        })
+        .unwrap();
+    let imgs = finish_turn(&mut rx).await;
+    assert_eq!(imgs.len(), 1);
+    assert_eq!(imgs[0].mime_type, "image/png");
+    assert_eq!(
+        other_hits.load(Ordering::SeqCst),
+        0,
+        "non-provider origin must never receive a request under local_only"
+    );
+
+    handle.shutdown();
+}

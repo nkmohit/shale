@@ -544,6 +544,7 @@ impl LlmProvider for OpenAiProvider {
                         secret: self.api_key.as_ref(),
                         retry: RetryRule::OnlyIfNotStarted,
                     },
+                    local_only: req.params.local_only,
                 },
                 &req,
                 &cancel,
