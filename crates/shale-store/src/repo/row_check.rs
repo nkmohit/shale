@@ -12,7 +12,7 @@ use shale_core::{
 use crate::error::{StoreError, StoreResult};
 
 use super::arena::{arena_from_row, arena_row};
-use super::conversations::{CONVERSATION_COLUMNS, ConversationRow};
+use super::conversations::{CONVERSATION_COLUMNS_WITHOUT_TAGS, ConversationRow};
 use super::messages::{MESSAGE_COLUMNS, MessageRow};
 use super::prompts::decode_prompt_template_row;
 use super::{enum_from_string, parse_id, parse_json, parse_opt_id};
@@ -41,8 +41,15 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
     },
     RowCheck {
         table: "conversations",
-        columns: CONVERSATION_COLUMNS,
-        decode: |r| ConversationRow::read(r)?.into_conversation().map(drop),
+        // `tags_json` is repaired and rewritten from the union of `conversation_tags`
+        // and valid `conversations.tags_json` entries during salvage, so malformed
+        // `tags_json` must not discard the surviving conversation row.
+        columns: CONVERSATION_COLUMNS_WITHOUT_TAGS,
+        decode: |r| {
+            ConversationRow::read_without_tags(r)?
+                .into_conversation()
+                .map(drop)
+        },
     },
     RowCheck {
         table: "messages",
