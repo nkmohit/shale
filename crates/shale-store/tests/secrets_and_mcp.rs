@@ -820,3 +820,105 @@ fn a_paused_mcp_server_that_the_user_changes_is_not_resumed() {
     assert_eq!(store.resume_mcp_servers().unwrap(), ["kept"]);
     assert_eq!(enabled_mcp_servers(&store), ["kept"]);
 }
+
+#[test]
+fn list_mcp_servers_lenient_continues_past_single_failing_secret_lookup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailOneAccountSecretStore {
+        inner: MemorySecretStore,
+        failing_account: String,
+        fail_enabled: AtomicBool,
+    }
+
+    impl SecretStore for FailOneAccountSecretStore {
+        fn get(&self, account: &str) -> shale_core::CoreResult<Option<SecretKey>> {
+            if self.fail_enabled.load(Ordering::SeqCst) && account == self.failing_account {
+                return Err(shale_core::CoreError::SecretStoreUnavailable(
+                    "simulated keychain read failure".into(),
+                ));
+            }
+            self.inner.get(account)
+        }
+
+        fn set(&self, account: &str, secret: &SecretKey) -> shale_core::CoreResult<()> {
+            self.inner.set(account, secret)
+        }
+
+        fn delete(&self, account: &str) -> shale_core::CoreResult<()> {
+            self.inner.delete(account)
+        }
+    }
+
+    let failing_acct = shale_store::repo::mcp_env_account("srv-a", "BROKEN_KEY");
+    let secrets = Arc::new(FailOneAccountSecretStore {
+        inner: MemorySecretStore::new(),
+        failing_account: failing_acct,
+        fail_enabled: AtomicBool::new(false),
+    });
+    let store = Store::open_in_memory(Arc::clone(&secrets) as Arc<dyn SecretStore>).unwrap();
+
+    let mut env_a = BTreeMap::new();
+    env_a.insert("BROKEN_KEY".into(), "broken_secret_value".into());
+    env_a.insert("GOOD_KEY_A".into(), "good_secret_a_value".into());
+    store
+        .upsert_mcp_server(&McpServerConfig {
+            id: "srv-a".into(),
+            name: "Server A".into(),
+            transport: McpTransport::Stdio {
+                command: "echo".into(),
+                args: vec![],
+                env: env_a,
+            },
+            enabled: false,
+            tool_timeout_secs: None,
+        })
+        .unwrap();
+
+    let mut env_b = BTreeMap::new();
+    env_b.insert("GOOD_KEY_B".into(), "good_secret_b_value".into());
+    store
+        .upsert_mcp_server(&McpServerConfig {
+            id: "srv-b".into(),
+            name: "Server B".into(),
+            transport: McpTransport::Stdio {
+                command: "echo".into(),
+                args: vec![],
+                env: env_b,
+            },
+            enabled: false,
+            tool_timeout_secs: None,
+        })
+        .unwrap();
+
+    // Enable the simulated failure on one secret of srv-a.
+    secrets.fail_enabled.store(true, Ordering::SeqCst);
+
+    assert!(
+        store.list_mcp_servers().is_err(),
+        "strict list_mcp_servers must still propagate secret read failures"
+    );
+
+    let lenient = store.list_mcp_servers_lenient().unwrap();
+    assert!(lenient.had_errors);
+    assert_eq!(lenient.servers.len(), 2);
+
+    let srv_a = lenient.servers.iter().find(|s| s.id == "srv-a").unwrap();
+    let McpTransport::Stdio { env: env_a, .. } = &srv_a.transport else {
+        panic!("expected stdio");
+    };
+    assert_eq!(env_a.get("BROKEN_KEY").map(String::as_str), Some(""));
+    assert_eq!(
+        env_a.get("GOOD_KEY_A").map(String::as_str),
+        Some("good_secret_a_value")
+    );
+
+    let srv_b = lenient.servers.iter().find(|s| s.id == "srv-b").unwrap();
+    let McpTransport::Stdio { env: env_b, .. } = &srv_b.transport else {
+        panic!("expected stdio");
+    };
+    assert_eq!(
+        env_b.get("GOOD_KEY_B").map(String::as_str),
+        Some("good_secret_b_value")
+    );
+}

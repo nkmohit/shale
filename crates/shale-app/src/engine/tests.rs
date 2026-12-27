@@ -786,7 +786,7 @@ pub(super) fn test_engine_state_with_notices() -> (
     test_engine_state_with_store_and_notices(store, secrets)
 }
 
-fn test_engine_state_with_store(
+pub(super) fn test_engine_state_with_store(
     store: Store,
     secrets: Arc<dyn SecretStore>,
 ) -> (Arc<EngineState>, CoreEventReceiver) {

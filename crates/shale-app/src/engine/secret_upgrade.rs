@@ -100,6 +100,8 @@ fn apply_late_probe(state: &Arc<EngineState>, report: &LateProbeReport) {
     }
 
     // Clients built during the wait may lack a key or hold a stale one.
+    state.clear_remembered_provider_secrets();
+    state.invalidate_mcp_snapshot_secrets();
     state.invalidate_provider_cache();
     let provider_state = Arc::clone(state);
     state.enqueue_lane(LaneKey::Providers, async move {
@@ -160,6 +162,7 @@ const KEYCHAIN_DELETE_HINT: &str = if cfg!(target_os = "macos") {
 /// Re-registers and reconnects MCP servers whose credentials or OAuth sign-in
 /// changed with the backend, leaving every other server's connection and approvals untouched.
 async fn reload_mcp_credentials(state: &Arc<EngineState>) {
+    state.invalidate_mcp_snapshot_secrets();
     let store = Arc::clone(&state.store);
     let servers = match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
         Ok(Ok(servers)) => servers,

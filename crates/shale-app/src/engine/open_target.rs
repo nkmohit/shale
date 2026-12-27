@@ -540,6 +540,7 @@ pub(super) async fn handle_confirm_mcp_install(
             let added_name = added.name.clone();
             let added_id = added.id.clone();
             state.mcp.upsert_server(added).await;
+            state.invalidate_mcp_snapshot_secrets();
             state.emit_mcp_snapshot();
             let mut msg = format!(
                 "Added MCP server \"{added_name}\" (`{added_id}`) turned off. Review it in Settings → MCP servers before enabling it."

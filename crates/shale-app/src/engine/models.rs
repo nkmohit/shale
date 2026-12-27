@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -8,10 +8,12 @@ use shale_core::{
     ProviderConfig, ProviderId, ProviderKind, ReplyPricing, StoredData, ToolRefusal,
     builtin_model_catalog, scheduled_model_pricing_at,
 };
-use shale_providers::{ProviderError, discover_local_runtimes, discover_local_runtimes_at};
+use shale_providers::{
+    ProviderError, discover_local_runtimes, discover_local_runtimes_at, read_api_key_with,
+};
 
 use super::local_runtime::has_served_context;
-use super::providers::resolve_env_api_key;
+use super::providers::resolve_env_api_key_with;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
 
@@ -755,11 +757,21 @@ impl EngineState {
     }
 
     pub(super) async fn emit_providers_updated(self: &Arc<Self>) {
+        self.emit_providers_updated_with_env_lookup(|name| std::env::var(name).ok())
+            .await;
+    }
+
+    pub(super) async fn emit_providers_updated_with_env_lookup<F>(self: &Arc<Self>, env_lookup: F)
+    where
+        F: Fn(&str) -> Option<String> + Send + Sync + 'static,
+    {
         let gen_before = self
             .provider_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .generation;
+        let secret_snapshot = self.provider_secret_hydration_snapshot();
+        let remembered_accounts = secret_snapshot.remembered_accounts.clone();
         let store = Arc::clone(&self.store);
         let secrets = Arc::clone(&self.secrets);
         match tokio::task::spawn_blocking(move || {
@@ -769,6 +781,10 @@ impl EngineState {
             let mut vision = HashMap::new();
             let mut session_only_provider_ids = Vec::new();
             let mut unreadable_provider_ids = Vec::new();
+            let mut hydrated_keychain_secrets = Vec::new();
+            let mut keep_keychain_accounts = HashSet::new();
+            let mut visited_keychain_accounts = HashSet::new();
+            let mut env_secrets = HashMap::new();
             for cfg in &providers {
                 let saved = load_saved_vision(&store, cfg);
                 if !saved.is_empty() {
@@ -783,10 +799,35 @@ impl EngineState {
                 }
                 let is_unreadable = may_miss_key || stored_key.is_err();
                 let has_keychain = stored_key.unwrap_or(false);
+                if has_keychain || is_unreadable {
+                    keep_keychain_accounts.insert(cfg.keychain_account.clone());
+                }
+                if has_keychain
+                    && !remembered_accounts.contains(&cfg.keychain_account)
+                    && visited_keychain_accounts.insert(cfg.keychain_account.clone())
+                {
+                    match secrets.get(&cfg.keychain_account) {
+                        Ok(Some(key)) if !key.is_empty() => {
+                            hydrated_keychain_secrets.push((cfg.keychain_account.clone(), key));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                provider_id = %cfg.id,
+                                error = %err,
+                                "could not hydrate saved API key for request snapshot scrubbing"
+                            );
+                        }
+                    }
+                }
                 if secrets.is_session_only(&cfg.keychain_account) {
                     session_only_provider_ids.push(cfg.id);
                 }
-                let has_env = resolve_env_api_key(cfg).is_some();
+                let env_key = resolve_env_api_key_with(cfg, &env_lookup);
+                let has_env = env_key.is_some();
+                if let Some(key) = env_key {
+                    env_secrets.insert(cfg.keychain_account.clone(), key);
+                }
                 if has_keychain || has_env {
                     configured_provider_ids.push(cfg.id);
                     if !configured_keys.contains(&cfg.kind) {
@@ -796,6 +837,17 @@ impl EngineState {
                     unreadable_provider_ids.push(cfg.id);
                 }
             }
+            // Also capture built-in provider env vars for kinds without a persisted card
+            // (fallback `DefaultKind` providers) purely in-process with zero keychain reads.
+            for &kind in ProviderKind::ALL {
+                let acct = kind.default_keychain_account();
+                if !env_secrets.contains_key(acct)
+                    && let Some(env_var) = kind.env_var_name()
+                    && let Some(key) = read_api_key_with(env_var, &env_lookup)
+                {
+                    env_secrets.insert(acct.to_owned(), key);
+                }
+            }
             Ok::<_, shale_store::StoreError>((
                 providers,
                 configured_keys,
@@ -803,6 +855,9 @@ impl EngineState {
                 session_only_provider_ids,
                 unreadable_provider_ids,
                 vision,
+                hydrated_keychain_secrets,
+                keep_keychain_accounts,
+                env_secrets,
             ))
         })
         .await
@@ -814,7 +869,16 @@ impl EngineState {
                 session_only_provider_ids,
                 unreadable_provider_ids,
                 vision,
+                hydrated_keychain_secrets,
+                keep_keychain_accounts,
+                env_secrets,
             ))) => {
+                self.reconcile_provider_snapshot_secrets(
+                    &secret_snapshot,
+                    hydrated_keychain_secrets,
+                    &keep_keychain_accounts,
+                    env_secrets,
+                );
                 self.session_only_keys_shown
                     .store(!session_only_provider_ids.is_empty(), Ordering::SeqCst);
                 {

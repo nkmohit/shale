@@ -29,8 +29,8 @@ use crate::error::{StoreError, StoreResult};
 
 pub use conversations::TitleOrigin;
 pub use mcp::{
-    McpCredentialMigration, McpServerImport, mcp_arg_account, mcp_env_account, mcp_header_account,
-    mcp_url_path_account, mcp_url_query_account,
+    LenientMcpServers, McpCredentialMigration, McpServerImport, mcp_arg_account, mcp_env_account,
+    mcp_header_account, mcp_url_path_account, mcp_url_query_account,
 };
 
 pub(crate) use arena::{insert_arena_session_tx, visit_arena_sessions};

@@ -2459,6 +2459,20 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 let mut round_records =
                     execute_round_tool_calls(&state, &mut assistant_msg, pending_calls, &tool_ctx)
                         .await;
+                if round_records
+                    .iter()
+                    .any(|rec| rec.server_id != BUILTIN_WEB_SERVER_ID)
+                {
+                    let auth_states = state.mcp.auth_states();
+                    if round_records.iter().any(|rec| {
+                        rec.server_id != BUILTIN_WEB_SERVER_ID
+                            && auth_states
+                                .iter()
+                                .any(|a| a.server_id == rec.server_id && a.status.is_some())
+                    }) {
+                        state.invalidate_mcp_snapshot_secrets();
+                    }
+                }
 
                 if cancel.is_cancelled() {
                     fallback.restore_primary_if_unannounced(&mut assistant_msg);
