@@ -138,6 +138,11 @@ impl HardenedClient {
         self.guard.preflight(url, self.dns_timeout).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn dns_policy(&self) -> DnsPolicy {
+        self.guard.target_resolver().policy()
+    }
+
     /// Validates `url` with an explicit `timeout` when a proxy would resolve it
     /// instead of this client.
     ///

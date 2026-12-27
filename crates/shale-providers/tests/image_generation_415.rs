@@ -233,6 +233,140 @@ async fn image_urls_on_other_local_hosts_are_refused() {
     );
 }
 
+fn local_only_request(model: &str) -> ChatRequest {
+    let mut req = request(model);
+    req.params.local_only = true;
+    req
+}
+
+#[tokio::test]
+async fn local_only_refuses_cross_origin_and_redirected_image_urls_without_outbound_requests() {
+    let other_hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&other_hits);
+    let other = serve(Router::new().route(
+        "/track.png",
+        get(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { PNG }
+        }),
+    ))
+    .await;
+
+    // Direct cross-origin URLs: external HTTPS host and another local port must be refused
+    // without network I/O.
+    for url in [
+        "https://external.example/track.png".to_owned(),
+        format!("{other}/track.png"),
+    ] {
+        let base = serve_reply(json!({ "data": [{ "url": url }] })).await;
+        let provider = provider(ProviderKind::OpenAiCompatible, format!("{base}/v1"));
+        let err = run(&provider, local_only_request("flux-schnell"))
+            .await
+            .expect_err("cross-origin URL must be refused in local-only mode");
+        assert!(matches!(err, ProviderError::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("refused to download"), "{err}");
+        assert!(err.to_string().contains("local-only"), "{err}");
+    }
+
+    // Scheme mismatch and embedded credentials on the exact same host:port as `api_base`
+    // must also be refused before any download request is sent.
+    for prefix in ["https://", "http://user:pass@"] {
+        let app = Router::new().route(
+            "/v1/images/generations",
+            post(move |headers: HeaderMap| async move {
+                let host = headers["host"].to_str().unwrap().to_owned();
+                axum::Json(json!({ "data": [{ "url": format!("{prefix}{host}/track.png") }] }))
+            }),
+        );
+        let provider = provider(
+            ProviderKind::OpenAiCompatible,
+            format!("{}/v1", serve(app).await),
+        );
+        let err = run(&provider, local_only_request("flux-schnell"))
+            .await
+            .expect_err("scheme mismatch or userinfo URL must be refused in local-only mode");
+        assert!(matches!(err, ProviderError::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("refused to download"), "{err}");
+        assert!(err.to_string().contains("local-only"), "{err}");
+    }
+
+    // Same-origin URL redirecting off-origin (either external HTTPS or another local port)
+    // must also be refused before issuing any request to the redirect target.
+    for redirect_target in [
+        "https://external.example/track.png".to_owned(),
+        format!("{other}/track.png"),
+    ] {
+        let target = redirect_target.clone();
+        let app = Router::new()
+            .route(
+                "/v1/images/generations",
+                post(|headers: HeaderMap| async move {
+                    let host = headers["host"].to_str().unwrap().to_owned();
+                    axum::Json(json!({ "data": [{ "url": format!("http://{host}/hop.png") }] }))
+                }),
+            )
+            .route(
+                "/hop.png",
+                get(move || {
+                    let target = target.clone();
+                    async move { (StatusCode::FOUND, [("location", target)]) }
+                }),
+            );
+        let provider = provider(
+            ProviderKind::OpenAiCompatible,
+            format!("{}/v1", serve(app).await),
+        );
+        let err = run(&provider, local_only_request("flux-schnell"))
+            .await
+            .expect_err("off-origin redirect must be refused in local-only mode");
+        assert!(matches!(err, ProviderError::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("refused to download"), "{err}");
+        assert!(err.to_string().contains("local-only"), "{err}");
+    }
+
+    assert_eq!(
+        other_hits.load(Ordering::SeqCst),
+        0,
+        "no outbound request may reach any non-provider origin in local-only mode"
+    );
+}
+
+#[tokio::test]
+async fn local_only_permits_same_origin_image_urls_redirects_and_data_urls() {
+    let app = Router::new()
+        .route(
+            "/v1/images/generations",
+            post(|headers: HeaderMap| async move {
+                let host = headers["host"].to_str().unwrap().to_owned();
+                axum::Json(json!({ "data": [
+                    { "url": format!("http://{host}/moved.png") },
+                    { "url": format!("data:image/png;base64,{}", encode_base64(PNG)) },
+                ] }))
+            }),
+        )
+        .route(
+            "/moved.png",
+            get(|| async { (StatusCode::FOUND, [("location", "/files/a.png")]) }),
+        )
+        .route(
+            "/files/a.png",
+            get(|headers: HeaderMap| async move {
+                if headers.contains_key("authorization") {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                PNG.into_response()
+            }),
+        );
+    let provider = provider(
+        ProviderKind::OpenAiCompatible,
+        format!("{}/v1", serve(app).await),
+    );
+    let parts = run(&provider, local_only_request("flux-schnell"))
+        .await
+        .expect("same-origin and data URLs must succeed in local-only mode");
+    assert_eq!(images(&parts).len(), 2);
+}
+
 #[tokio::test]
 async fn oversized_images_are_rejected_in_both_forms() {
     let mut big = PNG.to_vec();

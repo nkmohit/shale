@@ -858,6 +858,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 params.system_prompt = None;
             }
             let local_only = params.local_only || fallback.must_stay_local;
+            params.local_only = local_only;
             // Retrieved passages would become part of the picture, not grounding for an answer.
             let knowledge = if use_knowledge && !image_output {
                 retrieve_knowledge_context(
