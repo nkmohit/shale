@@ -32,12 +32,12 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
-#[cfg(unix)]
-use crate::db::o_nofollow_flag;
 use crate::db::{
     SQLITE_SIDECAR_SUFFIXES, Store, TempFileGuard, flush_or_fall_back, is_name_taken,
     reject_symlink_or_non_file, sidecar_path,
 };
+#[cfg(unix)]
+use crate::db::{o_nofollow_flag, o_nonblock_flag};
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::{is_corrupt_store_error, is_locked_store_error};
 use crate::migrations;
@@ -1403,7 +1403,7 @@ fn open_regular_readonly_nofollow(path: &Path) -> StoreResult<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(o_nofollow_flag());
+        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
@@ -1976,5 +1976,23 @@ mod tests {
         assert!(!abandoned_path.exists());
         assert!(in_use.path.exists());
         assert!(unrelated.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_readonly_nofollow_rejects_fifo_without_blocking() {
+        let dir = tempdir().unwrap();
+        let fifo_path = dir.path().join("backup.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed with {status}");
+
+        let err = open_regular_readonly_nofollow(&fifo_path).unwrap_err();
+        assert!(
+            matches!(err, StoreError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+            "expected InvalidInput for FIFO, got {err:?}"
+        );
     }
 }

@@ -76,6 +76,70 @@ pub const fn o_nofollow_flag() -> i32 {
     }
 }
 
+/// Returns the platform-specific `O_NONBLOCK` open flag on Unix targets so
+/// `OpenOptionsExt::custom_flags` opens a swapped-in FIFO without blocking in
+/// `open(2)` before post-open `fstat` rejects non-regular files.
+#[cfg(unix)]
+pub const fn o_nonblock_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6"
+        )
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
 pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
@@ -101,8 +165,12 @@ pub(crate) fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
 /// Opens `path` as a regular file for reading without following symbolic links,
 /// verifying the opened file descriptor's type and identity.
 ///
-/// On Unix, opens with [`o_nofollow_flag`] (`O_NOFOLLOW`) and checks that the
-/// opened descriptor's `(dev, ino)` matches the pre-open `symlink_metadata`.
+/// On Unix, opens with [`o_nofollow_flag`] (`O_NOFOLLOW`) and
+/// [`o_nonblock_flag`] (`O_NONBLOCK`) so trailing symlinks fail atomically in
+/// the kernel and a FIFO swapped in between `symlink_metadata` and `open`
+/// returns immediately instead of blocking in `open(2)` before post-open
+/// `fstat` rejects it, then checks that the opened descriptor's `(dev, ino)`
+/// matches the pre-open `symlink_metadata`.
 /// On Windows, opens non-reparse files with `FILE_FLAG_OPEN_REPARSE_POINT` so a
 /// symlink or junction swapped in at open time is caught on the opened handle.
 ///
@@ -133,7 +201,7 @@ pub fn open_regular_file_nofollow(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(o_nofollow_flag());
+        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
     #[cfg(windows)]
     let pre_open_is_reparse = {
@@ -369,7 +437,8 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(o_nofollow_flag());
+        opts.mode(0o600)
+            .custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
     let mut file = opts.open(path)?;
     if !file.metadata()?.is_file() {
@@ -2995,5 +3064,36 @@ mod tests {
             assert_eq!(swapped_link_err.kind(), std::io::ErrorKind::InvalidInput);
             assert!(swapped_link_err.to_string().contains("symbolic link"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_rejects_fifo_without_blocking() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        use super::{o_nofollow_flag, o_nonblock_flag, open_regular_file_nofollow};
+
+        let dir = tempdir().unwrap();
+        let fifo_path = dir.path().join("import.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed with {status}");
+
+        // Direct call rejects the FIFO immediately without blocking.
+        let fifo_err = open_regular_file_nofollow(&fifo_path, None).unwrap_err();
+        assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(fifo_err.to_string().contains("non-regular file"));
+
+        // Even if a FIFO is swapped in between symlink_metadata and open,
+        // O_NOFOLLOW | O_NONBLOCK opens it non-blockingly so post-open fstat
+        // immediately sees is_file() == false and rejects it.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(o_nofollow_flag() | o_nonblock_flag())
+            .open(&fifo_path)
+            .unwrap();
+        assert!(!file.metadata().unwrap().is_file());
     }
 }
