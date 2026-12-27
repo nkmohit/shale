@@ -557,6 +557,7 @@ impl ShaleRootView {
                             .test_support()
                             .role(AccessRole::List)
                             .aria_label(l.t("sidebar-list"))
+                            .key_context("ShaleSidebarList")
                             .track_focus(&self.sidebar_list_focus)
                             .size_full()
                             .on_drop(cx.listener(|this, drag: &DraggedConversation, _, cx| {

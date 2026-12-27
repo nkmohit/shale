@@ -15,7 +15,8 @@ use gpui_kit::{
 };
 use shale_core::shortcut::{
     DEFAULT_KEYMAP_CONTEXT, GlobalShortcut, InAppShortcut, KeyCode, KeymapOverrideBlock, Modifiers,
-    Platform, ShortcutRules, keymap_overrides_action, parse_shortcut, sanitize_keymap_overrides,
+    Platform, ShortcutRules, keymap_overrides_action, parse_shortcut, reset_action_keybinding,
+    sanitize_keymap_overrides, set_keystroke_unbind,
 };
 
 gpui_kit::actions!(
@@ -28,6 +29,8 @@ gpui_kit::actions!(
         ApprovePendingTool,
         DenyPendingTool,
         ToggleArenaMode,
+        ToggleArenaBlindMode,
+        RevealArenaModels,
         OpenSettings,
         SelectPreset1,
         SelectPreset2,
@@ -49,9 +52,18 @@ gpui_kit::actions!(
         NextSiblingBranch,
         RenameActiveConversation,
         DeleteActiveConversation,
+        ArchiveActiveConversation,
+        ToggleArchivedFilter,
+        TagActiveConversation,
+        SelectAllVisibleChats,
+        MoveFolderUp,
+        MoveFolderDown,
+        IndentFolder,
+        OutdentFolder,
         StopGeneration,
         ToggleSidebar,
         ToggleInspector,
+        OpenInspectorRequestTab,
         ToggleArtifactPane,
         CycleArtifactViewMode,
         PrevArtifactVersion,
@@ -90,6 +102,10 @@ gpui_kit::actions!(
 
 /// Root workspace context that every binding is scoped to.
 const WORKSPACE: &[&str] = &["Shale"];
+
+/// Context for sidebar list actions (reordering and nesting folders) so they remain independent of
+/// workspace-wide diff hunk navigation (`PrevDiffHunk` / `NextDiffHunk`).
+const SIDEBAR_LIST: &[&str] = &["Shale > ShaleSidebarList"];
 
 /// Contexts for the tool-approval keys. gpui-kit's `Input` binds the same keys to editing commands,
 /// and the deepest matching context wins. The second context therefore sits at the depth of the
@@ -147,9 +163,11 @@ impl ActionKeys {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShortcutSection {
     Navigation,
+    Sidebar,
     Composer,
     ToolApproval,
     Conversation,
+    Arena,
     Artifacts,
     Appearance,
     /// App and window commands from the macOS menu bar. Other platforms have no handler for them.
@@ -157,11 +175,13 @@ pub(crate) enum ShortcutSection {
 }
 
 impl ShortcutSection {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Navigation,
+        Self::Sidebar,
         Self::Composer,
         Self::ToolApproval,
         Self::Conversation,
+        Self::Arena,
         Self::Artifacts,
         Self::Appearance,
         Self::MacApp,
@@ -170,9 +190,11 @@ impl ShortcutSection {
     pub(crate) const fn title(self) -> &'static str {
         match self {
             Self::Navigation => "Navigation & search",
+            Self::Sidebar => "Sidebar & folders",
             Self::Composer => "Composer & streaming",
             Self::ToolApproval => "Tool approval",
             Self::Conversation => "Chat & presets",
+            Self::Arena => "Arena",
             Self::Artifacts => "Artifacts",
             Self::Appearance => "Appearance & zoom",
             Self::MacApp => "macOS app & window",
@@ -318,6 +340,14 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         section: ShortcutSection::Navigation,
+        label: "Open Inspector Request tab",
+        notes: "Opens the Inspector panel on the redacted Request tab for the active message",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<OpenInspectorRequestTab>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::Navigation,
         label: "Next / previous workspace region",
         notes: "Moves focus between the sidebar, chat messages, MCP request, composer, and Inspector",
         contexts: WORKSPACE,
@@ -342,6 +372,60 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<DismissOverlay>(&["escape"], &["escape"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Sidebar,
+        label: "Archive / unarchive active chat",
+        notes: "Archives the active chat, or restores it if already archived",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ArchiveActiveConversation>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::Sidebar,
+        label: "Toggle archived filter",
+        notes: "Shows or hides archived chats in the sidebar and sidebar search",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleArchivedFilter>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::Sidebar,
+        label: "Tag active chat",
+        notes: "Opens the inline tag input for the active chat in the sidebar",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<TagActiveConversation>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::Sidebar,
+        label: "Select all visible chats",
+        notes: "Selects all visible chats in the sidebar for bulk actions",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<SelectAllVisibleChats>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::Sidebar,
+        label: "Move folder up / down",
+        notes: "Reorders the focused sidebar folder among its siblings while the sidebar list has focus",
+        contexts: SIDEBAR_LIST,
+        needs_explicit_choice: false,
+        actions: &[
+            keys::<MoveFolderUp>(&["alt-up"], &["alt-up"]),
+            keys::<MoveFolderDown>(&["alt-down"], &["alt-down"]),
+        ],
+    },
+    Shortcut {
+        section: ShortcutSection::Sidebar,
+        label: "Indent / outdent folder",
+        notes: "Nests the focused sidebar folder under the folder above it or moves it up one level while the sidebar list has focus",
+        contexts: SIDEBAR_LIST,
+        needs_explicit_choice: false,
+        actions: &[
+            keys::<IndentFolder>(&["alt-right"], &["alt-right"]),
+            keys::<OutdentFolder>(&["alt-left"], &["alt-left"]),
+        ],
     },
     Shortcut {
         section: ShortcutSection::Composer,
@@ -533,6 +617,22 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
             keys::<SelectPreset8>(&["cmd-8"], &["ctrl-8"]),
             keys::<SelectPreset9>(&["cmd-9"], &["ctrl-9"]),
         ],
+    },
+    Shortcut {
+        section: ShortcutSection::Arena,
+        label: "Toggle Arena blind mode",
+        notes: "Hides or shows model names, badges, and costs in Arena until you vote or reveal",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<ToggleArenaBlindMode>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::Arena,
+        label: "Reveal Arena models",
+        notes: "Reveals hidden model names and metrics in a blind Arena session without voting",
+        contexts: WORKSPACE,
+        needs_explicit_choice: false,
+        actions: &[keys::<RevealArenaModels>(&[], &[])],
     },
     Shortcut {
         section: ShortcutSection::Artifacts,
@@ -819,23 +919,142 @@ fn default_action_keys_and_contexts(
     Some((shortcut.contexts, default_keys))
 }
 
-fn is_unbind_override_for_defaults(
-    raw_key: &str,
-    value: Option<&str>,
-    default_keys: &[Keystroke],
-    os: OperatingSystem,
-    platform: Platform,
-) -> bool {
-    let is_unbind = match value {
-        None => true,
-        Some(name) => is_unbind_action_name(name),
+/// Returns `true` when GPUI treats `superset_ctx` as a superset of `target_ctx` (matching
+/// `Keymap::bindings_for_action`'s `NoAction` context check).
+fn context_predicate_is_superset(superset_ctx: &str, target_ctx: &str) -> bool {
+    if superset_ctx == target_ctx {
+        return true;
+    }
+    let (Ok(sup), Ok(target)) = (
+        KeyBindingContextPredicate::parse(superset_ctx),
+        KeyBindingContextPredicate::parse(target_ctx),
+    ) else {
+        return false;
     };
-    is_unbind
-        && Keystroke::parse_with_os(raw_key, os).is_ok_and(|ks| {
-            default_keys
-                .iter()
-                .any(|dk| keystrokes_equivalent(dk, &ks, platform))
+    sup.is_superset(&target)
+}
+
+/// Returns the `(context, keystroke)` pairs that `action_name` inherits from `file_overrides`
+/// and built-in defaults (excluding user preference overrides).
+fn underlying_action_bindings(
+    file_overrides: &[KeymapOverrideBlock],
+    action_name: &str,
+) -> Vec<(String, Keystroke)> {
+    let os = current_os();
+    let platform = Platform::current();
+
+    let mut file_entries: Vec<(String, Keystroke)> = Vec::new();
+    let mut file_overridden = false;
+    let mut file_unbinds: Vec<(String, Keystroke)> = Vec::new();
+
+    for block in file_overrides {
+        let explicit_ctx = block.context.as_deref();
+        let block_ctx = block.effective_context();
+        for (raw_key, maybe_action) in &block.bindings {
+            let Ok(ks) = Keystroke::parse_with_os(raw_key, os) else {
+                continue;
+            };
+            match maybe_action.as_deref() {
+                None => {
+                    file_entries.retain(|(ctx, existing)| {
+                        !(context_predicate_is_superset(block_ctx, ctx)
+                            && keystrokes_equivalent(existing, &ks, platform))
+                    });
+                    file_unbinds.push((block_ctx.to_owned(), ks));
+                }
+                Some(name) if is_unbind_action_name(name) => {
+                    file_entries.retain(|(ctx, existing)| {
+                        !(context_predicate_is_superset(block_ctx, ctx)
+                            && keystrokes_equivalent(existing, &ks, platform))
+                    });
+                    file_unbinds.push((block_ctx.to_owned(), ks));
+                }
+                Some(name) if name == action_name => {
+                    file_overridden = true;
+                    let contexts: Vec<&str> = if explicit_ctx.is_none()
+                        && let Some(defaults) = shortcut_contexts_for_action(action_name)
+                    {
+                        defaults.to_vec()
+                    } else {
+                        vec![block_ctx]
+                    };
+                    for ctx in contexts {
+                        file_entries.push((ctx.to_owned(), ks.clone()));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    if file_overridden {
+        return file_entries;
+    }
+
+    let Some((contexts, default_keys)) = default_action_keys_and_contexts(action_name) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &ctx in contexts {
+        for ks in &default_keys {
+            let unbound_in_file = file_unbinds.iter().any(|(u_ctx, u_ks)| {
+                context_predicate_is_superset(u_ctx, ctx)
+                    && keystrokes_equivalent(u_ks, ks, platform)
+            });
+            if !unbound_in_file {
+                out.push((ctx.to_owned(), ks.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Unbinds `action_name` in user preference `overrides` by removing any custom override targeting
+/// `action_name` and writing explicit `null` unbinds for any underlying `keymap.json` or built-in
+/// default chords in their applicable contexts.
+pub(crate) fn unbind_action_in_overrides(
+    overrides: &mut Vec<KeymapOverrideBlock>,
+    file_overrides: &[KeymapOverrideBlock],
+    action_name: &str,
+) {
+    reset_action_keybinding(overrides, action_name);
+    for (ctx, ks) in underlying_action_bindings(file_overrides, action_name) {
+        let opt_ctx = (ctx != DEFAULT_KEYMAP_CONTEXT).then_some(ctx.as_str());
+        let token = keystroke_to_token(&ks);
+        set_keystroke_unbind(overrides, opt_ctx, &token);
+    }
+}
+
+/// Returns `true` when `overrides` explicitly unbinds one of `action_name`'s underlying chords
+/// (from `file_overrides` or built-in defaults).
+#[must_use]
+pub(crate) fn action_unbound_by(
+    overrides: &[KeymapOverrideBlock],
+    file_overrides: &[KeymapOverrideBlock],
+    action_name: &str,
+) -> bool {
+    let underlying = underlying_action_bindings(file_overrides, action_name);
+    if underlying.is_empty() {
+        return false;
+    }
+    let os = current_os();
+    let platform = Platform::current();
+    overrides.iter().any(|block| {
+        let block_ctx = block.effective_context();
+        block.bindings.iter().any(|(raw_key, value)| {
+            let is_unbind = match value.as_deref() {
+                None => true,
+                Some(name) => is_unbind_action_name(name),
+            };
+            is_unbind
+                && Keystroke::parse_with_os(raw_key, os).is_ok_and(|ks| {
+                    underlying.iter().any(|(u_ctx, u_ks)| {
+                        context_predicate_is_superset(block_ctx, u_ctx)
+                            && keystrokes_equivalent(u_ks, &ks, platform)
+                    })
+                })
         })
+    })
 }
 
 /// Returns `true` when `overrides` explicitly unbinds one of `action_name`'s default chords.
@@ -844,52 +1063,82 @@ pub(crate) fn action_default_unbound_by(
     overrides: &[KeymapOverrideBlock],
     action_name: &str,
 ) -> bool {
-    let Some((contexts, default_keys)) = default_action_keys_and_contexts(action_name) else {
-        return false;
-    };
-    let os = current_os();
-    let platform = Platform::current();
-    overrides.iter().any(|block| {
-        let block_ctx = block.effective_context();
-        let ctx_matches = block_ctx == DEFAULT_KEYMAP_CONTEXT || contexts.contains(&block_ctx);
-        ctx_matches
-            && block.bindings.iter().any(|(raw_key, value)| {
-                is_unbind_override_for_defaults(
-                    raw_key,
-                    value.as_deref(),
-                    &default_keys,
-                    os,
-                    platform,
-                )
-            })
-    })
+    action_unbound_by(overrides, &[], action_name)
 }
 
-/// Removes explicit unbind entries matching `action_name`'s default chords in applicable contexts.
-pub(crate) fn clear_action_default_unbinds(
+/// Removes explicit unbind entries matching `action_name`'s underlying chords (from `file_overrides`
+/// or built-in defaults) in applicable contexts.
+pub(crate) fn clear_action_unbinds(
     overrides: &mut Vec<KeymapOverrideBlock>,
+    file_overrides: &[KeymapOverrideBlock],
     action_name: &str,
 ) {
-    let Some((contexts, default_keys)) = default_action_keys_and_contexts(action_name) else {
+    let underlying = underlying_action_bindings(file_overrides, action_name);
+    if underlying.is_empty() {
         return;
-    };
+    }
     let os = current_os();
     let platform = Platform::current();
     for block in overrides.iter_mut() {
-        let block_ctx = block.effective_context();
-        if block_ctx == DEFAULT_KEYMAP_CONTEXT || contexts.contains(&block_ctx) {
+        let block_ctx = block.effective_context().to_owned();
+        block.bindings.retain(|raw_key, value| {
+            let is_unbind = match value.as_deref() {
+                None => true,
+                Some(name) => is_unbind_action_name(name),
+            };
+            if !is_unbind {
+                return true;
+            }
+            !Keystroke::parse_with_os(raw_key, os).is_ok_and(|ks| {
+                underlying.iter().any(|(u_ctx, u_ks)| {
+                    context_predicate_is_superset(&block_ctx, u_ctx)
+                        && keystrokes_equivalent(u_ks, &ks, platform)
+                })
+            })
+        });
+    }
+    sanitize_keymap_overrides(overrides);
+}
+
+/// Removes any explicit unbind matching `token` in contexts that would shadow `action_name`.
+pub(crate) fn clear_keystroke_unbind_for_action(
+    overrides: &mut Vec<KeymapOverrideBlock>,
+    action_name: &str,
+    token: &str,
+) {
+    let os = current_os();
+    let platform = Platform::current();
+    let Ok(target_ks) = Keystroke::parse_with_os(token, os) else {
+        return;
+    };
+    let contexts = shortcut_contexts_for_action(action_name).unwrap_or(WORKSPACE);
+    for block in overrides.iter_mut() {
+        let block_ctx = block.effective_context().to_owned();
+        if contexts
+            .iter()
+            .any(|ctx| context_predicate_is_superset(&block_ctx, ctx))
+        {
             block.bindings.retain(|raw_key, value| {
-                !is_unbind_override_for_defaults(
-                    raw_key,
-                    value.as_deref(),
-                    &default_keys,
-                    os,
-                    platform,
-                )
+                let is_unbind = match value.as_deref() {
+                    None => true,
+                    Some(name) => is_unbind_action_name(name),
+                };
+                !(is_unbind
+                    && Keystroke::parse_with_os(raw_key, os)
+                        .is_ok_and(|ks| keystrokes_equivalent(&target_ks, &ks, platform)))
             });
         }
     }
     sanitize_keymap_overrides(overrides);
+}
+
+/// Removes explicit unbind entries matching `action_name`'s default chords in applicable contexts.
+#[cfg(test)]
+pub(crate) fn clear_action_default_unbinds(
+    overrides: &mut Vec<KeymapOverrideBlock>,
+    action_name: &str,
+) {
+    clear_action_unbinds(overrides, &[], action_name);
 }
 
 /// Serializes a GPUI `Keystroke` into canonical lowercase GPUI binding syntax (e.g. `cmd-alt-b`
@@ -1097,6 +1346,21 @@ fn shortcut_contexts_for_action(action_name: &str) -> Option<&'static [&'static 
         .iter()
         .find(|shortcut| shortcut.contains(action_name))
         .map(|shortcut| shortcut.contexts)
+}
+
+/// Returns the `KeymapOverrideBlock.context` to use when recording a single-chord override for
+/// `action_name` from Settings → Keyboard shortcuts.
+///
+/// Single-context non-default actions (such as `Shale > ShaleSidebarList` for sidebar folder
+/// moves) use their explicit context so their chords never collide in the default `Shale` block
+/// with workspace-wide bindings or `null` unbinds (such as `PrevDiffHunk` / `NextDiffHunk`).
+/// Multi-context actions keep `None` so `build_keybindings_with_overrides` expands them across
+/// all of their default contexts.
+pub(crate) fn override_context_for_action(action_name: &str) -> Option<&'static str> {
+    match shortcut_contexts_for_action(action_name) {
+        Some([ctx]) if *ctx != DEFAULT_KEYMAP_CONTEXT => Some(*ctx),
+        _ => None,
+    }
 }
 
 fn parse_context_predicate(context: &str) -> Result<Rc<KeyBindingContextPredicate>, KeymapIssue> {
@@ -1371,6 +1635,7 @@ pub fn in_app_shortcuts_with_overrides(overrides: &[KeymapOverrideBlock]) -> Vec
     let mut extra: Vec<(String, InAppShortcut)> = Vec::new();
 
     for block in overrides {
+        let explicit_ctx = block.context.as_deref();
         let block_ctx = block.effective_context();
         for (raw_keystroke, maybe_action) in &block.bindings {
             let Ok(parsed_ks) = Keystroke::parse_with_os(raw_keystroke, os) else {
@@ -1383,26 +1648,35 @@ pub fn in_app_shortcuts_with_overrides(overrides: &[KeymapOverrideBlock]) -> Vec
                 None => {
                     extra.retain(|(ctx, existing)| {
                         !(existing.shortcut == shortcut
-                            && (ctx == block_ctx || block_ctx == DEFAULT_KEYMAP_CONTEXT))
+                            && context_predicate_is_superset(block_ctx, ctx))
                     });
                     unbound_pairs.insert((block_ctx.to_owned(), shortcut));
                 }
                 Some(name) if is_unbind_action_name(name) => {
                     extra.retain(|(ctx, existing)| {
                         !(existing.shortcut == shortcut
-                            && (ctx == block_ctx || block_ctx == DEFAULT_KEYMAP_CONTEXT))
+                            && context_predicate_is_superset(block_ctx, ctx))
                     });
                     unbound_pairs.insert((block_ctx.to_owned(), shortcut));
                 }
                 Some(action_name) => {
                     if action_name != "shale::ToggleQuickAsk" {
-                        extra.push((
-                            block_ctx.to_owned(),
-                            InAppShortcut {
-                                shortcut,
-                                label: action_label(action_name),
-                            },
-                        ));
+                        let contexts: Vec<&str> = if explicit_ctx.is_none()
+                            && let Some(defaults) = shortcut_contexts_for_action(action_name)
+                        {
+                            defaults.to_vec()
+                        } else {
+                            vec![block_ctx]
+                        };
+                        for ctx in contexts {
+                            extra.push((
+                                ctx.to_owned(),
+                                InAppShortcut {
+                                    shortcut,
+                                    label: action_label(action_name),
+                                },
+                            ));
+                        }
                     }
                     overridden_actions.insert(action_name.to_owned());
                 }
@@ -1427,9 +1701,9 @@ pub fn in_app_shortcuts_with_overrides(overrides: &[KeymapOverrideBlock]) -> Vec
                     let Some(global_sc) = shortcut_from_keystroke(&parsed) else {
                         continue;
                     };
-                    if unbound_pairs.contains(&(context.to_owned(), global_sc))
-                        || unbound_pairs.contains(&(DEFAULT_KEYMAP_CONTEXT.to_owned(), global_sc))
-                    {
+                    if unbound_pairs.iter().any(|(u_ctx, u_sc)| {
+                        *u_sc == global_sc && context_predicate_is_superset(u_ctx, context)
+                    }) {
                         continue;
                     }
                     out.push(InAppShortcut {
@@ -1552,6 +1826,10 @@ pub(crate) fn detect_in_app_shortcut_conflict(
             (a, b),
             ("shale::SendPrompt", "shale::ApprovePendingTool")
                 | ("shale::ApprovePendingTool", "shale::SendPrompt")
+                | ("shale::PrevDiffHunk", "shale::MoveFolderUp")
+                | ("shale::MoveFolderUp", "shale::PrevDiffHunk")
+                | ("shale::NextDiffHunk", "shale::MoveFolderDown")
+                | ("shale::MoveFolderDown", "shale::NextDiffHunk")
         )
     };
 
@@ -1663,6 +1941,10 @@ pub(crate) fn action_label(action_name: &str) -> String {
         "FocusSearch" => return "Find in chat".to_owned(),
         "EditAndBranch" => return "Edit & branch".to_owned(),
         "ToggleArenaMode" => return "Multi-Model Arena".to_owned(),
+        "RenameActiveConversation" => return "Rename active chat".to_owned(),
+        "DeleteActiveConversation" => return "Delete active chat".to_owned(),
+        "ArchiveActiveConversation" => return "Archive / unarchive active chat".to_owned(),
+        "TagActiveConversation" => return "Tag active chat".to_owned(),
         _ => {}
     }
     let mut label = String::with_capacity(name.len() + 4);
@@ -2386,5 +2668,244 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn folder_move_and_diff_hunk_actions_are_context_isolated_and_independently_unbindable(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::collections::BTreeMap;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            register_keybindings(cx);
+
+            let alt_up = Keystroke::parse("alt-up").expect("alt-up");
+            let alt_down = Keystroke::parse("alt-down").expect("alt-down");
+            let alt_right = Keystroke::parse("alt-right").expect("alt-right");
+            let alt_left = Keystroke::parse("alt-left").expect("alt-left");
+
+            let root_ctx = [gpui_kit::KeyContext::parse("Shale").expect("shale")];
+            let sidebar_ctx = [
+                gpui_kit::KeyContext::parse("Shale").expect("shale"),
+                gpui_kit::KeyContext::parse("ShaleSidebarList").expect("sidebar"),
+            ];
+
+            // Default dispatch resolves Alt+Up/Down to diff hunks outside sidebar and folder moves inside sidebar.
+            let (resolved_root_up, _) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(std::slice::from_ref(&alt_up), &root_ctx);
+            assert!(
+                resolved_root_up
+                    .first()
+                    .is_some_and(|b| b.action().partial_eq(&PrevDiffHunk))
+            );
+            let (resolved_sidebar_up, _) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(std::slice::from_ref(&alt_up), &sidebar_ctx);
+            assert!(
+                resolved_sidebar_up
+                    .first()
+                    .is_some_and(|b| b.action().partial_eq(&MoveFolderUp))
+            );
+            let (resolved_sidebar_right, _) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(std::slice::from_ref(&alt_right), &sidebar_ctx);
+            assert!(
+                resolved_sidebar_right
+                    .first()
+                    .is_some_and(|b| b.action().partial_eq(&IndentFolder))
+            );
+            let (resolved_sidebar_left, _) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(std::slice::from_ref(&alt_left), &sidebar_ctx);
+            assert!(
+                resolved_sidebar_left
+                    .first()
+                    .is_some_and(|b| b.action().partial_eq(&OutdentFolder))
+            );
+
+            // Conflict detection allows MoveFolderUp/PrevDiffHunk and MoveFolderDown/NextDiffHunk to share chords,
+            // while rejecting cross-action conflicts.
+            assert_eq!(
+                detect_in_app_shortcut_conflict(cx, "shale::MoveFolderUp", &alt_up, "Alt+Space"),
+                None
+            );
+            assert_eq!(
+                detect_in_app_shortcut_conflict(cx, "shale::PrevDiffHunk", &alt_up, "Alt+Space"),
+                None
+            );
+            assert_eq!(
+                detect_in_app_shortcut_conflict(
+                    cx,
+                    "shale::MoveFolderDown",
+                    &alt_down,
+                    "Alt+Space"
+                ),
+                None
+            );
+            assert!(
+                detect_in_app_shortcut_conflict(cx, "shale::MoveFolderUp", &alt_down, "Alt+Space")
+                    .is_some()
+            );
+            assert!(
+                detect_in_app_shortcut_conflict(cx, "shale::ToggleSidebar", &alt_up, "Alt+Space")
+                    .is_some()
+            );
+
+            // Unbinding MoveFolderUp leaves PrevDiffHunk intact.
+            let mut overrides = Vec::new();
+            unbind_action_in_overrides(&mut overrides, &[], "shale::MoveFolderUp");
+            assert!(action_unbound_by(&overrides, &[], "shale::MoveFolderUp"));
+            assert!(!action_unbound_by(&overrides, &[], "shale::PrevDiffHunk"));
+            let issues = apply_keybindings(cx, &overrides);
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(live_shortcut_label(cx, &MoveFolderUp), None);
+            assert_eq!(
+                live_shortcut_label(cx, &PrevDiffHunk),
+                Some(platform_keystroke_label("alt-up", "alt-up"))
+            );
+            let (resolved_after_unbind, _) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(std::slice::from_ref(&alt_up), &root_ctx);
+            assert!(
+                resolved_after_unbind
+                    .first()
+                    .is_some_and(|b| b.action().partial_eq(&PrevDiffHunk))
+            );
+            let alt_up_sc = parse_shortcut("Alt+Up").expect("Alt+Up");
+            assert!(
+                in_app_shortcuts_with_overrides(&overrides)
+                    .iter()
+                    .any(|s| s.shortcut == alt_up_sc),
+                "Alt+Up must remain reserved while PrevDiffHunk is still bound"
+            );
+
+            // Unbinding PrevDiffHunk instead leaves MoveFolderUp intact.
+            let mut diff_unbind = Vec::new();
+            unbind_action_in_overrides(&mut diff_unbind, &[], "shale::PrevDiffHunk");
+            assert!(action_unbound_by(&diff_unbind, &[], "shale::PrevDiffHunk"));
+            assert!(!action_unbound_by(&diff_unbind, &[], "shale::MoveFolderUp"));
+            let issues = apply_keybindings(cx, &diff_unbind);
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(live_shortcut_label(cx, &PrevDiffHunk), None);
+            assert_eq!(
+                live_shortcut_label(cx, &MoveFolderUp),
+                Some(platform_keystroke_label("alt-up", "alt-up"))
+            );
+            let (resolved_sidebar_after_diff_unbind, _) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(std::slice::from_ref(&alt_up), &sidebar_ctx);
+            assert!(
+                resolved_sidebar_after_diff_unbind
+                    .first()
+                    .is_some_and(|b| b.action().partial_eq(&MoveFolderUp))
+            );
+            assert!(
+                in_app_shortcuts_with_overrides(&diff_unbind)
+                    .iter()
+                    .any(|s| s.shortcut == alt_up_sc),
+                "Alt+Up must remain reserved while MoveFolderUp is still bound"
+            );
+
+            // Unbinding both removes Alt+Up from active in-app shortcuts completely.
+            unbind_action_in_overrides(&mut diff_unbind, &[], "shale::MoveFolderUp");
+            assert!(
+                in_app_shortcuts_with_overrides(&diff_unbind)
+                    .iter()
+                    .all(|s| s.shortcut != alt_up_sc),
+                "unbinding both PrevDiffHunk and MoveFolderUp must release Alt+Up"
+            );
+
+            // Unbinding a keymap.json-overridden action unbinds the file chord, and Reset restores it.
+            let file_overrides = vec![KeymapOverrideBlock {
+                context: Some("Shale".to_owned()),
+                bindings: BTreeMap::from([(
+                    "alt-shift-f".to_owned(),
+                    Some("shale::OpenGlobalSearch".to_owned()),
+                )]),
+            }];
+            let mut user_overrides = Vec::new();
+            unbind_action_in_overrides(
+                &mut user_overrides,
+                &file_overrides,
+                "shale::OpenGlobalSearch",
+            );
+            assert!(action_unbound_by(
+                &user_overrides,
+                &file_overrides,
+                "shale::OpenGlobalSearch"
+            ));
+            let merged =
+                shale_core::shortcut::merge_keymap_overrides(&file_overrides, &user_overrides);
+            let issues = apply_keybindings(cx, &merged);
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(live_shortcut_label(cx, &OpenGlobalSearch), None);
+
+            clear_action_unbinds(
+                &mut user_overrides,
+                &file_overrides,
+                "shale::OpenGlobalSearch",
+            );
+            assert!(user_overrides.is_empty());
+            let restored =
+                shale_core::shortcut::merge_keymap_overrides(&file_overrides, &user_overrides);
+            let issues = apply_keybindings(cx, &restored);
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(
+                live_shortcut_label(cx, &OpenGlobalSearch),
+                Some(platform_keystroke_label("alt-shift-f", "alt-shift-f"))
+            );
+
+            // Scoped single-context actions record overrides in their explicit context so they
+            // never collide in `KeymapOverrideBlock.bindings` with workspace-wide entries.
+            assert_eq!(
+                override_context_for_action("shale::MoveFolderUp"),
+                Some("Shale > ShaleSidebarList")
+            );
+            assert_eq!(override_context_for_action("shale::PrevDiffHunk"), None);
+            assert_eq!(
+                override_context_for_action("shale::ApprovePendingTool"),
+                None
+            );
+            let mut combined = Vec::new();
+            unbind_action_in_overrides(&mut combined, &[], "shale::PrevDiffHunk");
+            shale_core::shortcut::set_action_keybinding(
+                &mut combined,
+                override_context_for_action("shale::MoveFolderUp"),
+                "shale::MoveFolderUp",
+                "alt-up",
+            );
+            let issues = apply_keybindings(cx, &combined);
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(live_shortcut_label(cx, &PrevDiffHunk), None);
+            assert_eq!(
+                live_shortcut_label(cx, &MoveFolderUp),
+                Some(platform_keystroke_label("alt-up", "alt-up"))
+            );
+
+            // Unbound-by-default actions have canonical labels and no default keybinding.
+            assert_eq!(live_shortcut_label(cx, &ToggleArenaBlindMode), None);
+            assert_eq!(live_shortcut_label(cx, &RevealArenaModels), None);
+            assert_eq!(live_shortcut_label(cx, &OpenInspectorRequestTab), None);
+            assert_eq!(live_shortcut_label(cx, &ArchiveActiveConversation), None);
+            assert_eq!(live_shortcut_label(cx, &ToggleArchivedFilter), None);
+            assert_eq!(live_shortcut_label(cx, &TagActiveConversation), None);
+            assert_eq!(live_shortcut_label(cx, &SelectAllVisibleChats), None);
+            assert_eq!(
+                action_label("shale::ArchiveActiveConversation"),
+                "Archive / unarchive active chat"
+            );
+            assert_eq!(
+                action_label("shale::TagActiveConversation"),
+                "Tag active chat"
+            );
+        });
     }
 }

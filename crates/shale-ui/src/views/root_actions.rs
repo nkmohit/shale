@@ -816,8 +816,15 @@ impl ShaleRootView {
     }
 
     /// Returns `true` when chat-level shortcuts may act on the active chat.
-    fn chat_shortcuts_enabled(&self) -> bool {
+    pub(crate) fn chat_shortcuts_enabled(&self) -> bool {
         self.state.mode == AppMode::Chat
+            && !self.state.standalone_quick_ask
+            && !self.has_modal_overlay_open()
+    }
+
+    /// Returns `true` when Arena-level shortcuts may act on the active Arena session.
+    pub(crate) fn arena_shortcuts_enabled(&self) -> bool {
+        self.state.mode == AppMode::Arena
             && !self.state.standalone_quick_ask
             && !self.has_modal_overlay_open()
     }
@@ -1041,5 +1048,174 @@ impl ShaleRootView {
             return;
         };
         self.request_delete_conversation(conversation_id, window, cx);
+    }
+
+    /// Archives the active chat, or restores it if already archived.
+    pub(crate) fn toggle_archive_active_conversation(&mut self, cx: &mut Context<Self>) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        let Some(conv_id) = self.state.active_conversation_id() else {
+            return;
+        };
+        let is_archived = self
+            .state
+            .conversations
+            .iter()
+            .find(|c| c.id == conv_id)
+            .map(|c| c.archived)
+            .or_else(|| {
+                self.state
+                    .active_tree
+                    .as_ref()
+                    .filter(|t| t.conversation().id == conv_id)
+                    .map(|t| t.conversation().archived)
+            })
+            .unwrap_or(false);
+        let next_archived = !is_archived;
+        if let Some(c) = self
+            .state
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conv_id)
+        {
+            c.archived = next_archived;
+        }
+        if let Some(t) = &mut self.state.active_tree
+            && t.conversation().id == conv_id
+        {
+            t.conversation_mut().archived = next_archived;
+        }
+        if self.state.active_thread_menu_id == Some(conv_id) {
+            self.state.active_thread_menu_id = None;
+            self.state.tagging_conversation_id = None;
+        }
+        self.state.bump_sidebar_generation();
+        self.emit_command(AppCommand::ArchiveConversation {
+            conversation_id: conv_id,
+            archived: next_archived,
+        });
+        self.state.announce(if next_archived {
+            "Archived chat"
+        } else {
+            "Unarchived chat"
+        });
+        cx.notify();
+    }
+
+    /// Toggles showing archived chats in the sidebar and expands the sidebar when enabling it.
+    pub(crate) fn toggle_archived_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        self.state.toggle_show_archived();
+        if self.state.show_archived && self.state.sidebar_collapsed {
+            self.state.sidebar_collapsed = false;
+            self.persist_preferences();
+        }
+        self.state.announce(if self.state.show_archived {
+            "Showing archived chats"
+        } else {
+            "Hiding archived chats"
+        });
+        cx.notify();
+    }
+
+    /// Expands the sidebar if needed and opens the inline tag editor for the active chat.
+    pub(crate) fn begin_tag_active_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        let Some(conversation_id) = self.state.active_conversation_id() else {
+            return;
+        };
+        let Some((folder_id, is_archived)) = self
+            .state
+            .conversations
+            .iter()
+            .find(|c| c.id == conversation_id)
+            .map(|c| (c.folder_id, c.archived))
+        else {
+            return;
+        };
+        if self.state.sidebar_collapsed {
+            self.state.sidebar_collapsed = false;
+            self.persist_preferences();
+        }
+        if is_archived && !self.state.show_archived {
+            self.state.show_archived = true;
+        }
+        // Expand every ancestor folder so nested chats become visible before focusing the input.
+        let mut cursor = folder_id;
+        let mut hops = 0usize;
+        while let Some(fid) = cursor {
+            if hops > self.state.folders.len() {
+                break;
+            }
+            hops += 1;
+            self.state.collapsed_folders.remove(&fid);
+            cursor = self
+                .state
+                .folders
+                .iter()
+                .find(|f| f.id == fid)
+                .and_then(|f| f.parent_id);
+        }
+        self.state.bump_sidebar_generation();
+        let row_visible = self.state.sidebar_display_rows().iter().any(|row| {
+            matches!(
+                row,
+                SidebarDisplayRow::Conversation {
+                    conversation_id: id,
+                    ..
+                } if *id == conversation_id
+            )
+        });
+        if !row_visible {
+            if !self.state.sidebar_search_query.is_empty() {
+                self.sidebar_search_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.state.set_sidebar_search_query(String::new());
+            }
+            if self.state.active_tag_filter.is_some() {
+                self.state.set_active_tag_filter(None);
+            }
+        }
+        self.state.renaming_folder_id = None;
+        self.state.renaming_conversation_id = None;
+        self.state.active_thread_menu_id = Some(conversation_id);
+        self.state.tagging_conversation_id = Some(conversation_id);
+        self.state.sidebar_focus = Some(SidebarFocusTarget::Conversation(conversation_id));
+        self.state.bump_sidebar_generation();
+        self.reveal_sidebar_focus(cx);
+        let input = self.ensure_tag_input(window, cx);
+        input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Selects all visible sidebar chats for bulk actions and focuses the sidebar list.
+    pub(crate) fn select_all_visible_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        if !self.state.has_visible_sidebar_conversations() {
+            return;
+        }
+        if self.state.sidebar_collapsed {
+            self.state.sidebar_collapsed = false;
+            self.persist_preferences();
+        }
+        self.state.select_all_visible_conversations();
+        self.sidebar_list_focus.focus(window, cx);
+        let count = self.state.selected_conversation_ids.len();
+        self.state.announce(format!(
+            "{} selected",
+            crate::theme::count_label(count as u64, "chat", "chats")
+        ));
+        cx.notify();
     }
 }

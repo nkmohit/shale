@@ -16,7 +16,7 @@ pub use keycode::KeyCode;
 pub use keymap::{
     DEFAULT_KEYMAP_CONTEXT, KeymapOverrideBlock, MAX_KEYMAP_BINDINGS_PER_BLOCK, MAX_KEYMAP_BLOCKS,
     keymap_overrides_action, merge_keymap_overrides, reset_action_keybinding,
-    sanitize_keymap_overrides, set_action_keybinding,
+    sanitize_keymap_overrides, set_action_keybinding, set_keystroke_unbind,
 };
 pub use rules::{InAppShortcut, ShortcutRejection, ShortcutRules};
 

@@ -3481,3 +3481,268 @@ fn sidebar_double_escape_preserves_selection_from_bulk_move_picker_and_dismiss_o
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn folder_move_shortcuts_custom_rebind_unbind_and_non_interference_with_diff_hunks(
+    cx: &mut TestAppContext,
+) {
+    use shale_core::shortcut::KeymapOverrideBlock;
+    use std::collections::BTreeMap;
+
+    let f1 = shale_core::Folder::new("Alpha", 0);
+    let f2 = shale_core::Folder::new("Beta", 1);
+
+    // Build a two-revision Rust artifact with multiple separated hunks so NextDiffHunk/PrevDiffHunk move visibly.
+    let v1_body = (1..=40)
+        .map(|i| format!("let line_{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let v2_body = (1..=40)
+        .map(|i| {
+            if i == 2 || i == 35 {
+                format!("let line_{i} = {};", i * 100)
+            } else {
+                format!("let line_{i} = {i};")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let conv = Conversation::new("Diff vs folders");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "v1"))
+        .unwrap();
+    let a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!("```rust:demo.rs\n{v1_body}\n```"),
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let u2 = tree
+        .insert_message(Message::user(conv_id, Some(a1), "v2"))
+        .unwrap();
+    tree.insert_message(Message::assistant(
+        conv_id,
+        Some(u2),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        format!("```rust:demo.rs\n{v2_body}\n```"),
+        MessageStatus::Complete,
+    ))
+    .unwrap();
+
+    let mut state = demo_showcase_state();
+    state.folders = vec![f1.clone(), f2.clone()];
+    state.conversations.clear();
+    state.active_tree = Some(tree);
+    state.sidebar_focus = Some(SidebarFocusTarget::Folder(f1.id));
+    state.artifact_pane.open = true;
+    state.artifact_pane.selected_artifact_id = Some("file:demo.rs".to_owned());
+    state.artifact_pane.selected_version_idx = 1;
+    state.artifact_pane.view_mode = shale_ui::ArtifactViewMode::UnifiedDiff;
+
+    let (handle, view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Cheat sheet displays Move folder up/down, Indent/outdent folder, and Previous/next diff hunk independently.
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("cheatsheet-row-Move folder up / down")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("cheatsheet-row-Indent / outdent folder")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("cheatsheet-row-Previous / next diff hunk")
+                .is_some()
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 2. Rebind MoveFolderDown to Alt+Shift+Down: sidebar uses new chord, while Alt+Down on root still steps diff hunks.
+        let mut prefs = view.read(cx).state().to_preferences();
+        prefs.keybindings = vec![KeymapOverrideBlock {
+            context: None,
+            bindings: BTreeMap::from([(
+                "alt-shift-down".to_owned(),
+                Some("shale::MoveFolderDown".to_owned()),
+            )]),
+        }];
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Focus sidebar list on Alpha -> Alt+Shift+Down swaps Alpha and Beta; diff hunk stays unchanged.
+        let hunk_before = view.read(cx).state().artifact_pane.active_hunk_idx;
+        window.click(("sidebar-folder-name", 0usize), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("sidebar-thread-scroll").focused(), Some(true));
+        assert_eq!(
+            view.read(cx).state().sidebar_focus,
+            Some(SidebarFocusTarget::Folder(f1.id))
+        );
+        window.press("alt-shift-down", cx);
+        window.render_frame(cx);
+        let ids: Vec<_> = view.read(cx).state().folders.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![f2.id, f1.id]);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.active_hunk_idx,
+            hunk_before,
+            "custom MoveFolderDown chord must not disturb diff hunk index"
+        );
+
+        // Focus root (outside sidebar) -> Alt+Down steps diff hunk and does not touch folders.
+        let root_focus = view.read(cx).focus_handle(cx);
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.press("alt-down", cx);
+        window.render_frame(cx);
+        let hunk_after_down = view.read(cx).state().artifact_pane.active_hunk_idx;
+        assert_ne!(
+            hunk_after_down, hunk_before,
+            "NextDiffHunk must still advance on Alt+Down after MoveFolderDown is rebound"
+        );
+        let ids: Vec<_> = view.read(cx).state().folders.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![f2.id, f1.id]);
+
+        // 3. Verify Settings -> Keyboard shortcuts renders independent rows for MoveFolderUp and PrevDiffHunk.
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::Keybindings;
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("keybinding-row-shale::MoveFolderUp")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("keybinding-row-shale::PrevDiffHunk")
+                .is_some()
+        );
+        view.update(cx, |v, cx| {
+            v.set_mode(AppMode::Chat, window, cx);
+        });
+        window.render_frame(cx);
+
+        // Apply unbind on MoveFolderUp via PreferencesLoaded (same null entry as the Unbind button).
+        let mut prefs_unbind_folder = view.read(cx).state().to_preferences();
+        prefs_unbind_folder.keybindings = vec![KeymapOverrideBlock {
+            context: Some("Shale > ShaleSidebarList".to_owned()),
+            bindings: BTreeMap::from([("alt-up".to_owned(), None)]),
+        }];
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded {
+                    preferences: prefs_unbind_folder,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Focus sidebar list on Alpha (currently index 1) -> Alt+Up does NOT move Alpha up.
+        window.click(("sidebar-folder-name", 1usize), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("sidebar-thread-scroll").focused(), Some(true));
+        assert_eq!(
+            view.read(cx).state().sidebar_focus,
+            Some(SidebarFocusTarget::Folder(f1.id))
+        );
+        window.press("alt-up", cx);
+        window.render_frame(cx);
+        let ids: Vec<_> = view.read(cx).state().folders.iter().map(|f| f.id).collect();
+        assert_eq!(
+            ids,
+            vec![f2.id, f1.id],
+            "unbound MoveFolderUp must not reorder folders on Alt+Up"
+        );
+        assert_eq!(
+            view.read(cx).state().artifact_pane.active_hunk_idx,
+            hunk_after_down,
+            "unbound MoveFolderUp in sidebar list must not trigger PrevDiffHunk"
+        );
+
+        // Focus root -> Alt+Up STILL triggers PrevDiffHunk back to hunk_before!
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.press("alt-up", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.active_hunk_idx,
+            hunk_before,
+            "unbinding MoveFolderUp must not interfere with PrevDiffHunk"
+        );
+
+        // 4. Reverse: unbind PrevDiffHunk in Shale -> Alt+Up on root does not step diff hunk,
+        //    while Alt+Up in sidebar list STILL triggers MoveFolderUp!
+        window.press("alt-down", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.active_hunk_idx,
+            hunk_after_down
+        );
+        let mut prefs_unbind_diff = view.read(cx).state().to_preferences();
+        prefs_unbind_diff.keybindings = vec![KeymapOverrideBlock {
+            context: None,
+            bindings: BTreeMap::from([("alt-up".to_owned(), None)]),
+        }];
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded {
+                    preferences: prefs_unbind_diff,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.press("alt-up", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.active_hunk_idx,
+            hunk_after_down,
+            "unbound PrevDiffHunk must not step diff hunks on Alt+Up"
+        );
+
+        window.click(("sidebar-folder-name", 1usize), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("sidebar-thread-scroll").focused(), Some(true));
+        assert_eq!(
+            view.read(cx).state().sidebar_focus,
+            Some(SidebarFocusTarget::Folder(f1.id))
+        );
+        window.press("alt-up", cx);
+        window.render_frame(cx);
+        let ids: Vec<_> = view.read(cx).state().folders.iter().map(|f| f.id).collect();
+        assert_eq!(
+            ids,
+            vec![f1.id, f2.id],
+            "unbinding PrevDiffHunk must not interfere with MoveFolderUp in sidebar list"
+        );
+    })
+    .unwrap();
+}

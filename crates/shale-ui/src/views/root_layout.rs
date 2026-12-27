@@ -11,17 +11,20 @@ use gpui_kit::{
 use shale_core::{AppCommand, ConversationId, NotificationLevel};
 
 use crate::actions::{
-    ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CopyLastCodeBlock,
-    CopyLastResponse, CycleArtifactViewMode, CyclePaneNext, CyclePanePrev,
-    DeleteActiveConversation, DenyPendingTool, DismissOverlay, EditAndBranch, FocusComposer,
-    FocusSearch, NewChat, NewWindow, NextArtifactVersion, NextDiffHunk, NextSiblingBranch,
-    OpenCommandPalette, OpenGlobalSearch, OpenSettings, PasteRaw, PrevArtifactVersion,
+    ApprovePendingTool, ArchiveActiveConversation, AttachFile, CompactActiveBranch,
+    CopyActiveArtifact, CopyLastCodeBlock, CopyLastResponse, CycleArtifactViewMode, CyclePaneNext,
+    CyclePanePrev, DeleteActiveConversation, DenyPendingTool, DismissOverlay, EditAndBranch,
+    FocusComposer, FocusSearch, IndentFolder, MoveFolderDown, MoveFolderUp, NewChat, NewWindow,
+    NextArtifactVersion, NextDiffHunk, NextSiblingBranch, OpenCommandPalette, OpenGlobalSearch,
+    OpenInspectorRequestTab, OpenSettings, OutdentFolder, PasteRaw, PrevArtifactVersion,
     PrevDiffHunk, PrevSiblingBranch, RegenerateConversationTitle, RegenerateLastResponse,
-    RenameActiveConversation, SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4,
-    SelectPreset5, SelectPreset6, SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt,
-    StopGeneration, ToggleArenaMode, ToggleArtifactPane, ToggleContextBudget, ToggleDictation,
-    ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar,
-    ToggleSystemPromptEditor, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
+    RenameActiveConversation, RevealArenaModels, SelectAllVisibleChats, SelectPreset1,
+    SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6, SelectPreset7,
+    SelectPreset8, SelectPreset9, SendPrompt, StopGeneration, TagActiveConversation,
+    ToggleArchivedFilter, ToggleArenaBlindMode, ToggleArenaMode, ToggleArtifactPane,
+    ToggleContextBudget, ToggleDictation, ToggleInspector, ToggleKeyboardCheatSheet,
+    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::i18n::Translate as _;
 use crate::state::{AppMode, SettingsTab};
@@ -557,6 +560,70 @@ impl Render for ShaleRootView {
                     }
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &ArchiveActiveConversation, window, cx| {
+                    if !this.is_typing_in_input(window, cx) {
+                        this.toggle_archive_active_conversation(cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ToggleArchivedFilter, window, cx| {
+                if !this.is_typing_in_input(window, cx) {
+                    this.toggle_archived_filter(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TagActiveConversation, window, cx| {
+                if !this.is_typing_in_input(window, cx) {
+                    this.begin_tag_active_conversation(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectAllVisibleChats, window, cx| {
+                if !this.is_typing_in_input(window, cx) {
+                    this.select_all_visible_chats(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &MoveFolderUp, window, cx| {
+                let _ =
+                    this.try_move_focused_folder(crate::state::FolderKeyboardMove::Up, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveFolderDown, window, cx| {
+                let _ = this.try_move_focused_folder(
+                    crate::state::FolderKeyboardMove::Down,
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &IndentFolder, window, cx| {
+                let _ = this.try_move_focused_folder(
+                    crate::state::FolderKeyboardMove::Indent,
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &OutdentFolder, window, cx| {
+                let _ = this.try_move_focused_folder(
+                    crate::state::FolderKeyboardMove::Outdent,
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleArenaBlindMode, _, cx| {
+                if this.arena_shortcuts_enabled() {
+                    this.state.toggle_arena_blind_mode();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RevealArenaModels, _, cx| {
+                if this.arena_shortcuts_enabled() && this.state.is_arena_blind_hidden() {
+                    this.state.reveal_arena_blind_models();
+                    cx.notify();
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &OpenInspectorRequestTab, window, cx| {
+                    this.open_inspector_request_tab(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
                 this.stop_generation(cx);
             }))
@@ -581,20 +648,13 @@ impl Render for ShaleRootView {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &PrevDiffHunk, window, cx| {
-                if this.try_move_focused_folder(crate::state::FolderKeyboardMove::Up, window, cx) {
-                    return;
-                }
+            .on_action(cx.listener(|this, _: &PrevDiffHunk, _, cx| {
                 if this.state.artifact_pane.open {
                     this.state.step_diff_hunk(-1);
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &NextDiffHunk, window, cx| {
-                if this.try_move_focused_folder(crate::state::FolderKeyboardMove::Down, window, cx)
-                {
-                    return;
-                }
+            .on_action(cx.listener(|this, _: &NextDiffHunk, _, cx| {
                 if this.state.artifact_pane.open {
                     this.state.step_diff_hunk(1);
                     cx.notify();

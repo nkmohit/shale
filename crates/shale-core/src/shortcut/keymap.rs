@@ -219,6 +219,44 @@ pub fn reset_action_keybinding(blocks: &mut Vec<KeymapOverrideBlock>, action: &s
     sanitize_keymap_overrides(blocks);
 }
 
+/// Records an explicit unbind (`keystroke -> None`) in `blocks` for `context`, matching
+/// `keymap.json`'s `"keystroke": null` unbind support.
+///
+/// Clears any existing entry for `keystroke` sharing the same effective context so `None` and
+/// `Some("Shale")` do not keep duplicate entries, then inserts `keystroke -> None`.
+pub fn set_keystroke_unbind(
+    blocks: &mut Vec<KeymapOverrideBlock>,
+    context: Option<&str>,
+    keystroke: &str,
+) {
+    let target_ctx = context
+        .map(clean_token)
+        .filter(|ctx| !ctx.is_empty() && ctx != DEFAULT_KEYMAP_CONTEXT);
+    let target_effective_ctx = target_ctx.as_deref().unwrap_or(DEFAULT_KEYMAP_CONTEXT);
+    let target_key = clean_token(keystroke);
+    if target_key.is_empty() {
+        return;
+    }
+
+    for block in blocks.iter_mut() {
+        if block.effective_context() == target_effective_ctx {
+            block.bindings.remove(&target_key);
+        }
+    }
+
+    if let Some(block) = blocks.iter_mut().find(|block| block.context == target_ctx) {
+        block.bindings.insert(target_key, None);
+    } else {
+        let mut bindings = BTreeMap::new();
+        bindings.insert(target_key, None);
+        blocks.push(KeymapOverrideBlock {
+            context: target_ctx,
+            bindings,
+        });
+    }
+    sanitize_keymap_overrides(blocks);
+}
+
 /// Returns `true` when `blocks` contains an explicit binding override targeting `action`.
 #[must_use]
 pub fn keymap_overrides_action(blocks: &[KeymapOverrideBlock], action: &str) -> bool {
@@ -519,5 +557,28 @@ mod tests {
                     && b.bindings.get("ctrl-alt-b") == Some(&None)),
             "unrelated context unbind must be preserved"
         );
+    }
+
+    #[test]
+    fn set_keystroke_unbind_scopes_contexts_and_deduplicates_default_context() {
+        let mut blocks = vec![KeymapOverrideBlock {
+            context: Some("Shale".to_owned()),
+            bindings: BTreeMap::from([(
+                "ctrl-b".to_owned(),
+                Some("shale::ToggleSidebar".to_owned()),
+            )]),
+        }];
+        set_keystroke_unbind(&mut blocks, Some("Shale"), "ctrl-b");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].context, None);
+        assert_eq!(blocks[0].bindings.get("ctrl-b"), Some(&None));
+
+        set_keystroke_unbind(&mut blocks, Some("Shale > ShaleSidebarList"), "alt-up");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[1].context.as_deref(),
+            Some("Shale > ShaleSidebarList")
+        );
+        assert_eq!(blocks[1].bindings.get("alt-up"), Some(&None));
     }
 }

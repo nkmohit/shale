@@ -3276,10 +3276,215 @@ fn settings_keybindings_compact_1024x700_at_140_zoom_keeps_controls_in_bounds(
         );
         assert_in_horizontal_bounds(
             window,
+            "keybinding-unbind-shale::ToggleSidebar",
+            left,
+            right,
+            "1024x700@140%",
+        );
+        assert_in_horizontal_bounds(
+            window,
             "keybinding-reset-shale::ToggleSidebar",
             left,
             right,
             "1024x700@140%",
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_keybindings_unbind_button_rebind_reset_and_file_override_flow(cx: &mut TestAppContext) {
+    use shale_core::shortcut::KeymapOverrideBlock;
+    use std::collections::BTreeMap;
+
+    let mut state = demo_showcase_state();
+    state.providers_loaded = true;
+    state.presets_loaded = true;
+    state.preferences_hydrated = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    state.sidebar_collapsed = false;
+    state.file_keybindings = vec![KeymapOverrideBlock {
+        context: Some("Shale".to_owned()),
+        bindings: BTreeMap::from([(
+            "alt-shift-f".to_owned(),
+            Some("shale::OpenGlobalSearch".to_owned()),
+        )]),
+    }];
+    let (handle, view, commands) = mount_state(cx, state, size(px(1440.), px(900.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let prefs = view.read(cx).state().to_preferences();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Bound actions show Unbind; unbound-by-default actions do not.
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ToggleSidebar", cx);
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleSidebar")
+                .is_some()
+        );
+        scroll_settings_until_visible(window, "keybinding-row-shale::ToggleArenaBlindMode", cx);
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleArenaBlindMode")
+                .is_none(),
+            "already-unbound action must not render an Unbind button"
+        );
+
+        // 1. Unbind ToggleSidebar via UI button -> chip shows Unbound, Reset appears, default key stops firing.
+        commands.lock().unwrap().clear();
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ToggleSidebar", cx);
+        window.click("keybinding-unbind-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::ToggleSidebar").label(),
+            Some("Toggle sidebar: Unbound")
+        );
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleSidebar")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("keybinding-reset-shale::ToggleSidebar")
+                .is_some()
+        );
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SavePreferences { preferences, .. }
+                    if preferences
+                        .keybindings
+                        .iter()
+                        .any(|b| b.bindings.values().any(Option::is_none))
+            )),
+            "clicking Unbind must persist a null unbind override matching keymap.json"
+        );
+
+        let before = view.read(cx).state().sidebar_collapsed;
+        window.press(&mod_shortcut("b"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().sidebar_collapsed,
+            before,
+            "unbound ToggleSidebar shortcut must not fire"
+        );
+
+        // Cheat sheet drops the unbound row.
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("cheatsheet-row-Toggle sidebar").is_none(),
+            "unbound shortcut must not appear in cheat sheet"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 2. Clicking Reset restores ToggleSidebar's default binding.
+        scroll_settings_until_visible(window, "keybinding-reset-shale::ToggleSidebar", cx);
+        window.click("keybinding-reset-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleSidebar")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("keybinding-reset-shale::ToggleSidebar")
+                .is_none()
+        );
+        window.press(&mod_shortcut("b"), cx);
+        window.render_frame(cx);
+        assert_ne!(view.read(cx).state().sidebar_collapsed, before);
+        window.press(&mod_shortcut("b"), cx);
+        window.render_frame(cx);
+
+        // 3. Unbind a keymap.json-overridden action (OpenGlobalSearch) and verify Reset restores keymap.json.
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::OpenGlobalSearch", cx);
+        window.click("keybinding-unbind-shale::OpenGlobalSearch", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenGlobalSearch")
+                .label(),
+            Some("Search all chats: Unbound")
+        );
+        window.press("alt-shift-f", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().global_search_open,
+            "unbound keymap.json chord must not open Global Search"
+        );
+        scroll_settings_until_visible(window, "keybinding-reset-shale::OpenGlobalSearch", cx);
+        window.click("keybinding-reset-shale::OpenGlobalSearch", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenGlobalSearch")
+                .label(),
+            Some(if cfg!(target_os = "macos") {
+                "Search all chats: ⌥⇧F"
+            } else {
+                "Search all chats: Alt+Shift+F"
+            })
+        );
+
+        // 4. Record a custom binding on an unbound-by-default action (ToggleArenaBlindMode),
+        //    verify it appears in the Cheat Sheet, then Unbind cleans it up completely.
+        scroll_settings_until_visible(window, "keybinding-record-shale::ToggleArenaBlindMode", cx);
+        window.click("keybinding-record-shale::ToggleArenaBlindMode", cx);
+        window.render_frame(cx);
+        window.press("alt-shift-b", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::ToggleArenaBlindMode")
+                .label(),
+            Some(if cfg!(target_os = "macos") {
+                "Toggle Arena blind mode: ⌥⇧B"
+            } else {
+                "Toggle Arena blind mode: Alt+Shift+B"
+            })
+        );
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleArenaBlindMode")
+                .is_some()
+        );
+
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("cheatsheet-row-Toggle Arena blind mode")
+                .is_some(),
+            "custom-bound Arena blind mode must appear in cheat sheet"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ToggleArenaBlindMode", cx);
+        window.click("keybinding-unbind-shale::ToggleArenaBlindMode", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::ToggleArenaBlindMode")
+                .label(),
+            Some("Toggle Arena blind mode: Unbound")
+        );
+        assert!(
+            view.read(cx).state().keybindings.is_empty(),
+            "unbinding a custom-only binding on an unbound-by-default action leaves clean empty overrides"
         );
     })
     .unwrap();

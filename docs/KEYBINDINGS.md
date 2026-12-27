@@ -29,9 +29,21 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 | Focus composer | `⌘L` | `Ctrl+L` | `FocusComposer` | Moves focus to the chat message composer |
 | Toggle sidebar | `⌘B` | `Ctrl+B` | `ToggleSidebar` | Shows or collapses the chat sidebar |
 | Toggle inspector | `⌘I` | `Ctrl+I` | `ToggleInspector` | Shows or hides the Inspector (parameters, usage, MCP, branch map) |
+| Open Inspector Request tab | — | — | `OpenInspectorRequestTab` | Opens the Inspector panel on the redacted Request tab for the active message |
 | Next / previous workspace region | `F6 / ⇧F6` | `F6 / Shift+F6` | `CyclePaneNext`, `CyclePanePrev` | Moves focus between the sidebar, chat messages, MCP request, composer, and Inspector |
 | Keyboard shortcuts | `⌘/` | `Ctrl+/` | `ToggleKeyboardCheatSheet` | Shows or hides the keyboard cheat sheet |
 | Dismiss overlay / cancel edit | `Esc` | `Esc` | `DismissOverlay` | Closes the open overlay, menu, or find bar, or cancels a pending delete confirmation. Otherwise cancels Edit & branch, then closes the artifact pane |
+
+### Sidebar & folders
+
+| Action | macOS | Windows / Linux | GPUI Action (`shale::*`) | Notes |
+| --- | --- | --- | --- | --- |
+| Archive / unarchive active chat | — | — | `ArchiveActiveConversation` | Archives the active chat, or restores it if already archived |
+| Toggle archived filter | — | — | `ToggleArchivedFilter` | Shows or hides archived chats in the sidebar and sidebar search |
+| Tag active chat | — | — | `TagActiveConversation` | Opens the inline tag input for the active chat in the sidebar |
+| Select all visible chats | — | — | `SelectAllVisibleChats` | Selects all visible chats in the sidebar for bulk actions |
+| Move folder up / down | `⌥↑ / ⌥↓` | `Alt+Up / Alt+Down` | `MoveFolderUp`, `MoveFolderDown` | Reorders the focused sidebar folder among its siblings while the sidebar list has focus |
+| Indent / outdent folder | `⌥→ / ⌥←` | `Alt+Right / Alt+Left` | `IndentFolder`, `OutdentFolder` | Nests the focused sidebar folder under the folder above it or moves it up one level while the sidebar list has focus |
 
 ### Composer & streaming
 
@@ -66,6 +78,13 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 | Compact & summarize branch | `⌘⇧M` | `Ctrl+Shift+M` | `CompactActiveBranch` | Summarizes the active branch into a new continuation branch |
 | Regenerate title | `⌘⇧R` | `Ctrl+Shift+R` | `RegenerateConversationTitle` | Generates a new title for the chat |
 | Select preset 1–9 | `⌘1 – ⌘9` | `Ctrl+1 – Ctrl+9` | `SelectPreset1` – `SelectPreset9` | Applies the preset assigned to that slot. See [Presets](#presets) |
+
+### Arena
+
+| Action | macOS | Windows / Linux | GPUI Action (`shale::*`) | Notes |
+| --- | --- | --- | --- | --- |
+| Toggle Arena blind mode | — | — | `ToggleArenaBlindMode` | Hides or shows model names, badges, and costs in Arena until you vote or reveal |
+| Reveal Arena models | — | — | `RevealArenaModels` | Reveals hidden model names and metrics in a blind Arena session without voting |
 
 ### Artifacts
 

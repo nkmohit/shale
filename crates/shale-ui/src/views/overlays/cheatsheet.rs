@@ -155,6 +155,14 @@ impl ShaleRootView {
                                                         cx,
                                                     ))
                                                     .children(render_section(
+                                                        ShortcutSection::Sidebar,
+                                                        cx,
+                                                    ))
+                                                    .children(render_section(
+                                                        ShortcutSection::Arena,
+                                                        cx,
+                                                    ))
+                                                    .children(render_section(
                                                         ShortcutSection::Appearance,
                                                         cx,
                                                     ))
