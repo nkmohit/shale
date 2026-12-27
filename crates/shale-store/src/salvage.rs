@@ -375,6 +375,7 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
     // Adds only what is missing.
     dest.execute_batch(branch_choices_backfill())?;
     repair_knowledge(dest, &mut report)?;
+    repair_conversation_tags(dest)?;
     dest.execute_batch(REBUILD_DERIVED_DATA)?;
 
     report.conversations = count_rows(dest, "conversations")?;
@@ -428,11 +429,7 @@ SET message_count = (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c
         SELECT substr(m.content, 1, 160) FROM messages m
         WHERE m.conversation_id = conversations.id
         ORDER BY m.created_at DESC, m.seq DESC LIMIT 1
-    ),
-    tags_json = COALESCE((
-        SELECT json_group_array(tag)
-        FROM (SELECT tag FROM conversation_tags ct WHERE ct.conversation_id = conversations.id ORDER BY ct.tag)
-    ), '[]');
+    );
 INSERT INTO messages_fts(rowid, content, reasoning, tool_text, attachment_text, conversation_id, message_id)
 SELECT seq,
        shale_fts_text(content),
@@ -832,6 +829,87 @@ fn repair_conversations(dest: &Transaction<'_>) -> StoreResult<()> {
             cursor = parent;
         }
         verified_acyclic.extend(path);
+    }
+    Ok(())
+}
+
+/// Extracts any valid string tag candidates from a surviving `conversations.tags_json`
+/// cell, ignoring malformed JSON, non-array payloads, and non-string entries.
+fn parse_surviving_tags_json(raw: ValueRef<'_>) -> Vec<String> {
+    let Ok(text) = raw.as_str() else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(tag) => Some(tag),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Reconciles `conversation_tags` and `conversations.tags_json` for every surviving
+/// conversation.
+///
+/// Valid normalized tags from both sources are unioned (preserving surviving
+/// `conversation_tags` rows first and filling up to `MAX_TAGS_PER_CONVERSATION`
+/// from valid `conversations.tags_json` entries), sorted canonically, and written
+/// back to both `conversation_tags` and `conversations.tags_json`.
+fn repair_conversation_tags(dest: &Transaction<'_>) -> StoreResult<()> {
+    let mut tags_by_conversation: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = dest.prepare("SELECT conversation_id, tag FROM conversation_tags")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let conversation_id: String = row.get(0)?;
+            let tag: String = row.get(1)?;
+            tags_by_conversation
+                .entry(conversation_id)
+                .or_default()
+                .push(tag);
+        }
+    }
+
+    let mut conversations: Vec<(String, Vec<String>)> = Vec::new();
+    {
+        let mut stmt = dest.prepare("SELECT id, tags_json FROM conversations")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let json_tags = parse_surviving_tags_json(row.get_ref(1)?);
+            conversations.push((id, json_tags));
+        }
+    }
+
+    dest.execute("DELETE FROM conversation_tags", [])?;
+    let mut insert_tag =
+        dest.prepare("INSERT INTO conversation_tags (conversation_id, tag) VALUES (?1, ?2)")?;
+    let mut update_tags_json =
+        dest.prepare("UPDATE conversations SET tags_json = ?2 WHERE id = ?1")?;
+
+    for (id, json_tags) in conversations {
+        let mut merged =
+            shale_core::normalize_tags(tags_by_conversation.remove(&id).unwrap_or_default());
+        if merged.len() < shale_core::MAX_TAGS_PER_CONVERSATION {
+            for tag in shale_core::normalize_tags(json_tags) {
+                if merged.len() >= shale_core::MAX_TAGS_PER_CONVERSATION {
+                    break;
+                }
+                if !merged.contains(&tag) {
+                    merged.push(tag);
+                }
+            }
+            merged.sort();
+        }
+        for tag in &merged {
+            insert_tag.execute(params![&id, tag])?;
+        }
+        let tags_json = serde_json::to_string(&merged)?;
+        update_tags_json.execute(params![&id, tags_json])?;
     }
     Ok(())
 }

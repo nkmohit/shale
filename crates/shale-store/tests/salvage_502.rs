@@ -1036,3 +1036,232 @@ fn request_snapshots_are_kept_only_for_matching_messages() {
         None
     );
 }
+
+#[test]
+fn damaged_or_empty_conversation_tags_recovers_surviving_tags_json() {
+    // (a1) Physically damaged `conversation_tags` B-tree while `conversations.tags_json` survives.
+    let library = Library::create();
+    let store = open(&library.path);
+    let conv_a = library.conversations[0];
+    let conv_b = library.conversations[1];
+    store
+        .set_conversation_tags(conv_a, &["rust".into(), "work".into()])
+        .expect("set tags a");
+    store
+        .set_conversation_tags(conv_b, &["rust".into()])
+        .expect("set tags b");
+    checkpoint_store_wal(&store).expect("checkpoint");
+    drop(store);
+
+    library.overwrite_page(library.root_page("conversation_tags"));
+    let (store, report) = library.salvage();
+    assert!(
+        report.incomplete_tables.contains(&"conversation_tags"),
+        "expected conversation_tags in incomplete_tables: {:?}",
+        report.incomplete_tables
+    );
+    assert_eq!(
+        store.get_conversation(conv_a).expect("conv a").tags,
+        vec!["rust", "work"]
+    );
+    assert_eq!(
+        store.get_conversation_summary(conv_a).expect("sum a").tags,
+        vec!["rust", "work"]
+    );
+    assert_eq!(
+        store.get_conversation(conv_b).expect("conv b").tags,
+        vec!["rust"]
+    );
+    assert_eq!(
+        store.list_tags().expect("list tags"),
+        vec![("rust".to_owned(), 2), ("work".to_owned(), 1)]
+    );
+    assert_eq!(
+        store
+            .list_conversations_by_tag("work")
+            .expect("by tag")
+            .into_iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        vec![conv_a]
+    );
+
+    // (a2) Truncated/empty `conversation_tags` with unnormalized, duplicate, invalid, and excess
+    // entries in `conversations.tags_json` is normalized, deduplicated, sorted, and capped.
+    let library = Library::create();
+    let conv_c = library.conversations[0];
+    let mut excess_tags: Vec<String> = (0..(shale_core::MAX_TAGS_PER_CONVERSATION + 4))
+        .map(|i| format!("  #Tag {i:02} "))
+        .collect();
+    excess_tags.push("tag-00".to_owned());
+    excess_tags.push("   ###  ".to_owned());
+    let raw_json = serde_json::to_string(&excess_tags).expect("serialize tags");
+    library.sql(&format!(
+        "DELETE FROM conversation_tags;
+         UPDATE conversations SET tags_json = '{}' WHERE id = '{conv_c}';",
+        raw_json.replace('\'', "''")
+    ));
+
+    let (store, _) = library.salvage();
+    let expected: Vec<String> = (0..shale_core::MAX_TAGS_PER_CONVERSATION)
+        .map(|i| format!("tag-{i:02}"))
+        .collect();
+    assert_eq!(
+        store.get_conversation(conv_c).expect("conv c").tags,
+        expected
+    );
+    assert_eq!(
+        store
+            .list_tags()
+            .expect("list tags")
+            .into_iter()
+            .map(|(tag, count)| {
+                assert_eq!(count, 1);
+                tag
+            })
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn partial_conversation_tags_and_tags_json_are_merged_cleanly() {
+    let library = Library::create();
+    let store = open(&library.path);
+    let conv_merged = library.conversations[0];
+    let conv_stale_json = library.conversations[1];
+    store
+        .set_conversation_tags(conv_merged, &["alpha".into(), "gamma".into()])
+        .expect("set merged tags");
+    store
+        .set_conversation_tags(conv_stale_json, &["kept-a".into(), "kept-b".into()])
+        .expect("set stale tags");
+    checkpoint_store_wal(&store).expect("checkpoint");
+    drop(store);
+
+    // Drop one row from `conversation_tags` while `tags_json` holds extra valid tags, and
+    // verify stale `tags_json = '[]'` still rebuilds from `conversation_tags`.
+    library.sql(&format!(
+        "DELETE FROM conversation_tags WHERE conversation_id = '{conv_merged}' AND tag = 'alpha';
+         UPDATE conversations
+         SET tags_json = '[\"  #Beta \", \"gamma\", \"Delta\"]'
+         WHERE id = '{conv_merged}';
+         UPDATE conversations SET tags_json = '[]' WHERE id = '{conv_stale_json}';"
+    ));
+
+    let (store, report) = library.salvage();
+    assert!(
+        report.incomplete_tables.is_empty(),
+        "unexpected incomplete_tables: {:?}",
+        report.incomplete_tables
+    );
+    assert_eq!(
+        store.get_conversation(conv_merged).expect("merged").tags,
+        vec!["beta", "delta", "gamma"]
+    );
+    assert_eq!(
+        store.get_conversation(conv_stale_json).expect("stale").tags,
+        vec!["kept-a", "kept-b"]
+    );
+    assert_eq!(
+        store.list_tags().expect("list tags"),
+        vec![
+            ("beta".to_owned(), 1),
+            ("delta".to_owned(), 1),
+            ("gamma".to_owned(), 1),
+            ("kept-a".to_owned(), 1),
+            ("kept-b".to_owned(), 1),
+        ]
+    );
+    assert_eq!(
+        store
+            .list_conversations_by_tag("beta")
+            .expect("by beta")
+            .into_iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        vec![conv_merged]
+    );
+}
+
+#[test]
+fn malformed_tags_json_is_repaired_without_losing_conversation_tags() {
+    let library = Library::create();
+    let store = open(&library.path);
+    let conv_bad_json = library.conversations[0];
+    let conv_non_array = library.conversations[1];
+    let conv_mixed = library.conversations[2];
+    let conv_blob = library.conversations[3];
+    // Include an empty conversation (no messages) to verify malformed `tags_json` does not
+    // cause `drop_undecodable_rows` to discard the conversation row or its tags.
+    let empty_conv = Conversation::new("Empty Tagged Chat");
+    store.create_conversation(&empty_conv).expect("empty chat");
+
+    store
+        .set_conversation_tags(conv_bad_json, &["alpha".into(), "beta".into()])
+        .expect("tags bad json");
+    store
+        .set_conversation_tags(conv_non_array, &["gamma".into()])
+        .expect("tags non array");
+    store
+        .set_conversation_tags(conv_mixed, &["delta".into()])
+        .expect("tags mixed");
+    store
+        .set_conversation_tags(conv_blob, &["zeta".into()])
+        .expect("tags blob");
+    store
+        .set_conversation_tags(empty_conv.id, &["solo".into()])
+        .expect("tags empty");
+    checkpoint_store_wal(&store).expect("checkpoint");
+    drop(store);
+
+    library.sql(&format!(
+        "UPDATE conversations SET tags_json = '{{not valid json' WHERE id = '{conv_bad_json}';
+         UPDATE conversations SET tags_json = '{{\"tag\": \"nope\"}}' WHERE id = '{conv_non_array}';
+         UPDATE conversations SET tags_json = '[\"  #Rescued Tag \", 42, null, \"###\"]' WHERE id = '{conv_mixed}';
+         UPDATE conversations SET tags_json = x'ff' WHERE id = '{conv_blob}';
+         UPDATE conversations SET tags_json = '[unterminated' WHERE id = '{}';",
+        empty_conv.id
+    ));
+
+    let (store, report) = library.salvage();
+    assert!(
+        report.incomplete_tables.is_empty(),
+        "unexpected incomplete_tables: {:?}",
+        report.incomplete_tables
+    );
+    assert_eq!(report.missing_conversations, NOTHING_MISSING);
+
+    let loaded_bad = store.get_conversation(conv_bad_json).expect("bad json");
+    assert_eq!(loaded_bad.title, "Chat 0");
+    assert_eq!(loaded_bad.tags, vec!["alpha", "beta"]);
+
+    let loaded_non_array = store.get_conversation(conv_non_array).expect("non array");
+    assert_eq!(loaded_non_array.title, "Chat 1");
+    assert_eq!(loaded_non_array.tags, vec!["gamma"]);
+
+    let loaded_mixed = store.get_conversation(conv_mixed).expect("mixed");
+    assert_eq!(loaded_mixed.title, "Chat 2");
+    assert_eq!(loaded_mixed.tags, vec!["delta", "rescued-tag"]);
+
+    let loaded_blob = store.get_conversation(conv_blob).expect("blob");
+    assert_eq!(loaded_blob.title, "Chat 3");
+    assert_eq!(loaded_blob.tags, vec!["zeta"]);
+
+    let loaded_empty = store.get_conversation(empty_conv.id).expect("empty");
+    assert_eq!(loaded_empty.title, "Empty Tagged Chat");
+    assert_eq!(loaded_empty.tags, vec!["solo"]);
+
+    assert_eq!(
+        store.list_tags().expect("list tags"),
+        vec![
+            ("alpha".to_owned(), 1),
+            ("beta".to_owned(), 1),
+            ("delta".to_owned(), 1),
+            ("gamma".to_owned(), 1),
+            ("rescued-tag".to_owned(), 1),
+            ("solo".to_owned(), 1),
+            ("zeta".to_owned(), 1),
+        ]
+    );
+}

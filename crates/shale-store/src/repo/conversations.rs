@@ -28,6 +28,11 @@ use super::{
     validate_message_in_conversation, validate_parent_in_conversation,
 };
 
+pub(super) const CONVERSATION_COLUMNS_WITHOUT_TAGS: &str =
+    "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf,
+     provider_id, provider_kind, model_id, endpoint_class, scanned_url, model_chosen, params_json,
+     folder_context_json, archived";
+
 pub(super) const CONVERSATION_COLUMNS: &str =
     "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf,
      provider_id, provider_kind, model_id, endpoint_class, scanned_url, model_chosen, params_json,
@@ -55,7 +60,7 @@ pub(super) struct ConversationRow {
 }
 
 impl ConversationRow {
-    pub(super) fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
+    pub(super) fn read_without_tags(r: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -74,8 +79,14 @@ impl ConversationRow {
             params_json: r.get(14)?,
             folder_context_json: r.get(15)?,
             archived: r.get(16)?,
-            tags_json: r.get(17)?,
+            tags_json: "[]".to_owned(),
         })
+    }
+
+    pub(super) fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
+        let mut row = Self::read_without_tags(r)?;
+        row.tags_json = r.get(17)?;
+        Ok(row)
     }
 
     pub(super) fn into_conversation(self) -> StoreResult<Conversation> {
