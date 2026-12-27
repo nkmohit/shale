@@ -27,6 +27,19 @@ ignore = [
     # No patched chrono release exists. Moving call sites to jiff or time is a
     # separate migration; this ignore is scoped to that advisory id.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no fixed release; jiff/time migration is out of scope for the supply-chain check.", expiry = "2027-06-14" },
+    # zbus 6.x is patched at 6.9.0 (covering oo7, notify-rust, and ashpd 0.14).
+    # No patched zbus 5.x release exists (latest is 5.19.0); accesskit_unix
+    # (through 0.24.2), atspi (latest 0.30.0), and gpui-kit's ashpd 0.13 line
+    # still require zbus 5. Shale is a desktop client on the user session bus
+    # rather than a system-bus service. Remove once upstream moves to zbus 6 or
+    # backports a 5.x fix.
+    { id = "RUSTSEC-2026-0724", reason = "No patched zbus 5.x release exists; transitive via gpui-kit's accesskit_unix/atspi/ashpd 0.13 stack and shale-app Linux dev-tests. zbus 6.x is upgraded to 6.9.0.", allow = [
+        "accesskit_unix@0.22.1",
+        "ashpd@0.13.13",
+        "atspi-common@0.13.0",
+        "atspi-proxies@0.13.0",
+        "shale-app@0.1.0",
+    ], expiry = "2027-03-27" },
 ]
 
 [licenses]
