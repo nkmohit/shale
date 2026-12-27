@@ -1202,14 +1202,13 @@ fn find_closing_pem_quote(line_rest: &str, quote: HeaderQuote) -> Option<usize> 
                             continue;
                         }
                         if bs % 4 == 1 {
-                            // Only close on `\"` when followed by a JSON delimiter, outer
-                            // quote, or end of line so literal `\"note\"` before key material
-                            // never terminates early.
-                            if is_json_escaped_quote_delimiter_after(bytes, idx + bs + 1) {
-                                return Some(idx + bs - 1);
-                            }
-                            idx += bs + 1;
-                            continue;
+                            // Inside a genuine JSON-escaped string, every inner quote is `\\\"`
+                            // (`bs % 4 == 3`), so the first `bs % 4 == 1` `\"` must close the
+                            // string. If it is not followed by a JSON delimiter, outer quote, or
+                            // end of line, this line is not a valid JSON-escaped string — fail
+                            // closed immediately rather than matching a later `\"` before `,`/`}`/`]`.
+                            return is_json_escaped_quote_delimiter_after(bytes, idx + bs + 1)
+                                .then_some(idx + bs - 1);
                         }
                         // Even backslashes before an unescaped `"`: outer string ended.
                         return Some(idx + bs);
@@ -1227,6 +1226,49 @@ fn find_closing_pem_quote(line_rest: &str, quote: HeaderQuote) -> Option<usize> 
     None
 }
 
+#[derive(Clone, Copy)]
+struct PemNextLineInfo {
+    nl_pos: usize,
+    next_line_is_eof: bool,
+    next_line_cont_non_last: bool,
+    next_line_cont_last: bool,
+}
+
+#[derive(Default)]
+struct PemNextLineCache {
+    /// Cached next `'\n'` at or after the previous monotonic `scan` offset:
+    /// `None` = not yet searched, `Some(None)` = no `'\n'` remains to EOF,
+    /// `Some(Some(info))` = cached next newline and continuation classification of the line after it.
+    cached: Option<Option<PemNextLineInfo>>,
+}
+
+impl PemNextLineCache {
+    fn line_after(&mut self, input: &str, scan: usize) -> Option<PemNextLineInfo> {
+        match self.cached {
+            Some(None) => return None,
+            Some(Some(info)) if info.nl_pos >= scan => return Some(info),
+            _ => {}
+        }
+        let Some(nl_rel) = input[scan..].find('\n') else {
+            self.cached = Some(None);
+            return None;
+        };
+        let nl_pos = scan + nl_rel;
+        let next_line_start = nl_pos + 1;
+        let next_nl = input[next_line_start..].find('\n');
+        let next_line_end = next_nl.map_or(input.len(), |rel| next_line_start + rel);
+        let next_line = input[next_line_start..next_line_end].trim();
+        let info = PemNextLineInfo {
+            nl_pos,
+            next_line_is_eof: next_nl.is_none(),
+            next_line_cont_non_last: is_pem_continuation_line(next_line, false),
+            next_line_cont_last: is_pem_continuation_line(next_line, true),
+        };
+        self.cached = Some(Some(info));
+        Some(info)
+    }
+}
+
 fn redact_pem_private_keys(input: &str) -> String {
     const BEGIN_MARKER: &str = "-----BEGIN ";
     const END_MARKER: &str = "-----END ";
@@ -1240,6 +1282,8 @@ fn redact_pem_private_keys(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
     let mut quote_tracker = LineQuoteTracker::default();
+    let mut no_more_private_key_ends = false;
+    let mut next_line_cache = PemNextLineCache::default();
 
     while let Some(rel_begin) = input[cursor..].find(BEGIN_MARKER) {
         let begin_pos = cursor + rel_begin;
@@ -1273,24 +1317,29 @@ fn redact_pem_private_keys(input: &str) -> String {
         out.push_str(REDACTED_PRIVATE_KEY);
 
         let mut matched_end = None;
-        let mut end_search = header_end;
-        while let Some(rel_end) = input[end_search..].find(END_MARKER) {
-            let end_pos = end_search + rel_end;
-            let end_label_start = end_pos + END_MARKER.len();
-            let end_limit = floor_char_boundary(input, end_label_start.saturating_add(512));
-            let end_line = input[end_label_start..end_limit]
-                .split('\n')
-                .next()
-                .unwrap_or("");
-            if let Some(end_dash) = end_line.find(DASHES)
-                && end_line[..end_dash]
-                    .to_ascii_uppercase()
-                    .contains("PRIVATE KEY")
-            {
-                matched_end = Some(end_label_start + end_dash + DASHES.len());
-                break;
+        if !no_more_private_key_ends {
+            let mut end_search = header_end;
+            while let Some(rel_end) = input[end_search..].find(END_MARKER) {
+                let end_pos = end_search + rel_end;
+                let end_label_start = end_pos + END_MARKER.len();
+                let end_limit = floor_char_boundary(input, end_label_start.saturating_add(512));
+                let end_line = input[end_label_start..end_limit]
+                    .split('\n')
+                    .next()
+                    .unwrap_or("");
+                if let Some(end_dash) = end_line.find(DASHES)
+                    && end_line[..end_dash]
+                        .to_ascii_uppercase()
+                        .contains("PRIVATE KEY")
+                {
+                    matched_end = Some(end_label_start + end_dash + DASHES.len());
+                    break;
+                }
+                end_search = end_label_start;
             }
-            end_search = end_label_start;
+            if matched_end.is_none() {
+                no_more_private_key_ends = true;
+            }
         }
 
         if let Some(block_end) = matched_end {
@@ -1300,13 +1349,8 @@ fn redact_pem_private_keys(input: &str) -> String {
 
         // Unclosed PEM block: consume remaining base64/header lines or JSON-escaped tail.
         let mut scan = header_end;
-        if let Some(nl_rel) = input[scan..].find('\n') {
-            let line_rest = &input[scan..scan + nl_rel];
-            let next_line_start = scan + nl_rel + 1;
-            let next_line_end = input[next_line_start..]
-                .find('\n')
-                .map_or(input.len(), |rel| next_line_start + rel);
-            let next_line = input[next_line_start..next_line_end].trim();
+        if let Some(nl_info) = next_line_cache.line_after(input, scan) {
+            let line_rest = &input[scan..nl_info.nl_pos];
             // Only treat an unescaped closing quote as ending a JSON string when the PEM
             // started inside quotes and no PEM continuation line follows `\n`.
             if let Some(quote) = pem_quote
@@ -1316,14 +1360,19 @@ fn redact_pem_private_keys(input: &str) -> String {
                     quote_rel + quote_closing_len(line_rest.as_bytes(), quote_rel, quote);
                 let json_delimited =
                     is_json_structural_delimiter_after(line_rest.as_bytes(), after_quote);
-                let is_last_line = !json_delimited && next_line_end == input.len();
-                if !is_pem_continuation_line(next_line, is_last_line) {
+                let is_last_line = !json_delimited && nl_info.next_line_is_eof;
+                let next_is_continuation = if is_last_line {
+                    nl_info.next_line_cont_last
+                } else {
+                    nl_info.next_line_cont_non_last
+                };
+                if !next_is_continuation {
                     cursor = scan + quote_rel;
                     continue;
                 }
             }
             out.push('\n');
-            scan = next_line_start;
+            scan = nl_info.nl_pos + 1;
         } else {
             let line_rest = &input[scan..];
             if let Some(quote) = pem_quote
@@ -1358,25 +1407,31 @@ fn redact_pem_private_keys(input: &str) -> String {
     out
 }
 
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 fn is_pem_continuation_line(trimmed: &str, is_last_line: bool) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.starts_with("PROC-TYPE:")
-        || upper.starts_with("DEK-INFO:")
-        || upper.starts_with("VERSION:")
-        || upper.starts_with("COMMENT:")
+    let bytes = trimmed.as_bytes();
+    if starts_with_ignore_ascii_case(bytes, b"PROC-TYPE:")
+        || starts_with_ignore_ascii_case(bytes, b"DEK-INFO:")
+        || starts_with_ignore_ascii_case(bytes, b"VERSION:")
+        || starts_with_ignore_ascii_case(bytes, b"COMMENT:")
     {
         return true;
     }
-    if !trimmed
-        .bytes()
+    if !bytes
+        .iter()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
     {
         return false;
     }
-    trimmed.len() >= 16 || is_last_line || has_mixed_token_chars(trimmed.as_bytes())
+    trimmed.len() >= 16 || is_last_line || has_mixed_token_chars(bytes)
 }
 
 fn redact_inline_request_secrets(input: &str) -> String {
@@ -1587,8 +1642,8 @@ struct JsonArrayScan {
 }
 
 /// Peeks inside a bracketed array for an unquoted HTTP header value to detect whether its
-/// string elements are JSON-escaped (`\"...\"`), skipping whitespace, nested `[`/`{`, and
-/// leading primitives until the first quote or closing `]`.
+/// string elements are JSON-escaped (`\"...\"`), skipping whitespace (including JSON-escaped
+/// `\n`/`\r`/`\t`), nested `[`/`{`, and leading primitives until the first quote or closing `]`.
 fn array_starts_with_escaped_json_strings(bytes: &[u8], start: usize) -> bool {
     let mut peek = start + 1;
     let mut bracket_depth = 1usize;
@@ -1611,6 +1666,10 @@ fn array_starts_with_escaped_json_strings(bytes: &[u8], start: usize) -> bool {
             if bytes.get(peek + bs) == Some(&b'"') {
                 return bs % 4 == 1 && matches!(last_non_ws, b'[' | b'{' | b',' | b':');
             }
+            if bs % 2 == 1 && matches!(bytes.get(peek + bs), Some(b'n' | b'r' | b't')) {
+                peek += bs + 1;
+                continue;
+            }
             peek += bs;
             last_non_ws = b'\\';
             continue;
@@ -1632,6 +1691,53 @@ fn array_starts_with_escaped_json_strings(bytes: &[u8], start: usize) -> bool {
         peek += 1;
     }
     false
+}
+
+/// Detects when an unescaped `"` inside a truncated unquoted header array is actually closing
+/// an enclosing JSON string (e.g. `{"log": "X-Api-Key: [1,\n"}` or `{"log": "X-Api-Key: [1, ", "ok": true}`)
+/// rather than opening a raw array string element.
+fn is_outer_json_closing_quote(bytes: &[u8], quote_idx: usize) -> bool {
+    let mut p = quote_idx + 1;
+    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t' | b'\r') {
+        p += 1;
+    }
+    match bytes.get(p) {
+        None | Some(b'\n') => true,
+        Some(b'}' | b']') => {
+            let mut q = p + 1;
+            while q < bytes.len() && matches!(bytes[q], b' ' | b'\t' | b'\r') {
+                q += 1;
+            }
+            matches!(bytes.get(q), None | Some(b'\n' | b',' | b'}' | b']'))
+        }
+        Some(b',') => {
+            let mut q = p + 1;
+            while q < bytes.len() && matches!(bytes[q], b' ' | b'\t' | b'\r') {
+                q += 1;
+            }
+            if bytes.get(q) != Some(&b'"') {
+                return false;
+            }
+            q += 1;
+            let key_start = q;
+            while q < bytes.len() && q - key_start <= 256 {
+                match bytes[q] {
+                    b'\\' if q + 1 < bytes.len() => q += 2,
+                    b'"' => {
+                        q += 1;
+                        while q < bytes.len() && matches!(bytes[q], b' ' | b'\t' | b'\r') {
+                            q += 1;
+                        }
+                        return bytes.get(q) == Some(&b':');
+                    }
+                    b'\r' | b'\n' => return false,
+                    _ => q += 1,
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Scans a bracketed JSON array starting at `bytes[start] == b'['`, respecting quoted/escaped
@@ -1742,9 +1848,6 @@ fn scan_json_array_end(
             continue;
         }
 
-        if !c.is_ascii_whitespace() && c != b']' {
-            has_content = true;
-        }
         if escaped_json {
             if c == b'\\' {
                 let bs = count_backslashes(bytes, idx);
@@ -1760,9 +1863,18 @@ fn scan_json_array_end(
                     if bs.is_multiple_of(2) {
                         return truncated(idx + bs, has_content, structured);
                     }
+                    has_content = true;
                     idx += bs + 1;
                     continue;
                 }
+                if bs % 2 == 1 && matches!(bytes.get(idx + bs), Some(b'n' | b'r' | b't')) {
+                    if bs > 1 {
+                        has_content = true;
+                    }
+                    idx += bs + 1;
+                    continue;
+                }
+                has_content = true;
                 idx += bs;
                 last_non_ws = b'\\';
                 continue;
@@ -1771,10 +1883,33 @@ fn scan_json_array_end(
                 return truncated(idx, has_content, structured);
             }
         } else {
+            if c == b'\\' && key_quote.is_none() && !saw_double_string {
+                let bs = count_backslashes(bytes, idx);
+                if bytes.get(idx + bs) == Some(&b'"') {
+                    // Keep `\"` / `\\\"` intact inside the enclosing JSON string on odd runs;
+                    // consume paired trailing `\\` right up to the outer closing `"` on even runs.
+                    if bs % 2 == 1 {
+                        return truncated(idx, has_content, structured);
+                    }
+                    return truncated(idx + bs, has_content, structured);
+                }
+                if bs % 2 == 1 && matches!(bytes.get(idx + bs), Some(b'n' | b'r' | b't')) {
+                    if bs > 1 {
+                        has_content = true;
+                    }
+                    idx += bs + 1;
+                    continue;
+                }
+                has_content = true;
+                idx += bs;
+                last_non_ws = b'\\';
+                continue;
+            }
             if c == b'"' {
                 if key_quote.is_none()
                     && !saw_double_string
-                    && !matches!(last_non_ws, b'[' | b'{' | b',' | b':')
+                    && (!matches!(last_non_ws, b'[' | b'{' | b',' | b':')
+                        || is_outer_json_closing_quote(bytes, idx))
                 {
                     return truncated(idx, has_content, structured);
                 }
@@ -1792,6 +1927,10 @@ fn scan_json_array_end(
                 idx += 1;
                 continue;
             }
+        }
+
+        if !c.is_ascii_whitespace() && c != b']' {
+            has_content = true;
         }
 
         match c {
@@ -3195,5 +3334,334 @@ mod tests {
         assert!(!scrubbed_eof.contains("abcdefgh"), "{scrubbed_eof}");
         assert!(!scrubbed_eof.contains("note"), "{scrubbed_eof}");
         assert_eq!(redact_request_text(&scrubbed_eof), scrubbed_eof);
+    }
+
+    #[test]
+    fn redacts_escaped_whitespace_and_escaped_quotes_in_unquoted_header_arrays() {
+        let valid_json_cases = [
+            // Escaped whitespace (`\n`, `\r`, `\t`) inside pretty-printed JSON-escaped header arrays.
+            (
+                r#"{"log": "X-Api-Key: [\n  \"raw-key-123\"\n]"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [\t\"raw-key-123\"]"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [\r\n\t\"raw-key-123\"\r\n]"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [\n  \"raw-key-123"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [1,\n  \"raw-key-123\"]"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [{\n  \"key\": \"raw-key-123\"\n}]"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [[\n  \"nested-secret\"\n]]"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [\n  \"raw-key-123\"\n]\nAccept: text/plain"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]\nAccept: text/plain"}"#,
+            ),
+            // Multi-backslash parity before `n` (`\\\n` = literal `\` + escaped newline; `\\n` = literal `\n`).
+            (
+                r#"{"log": "X-Api-Key: [\\\n  \"raw-key-123\"]"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [\"part1\\npart2\", \"raw-key-123\"]"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [1, 2\\n\"status=401"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]\"status=401"}"#,
+            ),
+            // Truncated structured arrays followed by odd/even backslash runs before `"`.
+            (
+                r#"{"log": "X-Api-Key: [1, 2\"status=401"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]\"status=401"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [1, 2\\\"status=401"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]\\\"status=401"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [1, 2\\"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            // Truncated arrays ending right after `,` / `{` / `\n` before the outer closing `"`.
+            (
+                r#"{"log": "X-Api-Key: [1,\n"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [{\n"}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [1, ", "ok": true}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]", "ok": true}"#,
+            ),
+            // Empty arrays with escaped whitespace stay intact and valid JSON.
+            (
+                r#"{"log": "X-Api-Key: [\n]"}"#,
+                r#"{"log": "X-Api-Key: [\n]"}"#,
+            ),
+        ];
+
+        for (input, expected) in valid_json_cases {
+            assert!(
+                serde_json::from_str::<Value>(input).is_ok(),
+                "test input must be valid JSON: {input}"
+            );
+            assert_redacts_idempotently(input, expected);
+            assert!(
+                serde_json::from_str::<Value>(expected).is_ok(),
+                "redacted output must remain valid JSON: {expected}"
+            );
+            assert!(
+                !expected.contains("raw-key-123") && !expected.contains("nested-secret"),
+                "secret leaked in output: {expected}"
+            );
+        }
+
+        // Empty JSON-escaped array under an escaped sensitive key stays intact.
+        assert_redacts_idempotently(r#"{\"token\": [\n]}"#, r#"{\"token\": [\n]}"#);
+        assert_redacts_idempotently(
+            r#"{\"token\": [\n  \"opaque-tok-1\"\n]}"#,
+            r#"{\"token\": \"[REDACTED]\"}"#,
+        );
+    }
+
+    #[test]
+    fn redacts_escaped_double_pem_with_non_delimited_inner_quotes_and_preserves_valid_json_escaped_pem()
+     {
+        // All five standalone/non-delimited `\"` PEM reproducers (literal `\n` and real newline).
+        let literal_nl_repros = [
+            (
+                r#"parse failed near \": -----BEGIN PRIVATE KEY----- \"note\", \nMIIEvQIBADANBgkqhkiG9w0BAQE"#,
+                r#"parse failed near \": [REDACTED_PRIVATE_KEY]"#,
+            ),
+            (
+                r#"parse failed near \": -----BEGIN PRIVATE KEY----- \"note\"}\nMIIEvQIBADANBgkqhkiG9w0BAQE"#,
+                r#"parse failed near \": [REDACTED_PRIVATE_KEY]"#,
+            ),
+            (
+                r#"parse failed near \": -----BEGIN PRIVATE KEY----- \"note\"]\nMIIEvQIBADANBgkqhkiG9w0BAQE"#,
+                r#"parse failed near \": [REDACTED_PRIVATE_KEY]"#,
+            ),
+            (
+                r#"raw: \"-----BEGIN PRIVATE KEY----- \"note\", \nMIIEvQIBADANBgkqhkiG9w0BAQE"#,
+                r#"raw: \"[REDACTED_PRIVATE_KEY]"#,
+            ),
+        ];
+        for (input, expected) in literal_nl_repros {
+            assert_redacts_idempotently(input, expected);
+            assert!(!expected.contains("MIIEvQIBADAN"), "{expected}");
+            assert!(!expected.contains("note"), "{expected}");
+        }
+
+        let real_nl_repros = [
+            "parse failed near \\\": -----BEGIN PRIVATE KEY----- \\\"note\\\", \nMIIEvQIBADANBgkqhkiG9w0BAQE",
+            "parse failed near \\\": -----BEGIN PRIVATE KEY----- \\\"note\\\"}\nMIIEvQIBADANBgkqhkiG9w0BAQE",
+            "parse failed near \\\": -----BEGIN PRIVATE KEY----- \\\"note\\\"]\nMIIEvQIBADANBgkqhkiG9w0BAQE",
+            "raw: \\\"-----BEGIN PRIVATE KEY----- \\\"note\\\", \nMIIEvQIBADANBgkqhkiG9w0BAQE",
+            "parse failed near \\\": -----BEGIN PRIVATE KEY----- \\\"note\\\", \nabcdefgh",
+        ];
+        for input in real_nl_repros {
+            let scrubbed = redact_request_text(input);
+            assert!(
+                scrubbed.contains(REDACTED_PRIVATE_KEY),
+                "missing placeholder for {input:?} -> {scrubbed:?}"
+            );
+            assert!(
+                !scrubbed.contains("MIIEvQIBADAN") && !scrubbed.contains("abcdefgh"),
+                "key body leaked for {input:?} -> {scrubbed:?}"
+            );
+            assert!(
+                !scrubbed.contains("note"),
+                "quoted note caused early close for {input:?} -> {scrubbed:?}"
+            );
+            assert_eq!(
+                redact_request_text(&scrubbed),
+                scrubbed,
+                "not idempotent: {scrubbed:?}"
+            );
+        }
+
+        // Genuine JSON-escaped PEM strings with inner `\\\"` (`bs % 4 == 3`) and valid closing `\"`
+        // still close cleanly without eating the enclosing JSON.
+        for (input, expected) in [
+            (
+                r#"{\"body\": \"-----BEGIN PRIVATE KEY----- \\\"note\\\", \\nMIIEvQIBADANBgkqhkiG9w0BAQE\", \"ok\": true}"#,
+                r#"{\"body\": \"[REDACTED_PRIVATE_KEY]\", \"ok\": true}"#,
+            ),
+            (
+                r#"{\"body\": \"-----BEGIN PRIVATE KEY----- \\\"note\\\"}\\nMIIEvQIBADAN\\\\\", \"ok\": true}"#,
+                r#"{\"body\": \"[REDACTED_PRIVATE_KEY]\", \"ok\": true}"#,
+            ),
+            (
+                r#"{\"arr\": [\"-----BEGIN PRIVATE KEY----- \\\"note\\\"]\\nMIIEvQIBADAN\"], \"ok\": true}"#,
+                r#"{\"arr\": [\"[REDACTED_PRIVATE_KEY]\"], \"ok\": true}"#,
+            ),
+        ] {
+            assert_redacts_idempotently(input, expected);
+            assert!(!expected.contains("MIIEvQIBADAN"), "{expected}");
+        }
+    }
+
+    #[test]
+    fn matrix_preserves_json_validity_idempotency_and_redacts_secrets_across_quoting_and_escapes() {
+        let secret = "opaque_matrix_secret_987654";
+
+        // Matrix 1: Escaped whitespace × array shapes inside valid outer JSON strings.
+        for ws in ["\\n", "\\r\\n", "\\t", "\\n  ", "\\r\\n\\t", "\\\\\\n"] {
+            let payloads = [
+                format!(r#"{{"log": "X-Api-Key: [{ws}\"{secret}\"{ws}]"}}"#),
+                format!(r#"{{"log": "X-Api-Key: [1,{ws}\"{secret}\"]"}}"#),
+                format!(r#"{{"log": "X-Api-Key: [{{{ws}\"key\": \"{secret}\"{ws}}}]"}}"#),
+                format!(r#"{{"log": "X-Api-Key: [[{ws}\"{secret}\"{ws}]]"}}"#),
+                format!(r#"{{"log": "X-Api-Key: [{ws}\"{secret}"}}"#),
+                format!(r#"{{"log": "X-Api-Key: [{ws}\"{secret}\"{ws}]", "ok": true}}"#),
+            ];
+            for payload in payloads {
+                assert!(
+                    serde_json::from_str::<Value>(&payload).is_ok(),
+                    "matrix input invalid JSON: {payload}"
+                );
+                let once = redact_request_text(&payload);
+                assert!(
+                    serde_json::from_str::<Value>(&once).is_ok(),
+                    "redacted matrix output invalid JSON: {payload} -> {once}"
+                );
+                assert!(
+                    !once.contains(secret),
+                    "secret leaked in matrix output: {payload} -> {once}"
+                );
+                assert!(once.contains(REDACTED), "missing placeholder: {once}");
+                assert_eq!(redact_request_text(&once), once, "not idempotent: {once}");
+            }
+        }
+
+        // Matrix 2: Truncated non-string arrays with backslash/quote suffixes inside valid JSON.
+        for suffix in [
+            r#"\"status=401"#,
+            r#"\\\"status=401"#,
+            r#"\\"#,
+            r#"\\\\"#,
+            r#"\\n\"status=401"#,
+            r#"\\r\"status=401"#,
+            r#"\\t\"status=401"#,
+            r#""#,
+        ] {
+            let payload = format!(r#"{{"log": "X-Api-Key: [1, 2{suffix}", "ok": true}}"#);
+            assert!(
+                serde_json::from_str::<Value>(&payload).is_ok(),
+                "suffix input invalid JSON: {payload}"
+            );
+            let once = redact_request_text(&payload);
+            assert!(
+                serde_json::from_str::<Value>(&once).is_ok(),
+                "redacted suffix output invalid JSON: {payload} -> {once}"
+            );
+            assert_eq!(redact_request_text(&once), once, "not idempotent: {once}");
+        }
+
+        // Matrix 3: PEM quoting variants inside valid JSON objects (single-line and multi-line).
+        let pem_key_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj";
+        for delim in [", ", "}", "]", ""] {
+            let inner = format!("-----BEGIN PRIVATE KEY----- \"note\"{delim}\n{pem_key_body}");
+            let obj = json!({ "body": inner, "ok": true });
+            let serialized = serde_json::to_string(&obj).expect("serialize JSON");
+            let once = redact_request_text(&serialized);
+            assert!(
+                serde_json::from_str::<Value>(&once).is_ok(),
+                "redacted PEM JSON invalid: {once}"
+            );
+            assert!(
+                !once.contains(pem_key_body),
+                "PEM body leaked in JSON: {once}"
+            );
+            assert!(once.contains(REDACTED_PRIVATE_KEY), "{once}");
+            assert_eq!(redact_request_text(&once), once, "not idempotent: {once}");
+
+            // Nested JSON-escaped string (`serde_json` of a serialized JSON object).
+            let double_serialized = serde_json::to_string(&json!({ "raw": serialized, "ok": 1 }))
+                .expect("serialize nested JSON");
+            let once_nested = redact_request_text(&double_serialized);
+            assert!(
+                serde_json::from_str::<Value>(&once_nested).is_ok(),
+                "redacted nested PEM JSON invalid: {once_nested}"
+            );
+            assert!(
+                !once_nested.contains(pem_key_body),
+                "PEM body leaked in nested JSON: {once_nested}"
+            );
+            assert_eq!(
+                redact_request_text(&once_nested),
+                once_nested,
+                "not idempotent: {once_nested}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_thousands_of_unclosed_quoted_pem_markers_in_linear_time() {
+        let count = 5_000usize;
+        let mut single_line = String::with_capacity(count * 42);
+        single_line.push('{');
+        for i in 0..count {
+            if i > 0 {
+                single_line.push(',');
+            }
+            single_line.push_str(&format!("\"k{i}\":\"-----BEGIN PRIVATE KEY-----\""));
+        }
+        single_line.push('}');
+
+        let started = std::time::Instant::now();
+        let scrubbed_single = redact_request_text(&single_line);
+        let single_elapsed = started.elapsed();
+        assert!(
+            single_elapsed < std::time::Duration::from_secs(2),
+            "single-line unclosed PEM scan took too long (expected O(N)): {single_elapsed:?}"
+        );
+        let parsed: Value =
+            serde_json::from_str(&scrubbed_single).expect("single-line PEM JSON must stay valid");
+        assert_eq!(parsed["k0"], REDACTED_PRIVATE_KEY);
+        assert_eq!(parsed[format!("k{}", count - 1)], REDACTED_PRIVATE_KEY);
+        assert_eq!(redact_request_text(&scrubbed_single), scrubbed_single);
+
+        // Same 5,000 unclosed PEM markers on line 1 followed by a huge non-PEM line 2 and a
+        // non-private-key `-----END CERTIFICATE-----` marker at EOF.
+        let second_line = format!(
+            "normal trailing line {} -----END CERTIFICATE-----",
+            "x".repeat(100_000)
+        );
+        let multi_line = format!("{single_line}\n{second_line}");
+        let started_multi = std::time::Instant::now();
+        let scrubbed_multi = redact_request_text(&multi_line);
+        let multi_elapsed = started_multi.elapsed();
+        assert!(
+            multi_elapsed < std::time::Duration::from_secs(2),
+            "multi-line unclosed PEM scan took too long (expected O(N)): {multi_elapsed:?}"
+        );
+        let mut lines = scrubbed_multi.splitn(2, '\n');
+        let first = lines.next().unwrap_or("");
+        let second = lines.next().unwrap_or("");
+        assert!(
+            serde_json::from_str::<Value>(first).is_ok(),
+            "first line must stay valid JSON"
+        );
+        assert_eq!(second, second_line);
+        assert_eq!(redact_request_text(&scrubbed_multi), scrubbed_multi);
     }
 }
