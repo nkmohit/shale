@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::Connection;
-use rusqlite::functions::FunctionFlags;
+use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use shale_store::{
     ExistingFile, MemorySecretStore, Store, backup_database_file, migrations,
     restore_database_from_backup,
@@ -193,6 +193,48 @@ const SHIPPED: &[ShippedMigration] = &[
         hash: 0xb2cd_2f6a_fd23_935b,
         schema: include_str!("fixtures/schema_v25.sql"),
     },
+    ShippedMigration {
+        version: 26,
+        name: "fts_extended_fields",
+        hash: 0xfe08_fbb1_18a3_635b,
+        schema: include_str!("fixtures/schema_v26.sql"),
+    },
+    ShippedMigration {
+        version: 27,
+        name: "message_error_kind",
+        hash: 0x2d95_380c_e7ea_e4fe,
+        schema: include_str!("fixtures/schema_v27.sql"),
+    },
+    ShippedMigration {
+        version: 28,
+        name: "arena_winner_blind",
+        hash: 0x4816_8385_4bad_6b71,
+        schema: include_str!("fixtures/schema_v28.sql"),
+    },
+    ShippedMigration {
+        version: 29,
+        name: "message_fallback_from_model",
+        hash: 0xca4a_210f_1123_34c3,
+        schema: include_str!("fixtures/schema_v29.sql"),
+    },
+    ShippedMigration {
+        version: 30,
+        name: "attachment_blobs",
+        hash: 0x254f_8cdb_c0ca_546b,
+        schema: include_str!("fixtures/schema_v30.sql"),
+    },
+    ShippedMigration {
+        version: 31,
+        name: "message_request_snapshots",
+        hash: 0x782e_1122_6890_6a71,
+        schema: include_str!("fixtures/schema_v31.sql"),
+    },
+    ShippedMigration {
+        version: 32,
+        name: "sidebar_organization",
+        hash: 0xdc7d_8796_26aa_14ed,
+        schema: include_str!("fixtures/schema_v32.sql"),
+    },
 ];
 
 /// Synthetic rows that use only version 1 columns, so they fit every schema.
@@ -271,21 +313,52 @@ fn shipped_migrations_are_never_edited() {
     }
 }
 
+struct LegacyFtsJoin;
+
+impl Aggregate<(), String> for LegacyFtsJoin {
+    fn init(&self, _ctx: &mut Context<'_>) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn step(&self, _ctx: &mut Context<'_>, _acc: &mut ()) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn finalize(&self, _ctx: &mut Context<'_>, _acc: Option<()>) -> rusqlite::Result<String> {
+        Ok(String::new())
+    }
+}
+
 fn write_legacy_database(path: &Path, shipped: &ShippedMigration) {
     let conn = Connection::open(path).unwrap();
     // SQLite stores DDL text verbatim, so a CRLF checkout of the fixture
     // would otherwise differ from the LF text compiled into the crate.
     conn.execute_batch(&shipped.schema.replace("\r\n", "\n"))
         .unwrap();
-    // The triggers call this function since version 9. Shale registers the real
-    // one, which returns text like LEGACY_ROWS unchanged.
-    conn.create_scalar_function(
-        "shale_fts_text",
-        1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
-        |ctx| ctx.get::<String>(0),
-    )
+    // The FTS triggers call these functions since versions 9, 26, and 30.
+    // Shale registers the real ones; for LEGACY_ROWS (plain ASCII, empty tools
+    // and attachments) these stubs produce the same indexed values.
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("shale_fts_text", 1, flags, |ctx| ctx.get::<String>(0))
+        .unwrap();
+    conn.create_scalar_function("shale_fts_tool_text", 1, flags, |_ctx| Ok(String::new()))
+        .unwrap();
+    conn.create_scalar_function("shale_fts_attachment_text", 1, flags, |_ctx| {
+        Ok(String::new())
+    })
     .unwrap();
+    conn.create_scalar_function("shale_fts_is_textual_attachment", 3, flags, |_ctx| {
+        Ok(0_i64)
+    })
+    .unwrap();
+    conn.create_scalar_function("shale_fts_attachment_entry", 7, flags, |_ctx| {
+        Ok(String::new())
+    })
+    .unwrap();
+    conn.create_aggregate_function("shale_fts_join_bounded", 1, flags, LegacyFtsJoin)
+        .unwrap();
     conn.execute_batch(LEGACY_ROWS).unwrap();
     assert_eq!(migrations::current_version(&conn).unwrap(), shipped.version);
 }
