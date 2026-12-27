@@ -729,37 +729,41 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             conversation_ids,
             folder_id,
         } => {
+            let conversation_ids = sorted_unique_conversation_ids(conversation_ids);
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Folders, async move {
-                handle_bulk_move_conversations_to_folder(&s, conversation_ids, folder_id).await;
+            state.enqueue_folders_with_conversations(conversation_ids, move |ids| async move {
+                handle_bulk_move_conversations_to_folder(&s, ids, folder_id).await;
             });
         }
         AppCommand::BulkPinConversations {
             conversation_ids,
             pinned,
         } => {
+            let conversation_ids = sorted_unique_conversation_ids(conversation_ids);
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Folders, async move {
-                handle_bulk_pin_conversations(&s, conversation_ids, pinned).await;
+            state.enqueue_folders_with_conversations(conversation_ids, move |ids| async move {
+                handle_bulk_pin_conversations(&s, ids, pinned).await;
             });
         }
         AppCommand::BulkArchiveConversations {
             conversation_ids,
             archived,
         } => {
+            let conversation_ids = sorted_unique_conversation_ids(conversation_ids);
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Folders, async move {
-                handle_bulk_archive_conversations(&s, conversation_ids, archived).await;
+            state.enqueue_folders_with_conversations(conversation_ids, move |ids| async move {
+                handle_bulk_archive_conversations(&s, ids, archived).await;
             });
         }
         AppCommand::BulkDeleteConversations { conversation_ids } => {
+            let conversation_ids = sorted_unique_conversation_ids(conversation_ids);
             for &id in &conversation_ids {
                 state.discard_compaction(id);
                 state.cancel_background_task(BackgroundTaskKey::RegenerateTitle(id));
             }
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Folders, async move {
-                handle_bulk_delete_conversations(&s, conversation_ids).await;
+            state.enqueue_folders_with_conversations(conversation_ids, move |ids| async move {
+                handle_bulk_delete_conversations(&s, ids).await;
             });
         }
         AppCommand::BulkExportConversations {
@@ -1740,4 +1744,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             );
         }
     }
+}
+
+fn sorted_unique_conversation_ids(mut ids: Vec<ConversationId>) -> Vec<ConversationId> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }

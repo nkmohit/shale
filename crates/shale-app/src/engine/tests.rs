@@ -6418,3 +6418,333 @@ async fn panic_after_fallback_preserves_provider_model_origin_and_pricing() {
     let _ = done_rx.changed().await;
     app.state.mcp.shutdown().await;
 }
+
+#[tokio::test]
+async fn bulk_delete_waits_for_queued_send_and_rename_on_same_conversation() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, _) = seed_two_answers(&state);
+    let citation_gen = state.begin_citation_check(conv_id);
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gate_entered_tx, gate_entered_rx) = tokio::sync::oneshot::channel::<()>();
+
+    state.enqueue_conversation_task(conv_id, async move {
+        let _ = gate_entered_tx.send(());
+        let _ = gate_rx.await;
+    });
+    gate_entered_rx.await.expect("gate entered");
+
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::RenameConversation {
+                conversation_id: conv_id,
+                title: "Queued Rename".into(),
+            },
+        },
+    );
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::SendMessage {
+                conversation_id: conv_id,
+                parent_id: None,
+                content: "Queued prompt before bulk delete".into(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::Anthropic,
+                model_id: "mock-model".into(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+                preset_id: shale_core::ActivePreset::None,
+            },
+        },
+    );
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::BulkDeleteConversations {
+                conversation_ids: vec![conv_id, conv_id],
+            },
+        },
+    );
+
+    let _ = gate_tx.send(());
+
+    let mut saw_rename_before_delete = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match event_rx.recv().await.expect("engine event") {
+                CoreEvent::ConversationUpdated { conversation }
+                    if conversation.id == conv_id && conversation.title == "Queued Rename" =>
+                {
+                    saw_rename_before_delete = true;
+                }
+                CoreEvent::ConversationDeleted { conversation_id }
+                    if conversation_id == conv_id =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bulk delete must finish after queued rename and send");
+    assert!(
+        saw_rename_before_delete,
+        "earlier queued rename must complete before bulk delete"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.lanes.lane_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("lanes must drain cleanly");
+
+    assert!(
+        state.store.get_conversation(conv_id).is_err(),
+        "earlier queued rename/send must not resurrect a bulk-deleted conversation"
+    );
+    assert!(state.cached_tree_clone(conv_id).is_none());
+    assert!(state.is_conversation_deleted(conv_id));
+    assert!(!state.is_current_citation_check(conv_id, citation_gen));
+}
+
+#[tokio::test]
+async fn bulk_delete_blocks_later_rename_and_send_on_same_conversation() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, _) = seed_two_answers(&state);
+    let original_title = state
+        .store
+        .get_conversation(conv_id)
+        .expect("seeded conversation")
+        .title;
+
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gate_entered_tx, gate_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    state.enqueue_lane(LaneKey::Folders, async move {
+        let _ = gate_entered_tx.send(());
+        let _ = gate_rx.await;
+    });
+    gate_entered_rx.await.expect("folders gate entered");
+
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::BulkDeleteConversations {
+                conversation_ids: vec![conv_id],
+            },
+        },
+    );
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::RenameConversation {
+                conversation_id: conv_id,
+                title: "After Bulk Delete".into(),
+            },
+        },
+    );
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::SendMessage {
+                conversation_id: conv_id,
+                parent_id: None,
+                content: "Queued prompt after bulk delete".into(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::Anthropic,
+                model_id: "mock-model".into(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+                preset_id: shale_core::ActivePreset::None,
+            },
+        },
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        state
+            .store
+            .get_conversation(conv_id)
+            .expect("conversation still waiting behind folders gate")
+            .title,
+        original_title,
+        "later rename must not overtake queued bulk delete"
+    );
+    assert!(
+        event_rx.try_recv().is_err(),
+        "later rename/send must not emit events before bulk delete runs"
+    );
+
+    let _ = gate_tx.send(());
+
+    let mut order = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !order.contains(&"deleted") || !order.contains(&"updated") {
+            match event_rx.recv().await.expect("engine event") {
+                CoreEvent::ConversationDeleted { conversation_id }
+                    if conversation_id == conv_id =>
+                {
+                    order.push("deleted");
+                }
+                CoreEvent::ConversationUpdated { conversation }
+                    if conversation.id == conv_id && conversation.title == "After Bulk Delete" =>
+                {
+                    order.push("updated");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bulk delete and subsequent rename must both finish");
+
+    assert_eq!(
+        order,
+        vec!["deleted", "updated"],
+        "bulk delete must complete before subsequent per-conversation commands"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.lanes.lane_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("lanes must drain cleanly");
+}
+
+#[tokio::test]
+async fn overlapping_bulk_conversation_commands_complete_without_deadlock() {
+    let (state, mut event_rx) = test_engine_state();
+    let (c1, _, _) = seed_two_answers(&state);
+    let (c2, _, _) = seed_two_answers(&state);
+    let (c3, _, _) = seed_two_answers(&state);
+    let folder = shale_core::Folder::new("Target", 0);
+    state
+        .store
+        .create_folder(&folder)
+        .expect("create target folder");
+
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::BulkMoveConversationsToFolder {
+                conversation_ids: vec![c3, c1, c2, c1],
+                folder_id: Some(folder.id),
+            },
+        },
+    );
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::BulkPinConversations {
+                conversation_ids: vec![c2, c3, c1, c2],
+                pinned: true,
+            },
+        },
+    );
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::BulkArchiveConversations {
+                conversation_ids: vec![c1, c3, c3],
+                archived: true,
+            },
+        },
+    );
+    dispatch_command(
+        &state,
+        WindowCommand {
+            window_id: None,
+            command: AppCommand::BulkDeleteConversations {
+                conversation_ids: vec![c3, c2, c1, c3],
+            },
+        },
+    );
+
+    let mut deleted = std::collections::HashSet::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while deleted.len() < 3 {
+            if let CoreEvent::ConversationDeleted { conversation_id } =
+                event_rx.recv().await.expect("engine event")
+            {
+                deleted.insert(conversation_id);
+            }
+        }
+    })
+    .await
+    .expect("overlapping bulk commands must not deadlock");
+
+    assert_eq!(deleted, [c1, c2, c3].into_iter().collect());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.lanes.lane_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all lanes must be reclaimed after overlapping bulk commands");
+}
+
+#[tokio::test]
+async fn bulk_mutations_skip_conversation_updated_for_deleted_conversations() {
+    let (state, mut event_rx) = test_engine_state();
+    let (deleted_id, _, _) = seed_two_answers(&state);
+    let (live_id, _, _) = seed_two_answers(&state);
+    let folder = shale_core::Folder::new("Bulk Folder", 0);
+    state
+        .store
+        .create_folder(&folder)
+        .expect("create target folder");
+
+    // Simulate a conversation marked deleted while bulk mutations are in flight.
+    state
+        .streams
+        .lock()
+        .expect("lock streams")
+        .deleted_conversations
+        .insert(deleted_id);
+
+    super::conversations::handle_bulk_move_conversations_to_folder(
+        &state,
+        vec![deleted_id, live_id],
+        Some(folder.id),
+    )
+    .await;
+    super::conversations::handle_bulk_pin_conversations(&state, vec![deleted_id, live_id], true)
+        .await;
+    super::conversations::handle_bulk_archive_conversations(
+        &state,
+        vec![deleted_id, live_id],
+        true,
+    )
+    .await;
+
+    let mut updated_ids = Vec::new();
+    while let Ok(event) = event_rx.try_recv() {
+        if let CoreEvent::ConversationUpdated { conversation } = event {
+            updated_ids.push(conversation.id);
+        }
+    }
+
+    assert_eq!(updated_ids, vec![live_id, live_id, live_id]);
+    let cached_deleted = state
+        .cached_tree_clone(deleted_id)
+        .expect("cached tree retained in synthetic test");
+    assert_eq!(cached_deleted.conversation().folder_id, None);
+    assert!(!cached_deleted.conversation().pinned);
+    assert!(!cached_deleted.conversation().archived);
+}

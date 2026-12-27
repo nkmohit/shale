@@ -1421,6 +1421,29 @@ impl EngineState {
         self.enqueue_lane(LaneKey::Conversation(conversation_id), fut);
     }
 
+    /// Runs `make_fut(conversation_ids)` on `LaneKey::Folders` while placing barriers on
+    /// every affected `LaneKey::Conversation(id)` lane in a single atomic enqueue.
+    fn enqueue_folders_with_conversations<F, Fut>(
+        &self,
+        conversation_ids: Vec<ConversationId>,
+        make_fut: F,
+    ) where
+        F: FnOnce(Vec<ConversationId>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let barrier_keys: Vec<_> = conversation_ids
+            .iter()
+            .copied()
+            .map(LaneKey::Conversation)
+            .collect();
+        self.lanes.enqueue_with_barriers(
+            LaneKey::Folders,
+            barrier_keys,
+            &self.shutdown,
+            make_fut(conversation_ids),
+        );
+    }
+
     fn is_conversation_deleted(&self, conversation_id: ConversationId) -> bool {
         self.streams
             .lock()

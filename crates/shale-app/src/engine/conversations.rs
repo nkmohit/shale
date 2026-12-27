@@ -1089,6 +1089,16 @@ pub(super) async fn handle_remove_conversation_tag(
     }
 }
 
+fn emit_bulk_conversation_updates(state: &EngineState, updated: Vec<Conversation>) {
+    for conv in updated {
+        if state.is_conversation_deleted(conv.id) {
+            continue;
+        }
+        state.update_cached_conversation(&conv);
+        state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+    }
+}
+
 pub(super) async fn handle_bulk_move_conversations_to_folder(
     state: &Arc<EngineState>,
     conversation_ids: Vec<ConversationId>,
@@ -1107,10 +1117,7 @@ pub(super) async fn handle_bulk_move_conversations_to_folder(
     .await
     {
         Ok(Ok(updated)) => {
-            for conv in updated {
-                state.update_cached_conversation(&conv);
-                state.emit(CoreEvent::ConversationUpdated { conversation: conv });
-            }
+            emit_bulk_conversation_updates(state, updated);
             state.emit_conversations_loaded().await;
         }
         Ok(Err(err)) => {
@@ -1143,10 +1150,7 @@ pub(super) async fn handle_bulk_pin_conversations(
     .await
     {
         Ok(Ok(updated)) => {
-            for conv in updated {
-                state.update_cached_conversation(&conv);
-                state.emit(CoreEvent::ConversationUpdated { conversation: conv });
-            }
+            emit_bulk_conversation_updates(state, updated);
             state.emit_conversations_loaded().await;
         }
         Ok(Err(err)) => {
@@ -1179,10 +1183,7 @@ pub(super) async fn handle_bulk_archive_conversations(
     .await
     {
         Ok(Ok(updated)) => {
-            for conv in updated {
-                state.update_cached_conversation(&conv);
-                state.emit(CoreEvent::ConversationUpdated { conversation: conv });
-            }
+            emit_bulk_conversation_updates(state, updated);
             state.emit_conversations_loaded().await;
         }
         Ok(Err(err)) => {
@@ -1224,6 +1225,7 @@ pub(super) async fn handle_bulk_delete_conversations(
                 }
                 state.forget_unsaved_replies(*id).await;
                 state.forget_drafts(*id);
+                state.forget_citation_checks(*id);
                 state.emit(CoreEvent::ConversationDeleted {
                     conversation_id: *id,
                 });

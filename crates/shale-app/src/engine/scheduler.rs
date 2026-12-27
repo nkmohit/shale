@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +8,7 @@ use shale_core::{
     ConversationId, CoreEvent, CostPeriod, HtmlExportOptions, NoticeScope, ProviderId,
     ProviderKind, SearchIndexStatus, WindowId,
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::notices::with_notice_scope;
@@ -89,6 +89,83 @@ impl KeyedLaneMap {
         }
     }
 
+    /// Enqueues `fut` on `primary_key` while placing synchronized barrier tasks on
+    /// every unique key in `barrier_keys` (excluding `primary_key`) under the same
+    /// queue mutex acquisition.
+    ///
+    /// Updating all affected queues atomically establishes a single FIFO order across
+    /// `primary_key` and every barrier lane: prior tasks on each barrier lane complete
+    /// before `fut` begins, subsequent tasks wait until `fut` completes or is dropped,
+    /// and concurrent calls with overlapping barrier sets in any order cannot deadlock.
+    pub(super) fn enqueue_with_barriers<F>(
+        self: &Arc<Self>,
+        primary_key: LaneKey,
+        barrier_keys: impl IntoIterator<Item = LaneKey>,
+        shutdown: &CancellationToken,
+        fut: F,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut unique_barriers = Vec::new();
+        let mut seen = HashSet::new();
+        seen.insert(primary_key);
+        for key in barrier_keys {
+            if seen.insert(key) {
+                unique_barriers.push(key);
+            }
+        }
+        if unique_barriers.is_empty() {
+            self.enqueue(primary_key, shutdown, fut);
+            return;
+        }
+
+        let (release_tx, release_rx) = watch::channel(false);
+        let mut ready_rxs = Vec::with_capacity(unique_barriers.len());
+        let mut barrier_tasks = Vec::with_capacity(unique_barriers.len());
+
+        for key in unique_barriers {
+            let (ready_tx, ready_rx) = oneshot::channel();
+            ready_rxs.push(ready_rx);
+            let mut release_rx = release_rx.clone();
+            let barrier_task: BoxedTask = Box::pin(async move {
+                let _ = ready_tx.send(());
+                let _ = release_rx.wait_for(|&released| released).await;
+            });
+            barrier_tasks.push((key, barrier_task));
+        }
+        drop(release_rx);
+
+        let primary_task: BoxedTask = Box::pin(async move {
+            let release_tx = release_tx;
+            for ready_rx in ready_rxs {
+                if ready_rx.await.is_err() {
+                    // A barrier task was dropped without running (e.g., after a lane
+                    // worker panic during shutdown). Abort instead of running
+                    // uncoordinated, and let `release_tx` drop to unblock all others.
+                    return;
+                }
+            }
+            fut.await;
+            let _ = release_tx.send(true);
+        });
+
+        let mut to_spawn = Vec::new();
+        {
+            let Ok(mut queues) = self.queues.lock() else {
+                tracing::error!("command lane mutex poisoned");
+                return;
+            };
+            push_lane_task(&mut queues, primary_key, primary_task, &mut to_spawn);
+            for (key, task) in barrier_tasks {
+                push_lane_task(&mut queues, key, task, &mut to_spawn);
+            }
+        }
+
+        for key in to_spawn {
+            Self::spawn_worker(Arc::clone(self), key, shutdown.clone());
+        }
+    }
+
     fn spawn_worker(lanes: Arc<Self>, key: LaneKey, shutdown: CancellationToken) {
         tokio::spawn(async move {
             struct WorkerGuard {
@@ -161,6 +238,22 @@ impl KeyedLaneMap {
 
             guard.completed = true;
         });
+    }
+}
+
+fn push_lane_task(
+    queues: &mut HashMap<LaneKey, VecDeque<BoxedTask>>,
+    key: LaneKey,
+    task: BoxedTask,
+    to_spawn: &mut Vec<LaneKey>,
+) {
+    if let Some(queue) = queues.get_mut(&key) {
+        queue.push_back(task);
+    } else {
+        let mut queue = VecDeque::new();
+        queue.push_back(task);
+        queues.insert(key, queue);
+        to_spawn.push(key);
     }
 }
 
@@ -1134,6 +1227,185 @@ mod tests {
         });
 
         next.await.expect("the task after the panic must run");
+        wait_until_reclaimed(&lanes).await;
+    }
+
+    #[tokio::test]
+    async fn enqueue_with_barriers_serializes_before_and_after_tasks_on_all_lanes() {
+        let lanes = Arc::new(KeyedLaneMap::new());
+        let shutdown = CancellationToken::new();
+        let c1 = ConversationId::new();
+        let c2 = ConversationId::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+
+        {
+            let log = Arc::clone(&log);
+            lanes.enqueue(LaneKey::Conversation(c1), &shutdown, async move {
+                let _ = gate_rx.await;
+                log.lock().expect("lock log").push("before-c1");
+            });
+        }
+        {
+            let log = Arc::clone(&log);
+            lanes.enqueue(LaneKey::Conversation(c2), &shutdown, async move {
+                log.lock().expect("lock log").push("before-c2");
+            });
+        }
+        {
+            let log = Arc::clone(&log);
+            lanes.enqueue_with_barriers(
+                LaneKey::Folders,
+                [
+                    LaneKey::Folders,
+                    LaneKey::Conversation(c2),
+                    LaneKey::Conversation(c1),
+                    LaneKey::Conversation(c2),
+                ],
+                &shutdown,
+                async move {
+                    log.lock().expect("lock log").push("bulk");
+                },
+            );
+        }
+        {
+            let log = Arc::clone(&log);
+            lanes.enqueue(LaneKey::Conversation(c1), &shutdown, async move {
+                log.lock().expect("lock log").push("after-c1");
+            });
+        }
+        {
+            let log = Arc::clone(&log);
+            lanes.enqueue(LaneKey::Conversation(c2), &shutdown, async move {
+                log.lock().expect("lock log").push("after-c2");
+            });
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !log.lock().expect("lock log").contains(&"bulk"),
+            "bulk must wait for prior task on c1"
+        );
+        assert!(
+            !log.lock().expect("lock log").contains(&"after-c2"),
+            "later task on c2 must not overtake bulk"
+        );
+
+        let _ = gate_tx.send(());
+        wait_until_reclaimed(&lanes).await;
+
+        let log = log.lock().expect("lock log");
+        let bulk_idx = log.iter().position(|&e| e == "bulk").expect("bulk ran");
+        let before_c1 = log
+            .iter()
+            .position(|&e| e == "before-c1")
+            .expect("before-c1 ran");
+        let before_c2 = log
+            .iter()
+            .position(|&e| e == "before-c2")
+            .expect("before-c2 ran");
+        let after_c1 = log
+            .iter()
+            .position(|&e| e == "after-c1")
+            .expect("after-c1 ran");
+        let after_c2 = log
+            .iter()
+            .position(|&e| e == "after-c2")
+            .expect("after-c2 ran");
+        assert!(before_c1 < bulk_idx && before_c2 < bulk_idx);
+        assert!(bulk_idx < after_c1 && bulk_idx < after_c2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_overlapping_barriers_complete_without_deadlock() {
+        let lanes = Arc::new(KeyedLaneMap::new());
+        let shutdown = CancellationToken::new();
+        let ids: Vec<_> = (0..4).map(|_| ConversationId::new()).collect();
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for round in 0..16 {
+            let lanes = Arc::clone(&lanes);
+            let shutdown = shutdown.clone();
+            let completed = Arc::clone(&completed);
+            let mut batch = ids.clone();
+            if round % 2 == 1 {
+                batch.reverse();
+            }
+            handles.push(tokio::spawn(async move {
+                lanes.enqueue_with_barriers(
+                    LaneKey::Folders,
+                    batch.into_iter().map(LaneKey::Conversation),
+                    &shutdown,
+                    async move {
+                        tokio::task::yield_now().await;
+                        completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    },
+                );
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("spawned enqueue task");
+        }
+        wait_until_reclaimed(&lanes).await;
+        assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 16);
+    }
+
+    #[tokio::test]
+    async fn shutdown_unblocks_barriers_when_primary_lane_is_dropped() {
+        let lanes = Arc::new(KeyedLaneMap::new());
+        let shutdown = CancellationToken::new();
+        let c1 = ConversationId::new();
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let (after_tx, after_rx) = oneshot::channel::<()>();
+
+        lanes.enqueue(LaneKey::Folders, &shutdown, async move {
+            let _ = gate_rx.await;
+        });
+        lanes.enqueue_with_barriers(
+            LaneKey::Folders,
+            [LaneKey::Conversation(c1)],
+            &shutdown,
+            async {},
+        );
+        lanes.enqueue(LaneKey::Conversation(c1), &shutdown, async move {
+            let _ = after_tx.send(());
+        });
+
+        // Give workers a moment to pick up the Folders gate and the conversation barrier.
+        tokio::task::yield_now().await;
+        shutdown.cancel();
+        let _ = gate_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(5), after_rx)
+            .await
+            .expect("conversation lane must not hang after shutdown drops Folders queue")
+            .expect("after task ran");
+        wait_until_reclaimed(&lanes).await;
+    }
+
+    #[tokio::test]
+    async fn panicking_primary_task_unblocks_barriers() {
+        let lanes = Arc::new(KeyedLaneMap::new());
+        let shutdown = CancellationToken::new();
+        let c1 = ConversationId::new();
+        let (after_tx, after_rx) = oneshot::channel::<()>();
+
+        lanes.enqueue_with_barriers(
+            LaneKey::Folders,
+            [LaneKey::Conversation(c1)],
+            &shutdown,
+            async { panic!("intentional bulk task panic") },
+        );
+        lanes.enqueue(LaneKey::Conversation(c1), &shutdown, async move {
+            let _ = after_tx.send(());
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), after_rx)
+            .await
+            .expect("barrier must unblock if primary task panics")
+            .expect("after task ran");
         wait_until_reclaimed(&lanes).await;
     }
 }
