@@ -2,6 +2,7 @@
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -176,28 +177,182 @@ impl ShaleRootView {
 
         if rev.kind == ArtifactKind::Html {
             let (badge, summary_title, details) = summarize_html_preview(&rev.content);
-            let open_button = Button::new("artifact-open-html-preview")
-                .primary()
-                .small()
-                .icon(IconName::ExternalLink)
-                .label("Open preview in browser")
-                .tooltip("Open a sandboxed copy with a strict CSP in your default browser")
-                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                    // Guard against double clicks spawning duplicate browser tabs.
-                    if event.click_count() > 1 {
-                        return;
-                    }
-                    this.preview_active_html_artifact(cx);
-                }))
-                .into_any_element();
+            let allow_scripts = self.state.artifact_pane.html_preview_allow_scripts;
+            let awaiting_local_confirm = self
+                .state
+                .artifact_pane
+                .pending_html_preview_confirm
+                .as_ref()
+                .is_some_and(|pending| super::html_preview_revisions_match(pending, rev));
+
+            let mut action_stack = v_flex().w_full().min_w_0().gap(px(10.)).child(
+                h_flex().w_full().min_w_0().items_center().child(
+                    Checkbox::new("artifact-html-preview-allow-scripts")
+                        .label("Allow scripts in preview")
+                        .checked(allow_scripts)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.state.artifact_pane.html_preview_allow_scripts = *checked;
+                            this.state.artifact_pane.pending_html_preview_confirm = None;
+                            cx.notify();
+                        })),
+                ),
+            );
+
+            if allow_scripts {
+                action_stack = action_stack.child(
+                    v_flex()
+                        .id("artifact-html-preview-scripts-warning")
+                        .test_support()
+                        .role(AccessRole::Region)
+                        .aria_label("HTML preview scripts warning")
+                        .w_full()
+                        .min_w_0()
+                        .p(px(10.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .bg(p.warning.opacity(0.12))
+                        .border_1()
+                        .border_color(p.warning.opacity(0.45))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    gpui_kit::component::Icon::new(IconName::TriangleAlert)
+                                        .xsmall()
+                                        .text_color(p.text_on_tint(p.warning, 0.12, p.elevated)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_on_tint(p.warning, 0.12, p.elevated))
+                                        .child("Scripts enabled — navigation risk"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.foreground)
+                                .whitespace_normal()
+                                .child("Browser CSP cannot block script-driven frame navigation (such as window.location). Untrusted HTML with scripts enabled can navigate the preview to external URLs and send data in the address. Only enable scripts for HTML you trust."),
+                        ),
+                );
+            }
+
+            let launch_control = if awaiting_local_confirm {
+                let local_warning_body = if allow_scripts {
+                    "This chat or preset is set to stay local. Opening this HTML artifact launches your default browser outside Shale with scripts enabled, which can navigate the preview to external URLs without clicking a link."
+                } else {
+                    "This chat or preset is set to stay local. Opening this HTML artifact launches your default browser outside Shale. Scripts are disabled and meta refresh is neutralized, but links you click in the browser or browser features can still reach external sites."
+                };
+                v_flex()
+                    .id("artifact-html-preview-local-warning")
+                    .test_support()
+                    .role(AccessRole::Region)
+                    .aria_label("Local-only HTML preview warning")
+                    .w_full()
+                    .min_w_0()
+                    .p(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .bg(p.warning.opacity(0.12))
+                    .border_1()
+                    .border_color(p.warning.opacity(0.45))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                gpui_kit::component::Icon::new(IconName::TriangleAlert)
+                                    .xsmall()
+                                    .text_color(p.text_on_tint(p.warning, 0.12, p.elevated)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_on_tint(p.warning, 0.12, p.elevated))
+                                    .child("Local-only mode warning"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.foreground)
+                            .whitespace_normal()
+                            .child(local_warning_body),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                Button::new("artifact-html-preview-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_html_artifact_preview(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("artifact-html-preview-confirm-open")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("Open in browser")
+                                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                        // Guard against double clicks spawning duplicate browser tabs.
+                                        if event.click_count() > 1 {
+                                            return;
+                                        }
+                                        this.confirm_html_artifact_preview(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                let (label, tooltip) = if allow_scripts {
+                    (
+                        "Open preview with scripts",
+                        "Open a sandboxed preview with inline scripts enabled in your default browser",
+                    )
+                } else {
+                    (
+                        "Open preview in browser",
+                        "Open a static sandboxed preview in your default browser",
+                    )
+                };
+                h_flex()
+                    .items_center()
+                    .child(
+                        Button::new("artifact-open-html-preview")
+                            .primary()
+                            .small()
+                            .icon(IconName::ExternalLink)
+                            .label(label)
+                            .tooltip(tooltip)
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                // Guard against double clicks spawning duplicate browser tabs.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
+                                this.preview_active_html_artifact(cx);
+                            })),
+                    )
+                    .into_any_element()
+            };
+
+            action_stack = action_stack.child(launch_control);
             container = container.child(render_summary_card(
                 SummaryCardProps {
                     id: "artifact-html-preview-card",
                     badge: badge.into(),
                     summary_title,
                     details,
-                    footer_note: "Opens in your default browser inside a sandboxed preview (CSP blocks network access). Switch to Code for full syntax-highlighted source.",
-                    action: Some(open_button),
+                    footer_note: "Static previews disable scripts and neutralize meta refresh by default. Browser CSP blocks resource fetches and forms, but cannot block all navigation (such as clicked links, or script-driven redirects if you opt in to scripts). Switch to Code for full syntax-highlighted source.",
+                    action: Some(action_stack.into_any_element()),
                 },
                 p,
                 mono,

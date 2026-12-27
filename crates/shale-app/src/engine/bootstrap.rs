@@ -258,6 +258,11 @@ pub(super) fn spawn_bootstrap(
     // selection may pre-empt it.
     let initial_selection = state.current_selection(None);
 
+    // Sweep orphaned temporary HTML preview directories left behind by dead PIDs.
+    tasks.push(tokio::task::spawn_blocking(
+        super::artifact_preview::sweep_orphaned_preview_dirs,
+    ));
+
     // 1. Recover interrupted rows from any prior crash (bounded to `startup_max_seq` so
     // early live turns inserted after startup are never clobbered), emit ConversationsLoaded
     // first, publish the built-in model catalog, and (outside quick-ask mode) load the tree

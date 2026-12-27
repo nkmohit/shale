@@ -635,8 +635,16 @@ pub enum AppCommand {
     /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
     /// Writes a sandboxed HTML artifact preview to a private temp file (`0o600` on Unix)
-    /// with a restrictive CSP meta tag injected and opens it in the system default browser.
-    PreviewArtifact { revision: ArtifactRevision },
+    /// with a strict CSP meta tag and `<meta http-equiv="refresh">` neutralized,
+    /// then opens it in the system default browser.
+    ///
+    /// When `allow_scripts` is `false` (the safe default), the iframe uses `sandbox=""`
+    /// with scripts disabled. When `allow_scripts` is `true` (explicit user opt-in),
+    /// `sandbox="allow-scripts"` and `script-src 'unsafe-inline'` are enabled.
+    PreviewArtifact {
+        revision: ArtifactRevision,
+        allow_scripts: bool,
+    },
     /// Saves a generated image to the export folder off the UI thread.
     SaveImage { attachment: Box<Attachment> },
     /// Fetches raw attachment bytes from content-addressed blob storage for on-demand UI preview.

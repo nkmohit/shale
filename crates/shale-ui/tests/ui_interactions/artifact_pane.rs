@@ -1856,20 +1856,332 @@ fn artifact_pane_html_preview_emits_command_only_on_explicit_click(cx: &mut Test
             "switching to Preview must never auto-open untrusted HTML"
         );
 
-        // Double clicking must emit PreviewArtifact exactly once.
+        // Double clicking must emit PreviewArtifact once with static-safe default (`allow_scripts: false`).
+        assert!(
+            window
+                .try_find("artifact-html-preview-scripts-warning")
+                .is_none()
+        );
         window.double_click("artifact-open-html-preview", cx);
         window.render_frame(cx);
         let cmds = captured.lock().expect("cmds");
         let previews: Vec<_> = cmds
             .iter()
             .filter_map(|c| match c {
-                AppCommand::PreviewArtifact { revision } => Some(revision),
+                AppCommand::PreviewArtifact {
+                    revision,
+                    allow_scripts,
+                } => Some((revision, *allow_scripts)),
                 _ => None,
             })
             .collect();
         assert_eq!(previews.len(), 1, "double click must emit once: {cmds:?}");
-        assert_eq!(previews[0].kind, shale_core::ArtifactKind::Html);
-        assert_eq!(previews[0].content, html);
+        assert_eq!(previews[0].0.kind, shale_core::ArtifactKind::Html);
+        assert_eq!(previews[0].0.content, html);
+        assert!(
+            !previews[0].1,
+            "HTML preview must default to static mode with scripts disabled"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn html_preview_allow_scripts_opt_in_warns_and_resets_on_navigation(cx: &mut TestAppContext) {
+    let html_v1 = "<!doctype html><html><head><title>App v1</title></head><body><script>1</script></body></html>";
+    let html_v2 = "<!doctype html><html><head><title>App v2</title></head><body><script>2</script></body></html>";
+    let mut tree = ConversationTree::new(Conversation::new("HTML Scripts Opt-In"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Make app v1"))
+        .expect("u1");
+    let a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!("```html:app.html\n{html_v1}\n```"),
+            MessageStatus::Complete,
+        ))
+        .expect("a1");
+    let u2 = tree
+        .insert_message(Message::user(conv_id, Some(a1), "Make app v2"))
+        .expect("u2");
+    tree.insert_message(Message::assistant(
+        conv_id,
+        Some(u2),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        format!("```html:app.html\n{html_v2}\n```"),
+        MessageStatus::Complete,
+    ))
+    .expect("a2");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view, captured) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let html_id = view
+            .read(cx)
+            .state()
+            .branch_artifacts()
+            .first()
+            .expect("html artifact")
+            .id
+            .clone();
+        view.update(cx, |v, cx| {
+            v.open_artifact_by_id(html_id, Some(0), None, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("artifact-mode-preview", cx);
+        window.render_frame(cx);
+
+        // Safe default: scripts off, warning hidden.
+        assert!(
+            window
+                .try_find("artifact-html-preview-allow-scripts")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("artifact-html-preview-scripts-warning")
+                .is_none()
+        );
+
+        // Explicit opt-in enables warning and emits allow_scripts: true on click.
+        window.click("artifact-html-preview-allow-scripts", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-scripts-warning")
+                .is_some(),
+            "enabling scripts must display an explicit navigation-risk warning"
+        );
+        window.click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+
+        // Stepping to v2 must automatically reset script opt-in back to false.
+        window.click("artifact-version-next", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-scripts-warning")
+                .is_none(),
+            "switching revisions must reset allow-scripts back to static default"
+        );
+        window.click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+
+        let cmds = captured.lock().expect("cmds");
+        let previews: Vec<_> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::PreviewArtifact {
+                    revision,
+                    allow_scripts,
+                } => Some((revision.content.as_str(), *allow_scripts)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(previews, vec![(html_v1, true), (html_v2, false)]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn html_preview_requires_confirmation_when_local_only_or_local_preset(cx: &mut TestAppContext) {
+    let html_v1 =
+        "<!doctype html><html><head><title>Local v1</title></head><body><h1>One</h1></body></html>";
+    let html_v2 =
+        "<!doctype html><html><head><title>Local v2</title></head><body><h1>Two</h1></body></html>";
+    let mut conv = shale_core::Conversation::new("HTML Local Only");
+    let conv_id = conv.id;
+    let local_preset = shale_core::builtin_presets()
+        .into_iter()
+        .find(|p| p.stays_local())
+        .expect("built-in local preset");
+    conv.preset_id = Some(local_preset.id);
+    let mut tree = shale_core::ConversationTree::new(conv);
+    let u1 = shale_core::Message::user(conv_id, None, "Build v1");
+    let u1_id = u1.id;
+    tree.insert_message(u1).expect("u1");
+    let a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1_id),
+        shale_core::ProviderKind::Ollama,
+        "llama3",
+        format!("```html:index.html\n{html_v1}\n```"),
+        shale_core::MessageStatus::Complete,
+    );
+    let a1_id = a1.id;
+    tree.insert_message(a1).expect("a1");
+    let u2 = shale_core::Message::user(conv_id, Some(a1_id), "Build v2");
+    let u2_id = u2.id;
+    tree.insert_message(u2).expect("u2");
+    tree.insert_message(shale_core::Message::assistant(
+        conv_id,
+        Some(u2_id),
+        shale_core::ProviderKind::Ollama,
+        "llama3",
+        format!("```html:index.html\n{html_v2}\n```"),
+        shale_core::MessageStatus::Complete,
+    ))
+    .expect("a2");
+
+    // Case 1: local_only flag on model_params triggers warning before emitting.
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree.clone());
+    state.model_params.local_only = true;
+    let (handle, view, captured) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let html_id = view
+            .read(cx)
+            .state()
+            .branch_artifacts()
+            .first()
+            .expect("html artifact")
+            .id
+            .clone();
+        view.update(cx, |v, cx| {
+            v.open_artifact_by_id(html_id, Some(0), None, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("artifact-mode-preview", cx);
+        window.render_frame(cx);
+
+        window.click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-local-warning")
+                .is_some()
+        );
+        assert!(
+            captured
+                .lock()
+                .expect("cmds")
+                .iter()
+                .all(|c| !matches!(c, AppCommand::PreviewArtifact { .. })),
+            "local-only preview must not launch browser before user confirms"
+        );
+
+        // Toggling scripts while confirmation is pending dismisses the stale confirmation.
+        window.click("artifact-html-preview-allow-scripts", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-local-warning")
+                .is_none()
+        );
+        window.click("artifact-html-preview-allow-scripts", cx);
+        window.render_frame(cx);
+
+        // Re-open warning and cancel -> dismisses without emitting.
+        window.click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+        window.click("artifact-html-preview-cancel", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-local-warning")
+                .is_none()
+        );
+        assert!(
+            captured
+                .lock()
+                .expect("cmds")
+                .iter()
+                .all(|c| !matches!(c, AppCommand::PreviewArtifact { .. }))
+        );
+
+        // Re-open warning and step revision -> warning clears automatically.
+        window.click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-local-warning")
+                .is_some()
+        );
+        window.click("artifact-version-next", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-local-warning")
+                .is_none()
+        );
+
+        // Confirm on v2 emits PreviewArtifact exactly once even on double click.
+        window.click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-local-warning")
+                .is_some()
+        );
+        window.double_click("artifact-html-preview-confirm-open", cx);
+        window.render_frame(cx);
+        let cmds = captured.lock().expect("cmds");
+        let previews: Vec<_> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::PreviewArtifact {
+                    revision,
+                    allow_scripts,
+                } => Some((revision, *allow_scripts)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            previews.len(),
+            1,
+            "confirm double click must emit once: {cmds:?}"
+        );
+        assert_eq!(previews[0].0.content, html_v2);
+        assert!(!previews[0].1);
+    })
+    .unwrap();
+
+    // Case 2: stays_local() preset triggers warning even when model_params.local_only is false.
+    let mut preset_state = shale_ui::ShaleUiState::default();
+    preset_state.active_tree = Some(tree);
+    preset_state.model_params.local_only = false;
+    preset_state.active_preset_id = Some(local_preset.id);
+    preset_state.presets = vec![local_preset];
+    let (handle2, view2, captured2) = mount_window(cx, preset_state);
+
+    cx.update_window(handle2.into(), |_, window, cx| {
+        let html_id = view2
+            .read(cx)
+            .state()
+            .branch_artifacts()
+            .first()
+            .expect("html artifact")
+            .id
+            .clone();
+        view2.update(cx, |v, cx| {
+            v.open_artifact_by_id(html_id, Some(0), None, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("artifact-mode-preview", cx);
+        window.render_frame(cx);
+        window.click("artifact-open-html-preview", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("artifact-html-preview-local-warning")
+                .is_some()
+        );
+        assert!(
+            captured2
+                .lock()
+                .expect("cmds")
+                .iter()
+                .all(|c| !matches!(c, AppCommand::PreviewArtifact { .. })),
+            "local preset preview must wait for confirmation"
+        );
     })
     .unwrap();
 }
