@@ -7,7 +7,7 @@
 //! URL validation, connect-time DNS pinning, redirect blocking, and bounded
 //! JSON body reading as chat providers.
 
-use reqwest::header::{AUTHORIZATION, HeaderMap};
+use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use shale_core::provider::{ProviderKind, SecretKey};
 use url::Url;
@@ -15,8 +15,8 @@ use url::Url;
 use crate::error::ProviderError;
 use crate::http::{
     FallbackUrl, HardenedClient, HostClass, HttpClientPool, ReqCtx, RetryRule,
-    build_provider_clients, classify_host, join_url, sensitive_header, validate_base_url,
-    with_api_version,
+    build_provider_clients, classify_host, insert_openai_auth_header, join_url, validate_base_url,
+    with_api_version, with_azure_api_version,
 };
 
 /// Maximum number of texts accepted in a single `/v1/embeddings` request.
@@ -169,8 +169,7 @@ impl OpenAiEmbeddingClient {
     fn auth_headers(&self) -> Result<HeaderMap, ProviderError> {
         let mut map = HeaderMap::new();
         if let Some(ref key) = self.api_key {
-            let val = sensitive_header("Bearer ", key, "Embeddings")?;
-            map.insert(AUTHORIZATION, val);
+            insert_openai_auth_header(&mut map, self.endpoint.current(), key, "Embeddings")?;
         }
         Ok(map)
     }
@@ -219,11 +218,16 @@ const LOCAL_RUNTIME_PORTS: [u16; 2] = [11434, 1234];
 /// Pairs the resolved URL for `base` with the plain `{base}/embeddings`, which
 /// servers such as Infinity use at their root.
 fn embeddings_endpoint(base: &str) -> Result<FallbackUrl, ProviderError> {
-    let as_typed = if base.ends_with("/embeddings") {
+    let path = base
+        .split_once('?')
+        .map_or(base, |(p, _)| p)
+        .trim_end_matches('/');
+    let as_typed = if path.ends_with("/embeddings") {
         base.to_owned()
     } else {
         join_url(base, "embeddings")
     };
+    let as_typed = with_azure_api_version(as_typed);
     Ok(FallbackUrl::new(resolve_embeddings_url(base)?, &as_typed))
 }
 
@@ -234,14 +238,19 @@ fn embeddings_endpoint(base: &str) -> Result<FallbackUrl, ProviderError> {
 /// - On a local or LAN Ollama / LM Studio port, a missing `/v1` is added.
 /// - Any other base gets `/embeddings` appended, and a full `/embeddings` URL
 ///   is kept as is.
+/// - Azure OpenAI deployment URLs (`/openai/deployments/<dep>`) gain the
+///   default `api-version` query parameter when omitted.
 ///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] if `base` is not a URL, or if it
 /// points to the native `/api` of Ollama or LM Studio on its default port, whose
 /// schema is not OpenAI-compatible.
 pub fn resolve_embeddings_url(base: &str) -> Result<String, ProviderError> {
-    let base = base.trim().trim_end_matches('/');
-    let url = Url::parse(base)
+    let base = match base.trim().split_once('?') {
+        Some((path, query)) => format!("{}?{query}", path.trim_end_matches('/')),
+        None => base.trim().trim_end_matches('/').to_owned(),
+    };
+    let url = Url::parse(&base)
         .map_err(|e| ProviderError::InvalidConfig(format!("Embeddings: invalid base URL ({e})")))?;
     let segments: Vec<&str> = url
         .path_segments()
@@ -265,15 +274,16 @@ pub fn resolve_embeddings_url(base: &str) -> Result<String, ProviderError> {
         ));
     }
 
-    Ok(match segments.as_slice() {
-        [] => join_url(base, "v1/embeddings"),
+    let resolved = match segments.as_slice() {
+        [] => join_url(&base, "v1/embeddings"),
         ["embeddings"] if is_local_runtime => {
             join_url(base.trim_end_matches("/embeddings"), "v1/embeddings")
         }
-        [.., "embeddings"] => base.to_owned(),
-        _ if is_local_runtime => join_url(&with_api_version(base, "v1"), "embeddings"),
-        _ => join_url(base, "embeddings"),
-    })
+        [.., "embeddings"] => base,
+        _ if is_local_runtime => join_url(&with_api_version(&base, "v1"), "embeddings"),
+        _ => join_url(&base, "embeddings"),
+    };
+    Ok(with_azure_api_version(resolved))
 }
 
 fn validate_and_order_batch(
@@ -405,5 +415,54 @@ mod tests {
             assert!(matches!(err, ProviderError::InvalidConfig(_)), "{base}");
             assert!(err.to_string().contains("/v1"), "{base}: {err}");
         }
+    }
+
+    #[test]
+    fn azure_openai_embeddings_urls_and_auth_headers() {
+        let default_url =
+            resolve_embeddings_url("https://contoso.openai.azure.com/openai/deployments/embed")
+                .expect("azure embed");
+        assert_eq!(
+            default_url,
+            format!(
+                "https://contoso.openai.azure.com/openai/deployments/embed/embeddings?api-version={}",
+                crate::http::DEFAULT_AZURE_OPENAI_API_VERSION
+            )
+        );
+        let custom_url = resolve_embeddings_url(
+            "https://contoso.openai.azure.com/openai/deployments/embed/?api-version=2025-01-01-preview",
+        )
+        .expect("custom azure embed");
+        assert_eq!(
+            custom_url,
+            "https://contoso.openai.azure.com/openai/deployments/embed/embeddings?api-version=2025-01-01-preview"
+        );
+        let full_url = resolve_embeddings_url(
+            "https://contoso.openai.azure.com/openai/deployments/embed/embeddings?api-version=2025-01-01-preview",
+        )
+        .expect("full azure embed");
+        assert_eq!(
+            full_url,
+            "https://contoso.openai.azure.com/openai/deployments/embed/embeddings?api-version=2025-01-01-preview"
+        );
+        let v1_url =
+            resolve_embeddings_url("https://contoso.openai.azure.com/openai/v1").expect("azure v1");
+        assert_eq!(
+            v1_url,
+            "https://contoso.openai.azure.com/openai/v1/embeddings"
+        );
+
+        let client = OpenAiEmbeddingClient::new(
+            "https://contoso.openai.azure.com/openai/deployments/embed",
+            "text-embedding-3-large",
+            Some(SecretKey::new("azure-embed-key-963")),
+        )
+        .expect("azure embedding client");
+        assert_eq!(client.endpoint_url(), default_url);
+        let headers = client.auth_headers().expect("headers");
+        let api_key = headers.get("api-key").expect("api-key");
+        assert!(api_key.is_sensitive());
+        assert_eq!(api_key.to_str().expect("str"), "azure-embed-key-963");
+        assert!(headers.get("authorization").is_none());
     }
 }

@@ -23,7 +23,8 @@ pub(crate) use body::{read_body_capped, read_body_strict};
 pub use client::HttpClientPool;
 pub(crate) use client::{
     HardenedClient, HardenedRequest, HttpSendError, build_hardened_client, build_provider_clients,
-    sensitive_header, shared_local_network_discovery_client, shared_loopback_discovery_client,
+    insert_openai_auth_header, sensitive_header, shared_local_network_discovery_client,
+    shared_loopback_discovery_client,
 };
 pub(crate) use proxy::ProxyMode;
 pub use proxy::{ProxySettings, honors_proxy_settings};
@@ -34,9 +35,11 @@ pub(crate) use retry::{RetryRule, retry_info_secs};
 pub(crate) use stream::{
     Flow, ResponseBody, SseDecoder, StreamRequest, byte_stream, drive_body, drive_sse,
 };
+#[cfg(test)]
+pub(crate) use url::DEFAULT_AZURE_OPENAI_API_VERSION;
 pub(crate) use url::{
     BaseUrl, HostClass, classify_host, is_api_version_segment, is_local_address, join_url,
-    validate_base_url, with_api_version,
+    validate_base_url, with_api_version, with_azure_api_version,
 };
 pub use url::{is_local_network_url, is_loopback_base_url};
 

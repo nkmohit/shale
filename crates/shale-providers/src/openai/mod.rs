@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::dns::Resolve;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use shale_core::local_runtime::{LoadedModel, ServedContext};
 use shale_core::provider::{
@@ -36,8 +36,8 @@ use crate::convert::{
 use crate::error::ProviderError;
 use crate::http::{
     BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, RetryRule,
-    StreamRequest, build_provider_clients, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    StreamRequest, build_provider_clients, drive_sse, get_json, insert_openai_auth_header,
+    join_url, send_request, validate_base_url, with_azure_api_version,
 };
 use crate::images::{ImageEndpoint, generate_images};
 use crate::local_detect::{
@@ -287,8 +287,7 @@ impl OpenAiProvider {
             headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         }
         if let Some(key) = &self.api_key {
-            let hv = sensitive_header("Bearer ", key, self.label())?;
-            headers.insert(AUTHORIZATION, hv);
+            insert_openai_auth_header(&mut headers, &self.base_url.url, key, self.label())?;
         }
         if self.kind == ProviderKind::OpenRouter {
             headers.insert(
@@ -463,7 +462,7 @@ impl OpenAiProvider {
             }
         }
 
-        let url = join_url(&self.api_base(), "models");
+        let url = with_azure_api_version(join_url(&self.api_base(), "models"));
         let json = get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await?;
         let models = match self.kind {
             ProviderKind::OpenAi => parse_openai_models(&json),
@@ -575,7 +574,7 @@ impl LlmProvider for OpenAiProvider {
                 }
             }
         }
-        let url = join_url(&self.api_base(), "chat/completions");
+        let url = with_azure_api_version(join_url(&self.api_base(), "chat/completions"));
         let headers = self.build_headers(true)?;
         let ctx = ReqCtx {
             label: self.label(),

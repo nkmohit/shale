@@ -513,3 +513,69 @@ pub(crate) fn sensitive_header(
     value.set_sensitive(true);
     Ok(value)
 }
+
+/// Returns whether `raw` looks like a compact JSON Web Token (`header.payload.signature`)
+/// with a base64url JSON header (`eyJ...`), matching Microsoft Entra ID access tokens.
+fn looks_like_jwt(raw: &str) -> bool {
+    if !raw.starts_with("eyJ") {
+        return false;
+    }
+    let mut parts = raw.split('.');
+    let is_b64url = |seg: &str| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(header), Some(payload), Some(sig), None)
+            if is_b64url(header) && is_b64url(payload) && is_b64url(sig)
+    )
+}
+
+/// Inserts the appropriate sensitive authentication header for an OpenAI-family
+/// request targeting `base_url`.
+///
+/// - On non-Azure endpoints, always sends `Authorization: Bearer <secret>`.
+/// - On Azure OpenAI endpoints (`*.openai.azure.com` or
+///   `*.cognitiveservices.azure.com`):
+///   - Secrets explicitly prefixed with `Bearer ` (case-insensitive) have the
+///     prefix stripped and are sent as `Authorization: Bearer <token>`.
+///   - Compact JWTs (such as Microsoft Entra ID access tokens) are sent as
+///     `Authorization: Bearer <token>`.
+///   - All other secrets are treated as Azure API keys and sent in `api-key`.
+pub(crate) fn insert_openai_auth_header(
+    headers: &mut reqwest::header::HeaderMap,
+    base_url: &str,
+    key: &SecretKey,
+    label: &str,
+) -> Result<(), ProviderError> {
+    if super::url::is_azure_openai_url(base_url) {
+        let raw = key.expose();
+        if raw
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+        {
+            let token = raw[7..].trim_start();
+            if token.is_empty() {
+                return Err(ProviderError::InvalidConfig(format!(
+                    "{label}: Bearer token is empty"
+                )));
+            }
+            let token_key = SecretKey::new(token);
+            let hv = sensitive_header("Bearer ", &token_key, label)?;
+            headers.insert(reqwest::header::AUTHORIZATION, hv);
+        } else if looks_like_jwt(raw) {
+            let hv = sensitive_header("Bearer ", key, label)?;
+            headers.insert(reqwest::header::AUTHORIZATION, hv);
+        } else {
+            let hv = sensitive_header("", key, label)?;
+            headers.insert(reqwest::header::HeaderName::from_static("api-key"), hv);
+        }
+        return Ok(());
+    }
+    let hv = sensitive_header("Bearer ", key, label)?;
+    headers.insert(reqwest::header::AUTHORIZATION, hv);
+    Ok(())
+}
