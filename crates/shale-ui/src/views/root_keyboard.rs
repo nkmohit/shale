@@ -308,15 +308,15 @@ impl ShaleRootView {
     }
 
     /// Reorders or indents/outdents the focused sidebar folder when keyboard focus is on the
-    /// sidebar list rather than an inline editor. Shared by capture handling (`Alt+Left`/`Right`)
-    /// and the `PrevDiffHunk`/`NextDiffHunk` actions bound to `Alt+Up`/`Down`.
+    /// sidebar list rather than an inline editor. Invoked by the `MoveFolderUp`,
+    /// `MoveFolderDown`, `IndentFolder`, and `OutdentFolder` GPUI actions.
     pub(super) fn try_move_focused_folder(
         &mut self,
         direction: crate::state::FolderKeyboardMove,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.state.mode != AppMode::Chat || self.state.sidebar_collapsed {
+        if !self.chat_shortcuts_enabled() || self.state.sidebar_collapsed {
             return false;
         }
         let sidebar_inline_input_focused =
@@ -332,6 +332,19 @@ impl ShaleRootView {
         let sidebar_rows_active =
             !sidebar_inline_input_focused && self.sidebar_list_focus.contains_focused(window, cx);
         if !sidebar_rows_active {
+            return false;
+        }
+        self.move_focused_folder_from_palette(direction, cx)
+    }
+
+    /// Reorders or indents/outdents the currently focused sidebar folder without requiring the
+    /// sidebar list to hold keyboard focus (used when invoked from the Command Palette).
+    pub(super) fn move_focused_folder_from_palette(
+        &mut self,
+        direction: crate::state::FolderKeyboardMove,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.chat_shortcuts_enabled() || self.state.sidebar_collapsed {
             return false;
         }
         let Some(SidebarFocusTarget::Folder(folder_id)) = self.state.visible_sidebar_focus() else {
@@ -445,23 +458,6 @@ impl ShaleRootView {
             && !ks.modifiers.control
             && !ks.modifiers.platform
             && !ks.modifiers.alt;
-        let alt_arrow = matches!(key, "up" | "down" | "left" | "right")
-            && ks.modifiers.alt
-            && !ks.modifiers.control
-            && !ks.modifiers.platform
-            && !ks.modifiers.shift;
-        if alt_arrow {
-            let direction = match key {
-                "up" => crate::state::FolderKeyboardMove::Up,
-                "down" => crate::state::FolderKeyboardMove::Down,
-                "right" => crate::state::FolderKeyboardMove::Indent,
-                _ => crate::state::FolderKeyboardMove::Outdent,
-            };
-            if self.try_move_focused_folder(direction, window, cx) {
-                cx.stop_propagation();
-                return;
-            }
-        }
         if !plain && !shift_f10 && !shift_vertical_arrow {
             return;
         }

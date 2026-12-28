@@ -390,3 +390,94 @@ fn palette_badges_show_only_keys_that_do_what_the_entry_does(cx: &mut TestAppCon
         }
     }
 }
+
+#[gpui_kit::test]
+fn cheatsheet_lists_folder_moves_and_diff_hunks_independently_and_tracks_custom_bindings(
+    cx: &mut TestAppContext,
+) {
+    use std::collections::BTreeMap;
+
+    use super::cheatsheet::shortcut_reference_rows_live;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::register_keybindings(cx);
+
+        let state = ShaleUiState::default();
+        let sidebar_rows = shortcut_reference_rows_live(ShortcutSection::Sidebar, &state, cx);
+        let artifact_rows = shortcut_reference_rows_live(ShortcutSection::Artifacts, &state, cx);
+        let arena_rows = shortcut_reference_rows_live(ShortcutSection::Arena, &state, cx);
+
+        assert!(
+            sidebar_rows
+                .iter()
+                .any(|(label, _)| *label == "Move folder up / down"),
+            "Sidebar section must list Move folder up / down: {sidebar_rows:?}"
+        );
+        assert!(
+            sidebar_rows
+                .iter()
+                .any(|(label, _)| *label == "Indent / outdent folder"),
+            "Sidebar section must list Indent / outdent folder: {sidebar_rows:?}"
+        );
+        assert!(
+            artifact_rows
+                .iter()
+                .any(|(label, _)| *label == "Previous / next diff hunk"),
+            "Artifacts section must list Previous / next diff hunk independently: {artifact_rows:?}"
+        );
+        assert!(
+            arena_rows.is_empty(),
+            "Arena section stays hidden until an Arena shortcut is bound"
+        );
+
+        // Binding an Arena blind mode shortcut makes it appear under Arena in the cheat sheet,
+        // while rebinding MoveFolderUp leaves Previous / next diff hunk unchanged.
+        let issues = crate::apply_keybindings(
+            cx,
+            &[shale_core::shortcut::KeymapOverrideBlock {
+                context: None,
+                bindings: BTreeMap::from([
+                    (
+                        "alt-shift-b".to_owned(),
+                        shale_core::shortcut::KeymapBindingTarget::action(
+                            "shale::ToggleArenaBlindMode",
+                        ),
+                    ),
+                    (
+                        "alt-shift-up".to_owned(),
+                        shale_core::shortcut::KeymapBindingTarget::action("shale::MoveFolderUp"),
+                    ),
+                ]),
+            }],
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+
+        let arena_rows = shortcut_reference_rows_live(ShortcutSection::Arena, &state, cx);
+        assert_eq!(
+            arena_rows,
+            vec![(
+                "Toggle Arena blind mode",
+                crate::actions::platform_keystroke_label("alt-shift-b", "alt-shift-b"),
+            )]
+        );
+        let sidebar_rows = shortcut_reference_rows_live(ShortcutSection::Sidebar, &state, cx);
+        assert!(sidebar_rows.iter().any(|(label, keys)| {
+            *label == "Move folder up / down"
+                && keys.contains(&crate::actions::platform_keystroke_label(
+                    "alt-shift-up",
+                    "alt-shift-up",
+                ))
+        }));
+        let artifact_rows = shortcut_reference_rows_live(ShortcutSection::Artifacts, &state, cx);
+        assert!(artifact_rows.iter().any(|(label, keys)| {
+            *label == "Previous / next diff hunk"
+                && *keys
+                    == format!(
+                        "{} / {}",
+                        crate::actions::platform_keystroke_label("alt-up", "alt-up"),
+                        crate::actions::platform_keystroke_label("alt-down", "alt-down")
+                    )
+        }));
+    });
+}

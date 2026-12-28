@@ -186,11 +186,36 @@ impl ShaleRootView {
             return;
         }
         self.state.in_app_shortcut_conflict = None;
-        shale_core::shortcut::set_action_keybinding(
+        crate::actions::clear_action_unbinds(
             &mut self.state.keybindings,
-            None,
+            &self.state.file_keybindings,
+            action_name,
+        );
+        crate::actions::clear_keystroke_unbind_for_action(
+            &mut self.state.keybindings,
+            &self.state.file_keybindings,
             action_name,
             &token,
+        );
+        shale_core::shortcut::set_action_keybinding(
+            &mut self.state.keybindings,
+            crate::actions::override_context_for_action(action_name),
+            action_name,
+            &token,
+        );
+        self.apply_in_app_keybindings(cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Unbinds a single in-app action in user preferences using an action-targeted unbind.
+    pub(crate) fn unbind_in_app_shortcut(&mut self, action_name: &str, cx: &mut Context<Self>) {
+        self.state.recording_in_app_action = None;
+        self.state.in_app_shortcut_conflict = None;
+        crate::actions::unbind_action_in_overrides(
+            &mut self.state.keybindings,
+            &self.state.file_keybindings,
+            action_name,
         );
         self.apply_in_app_keybindings(cx);
         self.persist_preferences();
@@ -200,13 +225,27 @@ impl ShaleRootView {
     /// Resets a single in-app action back to its `keymap.json` or built-in default binding.
     pub(crate) fn reset_in_app_shortcut(&mut self, action_name: &str, cx: &mut Context<Self>) {
         self.state.recording_in_app_action = None;
-        self.state.in_app_shortcut_conflict = None;
-        let was_overridden =
-            crate::actions::action_is_overridden(&self.state.keybindings, action_name);
-        shale_core::shortcut::reset_action_keybinding(&mut self.state.keybindings, action_name);
-        if !was_overridden {
-            crate::actions::clear_action_default_unbinds(&mut self.state.keybindings, action_name);
+        for (_, ks) in
+            crate::actions::underlying_action_bindings(&self.state.file_keybindings, action_name)
+        {
+            if let Some(conflict) = crate::actions::detect_in_app_shortcut_conflict(
+                cx,
+                action_name,
+                &ks,
+                &self.state.global_quick_ask_shortcut,
+            ) {
+                self.state.in_app_shortcut_conflict = Some(conflict);
+                cx.notify();
+                return;
+            }
         }
+        self.state.in_app_shortcut_conflict = None;
+        shale_core::shortcut::reset_action_keybinding(&mut self.state.keybindings, action_name);
+        crate::actions::clear_action_unbinds(
+            &mut self.state.keybindings,
+            &self.state.file_keybindings,
+            action_name,
+        );
         self.apply_in_app_keybindings(cx);
         self.persist_preferences();
         cx.notify();

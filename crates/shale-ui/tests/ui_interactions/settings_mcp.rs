@@ -2853,7 +2853,7 @@ fn issue_682_editor_labels_fit_cleanly_at_1024x700_and_140_scale(cx: &mut TestAp
 fn custom_keybinding_override_rebinds_live_action_and_updates_settings_cheatsheet_and_palette(
     cx: &mut TestAppContext,
 ) {
-    use shale_core::shortcut::KeymapOverrideBlock;
+    use shale_core::shortcut::{KeymapBindingTarget, KeymapOverrideBlock};
     use std::collections::BTreeMap;
 
     let mut state = demo_showcase_state();
@@ -2888,16 +2888,19 @@ fn custom_keybinding_override_rebinds_live_action_and_updates_settings_cheatshee
             bindings: BTreeMap::from([
                 (
                     new_sidebar.to_owned(),
-                    Some("shale::ToggleSidebar".to_owned()),
+                    KeymapBindingTarget::action("shale::ToggleSidebar"),
                 ),
                 (
                     new_search.to_owned(),
-                    Some("shale::OpenGlobalSearch".to_owned()),
+                    KeymapBindingTarget::action("shale::OpenGlobalSearch"),
                 ),
-                ("not-a-key".to_owned(), Some("shale::NewChat".to_owned())),
+                (
+                    "not-a-key".to_owned(),
+                    KeymapBindingTarget::action("shale::NewChat"),
+                ),
                 (
                     "ctrl-alt-9".to_owned(),
-                    Some("shale::UnknownAction".to_owned()),
+                    KeymapBindingTarget::action("shale::UnknownAction"),
                 ),
             ]),
         }];
@@ -3023,7 +3026,7 @@ fn custom_keybinding_override_rebinds_live_action_and_updates_settings_cheatshee
 
 #[gpui_kit::test]
 fn in_app_keybinding_recorder_conflict_detection_reset_and_file_fallback(cx: &mut TestAppContext) {
-    use shale_core::shortcut::KeymapOverrideBlock;
+    use shale_core::shortcut::{KeymapBindingTarget, KeymapOverrideBlock};
     use std::collections::BTreeMap;
 
     let mut state = demo_showcase_state();
@@ -3037,7 +3040,7 @@ fn in_app_keybinding_recorder_conflict_detection_reset_and_file_fallback(cx: &mu
         context: Some("Shale".to_owned()),
         bindings: BTreeMap::from([(
             "alt-shift-f".to_owned(),
-            Some("shale::OpenGlobalSearch".to_owned()),
+            KeymapBindingTarget::action("shale::OpenGlobalSearch"),
         )]),
     }];
     let (handle, view, commands) = mount_state(cx, state, size(px(1440.), px(900.)));
@@ -3276,10 +3279,694 @@ fn settings_keybindings_compact_1024x700_at_140_zoom_keeps_controls_in_bounds(
         );
         assert_in_horizontal_bounds(
             window,
+            "keybinding-unbind-shale::ToggleSidebar",
+            left,
+            right,
+            "1024x700@140%",
+        );
+        assert_in_horizontal_bounds(
+            window,
             "keybinding-reset-shale::ToggleSidebar",
             left,
             right,
             "1024x700@140%",
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_keybindings_unbind_button_rebind_reset_and_file_override_flow(cx: &mut TestAppContext) {
+    use shale_core::shortcut::{KeymapBindingTarget, KeymapOverrideBlock};
+    use std::collections::BTreeMap;
+
+    let mut state = demo_showcase_state();
+    state.providers_loaded = true;
+    state.presets_loaded = true;
+    state.preferences_hydrated = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    state.sidebar_collapsed = false;
+    state.file_keybindings = vec![KeymapOverrideBlock {
+        context: Some("Shale".to_owned()),
+        bindings: BTreeMap::from([(
+            "alt-shift-f".to_owned(),
+            KeymapBindingTarget::action("shale::OpenGlobalSearch"),
+        )]),
+    }];
+    let (handle, view, commands) = mount_state(cx, state, size(px(1440.), px(900.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let prefs = view.read(cx).state().to_preferences();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Bound actions show Unbind; unbound-by-default actions do not.
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ToggleSidebar", cx);
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleSidebar")
+                .is_some()
+        );
+        scroll_settings_until_visible(window, "keybinding-row-shale::ToggleArenaBlindMode", cx);
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleArenaBlindMode")
+                .is_none(),
+            "already-unbound action must not render an Unbind button"
+        );
+
+        // 1. Unbind ToggleSidebar via UI button -> chip shows Unbound, Reset appears, default key stops firing.
+        commands.lock().unwrap().clear();
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ToggleSidebar", cx);
+        window.click("keybinding-unbind-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::ToggleSidebar").label(),
+            Some("Toggle sidebar: Unbound")
+        );
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleSidebar")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("keybinding-reset-shale::ToggleSidebar")
+                .is_some()
+        );
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SavePreferences { preferences, .. }
+                    if preferences.keybindings.iter().any(|b| {
+                        b.bindings
+                            .values()
+                            .any(|v| v.as_unbind() == Some("shale::ToggleSidebar"))
+                    })
+            )),
+            "clicking Unbind must persist an action-targeted unbind override"
+        );
+
+        let before = view.read(cx).state().sidebar_collapsed;
+        window.press(&mod_shortcut("b"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().sidebar_collapsed,
+            before,
+            "unbound ToggleSidebar shortcut must not fire"
+        );
+
+        // Cheat sheet drops the unbound row.
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("cheatsheet-row-Toggle sidebar").is_none(),
+            "unbound shortcut must not appear in cheat sheet"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 2. Clicking Reset restores ToggleSidebar's default binding.
+        scroll_settings_until_visible(window, "keybinding-reset-shale::ToggleSidebar", cx);
+        window.click("keybinding-reset-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleSidebar")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("keybinding-reset-shale::ToggleSidebar")
+                .is_none()
+        );
+        window.press(&mod_shortcut("b"), cx);
+        window.render_frame(cx);
+        assert_ne!(view.read(cx).state().sidebar_collapsed, before);
+        window.press(&mod_shortcut("b"), cx);
+        window.render_frame(cx);
+
+        // 3. Unbind a keymap.json-overridden action (OpenGlobalSearch) and verify Reset restores keymap.json.
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::OpenGlobalSearch", cx);
+        window.click("keybinding-unbind-shale::OpenGlobalSearch", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenGlobalSearch")
+                .label(),
+            Some("Search all chats: Unbound")
+        );
+        window.press("alt-shift-f", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().global_search_open,
+            "unbound keymap.json chord must not open Global Search"
+        );
+        scroll_settings_until_visible(window, "keybinding-reset-shale::OpenGlobalSearch", cx);
+        window.click("keybinding-reset-shale::OpenGlobalSearch", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenGlobalSearch")
+                .label(),
+            Some(if cfg!(target_os = "macos") {
+                "Search all chats: ⌥⇧F"
+            } else {
+                "Search all chats: Alt+Shift+F"
+            })
+        );
+
+        // 4. Record a custom binding on an unbound-by-default action (ToggleArenaBlindMode),
+        //    verify it appears in the Cheat Sheet, then Unbind cleans it up completely.
+        scroll_settings_until_visible(window, "keybinding-record-shale::ToggleArenaBlindMode", cx);
+        window.click("keybinding-record-shale::ToggleArenaBlindMode", cx);
+        window.render_frame(cx);
+        window.press("alt-shift-b", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::ToggleArenaBlindMode")
+                .label(),
+            Some(if cfg!(target_os = "macos") {
+                "Toggle Arena blind mode: ⌥⇧B"
+            } else {
+                "Toggle Arena blind mode: Alt+Shift+B"
+            })
+        );
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleArenaBlindMode")
+                .is_some()
+        );
+
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("cheatsheet-row-Toggle Arena blind mode")
+                .is_some(),
+            "custom-bound Arena blind mode must appear in cheat sheet"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ToggleArenaBlindMode", cx);
+        window.click("keybinding-unbind-shale::ToggleArenaBlindMode", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::ToggleArenaBlindMode")
+                .label(),
+            Some("Toggle Arena blind mode: Unbound")
+        );
+        assert!(
+            view.read(cx).state().keybindings.is_empty(),
+            "unbinding a custom-only binding on an unbound-by-default action leaves clean empty overrides"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_keybindings_unbind_then_reuse_freed_chord_keeps_unbound_action_disabled(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.providers_loaded = true;
+    state.presets_loaded = true;
+    state.preferences_hydrated = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    state.inspector_collapsed = true;
+    let (handle, view, _commands) = mount_state(cx, state, size(px(1440.), px(900.)));
+
+    let inspector_key = mod_shortcut("i");
+    let expected_key_label = if cfg!(target_os = "macos") {
+        "⌘I"
+    } else {
+        "Ctrl+I"
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let prefs = view.read(cx).state().to_preferences();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // 1. Click Unbind on ToggleInspector (Cmd/Ctrl+I).
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ToggleInspector", cx);
+        window.click("keybinding-unbind-shale::ToggleInspector", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::ToggleInspector").label(),
+            Some("Toggle inspector: Unbound")
+        );
+
+        // 2. Record the freed chord (Cmd/Ctrl+I) on OpenInspectorRequestTab.
+        scroll_settings_until_visible(
+            window,
+            "keybinding-record-shale::OpenInspectorRequestTab",
+            cx,
+        );
+        window.click("keybinding-record-shale::OpenInspectorRequestTab", cx);
+        window.render_frame(cx);
+        window.press(&inspector_key, cx);
+        window.render_frame(cx);
+
+        // OpenInspectorRequestTab has Cmd/Ctrl+I; ToggleInspector MUST stay Unbound!
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenInspectorRequestTab")
+                .label(),
+            Some(format!("Open Inspector Request tab: {expected_key_label}").as_str())
+        );
+        scroll_settings_until_visible(window, "keybinding-row-shale::ToggleInspector", cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::ToggleInspector").label(),
+            Some("Toggle inspector: Unbound"),
+            "ToggleInspector must NOT resurrect when another action claims its freed chord"
+        );
+        assert!(
+            window
+                .try_find("keybinding-unbind-shale::ToggleInspector")
+                .is_none(),
+            "unbound ToggleInspector must not show Unbind button"
+        );
+        assert!(
+            window
+                .try_find("keybinding-reset-shale::ToggleInspector")
+                .is_some(),
+            "unbound ToggleInspector must keep Reset button"
+        );
+
+        // 3. Cheat Sheet shows Open Inspector Request tab and omits Toggle inspector.
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cheatsheet-row-Toggle inspector").is_none());
+        assert_eq!(
+            window
+                .find("cheatsheet-row-Open Inspector Request tab")
+                .label(),
+            Some(format!("Open Inspector Request tab: {expected_key_label}").as_str())
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 4. Simulate preference save/reload (round-trip JSON): both states persist cleanly.
+        let saved_json =
+            serde_json::to_string(&view.read(cx).state().to_preferences()).expect("serialize");
+        let reloaded = shale_core::AppPreferences::decode_stored(&saved_json).preferences;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded {
+                    preferences: reloaded,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        scroll_settings_until_visible(window, "keybinding-row-shale::ToggleInspector", cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::ToggleInspector").label(),
+            Some("Toggle inspector: Unbound")
+        );
+
+        // 5. In Chat, Command Palette shows badge on Open Inspector Request tab and none on Toggle inspector.
+        view.update(cx, |v, cx| {
+            v.state_mut().inspector_collapsed = true;
+            v.state_mut().inspector_tab = shale_ui::state::InspectorTab::Overview;
+            v.set_mode(AppMode::Chat, window, cx);
+        });
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        let palette_input = view.read(cx).palette_input().clone();
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Open Inspector Request tab", window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Open Inspector Request tab")
+        );
+        assert_eq!(
+            window.find("palette-shortcut-0").label(),
+            Some(expected_key_label)
+        );
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Toggle inspector", window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Toggle inspector")
+        );
+        assert!(
+            window.try_find("palette-shortcut-0").is_none(),
+            "unbound ToggleInspector must not advertise a shortcut badge in Command Palette"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 6. Pressing Cmd/Ctrl+I in Chat dispatches OpenInspectorRequestTab (opening Request tab).
+        window.press(&inspector_key, cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().inspector_collapsed);
+        assert_eq!(
+            view.read(cx).state().inspector_tab,
+            shale_ui::state::InspectorTab::Request,
+            "Cmd/Ctrl+I must dispatch OpenInspectorRequestTab rather than ToggleInspector"
+        );
+
+        // 7. In Settings, clicking Reset on ToggleInspector while OpenInspectorRequestTab holds
+        //    Cmd/Ctrl+I surfaces a conflict without destroying OpenInspectorRequestTab.
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::Keybindings;
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        window.render_frame(cx);
+        scroll_settings_until_visible(window, "keybinding-reset-shale::ToggleInspector", cx);
+        window.click("keybinding-reset-shale::ToggleInspector", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("in-app-hotkey-conflict-banner").is_some(),
+            "resetting ToggleInspector while its default chord is held by another action must show conflict"
+        );
+        assert_eq!(
+            window.find("keybinding-chip-shale::ToggleInspector").label(),
+            Some("Toggle inspector: Unbound")
+        );
+        scroll_settings_until_visible(
+            window,
+            "keybinding-chip-shale::OpenInspectorRequestTab",
+            cx,
+        );
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenInspectorRequestTab")
+                .label(),
+            Some(format!("Open Inspector Request tab: {expected_key_label}").as_str())
+        );
+
+        // 8. Unbinding OpenInspectorRequestTab keeps ToggleInspector unbound; then Reset on
+        //    ToggleInspector succeeds and restores clean defaults.
+        scroll_settings_until_visible(
+            window,
+            "keybinding-unbind-shale::OpenInspectorRequestTab",
+            cx,
+        );
+        window.click("keybinding-unbind-shale::OpenInspectorRequestTab", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::OpenInspectorRequestTab")
+                .label(),
+            Some("Open Inspector Request tab: Unbound")
+        );
+        scroll_settings_until_visible(window, "keybinding-row-shale::ToggleInspector", cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::ToggleInspector").label(),
+            Some("Toggle inspector: Unbound"),
+            "unbinding OpenInspectorRequestTab must keep ToggleInspector unbound"
+        );
+
+        window.click("keybinding-reset-shale::ToggleInspector", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::ToggleInspector").label(),
+            Some(format!("Toggle inspector: {expected_key_label}").as_str())
+        );
+        assert!(
+            view.read(cx).state().keybindings.is_empty(),
+            "resetting ToggleInspector after freeing its chord leaves clean empty overrides"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_keybindings_unbind_send_prompt_and_approve_tool_independently(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.providers_loaded = true;
+    state.presets_loaded = true;
+    state.preferences_hydrated = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    state.send_mode = shale_core::SendMode::ModEnterSends;
+    let (handle, view, commands) = mount_state(cx, state, size(px(1440.), px(900.)));
+
+    let send_chord = mod_shortcut("enter");
+    let alt_enter_chord = if cfg!(target_os = "macos") {
+        "cmd-alt-enter"
+    } else {
+        "ctrl-alt-enter"
+    };
+    let expected_send_label = if cfg!(target_os = "macos") {
+        "⌘↵"
+    } else {
+        "Ctrl+Enter"
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let prefs = view.read(cx).state().to_preferences();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // 1. Unbind ApprovePendingTool -> SendPrompt must still send a composer draft via
+        //    Cmd/Ctrl+Enter even while a tool approval is pending.
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ApprovePendingTool", cx);
+        window.click("keybinding-unbind-shale::ApprovePendingTool", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::ApprovePendingTool")
+                .label(),
+            Some("Approve tool call: Unbound")
+        );
+        scroll_settings_until_visible(window, "keybinding-chip-shale::SendPrompt", cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::SendPrompt").label(),
+            Some(format!("Send prompt: {expected_send_label}").as_str())
+        );
+
+        view.update(cx, |v, cx| {
+            v.set_mode(AppMode::Chat, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().first_pending_tool_call().is_some(),
+            "demo_showcase_state must have a pending tool approval"
+        );
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value("hello while approval waits", window, cx);
+        });
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+        window.press(&send_chord, cx);
+        window.render_frame(cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SendMessage { .. })),
+            "unbinding ApprovePendingTool must keep SendPrompt working in composer while approval waits"
+        );
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
+            "unbound ApprovePendingTool must not fire"
+        );
+
+        // Reset ApprovePendingTool, then test the reverse: unbind SendPrompt.
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::Keybindings;
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        window.render_frame(cx);
+        scroll_settings_until_visible(window, "keybinding-reset-shale::ApprovePendingTool", cx);
+        window.click("keybinding-reset-shale::ApprovePendingTool", cx);
+        window.render_frame(cx);
+
+        // 2. Unbind SendPrompt -> ApprovePendingTool must still work outside the composer in
+        //    Shale && PendingApproval, AND rebinding ApprovePendingTool must NOT resurrect SendPrompt.
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::SendPrompt", cx);
+        window.click("keybinding-unbind-shale::SendPrompt", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::SendPrompt").label(),
+            Some("Send prompt: Unbound")
+        );
+        scroll_settings_until_visible(window, "keybinding-chip-shale::ApprovePendingTool", cx);
+        assert_eq!(
+            window
+                .find("keybinding-chip-shale::ApprovePendingTool")
+                .label(),
+            Some(format!("Approve tool call: {expected_send_label}").as_str())
+        );
+
+        // Rebind ApprovePendingTool to Cmd/Ctrl+Alt+Enter -> SendPrompt must STAY Unbound.
+        scroll_settings_until_visible(window, "keybinding-record-shale::ApprovePendingTool", cx);
+        window.click("keybinding-record-shale::ApprovePendingTool", cx);
+        window.render_frame(cx);
+        window.press(alt_enter_chord, cx);
+        window.render_frame(cx);
+        scroll_settings_until_visible(window, "keybinding-chip-shale::SendPrompt", cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::SendPrompt").label(),
+            Some("Send prompt: Unbound"),
+            "rebinding ApprovePendingTool must never clear SendPrompt's unbind"
+        );
+
+        // Reset ApprovePendingTool back to Cmd/Ctrl+Enter -> SendPrompt stays Unbound, and
+        // ApprovePendingTool dispatches outside the composer while PendingApproval is active.
+        scroll_settings_until_visible(window, "keybinding-reset-shale::ApprovePendingTool", cx);
+        window.click("keybinding-reset-shale::ApprovePendingTool", cx);
+        window.render_frame(cx);
+        scroll_settings_until_visible(window, "keybinding-chip-shale::SendPrompt", cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::SendPrompt").label(),
+            Some("Send prompt: Unbound"),
+            "resetting ApprovePendingTool must never clear SendPrompt's unbind"
+        );
+
+        view.update(cx, |v, cx| {
+            v.set_mode(AppMode::Chat, window, cx);
+        });
+        composer.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        let root_focus = view.read(cx).focus_handle(cx);
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent::default()),
+            cx,
+        );
+        commands.lock().unwrap().clear();
+        window.press(&send_chord, cx);
+        window.render_frame(cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
+            "unbinding SendPrompt must keep ApprovePendingTool working outside the composer"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_keybindings_unbind_diff_hunk_and_folder_move_then_rebind_alt_up_works_in_sidebar(
+    cx: &mut TestAppContext,
+) {
+    let f1 = shale_core::Folder::new("Alpha", 0);
+    let f2 = shale_core::Folder::new("Beta", 1);
+    let mut state = demo_showcase_state();
+    state.providers_loaded = true;
+    state.presets_loaded = true;
+    state.preferences_hydrated = false;
+    state.folders = vec![f1.clone(), f2.clone()];
+    state.sidebar_collapsed = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    let active_id = state.active_conversation_id().expect("active chat");
+    let (handle, view, commands) = mount_state(cx, state, size(px(1440.), px(900.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let prefs = view.read(cx).state().to_preferences();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Unbind BOTH PrevDiffHunk and MoveFolderUp, then assign Alt+Up to ArchiveActiveConversation.
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::PrevDiffHunk", cx);
+        window.click("keybinding-unbind-shale::PrevDiffHunk", cx);
+        window.render_frame(cx);
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::MoveFolderUp", cx);
+        window.click("keybinding-unbind-shale::MoveFolderUp", cx);
+        window.render_frame(cx);
+
+        scroll_settings_until_visible(
+            window,
+            "keybinding-record-shale::ArchiveActiveConversation",
+            cx,
+        );
+        window.click("keybinding-record-shale::ArchiveActiveConversation", cx);
+        window.render_frame(cx);
+        window.press("alt-up", cx);
+        window.render_frame(cx);
+
+        // Both previously bound Alt+Up actions stay Unbound; ArchiveActiveConversation holds Alt+Up.
+        scroll_settings_until_visible(window, "keybinding-chip-shale::PrevDiffHunk", cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::PrevDiffHunk").label(),
+            Some("Prev Diff Hunk: Unbound")
+        );
+        scroll_settings_until_visible(window, "keybinding-chip-shale::MoveFolderUp", cx);
+        assert_eq!(
+            window.find("keybinding-chip-shale::MoveFolderUp").label(),
+            Some("Move Folder Up: Unbound")
+        );
+
+        // Switch to Chat, focus ShaleSidebarList on Beta (index 1), and press Alt+Up ->
+        // ArchiveActiveConversation MUST dispatch even in ShaleSidebarList, without moving folders!
+        view.update(cx, |v, cx| {
+            v.set_mode(AppMode::Chat, window, cx);
+        });
+        window.render_frame(cx);
+        window.click(("sidebar-folder-name", 1usize), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("sidebar-thread-scroll").focused(), Some(true));
+        commands.lock().unwrap().clear();
+        window.press("alt-up", cx);
+        window.render_frame(cx);
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::ArchiveConversation {
+                    conversation_id,
+                    archived: true
+                } if *conversation_id == active_id
+            )),
+            "Alt+Up reassigned to ArchiveActiveConversation must work even when ShaleSidebarList has focus"
+        );
+        let folder_ids: Vec<_> = view.read(cx).state().folders.iter().map(|f| f.id).collect();
+        assert_eq!(
+            folder_ids,
+            vec![f1.id, f2.id],
+            "unbound MoveFolderUp must not reorder folders on Alt+Up"
         );
     })
     .unwrap();

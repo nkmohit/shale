@@ -1081,6 +1081,33 @@ impl ShaleUiState {
         commands
     }
 
+    /// Returns whether `folder_id` can move in `direction` via keyboard folder controls.
+    #[must_use]
+    pub fn can_move_folder_keyboard(
+        &self,
+        folder_id: FolderId,
+        direction: FolderKeyboardMove,
+    ) -> bool {
+        let Some(folder_idx) = self.folders.iter().position(|f| f.id == folder_id) else {
+            return false;
+        };
+        let parent_id = self.folders[folder_idx].parent_id;
+        match direction {
+            FolderKeyboardMove::Up => self.folders[..folder_idx]
+                .iter()
+                .any(|f| f.parent_id == parent_id),
+            FolderKeyboardMove::Down => self.folders[folder_idx + 1..]
+                .iter()
+                .any(|f| f.parent_id == parent_id),
+            FolderKeyboardMove::Indent => self.folders[..folder_idx]
+                .iter()
+                .rev()
+                .find(|f| f.parent_id == parent_id)
+                .is_some_and(|prev| self.can_nest_folder(folder_id, Some(prev.id))),
+            FolderKeyboardMove::Outdent => parent_id.is_some(),
+        }
+    }
+
     /// Applies a keyboard reorder (`Alt+Up`/`Down`) or nest/outdent (`Alt+Right`/`Left`) action
     /// to `folder_id`, returning the matching [`AppCommand`] when the move succeeds.
     pub fn move_folder_keyboard(
@@ -1175,6 +1202,17 @@ impl ShaleUiState {
     #[must_use]
     pub fn sidebar_cache_rebuilds(&self) -> u64 {
         self.sidebar_cache.borrow().rebuild_count
+    }
+
+    /// Returns whether at least one conversation is currently visible in the sidebar.
+    #[must_use]
+    pub fn has_visible_sidebar_conversations(&self) -> bool {
+        self.ensure_sidebar_cache();
+        !self
+            .sidebar_cache
+            .borrow()
+            .visible_conversation_ids
+            .is_empty()
     }
 
     /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today ->

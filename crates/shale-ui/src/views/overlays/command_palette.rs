@@ -12,11 +12,13 @@ use gpui_kit::{
 use shale_core::AppCommand;
 
 use crate::actions::{
-    ApprovePendingTool, CopyLastCodeBlock, CopyLastResponse, DeleteActiveConversation,
-    DenyPendingTool, FocusComposer, NextSiblingBranch, PasteRaw, PrevSiblingBranch,
-    RegenerateLastResponse, RenameActiveConversation,
+    ApprovePendingTool, ArchiveActiveConversation, CopyLastCodeBlock, CopyLastResponse,
+    DeleteActiveConversation, DenyPendingTool, FocusComposer, IndentFolder, MoveFolderDown,
+    MoveFolderUp, NextSiblingBranch, OpenInspectorRequestTab, OutdentFolder, PasteRaw,
+    PrevSiblingBranch, RegenerateLastResponse, RenameActiveConversation, RevealArenaModels,
+    SelectAllVisibleChats, TagActiveConversation, ToggleArchivedFilter, ToggleArenaBlindMode,
 };
-use crate::state::{AppMode, SendMode};
+use crate::state::{AppMode, FolderKeyboardMove, SendMode};
 use crate::theme::{ShalePalette, kbd_chip, popover_shadow};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::approval_keys::ApprovalKeyGuard;
@@ -555,6 +557,67 @@ impl ShaleRootView {
                 if action.as_any().is::<DeleteActiveConversation>() {
                     self.restore_dialog_overlay_origin(window, cx);
                     self.request_delete_active_conversation(window, cx);
+                    return;
+                }
+                if action.as_any().is::<ArchiveActiveConversation>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.toggle_archive_active_conversation(window, cx);
+                    return;
+                }
+                if action.as_any().is::<ToggleArchivedFilter>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.toggle_archived_filter(cx);
+                    return;
+                }
+                if action.as_any().is::<TagActiveConversation>() {
+                    self.dialog_overlay_origin = None;
+                    self.begin_tag_active_conversation(window, cx);
+                    return;
+                }
+                if action.as_any().is::<SelectAllVisibleChats>() {
+                    self.dialog_overlay_origin = None;
+                    self.select_all_visible_chats(window, cx);
+                    return;
+                }
+                if action.as_any().is::<MoveFolderUp>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.move_focused_folder_from_palette(FolderKeyboardMove::Up, cx);
+                    return;
+                }
+                if action.as_any().is::<MoveFolderDown>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.move_focused_folder_from_palette(FolderKeyboardMove::Down, cx);
+                    return;
+                }
+                if action.as_any().is::<IndentFolder>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.move_focused_folder_from_palette(FolderKeyboardMove::Indent, cx);
+                    return;
+                }
+                if action.as_any().is::<OutdentFolder>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.move_focused_folder_from_palette(FolderKeyboardMove::Outdent, cx);
+                    return;
+                }
+                if action.as_any().is::<ToggleArenaBlindMode>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    if self.arena_shortcuts_enabled() {
+                        self.state.toggle_arena_blind_mode();
+                        cx.notify();
+                    }
+                    return;
+                }
+                if action.as_any().is::<RevealArenaModels>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    if self.arena_shortcuts_enabled() && self.state.is_arena_blind_hidden() {
+                        self.state.reveal_arena_blind_models();
+                        cx.notify();
+                    }
+                    return;
+                }
+                if action.as_any().is::<OpenInspectorRequestTab>() {
+                    self.restore_dialog_overlay_origin(window, cx);
+                    self.open_inspector_request_tab(window, cx);
                     return;
                 }
                 if action.as_any().is::<RegenerateLastResponse>() {

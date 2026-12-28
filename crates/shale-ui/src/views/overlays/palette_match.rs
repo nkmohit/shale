@@ -5,14 +5,19 @@ use gpui_kit::{Context, SharedString};
 use shale_core::{ProviderId, ProviderKind, ThemeAppearance};
 
 use crate::actions::{
-    ApprovePendingTool, AttachFile, CopyActiveArtifact, CopyLastCodeBlock, CopyLastResponse,
-    CycleArtifactViewMode, CyclePaneNext, CyclePanePrev, DeleteActiveConversation, DenyPendingTool,
-    EditAndBranch, FocusComposer, NextArtifactVersion, NextDiffHunk, NextSiblingBranch, PasteRaw,
-    PrevArtifactVersion, PrevDiffHunk, PrevSiblingBranch, RegenerateLastResponse,
-    RenameActiveConversation, SHORTCUTS, ShortcutSection, StopGeneration, ToggleArtifactPane,
-    ToggleContextBudget, ToggleInspector, needs_explicit_choice,
+    ApprovePendingTool, ArchiveActiveConversation, AttachFile, CopyActiveArtifact,
+    CopyLastCodeBlock, CopyLastResponse, CycleArtifactViewMode, CyclePaneNext, CyclePanePrev,
+    DeleteActiveConversation, DenyPendingTool, EditAndBranch, FocusComposer, IndentFolder,
+    MoveFolderDown, MoveFolderUp, NextArtifactVersion, NextDiffHunk, NextSiblingBranch,
+    OpenInspectorRequestTab, OutdentFolder, PasteRaw, PrevArtifactVersion, PrevDiffHunk,
+    PrevSiblingBranch, RegenerateLastResponse, RenameActiveConversation, RevealArenaModels,
+    SHORTCUTS, SelectAllVisibleChats, ShortcutSection, StopGeneration, TagActiveConversation,
+    ToggleArchivedFilter, ToggleArenaBlindMode, ToggleArtifactPane, ToggleContextBudget,
+    ToggleInspector, needs_explicit_choice,
 };
-use crate::state::{AppMode, SettingsTab, ShaleUiState, relative_time_short};
+use crate::state::{
+    AppMode, FolderKeyboardMove, SettingsTab, ShaleUiState, SidebarFocusTarget, relative_time_short,
+};
 use crate::theme::builtin_all_themes;
 use crate::views::ShaleRootView;
 use crate::views::settings::settings_tab_icon;
@@ -337,9 +342,58 @@ impl ShaleRootView {
         let action_name = action.name();
         let action = action.as_any();
         let in_chat = self.state.mode == AppMode::Chat && !self.state.quick_ask_open;
+        let in_arena = self.state.mode == AppMode::Arena && !self.state.quick_ask_open;
         if action.is::<ApprovePendingTool>() || action.is::<DenyPendingTool>() {
             // `has_active_pending_approval` is always false while the palette covers the card.
             in_chat && self.palette_tool_call().is_some()
+        } else if action.is::<ToggleArenaBlindMode>() {
+            in_arena
+        } else if action.is::<RevealArenaModels>() {
+            in_arena && self.state.is_arena_blind_hidden()
+        } else if action.is::<OpenInspectorRequestTab>() || action.is::<ToggleArchivedFilter>() {
+            in_chat
+        } else if action.is::<ArchiveActiveConversation>() {
+            in_chat && self.state.active_conversation_id().is_some()
+        } else if action.is::<TagActiveConversation>() {
+            in_chat
+                && self
+                    .state
+                    .active_conversation_id()
+                    .is_some_and(|id| self.state.conversations.iter().any(|c| c.id == id))
+        } else if action.is::<SelectAllVisibleChats>() {
+            in_chat && self.state.has_visible_sidebar_conversations()
+        } else if action.is::<MoveFolderUp>() {
+            in_chat
+                && !self.state.sidebar_collapsed
+                && matches!(
+                    self.state.visible_sidebar_focus(),
+                    Some(SidebarFocusTarget::Folder(id))
+                        if self.state.can_move_folder_keyboard(id, FolderKeyboardMove::Up)
+                )
+        } else if action.is::<MoveFolderDown>() {
+            in_chat
+                && !self.state.sidebar_collapsed
+                && matches!(
+                    self.state.visible_sidebar_focus(),
+                    Some(SidebarFocusTarget::Folder(id))
+                        if self.state.can_move_folder_keyboard(id, FolderKeyboardMove::Down)
+                )
+        } else if action.is::<IndentFolder>() {
+            in_chat
+                && !self.state.sidebar_collapsed
+                && matches!(
+                    self.state.visible_sidebar_focus(),
+                    Some(SidebarFocusTarget::Folder(id))
+                        if self.state.can_move_folder_keyboard(id, FolderKeyboardMove::Indent)
+                )
+        } else if action.is::<OutdentFolder>() {
+            in_chat
+                && !self.state.sidebar_collapsed
+                && matches!(
+                    self.state.visible_sidebar_focus(),
+                    Some(SidebarFocusTarget::Folder(id))
+                        if self.state.can_move_folder_keyboard(id, FolderKeyboardMove::Outdent)
+                )
         } else if action.is::<CycleArtifactViewMode>()
             || action.is::<PrevArtifactVersion>()
             || action.is::<NextArtifactVersion>()

@@ -10,8 +10,8 @@ use gpui_kit::{
 use shale_core::{DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, GlobalHotkeyState};
 
 use crate::actions::{
-    SHORTCUTS, ShortcutSection, action_default_unbound_by, action_is_overridden,
-    default_shortcut_label, display_label_for_action, live_action_key_labels,
+    SHORTCUTS, ShortcutSection, action_default_disabled_by, action_is_overridden,
+    action_unbound_by, default_shortcut_label, display_label_for_action, live_action_key_labels,
 };
 use crate::state::format_global_shortcut_display;
 use crate::theme::{ShalePalette, kbd_chip};
@@ -358,7 +358,7 @@ impl ShaleRootView {
                                     .child(if recording_action.is_some() {
                                         "Press a modifier + key combination (or a function key). Esc cancels."
                                     } else {
-                                        "Click Record to customize any in-app shortcut. Overrides apply immediately and save to your preferences."
+                                        "Click Record to customize or Unbind to clear any in-app shortcut. Overrides apply immediately and save to your preferences."
                                     }),
                             ),
                     )
@@ -431,23 +431,27 @@ impl ShaleRootView {
                     let action_name = action_keys.name();
                     let label = display_label_for_action(shortcut, action_name);
                     let live_labels = live_action_key_labels(cx, (action_keys.build)().as_ref());
-                    let keys_display = if live_labels.is_empty() {
-                        "Unbound".to_owned()
-                    } else {
+                    let is_bound = !live_labels.is_empty();
+                    let keys_display = if is_bound {
                         live_labels.join(" / ")
+                    } else {
+                        "Unbound".to_owned()
                     };
                     let default_key = default_shortcut_label(action_name);
                     let is_custom = action_is_overridden(&self.state.keybindings, action_name);
                     let is_custom_unbound = !is_custom
-                        && live_labels.is_empty()
-                        && default_key.is_some()
-                        && action_default_unbound_by(&self.state.keybindings, action_name);
+                        && !is_bound
+                        && action_unbound_by(
+                            &self.state.keybindings,
+                            &self.state.file_keybindings,
+                            action_name,
+                        );
                     let is_file = !is_custom
                         && !is_custom_unbound
                         && (action_is_overridden(&self.state.file_keybindings, action_name)
-                            || (live_labels.is_empty()
+                            || (!is_bound
                                 && default_key.is_some()
-                                && action_default_unbound_by(
+                                && action_default_disabled_by(
                                     &self.state.file_keybindings,
                                     action_name,
                                 )));
@@ -458,14 +462,17 @@ impl ShaleRootView {
                     let row_id = SharedString::from(format!("keybinding-row-{action_name}"));
                     let chip_id = SharedString::from(format!("keybinding-chip-{action_name}"));
                     let record_id = SharedString::from(format!("keybinding-record-{action_name}"));
+                    let unbind_id = SharedString::from(format!("keybinding-unbind-{action_name}"));
                     let reset_id = SharedString::from(format!("keybinding-reset-{action_name}"));
                     let record_action = action_name.to_owned();
+                    let unbind_action = action_name.to_owned();
                     let reset_action = action_name.to_owned();
                     let record_a11y = if is_recording {
                         format!("Stop recording shortcut for {label}")
                     } else {
                         format!("Record shortcut for {label}")
                     };
+                    let unbind_a11y = format!("Unbind shortcut for {label}");
                     let reset_a11y = format!("Reset shortcut for {label}");
 
                     card = card.child(
@@ -567,6 +574,19 @@ impl ShaleRootView {
                                                 cx.notify();
                                             })),
                                     )
+                                    .when(is_bound, |this| {
+                                        this.child(
+                                            Button::new(unbind_id)
+                                                .ghost()
+                                                .small()
+                                                .label("Unbind")
+                                                .accessibility_label(unbind_a11y)
+                                                .tooltip("Clear shortcut binding")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.unbind_in_app_shortcut(&unbind_action, cx);
+                                                })),
+                                        )
+                                    })
                                     .when(is_custom || is_custom_unbound, |this| {
                                         this.child(
                                             Button::new(reset_id)

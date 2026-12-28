@@ -99,6 +99,26 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Opens the Inspector panel (if collapsed), switches to the Request tab, and triggers lazy
+    /// loading of the active message's redacted request snapshot.
+    pub fn open_inspector_request_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_shortcuts_enabled() {
+            return;
+        }
+        self.state.inspector_tab = InspectorTab::Request;
+        if self.effective_inspector_collapsed(window) {
+            let vw: f32 = window.viewport_size().width.into();
+            self.state.toggle_inspector_for_width(vw);
+            self.ensure_max_tokens_input(window, cx);
+            if self.state.inspector_system_prompt_open {
+                self.ensure_inspector_system_prompt_input(window, cx);
+            }
+            self.persist_preferences();
+        }
+        self.maybe_load_inspected_request(window, cx);
+        cx.notify();
+    }
+
     /// Requests the redacted request snapshot from the engine if the Inspector Request tab is
     /// visible and the currently targeted message is not yet loaded or in flight.
     pub(crate) fn maybe_load_inspected_request(

@@ -2,6 +2,7 @@ use super::helpers::{mod_shortcut, mount_window};
 use super::toasts::region_texts;
 use super::*;
 use shale_core::{ConversationSummary, Folder, MessageId};
+use shale_ui::SidebarFocusTarget;
 
 fn alt_mod_shortcut(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -947,4 +948,296 @@ fn copy_last_code_block_skips_empty_block_and_keeps_cut_off_list_fence(cx: &mut 
         clipboard_text(cx).as_deref(),
         Some("   echo kept\n\nunindented")
     );
+}
+
+#[gpui_kit::test]
+fn command_palette_discovers_and_runs_arena_inspector_and_sidebar_organization_actions(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = branched_chat_fixture();
+    let f_alpha = Folder::new("Alpha", 0);
+    let f_beta = Folder::new("Beta", 1);
+    let f_gamma = Folder::new("Gamma", 2);
+    let conv2 = Conversation::new("Second chat");
+    fixture.state.folders = vec![f_alpha.clone(), f_beta.clone(), f_gamma.clone()];
+    fixture
+        .state
+        .conversations
+        .push(summary_for(&conv2, "Hi", 1));
+    fixture.state.inspector_collapsed = true;
+    fixture.state.inspector_tab = shale_ui::state::InspectorTab::Overview;
+    fixture.state.bump_sidebar_generation();
+
+    let (handle, view, commands) = mount_window(cx, fixture.state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Arena blind mode commands are hidden in Chat, discovered & executed in Arena.
+        let chat_blind_labels = palette_labels("blind", window, &view, cx);
+        assert!(
+            !chat_blind_labels
+                .iter()
+                .any(|l| l == "Toggle Arena blind mode"),
+            "Arena blind mode must be hidden outside Arena: {chat_blind_labels:?}"
+        );
+
+        let cols = vec![
+            shale_core::ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                shale_core::ModelParams::default(),
+            ),
+            shale_core::ArenaColumn::new(
+                ProviderKind::OpenAi,
+                "gpt-5.4",
+                shale_core::ModelParams::default(),
+            ),
+        ];
+        let session = shale_core::ArenaSession::new("Compare models", cols).expect("arena session");
+        view.update(cx, |v, cx| {
+            v.set_mode(AppMode::Arena, window, cx);
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let arena_blind_labels = palette_labels("Toggle Arena blind mode", window, &view, cx);
+        assert!(
+            arena_blind_labels
+                .iter()
+                .any(|l| l == "Toggle Arena blind mode"),
+            "expected Toggle Arena blind mode in Arena palette: {arena_blind_labels:?}"
+        );
+        // Reveal is hidden before blind mode is enabled.
+        let before_reveal = palette_labels("Reveal Arena models", window, &view, cx);
+        assert!(
+            !before_reveal.iter().any(|l| l == "Reveal Arena models"),
+            "Reveal Arena models should be hidden when identities are not hidden: {before_reveal:?}"
+        );
+
+        run_palette_command("Toggle Arena blind mode", false, window, &view, cx);
+        assert!(view.read(cx).state().arena_blind_mode);
+        assert!(view.read(cx).state().is_arena_blind_hidden());
+
+        let reveal_labels = palette_labels("Reveal Arena models", window, &view, cx);
+        assert!(
+            reveal_labels.iter().any(|l| l == "Reveal Arena models"),
+            "Reveal Arena models must appear while blind identities are hidden: {reveal_labels:?}"
+        );
+        run_palette_command("Reveal Arena models", false, window, &view, cx);
+        assert!(!view.read(cx).state().is_arena_blind_hidden());
+
+        let after_reveal = palette_labels("Reveal Arena models", window, &view, cx);
+        assert!(
+            !after_reveal.iter().any(|l| l == "Reveal Arena models"),
+            "Reveal Arena models should hide again after reveal: {after_reveal:?}"
+        );
+
+        // 2. Open Inspector Request tab expands collapsed Inspector, switches tab, and loads snapshot.
+        view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+
+        let request_labels = palette_labels("Open Inspector Request tab", window, &view, cx);
+        assert!(
+            request_labels
+                .iter()
+                .any(|l| l == "Open Inspector Request tab"),
+            "expected Open Inspector Request tab in Chat palette: {request_labels:?}"
+        );
+        run_palette_command("Open Inspector Request tab", false, window, &view, cx);
+        assert!(!view.read(cx).state().inspector_collapsed);
+        assert_eq!(
+            view.read(cx).state().inspector_tab,
+            shale_ui::state::InspectorTab::Request
+        );
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::LoadMessageRequest {
+                    conversation_id,
+                    message_id,
+                    ..
+                } if *conversation_id == fixture.conv_id && *message_id == fixture.last_reply_id
+            )),
+            "Open Inspector Request tab must request the active message's redacted snapshot"
+        );
+
+        // 3. Archive / unarchive active chat via Command Palette.
+        commands.lock().unwrap().clear();
+        let archive_labels = palette_labels("Archive / unarchive active chat", window, &view, cx);
+        assert!(
+            archive_labels
+                .iter()
+                .any(|l| l == "Archive / unarchive active chat"),
+            "{archive_labels:?}"
+        );
+        run_palette_command("Archive / unarchive active chat", false, window, &view, cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .conversations
+                .iter()
+                .find(|c| c.id == fixture.conv_id)
+                .is_some_and(|c| c.archived)
+        );
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::ArchiveConversation {
+                conversation_id,
+                archived: true
+            } if *conversation_id == fixture.conv_id
+        )));
+
+        // 4. Toggle archived filter via Command Palette.
+        assert!(!view.read(cx).state().show_archived);
+        let filter_labels = palette_labels("Toggle archived filter", window, &view, cx);
+        assert!(
+            filter_labels.iter().any(|l| l == "Toggle archived filter"),
+            "{filter_labels:?}"
+        );
+        run_palette_command("Toggle archived filter", false, window, &view, cx);
+        assert!(view.read(cx).state().show_archived);
+
+        // Unarchive active chat via Command Palette again.
+        commands.lock().unwrap().clear();
+        run_palette_command("Archive / unarchive active chat", false, window, &view, cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .conversations
+                .iter()
+                .find(|c| c.id == fixture.conv_id)
+                .is_some_and(|c| !c.archived)
+        );
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::ArchiveConversation {
+                conversation_id,
+                archived: false
+            } if *conversation_id == fixture.conv_id
+        )));
+
+        // 5. Tag active chat via Command Palette opens inline tag editor and focuses input.
+        let tag_labels = palette_labels("Tag active chat", window, &view, cx);
+        assert!(
+            tag_labels.iter().any(|l| l == "Tag active chat"),
+            "{tag_labels:?}"
+        );
+        run_palette_command("Tag active chat", false, window, &view, cx);
+        assert_eq!(
+            view.read(cx).state().tagging_conversation_id,
+            Some(fixture.conv_id)
+        );
+        assert!(
+            view.read(cx)
+                .tag_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 6. Select all visible chats via Command Palette selects every visible chat.
+        let select_labels = palette_labels("Select all visible chats", window, &view, cx);
+        assert!(
+            select_labels
+                .iter()
+                .any(|l| l == "Select all visible chats"),
+            "{select_labels:?}"
+        );
+        run_palette_command("Select all visible chats", false, window, &view, cx);
+        assert_eq!(view.read(cx).state().selected_conversation_ids.len(), 2);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().selected_conversation_ids.is_empty());
+
+        // 7. Folder move Up / Down / Indent / Outdent discovery & execution via Command Palette.
+        view.update(cx, |v, cx| {
+            v.state_mut().sidebar_focus = Some(SidebarFocusTarget::Folder(f_alpha.id));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            palette_labels("Move folder down", window, &view, cx)
+                .iter()
+                .any(|l| l == "Move folder down")
+        );
+        assert!(
+            !palette_labels("Move folder up", window, &view, cx)
+                .iter()
+                .any(|l| l == "Move folder up"),
+            "top folder cannot move up"
+        );
+
+        commands.lock().unwrap().clear();
+        run_palette_command("Move folder down", false, window, &view, cx);
+        let order: Vec<_> = view.read(cx).state().folders.iter().map(|f| f.id).collect();
+        assert_eq!(order, vec![f_beta.id, f_alpha.id, f_gamma.id]);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::ReorderFolders { .. }))
+        );
+
+        assert!(
+            palette_labels("Indent folder", window, &view, cx)
+                .iter()
+                .any(|l| l == "Indent folder")
+        );
+        commands.lock().unwrap().clear();
+        run_palette_command("Indent folder", false, window, &view, cx);
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .folders
+                .iter()
+                .find(|f| f.id == f_alpha.id)
+                .and_then(|f| f.parent_id),
+            Some(f_beta.id)
+        );
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::MoveFolder {
+                folder_id,
+                parent_id: Some(pid)
+            } if *folder_id == f_alpha.id && *pid == f_beta.id
+        )));
+
+        assert!(
+            palette_labels("Outdent folder", window, &view, cx)
+                .iter()
+                .any(|l| l == "Outdent folder")
+        );
+        commands.lock().unwrap().clear();
+        run_palette_command("Outdent folder", false, window, &view, cx);
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .folders
+                .iter()
+                .find(|f| f.id == f_alpha.id)
+                .and_then(|f| f.parent_id),
+            None
+        );
+
+        assert!(
+            palette_labels("Move folder up", window, &view, cx)
+                .iter()
+                .any(|l| l == "Move folder up")
+        );
+        run_palette_command("Move folder up", false, window, &view, cx);
+        let order: Vec<_> = view.read(cx).state().folders.iter().map(|f| f.id).collect();
+        assert_eq!(order, vec![f_alpha.id, f_beta.id, f_gamma.id]);
+    })
+    .unwrap();
 }
