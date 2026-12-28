@@ -10,13 +10,14 @@ use shale_core::mcp_credentials::{arg_credentials, url_path_credentials};
 use shale_core::{
     ConversationId, CoreEvent, McpOAuthIndexStore, McpTransport, MessageId, MessageRequestSnapshot,
     ProviderKind, RequestAttachmentSnapshot, RequestMessageSnapshot, RequestRoundSnapshot,
-    RequestToolCallSnapshot, RequestToolSnapshot, Role, SecretKey, WindowId,
+    RequestToolCallSnapshot, RequestToolSnapshot, Role, SecretKey, SecretStore, WindowId,
 };
-use shale_providers::ChatRequest;
+use shale_providers::{ChatRequest, read_api_key_with};
 use shale_store::Store;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::EngineState;
+use super::providers::resolve_env_api_key_with;
 
 const ALLOWED_MCP_HOST_VARS: &[&str] = &[
     "PATH",
@@ -79,12 +80,21 @@ const SAFE_HTTP_HEADERS_LOWER: &[&str] = &[
 pub(super) struct KnownSnapshotSecrets {
     /// Bumped whenever remembered provider secrets are cleared wholesale (e.g. late keychain upgrade).
     provider_clear_generation: u64,
-    /// Per-account revision bumped on explicit provider secret updates (`remember`/`forget`).
+    /// Bumped whenever provider keychain hydration is invalidated so in-flight scans cannot
+    /// falsely mark `providers_hydrated = true` after new/unremembered accounts appear.
+    provider_hydration_generation: u64,
+    /// Per-account revision bumped on explicit provider secret updates (`remember`/`forget`)
+    /// and lazy hydration inserts.
     provider_account_revisions: HashMap<String, u64>,
     /// Active provider secrets from `SecretStore`, keyed by `keychain_account`.
     providers: HashMap<String, SecretKey>,
     /// Active provider secrets resolved from environment variables.
     provider_env: HashMap<String, SecretKey>,
+    /// Whether unremembered configured provider keychain accounts have been lazily hydrated
+    /// for snapshot scrubbing without keychain errors.
+    providers_hydrated: bool,
+    /// Whether `provider_env` has been populated from all configured providers and built-in kinds.
+    provider_env_hydrated: bool,
     /// Active web-search backend secrets, keyed by backend keychain account.
     web_search: HashMap<String, SecretKey>,
     /// Generation counter bumped whenever MCP server/OAuth config or sign-in changes.
@@ -97,8 +107,10 @@ pub(super) struct KnownSnapshotSecrets {
 /// reconciliation neither duplicates keychain reads nor clobbers concurrent updates.
 pub(super) struct ProviderSecretHydrationSnapshot {
     clear_generation: u64,
+    hydration_generation: u64,
     account_revisions: HashMap<String, u64>,
-    pub(super) remembered_accounts: HashSet<String>,
+    remembered_accounts: HashSet<String>,
+    provider_env_hydrated: bool,
 }
 
 impl EngineState {
@@ -181,7 +193,30 @@ impl EngineState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         known.provider_clear_generation = known.provider_clear_generation.wrapping_add(1);
+        known.provider_hydration_generation = known.provider_hydration_generation.wrapping_add(1);
         known.providers.clear();
+        known.providers_hydrated = false;
+    }
+
+    pub(super) fn invalidate_provider_snapshot_hydration(&self) {
+        let mut known = self
+            .known_snapshot_secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.provider_hydration_generation = known.provider_hydration_generation.wrapping_add(1);
+        known.providers_hydrated = false;
+    }
+
+    pub(super) fn mark_provider_secret_dirty_if_unremembered(&self, account: &str) {
+        let mut known = self
+            .known_snapshot_secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !known.providers.contains_key(account) {
+            known.provider_hydration_generation =
+                known.provider_hydration_generation.wrapping_add(1);
+            known.providers_hydrated = false;
+        }
     }
 
     pub(super) fn provider_account_revision(&self, account: &str) -> (u64, u64) {
@@ -206,15 +241,20 @@ impl EngineState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ProviderSecretHydrationSnapshot {
             clear_generation: known.provider_clear_generation,
+            hydration_generation: known.provider_hydration_generation,
             account_revisions: known.provider_account_revisions.clone(),
             remembered_accounts: known.providers.keys().cloned().collect(),
+            provider_env_hydrated: known.provider_env_hydrated,
         }
     }
 
-    pub(super) fn reconcile_provider_snapshot_secrets(
+    /// Reconciles provider status observed by `emit_providers_updated` (without reading secret
+    /// values via `SecretStore::get`), updating in-process env secrets, pruning removed accounts,
+    /// and marking lazy keychain hydration dirty whenever any configured/unreadable account is
+    /// not yet remembered.
+    pub(super) fn reconcile_provider_snapshot_status(
         &self,
         snapshot: &ProviderSecretHydrationSnapshot,
-        hydrated: Vec<(String, SecretKey)>,
         keep_keychain_accounts: &HashSet<String>,
         env_secrets: HashMap<String, SecretKey>,
     ) {
@@ -224,34 +264,21 @@ impl EngineState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let KnownSnapshotSecrets {
             provider_clear_generation,
+            provider_hydration_generation,
             provider_account_revisions,
             providers,
             provider_env,
+            providers_hydrated,
+            provider_env_hydrated,
             ..
         } = &mut *known;
         *provider_env = env_secrets
             .into_iter()
             .filter(|(_, key)| !key.is_empty())
             .collect();
+        *provider_env_hydrated = true;
         if *provider_clear_generation != snapshot.clear_generation {
             return;
-        }
-        for (account, secret) in hydrated {
-            if secret.is_empty() {
-                continue;
-            }
-            let current_rev = provider_account_revisions
-                .get(&account)
-                .copied()
-                .unwrap_or(0);
-            let snapshot_rev = snapshot
-                .account_revisions
-                .get(&account)
-                .copied()
-                .unwrap_or(0);
-            if current_rev == snapshot_rev {
-                providers.insert(account, secret);
-            }
         }
         providers.retain(|account, _| {
             keep_keychain_accounts.contains(account)
@@ -265,6 +292,13 @@ impl EngineState {
                         .copied()
                         .unwrap_or(0)
         });
+        if keep_keychain_accounts
+            .iter()
+            .any(|account| !providers.contains_key(account))
+        {
+            *providers_hydrated = false;
+            *provider_hydration_generation = provider_hydration_generation.wrapping_add(1);
+        }
     }
 
     pub(super) fn replace_web_search_secrets(&self, entries: Vec<(String, SecretKey)>) {
@@ -484,49 +518,276 @@ fn collect_mcp_secrets(store: &Store) -> (Vec<SecretKey>, bool) {
     (out, had_errors)
 }
 
+/// Captures built-in provider env vars for kinds without a persisted card
+/// (fallback `DefaultKind` providers) purely in-process with zero keychain reads.
+pub(super) fn collect_default_kind_env_secrets_with<F>(
+    env_secrets: &mut HashMap<String, SecretKey>,
+    env_lookup: &F,
+) where
+    F: Fn(&str) -> Option<String>,
+{
+    for &kind in ProviderKind::ALL {
+        let acct = kind.default_keychain_account();
+        if !env_secrets.contains_key(acct)
+            && let Some(env_var) = kind.env_var_name()
+            && let Some(key) = read_api_key_with(env_var, env_lookup)
+            && !key.is_empty()
+        {
+            env_secrets.insert(acct.to_owned(), key);
+        }
+    }
+}
+
+struct HydratedProviderSecrets {
+    keychain: Vec<(String, SecretKey)>,
+    env_secrets: Option<HashMap<String, SecretKey>>,
+    had_errors: bool,
+}
+
+fn collect_provider_secrets_with_env_lookup<F>(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    remembered_accounts: &HashSet<String>,
+    collect_env: bool,
+    env_lookup: F,
+) -> HydratedProviderSecrets
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let providers = match store.list_provider_configs() {
+        Ok(providers) => providers,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "could not list provider configs for request snapshot scrubbing"
+            );
+            return HydratedProviderSecrets {
+                keychain: Vec::new(),
+                env_secrets: None,
+                had_errors: true,
+            };
+        }
+    };
+
+    let env_secrets = collect_env.then(|| {
+        let mut envs = HashMap::new();
+        for cfg in &providers {
+            if let Some(key) = resolve_env_api_key_with(cfg, &env_lookup)
+                && !key.is_empty()
+            {
+                envs.insert(cfg.keychain_account.clone(), key);
+            }
+        }
+        collect_default_kind_env_secrets_with(&mut envs, &env_lookup);
+        envs
+    });
+
+    let mut had_errors = false;
+    let mut visited_accounts = HashSet::new();
+    let mut keychain = Vec::new();
+    for cfg in &providers {
+        if remembered_accounts.contains(&cfg.keychain_account)
+            || !visited_accounts.insert(cfg.keychain_account.clone())
+        {
+            continue;
+        }
+        if secrets.may_miss_saved_secret(&cfg.keychain_account) {
+            had_errors = true;
+        }
+        match secrets.has(&cfg.keychain_account) {
+            Ok(true) => match secrets.get(&cfg.keychain_account) {
+                Ok(Some(key)) if !key.is_empty() => {
+                    keychain.push((cfg.keychain_account.clone(), key));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        provider_id = %cfg.id,
+                        error = %err,
+                        "could not hydrate saved API key for request snapshot scrubbing"
+                    );
+                    had_errors = true;
+                }
+            },
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    provider_id = %cfg.id,
+                    error = %err,
+                    "could not check saved API key for request snapshot scrubbing"
+                );
+                had_errors = true;
+            }
+        }
+    }
+
+    HydratedProviderSecrets {
+        keychain,
+        env_secrets,
+        had_errors,
+    }
+}
+
+fn reconcile_hydrated_provider_secrets(
+    known: &mut KnownSnapshotSecrets,
+    snapshot: &ProviderSecretHydrationSnapshot,
+    hydrated: HydratedProviderSecrets,
+) {
+    let KnownSnapshotSecrets {
+        provider_clear_generation,
+        provider_hydration_generation,
+        provider_account_revisions,
+        providers,
+        provider_env,
+        providers_hydrated,
+        provider_env_hydrated,
+        ..
+    } = known;
+
+    if let Some(env_secrets) = hydrated.env_secrets
+        && !*provider_env_hydrated
+    {
+        provider_env.extend(env_secrets.into_iter().filter(|(_, key)| !key.is_empty()));
+        *provider_env_hydrated = true;
+    }
+
+    if *provider_clear_generation != snapshot.clear_generation {
+        return;
+    }
+
+    for (account, secret) in hydrated.keychain {
+        if secret.is_empty() {
+            continue;
+        }
+        let current_rev = provider_account_revisions
+            .get(&account)
+            .copied()
+            .unwrap_or(0);
+        let snapshot_rev = snapshot
+            .account_revisions
+            .get(&account)
+            .copied()
+            .unwrap_or(0);
+        if current_rev == snapshot_rev {
+            provider_account_revisions.insert(account.clone(), current_rev.wrapping_add(1));
+            providers.insert(account, secret);
+        }
+    }
+
+    if !hydrated.had_errors && *provider_hydration_generation == snapshot.hydration_generation {
+        *providers_hydrated = true;
+    }
+}
+
 /// Collects active provider, web-search, and MCP/OAuth secrets for exact-value snapshot scrubbing.
+///
+/// Unremembered configured provider keychain accounts and MCP/OAuth secrets are hydrated lazily
+/// on the first snapshot capture (and after invalidation) so background startup refreshes never
+/// call `SecretStore::get`.
 pub(super) async fn collect_snapshot_secrets(state: &Arc<EngineState>) -> Vec<SecretKey> {
-    let mut secrets = state.cached_provider_secrets();
-    let cached_mcp = {
+    collect_snapshot_secrets_with_env_lookup(state, |name| std::env::var(name).ok()).await
+}
+
+pub(super) async fn collect_snapshot_secrets_with_env_lookup<F>(
+    state: &Arc<EngineState>,
+    env_lookup: F,
+) -> Vec<SecretKey>
+where
+    F: Fn(&str) -> Option<String> + Send + Sync + 'static,
+{
+    let mut secrets = Vec::new();
+    let (provider_snapshot, mcp_to_load) = {
         let known = state
             .known_snapshot_secrets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        secrets.extend(known.providers.values().cloned());
-        secrets.extend(known.provider_env.values().cloned());
-        secrets.extend(known.web_search.values().cloned());
-        match &known.mcp_secrets {
-            Some(mcp) => Ok(mcp.clone()),
-            None => Err(known.mcp_generation),
-        }
-    };
-    match cached_mcp {
-        Ok(mcp_secrets) => secrets.extend(mcp_secrets),
-        Err(mcp_gen) => {
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || collect_mcp_secrets(&store)).await {
-                Ok((mcp_secrets, had_errors)) => {
-                    if !had_errors {
-                        let mut known = state
-                            .known_snapshot_secrets
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if known.mcp_generation == mcp_gen {
-                            known.mcp_secrets = Some(mcp_secrets.clone());
-                        }
-                    }
-                    secrets.extend(mcp_secrets);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "MCP secret collection task failed during snapshot capture"
-                    );
-                }
+        let provider_snapshot =
+            (!known.providers_hydrated).then(|| ProviderSecretHydrationSnapshot {
+                clear_generation: known.provider_clear_generation,
+                hydration_generation: known.provider_hydration_generation,
+                account_revisions: known.provider_account_revisions.clone(),
+                remembered_accounts: known.providers.keys().cloned().collect(),
+                provider_env_hydrated: known.provider_env_hydrated,
+            });
+        let mcp_to_load = known.mcp_secrets.is_none().then_some(known.mcp_generation);
+        if provider_snapshot.is_none() && mcp_to_load.is_none() {
+            secrets.extend(known.providers.values().cloned());
+            secrets.extend(known.provider_env.values().cloned());
+            secrets.extend(known.web_search.values().cloned());
+            if let Some(mcp) = &known.mcp_secrets {
+                secrets.extend(mcp.iter().cloned());
             }
         }
+        (provider_snapshot, mcp_to_load)
+    };
+    if provider_snapshot.is_none() && mcp_to_load.is_none() {
+        secrets.extend(state.cached_provider_secrets());
+        return secrets;
     }
-    secrets
+
+    let store = Arc::clone(&state.store);
+    let secret_store = Arc::clone(&state.secrets);
+    let provider_task_inputs = provider_snapshot.as_ref().map(|snap| {
+        (
+            snap.remembered_accounts.clone(),
+            !snap.provider_env_hydrated,
+        )
+    });
+    let load_mcp = mcp_to_load.is_some();
+
+    let mut extra_mcp_secrets = Vec::new();
+    match tokio::task::spawn_blocking(move || {
+        let hydrated_providers = provider_task_inputs.map(|(remembered, collect_env)| {
+            collect_provider_secrets_with_env_lookup(
+                &store,
+                secret_store.as_ref(),
+                &remembered,
+                collect_env,
+                env_lookup,
+            )
+        });
+        let hydrated_mcp = load_mcp.then(|| collect_mcp_secrets(&store));
+        (hydrated_providers, hydrated_mcp)
+    })
+    .await
+    {
+        Ok((hydrated_providers, hydrated_mcp)) => {
+            {
+                let mut known = state
+                    .known_snapshot_secrets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let (Some(snap), Some(hydrated)) = (&provider_snapshot, hydrated_providers) {
+                    reconcile_hydrated_provider_secrets(&mut known, snap, hydrated);
+                }
+                if let (Some(mcp_gen), Some((mcp_secrets, had_errors))) =
+                    (mcp_to_load, hydrated_mcp)
+                {
+                    if !had_errors && known.mcp_generation == mcp_gen {
+                        known.mcp_secrets = Some(mcp_secrets);
+                    } else {
+                        extra_mcp_secrets = mcp_secrets;
+                    }
+                }
+                secrets.extend(known.providers.values().cloned());
+                secrets.extend(known.provider_env.values().cloned());
+                secrets.extend(known.web_search.values().cloned());
+                if let Some(mcp) = &known.mcp_secrets {
+                    secrets.extend(mcp.iter().cloned());
+                }
+            }
+            secrets.extend(state.cached_provider_secrets());
+            secrets.extend(extra_mcp_secrets);
+            secrets
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "secret hydration task failed during snapshot capture"
+            );
+            state.in_memory_snapshot_secrets()
+        }
+    }
 }
 
 /// Combines `params.system_prompt` and any non-blank `Role::System` messages,
@@ -773,7 +1034,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
 
-    use shale_core::{CoreError, CoreResult, McpServerConfig, ProviderConfig, SecretStore};
+    use shale_core::{CoreError, CoreResult, McpServerConfig, ProviderConfig};
     use shale_store::MemorySecretStore;
 
     use super::*;
@@ -784,6 +1045,7 @@ mod tests {
         get_calls: AtomicUsize,
         failing_account: Option<String>,
         fail_enabled: AtomicBool,
+        fail_has_enabled: AtomicBool,
     }
 
     impl CountingFailingSecretStore {
@@ -793,6 +1055,7 @@ mod tests {
                 get_calls: AtomicUsize::new(0),
                 failing_account,
                 fail_enabled: AtomicBool::new(false),
+                fail_has_enabled: AtomicBool::new(false),
             }
         }
 
@@ -827,12 +1090,19 @@ mod tests {
         }
 
         fn has(&self, account: &str) -> CoreResult<bool> {
+            if self.fail_has_enabled.load(Ordering::SeqCst)
+                && self.failing_account.as_deref() == Some(account)
+            {
+                return Err(CoreError::SecretStoreUnavailable(
+                    "simulated keychain existence check failure".into(),
+                ));
+            }
             self.inner.has(account)
         }
     }
 
     #[tokio::test]
-    async fn emit_providers_updated_hydrates_preexisting_keychain_and_env_keys_without_redundant_reads()
+    async fn emit_providers_updated_never_calls_get_and_collect_hydrates_lazily_without_redundant_reads()
      {
         let secrets = Arc::new(CountingFailingSecretStore::new(None));
         let store = Store::open_in_memory(Arc::clone(&secrets) as Arc<dyn SecretStore>)
@@ -859,7 +1129,8 @@ mod tests {
         let (state, _rx) =
             test_engine_state_with_store(store, Arc::clone(&secrets) as Arc<dyn SecretStore>);
 
-        // First scan hydrates OpenAI from keychain (1 get) and captures env-resolved Anthropic key (0 gets).
+        // Startup provider status check must NEVER call secrets.get(), while still capturing
+        // env-resolved keys purely in-process.
         let env_anthropic_key = "env_opaque_anthropic_445566";
         state
             .emit_providers_updated_with_env_lookup(move |var| {
@@ -869,16 +1140,28 @@ mod tests {
 
         assert_eq!(
             secrets.get_calls(),
-            1,
-            "must call secrets.get() exactly once for the unremembered keychain account"
+            0,
+            "emit_providers_updated must never call secrets.get()"
+        );
+        let in_mem = state.in_memory_snapshot_secrets();
+        assert!(
+            in_mem.iter().any(|k| k.expose() == env_anthropic_key),
+            "in-process env key must be captured during emit_providers_updated"
         );
 
+        // First snapshot capture lazily hydrates OpenAI from keychain (exactly 1 get) while
+        // preserving the env-resolved Anthropic key captured above.
         let collected = collect_snapshot_secrets(&state).await;
+        assert_eq!(
+            secrets.get_calls(),
+            1,
+            "first collect_snapshot_secrets() must call secrets.get() exactly once for the unremembered keychain account"
+        );
         let exposed: Vec<&str> = collected.iter().map(SecretKey::expose).collect();
         assert!(exposed.contains(&pre_existing_key), "{exposed:?}");
         assert!(exposed.contains(&env_anthropic_key), "{exposed:?}");
 
-        // Second scan sees OpenAI is already remembered -> zero extra secrets.get() calls.
+        // Second status scan and second snapshot capture incur zero extra secrets.get() calls.
         secrets.reset_get_calls();
         state
             .emit_providers_updated_with_env_lookup(move |var| {
@@ -888,10 +1171,27 @@ mod tests {
         assert_eq!(
             secrets.get_calls(),
             0,
-            "already-remembered provider accounts must incur zero extra secrets.get() calls"
+            "emit_providers_updated must incur zero secrets.get() calls"
+        );
+        let collected_second = collect_snapshot_secrets(&state).await;
+        assert_eq!(
+            secrets.get_calls(),
+            0,
+            "already-hydrated provider accounts must incur zero extra secrets.get() calls"
+        );
+        assert!(
+            collected_second
+                .iter()
+                .any(|k| k.expose() == pre_existing_key)
+        );
+        assert!(
+            collected_second
+                .iter()
+                .any(|k| k.expose() == env_anthropic_key)
         );
 
-        // SaveApiKey pattern: remembering before emit_providers_updated incurs zero extra get() calls.
+        // SaveApiKey pattern: remembering before emit_providers_updated incurs zero extra get()
+        // calls across both emit_providers_updated and collect_snapshot_secrets.
         let saved_key = "saved_opaque_anthropic_778899";
         secrets
             .set(&anthropic.keychain_account, &SecretKey::new(saved_key))
@@ -906,10 +1206,15 @@ mod tests {
         assert_eq!(
             secrets.get_calls(),
             0,
-            "SaveApiKey-remembered account must incur zero extra secrets.get() calls in emit_providers_updated"
+            "SaveApiKey-remembered account must incur zero secrets.get() calls in emit_providers_updated"
         );
 
         let collected_after_invalidation = collect_snapshot_secrets(&state).await;
+        assert_eq!(
+            secrets.get_calls(),
+            0,
+            "SaveApiKey-remembered account must incur zero extra secrets.get() calls in collect_snapshot_secrets"
+        );
         let exposed_after: Vec<&str> = collected_after_invalidation
             .iter()
             .map(SecretKey::expose)
@@ -924,7 +1229,38 @@ mod tests {
             "unset env var must be pruned on refresh"
         );
 
-        // Removing a key forgets it and prunes it cleanly.
+        // Adding a new provider config whose keychain account already holds a secret marks
+        // hydration dirty during emit_providers_updated (0 get calls) and hydrates only that
+        // new account on the next collect_snapshot_secrets (1 get call).
+        let mut custom = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        custom.base_url = "http://127.0.0.1:2/v1".into();
+        custom.enabled = true;
+        let custom_key = "preexisting_opaque_custom_554433";
+        state
+            .store
+            .upsert_provider_config(&custom)
+            .expect("upsert custom provider");
+        secrets
+            .set(&custom.keychain_account, &SecretKey::new(custom_key))
+            .expect("set custom key");
+        secrets.reset_get_calls();
+        state.emit_providers_updated_with_env_lookup(|_| None).await;
+        assert_eq!(
+            secrets.get_calls(),
+            0,
+            "discovering a newly present keychain account must not call secrets.get() in emit_providers_updated"
+        );
+        let after_custom = collect_snapshot_secrets(&state).await;
+        assert_eq!(
+            secrets.get_calls(),
+            1,
+            "lazy re-hydration must only call secrets.get() for the unremembered custom account"
+        );
+        assert!(after_custom.iter().any(|k| k.expose() == custom_key));
+        assert!(after_custom.iter().any(|k| k.expose() == pre_existing_key));
+
+        // Removing a key forgets it and prunes it cleanly with zero get() calls.
+        secrets.reset_get_calls();
         secrets
             .delete(&anthropic.keychain_account)
             .expect("delete anthropic");
@@ -932,6 +1268,7 @@ mod tests {
         state.invalidate_provider_cache();
         state.emit_providers_updated_with_env_lookup(|_| None).await;
         let after_delete = collect_snapshot_secrets(&state).await;
+        assert_eq!(secrets.get_calls(), 0);
         assert!(
             !after_delete.iter().any(|k| k.expose() == saved_key),
             "deleted provider key must be removed from known snapshot secrets"
@@ -965,11 +1302,292 @@ mod tests {
         state.invalidate_provider_cache();
         assert!(state.cached_provider_secrets().is_empty());
 
+        // `resolve_provider_client` already remembered `cfg.keychain_account`, and no other
+        // provider has a saved key, so lazy hydration incurs zero extra `secrets.get()` calls.
+        secrets.reset_get_calls();
         let snapshot_secrets = collect_snapshot_secrets(&state).await;
+        assert_eq!(
+            secrets.get_calls(),
+            0,
+            "already-resolved provider account must not be re-read during lazy hydration"
+        );
         assert!(
             snapshot_secrets.iter().any(|k| k.expose() == resolved_key),
             "resolved provider secret must survive invalidate_provider_cache()"
         );
+    }
+
+    #[tokio::test]
+    async fn collect_snapshot_secrets_retries_provider_hydration_after_get_and_has_errors() {
+        let temp_store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("store");
+        let anthropic_account = temp_store
+            .list_provider_configs()
+            .expect("list")
+            .into_iter()
+            .find(|c| c.kind == ProviderKind::Anthropic)
+            .expect("anthropic")
+            .keychain_account;
+        drop(temp_store);
+
+        let secrets = Arc::new(CountingFailingSecretStore::new(Some(
+            anthropic_account.clone(),
+        )));
+        let store = Store::open_in_memory(Arc::clone(&secrets) as Arc<dyn SecretStore>)
+            .expect("open store");
+        let openai_account = store
+            .list_provider_configs()
+            .expect("list")
+            .into_iter()
+            .find(|c| c.kind == ProviderKind::OpenAi)
+            .expect("openai")
+            .keychain_account;
+
+        let openai_key = "healthy_openai_opaque_101010";
+        let anthropic_key = "flaky_anthropic_opaque_202020";
+        secrets
+            .set(&openai_account, &SecretKey::new(openai_key))
+            .expect("seed openai");
+        secrets
+            .set(&anthropic_account, &SecretKey::new(anthropic_key))
+            .expect("seed anthropic");
+
+        let (state, _rx) =
+            test_engine_state_with_store(store, Arc::clone(&secrets) as Arc<dyn SecretStore>);
+
+        // Fail `secrets.get()` on Anthropic: OpenAI must still be hydrated and returned,
+        // while `providers_hydrated` stays false for retry.
+        secrets.fail_enabled.store(true, Ordering::SeqCst);
+        secrets.reset_get_calls();
+        let partial = collect_snapshot_secrets(&state).await;
+        assert!(
+            partial.iter().any(|k| k.expose() == openai_key),
+            "healthy provider secret must still be collected when another provider fails get()"
+        );
+        assert!(
+            !state
+                .known_snapshot_secrets
+                .lock()
+                .expect("lock")
+                .providers_hydrated,
+            "providers_hydrated must remain false after a keychain get() error"
+        );
+
+        // Once the error clears, next capture retries ONLY Anthropic (1 get call, skipping
+        // already-remembered OpenAI) and then marks providers_hydrated = true.
+        secrets.fail_enabled.store(false, Ordering::SeqCst);
+        secrets.reset_get_calls();
+        let full = collect_snapshot_secrets(&state).await;
+        assert_eq!(
+            secrets.get_calls(),
+            1,
+            "retry must skip already-remembered healthy account and only read the failing account"
+        );
+        assert!(full.iter().any(|k| k.expose() == openai_key));
+        assert!(full.iter().any(|k| k.expose() == anthropic_key));
+        assert!(
+            state
+                .known_snapshot_secrets
+                .lock()
+                .expect("lock")
+                .providers_hydrated
+        );
+
+        // Subsequent capture incurs zero get() calls.
+        secrets.reset_get_calls();
+        let cached = collect_snapshot_secrets(&state).await;
+        assert_eq!(secrets.get_calls(), 0);
+        assert!(cached.iter().any(|k| k.expose() == openai_key));
+        assert!(cached.iter().any(|k| k.expose() == anthropic_key));
+
+        // Clear all remembered provider secrets and simulate a `has()` failure on Anthropic.
+        state.clear_remembered_provider_secrets();
+        secrets.fail_has_enabled.store(true, Ordering::SeqCst);
+        secrets.reset_get_calls();
+        let partial_has = collect_snapshot_secrets(&state).await;
+        assert!(
+            partial_has.iter().any(|k| k.expose() == openai_key),
+            "healthy provider must still hydrate when another provider fails has()"
+        );
+        assert!(
+            !state
+                .known_snapshot_secrets
+                .lock()
+                .expect("lock")
+                .providers_hydrated,
+            "providers_hydrated must remain false after a keychain has() error"
+        );
+
+        secrets.fail_has_enabled.store(false, Ordering::SeqCst);
+        secrets.reset_get_calls();
+        let recovered = collect_snapshot_secrets(&state).await;
+        assert_eq!(secrets.get_calls(), 1);
+        assert!(recovered.iter().any(|k| k.expose() == openai_key));
+        assert!(recovered.iter().any(|k| k.expose() == anthropic_key));
+    }
+
+    #[tokio::test]
+    async fn provider_hydration_reconcile_respects_clear_rotation_deletion_and_dirty_guards() {
+        let secrets = Arc::new(CountingFailingSecretStore::new(None));
+        let store = Store::open_in_memory(Arc::clone(&secrets) as Arc<dyn SecretStore>)
+            .expect("open store");
+        let providers = store.list_provider_configs().expect("list providers");
+        let openai = providers
+            .iter()
+            .find(|c| c.kind == ProviderKind::OpenAi)
+            .expect("openai")
+            .keychain_account
+            .clone();
+        let anthropic = providers
+            .iter()
+            .find(|c| c.kind == ProviderKind::Anthropic)
+            .expect("anthropic")
+            .keychain_account
+            .clone();
+
+        let (state, _rx) =
+            test_engine_state_with_store(store, Arc::clone(&secrets) as Arc<dyn SecretStore>);
+
+        // 1. Concurrent rotation + deletion must not be clobbered by a stale hydration snapshot.
+        let snap_before_mutation = state.provider_secret_hydration_snapshot();
+        state.remember_provider_secret(openai.clone(), SecretKey::new("rotated_new_openai_key"));
+        state.forget_provider_secret(&anthropic);
+        {
+            let mut known = state.known_snapshot_secrets.lock().expect("lock");
+            reconcile_hydrated_provider_secrets(
+                &mut known,
+                &snap_before_mutation,
+                HydratedProviderSecrets {
+                    keychain: vec![
+                        (openai.clone(), SecretKey::new("stale_old_openai_key")),
+                        (anthropic.clone(), SecretKey::new("deleted_anthropic_key")),
+                    ],
+                    env_secrets: None,
+                    had_errors: false,
+                },
+            );
+            assert_eq!(
+                known.providers.get(&openai).map(SecretKey::expose),
+                Some("rotated_new_openai_key"),
+                "stale hydration must not overwrite a rotated secret"
+            );
+            assert!(
+                !known.providers.contains_key(&anthropic),
+                "stale hydration must not resurrect a deleted secret"
+            );
+        }
+
+        // 2. Concurrent `clear_remembered_provider_secrets()` must reject stale hydrated values
+        //    and keep `providers_hydrated = false` so the next capture re-hydrates fresh secrets.
+        state.invalidate_provider_snapshot_hydration();
+        let snap_before_clear = state.provider_secret_hydration_snapshot();
+        secrets
+            .set(&openai, &SecretKey::new("upgraded_keychain_openai_key"))
+            .expect("seed upgraded openai");
+        state.clear_remembered_provider_secrets();
+        {
+            let mut known = state.known_snapshot_secrets.lock().expect("lock");
+            reconcile_hydrated_provider_secrets(
+                &mut known,
+                &snap_before_clear,
+                HydratedProviderSecrets {
+                    keychain: vec![(openai.clone(), SecretKey::new("pre_clear_stale_key"))],
+                    env_secrets: None,
+                    had_errors: false,
+                },
+            );
+            assert!(
+                known.providers.is_empty(),
+                "stale pre-clear hydration must not repopulate providers after clear"
+            );
+            assert!(
+                !known.providers_hydrated,
+                "stale pre-clear hydration must not set providers_hydrated = true"
+            );
+        }
+        secrets.reset_get_calls();
+        let rehydrated = collect_snapshot_secrets(&state).await;
+        assert_eq!(secrets.get_calls(), 1);
+        assert!(
+            rehydrated
+                .iter()
+                .any(|k| k.expose() == "upgraded_keychain_openai_key")
+        );
+
+        // 3. Concurrent dirty invalidation (e.g. emit_providers_updated observing a newly present
+        //    unremembered keychain account) prevents an older hydration snapshot from marking
+        //    `providers_hydrated = true`.
+        state.invalidate_provider_snapshot_hydration();
+        let stale_hydration_snap = state.provider_secret_hydration_snapshot();
+        secrets
+            .set(
+                &anthropic,
+                &SecretKey::new("newly_discovered_anthropic_key"),
+            )
+            .expect("seed anthropic");
+        state.emit_providers_updated_with_env_lookup(|_| None).await;
+        {
+            let mut known = state.known_snapshot_secrets.lock().expect("lock");
+            reconcile_hydrated_provider_secrets(
+                &mut known,
+                &stale_hydration_snap,
+                HydratedProviderSecrets {
+                    keychain: Vec::new(),
+                    env_secrets: None,
+                    had_errors: false,
+                },
+            );
+            assert!(
+                !known.providers_hydrated,
+                "hydration snapshot predating dirty invalidation must not mark providers_hydrated = true"
+            );
+        }
+        secrets.reset_get_calls();
+        let after_dirty = collect_snapshot_secrets(&state).await;
+        assert_eq!(secrets.get_calls(), 1);
+        assert!(
+            after_dirty
+                .iter()
+                .any(|k| k.expose() == "newly_discovered_anthropic_key")
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_snapshot_secrets_lazily_captures_env_vars_before_emit_providers_updated() {
+        let secrets = Arc::new(CountingFailingSecretStore::new(None));
+        let store = Store::open_in_memory(Arc::clone(&secrets) as Arc<dyn SecretStore>)
+            .expect("open store");
+        let openai = store
+            .list_provider_configs()
+            .expect("list")
+            .into_iter()
+            .find(|c| c.kind == ProviderKind::OpenAi)
+            .expect("openai");
+
+        let keychain_openai = "lazy_only_openai_opaque_334455";
+        let env_anthropic = "lazy_only_anthropic_env_667788";
+        secrets
+            .set(&openai.keychain_account, &SecretKey::new(keychain_openai))
+            .expect("seed openai");
+        secrets.reset_get_calls();
+
+        let (state, _rx) =
+            test_engine_state_with_store(store, Arc::clone(&secrets) as Arc<dyn SecretStore>);
+
+        // Call collect_snapshot_secrets WITHOUT running emit_providers_updated first.
+        let collected = collect_snapshot_secrets_with_env_lookup(&state, move |var| {
+            (var == "ANTHROPIC_API_KEY").then(|| env_anthropic.to_owned())
+        })
+        .await;
+        assert_eq!(secrets.get_calls(), 1);
+        assert!(collected.iter().any(|k| k.expose() == keychain_openai));
+        assert!(collected.iter().any(|k| k.expose() == env_anthropic));
+
+        // Second call hits cache with zero keychain reads and preserves both secrets.
+        secrets.reset_get_calls();
+        let cached = collect_snapshot_secrets(&state).await;
+        assert_eq!(secrets.get_calls(), 0);
+        assert!(cached.iter().any(|k| k.expose() == keychain_openai));
+        assert!(cached.iter().any(|k| k.expose() == env_anthropic));
     }
 
     #[tokio::test]

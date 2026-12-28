@@ -1446,6 +1446,7 @@ pub(super) async fn handle_import_external_config(
             }
             if providers_imported > 0 {
                 state.invalidate_provider_cache();
+                state.invalidate_provider_snapshot_hydration();
                 state.emit_providers_updated().await;
             }
             state.emit(CoreEvent::ExternalConfigImported {

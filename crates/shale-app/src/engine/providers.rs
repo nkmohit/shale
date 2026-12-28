@@ -342,6 +342,7 @@ pub(super) async fn handle_save_provider_config(
     {
         Ok(Ok((saved, kept_key, changed_server, origin_change_warning))) => {
             state.invalidate_provider_cache();
+            state.mark_provider_secret_dirty_if_unremembered(&saved.keychain_account);
             state.forget_sizes_of_other_server(&saved);
             if let Some((provider_id, kind, old_kind)) = changed_server {
                 state.reset_tool_support(provider_id, kind);
@@ -599,6 +600,7 @@ pub(super) async fn handle_install_provider_preset(state: &Arc<EngineState>, pre
             // Before the list is stored: a provider list read before this change does
             // not have the new provider, and would remove its models again.
             state.invalidate_provider_cache();
+            state.mark_provider_secret_dirty_if_unremembered(&saved_cfg.keychain_account);
             state.forget_tool_refusals(&[saved_cfg.id]);
             if !preset_models.is_empty() {
                 if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
