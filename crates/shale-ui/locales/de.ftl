@@ -295,3 +295,25 @@ search-archived-only-aria = Nur archivierte Chats; aktivieren, um archivierte Ch
 search-badge-archived = Archiviert
 search-filter-tag-aria = Nach Tag { $tag } filtern
 search-filter-folder-aria = Nach Ordner { $folder } filtern
+
+## Settings: Data maintenance
+
+data-maintenance-title = Datenbankwartung
+data-maintenance-desc = Ältere Datenbanken komprimieren, um freigegebenen Speicherplatz zurückzugewinnen, oder Anhangsspeicher prüfen und ungenutzte Blobs ohne Datenverlust entfernen.
+data-maintenance-status-legacy-large = Die ältere Datenbank ({ $size }) überschreitet das automatische Limit von 256 MiB. Die manuelle Komprimierung benötigt etwa { $required } freien Speicherplatz und kann abgebrochen werden.
+data-maintenance-status-legacy = Die ältere Datenbank ({ $size }) kann komprimiert werden, um die automatische Speicherfreigabe zu aktivieren (benötigt etwa { $required } freien Speicherplatz).
+data-maintenance-status-ok = Datenbankgröße: { $size }. Automatische Speicherfreigabe ist aktiv.
+data-maintenance-compact-btn = Datenbank komprimieren
+data-maintenance-compacting = Datenbank wird komprimiert…
+data-maintenance-cancel-btn = Abbrechen
+data-maintenance-gc-btn = Anhangs-Blobs bereinigen
+data-maintenance-gc-running = Anhangs-Blobs werden geprüft…
+data-maintenance-compact-done = Komprimiert von { $before } auf { $after }.
+data-maintenance-compact-not-needed = Automatische Speicherfreigabe ist bereits aktiv ({ $pages } freie Seiten freigegeben).
+data-maintenance-compact-no-space = Nicht genügend freier Speicherplatz: benötigt { $required }, verfügbar { $available }.
+data-maintenance-compact-no-space-unknown = Nicht genügend freier Speicherplatz: benötigt { $required } (verfügbarer Speicher konnte nicht geprüft werden).
+data-maintenance-compact-cancelled = Komprimierung abgebrochen. Die Datenbank blieb unverändert.
+data-maintenance-compact-failed = Komprimierung fehlgeschlagen: { $reason }
+data-maintenance-gc-clean = Anhangsspeicher ist konsistent ({ $blobs } Blobs).
+data-maintenance-gc-summary = { $deleted } ungenutzte Blobs entfernt ({ $reclaimed }), { $rebuilt } Verknüpfungen wiederhergestellt, { $stale } veraltete Verknüpfungen entfernt, { $dangling } ungültige Verweise.
+data-maintenance-gc-summary-unreadable = { $deleted } ungenutzte Blobs entfernt ({ $reclaimed }), { $rebuilt } Verknüpfungen wiederhergestellt, { $stale } veraltete Verknüpfungen entfernt, { $dangling } ungültige Verweise, { $unreadable } unlesbare Nachrichtenzeilen beibehalten.

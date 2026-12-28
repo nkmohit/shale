@@ -848,6 +848,7 @@ fn test_engine_state_with_store_config_and_notices(
         preview_files: Arc::default(),
         knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
         knowledge_folders_emit: tokio::sync::Mutex::new(()),
+        database_maintenance_emit: tokio::sync::Mutex::new(()),
         search: SearchCoordinator::new(),
         drafts: DraftBook::default(),
         selection_seqs: Mutex::new(HashMap::new()),

@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
+use super::database_backup::emit_database_maintenance_status;
 use super::dispatch::dispatch_command;
 use super::drafts::{SendOutcome, end_send, flush_drafts_for_shutdown};
 use super::knowledge::resume_interrupted_indexing;
@@ -636,13 +637,21 @@ fn start_workspace_tasks(
     });
 
     let reindex_state = Arc::clone(state);
-    let mut ready_rx = ready_rx;
+    let mut reindex_rx = ready_rx.clone();
     let reindex = tokio::spawn(async move {
-        if wait_for_bootstrap_signal(&mut ready_rx, &reindex_state.shutdown).await {
+        if wait_for_bootstrap_signal(&mut reindex_rx, &reindex_state.shutdown).await {
             reindex_unspaced_text(&reindex_state).await;
         }
     });
-    vec![sync_timer, reindex]
+
+    let maint_state = Arc::clone(state);
+    let mut maint_rx = ready_rx;
+    let maintenance_status = tokio::spawn(async move {
+        if wait_for_bootstrap_signal(&mut maint_rx, &maint_state.shutdown).await {
+            emit_database_maintenance_status(&maint_state).await;
+        }
+    });
+    vec![sync_timer, reindex, maintenance_status]
 }
 
 /// Loads, registers, and connects the persisted MCP servers on the MCP lane once
@@ -874,6 +883,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         }
 
         s.emit_sync_status(false).await;
+        emit_database_maintenance_status(&s).await;
 
         // Emit current model catalogs (built-in / provider-kind and custom per-provider).
         let kind_models: Vec<(ProviderKind, Vec<ModelInfo>)> = s

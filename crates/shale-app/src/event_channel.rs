@@ -215,6 +215,10 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::KnowledgeDisclosureRequired { .. }
         | CoreEvent::SchemaChangedUnderneath { .. }
         | CoreEvent::DatabaseRestoreChanged { .. }
+        | CoreEvent::DatabaseMaintenanceStatusUpdated { .. }
+        | CoreEvent::DatabaseCompactionFinished { .. }
+        | CoreEvent::AttachmentBlobGcFinished { .. }
+        | CoreEvent::AttachmentBlobGcFailed { .. }
         | CoreEvent::UsageByDayUpdated { .. }
         | CoreEvent::UsageByDayFailed { .. }
         | CoreEvent::DictationUpdated { .. }

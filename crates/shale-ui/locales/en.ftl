@@ -296,3 +296,25 @@ search-archived-only-aria = Archived chats only; activate to hide archived chats
 search-badge-archived = Archived
 search-filter-tag-aria = Filter tag { $tag }
 search-filter-folder-aria = Filter folder { $folder }
+
+## Settings: Data maintenance
+
+data-maintenance-title = Database maintenance
+data-maintenance-desc = Compact older databases to reclaim freed disk space, or check attachment storage and remove unreferenced blobs without losing data.
+data-maintenance-status-legacy-large = Legacy database ({ $size }) exceeds the 256 MiB automatic compaction limit. Manual compaction needs about { $required } of free disk space and can be cancelled.
+data-maintenance-status-legacy = Legacy database ({ $size }) can be compacted to enable automatic space reclamation (needs about { $required } of free disk space).
+data-maintenance-status-ok = Database size: { $size }. Automatic space reclamation is active.
+data-maintenance-compact-btn = Compact database
+data-maintenance-compacting = Compacting database…
+data-maintenance-cancel-btn = Cancel
+data-maintenance-gc-btn = Clean attachment blobs
+data-maintenance-gc-running = Checking attachment blobs…
+data-maintenance-compact-done = Compacted from { $before } to { $after }.
+data-maintenance-compact-not-needed = Already using automatic space reclamation ({ $pages } free pages reclaimed).
+data-maintenance-compact-no-space = Not enough free disk space: needs { $required }, available { $available }.
+data-maintenance-compact-no-space-unknown = Not enough free disk space: needs { $required } (available space could not be checked).
+data-maintenance-compact-cancelled = Compaction cancelled. The database was left unchanged.
+data-maintenance-compact-failed = Compaction failed: { $reason }
+data-maintenance-gc-clean = Attachment storage is consistent ({ $blobs } blobs).
+data-maintenance-gc-summary = Removed { $deleted } unused blobs ({ $reclaimed }), rebuilt { $rebuilt } links, removed { $stale } stale links, { $dangling } dangling references.
+data-maintenance-gc-summary-unreadable = Removed { $deleted } unused blobs ({ $reclaimed }), rebuilt { $rebuilt } links, removed { $stale } stale links, { $dangling } dangling references, { $unreadable } unreadable message rows preserved.

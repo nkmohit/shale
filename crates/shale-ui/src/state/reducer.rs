@@ -2387,6 +2387,20 @@ impl ShaleUiState {
             CoreEvent::DatabaseRestoreChanged { prepared } => {
                 self.database_restore_prepared = prepared;
             }
+            CoreEvent::DatabaseMaintenanceStatusUpdated { status } => {
+                self.database_maintenance = status;
+            }
+            CoreEvent::DatabaseCompactionFinished { result } => {
+                self.database_maintenance.compaction_in_progress = false;
+                self.last_database_compaction = Some(result);
+            }
+            CoreEvent::AttachmentBlobGcFinished { summary } => {
+                self.database_maintenance.attachment_gc_in_progress = false;
+                self.last_attachment_blob_gc = Some(summary);
+            }
+            CoreEvent::AttachmentBlobGcFailed { .. } => {
+                self.database_maintenance.attachment_gc_in_progress = false;
+            }
             CoreEvent::SyncStatusChanged { status } => {
                 self.sync_status = status;
             }

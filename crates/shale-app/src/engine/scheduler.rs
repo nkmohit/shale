@@ -358,6 +358,8 @@ pub(super) enum BackgroundTaskKey {
     RegenerateTitle(ConversationId),
     BackupDatabase,
     DatabaseRestore,
+    CompactDatabase,
+    AttachmentBlobMaintenance,
     ExportUsageCsv(CostPeriod),
     RefreshModels {
         provider_id: Option<ProviderId>,
@@ -690,6 +692,12 @@ impl EngineState {
         {
             task.cancel.cancel();
         }
+    }
+
+    pub(super) fn is_background_task_running(&self, key: BackgroundTaskKey) -> bool {
+        self.background_tasks
+            .lock()
+            .is_ok_and(|reg| reg.tasks.contains_key(&key))
     }
 
     /// Cancels the task running under `key` and frees the key right away, so that a new task can

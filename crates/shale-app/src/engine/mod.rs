@@ -886,6 +886,10 @@ struct EngineState {
     /// Held while the folder list is read and emitted. The two knowledge lanes
     /// run concurrently, and without it an older list could be emitted last.
     knowledge_folders_emit: tokio::sync::Mutex<()>,
+    /// Held while reading and emitting `DatabaseMaintenanceStatusUpdated` and
+    /// terminal maintenance completion events so a concurrent status refresh
+    /// cannot deliver a stale snapshot or stale `*_in_progress = true` last.
+    database_maintenance_emit: tokio::sync::Mutex<()>,
     search: SearchCoordinator,
     /// Latest selection sequence of each window (`None` is the primary window).
     selection_seqs: Mutex<HashMap<Option<WindowId>, u64>>,
@@ -1078,6 +1082,7 @@ impl ShaleEngine {
             preview_files: Arc::default(),
             knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
             knowledge_folders_emit: tokio::sync::Mutex::new(()),
+            database_maintenance_emit: tokio::sync::Mutex::new(()),
             search: SearchCoordinator::new(),
             drafts: DraftBook::default(),
             selection_seqs: Mutex::new(HashMap::new()),

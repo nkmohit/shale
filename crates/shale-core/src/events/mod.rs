@@ -435,3 +435,65 @@ impl StoredData {
         }
     }
 }
+
+/// Snapshot of local SQLite database compaction and maintenance state shown in Settings → Data.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DatabaseMaintenanceStatus {
+    /// Logical database size (`page_count * page_size`) in bytes.
+    pub database_bytes: u64,
+    /// Reclaimable freelist bytes currently in the database.
+    pub free_bytes: u64,
+    /// `true` when the database still uses legacy non-incremental `auto_vacuum`
+    /// and needs a one-time full `VACUUM`.
+    pub legacy_compaction_needed: bool,
+    /// `true` when `legacy_compaction_needed` and the database exceeds the 256 MiB
+    /// automatic background compaction cap, so explicit manual compaction is required.
+    pub exceeds_auto_compaction_limit: bool,
+    /// Estimated free bytes required on the database volume for a full `VACUUM`.
+    pub required_db_volume_bytes: u64,
+    /// Estimated free bytes required in SQLite's temp directory for a full `VACUUM`.
+    pub required_temp_volume_bytes: u64,
+    /// `true` while an explicit manual compaction is currently running.
+    pub compaction_in_progress: bool,
+    /// `true` while a non-destructive attachment-blob audit/GC pass is currently running.
+    pub attachment_gc_in_progress: bool,
+}
+
+/// Outcome of an explicit manual database compaction requested from Settings → Data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DatabaseCompactionResult {
+    Completed {
+        bytes_before: u64,
+        bytes_after: u64,
+        wal_truncated: bool,
+    },
+    NotNeeded {
+        released_pages: i64,
+        bytes_before: u64,
+        bytes_after: u64,
+    },
+    InsufficientSpace {
+        required_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        available_bytes: Option<u64>,
+    },
+    Cancelled,
+    Failed {
+        reason: String,
+    },
+}
+
+/// Outcome of a non-destructive attachment-blob audit, link repair, and orphan GC pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AttachmentBlobMaintenanceSummary {
+    pub total_blobs: u64,
+    pub total_blob_bytes: u64,
+    pub dangling_blob_refs: u64,
+    pub messages_with_dangling_refs: u64,
+    pub unreadable_messages: u64,
+    pub links_rebuilt: u64,
+    pub stale_links_removed: u64,
+    pub orphaned_blobs_deleted: u64,
+    pub reclaimed_bytes: u64,
+}

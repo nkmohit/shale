@@ -46,13 +46,15 @@ use shale_app::{
     DeferredHotkeyDaemon, EngineConfig, ForwardedLaunch, HotkeyEvent, HotkeyRequest,
     HotkeyRequestSender, LaunchRequest, LazyEventBroadcaster, QuickAskShortcutConfig,
     RefusedCommands, ResolvedOpenTarget, RssSnapshot, RunningInstance, ShaleEngine, StartupTracer,
-    backup_summary, execute_backup_db, execute_restore_db, forward_to_running, help_text,
-    parse_args, persisted_quick_ask_shortcut, persisted_startup_preferences,
-    resolve_cli_open_targets, restore_summary, version_text,
+    audit_attachments_summary, backup_summary, compact_db_summary, execute_audit_attachments,
+    execute_backup_db, execute_compact_db, execute_gc_attachments, execute_restore_db,
+    forward_to_running, gc_attachments_summary, help_text, parse_args,
+    persisted_quick_ask_shortcut, persisted_startup_preferences, resolve_cli_open_targets,
+    restore_summary, version_text,
 };
 use shale_core::{AppCommand, AppPreferences, ConversationId, SecretStore, WindowId};
-use shale_store::Store;
 use shale_store::secrets::DeferredSecretStore;
+use shale_store::{IntegrityCheckCancel, Store};
 use shale_ui::{
     CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, PromoteQuickAskCallback,
     apply_shale_dark, register_keybindings,
@@ -114,6 +116,67 @@ fn forward_remaining_targets(db_path: &std::path::Path, requests: &[LaunchReques
     }
 }
 
+/// Runs `work` while watching Ctrl-C (and `SIGTERM` on Unix) so the user can
+/// cancel a long-running CLI `--compact-db` cleanly without corrupting the database.
+fn run_cancellable_cli_command<T>(work: impl FnOnce(&IntegrityCheckCancel) -> T) -> T {
+    let cancel = IntegrityCheckCancel::new();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let watcher_cancel = cancel.clone();
+    let watcher = std::thread::Builder::new()
+        .name("shale-cli-cancel".to_owned())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                #[cfg(unix)]
+                {
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .ok();
+                    tokio::select! {
+                        biased;
+                        _ = done_rx => {}
+                        _ = tokio::signal::ctrl_c() => {
+                            watcher_cancel.cancel();
+                        }
+                        _ = async {
+                            match sigterm.as_mut() {
+                                Some(sig) => {
+                                    let _ = sig.recv().await;
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            watcher_cancel.cancel();
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        biased;
+                        _ = done_rx => {}
+                        _ = tokio::signal::ctrl_c() => {
+                            watcher_cancel.cancel();
+                        }
+                    }
+                }
+            });
+        })
+        .ok();
+
+    let output = work(&cancel);
+    let _ = done_tx.send(());
+    if let Some(handle) = watcher {
+        let _ = handle.join();
+    }
+    output
+}
+
 fn main() -> ExitCode {
     let startup_trace = StartupTracer::from_env();
 
@@ -153,6 +216,29 @@ fn main() -> ExitCode {
         } => {
             let result = execute_restore_db(db_path.as_deref(), &source_path);
             return report_command("restore", result.map(|report| restore_summary(&report)));
+        }
+        CliAction::AuditAttachments { db_path } => {
+            let result = execute_audit_attachments(db_path.as_deref());
+            return report_command(
+                "audit-attachments",
+                result.map(|report| audit_attachments_summary(&report)),
+            );
+        }
+        CliAction::GcAttachments { db_path } => {
+            let result = execute_gc_attachments(db_path.as_deref());
+            return report_command(
+                "gc-attachments",
+                result.map(|report| gc_attachments_summary(&report)),
+            );
+        }
+        CliAction::CompactDb { db_path } => {
+            let result = run_cancellable_cli_command(|cancel| {
+                execute_compact_db(db_path.as_deref(), cancel)
+            });
+            return report_command(
+                "compact-db",
+                result.map(|report| compact_db_summary(&report)),
+            );
         }
         CliAction::Run(cfg) => cfg,
     };
