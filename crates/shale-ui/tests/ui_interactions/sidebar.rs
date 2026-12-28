@@ -3486,7 +3486,7 @@ fn sidebar_double_escape_preserves_selection_from_bulk_move_picker_and_dismiss_o
 fn folder_move_shortcuts_custom_rebind_unbind_and_non_interference_with_diff_hunks(
     cx: &mut TestAppContext,
 ) {
-    use shale_core::shortcut::KeymapOverrideBlock;
+    use shale_core::shortcut::{KeymapBindingTarget, KeymapOverrideBlock};
     use std::collections::BTreeMap;
 
     let f1 = shale_core::Folder::new("Alpha", 0);
@@ -3578,7 +3578,7 @@ fn folder_move_shortcuts_custom_rebind_unbind_and_non_interference_with_diff_hun
             context: None,
             bindings: BTreeMap::from([(
                 "alt-shift-down".to_owned(),
-                Some("shale::MoveFolderDown".to_owned()),
+                KeymapBindingTarget::action("shale::MoveFolderDown"),
             )]),
         }];
         view.update(cx, |v, cx| {
@@ -3644,11 +3644,11 @@ fn folder_move_shortcuts_custom_rebind_unbind_and_non_interference_with_diff_hun
         });
         window.render_frame(cx);
 
-        // Apply unbind on MoveFolderUp via PreferencesLoaded (same null entry as the Unbind button).
+        // Apply legacy null unbind on MoveFolderUp via PreferencesLoaded (`"alt-up": null`).
         let mut prefs_unbind_folder = view.read(cx).state().to_preferences();
         prefs_unbind_folder.keybindings = vec![KeymapOverrideBlock {
             context: Some("Shale > ShaleSidebarList".to_owned()),
-            bindings: BTreeMap::from([("alt-up".to_owned(), None)]),
+            bindings: BTreeMap::from([("alt-up".to_owned(), KeymapBindingTarget::NoAction)]),
         }];
         view.update(cx, |v, cx| {
             v.apply_core_event(
@@ -3680,7 +3680,7 @@ fn folder_move_shortcuts_custom_rebind_unbind_and_non_interference_with_diff_hun
         assert_eq!(
             view.read(cx).state().artifact_pane.active_hunk_idx,
             hunk_after_down,
-            "unbound MoveFolderUp in sidebar list must not trigger PrevDiffHunk"
+            "legacy null unbind in sidebar list must not trigger PrevDiffHunk"
         );
 
         // Focus root -> Alt+Up STILL triggers PrevDiffHunk back to hunk_before!
@@ -3705,7 +3705,7 @@ fn folder_move_shortcuts_custom_rebind_unbind_and_non_interference_with_diff_hun
         let mut prefs_unbind_diff = view.read(cx).state().to_preferences();
         prefs_unbind_diff.keybindings = vec![KeymapOverrideBlock {
             context: None,
-            bindings: BTreeMap::from([("alt-up".to_owned(), None)]),
+            bindings: BTreeMap::from([("alt-up".to_owned(), KeymapBindingTarget::NoAction)]),
         }];
         view.update(cx, |v, cx| {
             v.apply_core_event(
@@ -3742,6 +3742,137 @@ fn folder_move_shortcuts_custom_rebind_unbind_and_non_interference_with_diff_hun
             ids,
             vec![f1.id, f2.id],
             "unbinding PrevDiffHunk must not interfere with MoveFolderUp in sidebar list"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_archive_active_conversation_with_open_tray_restores_focus(cx: &mut TestAppContext) {
+    use shale_core::shortcut::{KeymapBindingTarget, KeymapOverrideBlock};
+    use std::collections::BTreeMap;
+
+    let mut state = demo_showcase_state();
+    state.sidebar_collapsed = false;
+    let active_id = state.active_conversation_id().expect("active chat");
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Bind a custom shortcut to ArchiveActiveConversation so we test BOTH Command Palette
+        // and direct keyboard shortcut dispatch while the sidebar action tray holds focus.
+        let mut prefs = view.read(cx).state().to_preferences();
+        prefs.keybindings = vec![KeymapOverrideBlock {
+            context: None,
+            bindings: BTreeMap::from([(
+                "alt-shift-a".to_owned(),
+                KeymapBindingTarget::action("shale::ArchiveActiveConversation"),
+            )]),
+        }];
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded { preferences: prefs },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // 1. Focus the active chat in the sidebar list and open its action tray with Shift+F10.
+        window.press("f6", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.state
+                .focus_sidebar_row(SidebarFocusTarget::Conversation(active_id));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("shift-f10", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().active_thread_menu_id, Some(active_id));
+        assert_eq!(
+            window.find("sidebar-thread-action-tray").focused(),
+            Some(true),
+            "Shift+F10 must move focus into the open action tray"
+        );
+
+        // Trigger Archive / unarchive active chat from the Command Palette while the tray is open.
+        commands.lock().unwrap().clear();
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        let palette_input = view.read(cx).palette_input().clone();
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Archive / unarchive active chat", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).state().active_thread_menu_id, None);
+        assert!(window.try_find("sidebar-thread-action-tray").is_none());
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::ArchiveConversation {
+                conversation_id,
+                archived: true
+            } if *conversation_id == active_id
+        )));
+        assert_eq!(
+            window.find("sidebar-thread-scroll").focused(),
+            Some(true),
+            "archiving from Command Palette while tray is open must restore focus to sidebar list"
+        );
+
+        // Subsequent workspace shortcut must immediately reach ShaleRootView (focus not stranded).
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().keyboard_cheatsheet_open,
+            "workspace shortcuts must work immediately after archiving closes the sidebar tray"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 2. Show archived chats, reopen the tray on the active chat, and trigger unarchive via
+        //    the direct custom shortcut (Alt+Shift+A) while sidebar_tray_focus is focused.
+        view.update(cx, |v, cx| {
+            v.state.show_archived = true;
+            v.state.bump_sidebar_generation();
+            v.state
+                .focus_sidebar_row(SidebarFocusTarget::Conversation(active_id));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("shift-f10", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().active_thread_menu_id, Some(active_id));
+        assert_eq!(
+            window.find("sidebar-thread-action-tray").focused(),
+            Some(true)
+        );
+
+        commands.lock().unwrap().clear();
+        window.press("alt-shift-a", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).state().active_thread_menu_id, None);
+        assert!(window.try_find("sidebar-thread-action-tray").is_none());
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::ArchiveConversation {
+                conversation_id,
+                archived: false
+            } if *conversation_id == active_id
+        )));
+        assert_eq!(
+            window.find("sidebar-thread-scroll").focused(),
+            Some(true),
+            "archiving via direct shortcut while tray is open must restore focus to sidebar list"
+        );
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().keyboard_cheatsheet_open,
+            "workspace shortcuts must keep working after shortcut-triggered archive closes tray"
         );
     })
     .unwrap();

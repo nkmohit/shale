@@ -563,7 +563,7 @@ impl Render for ShaleRootView {
             .on_action(
                 cx.listener(|this, _: &ArchiveActiveConversation, window, cx| {
                     if !this.is_typing_in_input(window, cx) {
-                        this.toggle_archive_active_conversation(cx);
+                        this.toggle_archive_active_conversation(window, cx);
                     }
                 }),
             )

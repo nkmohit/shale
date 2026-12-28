@@ -1051,7 +1051,11 @@ impl ShaleRootView {
     }
 
     /// Archives the active chat, or restores it if already archived.
-    pub(crate) fn toggle_archive_active_conversation(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_archive_active_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.chat_shortcuts_enabled() {
             return;
         }
@@ -1086,9 +1090,10 @@ impl ShaleRootView {
         {
             t.conversation_mut().archived = next_archived;
         }
-        if self.state.active_thread_menu_id == Some(conv_id) {
-            self.state.active_thread_menu_id = None;
-            self.state.tagging_conversation_id = None;
+        if self.state.active_thread_menu_id == Some(conv_id)
+            || self.state.tagging_conversation_id == Some(conv_id)
+        {
+            self.close_sidebar_tray(window, cx);
         }
         self.state.bump_sidebar_generation();
         self.emit_command(AppCommand::ArchiveConversation {

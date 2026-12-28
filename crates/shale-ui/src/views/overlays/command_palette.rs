@@ -561,7 +561,7 @@ impl ShaleRootView {
                 }
                 if action.as_any().is::<ArchiveActiveConversation>() {
                     self.restore_dialog_overlay_origin(window, cx);
-                    self.toggle_archive_active_conversation(cx);
+                    self.toggle_archive_active_conversation(window, cx);
                     return;
                 }
                 if action.as_any().is::<ToggleArchivedFilter>() {

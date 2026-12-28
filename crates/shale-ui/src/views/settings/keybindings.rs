@@ -10,8 +10,8 @@ use gpui_kit::{
 use shale_core::{DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, GlobalHotkeyState};
 
 use crate::actions::{
-    SHORTCUTS, ShortcutSection, action_default_unbound_by, action_is_overridden, action_unbound_by,
-    default_shortcut_label, display_label_for_action, live_action_key_labels,
+    SHORTCUTS, ShortcutSection, action_default_disabled_by, action_is_overridden,
+    action_unbound_by, default_shortcut_label, display_label_for_action, live_action_key_labels,
 };
 use crate::state::format_global_shortcut_display;
 use crate::theme::{ShalePalette, kbd_chip};
@@ -451,7 +451,7 @@ impl ShaleRootView {
                         && (action_is_overridden(&self.state.file_keybindings, action_name)
                             || (!is_bound
                                 && default_key.is_some()
-                                && action_default_unbound_by(
+                                && action_default_disabled_by(
                                     &self.state.file_keybindings,
                                     action_name,
                                 )));

@@ -193,6 +193,7 @@ impl ShaleRootView {
         );
         crate::actions::clear_keystroke_unbind_for_action(
             &mut self.state.keybindings,
+            &self.state.file_keybindings,
             action_name,
             &token,
         );
@@ -207,7 +208,7 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Unbinds a single in-app action in user preferences, matching `keymap.json` `null` unbinds.
+    /// Unbinds a single in-app action in user preferences using an action-targeted unbind.
     pub(crate) fn unbind_in_app_shortcut(&mut self, action_name: &str, cx: &mut Context<Self>) {
         self.state.recording_in_app_action = None;
         self.state.in_app_shortcut_conflict = None;
@@ -224,6 +225,20 @@ impl ShaleRootView {
     /// Resets a single in-app action back to its `keymap.json` or built-in default binding.
     pub(crate) fn reset_in_app_shortcut(&mut self, action_name: &str, cx: &mut Context<Self>) {
         self.state.recording_in_app_action = None;
+        for (_, ks) in
+            crate::actions::underlying_action_bindings(&self.state.file_keybindings, action_name)
+        {
+            if let Some(conflict) = crate::actions::detect_in_app_shortcut_conflict(
+                cx,
+                action_name,
+                &ks,
+                &self.state.global_quick_ask_shortcut,
+            ) {
+                self.state.in_app_shortcut_conflict = Some(conflict);
+                cx.notify();
+                return;
+            }
+        }
         self.state.in_app_shortcut_conflict = None;
         shale_core::shortcut::reset_action_keybinding(&mut self.state.keybindings, action_name);
         crate::actions::clear_action_unbinds(

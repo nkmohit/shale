@@ -440,11 +440,13 @@ fn cheatsheet_lists_folder_moves_and_diff_hunks_independently_and_tracks_custom_
                 bindings: BTreeMap::from([
                     (
                         "alt-shift-b".to_owned(),
-                        Some("shale::ToggleArenaBlindMode".to_owned()),
+                        shale_core::shortcut::KeymapBindingTarget::action(
+                            "shale::ToggleArenaBlindMode",
+                        ),
                     ),
                     (
                         "alt-shift-up".to_owned(),
-                        Some("shale::MoveFolderUp".to_owned()),
+                        shale_core::shortcut::KeymapBindingTarget::action("shale::MoveFolderUp"),
                     ),
                 ]),
             }],

@@ -109,11 +109,17 @@ mod tests {
 
     #[test]
     fn valid_keymap_file_loads_and_sanitizes() {
+        use shale_core::shortcut::KeymapBindingTarget;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("keymap.json");
         std::fs::write(
             &path,
-            r#"[{ "context": " Shale ", "bindings": { " ctrl-alt-b ": " shale::ToggleSidebar " } }]"#,
+            r#"[{ "context": " Shale ", "bindings": {
+                " ctrl-alt-b ": " shale::ToggleSidebar ",
+                "ctrl-n": null,
+                "ctrl-i": ["zed::Unbind", " shale::ToggleInspector "]
+            } }]"#,
         )
         .expect("write");
         let loaded = load_keymap_file(&path);
@@ -121,7 +127,15 @@ mod tests {
         assert_eq!(loaded.blocks.len(), 1);
         assert_eq!(
             loaded.blocks[0].bindings.get("ctrl-alt-b"),
-            Some(&Some("shale::ToggleSidebar".to_owned()))
+            Some(&KeymapBindingTarget::action("shale::ToggleSidebar"))
+        );
+        assert_eq!(
+            loaded.blocks[0].bindings.get("ctrl-n"),
+            Some(&KeymapBindingTarget::NoAction)
+        );
+        assert_eq!(
+            loaded.blocks[0].bindings.get("ctrl-i"),
+            Some(&KeymapBindingTarget::unbind("shale::ToggleInspector"))
         );
     }
 
