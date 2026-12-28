@@ -742,6 +742,7 @@ enum FontCssEffect {
     AbsolutePxBits(u64),
     RelativeFactorBits(u64),
     Inherit,
+    Unrecognized,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -884,6 +885,31 @@ fn f64_max_fail_closed(a: f64, b: f64) -> f64 {
 }
 
 fn parse_font_size_spec(raw: &str) -> Result<Option<FontSizeSpec>, SvgFallbackReason> {
+    // Match `svgtypes::Length::from_str` (`v0.16.2`, `src/length.rs:71-129`) byte-for-byte:
+    // leading XML spaces only, exact lowercase units (`%`, `em`, `ex`, `px`, `in`, `cm`,
+    // `mm`, `pt`, `pc`), no internal whitespace before unit, and no trailing characters.
+    if let Some((v, unit)) = parse_svg_length_exact(raw) {
+        // Negative `font-size` is invalid CSS/SVG and would otherwise allow double-negative
+        // cancellation (`-1e35px * -1em = +1e35px`) or `<rect>` `rx`/`ry` clamp bypasses in `usvg`.
+        if v.is_sign_negative() {
+            return Err(SvgFallbackReason::UnsafeStructure);
+        }
+        if v == 0.0 {
+            return Ok(None);
+        }
+        let spec = match unit {
+            SvgLengthUnit::Percent => FontSizeSpec::RelativeFactor(v / 100.0),
+            SvgLengthUnit::Em | SvgLengthUnit::Ex => FontSizeSpec::RelativeFactor(v),
+            SvgLengthUnit::Pt => FontSizeSpec::AbsolutePx(v * (96.0 / 72.0)),
+            SvgLengthUnit::Pc => FontSizeSpec::AbsolutePx(v * 16.0),
+            SvgLengthUnit::In => FontSizeSpec::AbsolutePx(v * 96.0),
+            SvgLengthUnit::Cm => FontSizeSpec::AbsolutePx(v * (96.0 / 2.54)),
+            SvgLengthUnit::Mm => FontSizeSpec::AbsolutePx(v * (96.0 / 25.4)),
+            SvgLengthUnit::None | SvgLengthUnit::Px => FontSizeSpec::AbsolutePx(v),
+        };
+        return Ok(Some(spec));
+    }
+
     let trimmed = trim_css_ascii(raw);
     if trimmed.is_empty() {
         return Ok(None);
@@ -907,97 +933,17 @@ fn parse_font_size_spec(raw: &str) -> Result<Option<FontSizeSpec>, SvgFallbackRe
     {
         return Ok(Some(FontSizeSpec::RelativeFactor(1.0)));
     }
-
-    if let Some(pct) = trimmed.strip_suffix('%') {
-        let num_str = trim_css_ascii(pct);
-        if !num_str
-            .as_bytes()
-            .first()
-            .is_some_and(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-'))
-        {
-            return Ok(None);
-        }
-        let Ok(v) = num_str.parse::<f64>() else {
-            return Ok(None);
-        };
-        if v.is_nan() {
-            return Ok(None);
-        }
-        // Negative `font-size` is invalid CSS/SVG and would otherwise allow double-negative
-        // cancellation (`-1e35px * -1em = +1e35px`) or `<rect>` `rx`/`ry` clamp bypasses in `usvg`.
-        if v.is_sign_negative() {
-            return Err(SvgFallbackReason::UnsafeStructure);
-        }
-        if v == 0.0 {
-            return Ok(None);
-        }
-        if !v.is_finite() {
-            return Ok(Some(FontSizeSpec::AbsolutePx(f64::INFINITY)));
-        }
-        return Ok(Some(FontSizeSpec::RelativeFactor(v / 100.0)));
-    }
-
-    let (numeric, unit_suffix) = ["px", "pt", "pc", "cm", "mm", "in", "em", "rem", "ex", "ch"]
-        .iter()
-        .copied()
-        .find_map(|u| {
-            let split = trimmed.len().checked_sub(u.len())?;
-            if split == 0 {
-                return None;
-            }
-            let tail = trimmed.get(split..)?;
-            tail.eq_ignore_ascii_case(u)
-                .then_some((trimmed.get(..split)?, Some(u)))
-        })
-        .unwrap_or((trimmed, None));
-    let num_str = trim_css_ascii(numeric);
-    if !num_str
-        .as_bytes()
-        .first()
-        .is_some_and(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-'))
-    {
-        return Ok(None);
-    }
-    let Ok(v) = num_str.parse::<f64>() else {
-        return Ok(None);
-    };
-    if v.is_nan() {
-        return Ok(None);
-    }
-    if v.is_sign_negative() {
-        return Err(SvgFallbackReason::UnsafeStructure);
-    }
-    if v == 0.0 {
-        return Ok(None);
-    }
-    if !v.is_finite() {
-        return Ok(Some(FontSizeSpec::AbsolutePx(f64::INFINITY)));
-    }
-    let spec = match unit_suffix {
-        Some(u)
-            if u.eq_ignore_ascii_case("em")
-                || u.eq_ignore_ascii_case("rem")
-                || u.eq_ignore_ascii_case("ex")
-                || u.eq_ignore_ascii_case("ch") =>
-        {
-            FontSizeSpec::RelativeFactor(v)
-        }
-        Some(u) if u.eq_ignore_ascii_case("pt") => FontSizeSpec::AbsolutePx(v * (96.0 / 72.0)),
-        Some(u) if u.eq_ignore_ascii_case("pc") => FontSizeSpec::AbsolutePx(v * 16.0),
-        Some(u) if u.eq_ignore_ascii_case("in") => FontSizeSpec::AbsolutePx(v * 96.0),
-        Some(u) if u.eq_ignore_ascii_case("cm") => FontSizeSpec::AbsolutePx(v * (96.0 / 2.54)),
-        Some(u) if u.eq_ignore_ascii_case("mm") => FontSizeSpec::AbsolutePx(v * (96.0 / 25.4)),
-        _ => FontSizeSpec::AbsolutePx(v),
-    };
-    Ok(Some(spec))
+    Ok(None)
 }
 
 /// Extracts the `<font-size>` from a CSS `font` shorthand declaration, mirroring
 /// `svgtypes::FontShorthand::from_str` (`v0.16.2`, `src/font.rs:142-231`) directly:
 /// consumes up to 4 prefix idents with identical backtracking (so `700 italic 1e35px serif`
-/// advances past `700` and `italic`), then parses `<number>[unit]` or a named size
-/// keyword without requiring trailing whitespace before `<font-family>` (catching
-/// space-free forms like `1e35a`, `1e35px'a'`, `1e35px,a`, and `xx-large'a'`).
+/// advances past `700` and `italic`), requires numeric sizes to start with an ASCII digit
+/// (rejecting leading `.`/`+`/`-`) or match a named size keyword, parses optional
+/// `/ <line-height>`, and requires a non-empty `<font-family>` tail (catching space-free
+/// forms like `1e35a`, `1e35px'a'`, `1e35px,a`, and `xx-large'a'`, while rejecting
+/// family-less shorthands like `font: 1px`).
 fn extract_font_shorthand_size_spec(raw: &str) -> Result<Option<FontSizeSpec>, SvgFallbackReason> {
     let mut s = SvgNumberStream::new(raw);
     s.skip_spaces();
@@ -1040,14 +986,14 @@ fn extract_font_shorthand_size_spec(raw: &str) -> Result<Option<FontSizeSpec>, S
         prev_pos = s.pos;
     }
 
+    prev_pos = s.pos;
     let Some(curr) = s.curr_byte() else {
         return Ok(None);
     };
-    let size_slice = if curr.is_ascii_digit() || matches!(curr, b'.' | b'+' | b'-') {
-        let Some(slice) = s.parse_length_slice() else {
+    if curr.is_ascii_digit() {
+        if s.parse_length().is_none() {
             return Ok(None);
-        };
-        slice
+        }
     } else {
         let size = s.consume_ascii_ident();
         if !matches!(
@@ -1064,8 +1010,26 @@ fn extract_font_shorthand_size_spec(raw: &str) -> Result<Option<FontSizeSpec>, S
         ) {
             return Ok(None);
         }
-        size
+    }
+
+    let Some(size_slice) = s.text.get(prev_pos..s.pos) else {
+        return Ok(None);
     };
+    s.skip_spaces();
+    let Some(after_size) = s.curr_byte() else {
+        return Ok(None);
+    };
+    if after_size == b'/' {
+        s.pos += 1;
+        s.skip_spaces();
+        if s.parse_length().is_none() {
+            return Ok(None);
+        }
+        s.skip_spaces();
+    }
+    if s.at_end() {
+        return Ok(None);
+    }
 
     parse_font_size_spec(size_slice)
 }
@@ -1115,7 +1079,7 @@ fn collect_node_font_effects<'a>(
         let trimmed = trim_css_ascii(raw_fs);
         if raw_fs.trim().eq_ignore_ascii_case("inherit") {
             has_inherit = true;
-        } else if let Some(spec) = parse_font_size_spec(trimmed)? {
+        } else if let Some(spec) = parse_font_size_spec(raw_fs)? {
             specs.push(spec);
         } else if !trimmed.is_empty() {
             has_unrecognized = true;
@@ -1147,6 +1111,9 @@ fn collect_node_font_effects<'a>(
                 FontCssEffect::Inherit => {
                     has_inherit = true;
                 }
+                FontCssEffect::Unrecognized => {
+                    has_unrecognized = true;
+                }
             }
         }
     }
@@ -1159,7 +1126,7 @@ fn collect_node_font_effects<'a>(
                     has_inherit = true;
                 } else if let Some(spec) = parse_font_size_spec(decl.value)? {
                     specs.push(spec);
-                } else if !decl.value.is_empty() {
+                } else if !trim_css_ascii(decl.value).is_empty() {
                     has_unrecognized = true;
                 }
             } else if decl.name.eq_ignore_ascii_case("font")
@@ -1180,11 +1147,12 @@ fn resolve_node_font_state(
     has_inherit: bool,
     has_unrecognized: bool,
 ) -> (f64, f64) {
-    if specs.is_empty() && !has_inherit {
-        return (in_font, in_rel);
-    }
-    let mut out_font = 0.0f64;
-    let mut out_rel = 1.0f64;
+    // Strictly monotonic non-decreasing (`out_font >= in_font`, `out_rel >= in_rel`),
+    // matching `compute_viewport_bounds`'s `out_vp >= in_vp` invariant so no font-size
+    // reset differential (XML, inline `style`, `<style>`, or `font` shorthand) can ever
+    // shrink the upper bound below an ancestor's.
+    let mut out_font = f64_max_fail_closed(in_font, in_font);
+    let mut out_rel = f64_max_fail_closed(in_rel, in_rel);
     if has_inherit {
         // `usvg::resolve_inherit` copies the raw ancestor `font-size` string (e.g. `"1000em"`),
         // causing `units::resolve_font_size` to apply the relative multiplier again at this node.
@@ -1193,9 +1161,7 @@ fn resolve_node_font_state(
         } else {
             f64::INFINITY
         };
-        out_font =
-            f64_max_fail_closed(out_font, f64_max_fail_closed(in_font, inherited_compounded));
-        out_rel = f64_max_fail_closed(out_rel, in_rel);
+        out_font = f64_max_fail_closed(out_font, inherited_compounded);
     }
     if has_unrecognized {
         out_font = f64_max_fail_closed(out_font, in_font);
@@ -1216,9 +1182,6 @@ fn resolve_node_font_state(
                 out_rel = f64_max_fail_closed(out_rel, factor);
             }
         }
-    }
-    if out_font == 0.0 {
-        out_font = in_font;
     }
     (out_font, out_rel)
 }
@@ -2512,103 +2475,100 @@ fn estimate_arc_cubics(max_radius: f64, quarter_arcs: usize) -> usize {
     }
 }
 
-/// Parses an SVG length attribute into a positive user-unit upper bound, returning
-/// `None` when missing, unparseable, `NaN`, or `<= 0` (matching `usvg::parser::shapes::resolve_rx_ry`
-/// where negative/invalid lengths are treated as absent), and `Some(f64::INFINITY)` on overflow.
-fn parse_positive_arc_length(raw: &str, font_size: f64, viewport_dim: f64) -> Option<f64> {
-    let trimmed = trim_css_ascii(raw);
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(pct) = trimmed.strip_suffix('%') {
-        let num_str = trim_css_ascii(pct);
-        if !num_str
-            .as_bytes()
-            .first()
-            .is_some_and(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-'))
-        {
-            return None;
-        }
-        let v = num_str.parse::<f64>().ok()?;
-        if v.is_nan() || v <= 0.0 {
-            return None;
-        }
-        if !v.is_finite() || !viewport_dim.is_finite() {
-            return Some(f64::INFINITY);
-        }
-        let res = v * (viewport_dim / 100.0);
-        return Some(if res.is_finite() { res } else { f64::INFINITY });
-    }
-    let (numeric, unit_suffix) = ["px", "pt", "pc", "cm", "mm", "in", "em", "rem", "ex", "ch"]
-        .iter()
-        .copied()
-        .find_map(|u| {
-            let split = trimmed.len().checked_sub(u.len())?;
-            if split == 0 {
-                return None;
+fn convert_svg_length_upper_bound(
+    n: f64,
+    unit: SvgLengthUnit,
+    font_size: f64,
+    viewport_dim: f64,
+) -> f64 {
+    let factor = match unit {
+        SvgLengthUnit::None | SvgLengthUnit::Px => 1.0,
+        SvgLengthUnit::Em | SvgLengthUnit::Ex => f64_max_fail_closed(font_size, 16.0),
+        SvgLengthUnit::In => 96.0,
+        SvgLengthUnit::Cm => 96.0 / 2.54,
+        SvgLengthUnit::Mm => 96.0 / 25.4,
+        SvgLengthUnit::Pt => 96.0 / 72.0,
+        SvgLengthUnit::Pc => 16.0,
+        SvgLengthUnit::Percent => {
+            if viewport_dim.is_finite() {
+                viewport_dim / 100.0
+            } else {
+                f64::INFINITY
             }
-            let tail = trimmed.get(split..)?;
-            tail.eq_ignore_ascii_case(u)
-                .then_some((trimmed.get(..split)?, Some(u)))
-        })
-        .unwrap_or((trimmed, None));
-    let num_str = trim_css_ascii(numeric);
-    if !num_str
-        .as_bytes()
-        .first()
-        .is_some_and(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-'))
-    {
-        return None;
-    }
-    let v = num_str.parse::<f64>().ok()?;
-    if v.is_nan() || v <= 0.0 {
-        return None;
-    }
-    if !v.is_finite() {
-        return Some(f64::INFINITY);
-    }
-    let factor = match unit_suffix {
-        Some(u) if u.eq_ignore_ascii_case("pt") => 96.0 / 72.0,
-        Some(u) if u.eq_ignore_ascii_case("pc") => 16.0,
-        Some(u) if u.eq_ignore_ascii_case("in") => 96.0,
-        Some(u) if u.eq_ignore_ascii_case("cm") => 96.0 / 2.54,
-        Some(u) if u.eq_ignore_ascii_case("mm") => 96.0 / 25.4,
-        Some(u)
-            if u.eq_ignore_ascii_case("em")
-                || u.eq_ignore_ascii_case("rem")
-                || u.eq_ignore_ascii_case("ex")
-                || u.eq_ignore_ascii_case("ch") =>
-        {
-            f64_max_fail_closed(font_size, 16.0)
         }
-        _ => 1.0,
     };
     if !factor.is_finite() {
-        return Some(f64::INFINITY);
+        return f64::INFINITY;
     }
-    let res = v * factor;
-    Some(if res.is_finite() { res } else { f64::INFINITY })
+    let res = n * factor;
+    if res.is_finite() { res } else { f64::INFINITY }
+}
+
+/// Parses an SVG length attribute matching `svgtypes::Length::from_str` (`v0.16.2`,
+/// `src/length.rs:71-129`) byte-for-byte into `(positive_user_unit_upper_bound, is_relative)`,
+/// returning `None` when missing, unparseable, negative, or zero (matching
+/// `usvg::parser::shapes::resolve_rx_ry`), and `f64::INFINITY` on unit-scaling overflow.
+fn parse_positive_arc_length_with_rel(
+    raw: &str,
+    font_size: f64,
+    viewport_dim: f64,
+) -> Option<(f64, bool)> {
+    let (v, unit) = parse_svg_length_exact(raw)?;
+    if v.is_sign_negative() || v == 0.0 {
+        return None;
+    }
+    Some((
+        convert_svg_length_upper_bound(v, unit, font_size, viewport_dim),
+        unit.is_relative(),
+    ))
+}
+
+/// Parses an SVG length attribute into a positive user-unit upper bound matching
+/// `svgtypes::Length::from_str` (`v0.16.2`, `src/length.rs:71-129`) byte-for-byte.
+fn parse_positive_arc_length(raw: &str, font_size: f64, viewport_dim: f64) -> Option<f64> {
+    parse_positive_arc_length_with_rel(raw, font_size, viewport_dim).map(|(v, _)| v)
 }
 
 /// Parses the magnitude of a potentially negative SVG coordinate length (`cx`, `cy`,
-/// `x`, `y`) to bound `f32` quantization drift in `usvg::parser::shapes`.
+/// `x`, `y`) matching `svgtypes::Length::from_str` to bound `f32` quantization drift
+/// in `usvg::parser::shapes`.
 fn parse_abs_coord_length(raw: &str, font_size: f64, viewport_dim: f64) -> Option<f64> {
-    let trimmed = trim_css_ascii(raw);
-    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
-    parse_positive_arc_length(unsigned, font_size, viewport_dim)
+    let (v, unit) = parse_svg_length_exact(raw)?;
+    let mag = v.abs();
+    if mag == 0.0 {
+        return None;
+    }
+    Some(convert_svg_length_upper_bound(
+        mag,
+        unit,
+        font_size,
+        viewport_dim,
+    ))
 }
 
 /// Applies `f32` quantization-drift scaling for `usvg::parser::shapes` arcs
 /// (`ellipse_to_path` / `convert_rect`), where huge `cx`/`cy`/`x`/`y` coordinates
 /// paired with tiny `rx`/`ry` (`~2e-5`) can introduce `~coord_scale * f32::EPSILON`
 /// endpoint error that `kurbo::Arc::from_svg_arc` amplifies by `drift / min_r`.
-fn scale_shape_radius_for_f32_drift(rx: f64, ry: f64, coord_scale: f64) -> f64 {
+fn scale_shape_radius_for_f32_drift(
+    rx: f64,
+    ry: f64,
+    coord_scale: f64,
+    has_relative_dim: bool,
+) -> f64 {
     let max_r = f64_max_fail_closed(rx, ry);
     if !max_r.is_finite() || !coord_scale.is_finite() {
         return f64::INFINITY;
     }
-    let min_r = rx.min(ry);
+    let mut min_r = rx.min(ry);
     if min_r > 1e-5 {
+        // When coordinates exceed normal viewport range and a radius/dimension used a
+        // relative unit (`%`/`em`/`ex`), monotonic upper bounds on `font_size` and
+        // `viewport_dim` can overestimate `min_r`; clamp `min_r` down to the `kurbo`
+        // straight-line threshold (`1e-5`) to preserve upper-bound soundness.
+        if has_relative_dim && coord_scale > f64::from(MAX_SVG_DIMENSION) {
+            min_r = min_r.min(1.0001e-5);
+        }
         let f32_drift = coord_scale * 1e-6;
         if !f32_drift.is_finite() {
             return f64::INFINITY;
@@ -2630,8 +2590,8 @@ fn scale_shape_radius_for_f32_drift(rx: f64, ry: f64, coord_scale: f64) -> f64 {
 fn estimate_shape_arc_cubics(node: Node<'_, '_>, font_size: f64, viewport_dim: f64) -> usize {
     match node.tag_name().name() {
         "circle" => {
-            let Some(r) = validated_unprefixed_attr(node, "r")
-                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim))
+            let Some((r, r_rel)) = validated_unprefixed_attr(node, "r")
+                .and_then(|v| parse_positive_arc_length_with_rel(v, font_size, viewport_dim))
             else {
                 return 0;
             };
@@ -2642,19 +2602,19 @@ fn estimate_shape_arc_cubics(node: Node<'_, '_>, font_size: f64, viewport_dim: f
                 .and_then(|v| parse_abs_coord_length(v, font_size, viewport_dim))
                 .unwrap_or(0.0);
             let coord_scale = f64_max_fail_closed(f64_max_fail_closed(cx_abs, cy_abs), r);
-            let eff_r = scale_shape_radius_for_f32_drift(r, r, coord_scale);
+            let eff_r = scale_shape_radius_for_f32_drift(r, r, coord_scale, r_rel);
             estimate_arc_cubics(eff_r, 4)
         }
         "ellipse" => {
             let rx = validated_unprefixed_attr(node, "rx")
-                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim));
+                .and_then(|v| parse_positive_arc_length_with_rel(v, font_size, viewport_dim));
             let ry = validated_unprefixed_attr(node, "ry")
-                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim));
-            let (rx_val, ry_val) = match (rx, ry) {
+                .and_then(|v| parse_positive_arc_length_with_rel(v, font_size, viewport_dim));
+            let (rx_val, ry_val, has_rel) = match (rx, ry) {
                 (None, None) => return 0,
-                (Some(x), None) => (x, x),
-                (None, Some(y)) => (y, y),
-                (Some(x), Some(y)) => (x, y),
+                (Some((x, rx_rel)), None) => (x, x, rx_rel),
+                (None, Some((y, ry_rel))) => (y, y, ry_rel),
+                (Some((x, rx_rel)), Some((y, ry_rel))) => (x, y, rx_rel || ry_rel),
             };
             let cx_abs = validated_unprefixed_attr(node, "cx")
                 .and_then(|v| parse_abs_coord_length(v, font_size, viewport_dim))
@@ -2666,7 +2626,7 @@ fn estimate_shape_arc_cubics(node: Node<'_, '_>, font_size: f64, viewport_dim: f
                 f64_max_fail_closed(cx_abs, cy_abs),
                 f64_max_fail_closed(rx_val, ry_val),
             );
-            let eff_r = scale_shape_radius_for_f32_drift(rx_val, ry_val, coord_scale);
+            let eff_r = scale_shape_radius_for_f32_drift(rx_val, ry_val, coord_scale, has_rel);
             estimate_arc_cubics(eff_r, 4)
         }
         "rect" => {
@@ -2674,19 +2634,21 @@ fn estimate_shape_arc_cubics(node: Node<'_, '_>, font_size: f64, viewport_dim: f
             // `rx`/`ry` is treated as absent (`None`), copying the other radius before
             // clamping to `width / 2` and `height / 2`.
             let rx = validated_unprefixed_attr(node, "rx")
-                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim));
+                .and_then(|v| parse_positive_arc_length_with_rel(v, font_size, viewport_dim));
             let ry = validated_unprefixed_attr(node, "ry")
-                .and_then(|v| parse_positive_arc_length(v, font_size, viewport_dim));
-            let (mut rx_val, mut ry_val) = match (rx, ry) {
+                .and_then(|v| parse_positive_arc_length_with_rel(v, font_size, viewport_dim));
+            let (mut rx_val, mut ry_val, mut has_rel) = match (rx, ry) {
                 (None, None) => return 0,
-                (Some(x), None) => (x, x),
-                (None, Some(y)) => (y, y),
-                (Some(x), Some(y)) => (x, y),
+                (Some((x, rx_rel)), None) => (x, x, rx_rel),
+                (None, Some((y, ry_rel))) => (y, y, ry_rel),
+                (Some((x, rx_rel)), Some((y, ry_rel))) => (x, y, rx_rel || ry_rel),
             };
             let mut coord_scale = f64_max_fail_closed(rx_val, ry_val);
             if let Some(w_raw) = validated_unprefixed_attr(node, "width")
-                && let Some(w) = parse_positive_arc_length(w_raw, font_size, viewport_dim)
+                && let Some((w, w_rel)) =
+                    parse_positive_arc_length_with_rel(w_raw, font_size, viewport_dim)
             {
+                has_rel |= w_rel;
                 coord_scale = f64_max_fail_closed(coord_scale, w);
                 let half_w = w * 0.5;
                 if half_w.is_finite() && half_w > 0.0 {
@@ -2694,8 +2656,10 @@ fn estimate_shape_arc_cubics(node: Node<'_, '_>, font_size: f64, viewport_dim: f
                 }
             }
             if let Some(h_raw) = validated_unprefixed_attr(node, "height")
-                && let Some(h) = parse_positive_arc_length(h_raw, font_size, viewport_dim)
+                && let Some((h, h_rel)) =
+                    parse_positive_arc_length_with_rel(h_raw, font_size, viewport_dim)
             {
+                has_rel |= h_rel;
                 coord_scale = f64_max_fail_closed(coord_scale, h);
                 let half_h = h * 0.5;
                 if half_h.is_finite() && half_h > 0.0 {
@@ -2709,7 +2673,7 @@ fn estimate_shape_arc_cubics(node: Node<'_, '_>, font_size: f64, viewport_dim: f
                 .and_then(|v| parse_abs_coord_length(v, font_size, viewport_dim))
                 .unwrap_or(0.0);
             coord_scale = f64_max_fail_closed(coord_scale, f64_max_fail_closed(x_abs, y_abs));
-            let eff_r = scale_shape_radius_for_f32_drift(rx_val, ry_val, coord_scale);
+            let eff_r = scale_shape_radius_for_f32_drift(rx_val, ry_val, coord_scale, has_rel);
             estimate_arc_cubics(eff_r, 4)
         }
         "path" => validated_unprefixed_attr(node, "d").map_or(0, estimate_path_arc_cubics),
@@ -3300,8 +3264,28 @@ fn is_svg_path_cmd(b: u8) -> bool {
     )
 }
 
-/// Streaming SVG number/flag reader matching `svgtypes::Stream` (`v0.16.2`)
-/// whitespace, list-separator, number, and arc-flag grammar byte-for-byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SvgLengthUnit {
+    None,
+    Em,
+    Ex,
+    Px,
+    In,
+    Cm,
+    Mm,
+    Pt,
+    Pc,
+    Percent,
+}
+
+impl SvgLengthUnit {
+    fn is_relative(self) -> bool {
+        matches!(self, Self::Em | Self::Ex | Self::Percent)
+    }
+}
+
+/// Streaming SVG number/length/flag reader matching `svgtypes::Stream` (`v0.16.2`)
+/// whitespace, list-separator, number, length, and arc-flag grammar byte-for-byte.
 struct SvgNumberStream<'a> {
     text: &'a str,
     bytes: &'a [u8],
@@ -3412,32 +3396,42 @@ impl<'a> SvgNumberStream<'a> {
         self.text.get(start..self.pos).unwrap_or("")
     }
 
-    /// Parses `<number>[unit]` without requiring trailing whitespace or end-of-input,
-    /// matching `svgtypes::Stream::parse_length` (`v0.16.2`).
-    fn parse_length_slice(&mut self) -> Option<&'a str> {
+    /// Parses `<number>[unit]` matching `svgtypes::Stream::parse_length` (`v0.16.2`,
+    /// `src/length.rs:91-129`) byte-for-byte: leading XML spaces only, finite `f64`
+    /// number, and optional exact lowercase unit with no internal whitespace.
+    fn parse_length(&mut self) -> Option<(f64, SvgLengthUnit)> {
         self.skip_spaces();
-        let start = self.pos;
-        let _ = self.parse_number()?;
-        if !self.at_end() {
-            if self.starts_with(b"%") {
-                self.pos += 1;
-            } else if [
-                b"em" as &[u8],
-                b"ex",
-                b"px",
-                b"in",
-                b"cm",
-                b"mm",
-                b"pt",
-                b"pc",
-            ]
-            .iter()
-            .any(|u| self.starts_with(u))
-            {
-                self.pos += 2;
-            }
+        let n = self.parse_number()?;
+        if self.at_end() {
+            return Some((n, SvgLengthUnit::None));
         }
-        self.text.get(start..self.pos)
+        let unit = if self.starts_with(b"%") {
+            SvgLengthUnit::Percent
+        } else if self.starts_with(b"em") {
+            SvgLengthUnit::Em
+        } else if self.starts_with(b"ex") {
+            SvgLengthUnit::Ex
+        } else if self.starts_with(b"px") {
+            SvgLengthUnit::Px
+        } else if self.starts_with(b"in") {
+            SvgLengthUnit::In
+        } else if self.starts_with(b"cm") {
+            SvgLengthUnit::Cm
+        } else if self.starts_with(b"mm") {
+            SvgLengthUnit::Mm
+        } else if self.starts_with(b"pt") {
+            SvgLengthUnit::Pt
+        } else if self.starts_with(b"pc") {
+            SvgLengthUnit::Pc
+        } else {
+            SvgLengthUnit::None
+        };
+        match unit {
+            SvgLengthUnit::Percent => self.pos += 1,
+            SvgLengthUnit::None => {}
+            _ => self.pos += 2,
+        }
+        Some((n, unit))
     }
 
     fn parse_flag(&mut self) -> Option<bool> {
@@ -3457,6 +3451,15 @@ impl<'a> SvgNumberStream<'a> {
     }
 }
 
+/// Parses a complete SVG `<length>` string matching `svgtypes::Length::from_str`
+/// (`v0.16.2`, `src/length.rs:71-80`) byte-for-byte: leading XML spaces only,
+/// exact lowercase units, no internal space before unit, and `s.at_end()`.
+fn parse_svg_length_exact(raw: &str) -> Option<(f64, SvgLengthUnit)> {
+    let mut s = SvgNumberStream::new(raw);
+    let len = s.parse_length()?;
+    s.at_end().then_some(len)
+}
+
 /// Parses nested `<svg>`/`<symbol>` `viewBox` dimensions matching
 /// `svgtypes::ViewBox::from_str` (including sign-separated numbers and trailing text).
 fn parse_svg_viewbox_dims(raw: &str) -> Option<(f64, f64)> {
@@ -3471,11 +3474,11 @@ fn parse_svg_viewbox_dims(raw: &str) -> Option<(f64, f64)> {
     Some((w, h))
 }
 
-/// Computes `(cubics, eff_r)` upper bounds for one SVG `A`/`a` arc converted by
-/// `kurbo::Arc::from_svg_arc` + `to_cubic_beziers(0.1)`, capturing exact SVG
-/// F.6.6.2 anisotropic `rf.sqrt()` radius-ratio scaling, intermediate square
-/// overflow, and accumulated endpoint cancellation uncertainty `pos_err` from
-/// earlier arcs in `svgtypes::SimplifyingPathParser`.
+/// Computes `(cubics, eff_r, subnormal_sum_of_sq)` upper bounds for one SVG `A`/`a`
+/// arc converted by `kurbo::Arc::from_svg_arc` + `to_cubic_beziers(0.1)`, capturing
+/// exact SVG F.6.6.2 anisotropic `rf.sqrt()` radius-ratio scaling, intermediate square
+/// overflow, subnormal F.6.5.2 `sum_of_sq` precision loss, and accumulated endpoint
+/// cancellation uncertainty `pos_err` from earlier arcs in `svgtypes::SimplifyingPathParser`.
 #[allow(clippy::too_many_arguments)]
 fn estimate_single_svg_arc_cubics(
     from_x: f64,
@@ -3486,7 +3489,7 @@ fn estimate_single_svg_arc_cubics(
     ry: f64,
     x_rot_deg: f64,
     pos_err: f64,
-) -> (usize, f64) {
+) -> (usize, f64, bool) {
     const CAP: usize = MAX_SVG_EXPANDED_NODES + 1;
     if !from_x.is_finite()
         || !from_y.is_finite()
@@ -3498,29 +3501,29 @@ fn estimate_single_svg_arc_cubics(
         || !pos_err.is_finite()
         || pos_err < 0.0
     {
-        return (CAP, f64::INFINITY);
+        return (CAP, f64::INFINITY, false);
     }
     let arx = rx.abs();
     let ary = ry.abs();
     // Matches `kurbo::SvgArc::is_straight_line` (`<= 1e-5` emits a single `LineTo`).
     if arx <= 1e-5 || ary <= 1e-5 {
-        return (0, 0.0);
+        return (0, 0.0, false);
     }
 
     let xr = x_rot_deg.to_radians() % (2.0 * std::f64::consts::PI);
     if !xr.is_finite() {
-        return (CAP, f64::INFINITY);
+        return (CAP, f64::INFINITY, false);
     }
     let (sin_phi, cos_phi) = xr.sin_cos();
     let hd_x = (from_x - to_x) * 0.5;
     let hd_y = (from_y - to_y) * 0.5;
     if !hd_x.is_finite() || !hd_y.is_finite() {
-        return (CAP, f64::INFINITY);
+        return (CAP, f64::INFINITY, false);
     }
     let px = cos_phi * hd_x + sin_phi * hd_y;
     let py = -sin_phi * hd_x + cos_phi * hd_y;
     if !px.is_finite() || !py.is_finite() {
-        return (CAP, f64::INFINITY);
+        return (CAP, f64::INFINITY, false);
     }
 
     // Account for endpoint rounding and cancellation drift accumulated after
@@ -3536,7 +3539,7 @@ fn estimate_single_svg_arc_cubics(
     let px_hi = px.abs() + drift;
     let py_hi = py.abs() + drift;
     if !px_hi.is_finite() || !py_hi.is_finite() {
-        return (CAP, f64::INFINITY);
+        return (CAP, f64::INFINITY, false);
     }
 
     // Mirror `kurbo::Arc::from_svg_arc` F.6.6.2 directly (checking both direct squares
@@ -3544,14 +3547,22 @@ fn estimate_single_svg_arc_cubics(
     let rf_kurbo = (px_hi * px_hi) / (arx * arx) + (py_hi * py_hi) / (ary * ary);
     let scale_hypot = (px_hi / arx).hypot(py_hi / ary);
     if !rf_kurbo.is_finite() || !scale_hypot.is_finite() {
-        return (CAP, f64::INFINITY);
+        return (CAP, f64::INFINITY, false);
     }
     let scale = rf_kurbo.sqrt().max(scale_hypot).max(1.0);
-    let eff_r = (arx * scale).max(ary * scale);
+    let arx_eff = arx * scale;
+    let ary_eff = ary * scale;
+    let eff_r = arx_eff.max(ary_eff);
     if !eff_r.is_finite() {
-        return (CAP, f64::INFINITY);
+        return (CAP, f64::INFINITY, false);
     }
-    (estimate_arc_cubics(eff_r, 4), eff_r)
+    // In `kurbo::Arc::from_svg_arc` F.6.5.2, `sum_of_sq = (rx * py)^2 + (ry * px)^2`
+    // underflows into `f64` subnormal/zero range when `(rx * py).hypot(ry * px) < 1e-154`,
+    // losing center precision and shifting the emitted endpoint by up to `2 * eff_r`.
+    let sum_sq_norm = (arx_eff * py).hypot(ary_eff * px);
+    let subnormal_sum_of_sq = (from_x != to_x || from_y != to_y || pos_err > 0.0)
+        && (!sum_sq_norm.is_finite() || sum_sq_norm < 1e-150);
+    (estimate_arc_cubics(eff_r, 4), eff_r, subnormal_sum_of_sq)
 }
 
 /// Parses an SVG `d` path string matching `svgtypes::PathParser` and
@@ -3776,6 +3787,7 @@ fn analyze_svg_path(d: &str) -> (usize, usize) {
                     && ty.is_finite()
                     && rx.is_finite()
                     && ry.is_finite()
+                    && x_rot.is_finite()
                     && pos_err.is_finite()
                     && (rx.abs() <= 1e-5 || ry.abs() <= 1e-5)
                 {
@@ -3784,24 +3796,40 @@ fn analyze_svg_path(d: &str) -> (usize, usize) {
                         pos_err = 0.0;
                     }
                 } else {
-                    let (cubics, eff_r) = estimate_single_svg_arc_cubics(
+                    let (cubics, eff_r, subnormal_sum_of_sq) = estimate_single_svg_arc_cubics(
                         prev_x, prev_y, tx, ty, rx, ry, x_rot, pos_err,
                     );
                     arc_cubics = arc_cubics.saturating_add(cubics).min(CAP);
                     segments = segments.saturating_add(cubics.max(1)).min(CAP);
+                    let x_rot_rad = x_rot.to_radians();
+                    if !eff_r.is_finite() || !x_rot.is_finite() || !x_rot_rad.is_finite() {
+                        arc_cubics = CAP;
+                        segments = CAP;
+                        break;
+                    }
                     let coord_scale = prev_x
                         .abs()
                         .max(prev_y.abs())
                         .max(tx.abs())
                         .max(ty.abs())
                         .max(eff_r);
-                    let arc_err = coord_scale * (cubics as f64).max(1.0) * 1e-13;
-                    if !arc_err.is_finite() {
+                    // `kurbo::Arc::from_svg_arc` reduces `x_rotation % (2*PI)` when
+                    // computing `center` while `ArcAppendIter` rotates endpoints via
+                    // un-reduced `x_rotation.sin_cos()`, shifting endpoints by up to
+                    // `2 * eff_r` for huge `x_axis_rotation`.
+                    let rot_phase_err = (x_rot_rad.abs() * 1e-13).min(1.0);
+                    let rot_err = 2.0 * eff_r * rot_phase_err;
+                    let mut arc_err = (coord_scale * (cubics as f64).max(1.0) * 1e-13).max(rot_err);
+                    if subnormal_sum_of_sq {
+                        arc_err = arc_err.max(2.0 * eff_r);
+                    }
+                    let next_pos_err = pos_err + arc_err;
+                    if !arc_err.is_finite() || !next_pos_err.is_finite() {
                         arc_cubics = CAP;
                         segments = CAP;
                         break;
                     }
-                    pos_err = pos_err.max(arc_err);
+                    pos_err = next_pos_err;
                 }
                 prev_x = tx;
                 prev_y = ty;
@@ -3994,98 +4022,72 @@ enum SvgLen {
 }
 
 fn parse_view_box(raw: &str) -> Result<(f32, f32), SvgFallbackReason> {
-    let parts: Vec<&str> = raw
-        .split(|c: char| c.is_ascii_whitespace() || c == ',')
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.len() != 4 {
+    let mut s = SvgNumberStream::new(raw);
+    let (Some(min_x), Some(min_y), Some(w), Some(h)) = (
+        s.parse_list_number(),
+        s.parse_list_number(),
+        s.parse_list_number(),
+        s.parse_list_number(),
+    ) else {
         return Err(SvgFallbackReason::OversizedDimensions);
-    }
-    let min_x: f32 = parts[0]
-        .parse()
-        .map_err(|_| SvgFallbackReason::OversizedDimensions)?;
-    let min_y: f32 = parts[1]
-        .parse()
-        .map_err(|_| SvgFallbackReason::OversizedDimensions)?;
-    let w: f32 = parts[2]
-        .parse()
-        .map_err(|_| SvgFallbackReason::OversizedDimensions)?;
-    let h: f32 = parts[3]
-        .parse()
-        .map_err(|_| SvgFallbackReason::OversizedDimensions)?;
-    if !min_x.is_finite()
+    };
+    s.skip_spaces();
+    if !s.at_end()
+        || !min_x.is_finite()
         || !min_y.is_finite()
         || !w.is_finite()
         || !h.is_finite()
         || w <= 0.0
         || h <= 0.0
-        || w > MAX_SVG_DIMENSION
-        || h > MAX_SVG_DIMENSION
+        || w > f64::from(MAX_SVG_DIMENSION)
+        || h > f64::from(MAX_SVG_DIMENSION)
     {
         return Err(SvgFallbackReason::OversizedDimensions);
     }
-    Ok((w, h))
+    Ok((w as f32, h as f32))
 }
 
 fn parse_svg_length(raw: &str, root_font_size: f64) -> Result<SvgLen, SvgFallbackReason> {
-    let trimmed = trim_css_ascii(raw);
-    if let Some(pct) = trimmed.strip_suffix('%') {
-        let value: f32 = trim_css_ascii(pct)
-            .parse()
-            .map_err(|_| SvgFallbackReason::OversizedDimensions)?;
-        if !value.is_finite() || value <= 0.0 || value > 1_000.0 {
-            return Err(SvgFallbackReason::OversizedDimensions);
-        }
-        return Ok(SvgLen::Percent(value));
-    }
-
-    let (numeric, unit_suffix) = ["px", "pt", "pc", "cm", "mm", "in", "em", "rem", "ex", "ch"]
-        .iter()
-        .copied()
-        .find_map(|u| {
-            let split = trimmed.len().checked_sub(u.len())?;
-            if split == 0 {
-                return None;
-            }
-            let tail = trimmed.get(split..)?;
-            tail.eq_ignore_ascii_case(u)
-                .then_some((trimmed.get(..split)?, Some(u)))
-        })
-        .unwrap_or((trimmed, None));
-    let value: f64 = trim_css_ascii(numeric)
-        .parse()
-        .map_err(|_| SvgFallbackReason::OversizedDimensions)?;
-    if !value.is_finite() || value <= 0.0 || value > f64::from(MAX_SVG_DIMENSION) {
+    let Some((value, unit)) = parse_svg_length_exact(raw) else {
+        return Err(SvgFallbackReason::OversizedDimensions);
+    };
+    if !value.is_finite() || value <= 0.0 {
         return Err(SvgFallbackReason::OversizedDimensions);
     }
     let font_px = f64_max_fail_closed(root_font_size, 16.0);
-    let px_value = match unit_suffix {
-        Some(u) if u.eq_ignore_ascii_case("pt") => value * (96.0 / 72.0),
-        Some(u) if u.eq_ignore_ascii_case("pc") => value * 16.0,
-        Some(u) if u.eq_ignore_ascii_case("in") => value * 96.0,
-        Some(u) if u.eq_ignore_ascii_case("cm") => value * (96.0 / 2.54),
-        Some(u) if u.eq_ignore_ascii_case("mm") => value * (96.0 / 25.4),
-        Some(u)
-            if u.eq_ignore_ascii_case("em")
-                || u.eq_ignore_ascii_case("rem")
-                || u.eq_ignore_ascii_case("ch") =>
-        {
+    let px_value = match unit {
+        SvgLengthUnit::Percent => {
+            if value > 1_000.0 {
+                return Err(SvgFallbackReason::OversizedDimensions);
+            }
+            return Ok(SvgLen::Percent(value as f32));
+        }
+        SvgLengthUnit::Pt => value * (96.0 / 72.0),
+        SvgLengthUnit::Pc => value * 16.0,
+        SvgLengthUnit::In => value * 96.0,
+        SvgLengthUnit::Cm => value * (96.0 / 2.54),
+        SvgLengthUnit::Mm => value * (96.0 / 25.4),
+        SvgLengthUnit::Em => {
             if font_px.is_finite() {
                 value * font_px
             } else {
                 f64::INFINITY
             }
         }
-        Some(u) if u.eq_ignore_ascii_case("ex") => {
+        SvgLengthUnit::Ex => {
             if font_px.is_finite() {
                 value * (font_px * 0.5)
             } else {
                 f64::INFINITY
             }
         }
-        _ => value,
+        SvgLengthUnit::None | SvgLengthUnit::Px => value,
     };
-    if !px_value.is_finite() || px_value <= 0.0 || px_value > f64::from(MAX_SVG_DIMENSION) {
+    if value > f64::from(MAX_SVG_DIMENSION)
+        || !px_value.is_finite()
+        || px_value <= 0.0
+        || px_value > f64::from(MAX_SVG_DIMENSION)
+    {
         return Err(SvgFallbackReason::OversizedDimensions);
     }
     Ok(SvgLen::Absolute(px_value as f32))
@@ -4665,6 +4667,8 @@ fn parse_css_block_rules<'a>(
                     push_font_effect(FontCssEffect::Inherit);
                 } else if let Some(spec) = parse_font_size_spec(decl.value)? {
                     push_font_effect(spec.into_css_effect());
+                } else if !trim_css_ascii(decl.value).is_empty() {
+                    push_font_effect(FontCssEffect::Unrecognized);
                 }
             } else if decl.name.eq_ignore_ascii_case("font")
                 && let Some(spec) = extract_font_shorthand_size_spec(decl.value)?
@@ -7554,6 +7558,182 @@ mod tests {
         let benign = r##"<svg width="48" height="48" viewBox="0 0 48 48">
             <path d="M 10 24 A 14 14 0 0 1 24 10 A 14 14 0 0 1 38 24 A 14 14 0 0 1 24 38 A 14 14 0 0 1 10 24 Z" fill="#10b981"/>
             <path d="M 4 24 A 20 6 0 0 1 24 18 A 20 6 0 0 1 44 24" fill="none" stroke="#2563eb" stroke-width="2"/>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn monotonic_font_size_blocks_fake_reset_differentials() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        let build_chain = |head: &str, reset_open: &str| {
+            format!(
+                r#"<svg viewBox="0 0 20 20">{head}{}{}<circle r="1em"/>{}</svg>"#,
+                format!(r#"<g font-size="1000em">{reset_open}"#).repeat(12),
+                "",
+                "</g>".repeat(24),
+            )
+        };
+
+        let payloads = [
+            // 1. Unrecognized `<style>` `font-size` overwriting XML `font-size="1px"`.
+            build_chain(
+                r#"<style>.x { font-size: bogus; }</style>"#,
+                r#"<g class="x" font-size="1px">"#,
+            ),
+            // 2. `parse_font_size_spec` vs `svgtypes::Length::from_str` differentials.
+            build_chain("", r#"<g font-size="1PX">"#),
+            build_chain("", r#"<g font-size="1px ">"#),
+            build_chain("", r#"<g font-size="1 px">"#),
+            build_chain("", r#"<g font-size="0.001ch">"#),
+            build_chain("", r#"<g font-size="0.001rem">"#),
+            build_chain("", r#"<g font-size="1e-3 %">"#),
+            // 3. `extract_font_shorthand_size_spec` vs `svgtypes::FontShorthand::from_str` differentials.
+            build_chain("", r#"<g style="font: 1px">"#),
+            build_chain(r#"<style>.r { font: 1px; }</style>"#, r#"<g class="r">"#),
+            build_chain("", r#"<g style="font: .1px serif">"#),
+            build_chain("", r#"<g style="font: +1px serif">"#),
+            build_chain("", r#"<g style="font: 1px/1 serif">"#),
+        ];
+
+        for payload in payloads {
+            assert_eq!(
+                sanitize_svg_for_preview(&payload),
+                Err(SvgFallbackReason::UnsafeStructure),
+                "expected monotonic font-size rejection for: {payload}"
+            );
+            assert!(
+                matches!(
+                    rasterize_svg_preview(&payload, &renderer),
+                    SvgPreviewState::Failed(SvgFallbackReason::UnsafeStructure)
+                ),
+                "expected fallback on live rasterize for: {payload}"
+            );
+        }
+
+        // Legitimate nested decreasing `font-size` and valid `font` shorthands rasterize cleanly.
+        let benign = r##"<svg width="64" height="64" viewBox="0 0 64 64" font-size="16">
+            <g font-size="12">
+                <text x="4" y="20" style="font: bold 10px/1.2 sans-serif">OK</text>
+                <circle cx="32" cy="40" r="1em" fill="#3b82f6"/>
+            </g>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn exact_svg_length_blocks_rect_resolve_rx_ry_copy_before_clamp_differentials() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        let rect_differentials = [
+            // Invalid `rx` fails `svgtypes::Length::from_str` so `usvg` copies `ry = 1e28`
+            // into `rx` before clamping to `width / 2 = 5e27`.
+            r#"<svg viewBox="0 0 20 20"><rect width="1e28" height="2e10" rx="1e10PX" ry="1e28"/></svg>"#,
+            r#"<svg viewBox="0 0 20 20"><rect width="1e28" height="2e10" rx="1e10 " ry="1e28"/></svg>"#,
+            r#"<svg viewBox="0 0 20 20"><rect width="1e28" height="2e10" rx="1e10 px" ry="1e28"/></svg>"#,
+            r#"<svg viewBox="0 0 20 20"><rect width="1e28" height="2e10" rx="1e9ch" ry="1e28"/></svg>"#,
+            r#"<svg viewBox="0 0 20 20"><rect width="1e28" height="2e10" rx="1e9rem" ry="1e28"/></svg>"#,
+            // Symmetric `ry` differentials with swapped `width` and `height`.
+            r#"<svg viewBox="0 0 20 20"><rect width="2e10" height="1e28" rx="1e28" ry="1e10PX"/></svg>"#,
+            r#"<svg viewBox="0 0 20 20"><rect width="2e10" height="1e28" rx="1e28" ry="1e10 "/></svg>"#,
+            r#"<svg viewBox="0 0 20 20"><rect width="2e10" height="1e28" rx="1e28" ry="1e10 px"/></svg>"#,
+            r#"<svg viewBox="0 0 20 20"><rect width="2e10" height="1e28" rx="1e28" ry="1e9ch"/></svg>"#,
+            // 4-rect `marker-mid` amplification via `rx="1e10PX"`.
+            r##"<svg viewBox="0 0 20 20"><defs><marker id="m"><rect width="1" height="1"/><rect width="1" height="1"/><rect width="1" height="1"/><rect width="1" height="1"/></marker></defs><rect width="1e24" height="2e10" rx="1e10PX" ry="1e24" marker-mid="url(#m)"/></svg>"##,
+            // Monotonic viewport upper bound must not underestimate `f32_drift / min_r` for relative `ry`.
+            r#"<svg viewBox="0 0 10000 10000"><svg viewBox="0 0 1 1"><ellipse cx="1e18" rx="1e8" ry="1.5e-3%"/></svg></svg>"#,
+        ];
+
+        for payload in rect_differentials {
+            assert_eq!(
+                sanitize_svg_for_preview(payload),
+                Err(SvgFallbackReason::UnsafeStructure),
+                "expected exact length parser rejection for: {payload}"
+            );
+            assert!(
+                matches!(
+                    rasterize_svg_preview(payload, &renderer),
+                    SvgPreviewState::Failed(SvgFallbackReason::UnsafeStructure)
+                ),
+                "expected fallback on live rasterize for: {payload}"
+            );
+        }
+
+        // Root `<svg>` dimensions also enforce exact `svgtypes::Length`/`ViewBox` syntax.
+        let root_invalid_dims = [
+            r#"<svg width="100PX" height="100" viewBox="0 0 100 100"><rect width="10" height="10"/></svg>"#,
+            r#"<svg width="100px " height="100" viewBox="0 0 100 100"><rect width="10" height="10"/></svg>"#,
+            r#"<svg width="100 px" height="100" viewBox="0 0 100 100"><rect width="10" height="10"/></svg>"#,
+            r#"<svg width="100ch" height="100" viewBox="0 0 100 100"><rect width="10" height="10"/></svg>"#,
+            r#"<svg viewBox="0,,0,100,100"><rect width="10" height="10"/></svg>"#,
+        ];
+        for payload in root_invalid_dims {
+            assert_eq!(
+                sanitize_svg_for_preview(payload),
+                Err(SvgFallbackReason::OversizedDimensions),
+                "expected root dimension syntax rejection for: {payload}"
+            );
+        }
+
+        // Benign rounded `<rect>` with valid lowercase units and leading XML space rasterizes cleanly.
+        let benign = r##"<svg width=" 48px" height="48px" viewBox="0 0 48 48">
+            <rect x="4" y="4" width="40" height="40" rx=" 6px" ry="10%" fill="#0ea5e9"/>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn bounds_kurbo_x_axis_rotation_range_reduction_and_subnormal_arc_drift() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        let payloads = [
+            // Exact 2-arc `x_axis_rotation` range-reduction mismatch reproducer (212k+ verbs in kurbo).
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 A 2e6 2e6 1e20 0 1 1 0 A 1e22 1.01e-5 0 1 1 1 0"/></svg>"#,
+            // Negative huge `x_axis_rotation` variant.
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 A 2e6 2e6 -1e20 0 1 1 0 A 1e22 1.01e-5 0 1 1 1 0"/></svg>"#,
+            // Exact 2-level `<marker>` 347-byte reproducer (109k+ nodes / OOM in usvg).
+            r##"<svg viewBox="0 0 20 20">
+              <defs>
+                <marker id="m2"><rect width="1" height="1"/></marker>
+                <marker id="m1"><path d="M 0 0 A 1e5 1e5 1e20 0 1 1 0 A 1e5 1.01e-5 0 1 1 1 0" marker-mid="url(#m2)"/></marker>
+              </defs>
+              <path d="M 0 0 A 1e5 1e5 1e20 0 1 1 0 A 1e5 1.01e-5 0 1 1 1 0" marker-mid="url(#m1)"/>
+            </svg>"##,
+            // Subnormal `sum_of_sq` precision loss in `kurbo::Arc::from_svg_arc` F.6.5.2.
+            r#"<svg viewBox="0 0 20 20"><path d="M 0 0 A 1e6 1e6 0 0 1 1e-160 0 A 1e22 1.01e-5 0 1 1 1e-160 0"/></svg>"#,
+        ];
+
+        for payload in payloads {
+            assert_eq!(
+                sanitize_svg_for_preview(payload),
+                Err(SvgFallbackReason::UnsafeStructure),
+                "expected kurbo x_axis_rotation/subnormal arc rejection for: {payload}"
+            );
+            assert!(
+                matches!(
+                    rasterize_svg_preview(payload, &renderer),
+                    SvgPreviewState::Failed(SvgFallbackReason::UnsafeStructure)
+                ),
+                "expected fallback on live rasterize for: {payload}"
+            );
+        }
+
+        // Normal rotated arcs rasterize cleanly with zero false positives.
+        let benign = r##"<svg width="48" height="48" viewBox="0 0 48 48">
+            <path d="M 8 24 A 16 8 30 0 1 40 24 A 16 8 -45 0 1 8 24 Z" fill="none" stroke="#16a34a" stroke-width="2"/>
+            <path d="M 10 10 A 12 6 360 1 0 38 38" fill="none" stroke="#7c3aed" stroke-width="2"/>
         </svg>"##;
         assert!(sanitize_svg_for_preview(benign).is_ok());
         assert!(matches!(
