@@ -284,3 +284,15 @@ err-action-retry = Retry
 err-action-compact-branch = Compact branch
 err-action-switch-model = Switch model
 err-action-rescan-local = Rescan local servers
+
+## Global search
+
+search-archived-exclude = Archived
+search-archived-include = + Archived
+search-archived-only = Archived only
+search-archived-exclude-aria = Archived chats hidden; activate to include archived chats
+search-archived-include-aria = Archived chats included; activate to show archived chats only
+search-archived-only-aria = Archived chats only; activate to hide archived chats
+search-badge-archived = Archived
+search-filter-tag-aria = Filter tag { $tag }
+search-filter-folder-aria = Filter folder { $folder }

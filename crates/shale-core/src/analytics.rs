@@ -3,7 +3,7 @@
 use chrono::{DateTime, Datelike, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ConversationId, MessageId};
+use crate::ids::{ConversationId, FolderId, MessageId};
 use crate::provider::{ProviderKind, TokenUsage};
 use crate::reply_pricing::ReplyPricing;
 use crate::tree::Role;
@@ -49,6 +49,31 @@ impl SearchHitSource {
     }
 }
 
+/// How archived conversations are handled during full-text search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchArchivedScope {
+    /// Hide archived conversations (default).
+    #[default]
+    Exclude,
+    /// Search both active and archived conversations.
+    Include,
+    /// Restrict results to archived conversations only.
+    Only,
+}
+
+impl SearchArchivedScope {
+    /// Cycles to the next scope in Global Search (`Exclude -> Include -> Only -> Exclude`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Exclude => Self::Include,
+            Self::Include => Self::Only,
+            Self::Only => Self::Exclude,
+        }
+    }
+}
+
 /// Single full-text search result matching a message or conversation title in SQLite FTS5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -70,6 +95,15 @@ pub struct SearchHit {
     /// Additional matching messages in the same conversation when grouped by chat.
     #[serde(default)]
     pub more_in_conversation: usize,
+    /// Whether the hit's conversation is archived.
+    #[serde(default)]
+    pub archived: bool,
+    /// Folder containing the hit's conversation, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<FolderId>,
+    /// Normalized lowercase tags associated with the hit's conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// Sort order for full-text conversation search results.
@@ -84,7 +118,7 @@ pub enum SearchSort {
 }
 
 /// Filter, sort, grouping, and paging options for full-text conversation search.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchOptions {
     /// Optional author role constraint applied before paging.
     #[serde(default)]
@@ -105,6 +139,15 @@ pub struct SearchOptions {
     /// Optional conversation scope used when expanding a grouped chat's hits.
     #[serde(default)]
     pub conversation_id: Option<ConversationId>,
+    /// How archived conversations are handled (`Exclude` by default).
+    #[serde(default)]
+    pub archived: SearchArchivedScope,
+    /// Optional tag filter applied before paging (normalized against `conversation_tags`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Optional folder filter applied recursively over nested `folders.parent_id` subtrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<FolderId>,
 }
 
 /// One page of full-text search results plus paging and truncation metadata.

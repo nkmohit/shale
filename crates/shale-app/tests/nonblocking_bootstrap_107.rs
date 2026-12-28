@@ -193,6 +193,9 @@ async fn commands_process_immediately_while_bootstrap_keychain_probe_blocks() {
             sort: shale_core::SearchSort::Relevance,
             group_by_conversation: false,
             offset: 0,
+            archived: shale_core::SearchArchivedScope::Exclude,
+            tag: None,
+            folder_id: None,
         })
         .expect("send SearchConversations");
 

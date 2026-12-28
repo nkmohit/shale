@@ -109,6 +109,9 @@ async fn background_panic_is_reported_without_its_message_and_engine_survives() 
             sort: shale_core::SearchSort::Relevance,
             group_by_conversation: false,
             offset: 0,
+            archived: shale_core::SearchArchivedScope::Exclude,
+            tag: None,
+            folder_id: None,
         })
         .expect("engine accepts commands");
     wait_for(&mut events, |event| {

@@ -195,6 +195,12 @@ impl ShaleUiState {
                 if self.selected_conversation_ids.is_empty() {
                     self.bulk_move_picker_open = false;
                 }
+                if self
+                    .global_search_folder_filter
+                    .is_some_and(|fid| !self.folders.iter().any(|f| f.id == fid))
+                {
+                    self.global_search_folder_filter = None;
+                }
                 self.bump_sidebar_generation();
             }
             CoreEvent::ConversationLoaded { mut tree } => {

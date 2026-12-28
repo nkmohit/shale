@@ -1406,6 +1406,9 @@ fn zoom_keeps_every_overlay_control_in_view(cx: &mut TestAppContext) {
                 has_code: false,
                 source: shale_core::SearchHitSource::Content,
                 more_in_conversation: 0,
+                archived: false,
+                folder_id: None,
+                tags: Vec::new(),
             })
             .collect();
         let (handle, view, _captured) =

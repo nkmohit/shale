@@ -696,6 +696,9 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             has_code: true,
             source: shale_core::SearchHitSource::Content,
             more_in_conversation: 0,
+            archived: false,
+            folder_id: None,
+            tags: Vec::new(),
         },
         SearchHit {
             conversation_id: active_conv_id,
@@ -707,6 +710,9 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             has_code: false,
             source: shale_core::SearchHitSource::Content,
             more_in_conversation: 0,
+            archived: false,
+            folder_id: None,
+            tags: Vec::new(),
         },
         SearchHit {
             conversation_id: conversations[1].id,
@@ -718,6 +724,9 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             has_code: true,
             source: shale_core::SearchHitSource::Content,
             more_in_conversation: 0,
+            archived: false,
+            folder_id: None,
+            tags: Vec::new(),
         },
         SearchHit {
             conversation_id: conversations[2].id,
@@ -729,6 +738,9 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             has_code: false,
             source: shale_core::SearchHitSource::Content,
             more_in_conversation: 0,
+            archived: false,
+            folder_id: None,
+            tags: Vec::new(),
         },
     ];
 

@@ -1,11 +1,12 @@
 //! The inspector with its branch map, the global search and the empty state.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use shale_core::late_keychain_note;
 use shale_core::{
-    AppCommand, BranchMapRow, ConversationId, ConversationTree, Message, MessageId, Role,
-    SearchHit, SearchHitSource, SearchIndexStatus,
+    AppCommand, BranchMapRow, ConversationId, ConversationTree, FolderId, Message, MessageId, Role,
+    SearchArchivedScope, SearchHit, SearchHitSource, SearchIndexStatus, normalize_tag,
 };
 
 use super::ShaleUiState;
@@ -256,6 +257,9 @@ impl ShaleUiState {
             sort: self.global_search_sort,
             group_by_conversation: self.global_search_group_by_conversation,
             offset: 0,
+            archived: self.global_search_archived,
+            tag: self.global_search_tag_filter.clone(),
+            folder_id: self.global_search_folder_filter,
         }
     }
 
@@ -288,6 +292,9 @@ impl ShaleUiState {
             sort: self.global_search_sort,
             group_by_conversation: self.global_search_group_by_conversation,
             offset: self.search_next_offset,
+            archived: self.global_search_archived,
+            tag: self.global_search_tag_filter.clone(),
+            folder_id: self.global_search_folder_filter,
         })
     }
 
@@ -332,6 +339,9 @@ impl ShaleUiState {
             role: self.global_search_role_filter,
             has_code: self.global_search_has_code_only,
             sort: self.global_search_sort,
+            archived: self.global_search_archived,
+            tag: self.global_search_tag_filter.clone(),
+            folder_id: self.global_search_folder_filter,
         })
     }
 
@@ -362,6 +372,9 @@ impl ShaleUiState {
             role: self.global_search_role_filter,
             has_code: self.global_search_has_code_only,
             sort: self.global_search_sort,
+            archived: self.global_search_archived,
+            tag: self.global_search_tag_filter.clone(),
+            folder_id: self.global_search_folder_filter,
         })
     }
 
@@ -427,7 +440,175 @@ impl ShaleUiState {
         })
     }
 
-    /// Returns primary global search hits filtered by active role and `Has Code` chips.
+    /// Returns `true` when any Global Search filter chip is narrower than or differs from default.
+    #[must_use]
+    pub fn has_active_global_search_filters(&self) -> bool {
+        self.global_search_role_filter.is_some()
+            || self.global_search_has_code_only
+            || self.global_search_archived != SearchArchivedScope::Exclude
+            || self.global_search_tag_filter.is_some()
+            || self.global_search_folder_filter.is_some()
+    }
+
+    /// Resets all Global Search filters back to their defaults; returns `true` if anything changed.
+    pub fn clear_global_search_filters(&mut self) -> bool {
+        let changed = self.has_active_global_search_filters();
+        self.global_search_role_filter = None;
+        self.global_search_has_code_only = false;
+        self.global_search_archived = SearchArchivedScope::Exclude;
+        self.global_search_tag_filter = None;
+        self.global_search_folder_filter = None;
+        self.global_search_selected = 0;
+        changed
+    }
+
+    /// Returns `true` when `candidate` equals `root` or descends from `root` in [`Self::folders`].
+    #[must_use]
+    pub fn folder_is_in_subtree(&self, candidate: FolderId, root: FolderId) -> bool {
+        if candidate == root {
+            return true;
+        }
+        let mut current = candidate;
+        for _ in 0..self.folders.len() {
+            let Some(parent) = self
+                .folders
+                .iter()
+                .find(|f| f.id == current)
+                .and_then(|f| f.parent_id)
+            else {
+                return false;
+            };
+            if parent == root {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    /// Formats a folder's nested breadcrumb path (for example `"Work / Backend"`).
+    #[must_use]
+    pub fn folder_display_path(&self, folder_id: FolderId) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        let mut visited: HashSet<FolderId> = HashSet::new();
+        let mut current = Some(folder_id);
+        while let Some(id) = current {
+            if !visited.insert(id) {
+                break;
+            }
+            let folder = self.folders.iter().find(|f| f.id == id)?;
+            parts.push(folder.name.as_str());
+            current = folder.parent_id;
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.reverse();
+        Some(parts.join(" / "))
+    }
+
+    /// Lists folders in hierarchical tree order as `(folder_id, display_path)` for Global Search.
+    #[must_use]
+    pub fn global_search_folder_options(&self) -> Vec<(FolderId, String)> {
+        if self.folders.is_empty() {
+            return Vec::new();
+        }
+        let folder_exists: HashSet<FolderId> = self.folders.iter().map(|f| f.id).collect();
+        let mut children_by_parent: HashMap<Option<FolderId>, Vec<usize>> = HashMap::new();
+        for (idx, folder) in self.folders.iter().enumerate() {
+            let parent = folder
+                .parent_id
+                .filter(|pid| *pid != folder.id && folder_exists.contains(pid));
+            children_by_parent.entry(parent).or_default().push(idx);
+        }
+
+        let mut out = Vec::with_capacity(self.folders.len());
+        let mut visited = HashSet::with_capacity(self.folders.len());
+
+        fn walk(
+            idx: usize,
+            prefix: &str,
+            folders: &[shale_core::Folder],
+            children_by_parent: &HashMap<Option<FolderId>, Vec<usize>>,
+            visited: &mut HashSet<FolderId>,
+            out: &mut Vec<(FolderId, String)>,
+        ) {
+            let folder = &folders[idx];
+            if !visited.insert(folder.id) {
+                return;
+            }
+            let path = if prefix.is_empty() {
+                folder.name.clone()
+            } else {
+                format!("{prefix} / {}", folder.name)
+            };
+            out.push((folder.id, path.clone()));
+            if let Some(children) = children_by_parent.get(&Some(folder.id)) {
+                for &child_idx in children {
+                    walk(child_idx, &path, folders, children_by_parent, visited, out);
+                }
+            }
+        }
+
+        if let Some(roots) = children_by_parent.get(&None) {
+            for &root_idx in roots {
+                walk(
+                    root_idx,
+                    "",
+                    &self.folders,
+                    &children_by_parent,
+                    &mut visited,
+                    &mut out,
+                );
+            }
+        }
+        for idx in 0..self.folders.len() {
+            if !visited.contains(&self.folders[idx].id) {
+                walk(
+                    idx,
+                    "",
+                    &self.folders,
+                    &children_by_parent,
+                    &mut visited,
+                    &mut out,
+                );
+            }
+        }
+        out
+    }
+
+    /// Returns sorted distinct tags available for Global Search filtering in the current archive scope.
+    #[must_use]
+    pub fn available_global_search_tags(&self) -> Vec<String> {
+        let mut tags = BTreeSet::new();
+        let archived_matches = |archived: bool| match self.global_search_archived {
+            SearchArchivedScope::Exclude => !archived,
+            SearchArchivedScope::Include => true,
+            SearchArchivedScope::Only => archived,
+        };
+        for conv in &self.conversations {
+            if archived_matches(conv.archived) {
+                for tag in &conv.tags {
+                    tags.insert(tag.clone());
+                }
+            }
+        }
+        for hit in &self.search_hits {
+            if archived_matches(hit.archived) {
+                for tag in &hit.tags {
+                    tags.insert(tag.clone());
+                }
+            }
+        }
+        if let Some(active) = self.global_search_tag_filter.as_deref()
+            && let Some(norm) = normalize_tag(active)
+        {
+            tags.insert(norm);
+        }
+        tags.into_iter().collect()
+    }
+
+    /// Returns primary global search hits filtered by active role, `Has Code`, archived, tag, and folder chips.
     #[must_use]
     pub fn filtered_search_hits(&self) -> Vec<SearchHit> {
         self.search_hits
@@ -468,7 +649,22 @@ impl ShaleUiState {
             .is_none_or(|r| !is_title && hit.role == r);
         let code_ok = !self.global_search_has_code_only
             || (!is_title && search_hit_has_code(hit, self.active_tree.as_ref()));
-        role_ok && code_ok
+        let archived_ok = match self.global_search_archived {
+            SearchArchivedScope::Exclude => !hit.archived,
+            SearchArchivedScope::Include => true,
+            SearchArchivedScope::Only => hit.archived,
+        };
+        let tag_ok = self
+            .global_search_tag_filter
+            .as_deref()
+            .is_none_or(|filter| {
+                normalize_tag(filter).is_some_and(|norm| hit.tags.iter().any(|t| t == &norm))
+            });
+        let folder_ok = self.global_search_folder_filter.is_none_or(|root_folder| {
+            hit.folder_id
+                .is_some_and(|hit_folder| self.folder_is_in_subtree(hit_folder, root_folder))
+        });
+        role_ok && code_ok && archived_ok && tag_ok && folder_ok
     }
 
     /// Subtitle displayed under the empty chat welcome hero.

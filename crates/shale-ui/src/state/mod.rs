@@ -54,9 +54,10 @@ use shale_core::{
     IndexedFileEntry, KnowledgePreviewHit, McpCatalog, McpServerAuth, McpServerConfig,
     McpServerStatus, McpToolSpec, MentionTrigger, MessageId, ModelInfo, ModelParams, ModelRatings,
     NotificationDuration, PresetId, PresetInstance, PromptLibrary, ProviderConfig, ProviderId,
-    ProviderKind, ProviderPrice, Role, SearchHit, SearchIndexStatus, SearchSort, ShaleThemeTokens,
-    StoredData, SyncStatus, ToolCallId, ToolRefusal, UiLocale, UpdateCheckStatus,
-    UpdateDownloadStatus, VoiceConfig, WindowId, builtin_model_catalog, builtin_presets,
+    ProviderKind, ProviderPrice, Role, SearchArchivedScope, SearchHit, SearchIndexStatus,
+    SearchSort, ShaleThemeTokens, StoredData, SyncStatus, ToolCallId, ToolRefusal, UiLocale,
+    UpdateCheckStatus, UpdateDownloadStatus, VoiceConfig, WindowId, builtin_model_catalog,
+    builtin_presets,
 };
 
 use crate::context_gauge::ContextGauge;
@@ -177,6 +178,9 @@ pub struct ShaleUiState {
     pub global_search_has_code_only: bool,
     pub global_search_sort: SearchSort,
     pub global_search_group_by_conversation: bool,
+    pub global_search_archived: SearchArchivedScope,
+    pub global_search_tag_filter: Option<String>,
+    pub global_search_folder_filter: Option<FolderId>,
     pub global_search_selected: usize,
     pub keyboard_cheatsheet_open: bool,
     pub notification_history_open: bool,
@@ -695,6 +699,9 @@ impl Default for ShaleUiState {
             global_search_has_code_only: false,
             global_search_sort: SearchSort::Relevance,
             global_search_group_by_conversation: false,
+            global_search_archived: SearchArchivedScope::Exclude,
+            global_search_tag_filter: None,
+            global_search_folder_filter: None,
             global_search_selected: 0,
             keyboard_cheatsheet_open: false,
             notification_history_open: false,

@@ -279,3 +279,15 @@ err-action-retry = 再試行
 err-action-compact-branch = ブランチを圧縮
 err-action-switch-model = モデルを切り替え
 err-action-rescan-local = ローカルサーバーを再スキャン
+
+## Global search
+
+search-archived-exclude = アーカイブ
+search-archived-include = + アーカイブ
+search-archived-only = アーカイブのみ
+search-archived-exclude-aria = アーカイブ済みチャットを非表示中。アーカイブ済みチャットを含めるには有効化
+search-archived-include-aria = アーカイブ済みチャットを表示中。アーカイブ済みチャットのみにするには有効化
+search-archived-only-aria = アーカイブ済みチャットのみ表示中。アーカイブ済みチャットを隠すには有効化
+search-badge-archived = アーカイブ
+search-filter-tag-aria = タグ { $tag } で絞り込む
+search-filter-folder-aria = フォルダ { $folder } で絞り込む

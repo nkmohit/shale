@@ -510,7 +510,7 @@ pub(super) async fn run_search_worker(state: Arc<EngineState>) {
                     let store = Arc::clone(&state.store);
                     let q = req.query.clone();
                     let limit = req.limit;
-                    let options = req.options;
+                    let options = req.options.clone();
                     let res = tokio::task::spawn_blocking(move || {
                         let reindex_progress = store.search_reindex_progress()?;
                         let page = store.search_messages_page(&q, limit, options)?;
@@ -567,7 +567,7 @@ pub(super) async fn run_search_worker(state: Arc<EngineState>) {
                     let store = Arc::clone(&state.store);
                     let q = req.query.clone();
                     let limit = req.limit;
-                    let options = req.options;
+                    let options = req.options.clone();
                     let res = tokio::task::spawn_blocking(move || {
                         let page = store.search_messages_page(&q, limit, options)?;
                         Ok::<_, shale_store::StoreError>(page)

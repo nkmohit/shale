@@ -70,9 +70,16 @@ fn plans_of(store: &Store, action: impl FnOnce(&Store)) -> Vec<String> {
 }
 
 /// Tables that a query may read as a whole: `arena_sessions` and `usage_ledger` where the
-/// query adds up all of it, and `t`/`ranked`/`matched` (plus SQLite window-function coroutines
-/// `(subquery-N)`), the hits that a search has found and bounded itself.
-const MAY_BE_READ_WHOLE: [&str; 5] = ["t", "ranked", "matched", "arena_sessions", "usage_ledger"];
+/// query adds up all of it, and `t`/`ranked`/`matched`/`folder_subtree` (plus SQLite
+/// window-function coroutines `(subquery-N)`), the bounded CTEs that search builds itself.
+const MAY_BE_READ_WHOLE: [&str; 6] = [
+    "t",
+    "ranked",
+    "matched",
+    "folder_subtree",
+    "arena_sessions",
+    "usage_ledger",
+];
 
 /// Checks that `action` reads no other table as a whole, and that each of `expected` is part
 /// of its plan.
@@ -330,6 +337,90 @@ fn reads_use_their_indexes() {
             );
         },
     );
+    let mut child_folder = Folder::new("Sub", 0);
+    child_folder.parent_id = Some(folder.id);
+    store.create_folder(&child_folder).unwrap();
+    let mut archived_conv = Conversation::new("Archived index");
+    archived_conv.folder_id = Some(child_folder.id);
+    archived_conv.archived = true;
+    store.create_conversation(&archived_conv).unwrap();
+    store
+        .add_conversation_tag(archived_conv.id, "rust")
+        .unwrap();
+    store
+        .insert_message(&Message::user(archived_conv.id, None, "Which index?"))
+        .unwrap();
+    store
+        .move_conversation_to_folder(conversation.id, Some(child_folder.id))
+        .unwrap();
+
+    for (label, options, expected_steps, expected_len) in [
+        (
+            "search_messages_page(archived=Exclude with archived rows)",
+            shale_core::SearchOptions {
+                archived: shale_core::SearchArchivedScope::Exclude,
+                ..shale_core::SearchOptions::default()
+            },
+            &[
+                "idx_conversations_archived",
+                "VIRTUAL TABLE INDEX",
+                CONVERSATION_BY_ID,
+            ][..],
+            1,
+        ),
+        (
+            "search_messages_page(archived=Only)",
+            shale_core::SearchOptions {
+                archived: shale_core::SearchArchivedScope::Only,
+                ..shale_core::SearchOptions::default()
+            },
+            &[
+                "VIRTUAL TABLE INDEX",
+                "SEARCH m USING INTEGER PRIMARY KEY (rowid=?)",
+                CONVERSATION_BY_ID,
+            ][..],
+            2, // title + message
+        ),
+        (
+            "search_messages_page(tag)",
+            shale_core::SearchOptions {
+                archived: shale_core::SearchArchivedScope::Include,
+                tag: Some("rust".to_owned()),
+                ..shale_core::SearchOptions::default()
+            },
+            &[
+                "VIRTUAL TABLE INDEX",
+                "SEARCH ct USING ",
+                CONVERSATION_BY_ID,
+            ][..],
+            3, // 1 archived title + 2 messages
+        ),
+        (
+            "search_messages_page(folder_subtree)",
+            shale_core::SearchOptions {
+                archived: shale_core::SearchArchivedScope::Include,
+                folder_id: Some(folder.id),
+                ..shale_core::SearchOptions::default()
+            },
+            &[
+                "VIRTUAL TABLE INDEX",
+                "idx_folders_parent",
+                CONVERSATION_BY_ID,
+            ][..],
+            3, // 1 archived title + 2 messages in child_folder under folder
+        ),
+    ] {
+        check(&store, label, expected_steps, |s| {
+            assert_eq!(
+                s.search_messages_page("index", 10, options)
+                    .unwrap()
+                    .hits
+                    .len(),
+                expected_len
+            );
+        });
+    }
+
     let plan = check(
         &store,
         "list_prompt_templates",

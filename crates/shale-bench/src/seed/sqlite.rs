@@ -224,6 +224,9 @@ pub fn execute_fts5_search(
             has_code: content.contains('`'),
             source: shale_core::SearchHitSource::Content,
             more_in_conversation: 0,
+            archived: false,
+            folder_id: None,
+            tags: Vec::new(),
         });
     }
 

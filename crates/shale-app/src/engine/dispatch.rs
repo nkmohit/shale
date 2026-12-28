@@ -484,6 +484,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             sort,
             group_by_conversation,
             offset,
+            archived,
+            tag,
+            folder_id,
         } => {
             state.enqueue_search(
                 window_id,
@@ -497,6 +500,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                     group_by_conversation,
                     offset,
                     conversation_id: None,
+                    archived,
+                    tag,
+                    folder_id,
                 },
             );
         }
@@ -511,6 +517,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             role,
             has_code,
             sort,
+            archived,
+            tag,
+            folder_id,
         } => {
             state.enqueue_search_group(
                 window_id,
@@ -525,6 +534,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                     group_by_conversation: false,
                     offset,
                     conversation_id: Some(conversation_id),
+                    archived,
+                    tag,
+                    folder_id,
                 },
             );
         }

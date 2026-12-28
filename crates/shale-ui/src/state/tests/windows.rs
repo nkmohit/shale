@@ -468,6 +468,9 @@ fn global_search_interleaved_windows_and_out_of_order_delivery() {
         has_code: false,
         source: shale_core::SearchHitSource::Content,
         more_in_conversation: 0,
+        archived: false,
+        folder_id: None,
+        tags: Vec::new(),
     };
 
     let hit_a1 = make_hit("Alpha Thread 1", "alpha first");
@@ -659,6 +662,9 @@ fn deleted_text_leaves_global_search_in_every_window() {
         has_code: false,
         source: shale_core::SearchHitSource::Content,
         more_in_conversation: 0,
+        archived: false,
+        folder_id: None,
+        tags: Vec::new(),
     };
     let other = hit(ConversationId::new(), "another key");
     let answer = |state: &ShaleUiState, hits: Vec<SearchHit>| CoreEvent::SearchResults {
@@ -773,6 +779,9 @@ fn global_search_forwards_filters_and_honors_hit_has_code() {
         has_code: true,
         source: shale_core::SearchHitSource::Content,
         more_in_conversation: 0,
+        archived: false,
+        folder_id: None,
+        tags: Vec::new(),
     };
     let plain_hit = SearchHit {
         has_code: false,
@@ -798,6 +807,9 @@ fn title_hits_are_excluded_by_role_and_code_filters_and_deleted_cleanly() {
         has_code: false,
         source: shale_core::SearchHitSource::Title,
         more_in_conversation: 0,
+        archived: false,
+        folder_id: None,
+        tags: Vec::new(),
     };
     let mut state = ShaleUiState {
         search_query: "tokio".into(),
@@ -844,6 +856,9 @@ fn global_search_paging_appends_dedups_and_guards_stale_pages_and_groups() {
         has_code: false,
         source: shale_core::SearchHitSource::Content,
         more_in_conversation: 2,
+        archived: false,
+        folder_id: None,
+        tags: Vec::new(),
     };
     let first = hit(conv_a, "lead");
     let second = hit(ConversationId::new(), "page-two");
@@ -971,4 +986,92 @@ fn global_search_paging_appends_dedups_and_guards_stale_pages_and_groups() {
         has_more: false,
     });
     assert!(state.expanded_search_groups.is_empty());
+}
+
+#[test]
+fn global_search_forwards_archived_tag_folder_and_filters_hits_recursively() {
+    use shale_core::{Folder, SearchArchivedScope};
+
+    let f0 = Folder::new("Work", 0);
+    let f0_id = f0.id;
+    let mut f1 = Folder::new("Backend", 0);
+    f1.parent_id = Some(f0_id);
+    let mut f2 = Folder::new("SQLite", 0);
+    f2.parent_id = Some(f1.id);
+    let mut f3 = Folder::new("FTS5", 0);
+    f3.parent_id = Some(f2.id);
+    let f3_id = f3.id;
+    let other = Folder::new("Personal", 1);
+    let other_id = other.id;
+
+    let make_hit = |title: &str, archived: bool, folder_id, tags: &[&str]| SearchHit {
+        conversation_id: ConversationId::new(),
+        conversation_title: title.to_owned(),
+        message_id: Some(MessageId::new()),
+        snippet: format!("{title} snippet"),
+        role: Role::Assistant,
+        created_at: Utc::now(),
+        has_code: false,
+        source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 0,
+        archived,
+        folder_id,
+        tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+    };
+
+    let deep_active = make_hit("Deep Active", false, Some(f3_id), &["rust", "perf"]);
+    let deep_archived = make_hit("Deep Archived", true, Some(f3_id), &["rust", "legacy"]);
+    let sibling_hit = make_hit("Sibling", false, Some(other_id), &["rust"]);
+
+    let mut state = ShaleUiState {
+        folders: vec![f0, f1, f2, f3, other.clone()],
+        search_hits: vec![deep_active.clone(), deep_archived.clone(), sibling_hit],
+        global_search_archived: SearchArchivedScope::Include,
+        global_search_tag_filter: Some("rust".into()),
+        global_search_folder_filter: Some(f0_id),
+        ..ShaleUiState::default()
+    };
+
+    // Command builders forward archived, tag, and folder_id.
+    match state.begin_global_search("fts".into(), 50) {
+        AppCommand::SearchConversations {
+            archived,
+            tag,
+            folder_id,
+            ..
+        } => {
+            assert_eq!(archived, SearchArchivedScope::Include);
+            assert_eq!(tag.as_deref(), Some("rust"));
+            assert_eq!(folder_id, Some(f0_id));
+        }
+        other => panic!("expected SearchConversations, got {other:?}"),
+    }
+
+    // Folder subtree + Include + tag matches both active and archived hits at depth 4, excluding sibling.
+    assert_eq!(
+        state.filtered_search_hits(),
+        vec![deep_active.clone(), deep_archived.clone()]
+    );
+
+    // Default Exclude hides archived hit; Only shows archived hit exclusively.
+    state.global_search_archived = SearchArchivedScope::Exclude;
+    assert_eq!(state.filtered_search_hits(), vec![deep_active]);
+    assert_eq!(state.available_global_search_tags(), vec!["perf", "rust"]);
+
+    state.global_search_archived = SearchArchivedScope::Only;
+    assert_eq!(state.filtered_search_hits(), vec![deep_archived]);
+    assert_eq!(state.available_global_search_tags(), vec!["legacy", "rust"]);
+
+    // Folder display path formats the full depth-4 breadcrumb.
+    assert_eq!(
+        state.folder_display_path(f3_id).as_deref(),
+        Some("Work / Backend / SQLite / FTS5")
+    );
+
+    // Deleting the selected folder via ConversationsLoaded clears global_search_folder_filter.
+    state.apply_core_event(CoreEvent::ConversationsLoaded {
+        conversations: Vec::new(),
+        folders: vec![other],
+    });
+    assert_eq!(state.global_search_folder_filter, None);
 }
