@@ -75,6 +75,7 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+        let mut added = false;
         if let Some(conv) = self
             .state
             .conversations
@@ -84,6 +85,7 @@ impl ShaleRootView {
         {
             conv.tags.push(tag.clone());
             conv.tags.sort();
+            added = true;
         }
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
@@ -91,8 +93,12 @@ impl ShaleRootView {
         {
             tree.conversation_mut().tags.push(tag.clone());
             tree.conversation_mut().tags.sort();
+            added = true;
         }
         self.state.bump_sidebar_generation();
+        if added {
+            self.state.announce_tag_added(&tag);
+        }
         self.emit_command(AppCommand::AddConversationTag {
             conversation_id,
             tag,
@@ -107,18 +113,23 @@ impl ShaleRootView {
         tag: String,
         cx: &mut Context<Self>,
     ) {
+        let mut removed = false;
         if let Some(conv) = self
             .state
             .conversations
             .iter_mut()
             .find(|c| c.id == conversation_id)
         {
+            let before = conv.tags.len();
             conv.tags.retain(|t| t != &tag);
+            removed |= conv.tags.len() != before;
         }
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
         {
+            let before = tree.conversation().tags.len();
             tree.conversation_mut().tags.retain(|t| t != &tag);
+            removed |= tree.conversation().tags.len() != before;
         }
         if self.state.active_tag_filter.as_deref() == Some(tag.as_str())
             && !self
@@ -130,6 +141,9 @@ impl ShaleRootView {
             self.state.active_tag_filter = None;
         }
         self.state.bump_sidebar_generation();
+        if removed {
+            self.state.announce_tag_removed(&tag);
+        }
         self.emit_command(AppCommand::RemoveConversationTag {
             conversation_id,
             tag,

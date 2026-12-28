@@ -318,3 +318,42 @@ data-maintenance-compact-failed = Compaction failed: { $reason }
 data-maintenance-gc-clean = Attachment storage is consistent ({ $blobs } blobs).
 data-maintenance-gc-summary = Removed { $deleted } unused blobs ({ $reclaimed }), rebuilt { $rebuilt } links, removed { $stale } stale links, { $dangling } dangling references.
 data-maintenance-gc-summary-unreadable = Removed { $deleted } unused blobs ({ $reclaimed }), rebuilt { $rebuilt } links, removed { $stale } stale links, { $dangling } dangling references, { $unreadable } unreadable message rows preserved.
+
+## Screen-reader announcements
+
+a11y-arena-blind-on = Blind mode on
+a11y-arena-blind-off = Blind mode off
+a11y-arena-blind-revealed = Model identities revealed
+a11y-sidebar-selection-count =
+    { $count ->
+        [one] { $count } chat selected
+       *[other] { $count } chats selected
+    }
+a11y-sidebar-selection-cleared = Selection cleared
+a11y-sidebar-archived =
+    { $count ->
+        [one] Archived { $count } chat
+       *[other] Archived { $count } chats
+    }
+a11y-sidebar-unarchived =
+    { $count ->
+        [one] Unarchived { $count } chat
+       *[other] Unarchived { $count } chats
+    }
+a11y-sidebar-tag-added = Added tag { $tag }
+a11y-sidebar-tag-removed = Removed tag { $tag }
+a11y-inspector-tab-overview = Inspector: Overview
+a11y-inspector-tab-message = Inspector: Message
+a11y-inspector-tab-request = Inspector: Request
+a11y-inspector-request-loading = Loading request snapshot…
+a11y-inspector-request-loaded = Request snapshot loaded
+a11y-inspector-request-unavailable = No request snapshot recorded
+a11y-keybinding-recording-global = Recording global shortcut. Press keys, or Escape to cancel.
+a11y-keybinding-recording-action = Recording shortcut for { $action }. Press keys, or Escape to cancel.
+a11y-keybinding-recording-canceled = Shortcut recording canceled
+a11y-keybinding-global-saved = Global shortcut saved: { $shortcut }
+a11y-keybinding-action-saved = Saved shortcut for { $action }: { $shortcut }
+a11y-keybinding-action-reset = Reset shortcut for { $action }
+a11y-keybinding-all-reset = Reset all shortcuts to defaults
+a11y-keybinding-global-conflict = Global shortcut conflict: { $message }
+a11y-keybinding-in-app-conflict = In-app shortcut conflict: { $message }

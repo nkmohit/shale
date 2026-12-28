@@ -59,12 +59,16 @@ fn settings_nav_width(_compact_nav: bool) -> f32 {
 
 impl ShaleRootView {
     fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        if self.state.settings_tab != tab {
+        let changed = self.state.settings_tab != tab;
+        if changed {
             self.state.recording_global_shortcut = false;
             self.state.recording_in_app_action = None;
             self.state.in_app_shortcut_conflict = None;
         }
         self.state.settings_tab = tab;
+        if changed && tab == SettingsTab::Keybindings {
+            self.state.announce_visible_global_shortcut_conflict();
+        }
         cx.notify();
     }
 

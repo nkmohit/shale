@@ -1966,6 +1966,9 @@ impl ShaleRootView {
                             && c.has_output()
                         {
                             let _ = s.pick_winner_with_blind(idx, blind);
+                            if blind {
+                                this.state.announce_arena_blind_revealed();
+                            }
                             this.emit_command(AppCommand::PickArenaWinner {
                                 session_id: sess_id,
                                 column_index: idx,

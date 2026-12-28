@@ -195,11 +195,16 @@ impl ShaleUiState {
         } else {
             self.arena_display_order.clear();
         }
+        self.announce_arena_blind_mode(self.arena_blind_mode);
     }
 
     /// Reveals model identities and metrics for the current blind session without voting.
     pub fn reveal_arena_blind_models(&mut self) {
+        let was_hidden = self.is_arena_blind_hidden();
         self.arena_blind_revealed = true;
+        if was_hidden {
+            self.announce_arena_blind_revealed();
+        }
     }
 
     pub(super) fn sync_arena_blind_for_session(&mut self, session: &ArenaSession) {

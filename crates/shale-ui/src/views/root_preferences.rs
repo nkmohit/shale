@@ -126,11 +126,14 @@ impl ShaleRootView {
         match self.state.validate_global_shortcut(raw) {
             Ok(canonical) => {
                 self.state.global_shortcut_conflict = None;
+                let display = crate::state::format_global_shortcut_display(&canonical);
+                self.state.announce_global_shortcut_saved(&display);
                 self.emit_command(AppCommand::RebindGlobalShortcut {
                     shortcut: canonical,
                 });
             }
             Err(conflict) => {
+                self.state.announce_global_shortcut_conflict(&conflict);
                 self.state.global_shortcut_conflict = Some(conflict);
             }
         }
@@ -170,6 +173,7 @@ impl ShaleRootView {
     ) {
         self.state.recording_in_app_action = None;
         if let Some(problem) = crate::actions::unrecordable_in_app_key(keystroke, held) {
+            self.state.announce_in_app_shortcut_conflict(&problem);
             self.state.in_app_shortcut_conflict = Some(problem);
             cx.notify();
             return;
@@ -181,6 +185,7 @@ impl ShaleRootView {
             keystroke,
             &self.state.global_quick_ask_shortcut,
         ) {
+            self.state.announce_in_app_shortcut_conflict(&conflict);
             self.state.in_app_shortcut_conflict = Some(conflict);
             cx.notify();
             return;
@@ -205,6 +210,10 @@ impl ShaleRootView {
         );
         self.apply_in_app_keybindings(cx);
         self.persist_preferences();
+        let action_label = crate::actions::display_label_for_action_name(action_name);
+        let shortcut_label = crate::actions::format_keystroke(&token, cfg!(target_os = "macos"));
+        self.state
+            .announce_in_app_shortcut_saved(&action_label, &shortcut_label);
         cx.notify();
     }
 
@@ -248,6 +257,8 @@ impl ShaleRootView {
         );
         self.apply_in_app_keybindings(cx);
         self.persist_preferences();
+        let action_label = crate::actions::display_label_for_action_name(action_name);
+        self.state.announce_in_app_shortcut_reset(&action_label);
         cx.notify();
     }
 
@@ -258,6 +269,7 @@ impl ShaleRootView {
         self.state.keybindings.clear();
         self.apply_in_app_keybindings(cx);
         self.persist_preferences();
+        self.state.announce_all_in_app_shortcuts_reset();
         cx.notify();
     }
 

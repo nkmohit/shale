@@ -1449,6 +1449,17 @@ pub(crate) fn display_label_for_action(shortcut: &Shortcut, action_name: &str) -
     }
 }
 
+/// Returns the Settings → Keyboard shortcuts display label for `action_name`.
+pub(crate) fn display_label_for_action_name(action_name: &str) -> String {
+    SHORTCUTS
+        .iter()
+        .find(|shortcut| shortcut.contains(action_name))
+        .map_or_else(
+            || action_label(action_name),
+            |shortcut| display_label_for_action(shortcut, action_name),
+        )
+}
+
 /// Registers Shale's default keyboard shortcut map with GPUI.
 ///
 /// Call once during application startup after `gpui_kit::init(cx)`.

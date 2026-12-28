@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use shale_core::{ArenaSessionId, MessageId, MessageStatus, NotificationLevel, StopReason};
 
-use crate::state::ShaleUiState;
+use crate::i18n::Translate as _;
+use crate::state::{AppMode, InspectedRequestState, InspectorTab, SettingsTab, ShaleUiState};
 
 /// Maximum number of entries retained in [`ShaleUiState::notification_log`].
 pub const MAX_NOTIFICATION_LOG_ENTRIES: usize = 50;
@@ -49,6 +50,11 @@ pub(crate) enum AnnouncedAction {
     Arena(ArenaSessionId),
     /// The key of a progress toast.
     Progress(String),
+    /// An in-flight Inspector request snapshot fetch.
+    RequestSnapshot {
+        message_id: MessageId,
+        request_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +196,11 @@ impl ShaleUiState {
         self.push_polite(AnnouncementKind::Status, text.into(), None);
     }
 
+    /// Announces a rapidly changing count or position; supersedes any older waiting counter.
+    pub(crate) fn announce_counter(&mut self, text: impl Into<String>) {
+        self.push_polite(AnnouncementKind::Counter, text.into(), None);
+    }
+
     /// Announces that `action` started. The text is dropped if the action ends before the text is
     /// spoken, so `action` must already count as running when the next frame is drawn.
     pub(crate) fn announce_start(&mut self, action: AnnouncedAction, text: String) {
@@ -234,6 +245,16 @@ impl ShaleUiState {
                 .notifications
                 .iter()
                 .any(|toast| toast.key.as_deref() == Some(key)),
+            AnnouncedAction::RequestSnapshot {
+                message_id,
+                request_seq,
+            } => matches!(
+                self.inspected_request_state,
+                InspectedRequestState::Loading {
+                    message_id: id,
+                    request_seq: seq,
+                } if id == *message_id && seq == *request_seq
+            ),
         }
     }
 
@@ -281,7 +302,25 @@ impl ShaleUiState {
                 .error
                 .as_ref()
                 .is_some_and(|error| text.ends_with(error.as_str()));
-        in_toast || in_quick_ask
+        let in_keybinding_conflict = !self.standalone_quick_ask
+            && self.mode == AppMode::Settings
+            && self.settings_tab == SettingsTab::Keybindings
+            && (self
+                .global_shortcut_conflict
+                .as_deref()
+                .filter(|conflict| !conflict.is_empty())
+                .is_some_and(|conflict| text.contains(conflict))
+                || self
+                    .in_app_shortcut_conflict
+                    .as_deref()
+                    .filter(|conflict| !conflict.is_empty())
+                    .is_some_and(|conflict| text.contains(conflict))
+                || (self.global_shortcut_conflict.is_none()
+                    && self
+                        .saved_shortcut_problem()
+                        .filter(|conflict| !conflict.is_empty())
+                        .is_some_and(|conflict| text.contains(&conflict))));
+        in_toast || in_quick_ask || in_keybinding_conflict
     }
 
     /// Announces a toast, unless another window speaks for this one.
@@ -423,6 +462,187 @@ impl ShaleUiState {
             format!("Match {current} of {total}")
         };
         self.push_polite(AnnouncementKind::Counter, text, None);
+    }
+
+    /// Announces Arena blind mode turning on or off.
+    pub(crate) fn announce_arena_blind_mode(&mut self, enabled: bool) {
+        let text = if enabled {
+            self.language.t("a11y-arena-blind-on")
+        } else {
+            self.language.t("a11y-arena-blind-off")
+        };
+        self.announce(text);
+    }
+
+    /// Announces that hidden Arena model identities were revealed.
+    pub(crate) fn announce_arena_blind_revealed(&mut self) {
+        self.announce(self.language.t("a11y-arena-blind-revealed"));
+    }
+
+    /// Announces the current sidebar multi-selection count, or that selection was cleared.
+    pub(crate) fn announce_sidebar_selection(&mut self) {
+        let count = self.selected_conversation_ids.len();
+        let text = if count == 0 {
+            self.language.t("a11y-sidebar-selection-cleared")
+        } else {
+            self.language.t_with(
+                "a11y-sidebar-selection-count",
+                &[("count", (count as u64).into())],
+            )
+        };
+        self.announce_counter(text);
+    }
+
+    /// Announces that `count` sidebar chats were archived or unarchived.
+    pub(crate) fn announce_chats_archived(&mut self, count: usize, archived: bool) {
+        if count == 0 {
+            return;
+        }
+        let text = if archived {
+            self.language
+                .t_with("a11y-sidebar-archived", &[("count", (count as u64).into())])
+        } else {
+            self.language.t_with(
+                "a11y-sidebar-unarchived",
+                &[("count", (count as u64).into())],
+            )
+        };
+        self.announce(text);
+    }
+
+    /// Announces that `tag` was added to a chat.
+    pub(crate) fn announce_tag_added(&mut self, tag: &str) {
+        self.announce(
+            self.language
+                .t_with("a11y-sidebar-tag-added", &[("tag", tag.into())]),
+        );
+    }
+
+    /// Announces that `tag` was removed from a chat.
+    pub(crate) fn announce_tag_removed(&mut self, tag: &str) {
+        self.announce(
+            self.language
+                .t_with("a11y-sidebar-tag-removed", &[("tag", tag.into())]),
+        );
+    }
+
+    /// Announces that the Inspector switched to `tab`.
+    pub(crate) fn announce_inspector_tab(&mut self, tab: InspectorTab) {
+        let text = match tab {
+            InspectorTab::Overview => self.language.t("a11y-inspector-tab-overview"),
+            InspectorTab::Message => self.language.t("a11y-inspector-tab-message"),
+            InspectorTab::Request => self.language.t("a11y-inspector-tab-request"),
+        };
+        self.announce(text);
+    }
+
+    /// Announces that an Inspector request snapshot fetch started. Dropped if it finishes before
+    /// the next frame renders.
+    pub(crate) fn announce_inspector_request_loading(
+        &mut self,
+        message_id: MessageId,
+        request_seq: u64,
+    ) {
+        let text = self
+            .language
+            .t("a11y-inspector-request-loading")
+            .to_string();
+        self.announce_start(
+            AnnouncedAction::RequestSnapshot {
+                message_id,
+                request_seq,
+            },
+            text,
+        );
+    }
+
+    /// Announces the outcome of an Inspector request snapshot fetch.
+    pub(crate) fn announce_inspector_request_outcome(&mut self, has_snapshot: bool) {
+        let text = if has_snapshot {
+            self.language.t("a11y-inspector-request-loaded")
+        } else {
+            self.language.t("a11y-inspector-request-unavailable")
+        };
+        self.announce(text);
+    }
+
+    /// Announces that the global Quick Ask shortcut recorder was armed.
+    pub(crate) fn announce_keybinding_recording_global(&mut self) {
+        self.announce(self.language.t("a11y-keybinding-recording-global"));
+    }
+
+    /// Announces that the in-app shortcut recorder was armed for `action_label`.
+    pub(crate) fn announce_keybinding_recording_action(&mut self, action_label: &str) {
+        self.announce(self.language.t_with(
+            "a11y-keybinding-recording-action",
+            &[("action", action_label.into())],
+        ));
+    }
+
+    /// Announces that shortcut recording was canceled.
+    pub(crate) fn announce_keybinding_recording_canceled(&mut self) {
+        self.announce(self.language.t("a11y-keybinding-recording-canceled"));
+    }
+
+    /// Announces that a new global Quick Ask shortcut was saved/submitted.
+    pub(crate) fn announce_global_shortcut_saved(&mut self, shortcut_display: &str) {
+        self.announce(self.language.t_with(
+            "a11y-keybinding-global-saved",
+            &[("shortcut", shortcut_display.into())],
+        ));
+    }
+
+    /// Announces that a new in-app shortcut was saved for `action_label`.
+    pub(crate) fn announce_in_app_shortcut_saved(
+        &mut self,
+        action_label: &str,
+        shortcut_display: &str,
+    ) {
+        self.announce(self.language.t_with(
+            "a11y-keybinding-action-saved",
+            &[
+                ("action", action_label.into()),
+                ("shortcut", shortcut_display.into()),
+            ],
+        ));
+    }
+
+    /// Announces that an in-app shortcut override was reset.
+    pub(crate) fn announce_in_app_shortcut_reset(&mut self, action_label: &str) {
+        self.announce(self.language.t_with(
+            "a11y-keybinding-action-reset",
+            &[("action", action_label.into())],
+        ));
+    }
+
+    /// Announces that all in-app shortcut overrides were reset to defaults.
+    pub(crate) fn announce_all_in_app_shortcuts_reset(&mut self) {
+        self.announce(self.language.t("a11y-keybinding-all-reset"));
+    }
+
+    /// Announces a global shortcut conflict assertively when its banner appears.
+    pub(crate) fn announce_global_shortcut_conflict(&mut self, message: &str) {
+        self.announce_error(self.language.t_with(
+            "a11y-keybinding-global-conflict",
+            &[("message", message.into())],
+        ));
+    }
+
+    /// Announces an in-app shortcut conflict assertively when its banner appears.
+    pub(crate) fn announce_in_app_shortcut_conflict(&mut self, message: &str) {
+        self.announce_error(self.language.t_with(
+            "a11y-keybinding-in-app-conflict",
+            &[("message", message.into())],
+        ));
+    }
+
+    /// Announces a saved-shortcut problem banner when the user opens Settings → Keyboard shortcuts.
+    pub(crate) fn announce_visible_global_shortcut_conflict(&mut self) {
+        if self.global_shortcut_conflict.is_none()
+            && let Some(problem) = self.saved_shortcut_problem()
+        {
+            self.announce_global_shortcut_conflict(&problem);
+        }
     }
 
     fn message_model_label(&self, message_id: MessageId) -> String {
@@ -1035,5 +1255,291 @@ mod tests {
             state.to_preferences().notification_duration,
             NotificationDuration::UntilDismissed
         );
+    }
+
+    #[test]
+    fn arena_blind_toggle_and_reveal_announce_and_deduplicate() {
+        let mut state = ShaleUiState::default();
+        state.toggle_arena_blind_mode();
+        assert_eq!(
+            draw(&mut state),
+            ("Blind mode on".to_owned(), String::new())
+        );
+
+        let cols = vec![
+            ArenaColumn::new(ProviderKind::Anthropic, "claude-a", ModelParams::default()),
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-b", ModelParams::default()),
+        ];
+        let session = ArenaSession::new("Blind prompt", cols).expect("valid session");
+        let session_id = session.id;
+        let _ = state.apply_core_event(CoreEvent::ArenaStarted {
+            window_id: state.window_id,
+            session: Box::new(session),
+        });
+        draw(&mut state);
+
+        state.reveal_arena_blind_models();
+        assert_eq!(
+            draw(&mut state),
+            ("Model identities revealed".to_owned(), String::new())
+        );
+
+        // Repeated reveal while already revealed emits nothing.
+        state.reveal_arena_blind_models();
+        assert!(
+            !state.polite_announcements.speak(),
+            "already-revealed blind session must not re-announce"
+        );
+
+        state.toggle_arena_blind_mode();
+        assert_eq!(
+            draw(&mut state),
+            ("Blind mode off".to_owned(), String::new())
+        );
+
+        // Re-enabling blind mode and picking a winner via CoreEvent announces reveal once.
+        state.toggle_arena_blind_mode();
+        assert_eq!(draw(&mut state).0, "Blind mode on");
+        let _ = state.apply_core_event(CoreEvent::ArenaWinnerPicked {
+            session_id,
+            column_index: 0,
+            blind: true,
+        });
+        assert_eq!(draw(&mut state).0, "Model identities revealed");
+        let _ = state.apply_core_event(CoreEvent::ArenaWinnerPicked {
+            session_id,
+            column_index: 0,
+            blind: true,
+        });
+        assert!(!state.polite_announcements.speak());
+    }
+
+    #[test]
+    fn sidebar_bulk_selection_coalesces_counts_and_clears() {
+        let now = Utc::now();
+        let make_conv = |title: &str| shale_core::ConversationSummary {
+            id: ConversationId::new(),
+            title: title.into(),
+            folder_id: None,
+            pinned: false,
+            archived: false,
+            tags: Vec::new(),
+            preset_id: None,
+            created_at: now,
+            updated_at: now,
+            message_count: 1,
+            preview: None,
+        };
+        let c1 = make_conv("First");
+        let c2 = make_conv("Second");
+        let c3 = make_conv("Third");
+        let mut state = ShaleUiState::default();
+        state.conversations = vec![c1.clone(), c2.clone(), c3.clone()];
+
+        // Rapid selection updates in one frame coalesce to only the latest count.
+        state.toggle_select_conversation(c1.id);
+        state.select_conversation_range(c3.id);
+        assert_eq!(
+            draw(&mut state),
+            ("3 chats selected".to_owned(), String::new())
+        );
+
+        state.toggle_select_conversation(c2.id);
+        assert_eq!(draw(&mut state).0, "2 chats selected");
+
+        state.select_all_visible_conversations();
+        assert_eq!(draw(&mut state).0, "3 chats selected");
+        state.select_all_visible_conversations();
+        assert!(
+            !state.polite_announcements.speak(),
+            "no-op select all must not spam"
+        );
+
+        state.clear_conversation_selection();
+        assert_eq!(draw(&mut state).0, "Selection cleared");
+        state.clear_conversation_selection();
+        assert!(
+            !state.polite_announcements.speak(),
+            "clearing empty selection must not announce"
+        );
+
+        // Deselecting the last chat clears selection.
+        state.toggle_select_conversation(c1.id);
+        assert_eq!(draw(&mut state).0, "1 chat selected");
+        state.toggle_select_conversation(c1.id);
+        assert_eq!(draw(&mut state).0, "Selection cleared");
+
+        // Quiet clear suppresses "Selection cleared" when a bulk action announces its own outcome.
+        state.toggle_select_conversation(c1.id);
+        draw(&mut state);
+        state.clear_conversation_selection_quiet();
+        state.announce_chats_archived(1, true);
+        assert_eq!(draw(&mut state).0, "Archived 1 chat");
+        state.announce_chats_archived(3, false);
+        assert_eq!(draw(&mut state).0, "Unarchived 3 chats");
+    }
+
+    #[test]
+    fn inspector_request_snapshot_loading_drops_if_resolved_before_frame() {
+        let conversation = Conversation::new("Inspector");
+        let conversation_id = conversation.id;
+        let mut tree = ConversationTree::new(conversation);
+        let m1 = Message::assistant(
+            conversation_id,
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "hello",
+            MessageStatus::Complete,
+        );
+        let m1_id = m1.id;
+        let m2 = Message::assistant(
+            conversation_id,
+            Some(m1_id),
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "world",
+            MessageStatus::Complete,
+        );
+        let m2_id = m2.id;
+        let _ = tree.insert_message(m1);
+        let _ = tree.insert_message(m2);
+
+        let mut state = ShaleUiState::default();
+        state.active_tree = Some(tree);
+        state.inspector_tab = InspectorTab::Request;
+        state.inspected_message_id = Some(m1_id);
+        state.inspected_request_seq = 1;
+        state.inspected_request_state = InspectedRequestState::Loading {
+            message_id: m1_id,
+            request_seq: 1,
+        };
+        state.announce_inspector_request_loading(m1_id, 1);
+        assert_eq!(draw(&mut state).0, "Loading request snapshot…");
+
+        // Resolving before the next frame drops the waiting "Loading..." start announcement.
+        state.inspected_request_seq = 2;
+        state.inspected_request_state = InspectedRequestState::Loading {
+            message_id: m1_id,
+            request_seq: 2,
+        };
+        state.announce_inspector_request_loading(m1_id, 2);
+        let snapshot = shale_core::MessageRequestSnapshot {
+            provider: ProviderKind::OpenAi,
+            model: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            system_prompt: None,
+            native_web_search: false,
+            supports_vision: false,
+            image_output: None,
+            discovered_max_output_tokens: None,
+            num_ctx: None,
+            tools_rejected: false,
+            captured_at: Utc::now(),
+            rounds: Vec::new(),
+            omitted_rounds: 0,
+            truncated: false,
+        };
+        let _ = state.apply_core_event(CoreEvent::MessageRequestLoaded {
+            window_id: state.window_id,
+            request_seq: 2,
+            conversation_id,
+            message_id: m1_id,
+            snapshot: Some(Box::new(snapshot.clone())),
+        });
+        assert_eq!(draw(&mut state).0, "Request snapshot loaded");
+
+        // Duplicate delivery for the same already-loaded message does not re-announce.
+        let _ = state.apply_core_event(CoreEvent::MessageRequestLoaded {
+            window_id: state.window_id,
+            request_seq: 2,
+            conversation_id,
+            message_id: m1_id,
+            snapshot: Some(Box::new(snapshot)),
+        });
+        assert!(!state.polite_announcements.speak());
+
+        // Switching to m2 with None snapshot announces unavailability; stale seq is ignored.
+        state.inspected_message_id = Some(m2_id);
+        state.inspected_request_seq = 3;
+        state.inspected_request_state = InspectedRequestState::Loading {
+            message_id: m2_id,
+            request_seq: 3,
+        };
+        let _ = state.apply_core_event(CoreEvent::MessageRequestLoaded {
+            window_id: state.window_id,
+            request_seq: 2,
+            conversation_id,
+            message_id: m2_id,
+            snapshot: None,
+        });
+        assert!(!state.polite_announcements.speak());
+
+        let _ = state.apply_core_event(CoreEvent::MessageRequestLoaded {
+            window_id: state.window_id,
+            request_seq: 3,
+            conversation_id,
+            message_id: m2_id,
+            snapshot: None,
+        });
+        assert_eq!(draw(&mut state).0, "No request snapshot recorded");
+    }
+
+    #[test]
+    fn keybinding_conflicts_are_assertive_deduplicated_and_localized() {
+        let mut state = ShaleUiState::default();
+        state.mode = AppMode::Settings;
+        state.settings_tab = SettingsTab::Keybindings;
+        let _ = state.apply_core_event(CoreEvent::GlobalHotkeyStatusUpdated {
+            status: shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::Error,
+                backend: "X11".into(),
+                shortcut: "Alt+Space".into(),
+                portal_trigger_description: None,
+                diagnostic: Some("Already grabbed by another app".into()),
+                fallback_instructions: None,
+            },
+        });
+        assert_eq!(
+            draw(&mut state),
+            (
+                String::new(),
+                "Global shortcut conflict: Already grabbed by another app".to_owned(),
+            )
+        );
+
+        // Identical error status does not re-queue an assertive announcement.
+        let _ = state.apply_core_event(CoreEvent::GlobalHotkeyStatusUpdated {
+            status: shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::Error,
+                backend: "X11".into(),
+                shortcut: "Alt+Space".into(),
+                portal_trigger_description: None,
+                diagnostic: Some("Already grabbed by another app".into()),
+                fallback_instructions: None,
+            },
+        });
+        assert!(!state.assertive_announcements.speak());
+
+        // Visible conflict banners count as seen on screen when no screen reader is running.
+        let mut unheard = ShaleUiState::default();
+        unheard.mode = AppMode::Settings;
+        unheard.settings_tab = SettingsTab::Keybindings;
+        unheard.in_app_shortcut_conflict = Some("Ctrl+K is already used".into());
+        unheard.announce_in_app_shortcut_conflict("Ctrl+K is already used");
+        unheard.speak_announcements(false, Instant::now());
+        unheard.speak_announcements(true, Instant::now() + MAX_ANNOUNCEMENT_WAIT * 2);
+        assert_eq!(unheard.assertive_announcements.region_text(), "");
+
+        // Non-English catalogs produce localized announcements.
+        let mut german = ShaleUiState::default();
+        german.language = shale_core::UiLocale::De;
+        german.toggle_arena_blind_mode();
+        assert_eq!(draw(&mut german).0, "Blindmodus ein");
+
+        let mut japanese = ShaleUiState::default();
+        japanese.language = shale_core::UiLocale::Ja;
+        japanese.announce_chats_archived(2, true);
+        assert_eq!(draw(&mut japanese).0, "2 件のチャットをアーカイブしました");
     }
 }

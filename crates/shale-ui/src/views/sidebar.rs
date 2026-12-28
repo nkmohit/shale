@@ -792,7 +792,7 @@ impl ShaleRootView {
                 conversation_ids,
                 folder_id,
             });
-            self.state.clear_conversation_selection();
+            self.state.clear_conversation_selection_quiet();
         }
         cx.notify();
     }
@@ -1029,7 +1029,7 @@ impl ShaleRootView {
                                     conversation_ids: ids_pin.clone(),
                                     pinned: any_unpinned,
                                 });
-                                this.state.clear_conversation_selection();
+                                this.state.clear_conversation_selection_quiet();
                                 this.sidebar_list_focus.focus(window, cx);
                                 cx.notify();
                             })),
@@ -1044,6 +1044,7 @@ impl ShaleRootView {
                                 "Unarchive"
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                let count = ids_archive.len();
                                 let id_set: std::collections::HashSet<ConversationId> =
                                     ids_archive.iter().copied().collect();
                                 for c in &mut this.state.conversations {
@@ -1061,7 +1062,8 @@ impl ShaleRootView {
                                     conversation_ids: ids_archive.clone(),
                                     archived: any_unarchived,
                                 });
-                                this.state.clear_conversation_selection();
+                                this.state.clear_conversation_selection_quiet();
+                                this.state.announce_chats_archived(count, any_unarchived);
                                 this.sidebar_list_focus.focus(window, cx);
                                 cx.notify();
                             })),
@@ -1076,7 +1078,7 @@ impl ShaleRootView {
                                     conversation_ids: ids_export.clone(),
                                     format: ExportFormat::Markdown,
                                 });
-                                this.state.clear_conversation_selection();
+                                this.state.clear_conversation_selection_quiet();
                                 this.sidebar_list_focus.focus(window, cx);
                                 cx.notify();
                             })),
@@ -1112,7 +1114,7 @@ impl ShaleRootView {
                         .label(fname)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.drop_conversations_into_folder(ids_move.clone(), Some(fid), cx);
-                            this.state.clear_conversation_selection();
+                            this.state.clear_conversation_selection_quiet();
                             this.sidebar_list_focus.focus(window, cx);
                             cx.notify();
                         })),
@@ -1125,7 +1127,7 @@ impl ShaleRootView {
                     .label("Unfile")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.drop_conversations_into_folder(ids_unfile.clone(), None, cx);
-                        this.state.clear_conversation_selection();
+                        this.state.clear_conversation_selection_quiet();
                         this.sidebar_list_focus.focus(window, cx);
                         cx.notify();
                     })),
@@ -2531,6 +2533,7 @@ fn render_sidebar_thread_action_primary_row(
                     }
                     this.close_sidebar_tray(window, cx);
                     this.state.bump_sidebar_generation();
+                    this.state.announce_chats_archived(1, next_archived);
                     this.emit_command(AppCommand::ArchiveConversation {
                         conversation_id: conv_id,
                         archived: next_archived,

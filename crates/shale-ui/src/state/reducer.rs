@@ -1384,10 +1384,14 @@ impl ShaleUiState {
                 column_index,
                 blind,
             } => {
+                let was_hidden = self.is_arena_blind_hidden();
                 if let Some(session) = &mut self.arena_session
                     && session.id == session_id
                 {
                     let _ = session.pick_winner_with_blind(column_index, blind);
+                    if was_hidden && !self.is_arena_blind_hidden() {
+                        self.announce_arena_blind_revealed();
+                    }
                 }
             }
             CoreEvent::ReplyRated { reply, rating } => {
@@ -2346,6 +2350,11 @@ impl ShaleUiState {
             }
             CoreEvent::GlobalHotkeyStatusUpdated { status } => {
                 if status.state == GlobalHotkeyState::Error {
+                    if let Some(diag) = status.diagnostic.as_deref()
+                        && self.global_shortcut_conflict.as_deref() != Some(diag)
+                    {
+                        self.announce_global_shortcut_conflict(diag);
+                    }
                     self.global_shortcut_conflict = status.diagnostic.clone();
                 } else {
                     self.global_shortcut_conflict = None;
@@ -2515,6 +2524,10 @@ impl ShaleUiState {
                     && self.active_conversation_id() == Some(conversation_id)
                     && self.effective_inspected_message_id() == Some(message_id)
                 {
+                    let already_loaded = self
+                        .inspected_request_state
+                        .loaded_for(message_id)
+                        .is_some();
                     let previous_id = self.inspected_request_state.message_id();
                     let (sanitized_snapshot, pretty_json) = match snapshot {
                         Some(mut snap) => {
@@ -2527,6 +2540,7 @@ impl ShaleUiState {
                         }
                         None => (None, None),
                     };
+                    let has_snapshot = sanitized_snapshot.is_some();
                     self.inspected_request_state = InspectedRequestState::Loaded {
                         message_id,
                         snapshot: sanitized_snapshot,
@@ -2534,6 +2548,9 @@ impl ShaleUiState {
                     };
                     if previous_id != Some(message_id) {
                         self.inspected_request_round = 0;
+                    }
+                    if self.inspector_tab == InspectorTab::Request && !already_loaded {
+                        self.announce_inspector_request_outcome(has_snapshot);
                     }
                 }
             }

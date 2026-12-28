@@ -317,3 +317,42 @@ data-maintenance-compact-failed = Komprimierung fehlgeschlagen: { $reason }
 data-maintenance-gc-clean = Anhangsspeicher ist konsistent ({ $blobs } Blobs).
 data-maintenance-gc-summary = { $deleted } ungenutzte Blobs entfernt ({ $reclaimed }), { $rebuilt } Verknüpfungen wiederhergestellt, { $stale } veraltete Verknüpfungen entfernt, { $dangling } ungültige Verweise.
 data-maintenance-gc-summary-unreadable = { $deleted } ungenutzte Blobs entfernt ({ $reclaimed }), { $rebuilt } Verknüpfungen wiederhergestellt, { $stale } veraltete Verknüpfungen entfernt, { $dangling } ungültige Verweise, { $unreadable } unlesbare Nachrichtenzeilen beibehalten.
+
+## Sprachausgabe-Ansagen
+
+a11y-arena-blind-on = Blindmodus ein
+a11y-arena-blind-off = Blindmodus aus
+a11y-arena-blind-revealed = Modellnamen aufgedeckt
+a11y-sidebar-selection-count =
+    { $count ->
+        [one] { $count } Chat ausgewählt
+       *[other] { $count } Chats ausgewählt
+    }
+a11y-sidebar-selection-cleared = Auswahl aufgehoben
+a11y-sidebar-archived =
+    { $count ->
+        [one] { $count } Chat archiviert
+       *[other] { $count } Chats archiviert
+    }
+a11y-sidebar-unarchived =
+    { $count ->
+        [one] { $count } Chat wiederhergestellt
+       *[other] { $count } Chats wiederhergestellt
+    }
+a11y-sidebar-tag-added = Tag { $tag } hinzugefügt
+a11y-sidebar-tag-removed = Tag { $tag } entfernt
+a11y-inspector-tab-overview = Inspektor: Übersicht
+a11y-inspector-tab-message = Inspektor: Nachricht
+a11y-inspector-tab-request = Inspektor: Anfrage
+a11y-inspector-request-loading = Anfrage-Snapshot wird geladen…
+a11y-inspector-request-loaded = Anfrage-Snapshot geladen
+a11y-inspector-request-unavailable = Kein Anfrage-Snapshot gespeichert
+a11y-keybinding-recording-global = Globales Tastenkürzel wird aufgezeichnet. Tasten drücken oder mit Escape abbrechen.
+a11y-keybinding-recording-action = Tastenkürzel für { $action } wird aufgezeichnet. Tasten drücken oder mit Escape abbrechen.
+a11y-keybinding-recording-canceled = Aufzeichnung des Tastenkürzels abgebrochen
+a11y-keybinding-global-saved = Globales Tastenkürzel gespeichert: { $shortcut }
+a11y-keybinding-action-saved = Tastenkürzel für { $action } gespeichert: { $shortcut }
+a11y-keybinding-action-reset = Tastenkürzel für { $action } zurückgesetzt
+a11y-keybinding-all-reset = Alle Tastenkürzel auf Standard zurückgesetzt
+a11y-keybinding-global-conflict = Konflikt beim globalen Tastenkürzel: { $message }
+a11y-keybinding-in-app-conflict = Konflikt beim App-Tastenkürzel: { $message }
