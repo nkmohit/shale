@@ -4631,6 +4631,7 @@ async fn import_auto_dispatches_rating_summary_only_when_ratings_are_persisted()
     handle_import_auto(
         &state,
         md_path.to_string_lossy().into_owned(),
+        None,
         BackgroundTaskCancel::new(&state.shutdown),
     )
     .await;
@@ -4649,6 +4650,7 @@ async fn import_auto_dispatches_rating_summary_only_when_ratings_are_persisted()
     handle_import_auto(
         &state,
         missing_path.to_string_lossy().into_owned(),
+        None,
         BackgroundTaskCancel::new(&state.shutdown),
     )
     .await;
