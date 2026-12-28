@@ -243,6 +243,7 @@ impl ShaleRootView {
                 &ks,
                 &self.state.global_quick_ask_shortcut,
             ) {
+                self.state.announce_in_app_shortcut_conflict(&conflict);
                 self.state.in_app_shortcut_conflict = Some(conflict);
                 cx.notify();
                 return;

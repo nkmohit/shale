@@ -3370,3 +3370,135 @@ fn issue_987_sidebar_bulk_pin_and_folder_move_announce_to_live_region(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn issue_987_command_palette_actions_and_shortcut_reset_conflict_announce(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = true;
+    state.inspector_tab = shale_ui::state::InspectorTab::Overview;
+    state.sidebar_collapsed = false;
+    let (handle, view, _commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. OpenInspectorRequestTab expands collapsed Inspector and announces Inspector: Request.
+        view.update(cx, |v, cx| v.open_inspector_request_tab(window, cx));
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Inspector: Request"),
+            "expected Inspector: Request announcement from open_inspector_request_tab, got {polite}"
+        );
+        let after_open = view
+            .read(cx)
+            .state()
+            .polite_announcements
+            .region_text()
+            .to_owned();
+
+        // Re-invoking when already open on Request tab does not re-announce the tab switch.
+        view.update(cx, |v, cx| v.open_inspector_request_tab(window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().polite_announcements.region_text(),
+            after_open,
+            "no-op open_inspector_request_tab must not re-announce tab"
+        );
+
+        // 2. Archive / unarchive active chat via Command Palette emits localized announcements.
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        let palette_input = view.read(cx).palette_input().clone();
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Archive / unarchive active chat", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Archived 1 chat"),
+            "expected localized archive announcement, got {polite}"
+        );
+
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Archive / unarchive active chat", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Unarchived 1 chat"),
+            "expected localized unarchive announcement, got {polite}"
+        );
+
+        // 3. Select all visible chats via Command Palette announces once and does not spam on no-op.
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Select all visible chats", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("chats selected") || polite.contains("chat selected"),
+            "expected localized selection count announcement, got {polite}"
+        );
+        let after_select_all = view
+            .read(cx)
+            .state()
+            .polite_announcements
+            .region_text()
+            .to_owned();
+
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Select all visible chats", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().polite_announcements.region_text(),
+            after_select_all,
+            "no-op Select all visible chats must not re-announce"
+        );
+
+        // 4. Resetting an unbound shortcut whose default chord was claimed by another action
+        //    emits an ASSERTIVE in-app shortcut conflict announcement.
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::Keybindings;
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        window.render_frame(cx);
+
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ToggleInspector", cx);
+        window.click("keybinding-unbind-shale::ToggleInspector", cx);
+        window.render_frame(cx);
+
+        scroll_settings_until_visible(
+            window,
+            "keybinding-record-shale::OpenInspectorRequestTab",
+            cx,
+        );
+        window.click("keybinding-record-shale::OpenInspectorRequestTab", cx);
+        window.render_frame(cx);
+        window.press(&mod_shortcut("i"), cx);
+        window.render_frame(cx);
+
+        scroll_settings_until_visible(window, "keybinding-reset-shale::ToggleInspector", cx);
+        window.click("keybinding-reset-shale::ToggleInspector", cx);
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(window.try_find("in-app-hotkey-conflict-banner").is_some());
+        assert!(
+            assertive.contains("In-app shortcut conflict")
+                && assertive.contains("Open Inspector Request tab"),
+            "expected assertive conflict announcement when Reset hits claimed default chord, got {assertive}"
+        );
+    })
+    .unwrap();
+}

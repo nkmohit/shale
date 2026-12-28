@@ -114,8 +114,10 @@ impl ShaleRootView {
         if !self.chat_shortcuts_enabled() {
             return;
         }
+        let tab_changed = self.state.inspector_tab != InspectorTab::Request;
+        let was_collapsed = self.effective_inspector_collapsed(window);
         self.state.inspector_tab = InspectorTab::Request;
-        if self.effective_inspector_collapsed(window) {
+        if was_collapsed {
             let vw: f32 = window.viewport_size().width.into();
             self.state.toggle_inspector_for_width(vw);
             self.ensure_max_tokens_input(window, cx);
@@ -123,6 +125,9 @@ impl ShaleRootView {
                 self.ensure_inspector_system_prompt_input(window, cx);
             }
             self.persist_preferences();
+        }
+        if tab_changed || was_collapsed {
+            self.state.announce_inspector_tab(InspectorTab::Request);
         }
         self.maybe_load_inspected_request(window, cx);
         cx.notify();
