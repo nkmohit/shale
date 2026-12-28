@@ -242,12 +242,24 @@ pub(super) fn resolve_env_api_key_with(
     } else {
         raw_url
     };
-    // Never forward a preset's environment key to a different origin (e.g. when a preset
-    // card was edited or matched only via `keychain_account` or `display_name`).
-    if !is_same_origin(effective_url, &preset.base_url) {
+    // Never forward a preset's environment key across provider kinds, to a
+    // template preset (whose URL contains placeholder hosts or tenant paths),
+    // or to a different origin (e.g. when a preset card was edited or matched
+    // only via `keychain_account` or `display_name`).
+    if preset.kind != cfg.kind
+        || preset.url_is_template
+        || !is_same_origin(effective_url, &preset.base_url)
+    {
         return None;
     }
     preset.read_env_api_key_with(&lookup)
+}
+
+enum OriginChangeWarning {
+    /// A stored key was confirmed in the secret store.
+    StoredKey(String),
+    /// Keychain presence could not be verified (`has` failed or `may_miss_saved_secret` is true).
+    UnverifiedKey(String),
 }
 
 /// `new_key_is_being_saved` tells that a `SaveApiKey` command for this provider is
@@ -300,31 +312,34 @@ pub(super) async fn handle_save_provider_config(
                 })
                 .map(SessionOnly::notice)
             });
-        let origin_changed_with_key = match origin_changed {
-            Some(new_origin) => match secrets.has(&config.keychain_account) {
-                Ok(true) => Some(new_origin),
-                Ok(false) => None,
-                Err(err) => {
-                    tracing::warn!(
-                        provider_id = %config.id,
-                        error = %err,
-                        "could not check for a saved API key after base URL change"
-                    );
-                    None
+        let origin_change_warning = match origin_changed {
+            Some(new_origin) => {
+                // Check before `has` so a keychain that becomes ready in between
+                // never makes an existing key look absent.
+                let may_miss_key = secrets.may_miss_saved_secret(&config.keychain_account);
+                match secrets.has(&config.keychain_account) {
+                    Ok(true) => Some(OriginChangeWarning::StoredKey(new_origin)),
+                    Ok(false) if may_miss_key => {
+                        Some(OriginChangeWarning::UnverifiedKey(new_origin))
+                    }
+                    Ok(false) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            provider_id = %config.id,
+                            error = %err,
+                            "could not check for a saved API key after base URL change"
+                        );
+                        Some(OriginChangeWarning::UnverifiedKey(new_origin))
+                    }
                 }
-            },
+            }
             None => None,
         };
-        Ok::<_, shale_store::StoreError>((
-            config,
-            kept_key,
-            changed_server,
-            origin_changed_with_key,
-        ))
+        Ok::<_, shale_store::StoreError>((config, kept_key, changed_server, origin_change_warning))
     })
     .await
     {
-        Ok(Ok((saved, kept_key, changed_server, origin_changed_with_key))) => {
+        Ok(Ok((saved, kept_key, changed_server, origin_change_warning))) => {
             state.invalidate_provider_cache();
             state.forget_sizes_of_other_server(&saved);
             if let Some((provider_id, kind, old_kind)) = changed_server {
@@ -362,13 +377,19 @@ pub(super) async fn handle_save_provider_config(
                     ),
                 ),
             };
-            if let Some(new_origin) = origin_changed_with_key {
+            if let Some(warning) = origin_change_warning {
                 if level == NotificationLevel::Success {
                     level = NotificationLevel::Warning;
                 }
-                message = format!(
-                    "{message} The base URL changed to {new_origin}, so the stored API key will now be sent to this host. Remove or replace the key if that was not intended."
-                );
+                let detail = match warning {
+                    OriginChangeWarning::StoredKey(new_origin) => format!(
+                        "The base URL changed to {new_origin}, so the stored API key will now be sent to this host. Remove or replace the key if that was not intended."
+                    ),
+                    OriginChangeWarning::UnverifiedKey(new_origin) => format!(
+                        "The base URL changed to {new_origin}, and the secret store could not be checked for an existing API key. If a key is stored for this provider, it will be sent to this host once the keychain is available. Remove or replace the key if that was not intended."
+                    ),
+                };
+                message = format!("{message} {detail}");
             }
             state.notify(level, title, message);
         }

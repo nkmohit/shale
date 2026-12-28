@@ -1461,6 +1461,10 @@ fn insert_openai_auth_header_handles_azure_api_key_jwt_and_bearer_prefix() {
 #[test]
 fn canonical_origin_and_is_same_origin_compare_scheme_host_and_port() {
     assert_eq!(
+        canonical_origin("HTTPS://API.OPENAI.COM:443/v1/"),
+        Some("https://api.openai.com".to_owned())
+    );
+    assert_eq!(
         canonical_origin("https://API.OPENAI.COM:443/v1/"),
         Some("https://api.openai.com".to_owned())
     );
@@ -1481,6 +1485,10 @@ fn canonical_origin_and_is_same_origin_compare_scheme_host_and_port() {
 
     assert!(is_same_origin(
         "https://API.OPENAI.COM:443/custom",
+        "https://api.openai.com/v1"
+    ));
+    assert!(is_same_origin(
+        "HTTPS://API.OPENAI.COM/custom",
         "https://api.openai.com/v1"
     ));
     assert!(is_same_origin(
@@ -1515,11 +1523,18 @@ fn canonical_origin_and_is_same_origin_compare_scheme_host_and_port() {
             "https://api.openai.com/v1",
         ),
         ("https://api.openai.com./v1", "https://api.openai.com/v1"),
+        ("https://api.openai.com../v1", "https://api.openai.com/v1"),
+        ("https://api.openai.com../v1", "https://api.openai.com../v1"),
         (
             "https://api.openai.com@evil.example/v1",
             "https://api.openai.com/v1",
         ),
         ("https://@api.openai.com/v1", "https://api.openai.com/v1"),
+        ("https:/@api.openai.com/v1", "https://api.openai.com/v1"),
+        (r"https:\\@api.openai.com/v1", "https://api.openai.com/v1"),
+        ("https:///@api.openai.com/v1", "https://api.openai.com/v1"),
+        (r"https://\@api.openai.com/v1", "https://api.openai.com/v1"),
+        ("https:api.openai.com/v1", "https://api.openai.com/v1"),
         (
             "https://user:secret@api.openai.com/v1",
             "https://api.openai.com/v1",
@@ -1533,10 +1548,28 @@ fn canonical_origin_and_is_same_origin_compare_scheme_host_and_port() {
     ] {
         assert!(!is_same_origin(a, b), "expected {a:?} != {b:?}");
     }
-    assert_eq!(
-        canonical_origin("https://user:secret@api.openai.com/v1"),
-        None
-    );
-    assert_eq!(canonical_origin("ftp://api.openai.com/v1"), None);
-    assert_eq!(canonical_origin("file:///etc/passwd"), None);
+    for invalid in [
+        "https://user:secret@api.openai.com/v1",
+        "https://@api.openai.com/v1",
+        "https:/@api.openai.com/v1",
+        r"https:\\@api.openai.com/v1",
+        "https:///@api.openai.com/v1",
+        r"https://\@api.openai.com/v1",
+        "https:api.openai.com/v1",
+        "http:api.openai.com/v1",
+        "https://api.openai.com../v1",
+        "https://api..openai.com/v1",
+        "https://.api.openai.com/v1",
+        "https://./v1",
+        "ftp://api.openai.com/v1",
+        "file:///etc/passwd",
+        "ééééééé",
+        "🔥🔥🔥",
+    ] {
+        assert_eq!(
+            canonical_origin(invalid),
+            None,
+            "expected None for {invalid:?}"
+        );
+    }
 }

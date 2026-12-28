@@ -281,16 +281,37 @@ fn http_origin(raw: &str) -> Option<url::Origin> {
         return None;
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || authority_has_at(trimmed) {
+    let rest = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        trimmed.get(7..)?
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        trimmed.get(8..)?
+    } else {
+        return None;
+    };
+    if rest.is_empty() || rest.starts_with(['/', '\\']) || authority_has_at(trimmed) {
         return None;
     }
     let parsed = Url::parse(trimmed).ok()?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
-        || parsed.host().is_none()
     {
         return None;
+    }
+    match parsed.host()? {
+        url::Host::Domain(domain) => {
+            let stripped = domain.strip_suffix('.').unwrap_or(domain);
+            if stripped.is_empty() || stripped.split('.').any(str::is_empty) {
+                return None;
+            }
+        }
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => {}
     }
     let origin = parsed.origin();
     origin.is_tuple().then_some(origin)
