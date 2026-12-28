@@ -410,6 +410,7 @@ fn tighten_db_and_sidecar_permissions(path: &Path) -> StoreResult<()> {
         candidates.push(sidecar_path(path, suffix));
     }
     for candidate in candidates {
+        let is_sidecar = candidate != path;
         match std::fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(StoreError::Io(std::io::Error::new(
@@ -428,15 +429,23 @@ fn tighten_db_and_sidecar_permissions(path: &Path) -> StoreResult<()> {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     if (_meta.permissions().mode() & 0o777) != 0o600 {
-                        std::fs::set_permissions(
+                        match std::fs::set_permissions(
                             &candidate,
                             std::fs::Permissions::from_mode(0o600),
-                        )?;
+                        ) {
+                            Ok(()) => {}
+                            Err(e) if is_sidecar && e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(StoreError::Io(e)),
+                        }
                     }
                 }
                 #[cfg(windows)]
                 {
-                    crate::windows_acl::harden_private_file(&candidate)?;
+                    match crate::windows_acl::harden_private_file(&candidate) {
+                        Ok(()) => {}
+                        Err(e) if is_sidecar && e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(StoreError::Io(e)),
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

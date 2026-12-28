@@ -60,7 +60,7 @@ const MAX_ACL_BYTES: usize = u16::MAX as usize;
 /// normalized to extended-length verbatim form (`\\?\...`) before calling
 /// `CreateDirectoryW` / `CreateFileW`. Windows reserves 12 characters of
 /// `MAX_PATH` (260) for 8.3 directory entries, making 248 the safe ceiling.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const WINDOWS_EXTENDED_PATH_THRESHOLD: usize = 248;
 
 /// Returns `true` when a Win32 error code indicates that the target filesystem
@@ -108,6 +108,15 @@ pub(crate) fn owner_only_acl_byte_len(sid_lengths: &[usize]) -> Option<usize> {
     (total <= MAX_ACL_BYTES).then_some(total)
 }
 
+/// Returns `true` when a UTF-16 path already begins with a Win32 verbatim (`\\?\`)
+/// or device (`\\.\`) prefix.
+#[cfg(any(windows, test))]
+fn has_windows_verbatim_or_device_prefix(wide: &[u16]) -> bool {
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const DEVICE_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+    wide.starts_with(&VERBATIM_PREFIX) || wide.starts_with(&DEVICE_PREFIX)
+}
+
 /// Formats an already-absolute Windows UTF-16 path into extended-length verbatim
 /// syntax (`\\?\...` or `\\?\UNC\...`) if it is not already verbatim.
 #[cfg(any(windows, test))]
@@ -115,7 +124,6 @@ pub(crate) fn to_extended_length_windows_path_utf16(absolute_wide: &[u16]) -> Ve
     const SLASH: u16 = b'/' as u16;
     const BACKSLASH: u16 = b'\\' as u16;
     const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
-    const DEVICE_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
     const UNC_VERBATIM_PREFIX: [u16; 8] = [
         b'\\' as u16,
         b'\\' as u16,
@@ -127,7 +135,7 @@ pub(crate) fn to_extended_length_windows_path_utf16(absolute_wide: &[u16]) -> Ve
         b'\\' as u16,
     ];
 
-    if absolute_wide.starts_with(&VERBATIM_PREFIX) || absolute_wide.starts_with(&DEVICE_PREFIX) {
+    if has_windows_verbatim_or_device_prefix(absolute_wide) {
         return absolute_wide.to_vec();
     }
 
@@ -147,6 +155,31 @@ pub(crate) fn to_extended_length_windows_path_utf16(absolute_wide: &[u16]) -> Ve
         out.extend_from_slice(&normalized);
         out
     }
+}
+
+/// Selects the UTF-16 path (without trailing NUL) to pass to Win32 APIs, upgrading
+/// to extended-length verbatim syntax whenever the input path or its resolved
+/// absolute path reaches [`WINDOWS_EXTENDED_PATH_THRESHOLD`] UTF-16 code units.
+#[cfg(any(windows, test))]
+pub(crate) fn select_windows_path_utf16(
+    raw_wide: Vec<u16>,
+    is_absolute: bool,
+    resolve_absolute: impl FnOnce() -> std::io::Result<Vec<u16>>,
+) -> std::io::Result<Vec<u16>> {
+    if has_windows_verbatim_or_device_prefix(&raw_wide) {
+        return Ok(raw_wide);
+    }
+    if raw_wide.len() + 1 >= WINDOWS_EXTENDED_PATH_THRESHOLD {
+        let abs_wide = resolve_absolute()?;
+        return Ok(to_extended_length_windows_path_utf16(&abs_wide));
+    }
+    if !is_absolute {
+        let abs_wide = resolve_absolute()?;
+        if abs_wide.len() + 1 >= WINDOWS_EXTENDED_PATH_THRESHOLD {
+            return Ok(to_extended_length_windows_path_utf16(&abs_wide));
+        }
+    }
+    Ok(raw_wide)
 }
 
 /// Formats an already-absolute Windows path string into extended-length verbatim
@@ -185,6 +218,8 @@ pub struct WindowsDaclSnapshot {
 }
 
 #[cfg(windows)]
+pub(crate) use imp::open_existing_private_file;
+#[cfg(windows)]
 pub use imp::{
     create_new_private_file, create_private_dir, create_private_dir_all, harden_private_dir,
     harden_private_file, inspect_path_dacl, open_or_create_private_file,
@@ -198,20 +233,18 @@ pub use imp::{
 )]
 mod imp {
     use std::ffi::c_void;
-    use std::fs::{File, OpenOptions};
+    use std::fs::File;
     use std::io;
     use std::mem::{offset_of, size_of};
     use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
     use std::path::Path;
     use std::ptr;
     use std::sync::OnceLock;
 
     use super::{
-        WINDOWS_EXTENDED_PATH_THRESHOLD, WindowsDaclSnapshot, is_name_surrogate_reparse_point,
-        is_non_acl_filesystem_error, owner_only_acl_byte_len,
-        to_extended_length_windows_path_utf16,
+        WindowsDaclSnapshot, is_name_surrogate_reparse_point, is_non_acl_filesystem_error,
+        owner_only_acl_byte_len, select_windows_path_utf16,
     };
 
     const ERROR_SUCCESS: u32 = 0;
@@ -219,9 +252,13 @@ mod imp {
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_APPEND_DATA: u32 = 0x0000_0004;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    const APPEND_FILE_ACCESS: u32 = FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
@@ -229,13 +266,18 @@ mod imp {
     const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
     const CREATE_NEW: u32 = 1;
+    const OPEN_EXISTING: u32 = 3;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const ACL_OPEN_FLAGS: u32 = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
     const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
 
     const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+    /// Fixed header byte size of a Win32 `SID` (`Revision` + `SubAuthorityCount` +
+    /// 6-byte `IdentifierAuthority`).
+    const MIN_SID_BYTES: usize = 8;
 
     fn is_invalid_handle(handle: *mut c_void) -> bool {
         // Win32 failure is either NULL or INVALID_HANDLE_VALUE (-1 / usize::MAX).
@@ -788,20 +830,49 @@ mod imp {
     }
 
     fn encode_windows_path(path: &Path) -> io::Result<Vec<u16>> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "path contains interior NUL byte",
             ));
         }
-        if wide.len() + 1 >= WINDOWS_EXTENDED_PATH_THRESHOLD {
+        let mut wide = select_windows_path_utf16(wide, path.is_absolute(), || {
             let abs = std::path::absolute(path)?;
             let abs_wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
-            wide = to_extended_length_windows_path_utf16(&abs_wide);
-        }
+            if abs_wide.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "resolved path contains interior NUL byte",
+                ));
+            }
+            Ok(abs_wide)
+        })?;
         wide.push(0);
         Ok(wide)
+    }
+
+    fn open_existing_raw(wide: &[u16], desired_access: u32, flags: u32) -> io::Result<File> {
+        // SAFETY: `wide` is NUL-terminated UTF-16 valid for this call, security attributes and
+        // template handle are null for `OPEN_EXISTING`, and the returned handle is validated
+        // before transferring unique ownership to `File`.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                FILE_SHARE_ALL,
+                ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                ptr::null_mut(),
+            )
+        };
+        if is_invalid_handle(handle) {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is a newly opened valid Win32 handle returned by `CreateFileW`,
+        // transferred uniquely to `File` which closes it on drop.
+        Ok(unsafe { File::from_raw_handle(handle) })
     }
 
     fn volume_supports_acls(handle: *mut c_void) -> Option<bool> {
@@ -902,54 +973,30 @@ mod imp {
         Err(err)
     }
 
-    fn open_for_acl_update(path: &Path, is_dir: bool) -> io::Result<Option<File>> {
-        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
-        if is_dir {
-            flags |= FILE_FLAG_BACKUP_SEMANTICS;
-        }
-        match OpenOptions::new()
-            .access_mode(WRITE_DAC | READ_CONTROL)
-            .share_mode(FILE_SHARE_ALL)
-            .custom_flags(flags)
-            .open(path)
-        {
-            Ok(file) => Ok(Some(file)),
-            Err(err) => {
-                // On some non-ACL filesystems or redirectors, requesting WRITE_DAC can fail
-                // before SetSecurityInfo is reached. Probe with zero access rights so we only
-                // downgrade to a warning when the volume explicitly lacks FILE_PERSISTENT_ACLS.
-                if let Ok(probe) = OpenOptions::new()
-                    .access_mode(0)
-                    .share_mode(FILE_SHARE_ALL)
-                    .custom_flags(flags)
-                    .open(path)
-                    && volume_supports_acls(probe.as_raw_handle()) == Some(false)
-                {
-                    let code = err.raw_os_error().and_then(|c| u32::try_from(c).ok());
-                    warn_non_acl_filesystem(code);
-                    return Ok(None);
-                }
-                Err(err)
-            }
+    /// Probes an existing path with attribute-only access (without following reparse points)
+    /// to detect non-regular targets when a write-mode `CreateFileW` returned `PermissionDenied`.
+    fn classify_non_regular_target_error(
+        wide: &[u16],
+        path: &Path,
+        expect_dir: bool,
+    ) -> Option<io::Error> {
+        let probe = open_existing_raw(wide, FILE_READ_ATTRIBUTES, ACL_OPEN_FLAGS).ok()?;
+        match verify_handle_target(probe.as_raw_handle(), path, expect_dir) {
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Some(err),
+            _ => None,
         }
     }
 
-    fn harden_existing_target(path: &Path, kind: AclTargetKind) -> io::Result<()> {
-        let is_dir = matches!(kind, AclTargetKind::Directory);
-        let Some(handle_file) = open_for_acl_update(path, is_dir)? else {
-            return Ok(());
-        };
-        let handle = handle_file.as_raw_handle();
-        verify_handle_target(handle, path, is_dir)?;
+    fn harden_handle(handle: *mut c_void, kind: AclTargetKind) -> io::Result<()> {
         if volume_supports_acls(handle) == Some(false) {
             warn_non_acl_filesystem(None);
             return Ok(());
         }
 
         let acl = OwnerOnlyAcl::new(kind)?;
-        // SAFETY: `handle` is an open non-reparse-point handle with `WRITE_DAC` owned by
-        // `handle_file` for the duration of this call; `acl.as_ptr()` points to a valid
-        // initialized `ACL`; owner/group/SACL pointers are null as required when only
+        // SAFETY: `handle` is an open non-reparse-point handle with `WRITE_DAC` valid for
+        // the duration of this call; `acl.as_ptr()` points to a valid initialized `ACL`;
+        // owner/group/SACL pointers are null as required when only
         // `DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION` is specified.
         let status = unsafe {
             SetSecurityInfo(
@@ -972,6 +1019,51 @@ mod imp {
         Err(io::Error::from_raw_os_error(status as i32))
     }
 
+    fn open_for_acl_update(path: &Path, expect_dir: bool) -> io::Result<Option<File>> {
+        let wide = encode_windows_path(path)?;
+        // Always pass FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS so directories,
+        // directory symlinks, and NTFS junctions open without following and are cleanly rejected
+        // by verify_handle_target with InvalidInput instead of failing with ERROR_ACCESS_DENIED.
+        match open_existing_raw(
+            &wide,
+            WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            ACL_OPEN_FLAGS,
+        ) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) => {
+                // On some non-ACL filesystems or redirectors, requesting WRITE_DAC can fail
+                // before SetSecurityInfo is reached. Probe without WRITE_DAC so we only
+                // downgrade to a warning when the volume explicitly lacks FILE_PERSISTENT_ACLS.
+                let probe = open_existing_raw(&wide, FILE_READ_ATTRIBUTES, ACL_OPEN_FLAGS)
+                    .or_else(|_| open_existing_raw(&wide, 0, ACL_OPEN_FLAGS));
+                if let Ok(probe) = probe {
+                    if let Err(invalid) =
+                        verify_handle_target(probe.as_raw_handle(), path, expect_dir)
+                        && invalid.kind() == io::ErrorKind::InvalidInput
+                    {
+                        return Err(invalid);
+                    }
+                    if volume_supports_acls(probe.as_raw_handle()) == Some(false) {
+                        let code = err.raw_os_error().and_then(|c| u32::try_from(c).ok());
+                        warn_non_acl_filesystem(code);
+                        return Ok(None);
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn harden_existing_target(path: &Path, kind: AclTargetKind) -> io::Result<()> {
+        let is_dir = matches!(kind, AclTargetKind::Directory);
+        let Some(handle_file) = open_for_acl_update(path, is_dir)? else {
+            return Ok(());
+        };
+        let handle = handle_file.as_raw_handle();
+        verify_handle_target(handle, path, is_dir)?;
+        harden_handle(handle, kind)
+    }
+
     /// Creates a single new directory with a protected owner-only DACL (`current user + SYSTEM`,
     /// `(OI)(CI)`). Fails if the directory already exists or its parent is missing.
     pub fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -983,14 +1075,24 @@ mod imp {
             unsafe { CreateDirectoryW(wide.as_ptr(), sa) }
         })?;
         if created == 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            let raw_code = err.raw_os_error().and_then(|c| u32::try_from(c).ok());
+            if let Some(code) = raw_code
+                && is_non_acl_filesystem_error(code)
+            {
+                // Some non-ACL network/virtual filesystems reject a non-null SECURITY_DESCRIPTOR
+                // at creation time; retry once with default security attributes and warn.
+                // SAFETY: `wide` is NUL-terminated UTF-16 valid for this call; security attributes
+                // pointer is null.
+                if unsafe { CreateDirectoryW(wide.as_ptr(), ptr::null()) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                warn_non_acl_filesystem(Some(code));
+                return Ok(());
+            }
+            return Err(err);
         }
-        if let Ok(dir_handle) = OpenOptions::new()
-            .access_mode(0)
-            .share_mode(FILE_SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-        {
+        if let Ok(dir_handle) = open_existing_raw(&wide, 0, ACL_OPEN_FLAGS) {
             warn_if_handle_volume_lacks_acls(dir_handle.as_raw_handle());
         }
         Ok(())
@@ -1035,16 +1137,8 @@ mod imp {
         harden_existing_target(path, AclTargetKind::File)
     }
 
-    /// Atomically creates a brand-new exclusive file (`CREATE_NEW`) with a protected
-    /// owner-only DACL (`current user + SYSTEM`).
-    pub fn create_new_private_file(path: &Path, read: bool) -> io::Result<File> {
-        let wide = encode_windows_path(path)?;
+    fn create_new_private_file_with_access(wide: &[u16], desired_access: u32) -> io::Result<File> {
         let acl = OwnerOnlyAcl::new(AclTargetKind::File)?;
-        let desired_access = if read {
-            GENERIC_READ | GENERIC_WRITE
-        } else {
-            GENERIC_WRITE
-        };
         let handle = acl.with_security_attributes(|sa| {
             // SAFETY: `wide` is NUL-terminated UTF-16 valid for this call, `sa` points to a
             // stack-local protected `SECURITY_DESCRIPTOR` referencing `acl`, and `hTemplateFile`
@@ -1062,7 +1156,36 @@ mod imp {
             }
         })?;
         if is_invalid_handle(handle) {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            let raw_code = err.raw_os_error().and_then(|c| u32::try_from(c).ok());
+            if let Some(code) = raw_code
+                && is_non_acl_filesystem_error(code)
+            {
+                // Some non-ACL network/virtual filesystems reject a non-null SECURITY_DESCRIPTOR
+                // at creation time; retry once with default security attributes and warn.
+                // SAFETY: `wide` is NUL-terminated UTF-16 valid for this call; security attributes
+                // and template handle are null.
+                let fallback = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        desired_access,
+                        FILE_SHARE_ALL,
+                        ptr::null(),
+                        CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                        ptr::null_mut(),
+                    )
+                };
+                if is_invalid_handle(fallback) {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `fallback` is a valid newly created handle returned by `CreateFileW`,
+                // transferred uniquely to `File` which closes it on drop.
+                let file = unsafe { File::from_raw_handle(fallback) };
+                warn_non_acl_filesystem(Some(code));
+                return Ok(file);
+            }
+            return Err(err);
         }
         // SAFETY: `handle` is a newly created valid file handle returned by `CreateFileW`,
         // transferred uniquely to `File` which closes it on drop.
@@ -1071,32 +1194,89 @@ mod imp {
         Ok(file)
     }
 
-    /// Opens an existing regular file or atomically creates a new one, ensuring the file
-    /// carries a protected owner-only DACL and rejecting symlinks or non-regular files.
-    pub fn open_or_create_private_file(path: &Path, read: bool) -> io::Result<File> {
+    enum ExistingHandleAclAction {
+        Harden,
+        NonAclWarning(Option<u32>),
+    }
+
+    fn open_existing_private_file_with_access(
+        wide: &[u16],
+        path: &Path,
+        desired_access: u32,
+    ) -> io::Result<File> {
+        // Single-handle flow: open ONCE with OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT |
+        // FILE_FLAG_BACKUP_SEMANTICS, and desired_access | WRITE_DAC | READ_CONTROL so target
+        // validation, DACL hardening, and caller I/O all act on the exact same handle with zero
+        // path-reopen TOCTOU window.
+        let (file, acl_action) = match open_existing_raw(
+            wide,
+            desired_access | FILE_READ_ATTRIBUTES | WRITE_DAC | READ_CONTROL,
+            ACL_OPEN_FLAGS,
+        ) {
+            Ok(file) => (file, ExistingHandleAclAction::Harden),
+            Err(err) => {
+                // Probe without WRITE_DAC so we reject symlinks/directories with InvalidInput
+                // and only fall back to opening without WRITE_DAC when the volume explicitly
+                // lacks FILE_PERSISTENT_ACLS.
+                let probe = open_existing_raw(wide, FILE_READ_ATTRIBUTES, ACL_OPEN_FLAGS)
+                    .or_else(|_| open_existing_raw(wide, 0, ACL_OPEN_FLAGS));
+                if let Ok(probe) = probe {
+                    if let Err(invalid) = verify_handle_target(probe.as_raw_handle(), path, false)
+                        && invalid.kind() == io::ErrorKind::InvalidInput
+                    {
+                        return Err(invalid);
+                    }
+                    if volume_supports_acls(probe.as_raw_handle()) == Some(false) {
+                        let code = err.raw_os_error().and_then(|c| u32::try_from(c).ok());
+                        let fallback = open_existing_raw(
+                            wide,
+                            desired_access | FILE_READ_ATTRIBUTES,
+                            ACL_OPEN_FLAGS,
+                        )?;
+                        // Re-confirm on the returned handle itself that the volume lacks ACLs,
+                        // preventing any cross-mount replacement from bypassing DACL enforcement.
+                        if volume_supports_acls(fallback.as_raw_handle()) != Some(false) {
+                            return Err(err);
+                        }
+                        (fallback, ExistingHandleAclAction::NonAclWarning(code))
+                    } else {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        let handle = file.as_raw_handle();
+        verify_handle_target(handle, path, false)?;
+        match acl_action {
+            ExistingHandleAclAction::Harden => harden_handle(handle, AclTargetKind::File)?,
+            ExistingHandleAclAction::NonAclWarning(code) => warn_non_acl_filesystem(code),
+        }
+        Ok(file)
+    }
+
+    fn open_or_create_private_file_with_access(
+        path: &Path,
+        desired_access: u32,
+    ) -> io::Result<File> {
+        let wide = encode_windows_path(path)?;
         for _ in 0..3 {
-            match create_new_private_file(path, read) {
+            match create_new_private_file_with_access(&wide, desired_access) {
                 Ok(file) => return Ok(file),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    match harden_private_file(path) {
-                        Ok(()) => {}
+                    match open_existing_private_file_with_access(&wide, path, desired_access) {
+                        Ok(file) => return Ok(file),
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e),
                     }
-                    let mut opts = OpenOptions::new();
-                    opts.read(read).write(true);
-                    let file = match opts.open(path) {
-                        Ok(file) => file,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e),
-                    };
-                    if !file.metadata()?.is_file() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("refusing to open non-regular file: {}", path.display()),
-                        ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    if let Some(invalid) = classify_non_regular_target_error(&wide, path, false) {
+                        return Err(invalid);
                     }
-                    return Ok(file);
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             }
@@ -1107,49 +1287,51 @@ mod imp {
         ))
     }
 
+    /// Atomically creates a brand-new exclusive file (`CREATE_NEW`) with a protected
+    /// owner-only DACL (`current user + SYSTEM`).
+    pub fn create_new_private_file(path: &Path, read: bool) -> io::Result<File> {
+        let wide = encode_windows_path(path)?;
+        let desired_access = if read {
+            GENERIC_READ | GENERIC_WRITE
+        } else {
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES
+        };
+        create_new_private_file_with_access(&wide, desired_access)
+    }
+
+    /// Opens an existing regular file without following symlinks, applies a protected
+    /// owner-only DACL on that exact handle, and returns the handle directly.
+    pub(crate) fn open_existing_private_file(path: &Path, read: bool) -> io::Result<File> {
+        let wide = encode_windows_path(path)?;
+        let desired_access = if read {
+            GENERIC_READ | GENERIC_WRITE
+        } else {
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES
+        };
+        open_existing_private_file_with_access(&wide, path, desired_access)
+    }
+
+    /// Opens an existing regular file or atomically creates a new one, ensuring the file
+    /// carries a protected owner-only DACL and rejecting symlinks or non-regular files.
+    pub fn open_or_create_private_file(path: &Path, read: bool) -> io::Result<File> {
+        let desired_access = if read {
+            GENERIC_READ | GENERIC_WRITE
+        } else {
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES
+        };
+        open_or_create_private_file_with_access(path, desired_access)
+    }
+
     /// Opens an existing regular file for appending or creates a new one with a protected
     /// owner-only DACL, rejecting symlinks or non-regular files.
     pub fn open_or_create_private_file_append(path: &Path) -> io::Result<File> {
-        for _ in 0..3 {
-            match create_new_private_file(path, false) {
-                Ok(file) => {
-                    drop(file);
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    match harden_private_file(path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-            let file = match OpenOptions::new().append(true).open(path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            if !file.metadata()?.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing to open non-regular file: {}", path.display()),
-                ));
-            }
-            return Ok(file);
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("could not open private append file: {}", path.display()),
-        ))
+        open_or_create_private_file_with_access(path, APPEND_FILE_ACCESS)
     }
 
     /// Reads the live Windows DACL of `path` (file or directory) without following symlinks.
     pub fn inspect_path_dacl(path: &Path) -> io::Result<WindowsDaclSnapshot> {
-        let file = OpenOptions::new()
-            .access_mode(READ_CONTROL)
-            .share_mode(FILE_SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
+        let wide = encode_windows_path(path)?;
+        let file = open_existing_raw(&wide, READ_CONTROL, ACL_OPEN_FLAGS)?;
 
         let mut dacl: *mut c_void = ptr::null_mut();
         let mut sd: *mut c_void = ptr::null_mut();
@@ -1237,6 +1419,7 @@ mod imp {
 
         let required_inherit = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8;
         let sid_offset = offset_of!(AccessAllowedAce, sid_start);
+        let min_ace_bytes = size_of::<AccessAllowedAce>().max(sid_offset + MIN_SID_BYTES);
 
         for index in 0..size_info.ace_count {
             let mut ace_ptr: *mut c_void = ptr::null_mut();
@@ -1258,33 +1441,41 @@ mod imp {
             }
 
             if header.ace_type != ACCESS_ALLOWED_ACE_TYPE
-                || usize::from(header.ace_size) < size_of::<AccessAllowedAce>()
+                || usize::from(header.ace_size) < min_ace_bytes
             {
                 snapshot.has_unexpected_trustees = true;
                 continue;
             }
 
             // SAFETY: `header.ace_type == ACCESS_ALLOWED_ACE_TYPE` and `ace_size` is verified
-            // to be at least `size_of::<AccessAllowedAce>()`.
+            // to be at least `min_ace_bytes` (covering `AccessAllowedAce` and the SID header).
             let ace = unsafe { ptr::read_unaligned(ace_ptr.cast::<AccessAllowedAce>()) };
             // SAFETY: `sid_offset` is the exact offset of `SidStart` within `AccessAllowedAce`,
             // which lies inside the ACE bounds checked above.
             let ace_sid: *const c_void = unsafe { ace_ptr.cast::<u8>().add(sid_offset).cast() };
-            // SAFETY: `ace_sid` points to the embedded SID of a valid Windows ACE inside `_sd_guard`.
+            // SAFETY: `ace_sid` points to at least `MIN_SID_BYTES` of the embedded SID inside
+            // `_sd_guard`.
             if unsafe { IsValidSid(ace_sid) } == 0 {
                 snapshot.has_unexpected_trustees = true;
                 continue;
             }
+            // SAFETY: `ace_sid` passed `IsValidSid` above and lives inside `_sd_guard`.
+            let ace_sid_len =
+                usize::try_from(unsafe { GetLengthSid(ace_sid) }).unwrap_or(usize::MAX);
+            if ace_sid_len == 0 || ace_sid_len > usize::from(header.ace_size) - sid_offset {
+                snapshot.has_unexpected_trustees = true;
+                continue;
+            }
 
-            // SAFETY: Both SID pointers are validated and alive for the duration of each comparison.
+            // SAFETY: Both SID pointers are validated, in-bounds, and alive for each comparison.
             let is_user = unsafe { EqualSid(ace_sid, current_user.as_ptr()) } != 0;
-            // SAFETY: Both SID pointers are validated and alive for the duration of each comparison.
+            // SAFETY: Both SID pointers are validated, in-bounds, and alive for each comparison.
             let is_system = unsafe { EqualSid(ace_sid, system.as_ptr()) } != 0;
-            // SAFETY: Both SID pointers are validated and alive for the duration of each comparison.
+            // SAFETY: Both SID pointers are validated, in-bounds, and alive for each comparison.
             let is_users = unsafe { EqualSid(ace_sid, users.as_ptr()) } != 0;
-            // SAFETY: Both SID pointers are validated and alive for the duration of each comparison.
+            // SAFETY: Both SID pointers are validated, in-bounds, and alive for each comparison.
             let is_everyone = unsafe { EqualSid(ace_sid, everyone.as_ptr()) } != 0;
-            // SAFETY: Both SID pointers are validated and alive for the duration of each comparison.
+            // SAFETY: Both SID pointers are validated, in-bounds, and alive for each comparison.
             let is_auth_users = unsafe { EqualSid(ace_sid, auth_users.as_ptr()) } != 0;
 
             if is_user && (ace.mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS {
@@ -1413,10 +1604,53 @@ mod tests {
         assert_eq!(extended.last().copied(), Some(0xD800));
     }
 
+    #[test]
+    fn select_windows_path_upgrades_short_relative_path_when_resolved_exceeds_threshold() {
+        let long_cwd = format!(r"C:\{}\dir", "a".repeat(235));
+        let resolved_long = format!(r"{long_cwd}\sub\shale.db");
+        assert!(resolved_long.encode_utf16().count() + 1 >= WINDOWS_EXTENDED_PATH_THRESHOLD);
+
+        // Short relative path whose resolved absolute path crosses 248 UTF-16 code units.
+        let selected =
+            select_windows_path_utf16(r"sub\shale.db".encode_utf16().collect(), false, || {
+                Ok(resolved_long.encode_utf16().collect())
+            })
+            .unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&selected),
+            format!(r"\\?\{resolved_long}")
+        );
+
+        // Short relative path inside a short CWD stays untouched.
+        let selected_short =
+            select_windows_path_utf16(r"sub\shale.db".encode_utf16().collect(), false, || {
+                Ok(r"C:\tmp\sub\shale.db".encode_utf16().collect())
+            })
+            .unwrap();
+        assert_eq!(String::from_utf16_lossy(&selected_short), r"sub\shale.db");
+
+        // Short absolute path stays untouched without invoking the resolver.
+        let selected_abs =
+            select_windows_path_utf16(r"C:\tmp\shale.db".encode_utf16().collect(), true, || {
+                panic!("short absolute path must not require resolution")
+            })
+            .unwrap();
+        assert_eq!(String::from_utf16_lossy(&selected_abs), r"C:\tmp\shale.db");
+
+        // Already-verbatim long path stays untouched without invoking the resolver.
+        let verbatim_long = format!(r"\\?\{resolved_long}");
+        let selected_verbatim =
+            select_windows_path_utf16(verbatim_long.encode_utf16().collect(), true, || {
+                panic!("verbatim path must not require resolution")
+            })
+            .unwrap();
+        assert_eq!(String::from_utf16_lossy(&selected_verbatim), verbatim_long);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_acl_helpers_create_and_harden_files_and_dirs() {
-        use std::io::Write as _;
+        use std::io::{Read as _, Write as _};
 
         let root = tempfile::tempdir().unwrap();
         let broad = root.path().join("broad");
@@ -1444,14 +1678,24 @@ mod tests {
             assert!(dacl.all_aces_inheritable);
         }
 
-        // open_or_create_private_file_append creates and appends privately in broad dir.
+        // open_or_create_private_file_append creates and appends privately in broad dir,
+        // and re-hardens an existing permissive file in place on a single handle.
         let log_path = broad.join("shale.log");
         {
             let mut log = open_or_create_private_file_append(&log_path).unwrap();
             log.write_all(b"line1\n").unwrap();
         }
+        let grant_log = std::process::Command::new("icacls")
+            .arg(&log_path)
+            .arg("/grant")
+            .arg("*S-1-5-32-545:M")
+            .output()
+            .unwrap();
+        assert!(grant_log.status.success());
+        assert!(inspect_path_dacl(&log_path).unwrap().has_builtin_users_ace);
         {
             let mut log = open_or_create_private_file_append(&log_path).unwrap();
+            assert!(log.metadata().unwrap().len() == 6);
             log.write_all(b"line2\n").unwrap();
         }
         assert_eq!(
@@ -1464,7 +1708,36 @@ mod tests {
         assert!(!log_dacl.has_unexpected_trustees);
         assert!(log_dacl.has_current_user_full_control && log_dacl.has_system_full_control);
 
-        // Directory hardening rejects regular files, and file hardening rejects directories.
+        // open_or_create_private_file (read=true and read=false) hardens an existing broad file
+        // on a single handle while preserving read/write/truncate/lock semantics.
+        let rw_path = broad.join("state.lock");
+        std::fs::write(&rw_path, b"seed").unwrap();
+        assert!(inspect_path_dacl(&rw_path).unwrap().has_builtin_users_ace);
+        {
+            let mut file = open_or_create_private_file(&rw_path, true).unwrap();
+            file.try_lock().unwrap();
+            let mut buf = String::new();
+            file.read_to_string(&mut buf).unwrap();
+            assert_eq!(buf, "seed");
+        }
+        let rw_dacl = inspect_path_dacl(&rw_path).unwrap();
+        assert!(rw_dacl.is_protected && !rw_dacl.has_builtin_users_ace);
+        assert!(!rw_dacl.has_unexpected_trustees);
+
+        let w_path = broad.join("direct.txt");
+        std::fs::write(&w_path, b"old-longer-content").unwrap();
+        assert!(inspect_path_dacl(&w_path).unwrap().has_builtin_users_ace);
+        {
+            let mut file = open_or_create_private_file(&w_path, false).unwrap();
+            file.set_len(0).unwrap();
+            file.write_all(b"new").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&w_path).unwrap(), "new");
+        let w_dacl = inspect_path_dacl(&w_path).unwrap();
+        assert!(w_dacl.is_protected && !w_dacl.has_builtin_users_ace);
+        assert!(!w_dacl.has_unexpected_trustees);
+
+        // Directory hardening rejects regular files, and file helpers reject directories.
         assert_eq!(
             harden_private_dir(&log_path).unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput
@@ -1473,5 +1746,96 @@ mod tests {
             harden_private_file(&nested).unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput
         );
+        assert_eq!(
+            open_or_create_private_file(&nested, false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_or_create_private_file(&nested, true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_or_create_private_file_append(&nested)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // NTFS directory junctions (which require no elevation) are rejected without following
+        // and without modifying the target directory's DACL.
+        let junction_target = broad.join("junction_target");
+        std::fs::create_dir(&junction_target).unwrap();
+        let junction = broad.join("junction_link");
+        let mklink = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&junction_target)
+            .output()
+            .unwrap();
+        assert!(
+            mklink.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&mklink.stderr)
+        );
+        assert_eq!(
+            harden_private_dir(&junction).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            harden_private_file(&junction).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_or_create_private_file(&junction, false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_or_create_private_file_append(&junction)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(
+            inspect_path_dacl(&junction_target)
+                .unwrap()
+                .has_builtin_users_ace,
+            "junction target DACL must remain untouched"
+        );
+
+        // File symlinks (when permitted by the host) are rejected without following or overwriting.
+        let link_target = broad.join("symlink_target.txt");
+        std::fs::write(&link_target, b"victim").unwrap();
+        let file_link = broad.join("file_symlink.txt");
+        if std::os::windows::fs::symlink_file(&link_target, &file_link).is_ok() {
+            assert_eq!(
+                harden_private_file(&file_link).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                open_or_create_private_file(&file_link, false)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                open_or_create_private_file_append(&file_link)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(std::fs::read_to_string(&link_target).unwrap(), "victim");
+            assert!(
+                inspect_path_dacl(&link_target)
+                    .unwrap()
+                    .has_builtin_users_ace,
+                "symlink target DACL must remain untouched"
+            );
+        }
     }
 }

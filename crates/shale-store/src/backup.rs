@@ -1076,15 +1076,17 @@ fn sync_dir(dir: &Path) {
 
 fn make_private_and_sync(path: &Path) -> StoreResult<()> {
     #[cfg(windows)]
-    {
-        crate::windows_acl::harden_private_file(path)?;
-    }
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+    let file = crate::windows_acl::open_existing_private_file(path, true)?;
+    #[cfg(not(windows))]
+    let file = {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file
+    };
     flush_or_fall_back(&file, file.sync_all())?;
     Ok(())
 }
