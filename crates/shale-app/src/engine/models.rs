@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -11,7 +11,8 @@ use shale_core::{
 use shale_providers::{ProviderError, discover_local_runtimes, discover_local_runtimes_at};
 
 use super::local_runtime::has_served_context;
-use super::providers::resolve_env_api_key;
+use super::providers::resolve_env_api_key_with;
+use super::request_snapshots::collect_default_kind_env_secrets_with;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
 
@@ -755,11 +756,20 @@ impl EngineState {
     }
 
     pub(super) async fn emit_providers_updated(self: &Arc<Self>) {
+        self.emit_providers_updated_with_env_lookup(|name| std::env::var(name).ok())
+            .await;
+    }
+
+    pub(super) async fn emit_providers_updated_with_env_lookup<F>(self: &Arc<Self>, env_lookup: F)
+    where
+        F: Fn(&str) -> Option<String> + Send + Sync + 'static,
+    {
         let gen_before = self
             .provider_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .generation;
+        let secret_snapshot = self.provider_secret_hydration_snapshot();
         let store = Arc::clone(&self.store);
         let secrets = Arc::clone(&self.secrets);
         match tokio::task::spawn_blocking(move || {
@@ -769,6 +779,8 @@ impl EngineState {
             let mut vision = HashMap::new();
             let mut session_only_provider_ids = Vec::new();
             let mut unreadable_provider_ids = Vec::new();
+            let mut keep_keychain_accounts = HashSet::new();
+            let mut env_secrets = HashMap::new();
             for cfg in &providers {
                 let saved = load_saved_vision(&store, cfg);
                 if !saved.is_empty() {
@@ -783,10 +795,17 @@ impl EngineState {
                 }
                 let is_unreadable = may_miss_key || stored_key.is_err();
                 let has_keychain = stored_key.unwrap_or(false);
+                if has_keychain || is_unreadable {
+                    keep_keychain_accounts.insert(cfg.keychain_account.clone());
+                }
                 if secrets.is_session_only(&cfg.keychain_account) {
                     session_only_provider_ids.push(cfg.id);
                 }
-                let has_env = resolve_env_api_key(cfg).is_some();
+                let env_key = resolve_env_api_key_with(cfg, &env_lookup);
+                let has_env = env_key.is_some();
+                if let Some(key) = env_key {
+                    env_secrets.insert(cfg.keychain_account.clone(), key);
+                }
                 if has_keychain || has_env {
                     configured_provider_ids.push(cfg.id);
                     if !configured_keys.contains(&cfg.kind) {
@@ -796,6 +815,7 @@ impl EngineState {
                     unreadable_provider_ids.push(cfg.id);
                 }
             }
+            collect_default_kind_env_secrets_with(&mut env_secrets, &env_lookup);
             Ok::<_, shale_store::StoreError>((
                 providers,
                 configured_keys,
@@ -803,6 +823,8 @@ impl EngineState {
                 session_only_provider_ids,
                 unreadable_provider_ids,
                 vision,
+                keep_keychain_accounts,
+                env_secrets,
             ))
         })
         .await
@@ -814,7 +836,14 @@ impl EngineState {
                 session_only_provider_ids,
                 unreadable_provider_ids,
                 vision,
+                keep_keychain_accounts,
+                env_secrets,
             ))) => {
+                self.reconcile_provider_snapshot_status(
+                    &secret_snapshot,
+                    &keep_keychain_accounts,
+                    env_secrets,
+                );
                 self.session_only_keys_shown
                     .store(!session_only_provider_ids.is_empty(), Ordering::SeqCst);
                 {

@@ -1155,6 +1155,8 @@ struct StoredExternalConfig {
     warnings: Vec<String>,
     /// Keychain accounts of the imported provider keys.
     key_accounts: Vec<String>,
+    /// Imported (or confirmed present) provider secrets for request snapshot scrubbing.
+    imported_provider_secrets: Vec<(String, SecretKey)>,
 }
 
 impl StoredExternalConfig {
@@ -1284,6 +1286,9 @@ fn import_provider_model(
         StoredKey::Missing => match secrets.set(&config.keychain_account, api_key) {
             Ok(()) => {
                 stored.key_accounts.push(config.keychain_account.clone());
+                stored
+                    .imported_provider_secrets
+                    .push((config.keychain_account.clone(), api_key.clone()));
                 None
             }
             Err(err) => Some(format!(
@@ -1291,11 +1296,21 @@ fn import_provider_model(
                 model.title
             )),
         },
-        StoredKey::Present(key) if key.expose().trim() == api_key.expose() => None,
-        StoredKey::Present(_) => Some(format!(
-            "Provider `{}`: kept the API key stored in Shale; the file has a different one for `{}`, enter it in Shale settings if you want to use it",
-            config.display_name, model.title
-        )),
+        StoredKey::Present(key) if key.expose().trim() == api_key.expose() => {
+            stored
+                .imported_provider_secrets
+                .push((config.keychain_account.clone(), key));
+            None
+        }
+        StoredKey::Present(key) => {
+            stored
+                .imported_provider_secrets
+                .push((config.keychain_account.clone(), key));
+            Some(format!(
+                "Provider `{}`: kept the API key stored in Shale; the file has a different one for `{}`, enter it in Shale settings if you want to use it",
+                config.display_name, model.title
+            ))
+        }
         StoredKey::Unreadable(reason) => Some(format!(
             "Provider `{}`: the API key for `{}` was not saved, because Shale cannot check whether one is stored already ({reason}); enter it in Shale settings if you want to use it",
             config.display_name, model.title
@@ -1420,7 +1435,11 @@ pub(super) async fn handle_import_external_config(
                 providers_imported,
                 warnings,
                 key_accounts: _,
+                imported_provider_secrets,
             } = stored;
+            for (account, secret) in imported_provider_secrets {
+                state.remember_provider_secret(account, secret);
+            }
             let mcp_servers_imported = added_servers.len();
             let servers_turned_off = added_servers.iter().filter(|srv| !srv.enabled).count();
             for srv in added_servers {
@@ -1431,10 +1450,12 @@ pub(super) async fn handle_import_external_config(
                 state.mcp.upsert_server(srv).await;
             }
             if mcp_servers_imported > 0 {
+                state.invalidate_mcp_snapshot_secrets();
                 state.emit_mcp_snapshot();
             }
             if providers_imported > 0 {
                 state.invalidate_provider_cache();
+                state.invalidate_provider_snapshot_hydration();
                 state.emit_providers_updated().await;
             }
             state.emit(CoreEvent::ExternalConfigImported {

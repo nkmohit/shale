@@ -830,6 +830,16 @@ fn stored_transport_json(conn: &Connection, id: &str) -> StoreResult<Option<Stri
         .optional()?)
 }
 
+/// Outcome of [`Store::list_mcp_servers_lenient`].
+#[derive(Debug, Default)]
+pub struct LenientMcpServers {
+    /// Servers whose SQLite rows were parsed (any individual secret-store lookup
+    /// failure is left empty rather than aborting the remaining entries).
+    pub servers: Vec<McpServerConfig>,
+    /// `true` if any row could not be decoded or any secret-store lookup failed.
+    pub had_errors: bool,
+}
+
 /// MCP server configurations. Secret values are stripped before anything touches
 /// SQLite and are kept in the [`shale_core::SecretStore`] under
 /// `mcp:<id>:env:<KEY>`, `mcp:<id>:header:<KEY>`, `mcp:<id>:url:query`,
@@ -850,7 +860,45 @@ impl Store {
     /// The value of an env or header key is `[REDACTED]` if a library file named the key
     /// and nobody has entered a value yet.
     pub fn list_mcp_servers(&self) -> StoreResult<Vec<McpServerConfig>> {
-        let rows = self.with_read_conn(|conn| {
+        let rows = self.read_mcp_server_rows()?;
+        rows.into_iter()
+            .map(|(id, name, json, enabled, timeout)| {
+                self.rehydrate_mcp_inner(id, name, &json, enabled, timeout, false)
+                    .map(|(server, _)| server)
+            })
+            .collect()
+    }
+
+    /// Best-effort variant of [`Self::list_mcp_servers`] used for request-snapshot
+    /// credential scrubbing: continues past per-secret keychain read failures or
+    /// corrupt rows so one unreadable server never disables scrubbing for the rest.
+    pub fn list_mcp_servers_lenient(&self) -> StoreResult<LenientMcpServers> {
+        let rows = self.read_mcp_server_rows()?;
+        let mut out = LenientMcpServers::default();
+        for (id, name, json, enabled, timeout) in rows {
+            match self.rehydrate_mcp_inner(id.clone(), name, &json, enabled, timeout, true) {
+                Ok((server, had_secret_error)) => {
+                    out.had_errors |= had_secret_error;
+                    out.servers.push(server);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        server_id = %id,
+                        error = %err,
+                        "skipping unreadable MCP server row during request snapshot scrubbing"
+                    );
+                    out.had_errors = true;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn read_mcp_server_rows(
+        &self,
+    ) -> StoreResult<Vec<(String, String, String, bool, Option<i64>)>> {
+        self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, name, transport_json, enabled, tool_timeout_secs FROM mcp_servers ORDER BY sort_order, name, id",
             )?;
@@ -865,12 +913,7 @@ impl Store {
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?)
-        })?;
-        rows.into_iter()
-            .map(|(id, name, json, enabled, timeout)| {
-                self.rehydrate_mcp(id, name, &json, enabled, timeout)
-            })
-            .collect()
+        })
     }
 
     /// Loads one MCP server with secrets rehydrated.
@@ -894,27 +937,40 @@ impl Store {
         })?;
         let (id, name, json, enabled, timeout) =
             row.ok_or_else(|| StoreError::not_found("mcp server", id))?;
-        self.rehydrate_mcp(id, name, &json, enabled, timeout)
+        self.rehydrate_mcp_inner(id, name, &json, enabled, timeout, false)
+            .map(|(server, _)| server)
     }
 
-    fn rehydrate_mcp(
+    fn rehydrate_mcp_inner(
         &self,
         id: String,
         name: String,
         json: &str,
         enabled: bool,
         tool_timeout_secs: Option<i64>,
-    ) -> StoreResult<McpServerConfig> {
+        lenient: bool,
+    ) -> StoreResult<(McpServerConfig, bool)> {
         let mut transport: McpTransport = parse_json("mcp transport", json)?;
         let secrets = self.secrets();
-        let fetch = |account: String| -> StoreResult<String> {
-            Ok(secrets
-                .get(&account)?
-                .map(|s| s.expose().to_owned())
-                .unwrap_or_default())
+        let mut had_secret_error = false;
+        let mut fetch = |account: String| -> StoreResult<String> {
+            match secrets.get(&account) {
+                Ok(opt) => Ok(opt.map(|s| s.expose().to_owned()).unwrap_or_default()),
+                Err(err) if lenient => {
+                    tracing::warn!(
+                        server_id = %id,
+                        account = %account,
+                        error = %err,
+                        "could not read MCP secret during request snapshot scrubbing"
+                    );
+                    had_secret_error = true;
+                    Ok(String::new())
+                }
+                Err(err) => Err(err.into()),
+            }
         };
         // Leaves the marker of a value that was never entered.
-        let fill = |value: &mut String, account: String| -> StoreResult<()> {
+        let mut fill = |value: &mut String, account: String| -> StoreResult<()> {
             if value != REDACTED_PLACEHOLDER {
                 *value = fetch(account)?;
             }
@@ -972,15 +1028,18 @@ impl Store {
                 };
             }
         }
-        Ok(McpServerConfig {
-            id,
-            name,
-            transport,
-            enabled,
-            tool_timeout_secs: tool_timeout_secs
-                .and_then(|v| u64::try_from(v).ok())
-                .map(|v| v.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS)),
-        })
+        Ok((
+            McpServerConfig {
+                id,
+                name,
+                transport,
+                enabled,
+                tool_timeout_secs: tool_timeout_secs
+                    .and_then(|v| u64::try_from(v).ok())
+                    .map(|v| v.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS)),
+            },
+            had_secret_error,
+        ))
     }
 
     /// Moves credentials that earlier versions stored in plaintext args or URL

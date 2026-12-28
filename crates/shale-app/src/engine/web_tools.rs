@@ -528,16 +528,17 @@ impl EngineState {
     pub(super) async fn emit_web_search_keys(&self) {
         let secrets = Arc::clone(&self.secrets);
         let listed = tokio::task::spawn_blocking(move || {
-            let configured: Vec<WebSearchBackend> = WebSearchBackend::ALL
-                .iter()
-                .copied()
-                .filter(|backend| {
-                    backend
-                        .keychain_account()
-                        .and_then(|account| secrets.get(account).ok().flatten())
-                        .is_some_and(|key| !key.is_empty())
-                })
-                .collect();
+            let mut configured: Vec<WebSearchBackend> = Vec::new();
+            let mut found_secrets: Vec<(String, SecretKey)> = Vec::new();
+            for backend in WebSearchBackend::ALL.iter().copied() {
+                if let Some(account) = backend.keychain_account()
+                    && let Some(key) = secrets.get(account).ok().flatten()
+                    && !key.is_empty()
+                {
+                    configured.push(backend);
+                    found_secrets.push((account.to_owned(), key));
+                }
+            }
             let session_only: Vec<WebSearchBackend> = configured
                 .iter()
                 .copied()
@@ -547,11 +548,12 @@ impl EngineState {
                         .is_some_and(|account| secrets.is_session_only(account))
                 })
                 .collect();
-            (configured, session_only)
+            (configured, session_only, found_secrets)
         })
         .await;
         match listed {
-            Ok((configured, session_only)) => {
+            Ok((configured, session_only, found_secrets)) => {
+                self.replace_web_search_secrets(found_secrets);
                 self.session_only_web_search_keys_shown
                     .store(!session_only.is_empty(), Ordering::SeqCst);
                 self.emit(CoreEvent::WebSearchKeysUpdated {

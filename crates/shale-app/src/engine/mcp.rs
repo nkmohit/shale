@@ -80,6 +80,7 @@ pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id
         );
         return;
     }
+    state.invalidate_mcp_snapshot_secrets();
     let store = Arc::clone(&state.store);
     let sid = server_id.clone();
     let result = tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await;
@@ -88,6 +89,7 @@ pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id
         Ok(Ok(_)) => {
             state.begin_always_allow_revocation(&server_id);
             state.mcp.remove_server(&server_id).await;
+            state.invalidate_mcp_snapshot_secrets();
             prune_saved_always_allow_for_server(state, &server_id).await;
             emit_paused_mcp_servers(state).await;
             state.emit_mcp_snapshot();
@@ -1590,6 +1592,7 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
             notify_argument_credentials(state, &rehydrated);
             state.begin_always_allow_revocation(&server_id);
             state.mcp.upsert_server(rehydrated).await;
+            state.invalidate_mcp_snapshot_secrets();
             prune_saved_always_allow_for_server(state, &server_id).await;
             emit_paused_mcp_servers(state).await;
             state.emit_mcp_snapshot();
@@ -1622,6 +1625,7 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
             }
         }
         Ok(Ok((Err(err), _))) => {
+            state.invalidate_mcp_snapshot_secrets();
             state.notify(
                 NotificationLevel::Error,
                 "MCP Reload Failed",
@@ -1787,6 +1791,7 @@ pub(super) fn dispatch_sign_in_mcp_server(state: &Arc<EngineState>, server_id: S
 async fn sign_in_and_connect(state: &Arc<EngineState>, server_id: &str) {
     let launcher = Arc::clone(&state.config.browser_opener.0);
     let signed_in = state.mcp.sign_in(server_id, launcher).await;
+    state.invalidate_mcp_snapshot_secrets();
     state.emit_mcp_snapshot();
     match signed_in {
         Ok(true) => {}
@@ -1819,6 +1824,7 @@ pub(super) async fn handle_sign_out_mcp_server(state: &Arc<EngineState>, server_
             format!("Server `{server_id}`: {err}"),
         );
     }
+    state.invalidate_mcp_snapshot_secrets();
     state.emit_mcp_snapshot();
 }
 
@@ -1834,6 +1840,7 @@ pub(super) async fn handle_set_mcp_oauth_client_id(
             format!("Could not save the OAuth client ID for `{server_id}`: {err}"),
         );
     }
+    state.invalidate_mcp_snapshot_secrets();
     state.emit_mcp_snapshot();
 }
 

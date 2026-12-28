@@ -911,6 +911,8 @@ struct EngineState {
     /// Result of the last scan for local servers, for windows that open later.
     last_runtime_scan: Mutex<Option<Vec<DiscoveredRuntimeSummary>>>,
     provider_cache: Mutex<ProviderClientCache>,
+    /// Active provider and web-search secrets observed in-session for exact-value snapshot scrubbing.
+    known_snapshot_secrets: Mutex<request_snapshots::KnownSnapshotSecrets>,
     /// Keychain accounts for which a `SaveApiKey` command is not finished yet.
     key_saves: Arc<KeySaves>,
     /// Whether the last `ProvidersUpdated` listed keys that are held in memory only.
@@ -1097,6 +1099,7 @@ impl ShaleEngine {
             tool_refusals: Mutex::new(HashSet::new()),
             last_runtime_scan: Mutex::new(None),
             provider_cache: Mutex::new(ProviderClientCache::default()),
+            known_snapshot_secrets: Mutex::new(request_snapshots::KnownSnapshotSecrets::default()),
             key_saves: Arc::default(),
             session_only_keys_shown: AtomicBool::new(false),
             session_only_web_search_keys_shown: AtomicBool::new(false),

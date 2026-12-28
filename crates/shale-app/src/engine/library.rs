@@ -186,8 +186,10 @@ impl EngineState {
         for server in added_servers {
             self.mcp.upsert_server(server).await;
         }
+        self.invalidate_mcp_snapshot_secrets();
         self.emit_mcp_snapshot();
         self.invalidate_provider_cache();
+        self.invalidate_provider_snapshot_hydration();
         self.emit_providers_updated().await;
         self.emit_conversations_loaded().await;
         self.emit_presets_updated().await;
