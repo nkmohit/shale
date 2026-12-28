@@ -1067,6 +1067,7 @@ struct LineQuoteTracker {
     pos: usize,
     in_double: bool,
     in_escaped_double: bool,
+    in_inner_escaped_double: bool,
 }
 
 impl LineQuoteTracker {
@@ -1077,6 +1078,7 @@ impl LineQuoteTracker {
             if c == b'\n' {
                 self.in_double = false;
                 self.in_escaped_double = false;
+                self.in_inner_escaped_double = false;
                 self.pos += 1;
                 continue;
             }
@@ -1087,10 +1089,13 @@ impl LineQuoteTracker {
                     if bs.is_multiple_of(2) {
                         self.in_double = !self.in_double;
                         self.in_escaped_double = false;
-                    } else if !self.in_double && bs % 4 == 1 {
-                        // Track JSON-escaped string quotes only outside an unescaped
-                        // double-quoted string; inside `"..."`, `\"` is a literal quote.
-                        self.in_escaped_double = !self.in_escaped_double;
+                        self.in_inner_escaped_double = false;
+                    } else if bs % 4 == 1 {
+                        if self.in_double {
+                            self.in_inner_escaped_double = !self.in_inner_escaped_double;
+                        } else {
+                            self.in_escaped_double = !self.in_escaped_double;
+                        }
                     }
                     self.pos = after + 1;
                     continue;
@@ -1101,6 +1106,7 @@ impl LineQuoteTracker {
             if c == b'"' {
                 self.in_double = !self.in_double;
                 self.in_escaped_double = false;
+                self.in_inner_escaped_double = false;
             }
             self.pos += 1;
         }
@@ -1114,6 +1120,10 @@ impl LineQuoteTracker {
         } else {
             None
         }
+    }
+
+    fn in_enclosing_escaped_double(&self) -> bool {
+        self.in_escaped_double || self.in_inner_escaped_double
     }
 }
 
@@ -1665,15 +1675,18 @@ enum ArrayEscapeMode {
 
 /// Peeks inside a bracketed array for an unquoted HTTP header value to detect whether its
 /// string elements are single-JSON-escaped (`\"...\"`) or double-JSON-escaped (`\\\"...\\\"`),
-/// skipping whitespace (including escaped `\n`/`\r`/`\t` for single-escaped and `\\n`/`\\r`/`\\t`
-/// for double-escaped), nested `[`/`{`, and leading primitives until the first quote or closing `]`.
-fn detect_array_escape_mode(bytes: &[u8], start: usize) -> ArrayEscapeMode {
+/// skipping whitespace (including escaped `\n`/`\r`/`\t` and `\\n`/`\\r`/`\\t`), nested `[`/`{`,
+/// and leading primitives until the first quote or closing `]`.
+fn detect_array_escape_mode(
+    bytes: &[u8],
+    start: usize,
+    in_enclosing_escaped_double: bool,
+) -> ArrayEscapeMode {
     let mut peek = start + 1;
     let mut bracket_depth = 1usize;
     let mut brace_depth = 0usize;
     let mut last_non_ws = b'[';
     let mut single_ws_ok = true;
-    let mut double_ws_ok = true;
     while peek < bytes.len() && bracket_depth > 0 {
         let c = bytes[peek];
         if matches!(c, b'\r' | b'\n') {
@@ -1692,17 +1705,20 @@ fn detect_array_escape_mode(bytes: &[u8], start: usize) -> ArrayEscapeMode {
                 if !matches!(last_non_ws, b'[' | b'{' | b',' | b':') {
                     return ArrayEscapeMode::Raw;
                 }
-                if bs % 4 == 1 && single_ws_ok {
+                if bs == 1 && single_ws_ok {
+                    if in_enclosing_escaped_double && is_escaped_json_closing_quote(bytes, peek + 1)
+                    {
+                        return ArrayEscapeMode::Raw;
+                    }
                     return ArrayEscapeMode::SingleEscaped;
                 }
-                if bs % 8 == 3 && double_ws_ok {
+                if bs == 3 {
                     return ArrayEscapeMode::DoubleEscaped;
                 }
                 return ArrayEscapeMode::Raw;
             }
             if matches!(bytes.get(peek + bs), Some(b'n' | b'r' | b't')) {
                 if bs % 2 == 1 {
-                    double_ws_ok = false;
                     peek += bs + 1;
                     continue;
                 }
@@ -1749,6 +1765,59 @@ fn skip_json_ws(bytes: &[u8], mut p: usize) -> usize {
     p
 }
 
+fn is_escaped_json_ws_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    match bytes.get(pos) {
+        Some(b' ' | b'\t' | b'\r' | b'\n') => Some(pos + 1),
+        Some(b'\\') if matches!(bytes.get(pos + 1), Some(b'n' | b'r' | b't')) => Some(pos + 2),
+        _ => None,
+    }
+}
+
+fn skip_escaped_json_ws(bytes: &[u8], mut p: usize) -> usize {
+    while let Some(next) = is_escaped_json_ws_at(bytes, p) {
+        p = next;
+    }
+    p
+}
+
+fn skip_escaped_json_ws_on_line(bytes: &[u8], mut p: usize) -> usize {
+    while p < bytes.len() {
+        if matches!(bytes[p], b' ' | b'\t' | b'\r') {
+            p += 1;
+            continue;
+        }
+        if bytes[p] == b'\\' && matches!(bytes.get(p + 1), Some(b'n' | b'r' | b't')) {
+            p += 2;
+            continue;
+        }
+        break;
+    }
+    p
+}
+
+fn skip_ws_for_json(bytes: &[u8], p: usize, escaped: bool) -> usize {
+    if escaped {
+        skip_escaped_json_ws(bytes, p)
+    } else {
+        skip_json_ws(bytes, p)
+    }
+}
+
+fn skip_closing_delimiters(bytes: &[u8], mut q: usize, escaped: bool) -> usize {
+    while q < bytes.len() {
+        if matches!(bytes[q], b'}' | b']' | b' ' | b'\t' | b'\r') {
+            q += 1;
+            continue;
+        }
+        if escaped && bytes[q] == b'\\' && matches!(bytes.get(q + 1), Some(b'n' | b'r' | b't')) {
+            q += 2;
+            continue;
+        }
+        break;
+    }
+    q
+}
+
 fn is_json_token_delimiter(byte: Option<u8>) -> bool {
     matches!(
         byte,
@@ -1756,7 +1825,12 @@ fn is_json_token_delimiter(byte: Option<u8>) -> bool {
     )
 }
 
-fn is_json_number_at(bytes: &[u8], mut p: usize) -> bool {
+fn is_json_token_delim_at(bytes: &[u8], pos: usize, escaped: bool) -> bool {
+    is_json_token_delimiter(bytes.get(pos).copied())
+        || (escaped && is_escaped_json_ws_at(bytes, pos).is_some())
+}
+
+fn scan_json_number_end(bytes: &[u8], mut p: usize, escaped: bool) -> Option<usize> {
     if bytes.get(p) == Some(&b'-') {
         p += 1;
     }
@@ -1768,7 +1842,7 @@ fn is_json_number_at(bytes: &[u8], mut p: usize) -> bool {
                 p += 1;
             }
         }
-        _ => return false,
+        _ => return None,
     }
     if bytes.get(p) == Some(&b'.') {
         p += 1;
@@ -1777,7 +1851,7 @@ fn is_json_number_at(bytes: &[u8], mut p: usize) -> bool {
             p += 1;
         }
         if p == frac_start {
-            return false;
+            return None;
         }
     }
     if matches!(bytes.get(p), Some(b'e' | b'E')) {
@@ -1790,29 +1864,325 @@ fn is_json_number_at(bytes: &[u8], mut p: usize) -> bool {
             p += 1;
         }
         if p == exp_start {
-            return false;
+            return None;
         }
     }
-    is_json_token_delimiter(bytes.get(p).copied())
+    is_json_token_delim_at(bytes, p, escaped).then_some(p)
 }
 
-fn is_json_value_start_at(bytes: &[u8], pos: usize) -> bool {
+/// Scans a raw JSON string starting at `bytes[pos] == b'"'` on the current line,
+/// returning `(end_pos, has_alpha)` where `end_pos` is immediately after its closing unescaped `"`
+/// and `has_alpha` reports whether the string contained any ASCII alphabetic byte.
+fn scan_json_string_end(bytes: &[u8], pos: usize) -> Option<(usize, bool)> {
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    let mut i = pos + 1;
+    let mut has_alpha = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if matches!(c, b'\r' | b'\n') {
+            return None;
+        }
+        if c == b'\\' {
+            let bs = count_backslashes(bytes, i);
+            if bs % 2 == 1 {
+                if i + bs >= bytes.len() || matches!(bytes[i + bs], b'\r' | b'\n') {
+                    return None;
+                }
+                has_alpha |= bytes[i + bs].is_ascii_alphabetic();
+                i += bs + 1;
+            } else {
+                i += bs;
+            }
+            continue;
+        }
+        if c == b'"' {
+            return Some((i + 1, has_alpha));
+        }
+        has_alpha |= c.is_ascii_alphabetic();
+        i += 1;
+    }
+    None
+}
+
+/// Scans a JSON-escaped string starting at `\"` (`bytes[pos..pos+2] == b"\\\""`) on the
+/// current line, returning `(end_pos, has_alpha)` where `end_pos` is immediately after its
+/// closing `\"` (`bs % 4 == 1`).
+fn scan_escaped_json_string_end(bytes: &[u8], pos: usize) -> Option<(usize, bool)> {
+    if bytes.get(pos) != Some(&b'\\') || bytes.get(pos + 1) != Some(&b'"') {
+        return None;
+    }
+    let mut i = pos + 2;
+    let mut has_alpha = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if matches!(c, b'\r' | b'\n' | b'"') {
+            return None;
+        }
+        if c == b'\\' {
+            let bs = count_backslashes(bytes, i);
+            if bytes.get(i + bs) == Some(&b'"') {
+                if bs % 4 == 3 {
+                    i += bs + 1;
+                    continue;
+                }
+                if bs % 4 == 1 {
+                    return Some((i + bs + 1, has_alpha));
+                }
+                return None;
+            }
+            i += bs;
+            continue;
+        }
+        has_alpha |= c.is_ascii_alphabetic();
+        i += 1;
+    }
+    None
+}
+
+fn is_json_string_start(bytes: &[u8], pos: usize, escaped: bool) -> bool {
+    if escaped {
+        bytes.get(pos) == Some(&b'\\') && bytes.get(pos + 1) == Some(&b'"')
+    } else {
+        bytes.get(pos) == Some(&b'"')
+    }
+}
+
+fn scan_json_string_end_for_mode(bytes: &[u8], pos: usize, escaped: bool) -> Option<(usize, bool)> {
+    if escaped {
+        scan_escaped_json_string_end(bytes, pos)
+    } else {
+        scan_json_string_end(bytes, pos)
+    }
+}
+
+enum JsonValueScan {
+    /// Complete JSON token ending at `end`; `has_alpha` is true iff any scanned string
+    /// contained an ASCII letter (meaning it could contain a sensitive header name).
+    EndedAt { end: usize, has_alpha: bool },
+    /// Confirmed valid open container/member prefix; caller accepts immediately to keep total work O(N).
+    PrefixValid,
+}
+
+fn scan_json_value(
+    bytes: &[u8],
+    pos: usize,
+    allow_colon: bool,
+    escaped: bool,
+    depth: u8,
+) -> Option<JsonValueScan> {
+    if is_json_string_start(bytes, pos, escaped) {
+        let (end, key_alpha) = scan_json_string_end_for_mode(bytes, pos, escaped)?;
+        let after = skip_ws_for_json(bytes, end, escaped);
+        if allow_colon && bytes.get(after) == Some(&b':') {
+            if depth == 0 {
+                return Some(JsonValueScan::PrefixValid);
+            }
+            let val_pos = skip_ws_for_json(bytes, after + 1, escaped);
+            return match scan_json_value(bytes, val_pos, false, escaped, depth - 1)? {
+                JsonValueScan::PrefixValid => Some(JsonValueScan::PrefixValid),
+                JsonValueScan::EndedAt { end, has_alpha } => Some(JsonValueScan::EndedAt {
+                    end,
+                    has_alpha: key_alpha || has_alpha,
+                }),
+            };
+        }
+        return match bytes.get(after) {
+            None | Some(b',' | b'}' | b']') => Some(JsonValueScan::EndedAt {
+                end,
+                has_alpha: key_alpha,
+            }),
+            _ => None,
+        };
+    }
+
     match bytes.get(pos) {
-        Some(b'"' | b'{' | b'[') => true,
-        Some(b't') => {
-            bytes[pos..].starts_with(b"true")
-                && is_json_token_delimiter(bytes.get(pos + 4).copied())
+        Some(b't') => (bytes[pos..].starts_with(b"true")
+            && is_json_token_delim_at(bytes, pos + 4, escaped))
+        .then_some(JsonValueScan::EndedAt {
+            end: pos + 4,
+            has_alpha: false,
+        }),
+        Some(b'f') => (bytes[pos..].starts_with(b"false")
+            && is_json_token_delim_at(bytes, pos + 5, escaped))
+        .then_some(JsonValueScan::EndedAt {
+            end: pos + 5,
+            has_alpha: false,
+        }),
+        Some(b'n') => (bytes[pos..].starts_with(b"null")
+            && is_json_token_delim_at(bytes, pos + 4, escaped))
+        .then_some(JsonValueScan::EndedAt {
+            end: pos + 4,
+            has_alpha: false,
+        }),
+        Some(b'-' | b'0'..=b'9') => {
+            scan_json_number_end(bytes, pos, escaped).map(|end| JsonValueScan::EndedAt {
+                end,
+                has_alpha: false,
+            })
         }
-        Some(b'f') => {
-            bytes[pos..].starts_with(b"false")
-                && is_json_token_delimiter(bytes.get(pos + 5).copied())
+        Some(b'{') => {
+            let mut cur = skip_ws_for_json(bytes, pos + 1, escaped);
+            if bytes.get(cur) == Some(&b'}') {
+                return Some(JsonValueScan::EndedAt {
+                    end: cur + 1,
+                    has_alpha: false,
+                });
+            }
+            let mut alpha_hops = 2u8;
+            let mut saw_alpha = false;
+            loop {
+                if !is_json_string_start(bytes, cur, escaped) {
+                    return None;
+                }
+                let (key_end, key_alpha) = scan_json_string_end_for_mode(bytes, cur, escaped)?;
+                let after_key = skip_ws_for_json(bytes, key_end, escaped);
+                if bytes.get(after_key) != Some(&b':') {
+                    return None;
+                }
+                if depth == 0 {
+                    return Some(JsonValueScan::PrefixValid);
+                }
+                let val_pos = skip_ws_for_json(bytes, after_key + 1, escaped);
+                match scan_json_value(bytes, val_pos, false, escaped, depth - 1)? {
+                    JsonValueScan::PrefixValid => return Some(JsonValueScan::PrefixValid),
+                    JsonValueScan::EndedAt {
+                        end: val_end,
+                        has_alpha: val_alpha,
+                    } => {
+                        let member_alpha = key_alpha || val_alpha;
+                        saw_alpha |= member_alpha;
+                        let after_val = skip_ws_for_json(bytes, val_end, escaped);
+                        match bytes.get(after_val) {
+                            Some(b'}') => {
+                                return Some(JsonValueScan::EndedAt {
+                                    end: after_val + 1,
+                                    has_alpha: saw_alpha,
+                                });
+                            }
+                            Some(b',') => {
+                                if member_alpha {
+                                    if alpha_hops == 0 {
+                                        return Some(JsonValueScan::PrefixValid);
+                                    }
+                                    alpha_hops -= 1;
+                                }
+                                cur = skip_ws_for_json(bytes, after_val + 1, escaped);
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
         }
-        Some(b'n') => {
-            bytes[pos..].starts_with(b"null")
-                && is_json_token_delimiter(bytes.get(pos + 4).copied())
+        Some(b'[') => {
+            let mut cur = skip_ws_for_json(bytes, pos + 1, escaped);
+            if bytes.get(cur) == Some(&b']') {
+                return Some(JsonValueScan::EndedAt {
+                    end: cur + 1,
+                    has_alpha: false,
+                });
+            }
+            if depth == 0 {
+                return (matches!(
+                    bytes.get(cur),
+                    Some(b'{' | b'[' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
+                ) || is_json_string_start(bytes, cur, escaped))
+                .then_some(JsonValueScan::PrefixValid);
+            }
+            let mut alpha_hops = 2u8;
+            let mut saw_alpha = false;
+            loop {
+                match scan_json_value(bytes, cur, false, escaped, depth - 1)? {
+                    JsonValueScan::PrefixValid => return Some(JsonValueScan::PrefixValid),
+                    JsonValueScan::EndedAt {
+                        end: elem_end,
+                        has_alpha,
+                    } => {
+                        saw_alpha |= has_alpha;
+                        let after = skip_ws_for_json(bytes, elem_end, escaped);
+                        match bytes.get(after) {
+                            Some(b']') => {
+                                return Some(JsonValueScan::EndedAt {
+                                    end: after + 1,
+                                    has_alpha: saw_alpha,
+                                });
+                            }
+                            Some(b',') => {
+                                if has_alpha {
+                                    if alpha_hops == 0 {
+                                        return Some(JsonValueScan::PrefixValid);
+                                    }
+                                    alpha_hops -= 1;
+                                }
+                                cur = skip_ws_for_json(bytes, after + 1, escaped);
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
         }
-        Some(b'-' | b'0'..=b'9') => is_json_number_at(bytes, pos),
-        _ => false,
+        _ => None,
+    }
+}
+
+/// Validates the JSON token sequence following `,` or `:` after a candidate closing quote.
+/// Caps hops across alphabetic strings (the only tokens that can contain sensitive headers)
+/// so worst-case total scanning remains strictly O(N) while rejecting arbitrarily long
+/// repeated punctuation/primitive runs inside non-JSON raw arrays.
+fn validate_json_tail_after_delim(
+    bytes: &[u8],
+    mut cur: usize,
+    mut allow_colon: bool,
+    escaped: bool,
+) -> bool {
+    let mut alpha_hops = 2u8;
+    loop {
+        let Some(scan) = scan_json_value(bytes, cur, allow_colon, escaped, 4) else {
+            return false;
+        };
+        match scan {
+            JsonValueScan::PrefixValid => return true,
+            JsonValueScan::EndedAt { end, has_alpha } => {
+                let after = skip_ws_for_json(bytes, end, escaped);
+                match bytes.get(after) {
+                    None => return true,
+                    Some(b'}' | b']') => {
+                        let q = skip_closing_delimiters(bytes, after + 1, escaped);
+                        match bytes.get(q) {
+                            None | Some(b'\n') => return true,
+                            Some(b'"') if escaped => {
+                                return is_outer_json_closing_quote(bytes, q);
+                            }
+                            Some(b',') => {
+                                if has_alpha {
+                                    if alpha_hops == 0 {
+                                        return true;
+                                    }
+                                    alpha_hops -= 1;
+                                }
+                                allow_colon = true;
+                                cur = skip_ws_for_json(bytes, q + 1, escaped);
+                            }
+                            _ => return false,
+                        }
+                    }
+                    Some(b',') => {
+                        if has_alpha {
+                            if alpha_hops == 0 {
+                                return true;
+                            }
+                            alpha_hops -= 1;
+                        }
+                        allow_colon = true;
+                        cur = skip_ws_for_json(bytes, after + 1, escaped);
+                    }
+                    _ => return false,
+                }
+            }
+        }
     }
 }
 
@@ -1824,17 +2194,53 @@ fn is_outer_json_closing_quote(bytes: &[u8], quote_idx: usize) -> bool {
     match bytes.get(p) {
         None | Some(b'\n') => true,
         Some(b'}' | b']') => {
-            let mut q = p + 1;
-            while q < bytes.len() && matches!(bytes[q], b'}' | b']' | b' ' | b'\t' | b'\r') {
-                q += 1;
-            }
+            let q = skip_closing_delimiters(bytes, p + 1, false);
             match bytes.get(q) {
                 None | Some(b'\n') => true,
-                Some(b',') => is_json_value_start_at(bytes, skip_json_ws(bytes, q + 1)),
+                Some(b',') => {
+                    validate_json_tail_after_delim(bytes, skip_json_ws(bytes, q + 1), true, false)
+                }
                 _ => false,
             }
         }
-        Some(b',' | b':') => is_json_value_start_at(bytes, skip_json_ws(bytes, p + 1)),
+        Some(b',') => {
+            validate_json_tail_after_delim(bytes, skip_json_ws(bytes, p + 1), true, false)
+        }
+        Some(b':') => {
+            validate_json_tail_after_delim(bytes, skip_json_ws(bytes, p + 1), false, false)
+        }
+        _ => false,
+    }
+}
+
+/// Escaped-JSON analogue of `is_outer_json_closing_quote`: detects when `\"` (with `quote_idx`
+/// pointing at the `"` byte) closes an enclosing JSON-escaped string (double-serialized JSON or
+/// standalone escaped-JSON fragments) rather than opening a `SingleEscaped` array string element.
+fn is_escaped_json_closing_quote(bytes: &[u8], quote_idx: usize) -> bool {
+    let p = skip_escaped_json_ws_on_line(bytes, quote_idx + 1);
+    match bytes.get(p) {
+        None | Some(b'\n') => true,
+        Some(b'"') => is_outer_json_closing_quote(bytes, p),
+        Some(b'}' | b']') => {
+            let q = skip_closing_delimiters(bytes, p + 1, true);
+            match bytes.get(q) {
+                None | Some(b'\n') => true,
+                Some(b'"') => is_outer_json_closing_quote(bytes, q),
+                Some(b',') => validate_json_tail_after_delim(
+                    bytes,
+                    skip_escaped_json_ws(bytes, q + 1),
+                    true,
+                    true,
+                ),
+                _ => false,
+            }
+        }
+        Some(b',') => {
+            validate_json_tail_after_delim(bytes, skip_escaped_json_ws(bytes, p + 1), true, true)
+        }
+        Some(b':') => {
+            validate_json_tail_after_delim(bytes, skip_escaped_json_ws(bytes, p + 1), false, true)
+        }
         _ => false,
     }
 }
@@ -1849,6 +2255,7 @@ fn scan_json_array_end(
     start: usize,
     key_quote: Option<HeaderQuote>,
     in_enclosing_double: bool,
+    in_enclosing_escaped_double: bool,
 ) -> Option<JsonArrayScan> {
     if bytes.get(start) != Some(&b'[') {
         return None;
@@ -1856,7 +2263,7 @@ fn scan_json_array_end(
     let escape_mode = if key_quote == Some(HeaderQuote::EscapedDouble) {
         ArrayEscapeMode::SingleEscaped
     } else if key_quote.is_none() {
-        detect_array_escape_mode(bytes, start)
+        detect_array_escape_mode(bytes, start, in_enclosing_escaped_double)
     } else {
         ArrayEscapeMode::Raw
     };
@@ -1869,7 +2276,6 @@ fn scan_json_array_end(
     let mut has_content = false;
     let mut structured = false;
     let mut saw_double_string = false;
-    let mut last_non_ws = b'[';
 
     let truncated = |end: usize, has_content: bool, structured: bool| -> Option<JsonArrayScan> {
         if key_quote.is_some() || structured || escape_mode != ArrayEscapeMode::Raw {
@@ -1901,7 +2307,6 @@ fn scan_json_array_end(
                             }
                             if bs % 4 == 1 {
                                 in_double = false;
-                                last_non_ws = b'"';
                                 idx += bs + 1;
                                 continue;
                             }
@@ -1929,7 +2334,6 @@ fn scan_json_array_end(
                             if bs % 8 == 3 {
                                 // Closing quote of an array string element (`\\\"`).
                                 in_double = false;
-                                last_non_ws = b'"';
                                 idx += bs + 1;
                                 continue;
                             }
@@ -1939,10 +2343,6 @@ fn scan_json_array_end(
                             }
                             // Even backslashes before an unescaped `"`: outer JSON string ended.
                             return truncated(idx + bs, has_content, structured);
-                        }
-                        if bs % 2 == 1 && matches!(bytes.get(idx + bs), Some(b'n' | b'r')) {
-                            // Outer JSON-escaped newline terminates the inner single-line payload.
-                            return truncated(idx + bs - 1, has_content, structured);
                         }
                         idx += bs;
                         continue;
@@ -1965,7 +2365,6 @@ fn scan_json_array_end(
                     }
                     if c == b'"' {
                         in_double = false;
-                        last_non_ws = b'"';
                     }
                     idx += 1;
                     continue;
@@ -1987,7 +2386,6 @@ fn scan_json_array_end(
             }
             if c == b'\'' {
                 in_single = false;
-                last_non_ws = b'\'';
             }
             idx += 1;
             continue;
@@ -2022,7 +2420,6 @@ fn scan_json_array_end(
                     }
                     has_content = true;
                     idx += bs;
-                    last_non_ws = b'\\';
                     continue;
                 }
                 if c == b'"' {
@@ -2059,12 +2456,15 @@ fn scan_json_array_end(
                         idx += bs + 1;
                         continue;
                     }
-                    if bs % 2 == 1 && matches!(bytes.get(idx + bs), Some(b'n' | b'r')) {
-                        return truncated(idx + bs - 1, has_content, structured);
+                    if bs % 2 == 1 && matches!(bytes.get(idx + bs), Some(b'n' | b'r' | b't')) {
+                        if bs > 1 {
+                            has_content = true;
+                        }
+                        idx += bs + 1;
+                        continue;
                     }
                     has_content = true;
                     idx += bs;
-                    last_non_ws = b'\\';
                     continue;
                 }
                 if c == b'"' {
@@ -2075,9 +2475,14 @@ fn scan_json_array_end(
                 if c == b'\\' && key_quote.is_none() && !saw_double_string {
                     let bs = count_backslashes(bytes, idx);
                     if bytes.get(idx + bs) == Some(&b'"') {
-                        // Keep `\"` / `\\\"` intact inside the enclosing JSON string on odd runs;
-                        // consume paired trailing `\\` right up to the outer closing `"` on even runs.
-                        if bs % 2 == 1 {
+                        // Consume paired trailing `\\` right up to an outer `"` on even runs, and
+                        // consume `4k` literal-backslash escapes before an inner closing `\"` on
+                        // `bs % 4 == 1` (e.g. `\\\\\"`), while preserving `bs % 4 == 3` (`\\\"`)
+                        // inside single-serialized JSON strings.
+                        if bs % 4 == 1 {
+                            return truncated(idx + bs - 1, has_content, structured);
+                        }
+                        if bs % 4 == 3 {
                             return truncated(idx, has_content, structured);
                         }
                         return truncated(idx + bs, has_content, structured);
@@ -2091,15 +2496,13 @@ fn scan_json_array_end(
                     }
                     has_content = true;
                     idx += bs;
-                    last_non_ws = b'\\';
                     continue;
                 }
                 if c == b'"' {
                     if key_quote.is_none()
                         && !saw_double_string
                         && in_enclosing_double
-                        && (!matches!(last_non_ws, b'[' | b'{' | b',' | b':')
-                            || is_outer_json_closing_quote(bytes, idx))
+                        && is_outer_json_closing_quote(bytes, idx)
                     {
                         return truncated(idx, has_content, structured);
                     }
@@ -2156,9 +2559,6 @@ fn scan_json_array_end(
                 return truncated(idx, has_content, structured);
             }
             _ => {}
-        }
-        if !c.is_ascii_whitespace() {
-            last_non_ws = c;
         }
         idx += 1;
     }
@@ -2285,7 +2685,7 @@ fn match_sensitive_header(
     let mut unquoted_scan_start = val_start;
     if quote.is_none() && bytes.get(val_start) == Some(&b'[') {
         if quoted_key.is_some() {
-            let scan = scan_json_array_end(bytes, val_start, quoted_key, false)?;
+            let scan = scan_json_array_end(bytes, val_start, quoted_key, false, false)?;
             if !scan.has_content || is_redacted_placeholder(&bytes[val_start..scan.end]) {
                 return None;
             }
@@ -2296,7 +2696,13 @@ fn match_sensitive_header(
             ));
         }
         quote_tracker.advance_to(bytes, i);
-        if let Some(scan) = scan_json_array_end(bytes, val_start, None, quote_tracker.in_double) {
+        if let Some(scan) = scan_json_array_end(
+            bytes,
+            val_start,
+            None,
+            quote_tracker.in_double,
+            quote_tracker.in_enclosing_escaped_double(),
+        ) {
             if is_redacted_placeholder(&bytes[val_start..scan.end]) {
                 return None;
             }
@@ -2434,7 +2840,7 @@ fn match_sensitive_json_kv(bytes: &[u8], i: usize) -> Option<(usize, usize, &'st
         return None;
     }
     if val_quote.is_none() && key_quote.is_some() && bytes.get(val_start) == Some(&b'[') {
-        let scan = scan_json_array_end(bytes, val_start, key_quote, false)?;
+        let scan = scan_json_array_end(bytes, val_start, key_quote, false, false)?;
         if !scan.has_content || is_redacted_placeholder(&bytes[val_start..scan.end]) {
             return None;
         }
@@ -4252,5 +4658,434 @@ mod tests {
         assert_eq!(inner["logs"][0], "X-Api-Key: [REDACTED]");
         assert_eq!(inner["logs"][999], "X-Api-Key: [REDACTED]");
         assert_eq!(redact_request_text(&scrubbed_double), scrubbed_double);
+    }
+
+    #[test]
+    fn preserves_outer_and_inner_json_for_double_serialized_truncated_header_arrays() {
+        let exact_repros = [
+            r#"{"raw": "{\"log\": \"X-Api-Key: [1, \", \"ok\": true}", "ok": 1}"#,
+            r#"{"raw": "{\"log\": \"X-Api-Key: [\", \"ok\": true}", "ok": 1}"#,
+            r#"{"raw": "{\"log\": \"X-Api-Key: [{\", \"ok\": true}", "ok": 1}"#,
+            r#"{"raw": "{\"log\": \"X-Api-Key: [1, \\\\\", \"ok\": true}", "ok": 1}"#,
+            r#"{"raw": "{\"log\": \"X-Api-Key: [\\\\\", \"ok\": true}", "ok": 1}"#,
+            r#"{"raw": "{\"log\": \"X-Api-Key: [1, \\\\\\\\\", \"ok\": true}", "ok": 1}"#,
+            r#"{"raw": "{\"log\": \"X-Api-Key: [[\", \"ok\": true}", "ok": 1}"#,
+            r#"{"raw": "{\"log\": \"X-Api-Key: [{}, \", \"ok\": true}", "ok": 1}"#,
+        ];
+
+        for input in exact_repros {
+            let once = redact_request_text(input);
+            let outer: Value =
+                serde_json::from_str(&once).expect("outer JSON must stay valid after redaction");
+            assert_eq!(outer["ok"], 1, "outer ok damaged for {input} -> {once}");
+            let inner_raw = outer["raw"].as_str().expect("raw must stay a JSON string");
+            let inner: Value = serde_json::from_str(inner_raw).unwrap_or_else(|e| {
+                panic!("inner JSON invalid ({e}) for {input} -> {once} (raw={inner_raw:?})")
+            });
+            assert_eq!(inner["ok"], true, "inner ok damaged for {inner_raw}");
+            assert_eq!(inner["log"], "X-Api-Key: [REDACTED]");
+            assert_eq!(redact_request_text(&once), once, "not idempotent: {once}");
+        }
+
+        // Standalone escaped-JSON fragments keep their enclosing escaped structure intact.
+        for (input, expected) in [
+            (
+                r#"{\"log\": \"X-Api-Key: [1, \", \"ok\": true}"#,
+                r#"{\"log\": \"X-Api-Key: [REDACTED]\", \"ok\": true}"#,
+            ),
+            (
+                r#"{\"log\": \"X-Api-Key: [\", \"ok\": true}"#,
+                r#"{\"log\": \"X-Api-Key: [REDACTED]\", \"ok\": true}"#,
+            ),
+            (
+                r#"{\"log\": \"X-Api-Key: [{\", \"ok\": true}"#,
+                r#"{\"log\": \"X-Api-Key: [REDACTED]\", \"ok\": true}"#,
+            ),
+            (
+                r#"{\"log\": \"X-Api-Key: [1, \\\\\", \"ok\": true}"#,
+                r#"{\"log\": \"X-Api-Key: [REDACTED]\", \"ok\": true}"#,
+            ),
+            (
+                r#"{\"logs\": [\"X-Api-Key: [1, \", \"ok\"]}"#,
+                r#"{\"logs\": [\"X-Api-Key: [REDACTED]\", \"ok\"]}"#,
+            ),
+            (
+                r#"{\"X-Api-Key: [1, \": \"val\"}"#,
+                r#"{\"X-Api-Key: [REDACTED]\": \"val\"}"#,
+            ),
+            (
+                "{\\\"log\\\": \\\"X-Api-Key: [1, \\\"}\nnormal next line",
+                "{\\\"log\\\": \\\"X-Api-Key: [REDACTED]\\\"}\nnormal next line",
+            ),
+        ] {
+            assert_redacts_idempotently(input, expected);
+        }
+
+        // Full double-serialization matrix across truncated array shapes, container shapes,
+        // and compact/pretty inner × outer JSON serialization.
+        let long_key = "k".repeat(400);
+        let truncated_headers = [
+            "X-Api-Key: [",
+            "X-Api-Key: [1, ",
+            "X-Api-Key: [1,\n",
+            "X-Api-Key: [{",
+            "X-Api-Key: [[",
+            "X-Api-Key: [{}, ",
+            r"X-Api-Key: [1, \",
+            r"X-Api-Key: [\",
+            r"X-Api-Key: [1, \\",
+            "X-Api-Key: [1, 2",
+        ];
+
+        for header in truncated_headers {
+            let mut key_obj = serde_json::Map::new();
+            key_obj.insert(header.to_owned(), json!("val"));
+            let mut multi_key_obj = serde_json::Map::new();
+            multi_key_obj.insert(header.to_owned(), json!("val"));
+            multi_key_obj.insert("next".to_owned(), json!(1));
+            let mut long_sibling_obj = serde_json::Map::new();
+            long_sibling_obj.insert("log".to_owned(), json!(header));
+            long_sibling_obj.insert(long_key.clone(), json!(true));
+
+            let inner_values = vec![
+                json!({ "log": header, "ok": true }),
+                json!({ "ok": true, "log": header }),
+                Value::Object(long_sibling_obj),
+                json!({ "logs": [header, "ok"] }),
+                json!([header, "second"]),
+                json!([header, "say \"hi\""]),
+                json!([header, 123]),
+                json!([header, -0.5e2]),
+                json!([header, true]),
+                json!([header, false]),
+                json!([header, null]),
+                json!([header, { "nested": 1 }]),
+                json!([header, [1, 2]]),
+                json!([header]),
+                json!({ "a": [{ "log": header }], "b": true }),
+                json!({ "a": [{ "log": header }] }),
+                Value::Object(key_obj),
+                Value::Object(multi_key_obj),
+                json!(header),
+            ];
+
+            for inner_val in inner_values {
+                for inner_str in [
+                    serde_json::to_string(&inner_val).expect("compact inner json"),
+                    serde_json::to_string_pretty(&inner_val).expect("pretty inner json"),
+                ] {
+                    let outer_val = json!({ "raw": inner_str, "ok": 1 });
+                    for payload in [
+                        serde_json::to_string(&outer_val).expect("compact outer json"),
+                        serde_json::to_string_pretty(&outer_val).expect("pretty outer json"),
+                    ] {
+                        let once = redact_request_text(&payload);
+                        let outer: Value = serde_json::from_str(&once).unwrap_or_else(|e| {
+                            panic!("outer JSON invalid ({e}) for {payload} -> {once}")
+                        });
+                        assert_eq!(outer["ok"], 1);
+                        let unwrapped = outer["raw"].as_str().expect("raw string must remain");
+                        let inner: Value = serde_json::from_str(unwrapped).unwrap_or_else(|e| {
+                            panic!("inner JSON invalid ({e}) for {payload} -> {once} (raw={unwrapped:?})")
+                        });
+                        assert!(
+                            unwrapped.contains(REDACTED),
+                            "missing [REDACTED] in unwrapped inner JSON: {payload} -> {unwrapped}"
+                        );
+                        let _ = inner;
+                        assert_eq!(redact_request_text(&once), once, "not idempotent: {once}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_non_json_lines_with_preceding_quote_or_escaped_quote_without_leaking_secrets() {
+        let secret = "real_secret_token_12345";
+
+        let raw_stray_quote_repros = [
+            (
+                r#"err " X-Api-Key: ["],", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: ["},", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [",", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [":", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"msg='hello "world' X-Api-Key: ["],", "real_secret_token_12345"]"#,
+                r#"msg='hello "world' X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",{", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",true,", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, 2 "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            // Extended adversarial punctuation & quote-alignment variants.
+            (
+                r#"err " X-Api-Key: [1, ",true ", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",false,", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",null,", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",123 ", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",true,true,true,123,", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",{}", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",{},", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",[]", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",[true]", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",[1, 2]", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",{", ":1}", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",{", ":1,", ":2", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [",", ":1}", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [",", ",", ",", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, "", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"msg='hello "world' X-Api-Key: [1, 2 "real_secret_token_12345"]"#,
+                r#"msg='hello "world' X-Api-Key: [REDACTED]"#,
+            ),
+        ];
+
+        for (input, expected) in raw_stray_quote_repros {
+            assert_redacts_idempotently(input, expected);
+            assert!(!expected.contains(secret), "{expected}");
+        }
+
+        // Same attacks with a stray `\"` inside a single-serialized JSON string.
+        let escaped_stray_quote_repros = [
+            r#"{"raw": "err \" X-Api-Key: [\"],\", \"real_secret_token_12345\"]"}"#,
+            r#"{"raw": "err \" X-Api-Key: [\"},\", \"real_secret_token_12345\"]"}"#,
+            r#"{"raw": "err \" X-Api-Key: [\",\", \"real_secret_token_12345\"]"}"#,
+            r#"{"raw": "err \" X-Api-Key: [\":\", \"real_secret_token_12345\"]"}"#,
+            r#"{"raw": "err \" X-Api-Key: [1, \",{\", \"real_secret_token_12345\"]"}"#,
+            r#"{"raw": "err \" X-Api-Key: [1, \",true,\", \"real_secret_token_12345\"]"}"#,
+            r#"{"raw": "err \" X-Api-Key: [\"\n  \"real_secret_token_12345\"]"}"#,
+        ];
+
+        for input in escaped_stray_quote_repros {
+            assert!(
+                serde_json::from_str::<Value>(input).is_ok(),
+                "input must be valid JSON: {input}"
+            );
+            let once = redact_request_text(input);
+            assert!(!once.contains(secret), "secret leaked: {input} -> {once}");
+            assert!(
+                serde_json::from_str::<Value>(&once).is_ok(),
+                "output must remain valid JSON: {input} -> {once}"
+            );
+            assert_eq!(once, r#"{"raw": "err \" X-Api-Key: [REDACTED]"}"#);
+            assert_eq!(redact_request_text(&once), once);
+        }
+
+        // Valid single-serialized JSON object keys with sibling keys still remain valid JSON.
+        for (input, expected) in [
+            (
+                r#"{"X-Api-Key: [1, ": "ok", "next": 1}"#,
+                r#"{"X-Api-Key: [REDACTED]": "ok", "next": 1}"#,
+            ),
+            (
+                r#"{"X-Api-Key: [1, 2": "ok", "next": 1}"#,
+                r#"{"X-Api-Key: [REDACTED]": "ok", "next": 1}"#,
+            ),
+            (
+                r#"["X-Api-Key: [1, ", true, "ok"]"#,
+                r#"["X-Api-Key: [REDACTED]", true, "ok"]"#,
+            ),
+        ] {
+            assert_redacts_idempotently(input, expected);
+            assert!(serde_json::from_str::<Value>(expected).is_ok());
+        }
+    }
+
+    #[test]
+    fn redacts_single_serialized_multiline_escaped_quote_header_arrays_without_leaking() {
+        let secret = "secret_val_12345";
+
+        // Exact Round 5 Finding 3 reproducers.
+        for input in [
+            r#"{"raw": "X-Api-Key: [1,\n  \\\"secret_val_12345\\\"\n]"}"#,
+            r#"{"raw": "X-Api-Key: [\n  \\\"secret_val_12345\\\"\n]"}"#,
+        ] {
+            assert!(serde_json::from_str::<Value>(input).is_ok());
+            assert_redacts_idempotently(input, r#"{"raw": "X-Api-Key: [REDACTED]"}"#);
+        }
+
+        // Extended single-serialized multiline `\"...\"` snippets (compact & pretty outer JSON).
+        let raw_snippets = [
+            format!("X-Api-Key: [1,\n  \\\"{secret}\\\"\n]"),
+            format!("X-Api-Key: [\n  \\\"{secret}\\\"\n]"),
+            format!("X-Api-Key: [\r\n\t\\\"{secret}\\\"\r\n]"),
+            format!("X-Api-Key: [{{\n  \\\"key\\\": \\\"{secret}\\\"\n}}]"),
+            format!("X-Api-Key: [[\n  \\\"{secret}\\\"\n]]"),
+            format!("X-Api-Key: [1,\n  \\\"{secret}\\\"\n]\nAccept: text/plain"),
+            format!("err \" X-Api-Key: [1,\n  \\\"{secret}\\\"\n]"),
+            format!("X-Api-Key: [1,\n  \\\"line1\n{secret}\\\"\n]"),
+        ];
+
+        for snippet in raw_snippets {
+            let obj = json!({ "raw": snippet, "ok": true });
+            for serialized in [
+                serde_json::to_string(&obj).expect("compact json"),
+                serde_json::to_string_pretty(&obj).expect("pretty json"),
+            ] {
+                let once = redact_request_text(&serialized);
+                assert!(
+                    !once.contains(secret),
+                    "secret leaked for {serialized} -> {once}"
+                );
+                assert!(once.contains(REDACTED), "missing placeholder: {once}");
+                let parsed: Value = serde_json::from_str(&once)
+                    .unwrap_or_else(|e| panic!("invalid JSON ({e}) for {serialized} -> {once}"));
+                assert_eq!(parsed["ok"], true);
+                assert_eq!(redact_request_text(&once), once, "not idempotent: {once}");
+            }
+        }
+
+        // Trailing next header line after closed multiline escaped-quote array is preserved.
+        let with_next_header =
+            r#"{"raw": "X-Api-Key: [1,\n  \\\"secret_val_12345\\\"\n]\nAccept: text/plain"}"#;
+        let expected_next_header = r#"{"raw": "X-Api-Key: [REDACTED]\nAccept: text/plain"}"#;
+        assert_redacts_idempotently(with_next_header, expected_next_header);
+        assert!(serde_json::from_str::<Value>(expected_next_header).is_ok());
+    }
+
+    #[test]
+    fn handles_adversarial_backslashes_repeated_commas_and_10k_truncated_arrays_in_linear_time() {
+        // 1. 50,000 backslashes before closing quotes in single- and double-serialized arrays.
+        let fifty_k_bs = "\\".repeat(50_000);
+        let single_bs = format!(r#"{{"log": "X-Api-Key: [1, {fifty_k_bs}", "ok": true}}"#);
+        let t0 = std::time::Instant::now();
+        let scrubbed_single = redact_request_text(&single_bs);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "50k single-serialized backslashes took too long: {:?}",
+            t0.elapsed()
+        );
+        let parsed_single: Value =
+            serde_json::from_str(&scrubbed_single).expect("50k single JSON valid");
+        assert_eq!(parsed_single["ok"], true);
+        assert_eq!(parsed_single["log"], "X-Api-Key: [REDACTED]");
+
+        let double_bs = format!(
+            r#"{{"raw": "{{\"log\": \"X-Api-Key: [1, {fifty_k_bs}\", \"ok\": true}}", "ok": 1}}"#
+        );
+        let t1 = std::time::Instant::now();
+        let scrubbed_double_bs = redact_request_text(&double_bs);
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(2),
+            "50k double-serialized backslashes took too long: {:?}",
+            t1.elapsed()
+        );
+        let outer_bs: Value =
+            serde_json::from_str(&scrubbed_double_bs).expect("50k double outer JSON valid");
+        let inner_bs: Value = serde_json::from_str(outer_bs["raw"].as_str().expect("raw string"))
+            .expect("50k double inner JSON valid");
+        assert_eq!(inner_bs["ok"], true);
+        assert_eq!(inner_bs["log"], "X-Api-Key: [REDACTED]");
+
+        // 2. 10,000 truncated double-serialized header arrays.
+        let count = 10_000usize;
+        let inner_vec: Vec<&str> = vec!["X-Api-Key: [1, "; count];
+        let inner_json = serde_json::to_string(&inner_vec).expect("serialize 10k inner");
+        let outer_json =
+            serde_json::to_string(&json!({ "raw": inner_json, "ok": 1 })).expect("serialize outer");
+        let t2 = std::time::Instant::now();
+        let scrubbed_10k = redact_request_text(&outer_json);
+        assert!(
+            t2.elapsed() < std::time::Duration::from_secs(3),
+            "10k truncated double-serialized arrays took too long: {:?}",
+            t2.elapsed()
+        );
+        let outer_10k: Value = serde_json::from_str(&scrubbed_10k).expect("10k outer valid");
+        let inner_10k: Value = serde_json::from_str(outer_10k["raw"].as_str().expect("raw string"))
+            .expect("10k inner valid");
+        assert_eq!(inner_10k.as_array().map(Vec::len), Some(count));
+        assert_eq!(inner_10k[0], "X-Api-Key: [REDACTED]");
+        assert_eq!(inner_10k[count - 1], "X-Api-Key: [REDACTED]");
+
+        // 3. Repeated quotes and commas after a stray quote (quadratic-rescanning regression check).
+        let repeated_commas = format!(
+            r#"err " X-Api-Key: [1, ",{}""real_secret_token_12345"]"#,
+            "true,".repeat(10_000)
+        );
+        let t3 = std::time::Instant::now();
+        let scrubbed_commas = redact_request_text(&repeated_commas);
+        assert!(
+            t3.elapsed() < std::time::Duration::from_secs(2),
+            "10k repeated comma primitives took too long: {:?}",
+            t3.elapsed()
+        );
+        assert!(!scrubbed_commas.contains("real_secret_token_12345"));
+
+        let repeated_quoted_commas = format!(
+            r#"err " X-Api-Key: [{} "real_secret_token_12345"]"#,
+            r#"",", "#.repeat(5_000)
+        );
+        let t4 = std::time::Instant::now();
+        let scrubbed_qcommas = redact_request_text(&repeated_quoted_commas);
+        assert!(
+            t4.elapsed() < std::time::Duration::from_secs(2),
+            "5k repeated quoted commas took too long: {:?}",
+            t4.elapsed()
+        );
+        assert!(!scrubbed_qcommas.contains("real_secret_token_12345"));
     }
 }

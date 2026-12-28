@@ -531,6 +531,7 @@ async fn scrubs_imported_external_config_provider_and_mcp_secrets_until_deleted(
     handle
         .send(AppCommand::ImportExternalConfig {
             source_path: zed_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .unwrap();
     let (imported_provider_id, imported_account) =
