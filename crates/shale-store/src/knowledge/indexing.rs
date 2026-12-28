@@ -15,15 +15,16 @@ use crate::error::{StoreError, StoreResult};
 use crate::repo::to_micros;
 use crate::windows_path::simplify_windows_path;
 
-use super::chunking::chunk_document;
+use super::chunking::chunk_document_for_path;
 use super::embeddings::{
     EmbedRun, compute_semantic_chunk_blobs, content_hash_hex, embed_chunk, quantize_embedding,
 };
+use super::extract::extract_by_format;
 use super::ingestion::{
-    DirIdentity, ExistingDoc, PendingDoc, PreparedChunk, ancestor_dirs,
-    check_indexable_without_reading, extract_plain_text, folder_created, is_missing,
-    may_still_exist, metadata_modified_unix, parent_dir, read_file_safely_within_root,
-    stat_file_safely_within_root, volume_id, walk_indexable_files,
+    DirIdentity, ExistingDoc, FileFormat, PendingDoc, PreparedChunk, ancestor_dirs,
+    check_indexable_without_reading, folder_created, is_missing, may_still_exist,
+    metadata_modified_unix, parent_dir, read_file_safely_within_root, stat_file_safely_within_root,
+    volume_id, walk_indexable_files,
 };
 use super::security::redact_secrets;
 use super::{
@@ -31,13 +32,6 @@ use super::{
     WRITE_BATCH_CHUNKS, WRITE_BATCH_DOCS, elapsed_ms,
 };
 use crate::pdf::{PdfTextError, read_pdf_text};
-
-/// Marks the stored content hash of a PDF with the extractor that read it.
-///
-/// Unchanged files are otherwise never read again, so an index built before fonts
-/// were decoded would keep its garbled text. Change this whenever PDF extraction
-/// changes enough that existing indexes should be rebuilt.
-const PDF_HASH_PREFIX: &str = "pdf2-";
 
 impl Store {
     /// Incrementally indexes all eligible files under a registered knowledge folder
@@ -511,9 +505,10 @@ impl Store {
             // If semantic embeddings are enabled and this document lacks matching
             // semantic vectors, re-index it so semantic vectors are populated —
             // unless the embedder already failed during this run (circuit breaker).
+            let hash_prefix = file.format.hash_prefix();
             if let Some(prev) = existing_docs.get(&rel_path)
                 && (prev.has_matching_semantic || embed_run.endpoint_unavailable())
-                && (!file.is_pdf || prev.content_hash.starts_with(PDF_HASH_PREFIX))
+                && (hash_prefix.is_empty() || prev.content_hash.starts_with(hash_prefix))
                 && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
                     &canonical_root,
                     &file.path,
@@ -560,11 +555,11 @@ impl Store {
                 }
             };
 
-            // Compute content hash before text decoding/PDF parsing so unchanged files
+            // Compute content hash before text decoding/extraction so unchanged files
             // inside the same-second window or with touched mtime skip parsing.
             let mut content_hash = content_hash_hex(&bytes);
-            if file.is_pdf {
-                content_hash.insert_str(0, PDF_HASH_PREFIX);
+            if !hash_prefix.is_empty() {
+                content_hash.insert_str(0, hash_prefix);
             }
             if let Some(prev) = existing_docs.get(&rel_path)
                 && (prev.has_matching_semantic || embed_run.endpoint_unavailable())
@@ -586,7 +581,7 @@ impl Store {
                 continue;
             }
 
-            let extracted = if file.is_pdf {
+            let extracted = if file.format == FileFormat::Pdf {
                 match read_pdf_text(&bytes) {
                     Ok(pdf) => {
                         if pdf.is_incomplete {
@@ -614,7 +609,7 @@ impl Store {
                     }
                 }
             } else {
-                extract_plain_text(&bytes).map(|decoded| (decoded.text, decoded.doubt))
+                extract_by_format(file.format, &bytes)
             };
             let (text, doubt) = match extracted {
                 Ok(extracted) => extracted,
@@ -631,7 +626,7 @@ impl Store {
             // Redact high-confidence secrets before chunking, embedding, or persisting to SQLite.
             let redacted_text = redact_secrets(&text);
             let line_count = redacted_text.lines().count();
-            let raw_chunks = chunk_document(&redacted_text);
+            let raw_chunks = chunk_document_for_path(&rel_path, &redacted_text);
             if raw_chunks.is_empty() {
                 skipped_files.push(KnowledgeSkippedFile {
                     relative_path: rel_path,

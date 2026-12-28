@@ -21,11 +21,55 @@ use super::{
 // Directory walker, binary filter, and pure-Rust PDF text-stream extraction
 // ---------------------------------------------------------------------------
 
+/// Recognized document format classified by lowercase file extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileFormat {
+    PlainText,
+    Html,
+    Xml,
+    Csv,
+    Tsv,
+    Pdf,
+    Docx,
+    Epub,
+}
+
+impl FileFormat {
+    pub(super) fn from_extension(ext_lower: &str) -> Option<Self> {
+        match ext_lower {
+            "pdf" => Some(Self::Pdf),
+            "docx" => Some(Self::Docx),
+            "epub" => Some(Self::Epub),
+            "html" | "htm" => Some(Self::Html),
+            "xml" => Some(Self::Xml),
+            "csv" => Some(Self::Csv),
+            "tsv" => Some(Self::Tsv),
+            other if TEXT_EXTENSIONS.contains(&other) => Some(Self::PlainText),
+            _ => None,
+        }
+    }
+
+    /// Extractor version prefix prepended to the stored content hash so unchanged
+    /// files on disk are re-indexed automatically when their extractor changes.
+    pub(super) const fn hash_prefix(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf2-",
+            Self::Html => "html1-",
+            Self::Xml => "xml1-",
+            Self::Csv => "csv1-",
+            Self::Tsv => "tsv1-",
+            Self::Docx => "docx1-",
+            Self::Epub => "epub1-",
+            Self::PlainText => "",
+        }
+    }
+}
+
 pub(super) struct DiscoveredFile {
     pub(super) path: PathBuf,
     /// Forward-slash-normalized path below the root.
     pub(super) relative_path: String,
-    pub(super) is_pdf: bool,
+    pub(super) format: FileFormat,
 }
 
 /// Result of a folder walk, including the parts of the tree it did not see.
@@ -366,10 +410,9 @@ pub(super) fn walk_indexable_files_with_limits(
                     continue;
                 };
                 let ext_lower = ext.to_ascii_lowercase();
-                let is_pdf = ext_lower == "pdf";
-                if !is_pdf && !TEXT_EXTENSIONS.contains(&ext_lower.as_str()) {
+                let Some(format) = FileFormat::from_extension(&ext_lower) else {
                     continue;
-                }
+                };
                 if !is_valid_name {
                     walk.skip(rel_path, KnowledgeSkipReason::UnsupportedName);
                 } else if evicted_name.is_some() {
@@ -378,7 +421,7 @@ pub(super) fn walk_indexable_files_with_limits(
                     child_files.push(DiscoveredFile {
                         path: entry_path,
                         relative_path: rel_path,
-                        is_pdf,
+                        format,
                     });
                 }
             }

@@ -34,6 +34,7 @@ mod citations;
 mod embeddings;
 mod evidence;
 mod external;
+pub mod extract;
 mod indexing;
 mod ingestion;
 mod overrides;
@@ -49,13 +50,19 @@ mod vector_memory;
 pub use crate::pdf::{
     PdfInfo, PdfText, PdfTextError, extract_pdf_text, inspect_pdf, read_pdf_text,
 };
-pub use chunking::chunk_document;
+pub use chunking::{ChunkLanguage, chunk_document, chunk_document_for_path};
 pub use citations::{CitedContext, format_cited_context};
 pub use embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
     normalize_f32_vector, quantize_embedding,
 };
 pub use external::{ExternalText, format_external_prompt, format_external_resource};
+pub use extract::{
+    ExtractError, MAX_ARCHIVE_INPUT_BYTES, MAX_EXTRACTED_TEXT_BYTES, MAX_XML_DEPTH, MAX_XML_NODES,
+    MAX_ZIP_COMPRESSION_RATIO, MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES,
+    MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES, extract_csv_text, extract_docx_text, extract_epub_text,
+    extract_tsv_text, extract_xml_text, strip_html_to_text, strip_html_to_text_bounded,
+};
 pub use preview::{BroadRoot, KnowledgeFolderPreview, broad_root, preview_knowledge_folder};
 pub use security::{is_sensitive_file_name, redact_secrets};
 pub use source_status::{KnowledgeSourceError, resolve_knowledge_source_within_root};
@@ -196,10 +203,12 @@ const SKIPPED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
-/// Supported lowercase file extensions (excluding `.pdf`, handled separately).
+/// Supported lowercase text/markup/tabular file extensions (container formats `.pdf`,
+/// `.docx`, and `.epub` are handled via dedicated archive/stream extractors).
 const TEXT_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "c", "cpp", "h", "hpp", "sql", "sh", "css",
-    "html", "md", "markdown", "txt", "rst", "toml", "json", "yaml", "yml",
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "c", "cpp", "h", "hpp",
+    "sql", "sh", "css", "html", "htm", "xml", "csv", "tsv", "md", "markdown", "txt", "rst", "toml",
+    "json", "yaml", "yml",
 ];
 
 /// Common English stop words de-emphasized in lexical vector hashing and OR-fallback FTS5.
