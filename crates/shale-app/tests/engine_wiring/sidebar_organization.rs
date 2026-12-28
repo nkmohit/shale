@@ -371,3 +371,153 @@ async fn add_conversation_tag_at_limit_emits_warning_notification() {
 
     handle.shutdown_and_wait().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_search_engine_enforces_archived_tag_folder_subtree_and_group_expansion() {
+    use shale_core::{Conversation, Folder, Message, SearchArchivedScope, SearchSort, WindowId};
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+
+    let root = Folder::new("Root", 0);
+    let mut child = Folder::new("Child", 0);
+    child.parent_id = Some(root.id);
+    let other = Folder::new("Other", 1);
+    store.create_folder(&root).unwrap();
+    store.create_folder(&child).unwrap();
+    store.create_folder(&other).unwrap();
+
+    let mut active = Conversation::new("Active Chat");
+    active.folder_id = Some(child.id);
+    active.tags = vec!["rust".into()];
+    store.create_conversation(&active).unwrap();
+    store
+        .insert_message(&Message::user(active.id, None, "topaz active needle"))
+        .unwrap();
+
+    let mut archived = Conversation::new("Archived Chat");
+    archived.folder_id = Some(child.id);
+    archived.archived = true;
+    archived.tags = vec!["rust".into()];
+    store.create_conversation(&archived).unwrap();
+    store
+        .insert_message(&Message::user(archived.id, None, "topaz archived one"))
+        .unwrap();
+    store
+        .insert_message(&Message::user(archived.id, None, "topaz archived two"))
+        .unwrap();
+
+    let mut outside = Conversation::new("Outside Chat");
+    outside.folder_id = Some(other.id);
+    outside.tags = vec!["rust".into()];
+    store.create_conversation(&outside).unwrap();
+    store
+        .insert_message(&Message::user(outside.id, None, "topaz outside needle"))
+        .unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let window_id = WindowId::new();
+
+    // 1. Folder subtree (root -> child) + tag + Exclude archived returns only `active`.
+    handle
+        .send(AppCommand::SearchConversations {
+            window_id,
+            request_seq: 1,
+            query: "topaz".into(),
+            limit: 50,
+            role: None,
+            has_code: false,
+            sort: SearchSort::Relevance,
+            group_by_conversation: false,
+            offset: 0,
+            archived: SearchArchivedScope::Exclude,
+            tag: Some("rust".into()),
+            folder_id: Some(root.id),
+        })
+        .unwrap();
+    let hits = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::SearchResults {
+            request_seq: 1,
+            hits,
+            ..
+        } => Some(hits),
+        _ => None,
+    })
+    .await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].conversation_id, active.id);
+    assert!(!hits[0].archived);
+    assert_eq!(hits[0].folder_id, Some(child.id));
+    assert_eq!(hits[0].tags, vec!["rust"]);
+
+    // 2. Grouped search with `Only` archived returns `archived` with `more_in_conversation == 1`,
+    //    and expanding `SearchConversationHits` with `Only` returns both archived messages!
+    handle
+        .send(AppCommand::SearchConversations {
+            window_id,
+            request_seq: 2,
+            query: "topaz".into(),
+            limit: 50,
+            role: None,
+            has_code: false,
+            sort: SearchSort::Relevance,
+            group_by_conversation: true,
+            offset: 0,
+            archived: SearchArchivedScope::Only,
+            tag: Some("rust".into()),
+            folder_id: Some(root.id),
+        })
+        .unwrap();
+    let grouped = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::SearchResults {
+            request_seq: 2,
+            hits,
+            ..
+        } => Some(hits),
+        _ => None,
+    })
+    .await;
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[0].conversation_id, archived.id);
+    assert!(grouped[0].archived);
+    assert_eq!(grouped[0].more_in_conversation, 1);
+
+    handle
+        .send(AppCommand::SearchConversationHits {
+            window_id,
+            request_seq: 2,
+            group_seq: 1,
+            query: "topaz".into(),
+            conversation_id: archived.id,
+            limit: 50,
+            offset: 0,
+            role: None,
+            has_code: false,
+            sort: SearchSort::Relevance,
+            archived: SearchArchivedScope::Only,
+            tag: Some("rust".into()),
+            folder_id: Some(root.id),
+        })
+        .unwrap();
+    let expanded = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::SearchConversationHits {
+            group_seq: 1,
+            conversation_id,
+            hits,
+            ..
+        } if conversation_id == archived.id => Some(hits),
+        _ => None,
+    })
+    .await;
+    assert_eq!(expanded.len(), 2);
+    assert!(expanded.iter().all(|h| h.archived));
+
+    handle.shutdown_and_wait().await;
+}

@@ -11,11 +11,11 @@ use chrono::Utc;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, ArenaRequest, ArenaSessionSummary, ArenaTarget, AutoTitleMode, ConversationId,
-    ConversationTree, CoreEvent, CostPeriod, GlobalHotkeyState, MentionCategory, MessageId,
-    MessageStatus, NoticeScope, NotificationLevel, PromptLibrary, ProviderId, ProviderKind,
-    RatedReply, Role, SearchIndexStatus, ToolApprovalState, ToolCallRecord, UpdateCheckStatus,
-    estimate_message_tokens, estimate_tokens, fold_for_match, is_builtin_theme_name,
-    move_text_to_reasoning,
+    ConversationTree, CoreEvent, CostPeriod, FolderId, GlobalHotkeyState, MentionCategory,
+    MessageId, MessageStatus, NoticeScope, NotificationLevel, PromptLibrary, ProviderId,
+    ProviderKind, RatedReply, Role, SearchIndexStatus, ToolApprovalState, ToolCallRecord,
+    UpdateCheckStatus, estimate_message_tokens, estimate_tokens, fold_for_match,
+    is_builtin_theme_name, move_text_to_reasoning,
 };
 
 use super::ShaleUiState;
@@ -176,6 +176,33 @@ impl ShaleUiState {
                 conversations,
                 folders,
             } => {
+                let query_active = !self.search_query.trim().is_empty();
+                let conv_meta_changed = if self.conversations_loaded && query_active {
+                    let prev_meta: HashMap<ConversationId, (bool, Option<FolderId>, &[String])> =
+                        self.conversations
+                            .iter()
+                            .map(|c| (c.id, (c.archived, c.folder_id, c.tags.as_slice())))
+                            .collect();
+                    conversations.iter().any(|c| {
+                        prev_meta.get(&c.id).is_some_and(|&(arch, fid, tags)| {
+                            arch != c.archived || fid != c.folder_id || tags != c.tags.as_slice()
+                        })
+                    })
+                } else {
+                    false
+                };
+                let folder_tree_changed = if self.conversations_loaded
+                    && self.global_search_folder_filter.is_some()
+                    && query_active
+                {
+                    let prev_parents: HashMap<FolderId, Option<FolderId>> =
+                        self.folders.iter().map(|f| (f.id, f.parent_id)).collect();
+                    let next_parents: HashMap<FolderId, Option<FolderId>> =
+                        folders.iter().map(|f| (f.id, f.parent_id)).collect();
+                    prev_parents != next_parents
+                } else {
+                    false
+                };
                 if conversations.is_empty() {
                     self.accept_initial_conversation = false;
                 }
@@ -194,6 +221,21 @@ impl ShaleUiState {
                 }
                 if self.selected_conversation_ids.is_empty() {
                     self.bulk_move_picker_open = false;
+                }
+                let folder_filter_pruned = self
+                    .global_search_folder_filter
+                    .is_some_and(|fid| !self.folders.iter().any(|f| f.id == fid));
+                if folder_filter_pruned {
+                    self.global_search_folder_filter = None;
+                }
+                let hits_meta_changed = self.sync_search_hits_from_conversations();
+                if (folder_filter_pruned
+                    || conv_meta_changed
+                    || hits_meta_changed
+                    || folder_tree_changed)
+                    && query_active
+                {
+                    effect.repeat_global_search = true;
                 }
                 self.bump_sidebar_generation();
             }
@@ -291,11 +333,15 @@ impl ShaleUiState {
             CoreEvent::ConversationUpdated { mut conversation } => {
                 self.keep_unconfirmed_selection(&mut conversation);
                 let mut leaf_changed = false;
+                let mut search_meta_changed = false;
                 let is_active = self.active_conversation_id() == Some(conversation.id);
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation.id
                 {
                     leaf_changed = tree.conversation().active_leaf != conversation.active_leaf;
+                    search_meta_changed = tree.conversation().folder_id != conversation.folder_id
+                        || tree.conversation().archived != conversation.archived
+                        || tree.conversation().tags != conversation.tags;
                     // The chat was moved, or a preset was picked for it in another window.
                     if tree.conversation().preset_over_workspace()
                         != conversation.preset_over_workspace()
@@ -310,6 +356,13 @@ impl ShaleUiState {
                     self.reconcile_artifact_pane_for_active_branch();
                     effect.reset_scroller = Some(self.active_message_count());
                 }
+                let hits_meta_changed = self.sync_search_hit_metadata(
+                    conversation.id,
+                    &conversation.title,
+                    conversation.archived,
+                    conversation.folder_id,
+                    &conversation.tags,
+                );
                 let mut needs_sort = false;
                 let mut sidebar_changed = false;
                 if let Some(summary) = self
@@ -319,11 +372,12 @@ impl ShaleUiState {
                 {
                     needs_sort = summary.pinned != conversation.pinned
                         || summary.updated_at != conversation.updated_at;
-                    sidebar_changed = needs_sort
-                        || summary.title != conversation.title
-                        || summary.folder_id != conversation.folder_id
+                    let summary_meta_changed = summary.folder_id != conversation.folder_id
                         || summary.archived != conversation.archived
                         || summary.tags != conversation.tags;
+                    search_meta_changed |= summary_meta_changed;
+                    sidebar_changed =
+                        needs_sort || summary_meta_changed || summary.title != conversation.title;
                     summary.title = conversation.title;
                     summary.folder_id = conversation.folder_id;
                     summary.pinned = conversation.pinned;
@@ -331,6 +385,11 @@ impl ShaleUiState {
                     summary.tags = conversation.tags;
                     summary.preset_id = conversation.preset_id;
                     summary.updated_at = conversation.updated_at;
+                }
+                if (search_meta_changed || hits_meta_changed)
+                    && !self.search_query.trim().is_empty()
+                {
+                    effect.repeat_global_search = true;
                 }
                 if needs_sort {
                     sort_conversation_summaries(&mut self.conversations);
@@ -354,10 +413,26 @@ impl ShaleUiState {
                 self.forget_unsaved_selection(conversation_id, preset_id, &model, &params);
             }
             CoreEvent::ConversationSummaryUpdated { summary } => {
+                let hits_meta_changed = self.sync_search_hit_metadata(
+                    summary.id,
+                    &summary.title,
+                    summary.archived,
+                    summary.folder_id,
+                    &summary.tags,
+                );
+                let mut search_meta_changed = false;
                 if let Some(existing) = self.conversations.iter_mut().find(|c| c.id == summary.id) {
+                    search_meta_changed = existing.folder_id != summary.folder_id
+                        || existing.archived != summary.archived
+                        || existing.tags != summary.tags;
                     *existing = summary;
                 } else {
                     self.conversations.push(summary);
+                }
+                if (search_meta_changed || hits_meta_changed)
+                    && !self.search_query.trim().is_empty()
+                {
+                    effect.repeat_global_search = true;
                 }
                 sort_conversation_summaries(&mut self.conversations);
                 self.bump_sidebar_generation();

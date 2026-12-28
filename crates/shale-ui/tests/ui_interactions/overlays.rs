@@ -120,6 +120,9 @@ fn hit_for(tree: &ConversationTree, message_id: MessageId) -> SearchHit {
         has_code: false,
         source: shale_core::SearchHitSource::Content,
         more_in_conversation: 0,
+        archived: false,
+        folder_id: None,
+        tags: Vec::new(),
     }
 }
 
@@ -1261,6 +1264,9 @@ fn global_search_multi_window_interleaved_out_of_order_delivery(cx: &mut TestApp
         has_code: false,
         source: shale_core::SearchHitSource::Content,
         more_in_conversation: 0,
+        archived: false,
+        folder_id: None,
+        tags: Vec::new(),
     };
     let hit_a1 = make_hit("Alpha Stale", "alpha stale hit");
     let hit_b1 = make_hit("Beta Current", "beta current hit");
@@ -3164,6 +3170,9 @@ fn global_search_filter_chips_requery_engine_with_sql_filters(cx: &mut TestAppCo
         has_code: true,
         source: shale_core::SearchHitSource::Content,
         more_in_conversation: 0,
+        archived: false,
+        folder_id: None,
+        tags: Vec::new(),
     }];
     let (handle, view, commands) = mount_window(cx, state);
     let search_cmds = || {
@@ -3255,6 +3264,9 @@ fn global_search_renders_source_badges_and_title_hit_opens_conversation(cx: &mut
             has_code: false,
             source: SearchHitSource::Title,
             more_in_conversation: 0,
+            archived: false,
+            folder_id: None,
+            tags: Vec::new(),
         },
         SearchHit {
             conversation_id: msg_conv_id,
@@ -3266,6 +3278,9 @@ fn global_search_renders_source_badges_and_title_hit_opens_conversation(cx: &mut
             has_code: false,
             source: SearchHitSource::Reasoning,
             more_in_conversation: 0,
+            archived: false,
+            folder_id: None,
+            tags: Vec::new(),
         },
         SearchHit {
             conversation_id: msg_conv_id,
@@ -3277,6 +3292,9 @@ fn global_search_renders_source_badges_and_title_hit_opens_conversation(cx: &mut
             has_code: false,
             source: SearchHitSource::ToolOutput,
             more_in_conversation: 0,
+            archived: false,
+            folder_id: None,
+            tags: Vec::new(),
         },
         SearchHit {
             conversation_id: msg_conv_id,
@@ -3288,6 +3306,9 @@ fn global_search_renders_source_badges_and_title_hit_opens_conversation(cx: &mut
             has_code: false,
             source: SearchHitSource::Attachment,
             more_in_conversation: 0,
+            archived: false,
+            folder_id: None,
+            tags: Vec::new(),
         },
     ];
     let (handle, view, commands) = mount_window(cx, state);
@@ -3383,6 +3404,9 @@ fn global_search_paging_sort_grouping_and_expander_flow(cx: &mut TestAppContext)
         has_code: false,
         source: shale_core::SearchHitSource::Content,
         more_in_conversation: more,
+        archived: false,
+        folder_id: None,
+        tags: Vec::new(),
     };
 
     let mut state = demo_showcase_state();
@@ -3603,6 +3627,13 @@ fn global_search_controls_stay_inside_card_at_1024x700_and_140_zoom(cx: &mut Tes
             has_code: i % 3 == 0,
             source: shale_core::SearchHitSource::Content,
             more_in_conversation: if i == 0 { 4 } else { 0 },
+            archived: false,
+            folder_id: None,
+            tags: if i == 0 {
+                vec!["w".repeat(48)]
+            } else {
+                Vec::new()
+            },
         })
         .collect();
 
@@ -3631,6 +3662,9 @@ fn global_search_controls_stay_inside_card_at_1024x700_and_140_zoom(cx: &mut Tes
             "search-filter-user",
             "search-filter-assistant",
             "search-filter-has-code",
+            "search-filter-archived",
+            "search-filter-folder-0",
+            "search-filter-tag-0",
             "search-sort-relevance",
             "search-sort-newest",
             "search-group-by-chat",
@@ -3656,6 +3690,9 @@ fn global_search_controls_stay_inside_card_at_1024x700_and_140_zoom(cx: &mut Tes
             "search-filter-user",
             "search-filter-assistant",
             "search-filter-has-code",
+            "search-filter-archived",
+            "search-filter-folder-0",
+            "search-filter-tag-0",
             "search-sort-relevance",
             "search-sort-newest",
             "search-group-by-chat",
@@ -3676,4 +3713,178 @@ fn global_search_controls_stay_inside_card_at_1024x700_and_140_zoom(cx: &mut Tes
         assert!(window.try_find("search-hit-expand-0").is_some());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn global_search_archived_tag_and_nested_folder_pills_badges_and_keyboard_focus(
+    cx: &mut TestAppContext,
+) {
+    use shale_core::{Folder, SearchArchivedScope};
+
+    let f0 = Folder::new("Work", 0);
+    let f0_id = f0.id;
+    let mut f1 = Folder::new("Backend", 0);
+    f1.parent_id = Some(f0_id);
+    let mut f2 = Folder::new("SQLite", 0);
+    f2.parent_id = Some(f1.id);
+    let mut f3 = Folder::new("FTS5", 0);
+    f3.parent_id = Some(f2.id);
+    let f3_id = f3.id;
+    let personal = Folder::new("Personal", 1);
+    let personal_id = personal.id;
+
+    let make_hit = |title: &str, archived: bool, folder_id, tags: &[&str]| SearchHit {
+        conversation_id: shale_core::ConversationId::new(),
+        conversation_title: title.to_owned(),
+        message_id: Some(MessageId::new()),
+        snippet: format!("\u{E000}index\u{E001} notes in {title}"),
+        role: Role::Assistant,
+        created_at: chrono::Utc::now(),
+        has_code: false,
+        source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 0,
+        archived,
+        folder_id,
+        tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+    };
+
+    let mut state = demo_showcase_state();
+    state.folders = vec![f0, f1, f2, f3, personal];
+    state.search_query = "index".into();
+    state.search_hits = vec![
+        make_hit("Deep FTS5 Chat", false, Some(f3_id), &["rust", "sqlite"]),
+        make_hit("Archived Vault Chat", true, Some(f3_id), &["rust"]),
+        make_hit("Personal Chat", false, Some(personal_id), &["notes"]),
+    ];
+
+    let (handle, view, commands) = mount_window(cx, state);
+    let search_filters = || {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::SearchConversations {
+                    archived,
+                    tag,
+                    folder_id,
+                    ..
+                } => Some((*archived, tag.clone(), *folder_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        window.render_frame(cx);
+        let input_focus = window.focused(cx).expect("search input focused");
+
+        // Default Exclude hides the archived chat; active hits show folder & tag metadata.
+        assert_eq!(view.read(cx).state().filtered_search_hits().len(), 2);
+        assert!(window.try_find(("search-hit-archived", 0usize)).is_none());
+        assert!(window.try_find(("search-hit-archived", 1usize)).is_none());
+        assert!(window.try_find(("search-hit-folder", 0usize)).is_some());
+        assert!(window.try_find(("search-hit-tags", 0usize)).is_some());
+
+        // Pointer click on Archived cycles Exclude -> Include -> Only -> Exclude while keeping input focused.
+        window.click("search-filter-archived", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().global_search_archived,
+            SearchArchivedScope::Include
+        );
+        assert!(
+            input_focus.is_focused(window),
+            "clicking archived pill must preserve search input focus"
+        );
+        assert_eq!(view.read(cx).state().filtered_search_hits().len(), 3);
+        assert!(
+            window.try_find(("search-hit-archived", 1usize)).is_some(),
+            "archived hit must render Archived badge"
+        );
+
+        window.click("search-filter-archived", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().global_search_archived,
+            SearchArchivedScope::Only
+        );
+        assert!(input_focus.is_focused(window));
+        assert_eq!(view.read(cx).state().filtered_search_hits().len(), 1);
+        assert!(window.try_find(("search-hit-archived", 0usize)).is_some());
+
+        window.click("search-filter-archived", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().global_search_archived,
+            SearchArchivedScope::Exclude
+        );
+        assert!(input_focus.is_focused(window));
+
+        // Pointer click on root folder pill ("Work", index 0) matches depth-4 descendant ("FTS5")
+        // while excluding "Personal", and preserves input focus.
+        window.click("search-filter-folder-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().global_search_folder_filter,
+            Some(f0_id)
+        );
+        assert!(
+            input_focus.is_focused(window),
+            "clicking folder pill must preserve search input focus"
+        );
+        let folder_hits = view.read(cx).state().filtered_search_hits();
+        assert_eq!(folder_hits.len(), 1);
+        assert_eq!(folder_hits[0].conversation_title, "Deep FTS5 Chat");
+
+        // Pointer click on tag pill ("#rust") preserves input focus and emits tag filter.
+        // Available active tags are sorted: ["notes", "rust", "sqlite"] -> index 1 is "rust".
+        window.click("search-filter-tag-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().global_search_tag_filter.as_deref(),
+            Some("rust")
+        );
+        assert!(
+            input_focus.is_focused(window),
+            "clicking tag pill must preserve search input focus"
+        );
+
+        // Keyboard Tab + Enter/Space operates archived, folder, and tag pills without closing overlay.
+        tab_to("search-filter-archived", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().global_search_open);
+        assert_eq!(
+            view.read(cx).state().global_search_archived,
+            SearchArchivedScope::Include
+        );
+
+        tab_to("search-filter-folder-0", window, cx);
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().global_search_open);
+        assert_eq!(view.read(cx).state().global_search_folder_filter, None);
+
+        tab_to("search-filter-all", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let st = view.read(cx).state();
+        assert!(st.global_search_open);
+        assert_eq!(st.global_search_archived, SearchArchivedScope::Exclude);
+        assert_eq!(st.global_search_folder_filter, None);
+        assert_eq!(st.global_search_tag_filter, None);
+    })
+    .unwrap();
+
+    let emitted = search_filters();
+    assert!(emitted.contains(&(SearchArchivedScope::Include, None, None)));
+    assert!(emitted.contains(&(SearchArchivedScope::Only, None, None)));
+    assert!(emitted.contains(&(SearchArchivedScope::Exclude, None, Some(f0_id))));
+    assert!(emitted.contains(&(
+        SearchArchivedScope::Exclude,
+        Some("rust".to_owned()),
+        Some(f0_id)
+    )));
 }

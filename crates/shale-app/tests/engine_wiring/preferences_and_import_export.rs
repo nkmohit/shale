@@ -303,6 +303,9 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
             sort: shale_core::SearchSort::Relevance,
             group_by_conversation: false,
             offset: 0,
+            archived: shale_core::SearchArchivedScope::Exclude,
+            tag: None,
+            folder_id: None,
         })
         .unwrap();
     let hits = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {

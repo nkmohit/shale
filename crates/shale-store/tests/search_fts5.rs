@@ -1419,3 +1419,639 @@ fn search_reports_query_truncation_for_terms_and_unspaced_scripts() {
         .unwrap();
     assert!(!cjk_exact.query_truncated);
 }
+
+#[test]
+fn search_archived_scope_filters_titles_messages_grouping_fast_path_and_overflow_counts() {
+    use shale_core::{SearchArchivedScope, SearchHitSource, SearchOptions, SearchSort};
+    use std::collections::HashSet;
+
+    let store = mem_store();
+
+    // Before any conversation is archived, `Only` short-circuits to empty cleanly.
+    let active_only_conv = Conversation::new("Nebula Active Lead");
+    store.create_conversation(&active_only_conv).unwrap();
+    store
+        .insert_message(&Message::user(
+            active_only_conv.id,
+            None,
+            "nebula active body one",
+        ))
+        .unwrap();
+    let empty_only = store
+        .search_messages_page(
+            "nebula",
+            50,
+            SearchOptions {
+                archived: SearchArchivedScope::Only,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(empty_only.hits.is_empty());
+    assert!(!empty_only.has_more);
+
+    // Seed 12 active title-matching chats (> MAX_TITLE_HITS = 10) and 12 archived title-matching
+    // chats so overflow title paging exercises `count_matching_messages` with archived predicates.
+    let mut active_titles = HashSet::from([active_only_conv.id]);
+    let mut archived_titles = HashSet::new();
+    for i in 0..11 {
+        let conv = Conversation::new(format!("Nebula Active Title {i}"));
+        store.create_conversation(&conv).unwrap();
+        active_titles.insert(conv.id);
+    }
+    for i in 0..12 {
+        let mut conv = Conversation::new(format!("Nebula Archived Title {i}"));
+        conv.archived = true;
+        store.create_conversation(&conv).unwrap();
+        archived_titles.insert(conv.id);
+    }
+
+    // Add an archived conversation with 3 matching messages (non-matching title) and 2 extra
+    // matching messages on the active conversation.
+    let mut archived_body = Conversation::new("Vaulted Notes");
+    archived_body.archived = true;
+    store.create_conversation(&archived_body).unwrap();
+    for i in 0..3 {
+        store
+            .insert_message(&Message::user(
+                archived_body.id,
+                None,
+                format!("nebula archived secret {i}"),
+            ))
+            .unwrap();
+    }
+    store
+        .insert_message(&Message::user(
+            active_only_conv.id,
+            None,
+            "nebula active body two",
+        ))
+        .unwrap();
+
+    // Helper to collect all hits across pages for a given SearchOptions.
+    let collect_all = |opts: SearchOptions| {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let mut page_opts = opts.clone();
+            page_opts.offset = offset;
+            let page = store.search_messages_page("nebula", 7, page_opts).unwrap();
+            offset += page.hits.len();
+            out.extend(page.hits);
+            if !page.has_more {
+                break;
+            }
+        }
+        out
+    };
+
+    // 1. Default (`Exclude`) hides all archived titles and messages in both Relevance and Newest.
+    for sort in [SearchSort::Relevance, SearchSort::Newest] {
+        let hits = collect_all(SearchOptions {
+            sort,
+            ..SearchOptions::default()
+        });
+        assert!(hits.iter().all(|h| !h.archived), "Exclude leaked archived");
+        let titles: HashSet<_> = hits
+            .iter()
+            .filter(|h| h.source == SearchHitSource::Title)
+            .map(|h| h.conversation_id)
+            .collect();
+        let msgs: Vec<_> = hits
+            .iter()
+            .filter(|h| h.source == SearchHitSource::Content)
+            .collect();
+        assert_eq!(titles, active_titles);
+        assert_eq!(msgs.len(), 2);
+        assert!(
+            msgs.iter()
+                .all(|h| h.conversation_id == active_only_conv.id)
+        );
+    }
+
+    // 2. `Include` returns both active and archived titles & messages with accurate `hit.archived`.
+    let included = collect_all(SearchOptions {
+        archived: SearchArchivedScope::Include,
+        ..SearchOptions::default()
+    });
+    let inc_titles: HashSet<_> = included
+        .iter()
+        .filter(|h| h.source == SearchHitSource::Title)
+        .map(|h| h.conversation_id)
+        .collect();
+    assert_eq!(
+        inc_titles.len(),
+        active_titles.len() + archived_titles.len()
+    );
+    assert!(
+        included
+            .iter()
+            .filter(|h| archived_titles.contains(&h.conversation_id)
+                || h.conversation_id == archived_body.id)
+            .all(|h| h.archived)
+    );
+    assert!(
+        included
+            .iter()
+            .filter(|h| active_titles.contains(&h.conversation_id))
+            .all(|h| !h.archived)
+    );
+    assert_eq!(
+        included
+            .iter()
+            .filter(|h| h.source == SearchHitSource::Content)
+            .count(),
+        5
+    );
+
+    // 3. `Only` returns exclusively archived hits (titles + messages + grouped counts).
+    let only_hits = collect_all(SearchOptions {
+        archived: SearchArchivedScope::Only,
+        ..SearchOptions::default()
+    });
+    assert!(only_hits.iter().all(|h| h.archived));
+    let only_titles: HashSet<_> = only_hits
+        .iter()
+        .filter(|h| h.source == SearchHitSource::Title)
+        .map(|h| h.conversation_id)
+        .collect();
+    assert_eq!(only_titles, archived_titles);
+    assert_eq!(
+        only_hits
+            .iter()
+            .filter(|h| h.source == SearchHitSource::Content)
+            .count(),
+        3
+    );
+
+    let grouped_only = store
+        .search_messages_page(
+            "nebula",
+            50,
+            SearchOptions {
+                archived: SearchArchivedScope::Only,
+                group_by_conversation: true,
+                role: Some(shale_core::Role::User),
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(grouped_only.hits.len(), 1);
+    assert_eq!(grouped_only.hits[0].conversation_id, archived_body.id);
+    assert!(grouped_only.hits[0].archived);
+    assert_eq!(grouped_only.hits[0].more_in_conversation, 2);
+
+    // 4. Live archive/unarchive toggle immediately updates default Exclude search visibility.
+    store
+        .set_conversation_archived(active_only_conv.id, true)
+        .unwrap();
+    let after_archive = store
+        .search_messages_page("nebula", 50, SearchOptions::default())
+        .unwrap();
+    assert!(
+        after_archive
+            .hits
+            .iter()
+            .all(|h| h.conversation_id != active_only_conv.id)
+    );
+    store
+        .set_conversation_archived(active_only_conv.id, false)
+        .unwrap();
+    let after_unarchive = store
+        .search_messages_page("nebula", 50, SearchOptions::default())
+        .unwrap();
+    assert!(
+        after_unarchive
+            .hits
+            .iter()
+            .any(|h| h.conversation_id == active_only_conv.id)
+    );
+}
+
+#[test]
+fn search_tag_filter_normalizes_and_hydrates_hit_tags() {
+    use shale_core::{Role, SearchArchivedScope, SearchHitSource, SearchOptions, SearchSort};
+
+    let store = mem_store();
+
+    let mut tagged_active = Conversation::new("Cobalt Rust Title");
+    tagged_active.tags = vec!["Rust Lang".into(), "sqlite".into()];
+    store.create_conversation(&tagged_active).unwrap();
+    store
+        .insert_message(&Message::user(
+            tagged_active.id,
+            None,
+            "cobalt `fn query()` active",
+        ))
+        .unwrap();
+    store
+        .insert_message(&Message::user(
+            tagged_active.id,
+            None,
+            "cobalt second active note",
+        ))
+        .unwrap();
+
+    let mut tagged_archived = Conversation::new("Cobalt Archived Title");
+    tagged_archived.archived = true;
+    tagged_archived.tags = vec!["rust-lang".into()];
+    store.create_conversation(&tagged_archived).unwrap();
+    store
+        .insert_message(&Message::user(
+            tagged_archived.id,
+            None,
+            "cobalt archived note",
+        ))
+        .unwrap();
+
+    let untagged = Conversation::new("Cobalt Untagged");
+    store.create_conversation(&untagged).unwrap();
+    store
+        .insert_message(&Message::user(untagged.id, None, "cobalt untagged note"))
+        .unwrap();
+
+    // Unnormalized tag input (`" #RUST  Lang "`) normalizes to `"rust-lang"` and excludes archived by default.
+    let active_tagged = store
+        .search_messages_page(
+            "cobalt",
+            50,
+            SearchOptions {
+                tag: Some("  #RUST  Lang ".into()),
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(active_tagged.hits.len(), 3); // 1 title + 2 messages
+    assert!(
+        active_tagged
+            .hits
+            .iter()
+            .all(|h| h.conversation_id == tagged_active.id
+                && !h.archived
+                && h.tags == vec!["rust-lang", "sqlite"])
+    );
+    assert!(
+        active_tagged
+            .hits
+            .iter()
+            .any(|h| h.source == SearchHitSource::Title)
+    );
+
+    // Include archived + tag returns both active and archived tagged conversations.
+    let all_tagged = store
+        .search_messages_page(
+            "cobalt",
+            50,
+            SearchOptions {
+                archived: SearchArchivedScope::Include,
+                tag: Some("rust-lang".into()),
+                sort: SearchSort::Newest,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(all_tagged.hits.len(), 5); // 2 titles + 3 messages
+    assert!(
+        all_tagged
+            .hits
+            .iter()
+            .any(|h| h.conversation_id == tagged_archived.id
+                && h.archived
+                && h.tags == vec!["rust-lang"])
+    );
+
+    // Tag + grouped + role + has_code combines cleanly in SQL.
+    let code_tagged = store
+        .search_messages_page(
+            "cobalt",
+            50,
+            SearchOptions {
+                tag: Some("sqlite".into()),
+                role: Some(Role::User),
+                has_code: true,
+                group_by_conversation: true,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(code_tagged.hits.len(), 1);
+    assert_eq!(code_tagged.hits[0].conversation_id, tagged_active.id);
+    assert_eq!(code_tagged.hits[0].tags, vec!["rust-lang", "sqlite"]);
+
+    // Punctuation-only or missing tag returns empty cleanly.
+    for empty_tag in ["###", "   ", "nonexistent-tag"] {
+        let empty = store
+            .search_messages_page(
+                "cobalt",
+                50,
+                SearchOptions {
+                    tag: Some(empty_tag.into()),
+                    ..SearchOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            empty.hits.is_empty(),
+            "expected empty for tag {empty_tag:?}"
+        );
+    }
+}
+
+#[test]
+fn search_nested_folder_subtree_depth_4_and_empty_results() {
+    use shale_core::{
+        Folder, FolderId, MAX_FOLDER_DEPTH, SearchArchivedScope, SearchHitSource, SearchOptions,
+        SearchSort,
+    };
+    use std::collections::HashSet;
+
+    assert_eq!(MAX_FOLDER_DEPTH, 4);
+    let store = mem_store();
+
+    // Build depth-4 nested chain: L0 -> L1 -> L2 -> L3, plus a sibling folder and an empty folder.
+    let f0 = Folder::new("Work", 0);
+    let mut f1 = Folder::new("Backend", 0);
+    f1.parent_id = Some(f0.id);
+    let mut f2 = Folder::new("SQLite", 0);
+    f2.parent_id = Some(f1.id);
+    let mut f3 = Folder::new("FTS5", 0);
+    f3.parent_id = Some(f2.id);
+    let sibling = Folder::new("Personal", 1);
+    let empty_folder = Folder::new("Empty", 2);
+    for folder in [&f0, &f1, &f2, &f3, &sibling, &empty_folder] {
+        store.create_folder(folder).unwrap();
+    }
+
+    let make_chat =
+        |title: &str, folder_id: Option<FolderId>, archived: bool, tag: Option<&str>| {
+            let mut conv = Conversation::new(title);
+            conv.folder_id = folder_id;
+            conv.archived = archived;
+            if let Some(t) = tag {
+                conv.tags = vec![t.to_owned()];
+            }
+            store.create_conversation(&conv).unwrap();
+            store
+                .insert_message(&Message::user(
+                    conv.id,
+                    None,
+                    format!("quartz body for {title}"),
+                ))
+                .unwrap();
+            conv.id
+        };
+
+    let c0 = make_chat("Quartz L0", Some(f0.id), false, Some("core"));
+    let c1 = make_chat("Quartz L1", Some(f1.id), false, None);
+    let c2 = make_chat("Quartz L2", Some(f2.id), false, Some("core"));
+    let c3 = make_chat("Quartz L3", Some(f3.id), false, Some("core"));
+    let c3_archived = make_chat("Quartz L3 Archived", Some(f3.id), true, Some("core"));
+    let c_sibling = make_chat("Quartz Sibling", Some(sibling.id), false, Some("core"));
+    let c_unfiled = make_chat("Quartz Unfiled", None, false, Some("core"));
+
+    // Root folder `f0` with default Exclude covers L0..L3 active chats (both titles & messages),
+    // excluding Sibling, Unfiled, and archived L3.
+    let root_active = store
+        .search_messages_page(
+            "quartz",
+            50,
+            SearchOptions {
+                folder_id: Some(f0.id),
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    let root_convs: HashSet<_> = root_active.hits.iter().map(|h| h.conversation_id).collect();
+    assert_eq!(root_convs, HashSet::from([c0, c1, c2, c3]));
+    assert!(!root_convs.contains(&c_sibling));
+    assert!(!root_convs.contains(&c_unfiled));
+    assert!(!root_convs.contains(&c3_archived));
+    assert_eq!(
+        root_active
+            .hits
+            .iter()
+            .filter(|h| h.source == SearchHitSource::Title)
+            .count(),
+        4
+    );
+    assert_eq!(
+        root_active
+            .hits
+            .iter()
+            .filter(|h| h.source == SearchHitSource::Content)
+            .count(),
+        4
+    );
+    // Every returned hit carries its exact folder_id.
+    for hit in &root_active.hits {
+        let expected_folder = if hit.conversation_id == c0 {
+            Some(f0.id)
+        } else if hit.conversation_id == c1 {
+            Some(f1.id)
+        } else if hit.conversation_id == c2 {
+            Some(f2.id)
+        } else {
+            Some(f3.id)
+        };
+        assert_eq!(hit.folder_id, expected_folder);
+    }
+
+    // Subtree at depth 3 (`f2`) includes ONLY L2 and L3 (and archived L3 when Include is set).
+    let sub_f2_inc = store
+        .search_messages_page(
+            "quartz",
+            50,
+            SearchOptions {
+                folder_id: Some(f2.id),
+                archived: SearchArchivedScope::Include,
+                sort: SearchSort::Newest,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    let sub_f2_convs: HashSet<_> = sub_f2_inc.hits.iter().map(|h| h.conversation_id).collect();
+    assert_eq!(sub_f2_convs, HashSet::from([c2, c3, c3_archived]));
+
+    // Leaf folder (`f3`) + `archived: Only` matches ONLY `c3_archived`.
+    let leaf_only = store
+        .search_messages_page(
+            "quartz",
+            50,
+            SearchOptions {
+                folder_id: Some(f3.id),
+                archived: SearchArchivedScope::Only,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    let leaf_convs: HashSet<_> = leaf_only.hits.iter().map(|h| h.conversation_id).collect();
+    assert_eq!(leaf_convs, HashSet::from([c3_archived]));
+    assert!(
+        leaf_only
+            .hits
+            .iter()
+            .all(|h| h.archived && h.folder_id == Some(f3.id))
+    );
+
+    // Combined folder subtree (`f0`) + tag (`core`) + grouped search skips untagged `c1`.
+    let combined = store
+        .search_messages_page(
+            "quartz",
+            50,
+            SearchOptions {
+                folder_id: Some(f0.id),
+                tag: Some("core".into()),
+                group_by_conversation: true,
+                role: Some(shale_core::Role::User),
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    let combined_convs: HashSet<_> = combined.hits.iter().map(|h| h.conversation_id).collect();
+    assert_eq!(combined_convs, HashSet::from([c0, c2, c3]));
+
+    // Empty folder and nonexistent folder both return empty cleanly.
+    for target in [empty_folder.id, FolderId::new()] {
+        let empty = store
+            .search_messages_page(
+                "quartz",
+                50,
+                SearchOptions {
+                    folder_id: Some(target),
+                    archived: SearchArchivedScope::Include,
+                    ..SearchOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(empty.hits.is_empty());
+        assert!(!empty.has_more);
+    }
+}
+
+#[test]
+fn search_archived_scope_wal_snapshot_prevents_concurrent_archive_leaks() {
+    use shale_core::{SearchArchivedScope, SearchOptions, SearchSort};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("wal_search_race.db");
+    let store = Arc::new(Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap());
+    assert!(
+        store.read_pool_size() > 0,
+        "file-backed store must use WAL read pool"
+    );
+
+    // Seed conversations matching "walrace" in both titles and bodies, plus extra
+    // title matches (> MAX_TITLE_HITS = 10) so title probes, fast-path excluded rowids,
+    // message rowid fetches, and overflow title paging all execute concurrently.
+    let mut toggled_ids = Vec::new();
+    for i in 0..3 {
+        let conv = Conversation::new(format!("Walrace Toggled Chat {i}"));
+        store.create_conversation(&conv).unwrap();
+        let msgs: Vec<Message> = (0..12)
+            .map(|m| Message::user(conv.id, None, format!("walrace toggled {i} entry {m}")))
+            .collect();
+        store.insert_messages(&msgs).unwrap();
+        toggled_ids.push(conv.id);
+    }
+    for i in 0..9 {
+        let conv = Conversation::new(format!("Walrace Overflow Title {i}"));
+        store.create_conversation(&conv).unwrap();
+    }
+
+    let start = Arc::new(Barrier::new(3));
+    let done = Arc::new(AtomicBool::new(false));
+    let exclude_reads = Arc::new(AtomicUsize::new(0));
+    let only_reads = Arc::new(AtomicUsize::new(0));
+
+    let writer_store = Arc::clone(&store);
+    let writer_start = Arc::clone(&start);
+    let writer_done = Arc::clone(&done);
+    let writer_ids = toggled_ids.clone();
+    let writer = thread::spawn(move || {
+        writer_start.wait();
+        for _ in 0..80 {
+            // Cross 0 -> 1 -> 2 -> 3 -> 2 -> 1 -> 0 archived transitions repeatedly.
+            for &id in &writer_ids {
+                writer_store.set_conversation_archived(id, true).unwrap();
+            }
+            for &id in &writer_ids {
+                writer_store.set_conversation_archived(id, false).unwrap();
+            }
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut readers = Vec::new();
+    for reader_idx in 0..2 {
+        let reader_store = Arc::clone(&store);
+        let reader_start = Arc::clone(&start);
+        let reader_done = Arc::clone(&done);
+        let exclude_counter = Arc::clone(&exclude_reads);
+        let only_counter = Arc::clone(&only_reads);
+        readers.push(thread::spawn(move || {
+            reader_start.wait();
+            let queries = [
+                (SearchArchivedScope::Exclude, SearchSort::Relevance, false, 0),
+                (SearchArchivedScope::Exclude, SearchSort::Newest, false, 0),
+                (SearchArchivedScope::Exclude, SearchSort::Relevance, true, 0),
+                (
+                    SearchArchivedScope::Exclude,
+                    SearchSort::Relevance,
+                    false,
+                    10,
+                ),
+                (SearchArchivedScope::Only, SearchSort::Relevance, false, 0),
+                (SearchArchivedScope::Only, SearchSort::Newest, false, 0),
+            ];
+            let mut iter = reader_idx;
+            while !reader_done.load(Ordering::Acquire) || iter < 60 {
+                let (archived, sort, group_by_conversation, offset) = queries[iter % queries.len()];
+                let page = reader_store
+                    .search_messages_page(
+                        "walrace",
+                        25,
+                        SearchOptions {
+                            archived,
+                            sort,
+                            group_by_conversation,
+                            offset,
+                            ..SearchOptions::default()
+                        },
+                    )
+                    .unwrap();
+                match archived {
+                    SearchArchivedScope::Exclude => {
+                        exclude_counter.fetch_add(1, Ordering::Relaxed);
+                        for hit in &page.hits {
+                            assert!(
+                                !hit.archived,
+                                "Exclude leaked archived hit {hit:?} under concurrent archive toggle (sort={sort:?}, grouped={group_by_conversation}, offset={offset})"
+                            );
+                        }
+                    }
+                    SearchArchivedScope::Only => {
+                        only_counter.fetch_add(1, Ordering::Relaxed);
+                        for hit in &page.hits {
+                            assert!(
+                                hit.archived,
+                                "Only leaked non-archived hit {hit:?} under concurrent archive toggle (sort={sort:?}, grouped={group_by_conversation}, offset={offset})"
+                            );
+                        }
+                    }
+                    SearchArchivedScope::Include => {}
+                }
+                iter += 1;
+            }
+        }));
+    }
+
+    writer.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    assert!(exclude_reads.load(Ordering::Relaxed) >= 40);
+    assert!(only_reads.load(Ordering::Relaxed) >= 20);
+}

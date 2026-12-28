@@ -271,6 +271,9 @@ async fn search_conversations_returns_fts5_hits() {
             sort: shale_core::SearchSort::Relevance,
             group_by_conversation: false,
             offset: 0,
+            archived: shale_core::SearchArchivedScope::Exclude,
+            tag: None,
+            folder_id: None,
         })
         .unwrap();
 

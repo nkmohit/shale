@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use crate::analytics::{CostPeriod, SearchSort};
+use crate::analytics::{CostPeriod, SearchArchivedScope, SearchSort};
 use crate::artifact::ArtifactRevision;
 use crate::draft::ComposerTarget;
 use crate::elicitation::ElicitationResponse;
@@ -237,6 +237,12 @@ pub enum AppCommand {
         group_by_conversation: bool,
         /// Zero-based row offset into the ranked result set.
         offset: usize,
+        /// How archived conversations are handled (`Exclude`, `Include`, or `Only`).
+        archived: SearchArchivedScope,
+        /// Optional tag filter applied before `limit` and `offset`.
+        tag: Option<String>,
+        /// Optional folder filter applied recursively over nested folder subtrees.
+        folder_id: Option<FolderId>,
     },
     /// Loads additional matching hits inside one conversation for a grouped Global Search row.
     SearchConversationHits {
@@ -250,6 +256,12 @@ pub enum AppCommand {
         role: Option<Role>,
         has_code: bool,
         sort: SearchSort,
+        /// Archived scope carried from the parent grouped search.
+        archived: SearchArchivedScope,
+        /// Tag filter carried from the parent grouped search.
+        tag: Option<String>,
+        /// Folder filter carried from the parent grouped search.
+        folder_id: Option<FolderId>,
     },
     /// Keeps the unsent composer contents a window shows for a chat. `None` stands for the
     /// composer while no chat is open.

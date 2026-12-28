@@ -279,3 +279,15 @@ err-action-retry = 重试
 err-action-compact-branch = 压缩分支
 err-action-switch-model = 切换模型
 err-action-rescan-local = 重新扫描本地服务
+
+## Global search
+
+search-archived-exclude = 已归档
+search-archived-include = + 已归档
+search-archived-only = 仅已归档
+search-archived-exclude-aria = 已隐藏归档聊天；激活以包含已归档聊天
+search-archived-include-aria = 已包含归档聊天；激活以仅显示已归档聊天
+search-archived-only-aria = 仅显示已归档聊天；激活以隐藏已归档聊天
+search-badge-archived = 已归档
+search-filter-tag-aria = 按标签 { $tag } 筛选
+search-filter-folder-aria = 按文件夹 { $folder } 筛选

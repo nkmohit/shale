@@ -3766,12 +3766,12 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
         elapsed_ms,
         query_truncated: false,
     };
-    state.enqueue_search(win_a, 1, "alpha".into(), 50, opts);
-    state.enqueue_search(win_b, 1, "beta".into(), 50, opts);
-    state.enqueue_search(win_a, 2, "alpha2".into(), 50, opts);
+    state.enqueue_search(win_a, 1, "alpha".into(), 50, opts.clone());
+    state.enqueue_search(win_b, 1, "beta".into(), 50, opts.clone());
+    state.enqueue_search(win_a, 2, "alpha2".into(), 50, opts.clone());
 
     // An out-of-order stale A1 arriving after A2 must be dropped immediately.
-    state.enqueue_search(win_a, 1, "alpha_stale".into(), 50, opts);
+    state.enqueue_search(win_a, 1, "alpha_stale".into(), 50, opts.clone());
 
     let first = state.take_next_search().expect("first search");
     assert_eq!(first.window_id, win_a);
@@ -3779,7 +3779,7 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
     assert_eq!(first.query, "alpha2");
 
     // While A2 is in-flight, B2 arriving for Window B must NOT invalidate A2.
-    state.enqueue_search(win_b, 2, "beta2".into(), 50, opts);
+    state.enqueue_search(win_b, 2, "beta2".into(), 50, opts.clone());
     assert!(
         state.is_latest_search(first.window_id, first.engine_seq),
         "Window B's search must never cancel Window A's in-flight search"
@@ -3800,7 +3800,7 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
     assert_eq!(second.query, "beta2");
 
     // A new A3 arriving while B2 is in-flight must NOT invalidate B2.
-    state.enqueue_search(win_a, 3, "alpha3".into(), 50, opts);
+    state.enqueue_search(win_a, 3, "alpha3".into(), 50, opts.clone());
     assert!(
         state.is_latest_search(second.window_id, second.engine_seq),
         "Window A's newer search must never cancel Window B's in-flight search"
@@ -3882,9 +3882,9 @@ fn closing_a_window_drops_its_searches_and_errors_stay_in_their_window() {
     let opts = shale_core::SearchOptions::default();
 
     // Window A closes with one search running and a newer one queued.
-    state.enqueue_search(win_a, 1, "running".into(), 50, opts);
+    state.enqueue_search(win_a, 1, "running".into(), 50, opts.clone());
     let running = state.take_next_search().expect("running search");
-    state.enqueue_search(win_a, 2, "queued".into(), 50, opts);
+    state.enqueue_search(win_a, 2, "queued".into(), 50, opts.clone());
     state.enqueue_search(win_b, 7, "beta".into(), 50, opts);
     dispatch_from_main_window(&state, AppCommand::WindowClosed { window_id: win_a });
 
@@ -3943,7 +3943,7 @@ fn incomplete_search_results_follow_a_status_and_never_come_after_ready() {
     };
 
     // The search runs before the update has reported anything.
-    state.enqueue_search(window_id, 1, "first".into(), 50, opts);
+    state.enqueue_search(window_id, 1, "first".into(), 50, opts.clone());
     let first = state.take_next_search().expect("first search");
     state.emit_incomplete_search_result(first, 40, empty_page.clone());
     assert_eq!(events(), [Some(updating), None]);
@@ -6240,6 +6240,9 @@ fn ordinary_command() -> AppCommand {
         sort: shale_core::SearchSort::Relevance,
         group_by_conversation: false,
         offset: 0,
+        archived: shale_core::SearchArchivedScope::Exclude,
+        tag: None,
+        folder_id: None,
     }
 }
 

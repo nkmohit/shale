@@ -283,3 +283,15 @@ err-action-retry = Erneut versuchen
 err-action-compact-branch = Zweig komprimieren
 err-action-switch-model = Modell wechseln
 err-action-rescan-local = Lokale Server neu suchen
+
+## Global search
+
+search-archived-exclude = Archiviert
+search-archived-include = + Archiviert
+search-archived-only = Nur archivierte
+search-archived-exclude-aria = Archivierte Chats ausgeblendet; aktivieren, um archivierte Chats einzuschließen
+search-archived-include-aria = Archivierte Chats eingeschlossen; aktivieren, um nur archivierte Chats anzuzeigen
+search-archived-only-aria = Nur archivierte Chats; aktivieren, um archivierte Chats auszublenden
+search-badge-archived = Archiviert
+search-filter-tag-aria = Nach Tag { $tag } filtern
+search-filter-folder-aria = Nach Ordner { $folder } filtern

@@ -12,9 +12,11 @@ use gpui_kit::{
     MouseDownEvent, ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit, SearchHitSource, SearchSort,
+    AppCommand, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchArchivedScope, SearchHit, SearchHitSource,
+    SearchSort, UiLocale,
 };
 
+use crate::i18n::Translate as _;
 use crate::state::{AppMode, GLOBAL_SEARCH_PAGE_SIZE, relative_time_short, search_hit_has_code};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, count_label, format_number, kbd_chip, popover_shadow,
@@ -168,9 +170,11 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let l = self.state.language;
         let mono = cx.theme().mono_font_family.clone();
         let role_filter = self.state.global_search_role_filter;
         let has_code_only = self.state.global_search_has_code_only;
+        let archived_scope = self.state.global_search_archived;
         let sort_mode = self.state.global_search_sort;
         let grouped = self.state.global_search_group_by_conversation;
         let has_more = self.state.search_has_more;
@@ -190,6 +194,7 @@ impl ShaleRootView {
         let user_focus = keyed_focus_handle("focus-search-filter-user", window, cx);
         let assistant_focus = keyed_focus_handle("focus-search-filter-assistant", window, cx);
         let code_focus = keyed_focus_handle("focus-search-filter-has-code", window, cx);
+        let archived_focus = keyed_focus_handle("focus-search-filter-archived", window, cx);
         let relevance_focus = keyed_focus_handle("focus-search-sort-relevance", window, cx);
         let newest_focus = keyed_focus_handle("focus-search-sort-newest", window, cx);
         let group_focus = keyed_focus_handle("focus-search-group-by-chat", window, cx);
@@ -202,7 +207,7 @@ impl ShaleRootView {
 
         let pill_style = |el, active: bool| style_search_pill(el, active, p);
 
-        let all_active = role_filter.is_none() && !has_code_only;
+        let all_active = !self.state.has_active_global_search_filters();
         let all_pill = pill_style(
             div()
                 .id("search-filter-all")
@@ -215,12 +220,7 @@ impl ShaleRootView {
                 .shale_focus_ring(p)
                 .aria_label("Filter all")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let changed = this.state.global_search_role_filter.is_some()
-                        || this.state.global_search_has_code_only;
-                    this.state.global_search_role_filter = None;
-                    this.state.global_search_has_code_only = false;
-                    this.state.global_search_selected = 0;
-                    if changed {
+                    if this.state.clear_global_search_filters() {
                         this.requery_global_search();
                     }
                     cx.notify();
@@ -294,6 +294,52 @@ impl ShaleRootView {
         )
         .child("Has Code");
 
+        let archived_active = archived_scope != SearchArchivedScope::Exclude;
+        let (archived_label, archived_aria) = match archived_scope {
+            SearchArchivedScope::Exclude => (
+                l.t("search-archived-exclude"),
+                l.t("search-archived-exclude-aria"),
+            ),
+            SearchArchivedScope::Include => (
+                l.t("search-archived-include"),
+                l.t("search-archived-include-aria"),
+            ),
+            SearchArchivedScope::Only => (
+                l.t("search-archived-only"),
+                l.t("search-archived-only-aria"),
+            ),
+        };
+        let archived_pill = pill_style(
+            div()
+                .id("search-filter-archived")
+                .a11y_toggle_button(archived_active)
+                .test_support()
+                .track_focus(&archived_focus)
+                .tab_index(0)
+                .tab_stop(true)
+                .on_mouse_down(MouseButton::Left, keep_input_focus)
+                .shale_focus_ring(p)
+                .aria_label(archived_aria)
+                .gap(px(5.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.global_search_archived = this.state.global_search_archived.next();
+                    this.state.global_search_selected = 0;
+                    this.requery_global_search();
+                    cx.notify();
+                })),
+            archived_active,
+        )
+        .child(
+            Icon::new(IconName::Inbox)
+                .xsmall()
+                .text_color(if archived_active {
+                    p.primary_on_tint
+                } else {
+                    p.muted_foreground
+                }),
+        )
+        .child(archived_label);
+
         let sort_pill = |id: &'static str,
                          label: &'static str,
                          target: SearchSort,
@@ -356,6 +402,7 @@ impl ShaleRootView {
                 .flex_shrink_0()
         };
 
+        let archived_badge = l.t("search-badge-archived");
         let render_hit_row = |flat_idx: usize,
                               hit: &SearchHit,
                               is_child: bool,
@@ -368,6 +415,12 @@ impl ShaleRootView {
             let has_code = search_hit_has_code(hit, self.state.active_tree.as_ref());
             let is_title = hit.source == SearchHitSource::Title;
             let source_label = hit.source.badge_label();
+            let folder_path = (!is_child)
+                .then(|| {
+                    hit.folder_id
+                        .and_then(|fid| self.state.folder_display_path(fid))
+                })
+                .flatten();
             let role_label = match hit.role {
                 Role::User => "User",
                 Role::Assistant => "Assistant",
@@ -376,23 +429,23 @@ impl ShaleRootView {
             };
             let segments = parse_highlighted_snippet(&hit.snippet, &search_query);
             let text_len: usize = segments.iter().map(|(t, _)| t.len()).sum();
-            let mut hit_description = if is_title {
-                let mut s = String::with_capacity(7 + text_len);
-                s.push_str("Title: ");
-                s
+            let mut hit_description =
+                String::with_capacity(archived_badge.len() + role_label.len() + text_len + 24);
+            if hit.archived {
+                hit_description.push_str(&archived_badge);
+                hit_description.push_str(", ");
+            }
+            if is_title {
+                hit_description.push_str("Title: ");
             } else if let Some(src) = source_label {
-                let mut s = String::with_capacity(role_label.len() + 2 + src.len() + 2 + text_len);
-                s.push_str(role_label);
-                s.push_str(", ");
-                s.push_str(src);
-                s.push_str(": ");
-                s
+                hit_description.push_str(role_label);
+                hit_description.push_str(", ");
+                hit_description.push_str(src);
+                hit_description.push_str(": ");
             } else {
-                let mut s = String::with_capacity(role_label.len() + 2 + text_len);
-                s.push_str(role_label);
-                s.push_str(": ");
-                s
-            };
+                hit_description.push_str(role_label);
+                hit_description.push_str(": ");
+            }
             for (text, _) in &segments {
                 hit_description.push_str(text);
             }
@@ -406,6 +459,9 @@ impl ShaleRootView {
                 (p.elevated, p.foreground, p.border)
             };
             let title: SharedString = hit.conversation_title.as_str().into();
+            let metadata_row = (!is_child)
+                .then(|| render_search_hit_metadata(flat_idx, folder_path.as_deref(), &hit.tags, p))
+                .flatten();
             v_flex()
                 .id(SharedString::from(format!("search-hit-{flat_idx}")))
                 .role(AccessRole::ListBoxOption)
@@ -468,6 +524,30 @@ impl ShaleRootView {
                                             .text_color(p.foreground)
                                             .truncate()
                                             .child(title),
+                                    )
+                                })
+                                .when(!is_child && hit.archived, |this| {
+                                    this.child(
+                                        div()
+                                            .id(("search-hit-archived", flat_idx))
+                                            .test_support()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Tag::custom(
+                                                    p.warning_tint(0.14),
+                                                    p.warning_on_tint,
+                                                    p.warning.opacity(0.35),
+                                                )
+                                                .outline()
+                                                .small()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .whitespace_nowrap()
+                                                        .child(archived_badge.clone()),
+                                                ),
+                                            ),
                                     )
                                 })
                                 .when(!is_title, |this| {
@@ -535,6 +615,7 @@ impl ShaleRootView {
                         ),
                 )
                 .child(render_highlighted_snippet(segments, p))
+                .children(metadata_row)
                 .children(expander)
         };
 
@@ -549,7 +630,7 @@ impl ShaleRootView {
         if lead_hits.is_empty() && incomplete_notice.is_some() {
             // The notice stands in for the empty-state message, which may be untrue.
         } else if lead_hits.is_empty() {
-            let has_filters = role_filter.is_some() || has_code_only;
+            let has_filters = self.state.has_active_global_search_filters();
             let trimmed_query = search_query.trim();
             let empty_state = if has_filters {
                 let message = if trimmed_query.is_empty() {
@@ -581,9 +662,7 @@ impl ShaleRootView {
                             .xsmall()
                             .label("Clear filters")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.global_search_role_filter = None;
-                                this.state.global_search_has_code_only = false;
-                                this.state.global_search_selected = 0;
+                                this.state.clear_global_search_filters();
                                 this.requery_global_search();
                                 cx.notify();
                             })),
@@ -892,6 +971,7 @@ impl ShaleRootView {
                                 cx,
                             ))
                             .child(code_pill)
+                            .child(archived_pill)
                             .child(toolbar_divider())
                             .child(sort_pill(
                                 "search-sort-relevance",
@@ -909,6 +989,7 @@ impl ShaleRootView {
                             ))
                             .child(group_pill),
                     )
+                    .children(self.render_global_search_scope_strip(p, l, window, cx))
                     .children(query_truncated.then(|| {
                         let notice = "Long query shortened to the first 16 terms (64 characters for unspaced scripts). Matches may be broader.";
                         div()
@@ -1059,6 +1140,225 @@ impl ShaleRootView {
                     .focus_trap("global-search-card", &self.dialog_overlay_focus),
             )
     }
+
+    #[inline(never)]
+    fn render_global_search_scope_strip(
+        &self,
+        p: ShalePalette,
+        l: UiLocale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let folders = self.state.global_search_folder_options();
+        let tags = self.state.available_global_search_tags();
+        if folders.is_empty() && tags.is_empty() {
+            return None;
+        }
+        let has_both = !folders.is_empty() && !tags.is_empty();
+        let keep_input_focus = |_: &MouseDownEvent, window: &mut Window, _: &mut App| {
+            window.prevent_default();
+        };
+        let mut strip = h_flex()
+            .id("global-search-scope-strip")
+            .test_support()
+            .flex_shrink_0()
+            .px(px(14.))
+            .py(px(6.))
+            .gap(px(6.))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .items_center()
+            .flex_wrap()
+            .max_h(px(68.))
+            .overflow_y_scroll();
+
+        for (idx, (folder_id, path)) in folders.into_iter().enumerate() {
+            let active = self.state.global_search_folder_filter == Some(folder_id);
+            let focus = keyed_focus_handle(format!("focus-search-filter-folder-{idx}"), window, cx);
+            let aria_folder = truncate_aria_segment(&path, 60);
+            let aria = l.t_with(
+                "search-filter-folder-aria",
+                &[("folder", aria_folder.into())],
+            );
+            strip = strip.child(
+                style_search_pill(
+                    div()
+                        .id(SharedString::from(format!("search-filter-folder-{idx}")))
+                        .a11y_toggle_button(active)
+                        .test_support()
+                        .track_focus(&focus)
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .on_mouse_down(MouseButton::Left, keep_input_focus)
+                        .shale_focus_ring(p)
+                        .aria_label(aria)
+                        .gap(px(5.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.global_search_folder_filter =
+                                if this.state.global_search_folder_filter == Some(folder_id) {
+                                    None
+                                } else {
+                                    Some(folder_id)
+                                };
+                            this.state.global_search_selected = 0;
+                            this.requery_global_search();
+                            cx.notify();
+                        })),
+                    active,
+                    p,
+                )
+                .child(Icon::new(IconName::Folder).xsmall().text_color(if active {
+                    p.primary_on_tint
+                } else {
+                    p.muted_foreground
+                }))
+                .child(div().max_w(px(180.)).truncate().child(path)),
+            );
+        }
+
+        if has_both {
+            strip = strip.child(
+                div()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .mx(px(2.))
+                    .bg(p.border_subtle)
+                    .flex_shrink_0(),
+            );
+        }
+
+        for (idx, tag) in tags.into_iter().enumerate() {
+            let active = self.state.global_search_tag_filter.as_deref() == Some(tag.as_str());
+            let focus = keyed_focus_handle(format!("focus-search-filter-tag-{idx}"), window, cx);
+            let aria = l.t_with("search-filter-tag-aria", &[("tag", tag.as_str().into())]);
+            let tag_for_click = tag.clone();
+            strip = strip.child(
+                style_search_pill(
+                    div()
+                        .id(SharedString::from(format!("search-filter-tag-{idx}")))
+                        .a11y_toggle_button(active)
+                        .test_support()
+                        .track_focus(&focus)
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .on_mouse_down(MouseButton::Left, keep_input_focus)
+                        .shale_focus_ring(p)
+                        .aria_label(aria)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.global_search_tag_filter =
+                                if this.state.global_search_tag_filter.as_deref()
+                                    == Some(tag_for_click.as_str())
+                                {
+                                    None
+                                } else {
+                                    Some(tag_for_click.clone())
+                                };
+                            this.state.global_search_selected = 0;
+                            this.requery_global_search();
+                            cx.notify();
+                        })),
+                    active,
+                    p,
+                )
+                .child(div().max_w(px(180.)).truncate().child(format!("#{tag}"))),
+            );
+        }
+
+        Some(strip.into_any_element())
+    }
+}
+
+fn truncate_aria_segment(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn render_search_hit_metadata(
+    flat_idx: usize,
+    folder_path: Option<&str>,
+    tags: &[String],
+    p: ShalePalette,
+) -> Option<gpui_kit::AnyElement> {
+    if folder_path.is_none() && tags.is_empty() {
+        return None;
+    }
+    const MAX_VISIBLE_TAGS: usize = 3;
+    let mut row = h_flex().flex_wrap().items_center().gap(px(4.)).pt(px(2.));
+    if let Some(path) = folder_path {
+        row = row.child(
+            div()
+                .id(("search-hit-folder", flat_idx))
+                .test_support()
+                .child(
+                    Tag::custom(p.elevated, p.muted_foreground, p.border_subtle)
+                        .outline()
+                        .small()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    Icon::new(IconName::Folder)
+                                        .xsmall()
+                                        .text_color(p.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(220.))
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(path.to_owned()),
+                                ),
+                        ),
+                ),
+        );
+    }
+    if !tags.is_empty() {
+        let mut tags_row = h_flex()
+            .id(("search-hit-tags", flat_idx))
+            .test_support()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.));
+        for tag in tags.iter().take(MAX_VISIBLE_TAGS) {
+            tags_row = tags_row.child(
+                Tag::custom(p.elevated, p.muted_foreground, p.border_subtle)
+                    .outline()
+                    .small()
+                    .child(
+                        div()
+                            .max_w(px(180.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("#{tag}")),
+                    ),
+            );
+        }
+        if tags.len() > MAX_VISIBLE_TAGS {
+            let extra = tags.len() - MAX_VISIBLE_TAGS;
+            tags_row = tags_row.child(
+                Tag::custom(p.elevated, p.tertiary, p.border_subtle)
+                    .outline()
+                    .small()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .child(format!("+{extra}")),
+                    ),
+            );
+        }
+        row = row.child(tags_row);
+    }
+    Some(row.into_any_element())
 }
 
 fn style_search_pill<E>(el: E, active: bool, p: ShalePalette) -> E

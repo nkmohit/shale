@@ -9,8 +9,11 @@ use std::ops::Range;
 use std::time::Instant;
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
-use rusqlite::{Connection, params, params_from_iter};
-use shale_core::{Role, SearchHit, SearchHitSource, SearchOptions, SearchPage, SearchSort};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use shale_core::{
+    Role, SearchArchivedScope, SearchHit, SearchHitSource, SearchOptions, SearchPage, SearchSort,
+    normalize_tag,
+};
 pub use shale_core::{SNIPPET_CLOSE, SNIPPET_OPEN};
 
 use crate::db::Store;
@@ -19,7 +22,10 @@ use crate::fts_text::{
     REINDEX_BEFORE_SETTING_KEY, extract_attachments_fts_text_conn, extract_tool_calls_fts_text,
     is_unspaced_script, separate_unspaced_scripts,
 };
-use crate::repo::{enum_from_string, enum_to_string, from_micros, get_setting_tx, set_setting_tx};
+use crate::repo::{
+    enum_from_string, enum_to_string, from_micros, get_setting_tx, parse_json, parse_opt_id,
+    set_setting_tx,
+};
 use crate::search_matches::MatchFinder;
 
 /// Maximum number of terms honoured in a single query.
@@ -42,6 +48,9 @@ pub const SNIPPET_MAX_CHARS: usize = 240;
 const MAX_TITLE_HITS: usize = 10;
 /// Chunk size for batched `WHERE seq IN (...)` lookups (safely below SQLite's historical 999 limit).
 const SQL_IN_CHUNK_SIZE: usize = 900;
+/// Maximum number of archived message rowids loaded into memory for the unfiltered
+/// relevance fast path before falling back to the SQL-filtered query path.
+const MAX_FAST_PATH_EXCLUDED_ARCHIVED_ROWS: usize = 4096;
 
 const SQL_SEARCH_TITLES_RELEVANCE: &str = "WITH top_titles AS MATERIALIZED (
      SELECT rowid AS conv_rowid, rank AS conv_rank
@@ -50,13 +59,14 @@ const SQL_SEARCH_TITLES_RELEVANCE: &str = "WITH top_titles AS MATERIALIZED (
      ORDER BY rank ASC, rowid DESC
      LIMIT ?2 OFFSET ?3
  )
- SELECT c.id, c.title, c.updated_at
+ SELECT c.id, c.title, c.updated_at, c.archived, c.folder_id, c.tags_json
  FROM top_titles t
  JOIN conversations_fts_keys k ON k.fts_rowid = t.conv_rowid
  JOIN conversations c ON c.id = k.conversation_id
  ORDER BY t.conv_rank ASC, t.conv_rowid DESC";
 
-const SQL_SEARCH_TITLES_NEWEST: &str = "SELECT k.conversation_id, c.title, c.updated_at
+const SQL_SEARCH_TITLES_NEWEST: &str =
+    "SELECT k.conversation_id, c.title, c.updated_at, c.archived, c.folder_id, c.tags_json
  FROM (
      SELECT rowid AS conv_rowid
      FROM conversations_fts
@@ -78,27 +88,180 @@ const SQL_COUNT_UNFILTERED_GROUPED_MESSAGES: &str = "SELECT COUNT(DISTINCT m.con
      JOIN messages m ON m.seq = messages_fts.rowid
      WHERE messages_fts MATCH ?1";
 
+/// Resolved conversation-level SQL predicates shared across title, message, and count queries.
+#[derive(Clone, Copy)]
+struct ConvSearchFilter<'a> {
+    archived: SearchArchivedScope,
+    tag: Option<&'a str>,
+    folder_id: Option<&'a str>,
+}
+
+impl ConvSearchFilter<'_> {
+    fn is_unfiltered(self) -> bool {
+        self.archived == SearchArchivedScope::Include
+            && self.tag.is_none()
+            && self.folder_id.is_none()
+    }
+}
+
+/// Recursive CTE resolving `folder_id` and all nested descendants via `folders.parent_id`.
+///
+/// Uses `UNION` (deduplicating on `id`) so even a corrupt cycle terminates cleanly without
+/// visiting any folder twice.
+fn folder_subtree_cte(folder_param: usize) -> String {
+    format!(
+        "folder_subtree(id) AS (
+     SELECT id FROM folders WHERE id = ?{folder_param}
+     UNION
+     SELECT f.id
+     FROM folders f
+     JOIN folder_subtree ON f.parent_id = folder_subtree.id
+ )"
+    )
+}
+
+fn append_conv_filters(
+    filters: &mut String,
+    archived: SearchArchivedScope,
+    tag_param: Option<usize>,
+    has_folder: bool,
+) {
+    match archived {
+        SearchArchivedScope::Include => {}
+        SearchArchivedScope::Exclude => filters.push_str("\n       AND c.archived = 0"),
+        SearchArchivedScope::Only => filters.push_str("\n       AND c.archived = 1"),
+    }
+    if let Some(p) = tag_param {
+        filters.push_str(&format!(
+            "\n       AND EXISTS (SELECT 1 FROM conversation_tags ct WHERE ct.conversation_id = c.id AND ct.tag = ?{p})"
+        ));
+    }
+    if has_folder {
+        filters.push_str("\n       AND c.folder_id IN (SELECT id FROM folder_subtree)");
+    }
+}
+
+fn build_title_search_sql(
+    sort: SearchSort,
+    archived: SearchArchivedScope,
+    has_tag: bool,
+    has_folder: bool,
+) -> String {
+    if archived == SearchArchivedScope::Include && !has_tag && !has_folder {
+        return match sort {
+            SearchSort::Relevance => SQL_SEARCH_TITLES_RELEVANCE.to_owned(),
+            SearchSort::Newest => SQL_SEARCH_TITLES_NEWEST.to_owned(),
+        };
+    }
+    let mut next_param = 4usize;
+    let tag_param = has_tag.then(|| {
+        let p = next_param;
+        next_param += 1;
+        p
+    });
+    let folder_cte = if has_folder {
+        format!("WITH RECURSIVE {}\n", folder_subtree_cte(next_param))
+    } else {
+        String::new()
+    };
+    let mut filters = String::new();
+    append_conv_filters(&mut filters, archived, tag_param, has_folder);
+    let order = match sort {
+        SearchSort::Relevance => "conversations_fts.rank ASC, conversations_fts.rowid DESC",
+        SearchSort::Newest => "c.updated_at DESC, conversations_fts.rowid DESC",
+    };
+    format!(
+        "{folder_cte}SELECT c.id, c.title, c.updated_at, c.archived, c.folder_id, c.tags_json
+ FROM conversations_fts
+ JOIN conversations_fts_keys k ON k.fts_rowid = conversations_fts.rowid
+ JOIN conversations c ON c.id = k.conversation_id
+ WHERE conversations_fts MATCH ?1{filters}
+ ORDER BY {order}
+ LIMIT ?2 OFFSET ?3"
+    )
+}
+
+fn build_count_messages_sql(
+    archived: SearchArchivedScope,
+    has_tag: bool,
+    has_folder: bool,
+    group_by_conversation: bool,
+) -> String {
+    if archived == SearchArchivedScope::Include && !has_tag && !has_folder {
+        return if group_by_conversation {
+            SQL_COUNT_UNFILTERED_GROUPED_MESSAGES.to_owned()
+        } else {
+            SQL_COUNT_UNFILTERED_MESSAGES.to_owned()
+        };
+    }
+    let mut next_param = 2usize;
+    let tag_param = has_tag.then(|| {
+        let p = next_param;
+        next_param += 1;
+        p
+    });
+    let folder_cte = if has_folder {
+        format!("WITH RECURSIVE {}\n", folder_subtree_cte(next_param))
+    } else {
+        String::new()
+    };
+    let mut filters = String::new();
+    append_conv_filters(&mut filters, archived, tag_param, has_folder);
+    let count_expr = if group_by_conversation {
+        "COUNT(DISTINCT m.conversation_id)"
+    } else {
+        "COUNT(*)"
+    };
+    format!(
+        "{folder_cte}SELECT {count_expr}
+ FROM messages_fts
+ JOIN messages m ON m.seq = messages_fts.rowid
+ JOIN conversations c ON c.id = m.conversation_id
+ WHERE messages_fts MATCH ?1{filters}"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_search_sql(
     has_role: bool,
     has_code: bool,
     has_conversation: bool,
+    archived: SearchArchivedScope,
+    has_tag: bool,
+    has_folder: bool,
     sort: SearchSort,
     group_by_conversation: bool,
 ) -> String {
+    let mut next_param = 4usize;
     let mut filters = String::new();
     if has_role {
-        filters.push_str("\n       AND m.role = ?4");
+        filters.push_str(&format!("\n       AND m.role = ?{next_param}"));
+        next_param += 1;
     }
     if has_code {
         filters.push_str("\n       AND instr(m.content, '`') > 0");
     }
     if has_conversation {
-        if has_role {
-            filters.push_str("\n       AND m.conversation_id = ?5");
-        } else {
-            filters.push_str("\n       AND m.conversation_id = ?4");
-        }
+        filters.push_str(&format!("\n       AND m.conversation_id = ?{next_param}"));
+        next_param += 1;
     }
+    let tag_param = has_tag.then(|| {
+        let p = next_param;
+        next_param += 1;
+        p
+    });
+    let folder_cte_prefix = if has_folder {
+        format!("WITH RECURSIVE {},\n ", folder_subtree_cte(next_param))
+    } else {
+        "WITH ".to_owned()
+    };
+    let needs_inner_conv = archived != SearchArchivedScope::Include || has_tag || has_folder;
+    let inner_conv_join = if needs_inner_conv {
+        "\n     JOIN conversations c ON c.id = m.conversation_id"
+    } else {
+        ""
+    };
+    append_conv_filters(&mut filters, archived, tag_param, has_folder);
 
     let (inner_order, top_order, outer_order) = match sort {
         SearchSort::Relevance => (
@@ -120,7 +283,7 @@ fn build_search_sql(
 
     if group_by_conversation {
         format!(
-            "WITH ranked AS (
+            "{folder_cte_prefix}ranked AS (
      SELECT messages_fts.rowid AS fts_rowid,
             messages_fts.rank AS fts_rank,
             m.created_at AS created_at,
@@ -134,7 +297,7 @@ fn build_search_sql(
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ) AS conv_hits
      FROM messages_fts
-     JOIN messages m ON m.seq = messages_fts.rowid
+     JOIN messages m ON m.seq = messages_fts.rowid{inner_conv_join}
      WHERE messages_fts MATCH ?1{filters}
  ),
  top_hits AS MATERIALIZED (
@@ -148,7 +311,8 @@ fn build_search_sql(
         m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
         m.role, m.created_at,
         {has_code_select},
-        t.conv_hits
+        t.conv_hits,
+        c.archived, c.folder_id, c.tags_json
  FROM top_hits t
  JOIN messages m ON m.seq = t.fts_rowid
  JOIN conversations c ON c.id = m.conversation_id
@@ -156,12 +320,12 @@ fn build_search_sql(
         )
     } else {
         format!(
-            "WITH top_hits AS MATERIALIZED (
+            "{folder_cte_prefix}top_hits AS MATERIALIZED (
      SELECT messages_fts.rowid AS fts_rowid,
             messages_fts.rank AS fts_rank,
             m.created_at AS created_at
      FROM messages_fts
-     JOIN messages m ON m.seq = messages_fts.rowid
+     JOIN messages m ON m.seq = messages_fts.rowid{inner_conv_join}
      WHERE messages_fts MATCH ?1{filters}
      ORDER BY {inner_order}
      LIMIT ?2 OFFSET ?3
@@ -170,7 +334,8 @@ fn build_search_sql(
         m.content, m.reasoning, m.tool_calls_json, m.attachments_json,
         m.role, m.created_at,
         {has_code_select},
-        1
+        1,
+        c.archived, c.folder_id, c.tags_json
  FROM top_hits t
  JOIN messages m ON m.seq = t.fts_rowid
  JOIN conversations c ON c.id = m.conversation_id
@@ -337,6 +502,21 @@ impl Store {
                 query_truncated: false,
             });
         }
+        let tag_sql = match options.tag.as_deref() {
+            Some(raw) => match normalize_tag(raw) {
+                Some(norm) => Some(norm),
+                None => {
+                    return Ok(SearchPage {
+                        hits: Vec::new(),
+                        has_more: false,
+                        elapsed_ms: elapsed_ms(started),
+                        query_truncated,
+                    });
+                }
+            },
+            None => None,
+        };
+        let folder_sql = options.folder_id.map(|id| id.to_string());
         let expr = terms.join(" ");
         // Tokenize the query the way the index triggers tokenize content. Spaces
         // are only added inside the quoted phrases, so the expression stays valid.
@@ -355,7 +535,33 @@ impl Store {
         let conv_sql = options.conversation_id.map(|id| id.to_string());
         let include_titles = role_sql.is_none() && !options.has_code && conv_sql.is_none();
 
-        let (hits, has_more) = self.with_read_conn(|conn| {
+        // Pin a single DEFERRED WAL read snapshot so `has_archived_conversations`,
+        // `load_excluded_archived_rowids`, title/message/overflow queries, and counts
+        // all observe consistent state with zero write-lock contention.
+        let (hits, has_more) = self.with_read_snapshot(|conn| {
+            let effective_archived = match options.archived {
+                SearchArchivedScope::Include => SearchArchivedScope::Include,
+                SearchArchivedScope::Exclude => {
+                    if has_archived_conversations(conn)? {
+                        SearchArchivedScope::Exclude
+                    } else {
+                        SearchArchivedScope::Include
+                    }
+                }
+                SearchArchivedScope::Only => {
+                    if has_archived_conversations(conn)? {
+                        SearchArchivedScope::Only
+                    } else {
+                        return Ok((Vec::new(), false));
+                    }
+                }
+            };
+            let conv_filter = ConvSearchFilter {
+                archived: effective_archived,
+                tag: tag_sql.as_deref(),
+                folder_id: folder_sql.as_deref(),
+            };
+
             if !include_titles {
                 return query_message_hits_page(
                     conn,
@@ -363,7 +569,11 @@ impl Store {
                     &match_finder,
                     role_sql.as_deref(),
                     conv_sql.as_deref(),
-                    options,
+                    conv_filter,
+                    options.has_code,
+                    options.sort,
+                    options.group_by_conversation,
+                    options.offset,
                     limit,
                 );
             }
@@ -372,6 +582,7 @@ impl Store {
                 conn,
                 &title_expr,
                 options.sort,
+                conv_filter,
                 MAX_TITLE_HITS.saturating_add(1),
                 0,
             )?;
@@ -395,10 +606,11 @@ impl Store {
                         &match_finder,
                         None,
                         None,
-                        SearchOptions {
-                            offset: 0,
-                            ..options
-                        },
+                        conv_filter,
+                        false,
+                        options.sort,
+                        options.group_by_conversation,
+                        0,
                         1,
                     )?
                     .0
@@ -412,10 +624,11 @@ impl Store {
                 &match_finder,
                 None,
                 None,
-                SearchOptions {
-                    offset: msg_offset,
-                    ..options
-                },
+                conv_filter,
+                false,
+                options.sort,
+                options.group_by_conversation,
+                msg_offset,
                 remaining,
             )?;
             let msg_returned = msg_hits.len();
@@ -429,19 +642,31 @@ impl Store {
             let overflow_offset = if msg_offset == 0 || msg_returned > 0 {
                 MAX_TITLE_HITS
             } else {
-                let total_msgs =
-                    count_unfiltered_messages(conn, &expr, options.group_by_conversation)?;
+                let total_msgs = count_matching_messages(
+                    conn,
+                    &expr,
+                    conv_filter,
+                    options.group_by_conversation,
+                )?;
                 MAX_TITLE_HITS.saturating_add(msg_offset.saturating_sub(total_msgs))
             };
             let slots_left = limit - hits.len();
             if slots_left == 0 {
-                let extra = query_title_rows(conn, &title_expr, options.sort, 1, overflow_offset)?;
+                let extra = query_title_rows(
+                    conn,
+                    &title_expr,
+                    options.sort,
+                    conv_filter,
+                    1,
+                    overflow_offset,
+                )?;
                 return Ok((hits, !extra.is_empty()));
             }
             let overflow_rows = query_title_rows(
                 conn,
                 &title_expr,
                 options.sort,
+                conv_filter,
                 slots_left.saturating_add(1),
                 overflow_offset,
             )?;
@@ -569,33 +794,91 @@ fn optional_text_ref<'a>(value: ValueRef<'a>) -> rusqlite::Result<&'a str> {
     }
 }
 
+fn parse_search_tags(tags_json: &str) -> StoreResult<Vec<String>> {
+    if tags_json == "[]" || tags_json.is_empty() {
+        return Ok(Vec::new());
+    }
+    parse_json("search tags", tags_json)
+}
+
+fn has_archived_conversations(conn: &Connection) -> StoreResult<bool> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM conversations WHERE archived = 1 LIMIT 1")?;
+    Ok(stmt.query_row([], |_| Ok(())).optional()?.is_some())
+}
+
+/// Loads up to [`MAX_FAST_PATH_EXCLUDED_ARCHIVED_ROWS`] message rowids belonging to
+/// archived conversations using covering indexes (`idx_conversations_archived` and
+/// `idx_messages_conversation`). Returns `None` if more archived messages exist so the
+/// caller falls back to the SQL-filtered path.
+fn load_excluded_archived_rowids(conn: &Connection) -> StoreResult<Option<Vec<i64>>> {
+    let limit =
+        i64::try_from(MAX_FAST_PATH_EXCLUDED_ARCHIVED_ROWS.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.seq
+         FROM conversations c
+         JOIN messages m ON m.conversation_id = c.id
+         WHERE c.archived = 1
+         LIMIT ?1",
+    )?;
+    let mut rows = stmt.query(params![limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        if out.len() >= MAX_FAST_PATH_EXCLUDED_ARCHIVED_ROWS {
+            return Ok(None);
+        }
+        out.push(row.get(0)?);
+    }
+    out.sort_unstable();
+    Ok(Some(out))
+}
+
 struct TitleRow {
     conv_id: String,
     title: String,
     updated_at: i64,
+    archived: bool,
+    folder_id: Option<String>,
+    tags_json: String,
 }
 
 fn query_title_rows(
     conn: &rusqlite::Connection,
     title_expr: &str,
     sort: SearchSort,
+    conv_filter: ConvSearchFilter<'_>,
     limit: usize,
     offset: usize,
 ) -> StoreResult<Vec<TitleRow>> {
-    let sql = match sort {
-        SearchSort::Relevance => SQL_SEARCH_TITLES_RELEVANCE,
-        SearchSort::Newest => SQL_SEARCH_TITLES_NEWEST,
-    };
+    let sql = build_title_search_sql(
+        sort,
+        conv_filter.archived,
+        conv_filter.tag.is_some(),
+        conv_filter.folder_id.is_some(),
+    );
     let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
     let offset_sql = i64::try_from(offset).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare_cached(sql)?;
-    let mut rows = stmt.query(params![title_expr, limit_sql, offset_sql])?;
+    let mut sql_params: Vec<SqlValue> = vec![
+        SqlValue::Text(title_expr.to_owned()),
+        SqlValue::Integer(limit_sql),
+        SqlValue::Integer(offset_sql),
+    ];
+    if let Some(tag) = conv_filter.tag {
+        sql_params.push(SqlValue::Text(tag.to_owned()));
+    }
+    if let Some(folder_id) = conv_filter.folder_id {
+        sql_params.push(SqlValue::Text(folder_id.to_owned()));
+    }
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(sql_params))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         out.push(TitleRow {
             conv_id: row.get(0)?,
             title: row.get(1)?,
             updated_at: row.get(2)?,
+            archived: row.get(3)?,
+            folder_id: row.get(4)?,
+            tags_json: row.get(5)?,
         });
     }
     Ok(out)
@@ -618,54 +901,91 @@ fn build_title_hits(rows: &[TitleRow], match_finder: &MatchFinder) -> StoreResul
             has_code: false,
             source: SearchHitSource::Title,
             more_in_conversation: 0,
+            archived: row.archived,
+            folder_id: parse_opt_id("search folder id", row.folder_id.clone())?,
+            tags: parse_search_tags(&row.tags_json)?,
         });
     }
     Ok(out)
 }
 
-fn count_unfiltered_messages(
+fn count_matching_messages(
     conn: &rusqlite::Connection,
     expr: &str,
+    conv_filter: ConvSearchFilter<'_>,
     group_by_conversation: bool,
 ) -> StoreResult<usize> {
-    let sql = if group_by_conversation {
-        SQL_COUNT_UNFILTERED_GROUPED_MESSAGES
-    } else {
-        SQL_COUNT_UNFILTERED_MESSAGES
-    };
-    let count: i64 = conn.query_row(sql, params![expr], |row| row.get(0))?;
+    let sql = build_count_messages_sql(
+        conv_filter.archived,
+        conv_filter.tag.is_some(),
+        conv_filter.folder_id.is_some(),
+        group_by_conversation,
+    );
+    let mut sql_params: Vec<SqlValue> = vec![SqlValue::Text(expr.to_owned())];
+    if let Some(tag) = conv_filter.tag {
+        sql_params.push(SqlValue::Text(tag.to_owned()));
+    }
+    if let Some(folder_id) = conv_filter.folder_id {
+        sql_params.push(SqlValue::Text(folder_id.to_owned()));
+    }
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let count: i64 = stmt.query_row(params_from_iter(sql_params), |row| row.get(0))?;
     Ok(usize::try_from(count).unwrap_or(usize::MAX))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_message_hits_page(
     conn: &rusqlite::Connection,
     expr: &str,
     match_finder: &MatchFinder,
     role_sql: Option<&str>,
     conv_sql: Option<&str>,
-    options: SearchOptions,
+    conv_filter: ConvSearchFilter<'_>,
+    has_code: bool,
+    sort: SearchSort,
+    group_by_conversation: bool,
+    offset: usize,
     limit: usize,
 ) -> StoreResult<(Vec<SearchHit>, bool)> {
     if limit == 0 {
         return Ok((Vec::new(), false));
     }
-    let unfiltered_relevance = role_sql.is_none()
-        && !options.has_code
+    let base_unfiltered_relevance = role_sql.is_none()
+        && !has_code
         && conv_sql.is_none()
-        && !options.group_by_conversation
-        && options.sort == SearchSort::Relevance;
-    if unfiltered_relevance {
-        return query_unfiltered_relevance_page(conn, expr, match_finder, limit, options.offset);
+        && !group_by_conversation
+        && sort == SearchSort::Relevance;
+    if base_unfiltered_relevance {
+        if conv_filter.is_unfiltered() {
+            return query_unfiltered_relevance_page(conn, expr, match_finder, limit, offset, None);
+        }
+        if conv_filter.archived == SearchArchivedScope::Exclude
+            && conv_filter.tag.is_none()
+            && conv_filter.folder_id.is_none()
+            && let Some(excluded) = load_excluded_archived_rowids(conn)?
+        {
+            return query_unfiltered_relevance_page(
+                conn,
+                expr,
+                match_finder,
+                limit,
+                offset,
+                Some(&excluded),
+            );
+        }
     }
 
     let limit_sql = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-    let offset_sql = i64::try_from(options.offset).unwrap_or(i64::MAX);
+    let offset_sql = i64::try_from(offset).unwrap_or(i64::MAX);
     let sql = build_search_sql(
         role_sql.is_some(),
-        options.has_code,
+        has_code,
         conv_sql.is_some(),
-        options.sort,
-        options.group_by_conversation,
+        conv_filter.archived,
+        conv_filter.tag.is_some(),
+        conv_filter.folder_id.is_some(),
+        sort,
+        group_by_conversation,
     );
     let mut sql_params: Vec<SqlValue> = vec![
         SqlValue::Text(expr.to_owned()),
@@ -678,15 +998,15 @@ fn query_message_hits_page(
     if let Some(conv_str) = conv_sql {
         sql_params.push(SqlValue::Text(conv_str.to_owned()));
     }
+    if let Some(tag_str) = conv_filter.tag {
+        sql_params.push(SqlValue::Text(tag_str.to_owned()));
+    }
+    if let Some(folder_str) = conv_filter.folder_id {
+        sql_params.push(SqlValue::Text(folder_str.to_owned()));
+    }
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(sql_params))?;
-    collect_message_hit_rows(
-        conn,
-        &mut rows,
-        match_finder,
-        limit,
-        options.group_by_conversation,
-    )
+    collect_message_hit_rows(conn, &mut rows, match_finder, limit, group_by_conversation)
 }
 
 #[derive(Clone, Copy)]
@@ -804,6 +1124,7 @@ fn fetch_messages_by_rowids(
                     m.role, m.created_at,
                     instr(m.content, '`') > 0,
                     1,
+                    c.archived, c.folder_id, c.tags_json,
                     m.seq
              FROM messages m
              JOIN conversations c ON c.id = m.conversation_id
@@ -812,7 +1133,7 @@ fn fetch_messages_by_rowids(
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
         while let Some(row) = rows.next()? {
-            let seq: i64 = row.get(11)?;
+            let seq: i64 = row.get(14)?;
             let hit = read_message_hit_row(conn, row, match_finder, false)?;
             let slot_idx = if let Some(map) = &pos_map {
                 map.get(&seq).copied()
@@ -832,7 +1153,9 @@ fn fetch_messages_by_rowids(
 /// Executes a single FTS5 scan (`SELECT rowid, rank FROM messages_fts WHERE
 /// messages_fts MATCH ?1`) with no SQLite sorter and no second `MATCH` pass.
 /// Rows strictly worse than the `offset + limit` rank cutoff are discarded in
-/// Rust without touching `messages`. Only tied rows overlapping the requested
+/// Rust without touching `messages`. When `excluded_rowids` is provided (sorted
+/// ascending, populated from covering indexes for archived chats), matching
+/// rowids are skipped in-stream. Only tied rows overlapping the requested
 /// page fetch `created_at` (batched in ascending `seq` order), and only the
 /// final page rows join `messages` and `conversations` in a single batched query.
 fn query_unfiltered_relevance_page(
@@ -841,6 +1164,7 @@ fn query_unfiltered_relevance_page(
     match_finder: &MatchFinder,
     limit: usize,
     offset: usize,
+    excluded_rowids: Option<&[i64]>,
 ) -> StoreResult<(Vec<SearchHit>, bool)> {
     let needed = offset.saturating_add(limit);
     let mut better: std::collections::BinaryHeap<RankEntry> =
@@ -855,6 +1179,12 @@ fn query_unfiltered_relevance_page(
         let mut rows = stmt.query(params![expr])?;
         while let Some(row) = rows.next()? {
             let rowid: i64 = row.get(0)?;
+            if let Some(excluded) = excluded_rowids
+                && !excluded.is_empty()
+                && excluded.binary_search(&rowid).is_ok()
+            {
+                continue;
+            }
             let raw_rank: f64 = row.get(1)?;
             let rank = if raw_rank == 0.0 { 0.0 } else { raw_rank };
 
@@ -1005,6 +1335,9 @@ fn read_message_hit_row(
     } else {
         0
     };
+    let archived: bool = row.get(11)?;
+    let folder_id = parse_opt_id("search folder id", row.get(12)?)?;
+    let tags = parse_search_tags(optional_text_ref(row.get_ref(13)?)?)?;
     Ok(SearchHit {
         conversation_id: row
             .get::<_, String>(1)?
@@ -1022,6 +1355,9 @@ fn read_message_hit_row(
         has_code: hit_has_code,
         source,
         more_in_conversation,
+        archived,
+        folder_id,
+        tags,
     })
 }
 
