@@ -318,6 +318,7 @@ impl ShaleRootView {
             self.state.invalidate_active_path_cache();
             self.cancel_edit_and_branch(window, cx);
             self.leave_chat_draft(window, cx);
+            self.streaming_text_view = None;
             self.scroller.update(cx, |s, cx| s.reset(0, cx));
         }
         self.state.active_thread_menu_id = None;
@@ -353,6 +354,7 @@ impl ShaleRootView {
             self.state.invalidate_active_path_cache();
             self.cancel_edit_and_branch(window, cx);
             self.leave_chat_draft(window, cx);
+            self.streaming_text_view = None;
             self.scroller.update(cx, |s, cx| s.reset(0, cx));
         }
         self.state.active_thread_menu_id = None;

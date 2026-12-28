@@ -845,7 +845,6 @@ pub(super) fn render_message_row(
                     m.conversation_id == conv_id
                         && m.message_id == msg_id
                         && is_assistant
-                        && is_streaming
                         && m.synced_len == msg.content.len()
                 })
                 .map(|m| {

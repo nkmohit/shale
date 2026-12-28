@@ -479,7 +479,7 @@ fn highlight_css(code: &str, p: &SyntaxPalette) -> Vec<(Range<usize>, HighlightS
         let b = bytes[i];
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
-            i = scan_block_comment(bytes, i + 2);
+            i = scan_block_comment(bytes, i + 2, false);
             push_span(&mut out, start..i, p.comment);
             continue;
         }
@@ -590,12 +590,12 @@ fn highlight_program(
             continue;
         }
 
-        // Block comments: `/* ... */`
+        // Block comments: `/* ... */` (nested in Rust)
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' && lang.has_block_comments() {
             let start = i;
             let is_doc =
                 i + 2 < len && bytes[i + 2] == b'*' && !(i + 3 < len && bytes[i + 3] == b'/');
-            i = scan_block_comment(bytes, i + 2);
+            i = scan_block_comment(bytes, i + 2, lang == Lang::Rust);
             push_span(
                 &mut out,
                 start..i,
@@ -1485,10 +1485,21 @@ fn scan_to_eol(bytes: &[u8], mut i: usize) -> usize {
 }
 
 #[inline]
-fn scan_block_comment(bytes: &[u8], mut i: usize) -> usize {
+fn scan_block_comment(bytes: &[u8], mut i: usize, allow_nested: bool) -> usize {
+    let mut depth = 1usize;
     while i + 1 < bytes.len() {
+        if allow_nested && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+            continue;
+        }
         if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            return i + 2;
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+            continue;
         }
         i += 1;
     }
@@ -1699,5 +1710,46 @@ mod tests {
         let c = shared_code_block_highlighter(&light);
         assert!(Arc::ptr_eq(&a, &b));
         assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn highlights_nested_rust_block_comments() {
+        let theme = HighlightTheme::default_dark();
+        let hl = shared_code_block_highlighter(&theme);
+
+        let rust_code = "/* outer /* inner */ still comment */ let x = 1;";
+        let rust_spans = hl(&CodeBlock::from_code(rust_code, Some("rust")));
+        assert_valid_spans(rust_code, &rust_spans);
+        let comment_end = "/* outer /* inner */ still comment */".len();
+        assert_eq!(
+            rust_spans.first().map(|(r, _)| r.clone()),
+            Some(0..comment_end),
+            "Rust nested block comment must span through the matching outer */"
+        );
+        let let_start = comment_end + 1;
+        assert_eq!(
+            rust_spans.get(1).map(|(r, _)| r.clone()),
+            Some(let_start..let_start + 3),
+            "`let` after closed nested Rust block comment must highlight as keyword"
+        );
+
+        let unclosed_nested = "/* outer /* inner */ still open 日本語";
+        let unclosed_spans = hl(&CodeBlock::from_code(unclosed_nested, Some("rust")));
+        assert_valid_spans(unclosed_nested, &unclosed_spans);
+        assert_eq!(
+            unclosed_spans.first().map(|(r, _)| r.clone()),
+            Some(0..unclosed_nested.len())
+        );
+
+        // Non-Rust languages (e.g. TypeScript) still close at the first `*/`.
+        let ts_code = "/* outer /* inner */ let x = 1;";
+        let ts_spans = hl(&CodeBlock::from_code(ts_code, Some("ts")));
+        assert_valid_spans(ts_code, &ts_spans);
+        let ts_comment_end = "/* outer /* inner */".len();
+        assert_eq!(
+            ts_spans.first().map(|(r, _)| r.clone()),
+            Some(0..ts_comment_end),
+            "non-Rust block comment must close at the first */"
+        );
     }
 }

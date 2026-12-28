@@ -1,7 +1,7 @@
 //! Applies the events of the engine to the root view.
 
-use gpui_kit::{App, AppContext as _, Context, Window};
-use shale_core::{AppCommand, CoreEvent, ThemeAppearance};
+use gpui_kit::{App, AppContext as _, Context, Entity, Subscription, Window};
+use shale_core::{AppCommand, ConversationId, CoreEvent, MessageId, ThemeAppearance};
 
 use crate::state::SendMode;
 use crate::theme::{
@@ -9,6 +9,41 @@ use crate::theme::{
 };
 
 use super::{ExportQuestion, LastActiveWindow, ShaleRootView};
+
+/// Scoped stream-text lifecycle action derived from an incoming [`CoreEvent`] before
+/// [`ShaleUiState::apply_engine_event`] consumes it.
+enum StreamTextAction {
+    None,
+    Finish {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+    TextMovedToReasoning {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+    MessageDeleted {
+        conversation_id: ConversationId,
+    },
+    ConversationDeleted {
+        conversation_id: ConversationId,
+    },
+    ConversationLoaded {
+        conversation_id: ConversationId,
+    },
+    ConversationMutated {
+        conversation_id: ConversationId,
+    },
+    Delta {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        is_assistant: bool,
+        was_already_streaming: bool,
+        prev_len: usize,
+        has_text_delta: bool,
+        has_reasoning_delta: bool,
+    },
+}
 
 impl ShaleRootView {
     /// Applies a [`CoreEvent`] that every open window receives.
@@ -288,24 +323,55 @@ impl ShaleRootView {
             CoreEvent::PreferencesLoaded { preferences } => Some(preferences.language),
             _ => None,
         };
-        let is_stream_reset_event = matches!(
-            event,
-            CoreEvent::StreamFinished { .. }
-                | CoreEvent::StreamTextWasReasoning { .. }
-                | CoreEvent::StreamError { .. }
-                | CoreEvent::MessageDeleted { .. }
-                | CoreEvent::ConversationDeleted { .. }
-                | CoreEvent::ConversationLoaded { .. }
-                | CoreEvent::ConversationCreated { .. }
-        );
-        let is_stream_sync_event = matches!(
-            event,
-            CoreEvent::MessageAdded { .. }
-                | CoreEvent::ConversationLoaded { .. }
-                | CoreEvent::ConversationCreated { .. }
-                | CoreEvent::ConversationUpdated { .. }
-        );
-        let stream_delta_pre = match &event {
+        let stream_text_action = match &event {
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id,
+                ..
+            }
+            | CoreEvent::StreamError {
+                conversation_id,
+                message_id,
+                ..
+            } => StreamTextAction::Finish {
+                conversation_id: *conversation_id,
+                message_id: *message_id,
+            },
+            CoreEvent::StreamTextWasReasoning {
+                conversation_id,
+                message_id,
+                ..
+            } => StreamTextAction::TextMovedToReasoning {
+                conversation_id: *conversation_id,
+                message_id: *message_id,
+            },
+            CoreEvent::MessageDeleted {
+                conversation_id, ..
+            } => StreamTextAction::MessageDeleted {
+                conversation_id: *conversation_id,
+            },
+            CoreEvent::ConversationDeleted { conversation_id } => {
+                StreamTextAction::ConversationDeleted {
+                    conversation_id: *conversation_id,
+                }
+            }
+            CoreEvent::ConversationLoaded { tree }
+            | CoreEvent::ConversationCreated { tree, .. } => StreamTextAction::ConversationLoaded {
+                conversation_id: tree.conversation().id,
+            },
+            CoreEvent::MessageAdded {
+                conversation_id, ..
+            }
+            | CoreEvent::BranchesAdded {
+                conversation_id, ..
+            } => StreamTextAction::ConversationMutated {
+                conversation_id: *conversation_id,
+            },
+            CoreEvent::ConversationUpdated { conversation } => {
+                StreamTextAction::ConversationMutated {
+                    conversation_id: conversation.id,
+                }
+            }
             CoreEvent::StreamDelta {
                 conversation_id,
                 message_id,
@@ -316,18 +382,16 @@ impl ShaleRootView {
                 .active_tree
                 .as_ref()
                 .and_then(|tree| tree.get(*message_id))
-                .map(|msg| {
-                    (
-                        *conversation_id,
-                        *message_id,
-                        msg.role == shale_core::Role::Assistant,
-                        msg.status == shale_core::MessageStatus::Streaming,
-                        msg.content.len(),
-                        !text_delta.is_empty(),
-                        reasoning_delta.is_some(),
-                    )
+                .map_or(StreamTextAction::None, |msg| StreamTextAction::Delta {
+                    conversation_id: *conversation_id,
+                    message_id: *message_id,
+                    is_assistant: msg.role == shale_core::Role::Assistant,
+                    was_already_streaming: msg.status == shale_core::MessageStatus::Streaming,
+                    prev_len: msg.content.len(),
+                    has_text_delta: !text_delta.is_empty(),
+                    has_reasoning_delta: reasoning_delta.is_some(),
                 }),
-            _ => None,
+            _ => StreamTextAction::None,
         };
         let mut effect = self.state.apply_engine_event(event);
         if let Some(stored) = stored_language {
@@ -353,32 +417,82 @@ impl ShaleRootView {
             self.clear_conversation_view_caches(cx);
         }
         let mut defer_stream_notify = false;
-        if is_stream_reset_event {
-            self.streaming_text_view = None;
-        }
-        if is_stream_sync_event {
-            self.sync_streaming_text_view(cx);
-        } else if let Some((
-            conv_id,
-            msg_id,
-            is_assistant,
-            was_already_streaming,
-            prev_len,
-            has_text_delta,
-            has_reasoning_delta,
-        )) = stream_delta_pre
-        {
-            defer_stream_notify = self.feed_managed_stream_delta(
-                conv_id,
-                msg_id,
+        match stream_text_action {
+            StreamTextAction::None => {}
+            StreamTextAction::Finish {
+                conversation_id,
+                message_id,
+            } => {
+                self.finish_managed_stream_text_view(conversation_id, message_id, cx);
+            }
+            StreamTextAction::TextMovedToReasoning {
+                conversation_id,
+                message_id,
+            } => {
+                if self.streaming_text_view.as_ref().is_some_and(|m| {
+                    m.conversation_id == conversation_id && m.message_id == message_id
+                }) {
+                    self.streaming_text_view = None;
+                    self.sync_streaming_text_view(cx);
+                }
+            }
+            StreamTextAction::MessageDeleted { conversation_id } => {
+                if self.state.active_conversation_id() == Some(conversation_id)
+                    || self
+                        .streaming_text_view
+                        .as_ref()
+                        .is_some_and(|m| m.conversation_id == conversation_id)
+                {
+                    self.sync_streaming_text_view(cx);
+                }
+            }
+            StreamTextAction::ConversationDeleted { conversation_id } => {
+                if self
+                    .streaming_text_view
+                    .as_ref()
+                    .is_some_and(|m| m.conversation_id == conversation_id)
+                {
+                    self.streaming_text_view = None;
+                }
+            }
+            StreamTextAction::ConversationLoaded { conversation_id } => {
+                if effect.conversation_changed {
+                    self.sync_streaming_text_view(cx);
+                } else if self.state.active_conversation_id() == Some(conversation_id) {
+                    self.reconcile_managed_stream_after_reload(conversation_id, cx);
+                }
+            }
+            StreamTextAction::ConversationMutated { conversation_id } => {
+                if self.state.active_conversation_id() == Some(conversation_id)
+                    || self
+                        .streaming_text_view
+                        .as_ref()
+                        .is_some_and(|m| m.conversation_id == conversation_id)
+                {
+                    self.sync_streaming_text_view(cx);
+                }
+            }
+            StreamTextAction::Delta {
+                conversation_id,
+                message_id,
                 is_assistant,
                 was_already_streaming,
                 prev_len,
                 has_text_delta,
                 has_reasoning_delta,
-                &effect,
-                cx,
-            );
+            } => {
+                defer_stream_notify = self.feed_managed_stream_delta(
+                    conversation_id,
+                    message_id,
+                    is_assistant,
+                    was_already_streaming,
+                    prev_len,
+                    has_text_delta,
+                    has_reasoning_delta,
+                    &effect,
+                    cx,
+                );
+            }
         }
         if let Some((draft, selected)) = selected_slash_item {
             self.state.slash_menu_selected = self
@@ -622,8 +736,51 @@ impl ShaleRootView {
         }
     }
 
+    /// Attaches a filtered observer to `state` that remeasures the message row and notifies
+    /// [`ShaleRootView`] only when a new parsed document actually commits (`RenderedText` changes),
+    /// ignoring 30 Hz `stream_fade` ticks, hover changes, and selection drags.
+    ///
+    /// Once a finished message's final background parse commits, the observer drops itself so
+    /// the retained finished [`TextViewState`] incurs zero observer overhead.
+    fn observe_managed_stream_text(
+        state: &Entity<gpui_kit::base::text::TextViewState>,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let mut last_rendered = state.read(cx).rendered_text();
+        cx.observe(state, move |this, state, cx| {
+            let current = state.read(cx).rendered_text();
+            if current == last_rendered {
+                return;
+            }
+            let current_source_len = current.source().len();
+            let is_parsing = state.read(cx).is_parsing();
+            last_rendered = current;
+            if this.state.active_conversation_id() == Some(conversation_id)
+                && let Some(row_ix) = this.state.active_row_index(message_id)
+            {
+                this.scroller.update(cx, |s, cx| {
+                    s.remeasure_items(row_ix..row_ix + 1, cx);
+                });
+            }
+            if let Some(managed) = this.streaming_text_view.as_mut()
+                && managed.conversation_id == conversation_id
+                && managed.message_id == message_id
+                && let Some(expected_len) = managed.settle_chunk_len
+                && !is_parsing
+                && current_source_len == expected_len
+            {
+                managed.settle_chunk_len = None;
+                managed.observer = None;
+            }
+            cx.notify();
+        })
+    }
+
     /// Ensures [`Self::streaming_text_view`] tracks the active-branch streaming assistant
-    /// message (if any) so incoming `StreamDelta` chunks can feed `TextViewState` directly.
+    /// message (if any) so incoming `StreamDelta` chunks can feed `TextViewState` directly,
+    /// while preserving a retained finished `TextViewState` so long replies do not blank.
     pub(crate) fn sync_streaming_text_view(&mut self, cx: &mut Context<Self>) {
         let target =
             self.state.active_tree.as_ref().and_then(|tree| {
@@ -637,14 +794,55 @@ impl ShaleRootView {
             });
 
         let Some((conversation_id, message_id, content)) = target else {
-            self.streaming_text_view = None;
+            // Keep a retained finished `ManagedStreamTextView` if its message is still visible
+            // on the active branch of the active conversation with unchanged length; drop it
+            // when leaving the chat/branch, deleting the message, or if it was still streaming
+            // on a branch we just switched away from.
+            let keep_retained = self.streaming_text_view.as_ref().is_some_and(|existing| {
+                self.state.active_conversation_id() == Some(existing.conversation_id)
+                    && self.state.active_row_index(existing.message_id).is_some()
+                    && self
+                        .state
+                        .active_tree
+                        .as_ref()
+                        .and_then(|tree| tree.get(existing.message_id))
+                        .is_some_and(|msg| {
+                            msg.role == shale_core::Role::Assistant
+                                && !msg.status.is_in_progress()
+                                && existing.synced_len == msg.content.len()
+                        })
+            });
+            if !keep_retained {
+                self.streaming_text_view = None;
+            }
             return;
         };
 
-        if let Some(existing) = &self.streaming_text_view
+        if let Some(existing) = self.streaming_text_view.as_mut()
             && existing.conversation_id == conversation_id
             && existing.message_id == message_id
+            && existing.synced_len == content.len()
         {
+            let state = existing.state.clone();
+            let need_rich =
+                existing.in_rich_mode || super::rich_blocks::may_contain_rich_blocks(&content);
+            if need_rich {
+                let Some(chunk0) = super::rich_blocks::first_rich_markdown_chunk(&content, true)
+                else {
+                    self.streaming_text_view = None;
+                    return;
+                };
+                existing.in_rich_mode = true;
+                state.update(cx, |s, cx| s.set_text(&chunk0, cx));
+            }
+            existing.settle_chunk_len = None;
+            if existing.observer.is_none() {
+                let observer =
+                    Self::observe_managed_stream_text(&state, conversation_id, message_id, cx);
+                if let Some(managed) = self.streaming_text_view.as_mut() {
+                    managed.observer = Some(observer);
+                }
+            }
             return;
         }
 
@@ -660,14 +858,7 @@ impl ShaleRootView {
         };
 
         let state = cx.new(|cx| gpui_kit::base::text::TextViewState::markdown(&initial_text, cx));
-        let observer = cx.observe(&state, move |this, _, cx| {
-            if let Some(row_ix) = this.state.active_row_index(message_id) {
-                this.scroller.update(cx, |s, cx| {
-                    s.remeasure_items(row_ix..row_ix + 1, cx);
-                });
-            }
-            cx.notify();
-        });
+        let observer = Self::observe_managed_stream_text(&state, conversation_id, message_id, cx);
         self.streaming_text_view = Some(super::ManagedStreamTextView {
             conversation_id,
             message_id,
@@ -675,8 +866,182 @@ impl ShaleRootView {
             synced_len: content.len(),
             in_rich_mode,
             mounted_once: std::cell::Cell::new(false),
-            _observer: observer,
+            settle_chunk_len: None,
+            observer: Some(observer),
         });
+    }
+
+    /// Settles and retains [`Self::streaming_text_view`] when its managed message finishes or
+    /// errors: drops the observer (once any pending parse lands), reconciles chunk 0 for
+    /// `is_streaming = false`, and keeps the `Entity<TextViewState>` alive so >4 KiB replies
+    /// never blank, collapse height, jump scroll, or lose selection.
+    fn finish_managed_stream_text_view(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self
+            .streaming_text_view
+            .as_ref()
+            .is_some_and(|m| m.conversation_id == conversation_id && m.message_id == message_id);
+        if !matches {
+            return;
+        }
+
+        let content = {
+            if self.state.active_conversation_id() != Some(conversation_id)
+                || self.state.active_row_index(message_id).is_none()
+            {
+                self.streaming_text_view = None;
+                return;
+            }
+            let Some(msg) = self
+                .state
+                .active_tree
+                .as_ref()
+                .and_then(|tree| tree.get(message_id))
+                .filter(|msg| msg.role == shale_core::Role::Assistant)
+            else {
+                self.streaming_text_view = None;
+                return;
+            };
+            msg.content.clone()
+        };
+
+        let Some(managed) = self.streaming_text_view.as_mut() else {
+            return;
+        };
+        let state = managed.state.clone();
+        // Drop the observer before reconciling so a synchronous `set_text` does not fire a
+        // duplicate notify on top of `StreamFinished`/`StreamError`'s own redraw.
+        managed.observer = None;
+        managed.settle_chunk_len = None;
+
+        let need_rich =
+            managed.in_rich_mode || super::rich_blocks::may_contain_rich_blocks(&content);
+        let expected_chunk = if need_rich {
+            let Some(chunk0) = super::rich_blocks::first_rich_markdown_chunk(&content, false)
+            else {
+                self.streaming_text_view = None;
+                return;
+            };
+            managed.in_rich_mode = true;
+            managed.synced_len = content.len();
+            state.update(cx, |s, cx| s.set_text(&chunk0, cx));
+            chunk0
+        } else {
+            if managed.synced_len != content.len() {
+                state.update(cx, |s, cx| s.set_text(&content, cx));
+                managed.synced_len = content.len();
+            }
+            content
+        };
+
+        let parse_settled = {
+            let state_ref = state.read(cx);
+            !state_ref.is_parsing() && state_ref.rendered_text().source() == expected_chunk
+        };
+        if !parse_settled {
+            let observer =
+                Self::observe_managed_stream_text(&state, conversation_id, message_id, cx);
+            if let Some(managed) = self.streaming_text_view.as_mut() {
+                managed.settle_chunk_len = Some(expected_chunk.len());
+                managed.observer = Some(observer);
+            }
+        }
+    }
+
+    /// Reconciles [`Self::streaming_text_view`] after `ConversationLoaded`/`ConversationCreated`
+    /// reloads the already-active conversation in place: identical content (such as another window
+    /// opening the same streaming chat) is a zero-work no-op, whereas replaced content updates the
+    /// retained `TextViewState` without stale-length collisions.
+    fn reconcile_managed_stream_after_reload(
+        &mut self,
+        conversation_id: ConversationId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(managed_msg_id) = self
+            .streaming_text_view
+            .as_ref()
+            .filter(|m| m.conversation_id == conversation_id)
+            .map(|m| m.message_id)
+        else {
+            self.streaming_text_view = None;
+            self.sync_streaming_text_view(cx);
+            return;
+        };
+
+        // If a different message on the active branch is now streaming, switch to it.
+        if let Some(streaming_id) = self.state.streaming_message_id()
+            && self.state.active_row_index(streaming_id).is_some()
+            && streaming_id != managed_msg_id
+        {
+            self.streaming_text_view = None;
+            self.sync_streaming_text_view(cx);
+            return;
+        }
+
+        let reloaded = self.state.active_row_index(managed_msg_id).and_then(|_| {
+            let msg = self.state.active_tree.as_ref()?.get(managed_msg_id)?;
+            (msg.role == shale_core::Role::Assistant)
+                .then(|| (msg.content.clone(), msg.status.is_in_progress()))
+        });
+        let Some((content, is_streaming)) = reloaded else {
+            self.streaming_text_view = None;
+            self.sync_streaming_text_view(cx);
+            return;
+        };
+
+        let in_rich_mode = super::rich_blocks::may_contain_rich_blocks(&content);
+        let expected_chunk = if in_rich_mode {
+            super::rich_blocks::first_rich_markdown_chunk(&content, is_streaming)
+        } else {
+            Some(content.clone())
+        };
+        let Some(expected_chunk) = expected_chunk else {
+            self.streaming_text_view = None;
+            return;
+        };
+
+        let Some(managed) = self.streaming_text_view.as_mut() else {
+            return;
+        };
+        let state = managed.state.clone();
+        managed.in_rich_mode = in_rich_mode;
+        managed.synced_len = content.len();
+        managed.settle_chunk_len = None;
+        if !is_streaming {
+            managed.observer = None;
+        }
+        state.update(cx, |s, cx| s.set_text(&expected_chunk, cx));
+
+        if is_streaming {
+            if self
+                .streaming_text_view
+                .as_ref()
+                .is_some_and(|m| m.observer.is_none())
+            {
+                let observer =
+                    Self::observe_managed_stream_text(&state, conversation_id, managed_msg_id, cx);
+                if let Some(managed) = self.streaming_text_view.as_mut() {
+                    managed.observer = Some(observer);
+                }
+            }
+        } else {
+            let parse_settled = {
+                let state_ref = state.read(cx);
+                !state_ref.is_parsing() && state_ref.rendered_text().source() == expected_chunk
+            };
+            if !parse_settled {
+                let observer =
+                    Self::observe_managed_stream_text(&state, conversation_id, managed_msg_id, cx);
+                if let Some(managed) = self.streaming_text_view.as_mut() {
+                    managed.settle_chunk_len = Some(expected_chunk.len());
+                    managed.observer = Some(observer);
+                }
+            }
+        }
     }
 
     /// Feeds an active-branch `StreamDelta` directly into the managed [`TextViewState`].
@@ -687,8 +1052,8 @@ impl ShaleRootView {
     #[allow(clippy::too_many_arguments)]
     fn feed_managed_stream_delta(
         &mut self,
-        conversation_id: shale_core::ConversationId,
-        message_id: shale_core::MessageId,
+        conversation_id: ConversationId,
+        message_id: MessageId,
         is_assistant: bool,
         was_already_streaming: bool,
         prev_len: usize,
@@ -701,16 +1066,81 @@ impl ShaleRootView {
             return false;
         }
 
-        let Some(managed_matches) = self
+        let managed_matches = self
             .streaming_text_view
             .as_ref()
-            .map(|m| m.conversation_id == conversation_id && m.message_id == message_id)
-        else {
-            self.sync_streaming_text_view(cx);
-            return false;
-        };
+            .is_some_and(|m| m.conversation_id == conversation_id && m.message_id == message_id);
         if !managed_matches {
             self.sync_streaming_text_view(cx);
+            return false;
+        }
+
+        // Re-attach the observer if this message was retained after finishing (e.g., resumed
+        // via `AppCommand::ContinueReply`) so subsequent incremental parses remeasure cleanly.
+        let needs_observer = self
+            .streaming_text_view
+            .as_ref()
+            .is_some_and(|m| m.observer.is_none());
+        if let Some(managed) = self.streaming_text_view.as_mut() {
+            managed.settle_chunk_len = None;
+        }
+        if needs_observer
+            && let Some(state) = self.streaming_text_view.as_ref().map(|m| m.state.clone())
+        {
+            let observer =
+                Self::observe_managed_stream_text(&state, conversation_id, message_id, cx);
+            if let Some(managed) = self.streaming_text_view.as_mut() {
+                managed.observer = Some(observer);
+            }
+        }
+
+        // Skip `first_rich_markdown_chunk` + `set_text` on reasoning-only deltas when the
+        // message was already streaming (`msg.content` and `is_streaming` are both unchanged).
+        // When resuming from a finished state (`!was_already_streaming`, such as `ContinueReply`'s
+        // empty delta), only reconcile chunk 0 if the message is in rich mode.
+        if !has_text_delta {
+            if !was_already_streaming {
+                let (content_len, is_rich_now, chunk0_if_rich) = {
+                    let Some(msg) = self
+                        .state
+                        .active_tree
+                        .as_ref()
+                        .and_then(|tree| tree.get(message_id))
+                    else {
+                        self.streaming_text_view = None;
+                        return false;
+                    };
+                    let was_rich = self
+                        .streaming_text_view
+                        .as_ref()
+                        .is_some_and(|m| m.in_rich_mode);
+                    let is_rich =
+                        was_rich || super::rich_blocks::may_contain_rich_blocks(&msg.content);
+                    let chunk0 = is_rich
+                        .then(|| super::rich_blocks::first_rich_markdown_chunk(&msg.content, true))
+                        .flatten();
+                    (msg.content.len(), is_rich, chunk0)
+                };
+                if is_rich_now {
+                    if let Some(chunk0) = chunk0_if_rich
+                        && let Some(managed) = self.streaming_text_view.as_mut()
+                    {
+                        managed.in_rich_mode = true;
+                        managed.synced_len = content_len;
+                        let state = managed.state.clone();
+                        state.update(cx, |s, cx| s.set_text(&chunk0, cx));
+                    } else {
+                        self.streaming_text_view = None;
+                    }
+                } else if self
+                    .streaming_text_view
+                    .as_ref()
+                    .is_some_and(|m| m.synced_len != content_len)
+                {
+                    self.streaming_text_view = None;
+                    self.sync_streaming_text_view(cx);
+                }
+            }
             return false;
         }
 
@@ -762,10 +1192,6 @@ impl ShaleRootView {
             // Content diverged from our tracked prefix; rebuild cleanly and notify normally.
             self.streaming_text_view = None;
             self.sync_streaming_text_view(cx);
-            return false;
-        }
-
-        if !has_text_delta {
             return false;
         }
 
