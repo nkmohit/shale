@@ -3380,6 +3380,69 @@ fn database_maintenance_card_drives_manual_compaction_cancel_and_attachment_gc_9
             .to_string();
         assert!(gc_msg.contains("3"), "{gc_msg:?}");
         assert!(gc_msg.contains("2"), "{gc_msg:?}");
+
+        // Unreadable-only summary must explicitly report unreadable_messages count.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::AttachmentBlobGcFinished {
+                    summary: shale_core::AttachmentBlobMaintenanceSummary {
+                        total_blobs: 1,
+                        total_blob_bytes: 1024,
+                        dangling_blob_refs: 0,
+                        messages_with_dangling_refs: 0,
+                        unreadable_messages: 4,
+                        links_rebuilt: 0,
+                        stale_links_removed: 0,
+                        orphaned_blobs_deleted: 0,
+                        reclaimed_bytes: 0,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let unreadable_msg = window
+            .find("settings-attachment-gc-result")
+            .label()
+            .expect("unreadable gc result label")
+            .to_string();
+        assert!(
+            unreadable_msg.contains("4 unreadable message rows"),
+            "{unreadable_msg:?}"
+        );
+
+        // Simulate GC starting then failing without any follow-up DatabaseMaintenanceStatusUpdated:
+        // AttachmentBlobGcFailed alone must clear attachment_gc_in_progress and re-enable buttons.
+        view.update(cx, |v, cx| {
+            let mut running = v.state().database_maintenance.clone();
+            running.attachment_gc_in_progress = true;
+            v.apply_core_event(
+                CoreEvent::DatabaseMaintenanceStatusUpdated { status: running },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).state().database_maintenance.attachment_gc_in_progress);
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::AttachmentBlobGcFailed {
+                    reason: "simulated disk I/O error".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().database_maintenance.attachment_gc_in_progress,
+            "AttachmentBlobGcFailed must clear attachment_gc_in_progress without waiting for a status refresh"
+        );
+        window.click("database-gc-attachments-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(sent().len(), 4);
     })
     .unwrap();
 }

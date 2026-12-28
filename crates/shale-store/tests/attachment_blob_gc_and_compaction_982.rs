@@ -679,3 +679,128 @@ fn manual_compaction_upgrades_legacy_db_and_validates_space_requirements() {
     assert!(!store.compaction_status().unwrap().legacy_compaction_needed);
     quick_check_store(&store).unwrap();
 }
+
+#[test]
+fn readonly_audit_and_validation_reject_non_shale_files_symlinks_and_symlinked_sidecars() {
+    let dir = tempdir().unwrap();
+
+    // 1. Empty file, plain text file, unrelated SQLite DB, and directory.
+    let empty_path = dir.path().join("empty.db");
+    std::fs::write(&empty_path, b"").unwrap();
+    let text_path = dir.path().join("notes.txt");
+    let text_bytes = b"plain text note that must never be modified\n";
+    std::fs::write(&text_path, text_bytes).unwrap();
+    let foreign_path = dir.path().join("other.db");
+    {
+        let conn = Connection::open(&foreign_path).unwrap();
+        conn.execute_batch("CREATE TABLE notes(x TEXT); INSERT INTO notes VALUES ('keep');")
+            .unwrap();
+    }
+    let foreign_bytes_before = std::fs::read(&foreign_path).unwrap();
+    let subdir = dir.path().join("folder.db");
+    std::fs::create_dir(&subdir).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in [&empty_path, &text_path, &foreign_path] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    for path in [&empty_path, &text_path, &foreign_path, &subdir] {
+        assert!(
+            audit_attachment_blobs_readonly_path(path).is_err(),
+            "audit_attachment_blobs_readonly_path must reject {}",
+            path.display()
+        );
+        assert!(
+            shale_store::validate_existing_shale_database_readonly(path).is_err(),
+            "validate_existing_shale_database_readonly must reject {}",
+            path.display()
+        );
+    }
+
+    assert!(std::fs::read(&empty_path).unwrap().is_empty());
+    assert_eq!(std::fs::read(&text_path).unwrap(), text_bytes);
+    assert_eq!(std::fs::read(&foreign_path).unwrap(), foreign_bytes_before);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        for base in [&empty_path, &text_path, &foreign_path] {
+            let mut sidecar = base.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            assert!(
+                std::fs::symlink_metadata(PathBuf::from(sidecar)).is_err(),
+                "read-only validation must not create {suffix} sidecar for {}",
+                base.display()
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in [&empty_path, &text_path, &foreign_path] {
+            let mode = std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o644, "permissions changed for {}", path.display());
+        }
+    }
+
+    // 2. Unix symlinks (DB path and -wal/-shm/-journal sidecars, both live and dangling) and FIFO.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let valid_db = dir.path().join("valid_shale.db");
+        {
+            let store = open_store(&valid_db);
+            checkpoint_store_wal(&store).unwrap();
+        }
+        assert!(shale_store::validate_existing_shale_database_readonly(&valid_db).is_ok());
+        assert!(audit_attachment_blobs_readonly_path(&valid_db).is_ok());
+
+        // Symlink DB path.
+        let link_db = dir.path().join("symlink_shale.db");
+        symlink(&valid_db, &link_db).unwrap();
+        assert!(audit_attachment_blobs_readonly_path(&link_db).is_err());
+        assert!(shale_store::validate_existing_shale_database_readonly(&link_db).is_err());
+
+        // Symlinked sidecars pointing to a victim file and dangling targets.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"do not touch").unwrap();
+        let dangling_target = dir.path().join("nonexistent_target");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar_os = valid_db.as_os_str().to_os_string();
+            sidecar_os.push(suffix);
+            let sidecar = PathBuf::from(sidecar_os);
+            let _ = std::fs::remove_file(&sidecar);
+
+            for target in [&victim, &dangling_target] {
+                symlink(target, &sidecar).unwrap();
+                assert!(
+                    audit_attachment_blobs_readonly_path(&valid_db).is_err(),
+                    "audit_attachment_blobs_readonly_path must reject symlinked {suffix}"
+                );
+                assert!(
+                    shale_store::validate_existing_shale_database_readonly(&valid_db).is_err(),
+                    "validate_existing_shale_database_readonly must reject symlinked {suffix}"
+                );
+                std::fs::remove_file(&sidecar).unwrap();
+            }
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do not touch");
+
+        // Named pipe (FIFO) must be rejected immediately without blocking.
+        let fifo_path = dir.path().join("pipe.db");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(audit_attachment_blobs_readonly_path(&fifo_path).is_err());
+            assert!(shale_store::validate_existing_shale_database_readonly(&fifo_path).is_err());
+        }
+    }
+}

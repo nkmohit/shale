@@ -814,8 +814,11 @@ pub(crate) fn audit_attachment_blobs_conn(
 ///
 /// `messages.attachments_json` is never mutated; dangling `blob_sha256` references are only
 /// reported in [`AttachmentBlobGcReport::audit`].
-pub(crate) fn gc_attachment_blobs_tx(conn: &Connection) -> StoreResult<AttachmentBlobGcReport> {
-    let plan = inspect_attachment_blobs_conn(conn, None)?;
+pub(crate) fn gc_attachment_blobs_tx(
+    conn: &Connection,
+    cancel: Option<&IntegrityCheckCancel>,
+) -> StoreResult<AttachmentBlobGcReport> {
+    let plan = inspect_attachment_blobs_conn(conn, cancel)?;
     if !plan.audit.has_repairable_issues() {
         return Ok(AttachmentBlobGcReport {
             audit: plan.audit,
@@ -833,6 +836,7 @@ pub(crate) fn gc_attachment_blobs_tx(conn: &Connection) -> StoreResult<Attachmen
              VALUES (?1, ?2)",
         )?;
         for (message_id, sha256) in &plan.missing_links {
+            check_cancelled(cancel)?;
             links_rebuilt = links_rebuilt
                 .saturating_add(insert_link.execute(params![message_id, sha256])? as u64);
         }
@@ -844,6 +848,7 @@ pub(crate) fn gc_attachment_blobs_tx(conn: &Connection) -> StoreResult<Attachmen
             "DELETE FROM message_attachment_blobs WHERE message_id = ?1 AND sha256 = ?2",
         )?;
         for (message_id, sha256) in &plan.removable_stale_links {
+            check_cancelled(cancel)?;
             stale_links_removed = stale_links_removed
                 .saturating_add(delete_link.execute(params![message_id, sha256])? as u64);
         }
@@ -858,6 +863,7 @@ pub(crate) fn gc_attachment_blobs_tx(conn: &Connection) -> StoreResult<Attachmen
                )",
         )?;
         for (sha256, _size) in &plan.orphan_blobs {
+            check_cancelled(cancel)?;
             delete_blob.execute(params![sha256])?;
         }
     }
@@ -868,6 +874,7 @@ pub(crate) fn gc_attachment_blobs_tx(conn: &Connection) -> StoreResult<Attachmen
         let mut blob_exists =
             conn.prepare_cached("SELECT 1 FROM attachment_blobs WHERE sha256 = ?1")?;
         for (sha256, size) in &plan.orphan_blobs {
+            check_cancelled(cancel)?;
             if !blob_exists.exists(params![sha256])? {
                 orphaned_blobs_deleted = orphaned_blobs_deleted.saturating_add(1);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(*size);
@@ -891,13 +898,19 @@ pub fn audit_attachment_blobs(store: &Store) -> StoreResult<AttachmentBlobAuditR
 
 /// Runs a non-destructive read-only attachment-blob consistency audit against `path`
 /// using a dedicated read-only SQLite connection without migrating or modifying the file.
+///
+/// Rejects symlinks, non-regular files, symlinked or non-regular `-wal`/`-shm`/`-journal`
+/// sidecars, empty or non-SQLite files, and unrelated or newer-schema databases without
+/// modifying them.
 pub fn audit_attachment_blobs_readonly_path(path: &Path) -> StoreResult<AttachmentBlobAuditReport> {
+    crate::backup::validate_sqlite_file_header_with_context(path, "database", "database")?;
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
     let tx = conn.unchecked_transaction()?;
+    crate::backup::validate_shale_schema_on_conn_with_context(&tx, "database")?;
     let report = audit_attachment_blobs_conn(&tx, None)?;
     tx.commit()?;
     Ok(report)
@@ -925,7 +938,19 @@ impl Store {
     /// garbage-collects unreferenced `attachment_blobs` atomically inside one
     /// `BEGIN IMMEDIATE` transaction without modifying `messages.attachments_json`.
     pub fn gc_attachment_blobs(&self) -> StoreResult<AttachmentBlobGcReport> {
-        self.with_bookkeeping_tx(|tx| gc_attachment_blobs_tx(tx))
+        self.with_bookkeeping_tx(|tx| gc_attachment_blobs_tx(tx, None))
+    }
+
+    /// Background maintenance variant of [`Self::gc_attachment_blobs`] that checks
+    /// `cancel` cooperatively and bounds `busy_timeout` so transient locks defer cleanly.
+    pub(crate) fn gc_attachment_blobs_background(
+        &self,
+        cancel: &IntegrityCheckCancel,
+    ) -> StoreResult<AttachmentBlobGcReport> {
+        check_cancelled(Some(cancel))?;
+        self.with_bookkeeping_tx_timeout(Some(std::time::Duration::from_millis(250)), |tx| {
+            gc_attachment_blobs_tx(tx, Some(cancel))
+        })
     }
 
     /// Populates `data_base64` on lazy blob-backed attachments in `attachments`.

@@ -316,3 +316,4 @@ data-maintenance-compact-cancelled = Compactación cancelada. La base de datos n
 data-maintenance-compact-failed = Error al compactar: { $reason }
 data-maintenance-gc-clean = El almacenamiento de adjuntos es consistente ({ $blobs } blobs).
 data-maintenance-gc-summary = Se eliminaron { $deleted } blobs sin uso ({ $reclaimed }), se reconstruyeron { $rebuilt } enlaces, se eliminaron { $stale } enlaces obsoletos, { $dangling } referencias huérfanas.
+data-maintenance-gc-summary-unreadable = Se eliminaron { $deleted } blobs sin uso ({ $reclaimed }), se reconstruyeron { $rebuilt } enlaces, se eliminaron { $stale } enlaces obsoletos, { $dangling } referencias huérfanas, { $unreadable } filas de mensajes ilegibles conservadas.

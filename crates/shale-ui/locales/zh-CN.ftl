@@ -312,3 +312,4 @@ data-maintenance-compact-cancelled = 压缩已取消，数据库未被修改。
 data-maintenance-compact-failed = 压缩失败: { $reason }
 data-maintenance-gc-clean = 附件存储状态一致 (共 { $blobs } 个 Blob)。
 data-maintenance-gc-summary = 已清理 { $deleted } 个未引用 Blob ({ $reclaimed })，重建 { $rebuilt } 条链接，移除 { $stale } 条过期链接，发现 { $dangling } 条悬空引用。
+data-maintenance-gc-summary-unreadable = 已清理 { $deleted } 个未引用 Blob ({ $reclaimed })，重建 { $rebuilt } 条链接，移除 { $stale } 条过期链接，发现 { $dangling } 条悬空引用，保留 { $unreadable } 条无法读取的消息记录。

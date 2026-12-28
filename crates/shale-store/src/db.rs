@@ -1835,14 +1835,35 @@ impl Store {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> StoreResult<T>,
     ) -> StoreResult<T> {
+        self.with_bookkeeping_tx_timeout(None, f)
+    }
+
+    /// Like [`Self::with_bookkeeping_tx`], optionally bounding SQLite's
+    /// `busy_timeout` for the duration of the transaction and restoring the
+    /// default 5-second timeout before releasing the writer lock.
+    pub(crate) fn with_bookkeeping_tx_timeout<T>(
+        &self,
+        busy_timeout: Option<Duration>,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> StoreResult<T>,
+    ) -> StoreResult<T> {
         let mut guard = self.lock()?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let data_version = self.ensure_schema_current(&tx)?;
-        // Nothing else can write between these two reads.
-        let before = DatabaseState::from_data_version(&tx, data_version);
-        let out = f(&tx)?;
-        let after = DatabaseState::read(&tx)?;
-        tx.commit()?;
+        if let Some(timeout) = busy_timeout {
+            guard.busy_timeout(timeout)?;
+        }
+        let result: StoreResult<_> = (|| {
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let data_version = self.ensure_schema_current(&tx)?;
+            // Nothing else can write between these two reads.
+            let before = DatabaseState::from_data_version(&tx, data_version);
+            let out = f(&tx)?;
+            let after = DatabaseState::read(&tx)?;
+            tx.commit()?;
+            Ok((before, after, out))
+        })();
+        if busy_timeout.is_some() {
+            let _ = guard.busy_timeout(Duration::from_secs(5));
+        }
+        let (before, after, out) = result?;
         let mut synced = self
             .synced_state
             .lock()

@@ -1444,6 +1444,14 @@ fn copy_regular_file_private(src_path: &Path, dst_path: &Path) -> StoreResult<()
 }
 
 fn validate_sqlite_file_header(path: &Path, label: &str) -> StoreResult<u64> {
+    validate_sqlite_file_header_with_context(path, label, "backup_header")
+}
+
+pub(crate) fn validate_sqlite_file_header_with_context(
+    path: &Path,
+    label: &str,
+    context: &'static str,
+) -> StoreResult<u64> {
     if path.as_os_str().is_empty() || path.as_os_str() == ":memory:" {
         return Err(invalid_input(format!(
             "invalid {label} path: {}",
@@ -1451,6 +1459,7 @@ fn validate_sqlite_file_header(path: &Path, label: &str) -> StoreResult<u64> {
         )));
     }
 
+    reject_symlink_or_non_file(path)?;
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(invalid_input(format!(
@@ -1469,20 +1478,38 @@ fn validate_sqlite_file_header(path: &Path, label: &str) -> StoreResult<u64> {
         reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
     }
 
-    let bytes = meta.len();
+    let mut file = open_regular_readonly_nofollow(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(invalid_input(format!(
+            "refusing to open non-regular {label}: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.dev() != fd_meta.dev() || meta.ino() != fd_meta.ino() {
+            return Err(invalid_input(format!(
+                "{label} changed while opening: {}",
+                path.display()
+            )));
+        }
+    }
+
+    let bytes = fd_meta.len();
     if bytes < SQLITE_HEADER_MAGIC.len() as u64 {
         return Err(StoreError::corrupt(
-            "backup_header",
+            context,
             format!("{label} is too small to be a valid SQLite 3 database ({bytes} bytes)"),
         ));
     }
 
-    let mut file = open_regular_readonly_nofollow(path)?;
     let mut header = [0u8; 16];
     file.read_exact(&mut header)?;
     if &header != SQLITE_HEADER_MAGIC {
         return Err(StoreError::corrupt(
-            "backup_header",
+            context,
             format!("{label} does not start with a valid SQLite 3 header"),
         ));
     }
@@ -1500,11 +1527,18 @@ fn quick_check_on_conn(conn: &Connection) -> StoreResult<()> {
 }
 
 fn validate_shale_schema_on_conn(conn: &Connection) -> StoreResult<i64> {
+    validate_shale_schema_on_conn_with_context(conn, "backup_schema")
+}
+
+pub(crate) fn validate_shale_schema_on_conn_with_context(
+    conn: &Connection,
+    context: &'static str,
+) -> StoreResult<i64> {
     let schema_version = migrations::current_version(conn)?;
     let latest = migrations::latest_version();
     if schema_version <= 0 {
         return Err(StoreError::corrupt(
-            "backup_schema",
+            context,
             "database file is not a valid Shale database (missing schema_migrations)",
         ));
     }
@@ -1523,12 +1557,26 @@ fn validate_shale_schema_on_conn(conn: &Connection) -> StoreResult<i64> {
         )?;
         if !exists {
             return Err(StoreError::corrupt(
-                "backup_schema",
+                context,
                 format!("database is missing required Shale table `{required_table}`"),
             ));
         }
     }
 
+    Ok(schema_version)
+}
+
+/// Validates read-only that `path` is an existing regular SQLite 3 database
+/// (with no symlink or non-regular `-wal`/`-shm`/`-journal` sidecars) that
+/// carries a supported Shale schema (`schema_migrations`, `conversations`,
+/// `messages`), without modifying file contents, sidecars, or permissions.
+pub fn validate_existing_shale_database_readonly(path: &Path) -> StoreResult<i64> {
+    validate_sqlite_file_header_with_context(path, "database", "database")?;
+    let conn = open_read_only(path)?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    let tx = conn.unchecked_transaction()?;
+    let schema_version = validate_shale_schema_on_conn_with_context(&tx, "database")?;
+    tx.commit()?;
     Ok(schema_version)
 }
 

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-use crate::attachments::audit_attachment_blobs_conn;
+use crate::attachments::{AttachmentBlobAuditReport, audit_attachment_blobs_conn};
 use crate::db::{MemoryMapPause, Store, sidecar_path, sleep_for_sqlite_retry};
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::{IntegrityCheckCancel, is_interrupted_store_error, is_locked_store_error};
@@ -366,36 +366,11 @@ impl StorageMaintenance {
             self.compaction = CompactionSchedule::Finished;
         }
 
-        if !self.attachment_blobs_checked && !cancel.is_cancelled() {
-            match audit_attachment_blobs_conn(&conn, Some(cancel)) {
-                Ok(audit) => {
-                    if audit.dangling_blob_refs > 0 || audit.unreadable_messages > 0 {
-                        tracing::warn!(
-                            dangling_blob_refs = audit.dangling_blob_refs,
-                            messages_with_dangling_refs = audit.messages_with_dangling_refs,
-                            unreadable_messages = audit.unreadable_messages,
-                            "attachment blob audit detected non-repairable metadata issues"
-                        );
-                    }
-                    if audit.has_repairable_issues() {
-                        let gc = store.gc_attachment_blobs()?;
-                        report.repaired_attachment_links =
-                            gc.links_rebuilt.saturating_add(gc.stale_links_removed);
-                        report.deleted_orphan_blobs = gc.orphaned_blobs_deleted;
-                    }
-                    self.attachment_blobs_checked = true;
-                }
-                Err(err) if is_interrupted_store_error(&err) || cancel.is_cancelled() => {
-                    return Ok(report);
-                }
-                Err(err) if is_locked_store_error(&err) => {
-                    tracing::debug!(
-                        error = %err,
-                        "deferred attachment blob audit due to transient database lock"
-                    );
-                }
-                Err(err) => return Err(err),
-            }
+        if !self.attachment_blobs_checked
+            && self.run_attachment_blob_maintenance(&store, &mut conn, cancel, &mut report)?
+                != AttachmentMaintenanceOutcome::Done
+        {
+            return Ok(report);
         }
 
         // Without auto-vacuum single pages cannot be returned. The compaction
@@ -444,6 +419,79 @@ impl StorageMaintenance {
         Ok(report)
     }
 
+    /// Audits attachment blob links on a single consistent `DEFERRED` WAL read
+    /// snapshot (with cooperative interrupt registration) and repairs/GCs any
+    /// repairable drift. Returns [`AttachmentMaintenanceOutcome::Cancelled`] or
+    /// [`AttachmentMaintenanceOutcome::Deferred`] without latching
+    /// [`Self::attachment_blobs_checked`] so the caller exits cleanly and retries
+    /// on a subsequent maintenance pass.
+    fn run_attachment_blob_maintenance(
+        &mut self,
+        store: &Store,
+        conn: &mut Connection,
+        cancel: &IntegrityCheckCancel,
+        report: &mut MaintenanceReport,
+    ) -> StoreResult<AttachmentMaintenanceOutcome> {
+        if cancel.is_cancelled() {
+            return Ok(AttachmentMaintenanceOutcome::Cancelled);
+        }
+        match audit_attachment_blobs_snapshot(conn, cancel) {
+            Ok(None) => Ok(AttachmentMaintenanceOutcome::Cancelled),
+            Ok(Some(audit)) => {
+                if cancel.is_cancelled() {
+                    return Ok(AttachmentMaintenanceOutcome::Cancelled);
+                }
+                if audit.dangling_blob_refs > 0 || audit.unreadable_messages > 0 {
+                    tracing::warn!(
+                        dangling_blob_refs = audit.dangling_blob_refs,
+                        messages_with_dangling_refs = audit.messages_with_dangling_refs,
+                        unreadable_messages = audit.unreadable_messages,
+                        "attachment blob audit detected non-repairable metadata issues"
+                    );
+                }
+                if audit.has_repairable_issues() {
+                    if cancel.is_cancelled() {
+                        return Ok(AttachmentMaintenanceOutcome::Cancelled);
+                    }
+                    match store.gc_attachment_blobs_background(cancel) {
+                        Ok(gc) => {
+                            report.repaired_attachment_links =
+                                gc.links_rebuilt.saturating_add(gc.stale_links_removed);
+                            report.deleted_orphan_blobs = gc.orphaned_blobs_deleted;
+                            self.attachment_blobs_checked = true;
+                            Ok(AttachmentMaintenanceOutcome::Done)
+                        }
+                        Err(err) if is_interrupted_store_error(&err) || cancel.is_cancelled() => {
+                            Ok(AttachmentMaintenanceOutcome::Cancelled)
+                        }
+                        Err(err) if is_locked_store_error(&err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "deferred attachment blob GC due to transient database lock"
+                            );
+                            Ok(AttachmentMaintenanceOutcome::Deferred)
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    self.attachment_blobs_checked = true;
+                    Ok(AttachmentMaintenanceOutcome::Done)
+                }
+            }
+            Err(err) if is_interrupted_store_error(&err) || cancel.is_cancelled() => {
+                Ok(AttachmentMaintenanceOutcome::Cancelled)
+            }
+            Err(err) if is_locked_store_error(&err) => {
+                tracing::debug!(
+                    error = %err,
+                    "deferred attachment blob audit due to transient database lock"
+                );
+                Ok(AttachmentMaintenanceOutcome::Deferred)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Logs why the one-time compaction has not run, once until the reason changes.
     fn report_compaction_delay(&mut self, delay: CompactionDelay) {
         if self.reported_compaction_delay.replace(delay) == Some(delay) {
@@ -477,6 +525,32 @@ impl StorageMaintenance {
         }
         run_full_vacuum(store, conn, cancel, true)
     }
+}
+
+/// Result of running the attachment-blob audit/GC step inside [`StorageMaintenance::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachmentMaintenanceOutcome {
+    Done,
+    Deferred,
+    Cancelled,
+}
+
+/// Executes [`audit_attachment_blobs_conn`] inside a `BEGIN DEFERRED` read
+/// transaction on `conn` while wiring `cancel` to `conn`'s SQLite interrupt
+/// handle so concurrent writes cannot produce torn cross-table reads and
+/// shutdown interrupts the query promptly.
+fn audit_attachment_blobs_snapshot(
+    conn: &mut Connection,
+    cancel: &IntegrityCheckCancel,
+) -> StoreResult<Option<AttachmentBlobAuditReport>> {
+    let Some(_interrupt_guard) = cancel.register_interrupt_guard(conn.get_interrupt_handle())
+    else {
+        return Ok(None);
+    };
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let audit = audit_attachment_blobs_conn(&tx, Some(cancel))?;
+    tx.commit()?;
+    Ok(Some(audit))
 }
 
 /// Inspects the compaction and freelist status of `store` without mutating it.
@@ -1404,5 +1478,331 @@ mod tests {
         let (sat_db, sat_temp) = required_compaction_space(u64::MAX);
         assert_eq!(sat_db, u64::MAX);
         assert_eq!(sat_temp, u64::MAX);
+    }
+
+    fn make_image_attachment(name: &str, raw: &[u8]) -> shale_core::Attachment {
+        shale_core::Attachment {
+            id: shale_core::AttachmentId::new(),
+            name: name.to_owned(),
+            mime_type: "image/png".to_owned(),
+            kind: shale_core::AttachmentKind::Image,
+            size_bytes: raw.len() as u64,
+            path: None,
+            data_base64: Some(shale_core::encode_base64(raw)),
+            blob_sha256: None,
+        }
+    }
+
+    #[test]
+    fn attachment_audit_snapshot_prevents_torn_reads_during_concurrent_attachment_writes() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempdir().expect("create tempdir");
+        let path = dir.path().join("snapshot.db");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(Store::open(&path, secrets).expect("open store"));
+
+        let conv = Conversation::new("Snapshot Consistency");
+        store.create_conversation(&conv).expect("create conv");
+        let mut initial = Message::user(conv.id, None, "initial");
+        initial
+            .attachments
+            .push(make_image_attachment("first.png", b"FIRST-SNAPSHOT-BLOB"));
+        store.insert_message(&initial).expect("insert initial");
+
+        // Demonstrate that a concurrent write committed between `SELECT attachment_blobs`
+        // and `SELECT messages` DOES produce a torn read without a transaction, while
+        // `audit_attachment_blobs_snapshot` (BEGIN DEFERRED) reads a single WAL snapshot.
+        let mut conn = open_maintenance_connection(&path, 250).expect("open maintenance conn");
+        let injected = Arc::new(AtomicBool::new(false));
+        let trace_injected = Arc::clone(&injected);
+        let writer_store = Arc::clone(&store);
+        let conv_id = conv.id;
+        let parent_id = initial.id;
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event
+                    && sql.contains("FROM messages WHERE attachments_json")
+                    && !trace_injected.swap(true, Ordering::SeqCst)
+                {
+                    let mut concurrent = Message::user(conv_id, Some(parent_id), "concurrent");
+                    concurrent.attachments.push(make_image_attachment(
+                        "concurrent.png",
+                        b"CONCURRENT-SNAPSHOT-BLOB",
+                    ));
+                    writer_store
+                        .insert_message(&concurrent)
+                        .expect("concurrent message insert");
+                }
+            }),
+        )
+        .expect("register trace_v2");
+
+        let snapshot_audit =
+            audit_attachment_blobs_snapshot(&mut conn, &IntegrityCheckCancel::new())
+                .expect("snapshot audit")
+                .expect("not cancelled");
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .expect("clear trace_v2");
+
+        assert!(
+            injected.load(Ordering::SeqCst),
+            "trace hook must have committed a concurrent attachment write mid-audit"
+        );
+        assert_eq!(
+            snapshot_audit.dangling_blob_refs, 0,
+            "BEGIN DEFERRED snapshot must never report torn dangling_blob_refs"
+        );
+        assert_eq!(snapshot_audit.total_blobs, 1);
+        assert!(snapshot_audit.is_consistent());
+
+        // Subsequent snapshot observes both committed blobs consistently.
+        let after = audit_attachment_blobs_snapshot(&mut conn, &IntegrityCheckCancel::new())
+            .expect("follow-up snapshot audit")
+            .expect("not cancelled");
+        assert_eq!(after.total_blobs, 2);
+        assert_eq!(after.dangling_blob_refs, 0);
+        assert!(after.is_consistent());
+    }
+
+    #[test]
+    fn attachment_maintenance_registers_interrupt_guard_and_defers_on_cancel() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+        let dir = tempdir().expect("create tempdir");
+        let path = dir.path().join("cancel_audit.db");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(Store::open(&path, secrets).expect("open store"));
+        let orphan_sha = "c".repeat(64);
+        {
+            let raw = Connection::open(&path).expect("raw open");
+            raw.execute(
+                "INSERT INTO attachment_blobs (sha256, mime, size, bytes)
+                 VALUES (?1, 'image/png', 6, X'4F525048414E')",
+                rusqlite::params![orphan_sha],
+            )
+            .expect("insert orphan blob");
+        }
+
+        // 1. Pre-cancelled handle skips audit/GC and does not latch attachment_blobs_checked.
+        let mut maintenance = StorageMaintenance::new();
+        let pre_cancelled = IntegrityCheckCancel::new();
+        pre_cancelled.cancel();
+        let report = maintenance
+            .run(&Arc::downgrade(&store), &pre_cancelled)
+            .expect("pre-cancelled run");
+        assert_eq!(report.deleted_orphan_blobs, 0);
+        assert!(!maintenance.attachment_blobs_checked);
+        assert!(
+            store
+                .get_attachment_blob(&orphan_sha)
+                .expect("read orphan")
+                .is_some()
+        );
+
+        // 2. Cancelling mid-audit interrupts SQLite via the registered interrupt handle.
+        let mut conn = open_maintenance_connection(&path, 250).expect("open maintenance conn");
+        let mid_audit_cancel = IntegrityCheckCancel::new();
+        let trigger_cancel = mid_audit_cancel.clone();
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event
+                    && sql.contains("FROM attachment_blobs")
+                {
+                    trigger_cancel.cancel();
+                }
+            }),
+        )
+        .expect("register mid-audit trace");
+        let mut mid_report = MaintenanceReport::default();
+        let outcome = maintenance
+            .run_attachment_blob_maintenance(&store, &mut conn, &mid_audit_cancel, &mut mid_report)
+            .expect("mid-audit cancel must return cleanly");
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .expect("clear trace");
+        assert!(
+            mid_audit_cancel.is_cancelled(),
+            "mid-audit trace hook must have triggered cancel"
+        );
+        assert_eq!(
+            outcome,
+            AttachmentMaintenanceOutcome::Cancelled,
+            "mid-audit cancellation must abort pass promptly"
+        );
+        assert!(!maintenance.attachment_blobs_checked);
+        assert_eq!(mid_report.deleted_orphan_blobs, 0);
+        assert!(
+            store
+                .get_attachment_blob(&orphan_sha)
+                .expect("orphan intact after mid-audit cancel")
+                .is_some()
+        );
+
+        // 3. Cancelling right after audit completes (on COMMIT profile) prevents GC from running.
+        let between_cancel = IntegrityCheckCancel::new();
+        let trigger_between = between_cancel.clone();
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(stmt, _) = event
+                    && stmt.sql().eq_ignore_ascii_case("COMMIT")
+                {
+                    trigger_between.cancel();
+                }
+            }),
+        )
+        .expect("register between-audit-and-gc trace");
+        let mut between_report = MaintenanceReport::default();
+        let outcome = maintenance
+            .run_attachment_blob_maintenance(
+                &store,
+                &mut conn,
+                &between_cancel,
+                &mut between_report,
+            )
+            .expect("cancel before GC must return cleanly");
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .expect("clear trace");
+        assert!(
+            between_cancel.is_cancelled(),
+            "post-audit COMMIT profile hook must have triggered cancel"
+        );
+        assert_eq!(
+            outcome,
+            AttachmentMaintenanceOutcome::Cancelled,
+            "cancellation after audit must stop before running GC"
+        );
+        assert!(!maintenance.attachment_blobs_checked);
+        assert_eq!(between_report.deleted_orphan_blobs, 0);
+        assert!(
+            store
+                .get_attachment_blob(&orphan_sha)
+                .expect("orphan intact when cancelled before GC")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn attachment_maintenance_defers_without_latching_when_audit_or_gc_hits_database_lock() {
+        let dir = tempdir().expect("create tempdir");
+        let path = dir.path().join("lock_defer.db");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(Store::open(&path, Arc::clone(&secrets)).expect("open store"));
+        let weak = Arc::downgrade(&store);
+        let cancel = IntegrityCheckCancel::new();
+
+        // Drain the migration-seeded fts_purge_queue before testing attachment GC locking so
+        // the pass reaches run_attachment_blob_maintenance without stopping in FTS5 purge.
+        StorageMaintenance::new()
+            .run(&weak, &cancel)
+            .expect("settle initial migration queue");
+
+        let orphan_a = "d".repeat(64);
+        {
+            let raw = Connection::open(&path).expect("raw open");
+            raw.execute(
+                "INSERT INTO attachment_blobs (sha256, mime, size, bytes)
+                 VALUES (?1, 'image/png', 6, X'4F525048414E')",
+                rusqlite::params![orphan_a],
+            )
+            .expect("insert orphan A");
+        }
+
+        // Case A: Hold a WAL write lock (BEGIN IMMEDIATE) so the read-only audit succeeds
+        // and detects orphan_a, while store.gc_attachment_blobs_background hits SQLITE_BUSY.
+        let mut maintenance = StorageMaintenance::new();
+        {
+            let blocker = Connection::open(&path).expect("open blocker");
+            blocker
+                .execute_batch("BEGIN IMMEDIATE;")
+                .expect("acquire write lock");
+
+            let deferred = maintenance
+                .run(&weak, &cancel)
+                .expect("locked GC must defer cleanly instead of failing");
+            assert_eq!(deferred.deleted_orphan_blobs, 0);
+            assert!(
+                !maintenance.attachment_blobs_checked,
+                "deferred GC must NOT latch attachment_blobs_checked"
+            );
+            assert!(
+                store
+                    .get_attachment_blob(&orphan_a)
+                    .expect("read orphan A")
+                    .is_some()
+            );
+            blocker.execute_batch("ROLLBACK;").expect("release lock");
+        }
+
+        // With the lock released and no new writes, the next pass retries and deletes orphan_a.
+        let retried = maintenance
+            .run(&weak, &cancel)
+            .expect("retry after lock release");
+        assert_eq!(retried.deleted_orphan_blobs, 1);
+        assert!(maintenance.attachment_blobs_checked);
+        assert!(
+            store
+                .get_attachment_blob(&orphan_a)
+                .expect("verify orphan A deleted")
+                .is_none()
+        );
+
+        // Case B: Hold an EXCLUSIVE lock (while no other connection holds the WAL) so the
+        // audit snapshot itself hits SQLITE_BUSY and defers without latching.
+        let orphan_b = "e".repeat(64);
+        drop(store);
+        {
+            let raw = Connection::open(&path).expect("raw open");
+            raw.execute(
+                "INSERT INTO attachment_blobs (sha256, mime, size, bytes)
+                 VALUES (?1, 'image/png', 6, X'4F525048414E')",
+                rusqlite::params![orphan_b],
+            )
+            .expect("insert orphan B");
+        }
+        let mut maintenance_b = StorageMaintenance::new();
+        {
+            let blocker = Connection::open(&path).expect("open exclusive blocker");
+            blocker
+                .execute_batch(
+                    "PRAGMA locking_mode = EXCLUSIVE;
+                     BEGIN EXCLUSIVE;
+                     INSERT OR REPLACE INTO app_settings (key, value) VALUES ('lock.test', '1');",
+                )
+                .expect("acquire exclusive lock");
+
+            let mut conn = open_maintenance_connection(&path, 50).expect("open conn");
+            let dummy_store =
+                Store::open_in_memory(Arc::clone(&secrets)).expect("open dummy store");
+            let mut deferred_report = MaintenanceReport::default();
+            let outcome = maintenance_b
+                .run_attachment_blob_maintenance(
+                    &dummy_store,
+                    &mut conn,
+                    &cancel,
+                    &mut deferred_report,
+                )
+                .expect("locked audit must defer cleanly");
+            assert_eq!(outcome, AttachmentMaintenanceOutcome::Deferred);
+            assert_eq!(deferred_report.deleted_orphan_blobs, 0);
+            assert!(!maintenance_b.attachment_blobs_checked);
+            blocker.execute_batch("ROLLBACK;").expect("rollback");
+        }
+
+        let reopened = Arc::new(Store::open(&path, secrets).expect("reopen store"));
+        let retried_b = maintenance_b
+            .run(&Arc::downgrade(&reopened), &cancel)
+            .expect("retry after exclusive lock release");
+        assert_eq!(retried_b.deleted_orphan_blobs, 1);
+        assert!(maintenance_b.attachment_blobs_checked);
+        assert!(
+            reopened
+                .get_attachment_blob(&orphan_b)
+                .expect("verify orphan B deleted")
+                .is_none()
+        );
     }
 }

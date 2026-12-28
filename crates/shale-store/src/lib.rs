@@ -51,7 +51,7 @@ mod windows_path;
 pub use backup::{
     BackupReport, ExistingFile, PendingRestore, RestoreReport, backup_database_file,
     cancel_pending_restore, finish_pending_restore, is_restore_prepared, prepare_restore,
-    restore_database_from_backup, verify_backup_file,
+    restore_database_from_backup, validate_existing_shale_database_readonly, verify_backup_file,
 };
 pub use db::{
     PermittedWrite, Store, permission_for_existing_file, write_permitted_file, write_private_file,

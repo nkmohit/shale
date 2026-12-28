@@ -312,3 +312,4 @@ data-maintenance-compact-cancelled = 圧縮をキャンセルしました。デ�
 data-maintenance-compact-failed = 圧縮に失敗しました: { $reason }
 data-maintenance-gc-clean = 添付ストレージは正常です ({ $blobs } 個の BLOB)。
 data-maintenance-gc-summary = 未使用 BLOB { $deleted } 件 ({ $reclaimed }) を削除、リンク { $rebuilt } 件を再構築、古いリンク { $stale } 件を削除、未解決参照 { $dangling } 件。
+data-maintenance-gc-summary-unreadable = 未使用 BLOB { $deleted } 件 ({ $reclaimed }) を削除、リンク { $rebuilt } 件を再構築、古いリンク { $stale } 件を削除、未解決参照 { $dangling } 件、読み取り不能なメッセージ行 { $unreadable } 件を保持。

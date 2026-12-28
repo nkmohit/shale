@@ -317,3 +317,4 @@ data-maintenance-compact-cancelled = Compaction cancelled. The database was left
 data-maintenance-compact-failed = Compaction failed: { $reason }
 data-maintenance-gc-clean = Attachment storage is consistent ({ $blobs } blobs).
 data-maintenance-gc-summary = Removed { $deleted } unused blobs ({ $reclaimed }), rebuilt { $rebuilt } links, removed { $stale } stale links, { $dangling } dangling references.
+data-maintenance-gc-summary-unreadable = Removed { $deleted } unused blobs ({ $reclaimed }), rebuilt { $rebuilt } links, removed { $stale } stale links, { $dangling } dangling references, { $unreadable } unreadable message rows preserved.

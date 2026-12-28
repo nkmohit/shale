@@ -701,6 +701,8 @@ pub enum CoreEvent {
     AttachmentBlobGcFinished {
         summary: super::AttachmentBlobMaintenanceSummary,
     },
+    /// Non-destructive attachment-blob audit and orphan GC pass failed.
+    AttachmentBlobGcFailed { reason: String },
     /// Refreshed cost and token analytics summary for `period`.
     CostSummaryUpdated {
         #[serde(default)]

@@ -18,7 +18,7 @@ use shale_store::{
     Store, StoreError, StoreResult, audit_attachment_blobs_readonly_path, backup_database_file,
     checkpoint_store_wal, compact_database_with_space_probe, finish_pending_restore,
     is_restore_prepared, is_windows_network_path, record_former_location_check,
-    restore_database_from_backup,
+    restore_database_from_backup, validate_existing_shale_database_readonly,
 };
 
 pub use crate::recovery::{DamagedDatabaseError, DbRecoveryNotice, StartupNotice};
@@ -870,6 +870,28 @@ fn ensure_existing_regular_database(db_path: &Path, action: &str) -> anyhow::Res
             db_path.display()
         );
     }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = append_path_suffix(db_path, suffix);
+        match std::fs::symlink_metadata(&sidecar) {
+            Ok(sidecar_meta)
+                if sidecar_meta.file_type().is_symlink() || !sidecar_meta.file_type().is_file() =>
+            {
+                anyhow::bail!(
+                    "refusing to {action} database `{}` with symlink or non-regular SQLite sidecar `{}`",
+                    db_path.display(),
+                    sidecar.display()
+                );
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                anyhow::bail!(
+                    "cannot inspect SQLite sidecar `{}`: {err}",
+                    sidecar.display()
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -947,6 +969,12 @@ pub fn execute_gc_attachments(db_path: Option<&Path>) -> anyhow::Result<Attachme
     let lock = lock_database_files(target_db, STARTUP_LOCK_TIMEOUT)?;
     finish_interrupted_recovery(target_db, &lock)?;
     ensure_existing_regular_database(target_db, "run attachment GC on")?;
+    validate_existing_shale_database_readonly(target_db).map_err(|err| {
+        anyhow::anyhow!(
+            "refusing to run attachment GC on `{}`: {err}",
+            target_db.display()
+        )
+    })?;
 
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
     let store = Store::open(target_db, secrets)
@@ -1035,6 +1063,8 @@ fn execute_compact_db_with_runner(
     let lock = lock_database_files(target_db, STARTUP_LOCK_TIMEOUT)?;
     finish_interrupted_recovery(target_db, &lock)?;
     ensure_existing_regular_database(target_db, "compact")?;
+    validate_existing_shale_database_readonly(target_db)
+        .map_err(|err| anyhow::anyhow!("refusing to compact `{}`: {err}", target_db.display()))?;
 
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
     let store = Store::open(target_db, secrets)
@@ -2438,5 +2468,163 @@ mod tests {
         assert!(execute_gc_attachments(Some(&missing)).is_err());
         assert!(execute_compact_db(Some(&missing), &IntegrityCheckCancel::new()).is_err());
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn cli_maintenance_commands_refuse_foreign_files_and_symlinked_sidecars_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let empty_file = dir.path().join("empty.db");
+        std::fs::write(&empty_file, b"").expect("create empty file");
+
+        let text_file = dir.path().join("notes.txt");
+        let text_contents = b"not a sqlite database\nkeep intact\n";
+        std::fs::write(&text_file, text_contents).expect("create text file");
+
+        let foreign_db = dir.path().join("foreign.db");
+        {
+            let conn = rusqlite::Connection::open(&foreign_db).expect("create foreign sqlite");
+            conn.execute_batch("CREATE TABLE notes(x TEXT); INSERT INTO notes VALUES ('keep');")
+                .expect("populate foreign sqlite");
+        }
+        let foreign_bytes_before = std::fs::read(&foreign_db).expect("read foreign db");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [&empty_file, &text_file, &foreign_db] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+                    .expect("set 0644 mode");
+            }
+        }
+
+        // Empty file, plain text file, and unrelated SQLite DB must all be rejected cleanly
+        // by --audit-attachments, --gc-attachments, and --compact-db with zero mutations.
+        for path in [&empty_file, &text_file, &foreign_db] {
+            assert!(
+                execute_audit_attachments(Some(path)).is_err(),
+                "--audit-attachments must reject {}",
+                path.display()
+            );
+            assert!(
+                execute_gc_attachments(Some(path)).is_err(),
+                "--gc-attachments must reject {}",
+                path.display()
+            );
+            assert!(
+                execute_compact_db_with_space_probe(
+                    Some(path),
+                    &IntegrityCheckCancel::new(),
+                    |_| Ok(u64::MAX),
+                )
+                .is_err(),
+                "--compact-db must reject {}",
+                path.display()
+            );
+        }
+
+        assert!(std::fs::read(&empty_file).expect("read empty").is_empty());
+        assert_eq!(std::fs::read(&text_file).expect("read text"), text_contents);
+        assert_eq!(
+            std::fs::read(&foreign_db).expect("read foreign"),
+            foreign_bytes_before
+        );
+        {
+            let conn = rusqlite::Connection::open(&foreign_db).expect("reopen foreign");
+            let tables: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .expect("prepare")
+                .query_map([], |row| row.get(0))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("collect");
+            assert_eq!(
+                tables,
+                vec!["notes".to_owned()],
+                "foreign SQLite DB must not be migrated or seeded with Shale tables"
+            );
+        }
+        for path in [&empty_file, &text_file, &foreign_db] {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                assert!(
+                    std::fs::symlink_metadata(append_path_suffix(path, suffix)).is_err(),
+                    "must not create {suffix} sidecar for {}",
+                    path.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::symlink_metadata(path)
+                    .expect("stat")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(
+                    mode,
+                    0o644,
+                    "permissions of {} must remain unchanged (no chmod 0600)",
+                    path.display()
+                );
+            }
+        }
+
+        // Unix symlinked DB path and symlinked -wal / -shm sidecars must be rejected by all three.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let valid_db = dir.path().join("valid.db");
+            {
+                let store = Store::open(&valid_db, Arc::new(MemorySecretStore::new()))
+                    .expect("open valid shale db");
+                checkpoint_store_wal(&store).expect("checkpoint");
+            }
+            let db_symlink = dir.path().join("valid_link.db");
+            symlink(&valid_db, &db_symlink).expect("create db symlink");
+            assert!(execute_audit_attachments(Some(&db_symlink)).is_err());
+            assert!(execute_gc_attachments(Some(&db_symlink)).is_err());
+            assert!(
+                execute_compact_db_with_space_probe(
+                    Some(&db_symlink),
+                    &IntegrityCheckCancel::new(),
+                    |_| Ok(u64::MAX),
+                )
+                .is_err()
+            );
+
+            let victim = dir.path().join("sidecar_victim.txt");
+            std::fs::write(&victim, b"victim bytes").expect("write victim");
+            let dangling = dir.path().join("missing_target");
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = append_path_suffix(&valid_db, suffix);
+                let _ = std::fs::remove_file(&sidecar);
+                for target in [&victim, &dangling] {
+                    symlink(target, &sidecar).expect("create sidecar symlink");
+                    assert!(
+                        execute_audit_attachments(Some(&valid_db)).is_err(),
+                        "--audit-attachments must reject symlinked {suffix}"
+                    );
+                    assert!(
+                        execute_gc_attachments(Some(&valid_db)).is_err(),
+                        "--gc-attachments must reject symlinked {suffix}"
+                    );
+                    assert!(
+                        execute_compact_db_with_space_probe(
+                            Some(&valid_db),
+                            &IntegrityCheckCancel::new(),
+                            |_| Ok(u64::MAX),
+                        )
+                        .is_err(),
+                        "--compact-db must reject symlinked {suffix}"
+                    );
+                    std::fs::remove_file(&sidecar).expect("remove sidecar symlink");
+                }
+            }
+            assert_eq!(
+                std::fs::read(&victim).expect("read victim"),
+                b"victim bytes"
+            );
+        }
     }
 }

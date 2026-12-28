@@ -316,3 +316,4 @@ data-maintenance-compact-cancelled = Komprimierung abgebrochen. Die Datenbank bl
 data-maintenance-compact-failed = Komprimierung fehlgeschlagen: { $reason }
 data-maintenance-gc-clean = Anhangsspeicher ist konsistent ({ $blobs } Blobs).
 data-maintenance-gc-summary = { $deleted } ungenutzte Blobs entfernt ({ $reclaimed }), { $rebuilt } Verknüpfungen wiederhergestellt, { $stale } veraltete Verknüpfungen entfernt, { $dangling } ungültige Verweise.
+data-maintenance-gc-summary-unreadable = { $deleted } ungenutzte Blobs entfernt ({ $reclaimed }), { $rebuilt } Verknüpfungen wiederhergestellt, { $stale } veraltete Verknüpfungen entfernt, { $dangling } ungültige Verweise, { $unreadable } unlesbare Nachrichtenzeilen beibehalten.

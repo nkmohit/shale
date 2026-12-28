@@ -365,6 +365,30 @@ impl ShaleRootView {
                         ),
                         false,
                     )
+                } else if summary.unreadable_messages > 0 {
+                    (
+                        l.t_with(
+                            "data-maintenance-gc-summary-unreadable",
+                            &[
+                                (
+                                    "deleted",
+                                    format_number(summary.orphaned_blobs_deleted).into(),
+                                ),
+                                (
+                                    "reclaimed",
+                                    format_storage_bytes(summary.reclaimed_bytes).into(),
+                                ),
+                                ("rebuilt", format_number(summary.links_rebuilt).into()),
+                                ("stale", format_number(summary.stale_links_removed).into()),
+                                ("dangling", format_number(summary.dangling_blob_refs).into()),
+                                (
+                                    "unreadable",
+                                    format_number(summary.unreadable_messages).into(),
+                                ),
+                            ],
+                        ),
+                        true,
+                    )
                 } else {
                     (
                         l.t_with(
@@ -383,7 +407,7 @@ impl ShaleRootView {
                                 ("dangling", format_number(summary.dangling_blob_refs).into()),
                             ],
                         ),
-                        summary.dangling_blob_refs > 0 || summary.unreadable_messages > 0,
+                        summary.dangling_blob_refs > 0,
                     )
                 }
             });
