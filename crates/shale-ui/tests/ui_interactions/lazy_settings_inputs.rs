@@ -125,7 +125,7 @@ fn typed_mcp_server_survives_render_and_is_saved(cx: &mut TestAppContext) {
     assert_eq!(env.get("TOKEN").map(String::as_str), Some("secret-value"));
     assert!(commands.iter().any(|c| matches!(
         c,
-        AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/mcp.json"
+        AppCommand::ImportExternalConfig { source_path, .. } if source_path == "/tmp/mcp.json"
     )));
 }
 
@@ -290,11 +290,11 @@ fn typed_data_paths_and_embedding_settings_survive_render_and_are_saved(cx: &mut
     );
     assert!(commands.iter().any(|c| matches!(
         c,
-        AppCommand::ImportAuto { source_path } if source_path == "/tmp/chats.json"
+        AppCommand::ImportAuto { source_path, .. } if source_path == "/tmp/chats.json"
     )));
     assert!(commands.iter().any(|c| matches!(
         c,
-        AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/app.json"
+        AppCommand::ImportExternalConfig { source_path, .. } if source_path == "/tmp/app.json"
     )));
     assert!(commands.iter().any(|c| matches!(
         c,

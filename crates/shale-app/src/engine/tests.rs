@@ -4456,7 +4456,7 @@ async fn import_exported_tree(state: &Arc<EngineState>, tree: &ConversationTree)
     let json = shale_store::export_conversation_json(tree).expect("export");
     std::fs::write(&path, json).expect("write export");
     let cancel = BackgroundTaskCancel::new(&state.shutdown);
-    handle_import_auto(state, path.to_string_lossy().into_owned(), cancel).await;
+    handle_import_auto(state, path.to_string_lossy().into_owned(), None, cancel).await;
 }
 
 /// A second run skips the chats that are saved, so what the first run left out must be
@@ -4477,7 +4477,7 @@ async fn interrupted_chatgpt_import_reports_what_was_kept_and_left_out() {
     let padding = " ".repeat(shale_store::FORMAT_SNIFF_PREFIX_BYTES);
     std::fs::write(&path, format!("[{conversation}, 7,{padding}{{\"cut")).expect("write export");
     let cancel = BackgroundTaskCancel::new(&state.shutdown);
-    handle_import_auto(&state, path.to_string_lossy().into_owned(), cancel).await;
+    handle_import_auto(&state, path.to_string_lossy().into_owned(), None, cancel).await;
 
     let (mut summary, mut error) = (None, None);
     while let Ok(event) = event_rx.try_recv() {

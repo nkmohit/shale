@@ -911,6 +911,7 @@ pub(super) async fn handle_import_chatgpt(
 pub(super) async fn handle_import_auto(
     state: &Arc<EngineState>,
     source_path: String,
+    expected_file: Option<FileIdentity>,
     cancel: BackgroundTaskCancel,
 ) {
     if cancel.is_cancelled() {
@@ -933,27 +934,13 @@ pub(super) async fn handle_import_auto(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(shale_store::StoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("refusing to import symlink path: {}", path.display()),
-                )));
-            }
-            Ok(meta) if !meta.file_type().is_file() => {
-                return Err(shale_store::StoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("refusing to import non-regular file: {}", path.display()),
-                )));
-            }
-            Ok(_) => {}
-            Err(err) => return Err(shale_store::StoreError::Io(err)),
-        }
+        let (file, _) = shale_store::db::open_regular_file_nofollow(&path, expected_file.as_ref())?;
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
         store
-            .import_auto_path_with_progress_cancellable(
+            .import_auto_open_file_with_progress_cancellable(
+                file,
                 &path,
                 ImportOptions::default(),
                 &cancel_flag,
@@ -1078,7 +1065,7 @@ pub(super) async fn handle_import_default_external_config(
         );
         return;
     };
-    handle_import_external_config(state, path.to_string_lossy().into_owned()).await;
+    handle_import_external_config(state, path.to_string_lossy().into_owned(), None).await;
 }
 
 /// Longest quote of one warning or name in the notification of an import.
@@ -1359,28 +1346,19 @@ fn store_external_config(
     stored
 }
 
-pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
+pub(super) async fn handle_import_external_config(
+    state: &Arc<EngineState>,
+    source_path: String,
+    expected_file: Option<FileIdentity>,
+) {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
     let path_hint = source_path.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(&source_path);
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            return Err(shale_store::StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("refusing to read symlink config: {}", path.display()),
-            )));
-        }
-        if !meta.file_type().is_file() {
-            return Err(shale_store::StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("external config path is not a regular file: {}", path.display()),
-            )));
-        }
-
-        let file = std::fs::File::open(&path)?;
+        let (file, _) =
+            shale_store::db::open_regular_file_nofollow(&path, expected_file.as_ref())?;
         let mut buf = Vec::new();
         let limit = (MAX_CONFIG_IMPORT_BYTES as u64).saturating_add(1);
         file.take(limit).read_to_end(&mut buf)?;

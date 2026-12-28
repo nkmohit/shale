@@ -354,6 +354,7 @@ async fn import_config_file(
     handle
         .send(AppCommand::ImportExternalConfig {
             source_path: path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .unwrap();
     let mut server_ids = Vec::new();
@@ -725,6 +726,7 @@ async fn legacy_and_imported_argument_credentials_are_moved_out_of_sqlite() {
     handle
         .send(AppCommand::ImportExternalConfig {
             source_path: config_path.to_string_lossy().into_owned(),
+            expected_file: None,
         })
         .unwrap();
     let mut warned = false;

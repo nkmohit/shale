@@ -86,13 +86,14 @@ impl ShaleRootView {
     }
 
     /// Queues an import or MCP-install confirmation modal, focusing Cancel when
-    /// it becomes the front dialog.
+    /// it becomes the front dialog. Returns `false` if the queue was full and
+    /// the proposal was dropped.
     pub(crate) fn enqueue_open_confirm(
         &mut self,
         confirm: PendingOpenConfirm,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.state.pending_open_confirm.len() >= MAX_PENDING_OPEN_CONFIRMS {
             if let PendingOpenConfirm::McpInstall(proposal) = confirm {
                 self.emit_command(AppCommand::CancelMcpInstall {
@@ -105,7 +106,7 @@ impl ShaleRootView {
                 "Review or cancel the open import or MCP prompts before opening another link.",
             );
             cx.notify();
-            return;
+            return false;
         }
         let was_empty = self.state.pending_open_confirm.is_empty();
         self.state.pending_open_confirm.push_back(confirm);
@@ -114,6 +115,7 @@ impl ShaleRootView {
             self.open_confirm_cancel_focus.focus(window, cx);
         }
         cx.notify();
+        true
     }
 
     /// Cancels the front open-target confirmation dialog and notifies the engine
@@ -136,6 +138,7 @@ impl ShaleRootView {
         {
             self.emit_command(AppCommand::ImportAuto {
                 source_path: proposal.path,
+                expected_file: proposal.expected_file,
             });
         }
         self.restore_open_confirm_focus(window, cx);
@@ -148,6 +151,7 @@ impl ShaleRootView {
         {
             self.emit_command(AppCommand::ImportExternalConfig {
                 source_path: proposal.path,
+                expected_file: proposal.expected_file,
             });
         }
         self.restore_open_confirm_focus(window, cx);
@@ -648,6 +652,7 @@ mod tests {
                                 file_name: format!("chat-{idx}.json"),
                                 suggested_kind: ImportFileKind::Ambiguous,
                                 summary: "Choose import mode.".to_owned(),
+                                expected_file: None,
                             },
                         },
                         window,
@@ -690,6 +695,159 @@ mod tests {
         assert!(cmds.lock().expect("cmds").iter().any(|cmd| matches!(
             cmd,
             AppCommand::CancelMcpInstall { proposal_id } if proposal_id == "p-overflow"
+        )));
+    }
+
+    #[gpui_kit::test]
+    fn windowless_mcp_install_emits_claim_and_overflow_cancels_without_claiming(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, view, cmds) = mount_recording(cx);
+        let win_id = view.read_with(cx, |v, _| v.state.window_id);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::McpInstallProposed {
+                        window_id: None,
+                        proposal: McpInstallProposal {
+                            proposal_id: "p-windowless".to_owned(),
+                            server_id: "demo".to_owned(),
+                            name: "Demo".to_owned(),
+                            transport: McpTransport::Http {
+                                url: "https://mcp.example.com/mcp".to_owned(),
+                                headers: Default::default(),
+                            },
+                            secret_names: Vec::new(),
+                            warnings: Vec::new(),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+                // Fill remaining slots, then overflow with another windowless proposal.
+                for idx in 1..MAX_PENDING_OPEN_CONFIRMS {
+                    v.apply_core_event(
+                        CoreEvent::ImportFileProposed {
+                            window_id: Some(win_id),
+                            proposal: shale_core::ImportFileProposal {
+                                path: format!("/tmp/fill-{idx}.json"),
+                                file_name: format!("fill-{idx}.json"),
+                                suggested_kind: ImportFileKind::Ambiguous,
+                                summary: "Fill".to_owned(),
+                                expected_file: None,
+                            },
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                v.apply_core_event(
+                    CoreEvent::McpInstallProposed {
+                        window_id: None,
+                        proposal: McpInstallProposal {
+                            proposal_id: "p-windowless-overflow".to_owned(),
+                            server_id: "demo-2".to_owned(),
+                            name: "Demo 2".to_owned(),
+                            transport: McpTransport::Http {
+                                url: "https://mcp2.example.com/mcp".to_owned(),
+                                headers: Default::default(),
+                            },
+                            secret_names: Vec::new(),
+                            warnings: Vec::new(),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .expect("update window");
+
+        let recorded = cmds.lock().expect("cmds");
+        assert!(recorded.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::ClaimMcpInstall {
+                proposal_id,
+                window_id,
+            } if proposal_id == "p-windowless" && *window_id == win_id
+        )));
+        assert!(recorded.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::CancelMcpInstall { proposal_id } if proposal_id == "p-windowless-overflow"
+        )));
+        assert!(!recorded.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::ClaimMcpInstall { proposal_id, .. } if proposal_id == "p-windowless-overflow"
+        )));
+    }
+
+    #[gpui_kit::test]
+    fn import_confirm_forwards_expected_file_identity(cx: &mut TestAppContext) {
+        let (handle, view, cmds) = mount_recording(cx);
+        let win_id = view.read_with(cx, |v, _| v.state.window_id);
+        let expected_chat = shale_core::FileIdentity {
+            file_id: Some((11, 22)),
+            size: 128,
+            modified: None,
+        };
+        let expected_cfg = shale_core::FileIdentity {
+            file_id: Some((33, 44)),
+            size: 256,
+            modified: None,
+        };
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ImportFileProposed {
+                        window_id: Some(win_id),
+                        proposal: shale_core::ImportFileProposal {
+                            path: "/tmp/chats.json".to_owned(),
+                            file_name: "chats.json".to_owned(),
+                            suggested_kind: ImportFileKind::ChatArchive,
+                            summary: "Chat archive".to_owned(),
+                            expected_file: Some(expected_chat.clone()),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+                v.confirm_import_chats(window, cx);
+
+                v.apply_core_event(
+                    CoreEvent::ImportFileProposed {
+                        window_id: Some(win_id),
+                        proposal: shale_core::ImportFileProposal {
+                            path: "/tmp/mcp.json".to_owned(),
+                            file_name: "mcp.json".to_owned(),
+                            suggested_kind: ImportFileKind::ExternalConfig,
+                            summary: "MCP config".to_owned(),
+                            expected_file: Some(expected_cfg.clone()),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+                v.confirm_import_external_config(window, cx);
+            });
+        })
+        .expect("update window");
+
+        let recorded = cmds.lock().expect("cmds");
+        assert!(recorded.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::ImportAuto {
+                source_path,
+                expected_file,
+            } if source_path == "/tmp/chats.json" && expected_file.as_ref() == Some(&expected_chat)
+        )));
+        assert!(recorded.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::ImportExternalConfig {
+                source_path,
+                expected_file,
+            } if source_path == "/tmp/mcp.json" && expected_file.as_ref() == Some(&expected_cfg)
         )));
     }
 

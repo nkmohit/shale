@@ -198,11 +198,18 @@ impl ShaleRootView {
         } = event
         {
             if window_id.is_none_or(|id| id == self.state.window_id) {
-                self.enqueue_open_confirm(
+                let claim_proposal_id = window_id.is_none().then(|| proposal.proposal_id.clone());
+                if self.enqueue_open_confirm(
                     crate::state::PendingOpenConfirm::McpInstall(proposal),
                     window,
                     cx,
-                );
+                ) && let Some(proposal_id) = claim_proposal_id
+                {
+                    self.emit_command(AppCommand::ClaimMcpInstall {
+                        proposal_id,
+                        window_id: self.state.window_id,
+                    });
+                }
             }
             return;
         }

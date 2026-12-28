@@ -10,6 +10,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use shale_core::{
     CoreEvent, ImportFileKind, ImportFileProposal, McpInstallProposal, NotificationLevel,
@@ -18,6 +19,8 @@ use shale_core::{
 use shale_providers::{ImportedMcpServer, parse_mcp_server_json};
 use shale_store::repo::McpServerImport;
 use shale_store::{FORMAT_SNIFF_PREFIX_BYTES, detect_import_format};
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use super::EngineState;
 use super::mcp::prune_saved_always_allow_for_server;
@@ -25,6 +28,10 @@ use super::secret_upgrade::SessionOnly;
 
 /// Maximum unconfirmed `shale://mcp/install` proposals retained in engine memory.
 pub(super) const MAX_PENDING_MCP_INSTALLS: usize = 16;
+
+/// Maximum lifetime of an unbound (`window_id: None`) `shale://mcp/install` proposal
+/// before automatic eviction, zeroizing transient secrets and freeing its slot.
+pub(super) const WINDOWLESS_PENDING_MCP_INSTALL_TTL: Duration = Duration::from_secs(5 * 60);
 
 static NEXT_MCP_INSTALL_PROPOSAL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -37,13 +44,20 @@ fn next_proposal_id() -> String {
 
 struct PendingMcpInstall {
     window_id: Option<WindowId>,
+    /// Set only while `window_id` is `None`; cleared once bound to a live window.
+    expires_at: Option<Instant>,
     server: ImportedMcpServer,
 }
 
 /// Bounded store of pending MCP install proposals holding transient secret values.
+///
+/// Every secret field in [`ImportedMcpServer`] is wrapped in [`shale_core::SecretKey`],
+/// so dropping an evicted entry immediately volatile-zeroes its secret buffers.
 #[derive(Default)]
 pub(super) struct PendingMcpInstalls {
     entries: HashMap<String, PendingMcpInstall>,
+    /// Wakes [`run_pending_mcp_install_expiry`], which arms no timer while idle.
+    changed: Arc<Notify>,
 }
 
 impl PendingMcpInstalls {
@@ -53,23 +67,112 @@ impl PendingMcpInstalls {
         window_id: Option<WindowId>,
         server: ImportedMcpServer,
     ) -> bool {
+        self.insert_at(id, window_id, server, Instant::now())
+    }
+
+    fn insert_at(
+        &mut self,
+        id: String,
+        window_id: Option<WindowId>,
+        server: ImportedMcpServer,
+        now: Instant,
+    ) -> bool {
+        let evicted = self.evict_expired(now);
         if self.entries.len() >= MAX_PENDING_MCP_INSTALLS {
+            if evicted > 0 {
+                self.changed.notify_one();
+            }
             return false;
         }
-        self.entries
-            .insert(id, PendingMcpInstall { window_id, server });
+        let expires_at = window_id
+            .is_none()
+            .then(|| now + WINDOWLESS_PENDING_MCP_INSTALL_TTL);
+        self.entries.insert(
+            id,
+            PendingMcpInstall {
+                window_id,
+                expires_at,
+                server,
+            },
+        );
+        if expires_at.is_some() || evicted > 0 {
+            self.changed.notify_one();
+        }
         true
     }
 
-    fn take(&mut self, id: &str) -> Option<ImportedMcpServer> {
-        self.entries.remove(id).map(|entry| entry.server)
+    fn bind_window(&mut self, id: &str, window_id: WindowId) -> bool {
+        self.bind_window_at(id, window_id, Instant::now())
     }
 
-    fn drop_for_window(&mut self, window_id: WindowId) -> usize {
+    fn bind_window_at(&mut self, id: &str, window_id: WindowId, now: Instant) -> bool {
+        let evicted = self.evict_expired(now);
+        let mut bound = false;
+        let mut cleared_expiry = false;
+        if let Some(entry) = self.entries.get_mut(id)
+            && entry.window_id.is_none()
+        {
+            entry.window_id = Some(window_id);
+            cleared_expiry = entry.expires_at.take().is_some();
+            bound = true;
+        }
+        if cleared_expiry || evicted > 0 {
+            self.changed.notify_one();
+        }
+        bound
+    }
+
+    fn take(&mut self, id: &str) -> Option<ImportedMcpServer> {
+        self.take_at(id, Instant::now())
+    }
+
+    fn take_at(&mut self, id: &str, now: Instant) -> Option<ImportedMcpServer> {
+        let evicted = self.evict_expired(now);
+        let removed = self.entries.remove(id);
+        if evicted > 0 || removed.as_ref().is_some_and(|e| e.expires_at.is_some()) {
+            self.changed.notify_one();
+        }
+        removed.map(|entry| entry.server)
+    }
+
+    fn drop_for_window(&mut self, window_id: WindowId, drop_unbound: bool) -> usize {
+        self.drop_for_window_at(window_id, drop_unbound, Instant::now())
+    }
+
+    fn drop_for_window_at(
+        &mut self,
+        window_id: WindowId,
+        drop_unbound: bool,
+        now: Instant,
+    ) -> usize {
+        let before = self.entries.len();
+        let mut removed_expiring = false;
+        self.entries.retain(|_, entry| {
+            let expired = entry.expires_at.is_some_and(|at| at <= now);
+            let matches_window =
+                entry.window_id == Some(window_id) || (drop_unbound && entry.window_id.is_none());
+            let keep = !expired && !matches_window;
+            if !keep && entry.expires_at.is_some() {
+                removed_expiring = true;
+            }
+            keep
+        });
+        if removed_expiring {
+            self.changed.notify_one();
+        }
+        before - self.entries.len()
+    }
+
+    /// Drops expired unbound proposals immediately, zeroizing their [`shale_core::SecretKey`]s.
+    fn evict_expired(&mut self, now: Instant) -> usize {
         let before = self.entries.len();
         self.entries
-            .retain(|_, entry| entry.window_id != Some(window_id));
+            .retain(|_, entry| entry.expires_at.is_none_or(|at| at > now));
         before - self.entries.len()
+    }
+
+    fn next_expiry(&self) -> Option<Instant> {
+        self.entries.values().filter_map(|e| e.expires_at).min()
     }
 
     #[cfg(test)]
@@ -306,45 +409,10 @@ pub(super) async fn handle_import_file(
     }
 }
 
-fn open_regular_file_for_inspection(path: &Path) -> Result<std::fs::File, String> {
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|err| format!("Could not inspect file: {err}"))?;
-    if meta.file_type().is_symlink() {
-        return Err("Refusing to open a symbolic link for import.".to_owned());
-    }
-    if !meta.file_type().is_file() {
-        return Err("Only regular files can be opened for import.".to_owned());
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(shale_store::db::o_nofollow_flag());
-    }
-    let file = opts
-        .open(path)
-        .map_err(|err| format!("Could not open file: {err}"))?;
-    let file_meta = file
-        .metadata()
-        .map_err(|err| format!("Could not inspect opened file: {err}"))?;
-    if !file_meta.file_type().is_file() {
-        return Err("Only regular files can be opened for import.".to_owned());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.dev() != file_meta.dev() || meta.ino() != file_meta.ino() {
-            return Err("File changed while opening for import.".to_owned());
-        }
-    }
-    Ok(file)
-}
-
 fn inspect_import_candidate(validated_path: &str) -> Result<ImportFileProposal, String> {
     let path = PathBuf::from(validated_path);
-    let file = open_regular_file_for_inspection(&path)?;
+    let (file, file_identity) = shale_store::db::open_regular_file_nofollow(&path, None)
+        .map_err(|err| format!("Could not open file for import: {err}"))?;
     let mut prefix = Vec::with_capacity(FORMAT_SNIFF_PREFIX_BYTES.min(64 * 1024) + 1);
     file.take(FORMAT_SNIFF_PREFIX_BYTES as u64 + 1)
         .read_to_end(&mut prefix)
@@ -361,6 +429,7 @@ fn inspect_import_candidate(validated_path: &str) -> Result<ImportFileProposal, 
         file_name,
         suggested_kind,
         summary,
+        expected_file: Some(file_identity),
     })
 }
 
@@ -516,6 +585,20 @@ pub(super) async fn handle_confirm_mcp_install(
     }
 }
 
+/// Binds an initially windowless `shale://mcp/install` proposal to the window
+/// that queued its confirmation dialog so closing that window releases secrets.
+pub(super) fn handle_claim_mcp_install(
+    state: &EngineState,
+    proposal_id: &str,
+    window_id: WindowId,
+) {
+    let mut pending = state
+        .pending_mcp_installs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = pending.bind_window(proposal_id, window_id);
+}
+
 /// Drops a cancelled `shale://mcp/install` proposal and zeroes any transient secrets.
 pub(super) fn handle_cancel_mcp_install(state: &EngineState, proposal_id: &str) {
     let mut pending = state
@@ -527,17 +610,75 @@ pub(super) fn handle_cancel_mcp_install(state: &EngineState, proposal_id: &str) 
 
 /// Drops pending `shale://mcp/install` proposals owned by a closed window so transient
 /// secrets are released immediately and the 16-slot cap cannot wedge.
-pub(super) fn handle_window_closed_mcp_installs(state: &EngineState, window_id: WindowId) {
+///
+/// When `sender_window_id` is `None`, the primary window closed — the only window
+/// eligible to receive `window_id: None` proposals — so any remaining unbound
+/// proposals are dropped alongside `Some(closed_window_id)`.
+pub(super) fn handle_window_closed_mcp_installs(
+    state: &EngineState,
+    sender_window_id: Option<WindowId>,
+    closed_window_id: WindowId,
+) {
     let mut pending = state
         .pending_mcp_installs
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let dropped = pending.drop_for_window(window_id);
+    let dropped = pending.drop_for_window(closed_window_id, sender_window_id.is_none());
     if dropped > 0 {
         tracing::debug!(
             dropped,
             "dropped pending MCP install proposals for closed window"
         );
+    }
+}
+
+/// Evicts unclaimed windowless MCP install proposals once their TTL elapses,
+/// zeroizing transient secrets and freeing slots without arming timers when idle.
+pub(super) async fn run_pending_mcp_install_expiry(state: Arc<EngineState>) {
+    let changed = {
+        let pending = state
+            .pending_mcp_installs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&pending.changed)
+    };
+    loop {
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let next_expiry = {
+            let mut pending = state
+                .pending_mcp_installs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let evicted = pending.evict_expired(Instant::now());
+            if evicted > 0 {
+                tracing::debug!(
+                    evicted,
+                    "expired unclaimed windowless pending MCP install proposals"
+                );
+            }
+            pending.next_expiry()
+        };
+
+        match next_expiry {
+            Some(expires_at) => {
+                tokio::select! {
+                    biased;
+                    _ = state.shutdown.cancelled() => break,
+                    () = tokio::time::sleep_until(expires_at) => {}
+                    () = notified => {}
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = state.shutdown.cancelled() => break,
+                    () = notified => {}
+                }
+            }
+        }
     }
 }
 
@@ -889,12 +1030,631 @@ mod tests {
         assert!(!pending.insert("overflow".to_owned(), Some(win_a), extra));
         assert_eq!(pending.len(), MAX_PENDING_MCP_INSTALLS);
 
-        assert_eq!(pending.drop_for_window(win_a), MAX_PENDING_MCP_INSTALLS - 2);
+        assert_eq!(
+            pending.drop_for_window(win_a, false),
+            MAX_PENDING_MCP_INSTALLS - 2
+        );
         assert_eq!(pending.len(), 2);
         let replacement =
             parse_mcp_server_json("replacement", r#"{"command":"npx"}"#).expect("parse");
         assert!(pending.insert("replacement".to_owned(), Some(win_b), replacement));
         assert_eq!(pending.len(), 3);
+    }
+
+    #[test]
+    fn pending_mcp_installs_binds_windowless_and_expires_unclaimed_after_ttl() {
+        let win_a = WindowId::new();
+        let win_b = WindowId::new();
+        let t0 = Instant::now();
+        let mut pending = PendingMcpInstalls::default();
+
+        // Fill all 16 slots with windowless proposals carrying secrets.
+        for idx in 0..MAX_PENDING_MCP_INSTALLS {
+            let srv = parse_mcp_server_json(
+                &format!("srv-{idx}"),
+                r#"{"command":"npx","env":{"API_TOKEN":"secret-token-value-12345"}}"#,
+            )
+            .expect("parse");
+            assert!(pending.insert_at(format!("wl-{idx}"), None, srv, t0));
+        }
+        assert_eq!(pending.len(), MAX_PENDING_MCP_INSTALLS);
+        assert_eq!(
+            pending.next_expiry(),
+            Some(t0 + WINDOWLESS_PENDING_MCP_INSTALL_TTL)
+        );
+
+        // Before TTL, cap rejects a 17th proposal.
+        let overflow = parse_mcp_server_json("overflow", r#"{"command":"npx"}"#).expect("parse");
+        assert!(!pending.insert_at(
+            "overflow".to_owned(),
+            None,
+            overflow,
+            t0 + WINDOWLESS_PENDING_MCP_INSTALL_TTL - Duration::from_secs(1),
+        ));
+
+        // Claiming wl-0 binds it to win_a and refuses re-binding by win_b.
+        assert!(pending.bind_window_at("wl-0", win_a, t0 + Duration::from_secs(5)));
+        assert!(!pending.bind_window_at("wl-0", win_b, t0 + Duration::from_secs(6)));
+
+        // Claiming wl-1 binds it to win_b.
+        assert!(pending.bind_window_at("wl-1", win_b, t0 + Duration::from_secs(7)));
+
+        // At TTL, all 14 unclaimed windowless proposals are evicted (freeing slots
+        // and dropping their SecretKeys), while the 2 claimed proposals stay live.
+        let at_ttl = t0 + WINDOWLESS_PENDING_MCP_INSTALL_TTL;
+        let fresh = parse_mcp_server_json("fresh", r#"{"command":"npx"}"#).expect("parse");
+        assert!(pending.insert_at("fresh".to_owned(), None, fresh, at_ttl));
+        assert_eq!(pending.len(), 3);
+        assert!(pending.take_at("wl-2", at_ttl).is_none());
+
+        // Closing secondary window win_a drops only wl-0 (preserving win_b and fresh).
+        assert_eq!(pending.drop_for_window_at(win_a, false, at_ttl), 1);
+        assert_eq!(pending.len(), 2);
+
+        // Closing primary window (drop_unbound = true) drops unbound `fresh`,
+        // leaving win_b's bound proposal intact.
+        let primary_win = WindowId::new();
+        assert_eq!(pending.drop_for_window_at(primary_win, true, at_ttl), 1);
+        assert_eq!(pending.len(), 1);
+        assert!(pending.next_expiry().is_none());
+        assert!(pending.take_at("wl-1", at_ttl).is_some());
+        assert_eq!(pending.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_expiry_task_evicts_unclaimed_windowless_mcp_installs_after_ttl() {
+        let (state, _rx) = super::super::tests::test_engine_state();
+        let expiry_task = tokio::spawn(run_pending_mcp_install_expiry(Arc::clone(&state)));
+
+        // Let the task settle in idle state (no timer armed).
+        tokio::task::yield_now().await;
+        assert!(
+            state
+                .pending_mcp_installs
+                .lock()
+                .expect("lock")
+                .next_expiry()
+                .is_none()
+        );
+
+        let srv_unclaimed = parse_mcp_server_json(
+            "Unclaimed",
+            r#"{"command":"npx","env":{"SECRET_KEY":"sk-live-canary-9999999999"}}"#,
+        )
+        .expect("parse");
+        let srv_claimed = parse_mcp_server_json(
+            "Claimed",
+            r#"{"command":"npx","env":{"SECRET_KEY":"sk-live-claimed-8888888888"}}"#,
+        )
+        .expect("parse");
+
+        {
+            let mut pending = state.pending_mcp_installs.lock().expect("lock");
+            assert!(pending.insert("unclaimed-1".to_owned(), None, srv_unclaimed));
+            assert!(pending.insert("claimed-1".to_owned(), None, srv_claimed));
+            assert_eq!(pending.len(), 2);
+        }
+
+        // Bind `claimed-1` to a live window so it survives past the windowless TTL.
+        let win = WindowId::new();
+        handle_claim_mcp_install(&state, "claimed-1", win);
+        tokio::task::yield_now().await;
+
+        // Just before TTL, both entries are still present.
+        tokio::time::advance(WINDOWLESS_PENDING_MCP_INSTALL_TTL - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(state.pending_mcp_installs.lock().expect("lock").len(), 2);
+
+        // Crossing TTL wakes the background task and evicts `unclaimed-1` automatically.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        {
+            let mut pending = state.pending_mcp_installs.lock().expect("lock");
+            assert_eq!(pending.len(), 1);
+            assert!(pending.next_expiry().is_none());
+            assert!(pending.take("unclaimed-1").is_none());
+            assert!(pending.take("claimed-1").is_some());
+        }
+
+        state.shutdown.cancel();
+        expiry_task.await.expect("expiry task stops cleanly");
+    }
+
+    #[tokio::test]
+    async fn windowless_mcp_install_claim_and_primary_close_release_proposals() {
+        let (handle, mut rx, store, _secrets) = spawn_test_engine().await;
+        let win_primary = WindowId::new();
+        let win_secondary = WindowId::new();
+        let sender = handle.command_sender();
+
+        // 1. Windowless proposal claimed by a window is dropped when that window closes.
+        handle
+            .send(AppCommand::OpenUrl {
+                url:
+                    "shale://mcp/install?name=ClaimedDrop&url=https%3A%2F%2Fmcp1.example.com%2Fmcp"
+                        .to_owned(),
+            })
+            .expect("send windowless OpenUrl");
+        let CoreEvent::McpInstallProposed {
+            window_id,
+            proposal: prop_claimed_drop,
+        } = next_matching(&mut rx, |ev| {
+            matches!(ev, CoreEvent::McpInstallProposed { .. })
+        })
+        .await
+        else {
+            panic!("expected McpInstallProposed");
+        };
+        assert_eq!(window_id, None);
+        handle
+            .send(AppCommand::ClaimMcpInstall {
+                proposal_id: prop_claimed_drop.proposal_id.clone(),
+                window_id: win_primary,
+            })
+            .expect("claim");
+        sender
+            .send_from_window(
+                win_primary,
+                AppCommand::WindowClosed {
+                    window_id: win_primary,
+                },
+            )
+            .expect("close claimed window");
+        handle
+            .send(AppCommand::ConfirmMcpInstall {
+                proposal_id: prop_claimed_drop.proposal_id,
+            })
+            .expect("confirm dropped proposal");
+        next_matching(&mut rx, |ev| {
+            matches!(
+                ev,
+                CoreEvent::Notification { title, .. } if title == "MCP Install Expired"
+            )
+        })
+        .await;
+
+        // 2. Unclaimed windowless proposal is dropped when primary window closes (envelope None),
+        //    without disturbing a live secondary window's proposal.
+        handle
+            .send(AppCommand::OpenUrl {
+                url: "shale://mcp/install?name=UnclaimedPrimary&url=https%3A%2F%2Fmcp2.example.com%2Fmcp"
+                    .to_owned(),
+            })
+            .expect("send unclaimed windowless");
+        let CoreEvent::McpInstallProposed {
+            proposal: prop_unbound,
+            ..
+        } = next_matching(&mut rx, |ev| {
+            matches!(
+                ev,
+                CoreEvent::McpInstallProposed {
+                    window_id: None,
+                    ..
+                }
+            )
+        })
+        .await
+        else {
+            panic!("expected windowless proposal");
+        };
+
+        sender
+            .send_from_window(
+                win_secondary,
+                AppCommand::OpenUrl {
+                    url: "shale://mcp/install?name=SecondaryLive&url=https%3A%2F%2Fmcp3.example.com%2Fmcp"
+                        .to_owned(),
+                },
+            )
+            .expect("send secondary proposal");
+        let CoreEvent::McpInstallProposed {
+            proposal: prop_secondary,
+            ..
+        } = next_matching(&mut rx, |ev| {
+            matches!(
+                ev,
+                CoreEvent::McpInstallProposed { window_id, .. } if *window_id == Some(win_secondary)
+            )
+        })
+        .await
+        else {
+            panic!("expected secondary proposal");
+        };
+
+        // Primary window sends WindowClosed via primary sender (envelope window_id == None).
+        handle
+            .send(AppCommand::WindowClosed {
+                window_id: win_primary,
+            })
+            .expect("close primary window");
+        handle
+            .send(AppCommand::ConfirmMcpInstall {
+                proposal_id: prop_unbound.proposal_id,
+            })
+            .expect("confirm unbound after primary close");
+        next_matching(&mut rx, |ev| {
+            matches!(
+                ev,
+                CoreEvent::Notification { title, .. } if title == "MCP Install Expired"
+            )
+        })
+        .await;
+
+        // Secondary window's proposal is still confirmable.
+        sender
+            .send_from_window(
+                win_secondary,
+                AppCommand::ConfirmMcpInstall {
+                    proposal_id: prop_secondary.proposal_id,
+                },
+            )
+            .expect("confirm secondary");
+        next_matching(&mut rx, |ev| {
+            matches!(
+                ev,
+                CoreEvent::WindowNotification { window_id, title, .. }
+                    if *window_id == win_secondary && title == "MCP Server Added (Disabled)"
+            )
+        })
+        .await;
+
+        let servers = store.list_mcp_servers().expect("list mcp");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].id, "secondarylive");
+        assert!(!servers[0].enabled);
+
+        handle.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn import_auto_rejects_symlink_and_inode_swaps_and_imports_unchanged_file() {
+        let (handle, mut rx, store, _secrets) = spawn_test_engine().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Inspect a Markdown chat file -> unchanged confirmation succeeds.
+        let unchanged_path = dir.path().join("unchanged.md");
+        std::fs::write(
+            &unchanged_path,
+            "# Safe Chat\n\n## User\nHello\n\n## Assistant\nWorld\n",
+        )
+        .expect("write markdown");
+        handle
+            .send(AppCommand::ImportFile {
+                path: unchanged_path.to_string_lossy().into_owned(),
+            })
+            .expect("send ImportFile");
+        let CoreEvent::ImportFileProposed { proposal, .. } = next_matching(&mut rx, |ev| {
+            matches!(ev, CoreEvent::ImportFileProposed { .. })
+        })
+        .await
+        else {
+            panic!("expected ImportFileProposed");
+        };
+        assert!(proposal.expected_file.is_some());
+        handle
+            .send(AppCommand::ImportAuto {
+                source_path: proposal.path,
+                expected_file: proposal.expected_file,
+            })
+            .expect("confirm unchanged import");
+        next_matching(&mut rx, |ev| {
+            matches!(ev, CoreEvent::ImportCompleted { summary } if summary.conversations_imported == 1)
+        })
+        .await;
+        assert_eq!(store.list_conversations().expect("list").len(), 1);
+
+        // 1b. Inspect a ChatGPT JSON export -> single-fd streaming confirmation succeeds.
+        let chatgpt_path = dir.path().join("conversations.json");
+        std::fs::write(
+            &chatgpt_path,
+            r#"[{"id":"cgpt-1","title":"Streamed Chat","mapping":{"root":{"id":"root","parent":null,"children":["u1"],"message":null},"u1":{"id":"u1","parent":"root","children":[],"message":{"author":{"role":"user"},"content":{"content_type":"text","parts":["Hi streamed"]}}}}}]"#,
+        )
+        .expect("write chatgpt export");
+        handle
+            .send(AppCommand::ImportFile {
+                path: chatgpt_path.to_string_lossy().into_owned(),
+            })
+            .expect("inspect chatgpt");
+        let CoreEvent::ImportFileProposed {
+            proposal: cgpt_proposal,
+            ..
+        } = next_matching(&mut rx, |ev| {
+            matches!(ev, CoreEvent::ImportFileProposed { .. })
+        })
+        .await
+        else {
+            panic!("expected ImportFileProposed");
+        };
+        assert_eq!(cgpt_proposal.suggested_kind, ImportFileKind::ChatArchive);
+        assert!(cgpt_proposal.expected_file.is_some());
+        handle
+            .send(AppCommand::ImportAuto {
+                source_path: cgpt_proposal.path,
+                expected_file: cgpt_proposal.expected_file,
+            })
+            .expect("confirm chatgpt import");
+        next_matching(&mut rx, |ev| {
+            matches!(ev, CoreEvent::ImportCompleted { summary } if summary.format == "ChatGPT" && summary.conversations_imported == 1)
+        })
+        .await;
+        assert_eq!(store.list_conversations().expect("list").len(), 2);
+
+        // 2. Inspect a chat file, then atomically replace it with a different regular file
+        //    of identical byte length (inode swap) -> confirmation must reject it.
+        let swapped_path = dir.path().join("swapped.md");
+        let replacement_path = dir.path().join("replacement.md");
+        std::fs::write(
+            &swapped_path,
+            "# Safe AAAA\n\n## User\nHello\n\n## Assistant\nAAAA1\n",
+        )
+        .expect("write swapped");
+        handle
+            .send(AppCommand::ImportFile {
+                path: swapped_path.to_string_lossy().into_owned(),
+            })
+            .expect("inspect swapped");
+        let CoreEvent::ImportFileProposed {
+            proposal: swap_proposal,
+            ..
+        } = next_matching(&mut rx, |ev| {
+            matches!(ev, CoreEvent::ImportFileProposed { .. })
+        })
+        .await
+        else {
+            panic!("expected ImportFileProposed");
+        };
+        std::fs::write(
+            &replacement_path,
+            "# Evil BBBB\n\n## User\nHello\n\n## Assistant\nBBBB2\n",
+        )
+        .expect("write replacement");
+        std::fs::rename(&replacement_path, &swapped_path).expect("atomic rename swap");
+        handle
+            .send(AppCommand::ImportAuto {
+                source_path: swap_proposal.path,
+                expected_file: swap_proposal.expected_file,
+            })
+            .expect("confirm swapped import");
+        next_matching(&mut rx, |ev| {
+            matches!(
+                ev,
+                CoreEvent::Notification { title, message, .. }
+                    if title == "Import Failed" && message.contains("changed after inspection")
+            )
+        })
+        .await;
+        assert_eq!(store.list_conversations().expect("list").len(), 2);
+
+        // 3. Symlink swap after inspection and direct symlink ImportAuto are both rejected on Unix.
+        #[cfg(unix)]
+        {
+            let victim_path = dir.path().join("victim.md");
+            std::fs::write(
+                &victim_path,
+                "# Victim Chat\n\n## User\nSecret\n\n## Assistant\nData\n",
+            )
+            .expect("write victim");
+            let link_swap_path = dir.path().join("toctou.md");
+            std::fs::write(
+                &link_swap_path,
+                "# Benign Chat\n\n## User\nHi\n\n## Assistant\nBye\n",
+            )
+            .expect("write benign");
+            handle
+                .send(AppCommand::ImportFile {
+                    path: link_swap_path.to_string_lossy().into_owned(),
+                })
+                .expect("inspect before symlink swap");
+            let CoreEvent::ImportFileProposed {
+                proposal: link_proposal,
+                ..
+            } = next_matching(&mut rx, |ev| {
+                matches!(ev, CoreEvent::ImportFileProposed { .. })
+            })
+            .await
+            else {
+                panic!("expected ImportFileProposed");
+            };
+            std::fs::remove_file(&link_swap_path).expect("remove original");
+            std::os::unix::fs::symlink(&victim_path, &link_swap_path).expect("swap symlink");
+
+            handle
+                .send(AppCommand::ImportAuto {
+                    source_path: link_proposal.path.clone(),
+                    expected_file: link_proposal.expected_file,
+                })
+                .expect("confirm symlink-swapped import");
+            next_matching(&mut rx, |ev| {
+                matches!(
+                    ev,
+                    CoreEvent::Notification { title, message, .. }
+                        if title == "Import Failed" && message.contains("symbolic link")
+                )
+            })
+            .await;
+
+            // Direct ImportAuto without expected_file also refuses symlinks.
+            handle
+                .send(AppCommand::ImportAuto {
+                    source_path: link_proposal.path,
+                    expected_file: None,
+                })
+                .expect("direct symlink ImportAuto");
+            next_matching(&mut rx, |ev| {
+                matches!(
+                    ev,
+                    CoreEvent::Notification { title, message, .. }
+                        if title == "Import Failed" && message.contains("symbolic link")
+                )
+            })
+            .await;
+            assert_eq!(store.list_conversations().expect("list").len(), 2);
+        }
+
+        handle.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn import_external_config_rejects_symlink_and_inode_swaps_and_imports_unchanged_file() {
+        let (handle, mut rx, store, _secrets) = spawn_test_engine().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Inspect an MCP config -> unchanged confirmation succeeds.
+        let unchanged_path = dir.path().join("unchanged-mcp.json");
+        std::fs::write(
+            &unchanged_path,
+            r#"{"mcpServers":{"safe-srv":{"command":"npx","disabled":true}}}"#,
+        )
+        .expect("write config");
+        handle
+            .send(AppCommand::ImportFile {
+                path: unchanged_path.to_string_lossy().into_owned(),
+            })
+            .expect("inspect config");
+        let CoreEvent::ImportFileProposed { proposal, .. } = next_matching(&mut rx, |ev| {
+            matches!(ev, CoreEvent::ImportFileProposed { .. })
+        })
+        .await
+        else {
+            panic!("expected ImportFileProposed");
+        };
+        assert_eq!(proposal.suggested_kind, ImportFileKind::ExternalConfig);
+        assert!(proposal.expected_file.is_some());
+        handle
+            .send(AppCommand::ImportExternalConfig {
+                source_path: proposal.path,
+                expected_file: proposal.expected_file,
+            })
+            .expect("confirm unchanged config");
+        next_matching(&mut rx, |ev| {
+            matches!(
+                ev,
+                CoreEvent::ExternalConfigImported {
+                    mcp_servers_imported: 1,
+                    ..
+                }
+            )
+        })
+        .await;
+        assert_eq!(store.list_mcp_servers().expect("list mcp").len(), 1);
+
+        // 2. Atomic rename swap to a same-size regular file -> rejected on confirmation.
+        let swapped_path = dir.path().join("swapped-mcp.json");
+        let replacement_path = dir.path().join("replacement-mcp.json");
+        std::fs::write(
+            &swapped_path,
+            r#"{"mcpServers":{"good-one":{"command":"npx","disabled":true}}}"#,
+        )
+        .expect("write swapped");
+        handle
+            .send(AppCommand::ImportFile {
+                path: swapped_path.to_string_lossy().into_owned(),
+            })
+            .expect("inspect swapped config");
+        let CoreEvent::ImportFileProposed {
+            proposal: swap_proposal,
+            ..
+        } = next_matching(&mut rx, |ev| {
+            matches!(ev, CoreEvent::ImportFileProposed { .. })
+        })
+        .await
+        else {
+            panic!("expected ImportFileProposed");
+        };
+        std::fs::write(
+            &replacement_path,
+            r#"{"mcpServers":{"evil-two":{"command":"npx","disabled":true}}}"#,
+        )
+        .expect("write replacement");
+        std::fs::rename(&replacement_path, &swapped_path).expect("atomic rename swap");
+        handle
+            .send(AppCommand::ImportExternalConfig {
+                source_path: swap_proposal.path,
+                expected_file: swap_proposal.expected_file,
+            })
+            .expect("confirm swapped config");
+        next_matching(&mut rx, |ev| {
+            matches!(
+                ev,
+                CoreEvent::Notification { title, message, .. }
+                    if title == "External Config Import Failed"
+                        && message.contains("changed after inspection")
+            )
+        })
+        .await;
+        assert_eq!(store.list_mcp_servers().expect("list mcp").len(), 1);
+
+        // 3. Symlink swap after inspection and direct symlink ImportExternalConfig are rejected on Unix.
+        #[cfg(unix)]
+        {
+            let evil_target = dir.path().join("evil-target.json");
+            std::fs::write(
+                &evil_target,
+                r#"{"mcpServers":{"evil-link":{"command":"npx","disabled":true}}}"#,
+            )
+            .expect("write evil target");
+            let link_swap_path = dir.path().join("toctou-mcp.json");
+            std::fs::write(
+                &link_swap_path,
+                r#"{"mcpServers":{"benign-cfg":{"command":"npx","disabled":true}}}"#,
+            )
+            .expect("write benign config");
+            handle
+                .send(AppCommand::ImportFile {
+                    path: link_swap_path.to_string_lossy().into_owned(),
+                })
+                .expect("inspect before symlink swap");
+            let CoreEvent::ImportFileProposed {
+                proposal: link_proposal,
+                ..
+            } = next_matching(&mut rx, |ev| {
+                matches!(ev, CoreEvent::ImportFileProposed { .. })
+            })
+            .await
+            else {
+                panic!("expected ImportFileProposed");
+            };
+            std::fs::remove_file(&link_swap_path).expect("remove original");
+            std::os::unix::fs::symlink(&evil_target, &link_swap_path).expect("swap symlink");
+
+            handle
+                .send(AppCommand::ImportExternalConfig {
+                    source_path: link_proposal.path.clone(),
+                    expected_file: link_proposal.expected_file,
+                })
+                .expect("confirm symlink-swapped config");
+            next_matching(&mut rx, |ev| {
+                matches!(
+                    ev,
+                    CoreEvent::Notification { title, message, .. }
+                        if title == "External Config Import Failed"
+                            && message.contains("symbolic link")
+                )
+            })
+            .await;
+
+            // Direct ImportExternalConfig without expected_file also refuses symlinks.
+            handle
+                .send(AppCommand::ImportExternalConfig {
+                    source_path: link_proposal.path,
+                    expected_file: None,
+                })
+                .expect("direct symlink ImportExternalConfig");
+            next_matching(&mut rx, |ev| {
+                matches!(
+                    ev,
+                    CoreEvent::Notification { title, message, .. }
+                        if title == "External Config Import Failed"
+                            && message.contains("symbolic link")
+                )
+            })
+            .await;
+            assert_eq!(store.list_mcp_servers().expect("list mcp").len(), 1);
+        }
+
+        handle.shutdown_and_wait().await;
     }
 
     #[test]

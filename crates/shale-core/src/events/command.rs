@@ -657,9 +657,19 @@ pub enum AppCommand {
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
     /// Auto-detects and imports any supported 8-format chat archive.
-    ImportAuto { source_path: String },
+    ImportAuto {
+        source_path: String,
+        /// When set (from `shale://import` or Open With inspection), refuses to import
+        /// if the opened file no longer matches the inspected file identity.
+        expected_file: Option<FileIdentity>,
+    },
     /// Imports MCP servers and/or provider configs from an external app/IDE JSON file.
-    ImportExternalConfig { source_path: String },
+    ImportExternalConfig {
+        source_path: String,
+        /// When set (from `shale://import` or Open With inspection), refuses to import
+        /// if the opened file no longer matches the inspected file identity.
+        expected_file: Option<FileIdentity>,
+    },
     /// Imports an external app's config from its default location on this platform.
     ///
     /// The engine resolves the path because it depends on environment variables.
@@ -942,6 +952,12 @@ pub enum AppCommand {
     OpenUrl { url: String },
     /// Validates and sniffs a local file for safe import preview without modifying storage.
     ImportFile { path: String },
+    /// Binds an initially windowless `shale://mcp/install` proposal to the window
+    /// that queued its confirmation dialog, so closing that window releases transient secrets.
+    ClaimMcpInstall {
+        proposal_id: String,
+        window_id: WindowId,
+    },
     /// Confirms a previously proposed `shale://mcp/install` server (always stored disabled).
     ConfirmMcpInstall { proposal_id: String },
     /// Dismisses a previously proposed `shale://mcp/install` server and drops any transient secrets.

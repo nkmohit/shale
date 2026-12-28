@@ -493,60 +493,6 @@ pub(super) fn check_indexable_without_reading(
 // Symlink-safe & TOCTOU-hardened file reading
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
-pub(super) fn unix_o_nofollow_flag() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100_000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        0o400_000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        0
-    }
-}
-
 pub(super) fn has_symlink_ancestor(canonical_root: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(canonical_root) else {
         return true;
@@ -629,7 +575,7 @@ pub(super) fn read_file_safely_within_root(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let flags = unix_o_nofollow_flag();
+        let flags = crate::db::o_nofollow_flag() | crate::db::o_nonblock_flag();
         if flags != 0 {
             opts.custom_flags(flags);
         }
