@@ -12,7 +12,7 @@
 //! removed on engine shutdown, and orphaned directories from dead PIDs are swept
 //! at startup.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,29 @@ const MAX_WRAPPER_TITLE_CHARS: usize = 120;
 
 /// Maximum nested `<iframe srcdoc="...">` depth scanned for unsafe tags.
 const MAX_SRCDOC_SANITIZE_DEPTH: usize = 4;
+
+/// Maximum cumulative `<iframe srcdoc="...">` recursive passes across an entire
+/// document (across all depths) before failing closed to `data-blocked`.
+const MAX_TOTAL_SRCDOC_PASSES: usize = 64;
+
+/// Minimum shared byte budget for decoding and sanitizing nested `srcdoc`
+/// payloads across all recursion depths.
+const MIN_SRCDOC_INPUT_BUDGET: usize = 64 * 1024;
+
+/// Minimum shared byte budget for cumulative output growth caused by
+/// re-escaping nested `srcdoc` payloads across all recursion depths.
+const MIN_SRCDOC_OUTPUT_GROWTH_BUDGET: usize = 64 * 1024;
+
+/// Fixed per-invocation overhead charged against the shared `srcdoc` byte budget.
+const SRCDOC_CALL_OVERHEAD_BYTES: usize = 64;
+
+/// Minimum unquoted-value run length cached in [`TagScannerCache`] so long
+/// overlapping unquoted values scan each byte at most once per depth.
+const UNQUOTED_RUN_CACHE_MIN_LEN: usize = 32;
+
+/// Upper bound on the decoded length of any blocked `http-equiv` or `rel` token
+/// (longest is `"compression-dictionary/"` = 23 bytes).
+const MAX_BLOCKED_ATTR_TOKEN_LEN: usize = 24;
 
 /// Upper bound on WHATWG HTML5 named character reference length (longest entry
 /// including trailing `;` is 32 bytes).
@@ -503,12 +526,71 @@ enum AttrStep<'a> {
     },
 }
 
+struct UnquotedRunInfo {
+    run_start: usize,
+    rel_after_ws_blocked_pos: Option<Option<usize>>,
+}
+
+/// Finds the terminating byte index (first HTML whitespace, `>`, or EOF) of an
+/// unquoted attribute value starting at `pos`, memoizing long contiguous runs
+/// so overlapping unquoted values scan each byte at most once per depth.
+fn scan_unquoted_value_end(
+    bytes: &[u8],
+    pos: usize,
+    unquoted_runs: &mut BTreeMap<usize, UnquotedRunInfo>,
+) -> usize {
+    let Some(&b) = bytes.get(pos) else {
+        return bytes.len();
+    };
+    if is_html_whitespace(b) || b == b'>' {
+        return pos;
+    }
+    if let Some((&run_end, info)) = unquoted_runs.range((pos + 1)..).next()
+        && info.run_start <= pos
+    {
+        return run_end;
+    }
+    let mut end = pos + 1;
+    while let Some(&vb) = bytes.get(end) {
+        if is_html_whitespace(vb) || vb == b'>' {
+            break;
+        }
+        end += 1;
+    }
+    if end - pos >= UNQUOTED_RUN_CACHE_MIN_LEN {
+        let mut run_start = pos;
+        while run_start > 0 {
+            let prev = run_start - 1;
+            if let Some(&pb) = bytes.get(prev)
+                && !is_html_whitespace(pb)
+                && pb != b'>'
+            {
+                run_start = prev;
+            } else {
+                break;
+            }
+        }
+        unquoted_runs.insert(
+            end,
+            UnquotedRunInfo {
+                run_start,
+                rel_after_ws_blocked_pos: None,
+            },
+        );
+    }
+    end
+}
+
 /// Scans a single HTML start-tag attribute starting from `Before attribute name
 /// state` per WHATWG HTML5 §13.2.5.32–40.
 ///
 /// Guarantees strict forward progress (`next_pos > start_i`) on every `Attr`
 /// step and only stops on ASCII delimiter bytes (guaranteed UTF-8 boundaries).
-fn scan_one_attr(html: &str, mut i: usize) -> AttrStep<'_> {
+fn scan_one_attr<'a>(
+    html: &'a str,
+    mut i: usize,
+    unquoted_runs: &mut BTreeMap<usize, UnquotedRunInfo>,
+) -> AttrStep<'a> {
     let bytes = html.as_bytes();
     // WHATWG HTML5 §13.2.5.32 (Before attribute name state) & §13.2.5.40 (Self-closing start tag).
     while let Some(&b) = bytes.get(i) {
@@ -617,12 +699,7 @@ fn scan_one_attr(html: &str, mut i: usize) -> AttrStep<'_> {
         },
         Some(_) => {
             let inner_start = i;
-            while let Some(&vb) = bytes.get(i) {
-                if is_html_whitespace(vb) || vb == b'>' {
-                    break;
-                }
-                i += 1;
-            }
+            i = scan_unquoted_value_end(bytes, inner_start, unquoted_runs);
             let terminated_by_gt = bytes.get(i) == Some(&b'>');
             AttrStep::Attr {
                 attr: ParsedAttr {
@@ -774,6 +851,18 @@ fn decode_entity_at(input: &str, amp: usize) -> Option<((char, Option<char>), us
     Some(((first_ch, second_ch), 1 + matched_len))
 }
 
+fn decode_next_char(slice: &str, offset: usize) -> (char, Option<char>, usize) {
+    if slice.as_bytes().get(offset) == Some(&b'&')
+        && let Some(((first, second), consumed)) = decode_entity_at(slice, offset)
+    {
+        return (first, second, consumed);
+    }
+    match slice.get(offset..).and_then(|s| s.chars().next()) {
+        Some(ch) => (ch, None, ch.len_utf8()),
+        None => ('\0', None, 1),
+    }
+}
+
 fn attr_name<'a>(html: &'a str, attr: &ParsedAttr<'_>) -> &'a str {
     html.get(attr.name_start..attr.name_end).unwrap_or("")
 }
@@ -786,20 +875,42 @@ fn is_dangerous_meta_attr(html: &str, attr: &ParsedAttr<'_>) -> bool {
     if !attr_name(html, attr).eq_ignore_ascii_case("http-equiv") {
         return false;
     }
-    let decoded = decode_html_entities_single_pass(attr.inner_value);
-    let trimmed = decoded.trim_matches(|ch: char| ch.is_ascii() && is_html_whitespace(ch as u8));
+    let slice = attr.inner_value;
+    let bytes = slice.as_bytes();
+    let mut offset = 0;
+    let mut token = String::new();
+    let mut saw_trailing_ws = false;
+    while offset < bytes.len() {
+        let (first, second, consumed) = decode_next_char(slice, offset);
+        for ch in [Some(first), second].into_iter().flatten() {
+            if ch.is_ascii() && is_html_whitespace(ch as u8) {
+                if !token.is_empty() {
+                    saw_trailing_ws = true;
+                }
+            } else {
+                if saw_trailing_ws
+                    || token.len() >= MAX_BLOCKED_ATTR_TOKEN_LEN
+                    || !(ch.is_ascii_alphabetic() || matches!(ch, '-' | '/'))
+                {
+                    return false;
+                }
+                token.push(ch);
+            }
+        }
+        offset += consumed;
+    }
     let matches_blocked = |value: &str| {
         value.eq_ignore_ascii_case("refresh")
             || value.eq_ignore_ascii_case("x-dns-prefetch-control")
             || value.eq_ignore_ascii_case("link")
     };
-    if matches_blocked(trimmed) {
+    if matches_blocked(&token) {
         return true;
     }
     // Defensively catch unquoted `http-equiv=refresh/>`.
     attr.quote.is_none()
         && attr.terminated_by_gt
-        && trimmed.strip_suffix('/').is_some_and(matches_blocked)
+        && token.strip_suffix('/').is_some_and(matches_blocked)
 }
 
 fn is_link_neutralizable_attr_name(name: &str) -> bool {
@@ -823,42 +934,238 @@ fn is_blocked_link_rel_token(token: &str) -> bool {
         || token.eq_ignore_ascii_case("prev")
 }
 
-fn is_dangerous_link_attr(html: &str, attr: &ParsedAttr<'_>) -> bool {
-    let name = attr_name(html, attr);
-    if name.eq_ignore_ascii_case("rel") {
-        let decoded = decode_html_entities_single_pass(attr.inner_value);
-        let mut tokens = decoded
-            .split(|ch: char| ch.is_ascii() && is_html_whitespace(ch as u8))
-            .filter(|token| !token.is_empty())
-            .peekable();
-        while let Some(token) = tokens.next() {
-            let is_last = tokens.peek().is_none();
-            if is_blocked_link_rel_token(token)
-                || (is_last
-                    && attr.quote.is_none()
-                    && attr.terminated_by_gt
-                    && token
-                        .strip_suffix('/')
-                        .is_some_and(is_blocked_link_rel_token))
-            {
-                return true;
+fn first_unquoted_rel_token_is_blocked(slice: &str, terminated_by_gt: bool) -> bool {
+    let bytes = slice.as_bytes();
+    let mut offset = 0;
+    let mut token = String::new();
+    let mut hit_ws = false;
+    while offset < bytes.len() {
+        let (first, second, consumed) = decode_next_char(slice, offset);
+        for ch in [Some(first), second].into_iter().flatten() {
+            if ch.is_ascii() && is_html_whitespace(ch as u8) {
+                hit_ws = true;
+                break;
             }
+            if token.len() >= MAX_BLOCKED_ATTR_TOKEN_LEN
+                || !(ch.is_ascii_alphabetic() || matches!(ch, '-' | '/'))
+            {
+                return false;
+            }
+            token.push(ch);
         }
+        if hit_ws {
+            break;
+        }
+        offset += consumed;
+    }
+    if token.is_empty() {
         return false;
     }
+    is_blocked_link_rel_token(&token)
+        || (!hit_ws
+            && terminated_by_gt
+            && token
+                .strip_suffix('/')
+                .is_some_and(is_blocked_link_rel_token))
+}
+
+/// Scans a maximal unquoted run `[run_start, run_end)` once to find the largest
+/// byte offset of a decoded HTML whitespace entity immediately followed by a
+/// blocked `rel` token.
+fn find_max_after_ws_blocked_rel_pos(
+    html: &str,
+    run_start: usize,
+    run_end: usize,
+    terminated_by_gt: bool,
+) -> Option<usize> {
+    let slice = html.get(run_start..run_end)?;
+    if !slice.contains('&') {
+        return None;
+    }
+    let bytes = slice.as_bytes();
+    let mut offset = 0;
+    let mut max_ws_pos: Option<usize> = None;
+    let mut after_ws_pos: Option<usize> = None;
+    let mut token = String::new();
+    let mut token_invalid = false;
+    let mut trailing_slash_ws_pos: Option<usize> = None;
+
+    while offset < bytes.len() {
+        let cur_abs = run_start + offset;
+        let (first, second, consumed) = decode_next_char(slice, offset);
+        for ch in [Some(first), second].into_iter().flatten() {
+            if ch.is_ascii() && is_html_whitespace(ch as u8) {
+                if let Some(ws_pos) = after_ws_pos
+                    && !token.is_empty()
+                {
+                    if !token_invalid && is_blocked_link_rel_token(&token) {
+                        max_ws_pos = Some(ws_pos);
+                    }
+                    trailing_slash_ws_pos = if terminated_by_gt
+                        && !token_invalid
+                        && token
+                            .strip_suffix('/')
+                            .is_some_and(is_blocked_link_rel_token)
+                    {
+                        Some(ws_pos)
+                    } else {
+                        None
+                    };
+                }
+                token.clear();
+                token_invalid = false;
+                after_ws_pos = Some(cur_abs);
+            } else {
+                trailing_slash_ws_pos = None;
+                if after_ws_pos.is_some() && !token_invalid {
+                    if token.len() < MAX_BLOCKED_ATTR_TOKEN_LEN
+                        && (ch.is_ascii_alphabetic() || matches!(ch, '-' | '/'))
+                    {
+                        token.push(ch);
+                    } else {
+                        token_invalid = true;
+                    }
+                }
+            }
+        }
+        offset += consumed;
+    }
+
+    if let Some(ws_pos) = after_ws_pos
+        && !token.is_empty()
+    {
+        if !token_invalid
+            && (is_blocked_link_rel_token(&token)
+                || (terminated_by_gt
+                    && token
+                        .strip_suffix('/')
+                        .is_some_and(is_blocked_link_rel_token)))
+        {
+            max_ws_pos = Some(ws_pos);
+        }
+    } else if let Some(ws_pos) = trailing_slash_ws_pos {
+        max_ws_pos = Some(ws_pos);
+    }
+
+    max_ws_pos
+}
+
+fn rel_value_contains_blocked_token(slice: &str, allow_trailing_slash_on_last: bool) -> bool {
+    let bytes = slice.as_bytes();
+    let mut offset = 0;
+    let mut token = String::new();
+    let mut token_invalid = false;
+    let mut last_token_was_slash_blocked = false;
+
+    while offset < bytes.len() {
+        let (first, second, consumed) = decode_next_char(slice, offset);
+        for ch in [Some(first), second].into_iter().flatten() {
+            if ch.is_ascii() && is_html_whitespace(ch as u8) {
+                if !token.is_empty() {
+                    if !token_invalid && is_blocked_link_rel_token(&token) {
+                        return true;
+                    }
+                    last_token_was_slash_blocked = allow_trailing_slash_on_last
+                        && !token_invalid
+                        && token
+                            .strip_suffix('/')
+                            .is_some_and(is_blocked_link_rel_token);
+                    token.clear();
+                    token_invalid = false;
+                }
+            } else {
+                last_token_was_slash_blocked = false;
+                if !token_invalid {
+                    if token.len() < MAX_BLOCKED_ATTR_TOKEN_LEN
+                        && (ch.is_ascii_alphabetic() || matches!(ch, '-' | '/'))
+                    {
+                        token.push(ch);
+                    } else {
+                        token_invalid = true;
+                    }
+                }
+            }
+        }
+        offset += consumed;
+    }
+    if !token.is_empty() {
+        return !token_invalid
+            && (is_blocked_link_rel_token(&token)
+                || (allow_trailing_slash_on_last
+                    && token
+                        .strip_suffix('/')
+                        .is_some_and(is_blocked_link_rel_token)));
+    }
+    last_token_was_slash_blocked
+}
+
+fn is_dangerous_href_or_imagesrcset(is_imagesrcset: bool, slice: &str) -> bool {
+    const DATA_PREFIX: &[u8; 5] = b"data:";
+
+    let bytes = slice.as_bytes();
+    let mut offset = 0;
+    let mut prefix_len = 0usize;
+    while offset < bytes.len() {
+        let (first, second, consumed) = decode_next_char(slice, offset);
+        for ch in [Some(first), second].into_iter().flatten() {
+            if prefix_len == 0 && ch.is_ascii() && (ch as u8) <= 0x20 {
+                continue;
+            }
+            if is_imagesrcset {
+                return true;
+            }
+            if prefix_len == 0 && ch == '#' {
+                return false;
+            }
+            let Some(&expected) = DATA_PREFIX.get(prefix_len) else {
+                return false;
+            };
+            if !ch.is_ascii() || ch.to_ascii_lowercase() as u8 != expected {
+                return true;
+            }
+            prefix_len += 1;
+            if prefix_len == DATA_PREFIX.len() {
+                return false;
+            }
+        }
+        offset += consumed;
+    }
+    prefix_len > 0
+}
+
+fn is_dangerous_link_attr(
+    html: &str,
+    attr: &ParsedAttr<'_>,
+    unquoted_runs: &mut BTreeMap<usize, UnquotedRunInfo>,
+) -> bool {
+    let name = attr_name(html, attr);
+    if name.eq_ignore_ascii_case("rel") {
+        if attr.quote.is_none() && attr.inner_value.len() >= UNQUOTED_RUN_CACHE_MIN_LEN {
+            if first_unquoted_rel_token_is_blocked(attr.inner_value, attr.terminated_by_gt) {
+                return true;
+            }
+            if let Some(info) = unquoted_runs.get_mut(&attr.inner_end) {
+                let max_ws_pos = *info.rel_after_ws_blocked_pos.get_or_insert_with(|| {
+                    find_max_after_ws_blocked_rel_pos(
+                        html,
+                        info.run_start,
+                        attr.inner_end,
+                        attr.terminated_by_gt,
+                    )
+                });
+                return max_ws_pos.is_some_and(|ws_pos| ws_pos >= attr.inner_start);
+            }
+        }
+        return rel_value_contains_blocked_token(
+            attr.inner_value,
+            attr.quote.is_none() && attr.terminated_by_gt,
+        );
+    }
     if name.eq_ignore_ascii_case("href") || name.eq_ignore_ascii_case("imagesrcset") {
-        let decoded = decode_html_entities_single_pass(attr.inner_value);
-        let trimmed = decoded.trim_matches(|ch: char| ch.is_ascii() && (ch as u8) <= 0x20);
-        if trimmed.is_empty() {
-            return false;
-        }
-        if name.eq_ignore_ascii_case("imagesrcset") {
-            return true;
-        }
-        let starts_with_data = trimmed
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"));
-        return !trimmed.starts_with('#') && !starts_with_data;
+        return is_dangerous_href_or_imagesrcset(
+            name.eq_ignore_ascii_case("imagesrcset"),
+            attr.inner_value,
+        );
     }
     false
 }
@@ -870,89 +1177,296 @@ struct SpanEdit {
     replacement: String,
 }
 
-/// Neutralizes an attribute in place without adding or removing `<`, `>`, `"`,
-/// `'`, `=`, or `/`, making tag-splicing or outer-attribute merging impossible.
-fn push_attr_neutralize_edits(attr: &ParsedAttr<'_>, edits: &mut Vec<SpanEdit>) {
-    edits.push(SpanEdit {
-        start: attr.name_start,
-        end: attr.name_end,
-        replacement: "data-blocked".to_owned(),
-    });
-    if !attr.has_value || attr.inner_start >= attr.inner_end {
-        return;
+struct SrcdocRewriteEdit {
+    name_start: usize,
+    name_end: usize,
+    inner_start: usize,
+    inner_end: usize,
+    replacement: String,
+}
+
+#[derive(Default)]
+struct PendingEdits {
+    /// High-priority narrow attribute-name renames (`name_start..name_end ->
+    /// "data-blocked"`). Never eclipsed by any value scrub or `srcdoc` rewrite.
+    attr_names: Vec<(usize, usize)>,
+    /// Optional value scrubs for neutralized attributes; skipped if overlapping
+    /// any attribute-name rename or surviving `srcdoc` attribute.
+    value_scrubs: Vec<SpanEdit>,
+    /// Candidate `<iframe srcdoc="...">` inner-value rewrites paired with the
+    /// `srcdoc` attribute-name span so overlapping rewrites fail closed to
+    /// `name_start..name_end -> "data-blocked"`.
+    srcdoc_rewrites: Vec<SrcdocRewriteEdit>,
+}
+
+fn overlaps_sorted_disjoint(intervals: &[(usize, usize)], start: usize, end: usize) -> bool {
+    if start >= end || intervals.is_empty() {
+        return false;
     }
-    if attr.quote.is_some() {
-        if !attr.inner_value.contains(['<', '>']) {
-            let preserved: String = attr
-                .inner_value
-                .chars()
-                .filter(|&ch| ch == '"' || ch == '\'')
-                .collect();
-            edits.push(SpanEdit {
-                start: attr.inner_start,
-                end: attr.inner_end,
-                replacement: preserved,
+    let idx = intervals.partition_point(|&(_, interval_end)| interval_end <= start);
+    intervals
+        .get(idx)
+        .is_some_and(|&(interval_start, _)| interval_start < end)
+}
+
+fn normalize_disjoint_spans(spans: &mut Vec<(usize, usize)>) {
+    spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut cursor = 0usize;
+    spans.retain(|&(start, end)| {
+        if start >= end || start < cursor {
+            return false;
+        }
+        cursor = end;
+        true
+    });
+}
+
+impl PendingEdits {
+    fn is_empty(&self) -> bool {
+        self.attr_names.is_empty()
+            && self.value_scrubs.is_empty()
+            && self.srcdoc_rewrites.is_empty()
+    }
+
+    fn resolve(mut self) -> Vec<SpanEdit> {
+        normalize_disjoint_spans(&mut self.attr_names);
+
+        // Resolve `srcdoc` inner-value rewrites against each other and against
+        // attribute-name edits. Any `srcdoc` rewrite whose `[name_start,
+        // inner_end)` span overlaps an attribute-name edit or another `srcdoc`
+        // rewrite fails closed: drop the wide inner-value rewrite and emit only
+        // the narrow `name_start..name_end -> "data-blocked"` edit.
+        let mut kept_srcdocs: Vec<SrcdocRewriteEdit> = Vec::new();
+        if !self.srcdoc_rewrites.is_empty() {
+            self.srcdoc_rewrites.sort_by(|a, b| {
+                a.name_start
+                    .cmp(&b.name_start)
+                    .then_with(|| a.inner_end.cmp(&b.inner_end))
+            });
+            let mut conflicted = vec![false; self.srcdoc_rewrites.len()];
+            let mut max_end = 0usize;
+            let mut max_end_idx: Option<usize> = None;
+            for (idx, rewrite) in self.srcdoc_rewrites.iter().enumerate() {
+                if let Some(prev_idx) = max_end_idx
+                    && rewrite.name_start < max_end
+                {
+                    if let Some(slot) = conflicted.get_mut(idx) {
+                        *slot = true;
+                    }
+                    if let Some(slot) = conflicted.get_mut(prev_idx) {
+                        *slot = true;
+                    }
+                }
+                if rewrite.inner_end > max_end {
+                    max_end = rewrite.inner_end;
+                    max_end_idx = Some(idx);
+                }
+                if !conflicted.get(idx).copied().unwrap_or(false)
+                    && overlaps_sorted_disjoint(
+                        &self.attr_names,
+                        rewrite.name_start,
+                        rewrite.inner_end,
+                    )
+                    && let Some(slot) = conflicted.get_mut(idx)
+                {
+                    *slot = true;
+                }
+            }
+
+            let mut added_fallback_names = false;
+            for (rewrite, is_conflicted) in self.srcdoc_rewrites.into_iter().zip(conflicted) {
+                if is_conflicted {
+                    self.attr_names.push((rewrite.name_start, rewrite.name_end));
+                    added_fallback_names = true;
+                } else {
+                    kept_srcdocs.push(rewrite);
+                }
+            }
+            if added_fallback_names {
+                normalize_disjoint_spans(&mut self.attr_names);
+            }
+        }
+
+        // Protect all attribute-name spans and surviving `srcdoc` spans so no
+        // `value_scrub` can ever eclipse a `data-blocked` rename or a surviving
+        // `srcdoc` rewrite.
+        let mut reserved = Vec::with_capacity(self.attr_names.len() + kept_srcdocs.len());
+        reserved.extend_from_slice(&self.attr_names);
+        for rewrite in &kept_srcdocs {
+            reserved.push((rewrite.name_start, rewrite.inner_end));
+        }
+        normalize_disjoint_spans(&mut reserved);
+
+        let mut resolved = Vec::with_capacity(
+            self.attr_names.len() + kept_srcdocs.len() + self.value_scrubs.len(),
+        );
+        for (start, end) in self.attr_names {
+            resolved.push(SpanEdit {
+                start,
+                end,
+                replacement: "data-blocked".to_owned(),
             });
         }
-    } else if !attr.inner_value.contains(['<', '>']) {
-        let scrub_len = attr
-            .inner_value
-            .find(['"', '\''])
-            .unwrap_or(attr.inner_value.len());
-        if scrub_len > 0 {
-            edits.push(SpanEdit {
-                start: attr.inner_start,
-                end: attr.inner_start + scrub_len,
-                replacement: "blocked".to_owned(),
+        for rewrite in kept_srcdocs {
+            resolved.push(SpanEdit {
+                start: rewrite.inner_start,
+                end: rewrite.inner_end,
+                replacement: rewrite.replacement,
             });
         }
+
+        if !self.value_scrubs.is_empty() {
+            self.value_scrubs
+                .sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+            let mut last_scrub_end = 0usize;
+            for scrub in self.value_scrubs {
+                if scrub.start >= scrub.end
+                    || scrub.start < last_scrub_end
+                    || overlaps_sorted_disjoint(&reserved, scrub.start, scrub.end)
+                {
+                    continue;
+                }
+                last_scrub_end = scrub.end;
+                resolved.push(scrub);
+            }
+        }
+
+        resolved.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+        resolved
     }
 }
 
-fn push_srcdoc_edits(attr: &ParsedAttr<'_>, depth: usize, edits: &mut Vec<SpanEdit>) {
-    if depth >= MAX_SRCDOC_SANITIZE_DEPTH {
-        if let Some(quote) = attr.quote {
-            let other_quote = if quote == b'"' { '\'' } else { '"' };
-            if !attr.inner_value.contains('>') && !attr.inner_value.contains(other_quote) {
-                if attr.inner_start < attr.inner_end {
-                    edits.push(SpanEdit {
-                        start: attr.inner_start,
-                        end: attr.inner_end,
-                        replacement: String::new(),
-                    });
-                }
-            } else {
-                push_attr_neutralize_edits(attr, edits);
-            }
-        } else {
-            push_attr_neutralize_edits(attr, edits);
+/// Shared work and amplification budget threaded across all recursive
+/// `<iframe srcdoc="...">` sanitization passes for a single root document.
+struct SrcdocBudget {
+    remaining_passes: usize,
+    remaining_input_bytes: usize,
+    remaining_output_growth: usize,
+}
+
+impl SrcdocBudget {
+    fn for_root(root_html_len: usize) -> Self {
+        Self {
+            remaining_passes: MAX_TOTAL_SRCDOC_PASSES,
+            remaining_input_bytes: root_html_len
+                .saturating_mul(2)
+                .clamp(MIN_SRCDOC_INPUT_BUDGET, MAX_HTML_PREVIEW_BYTES),
+            remaining_output_growth: root_html_len
+                .clamp(MIN_SRCDOC_OUTPUT_GROWTH_BUDGET, MAX_HTML_PREVIEW_BYTES),
         }
-        return;
     }
 
+    fn try_consume_pass(&mut self, input_len: usize) -> bool {
+        let cost = input_len.saturating_add(SRCDOC_CALL_OVERHEAD_BYTES);
+        if self.remaining_passes == 0 || cost > self.remaining_input_bytes {
+            return false;
+        }
+        self.remaining_passes -= 1;
+        self.remaining_input_bytes -= cost;
+        true
+    }
+
+    fn try_consume_output_growth(&mut self, growth: usize) -> bool {
+        if growth > self.remaining_output_growth {
+            return false;
+        }
+        self.remaining_output_growth -= growth;
+        true
+    }
+}
+
+/// Replaces every contiguous run of non-delimiter characters with `"x"` while
+/// preserving HTML tag/attribute delimiters (`"`, `'`, `=`, `/`, and HTML
+/// whitespace). Callers already exclude `<` and `>`, so this preserves HTML5
+/// tokenizer state transitions identically while removing payload text and
+/// guaranteeing `out.len() <= inner_value.len()`.
+fn scrub_value_preserving_delimiters(inner_value: &str) -> String {
+    let mut out = String::with_capacity(inner_value.len().min(64));
+    let mut in_token = false;
+    for ch in inner_value.chars() {
+        let is_delim = ch.is_ascii()
+            && (is_html_whitespace(ch as u8) || matches!(ch as u8, b'"' | b'\'' | b'=' | b'/'));
+        if is_delim {
+            out.push(ch);
+            in_token = false;
+        } else if !in_token {
+            out.push('x');
+            in_token = true;
+        }
+    }
+    out
+}
+
+/// Neutralizes an attribute in place without adding or removing `<`, `>`, `"`,
+/// `'`, `=`, or `/`, making tag-splicing or outer-attribute merging impossible.
+fn push_attr_neutralize_edits(attr: &ParsedAttr<'_>, edits: &mut PendingEdits) {
+    edits.attr_names.push((attr.name_start, attr.name_end));
+    if !attr.has_value || attr.inner_start >= attr.inner_end {
+        return;
+    }
+    if attr.inner_value.contains(['<', '>']) {
+        return;
+    }
+    // Preserve `-->` / `--!>` comment closers when an unquoted attribute ends
+    // immediately before `>`.
+    if attr.quote.is_none()
+        && attr.terminated_by_gt
+        && (attr.inner_value.ends_with("--") || attr.inner_value.ends_with("--!"))
+    {
+        return;
+    }
+    let scrubbed = scrub_value_preserving_delimiters(attr.inner_value);
+    if scrubbed != attr.inner_value {
+        edits.value_scrubs.push(SpanEdit {
+            start: attr.inner_start,
+            end: attr.inner_end,
+            replacement: scrubbed,
+        });
+    }
+}
+
+fn push_srcdoc_edits(
+    attr: &ParsedAttr<'_>,
+    depth: usize,
+    inside_rewound_tag: bool,
+    budget: &mut SrcdocBudget,
+    edits: &mut PendingEdits,
+) {
+    if depth >= MAX_SRCDOC_SANITIZE_DEPTH {
+        push_attr_neutralize_edits(attr, edits);
+        return;
+    }
     if !attr.has_value || attr.inner_value.is_empty() {
         return;
     }
+    if !budget.try_consume_pass(attr.inner_value.len()) {
+        push_attr_neutralize_edits(attr, edits);
+        return;
+    }
     let decoded = decode_html_entities_single_pass(attr.inner_value);
-    let sanitized = sanitize_preview_html_depth(&decoded, depth + 1);
+    let sanitized = sanitize_preview_html_depth(&decoded, depth + 1, budget);
     if sanitized == decoded {
         return;
     }
 
-    if let Some(quote) = attr.quote {
+    if !inside_rewound_tag && let Some(quote) = attr.quote {
         let other_quote = if quote == b'"' { '\'' } else { '"' };
         if !attr.inner_value.contains('>') && !attr.inner_value.contains(other_quote) {
-            edits.push(SpanEdit {
-                start: attr.inner_start,
-                end: attr.inner_end,
-                replacement: escape_html_attr(&sanitized),
-            });
-        } else {
-            push_attr_neutralize_edits(attr, edits);
+            let escaped_len = escaped_html_attr_len(&sanitized);
+            let growth = escaped_len.saturating_sub(attr.inner_value.len());
+            if budget.try_consume_output_growth(growth) {
+                edits.srcdoc_rewrites.push(SrcdocRewriteEdit {
+                    name_start: attr.name_start,
+                    name_end: attr.name_end,
+                    inner_start: attr.inner_start,
+                    inner_end: attr.inner_end,
+                    replacement: escape_html_attr(&sanitized),
+                });
+                return;
+            }
         }
-    } else {
-        push_attr_neutralize_edits(attr, edits);
     }
+    push_attr_neutralize_edits(attr, edits);
 }
 
 #[derive(Clone, Copy)]
@@ -992,10 +1506,12 @@ impl ChainLookup {
     }
 }
 
-/// Memoizes deterministic `Before attribute name` attribute chains so repeated
-/// unclosed or decoy tags with quoted `>` never cause quadratic re-scanning.
+/// Memoizes deterministic `Before attribute name` attribute chains and long
+/// unquoted attribute-value runs so repeated unclosed or decoy tags never cause
+/// quadratic re-scanning.
 struct TagScannerCache {
     summaries: HashMap<usize, ChainSummary>,
+    unquoted_runs: BTreeMap<usize, UnquotedRunInfo>,
     neutralized_meta_attrs: HashSet<usize>,
     neutralized_link_attrs: HashSet<usize>,
     processed_srcdocs: HashSet<usize>,
@@ -1005,6 +1521,7 @@ impl TagScannerCache {
     fn new() -> Self {
         Self {
             summaries: HashMap::new(),
+            unquoted_runs: BTreeMap::new(),
             neutralized_meta_attrs: HashSet::new(),
             neutralized_link_attrs: HashSet::new(),
             processed_srcdocs: HashSet::new(),
@@ -1022,7 +1539,7 @@ impl TagScannerCache {
             if let Some(&cached) = self.summaries.get(&cur) {
                 break cached;
             }
-            match scan_one_attr(html, cur) {
+            match scan_one_attr(html, cur, &mut self.unquoted_runs) {
                 AttrStep::TagEnd { end } => {
                     break ChainSummary {
                         tag_end: end,
@@ -1047,7 +1564,8 @@ impl TagScannerCache {
                     let is_meta_attr = is_meta_neutralizable_attr_name(name);
                     let is_dangerous_meta = is_meta_attr && is_dangerous_meta_attr(html, &attr);
                     let is_link_attr = is_link_neutralizable_attr_name(name);
-                    let is_dangerous_link = is_link_attr && is_dangerous_link_attr(html, &attr);
+                    let is_dangerous_link = is_link_attr
+                        && is_dangerous_link_attr(html, &attr, &mut self.unquoted_runs);
                     let is_srcdoc = name.eq_ignore_ascii_case("srcdoc");
                     frames.push(ChainStepFrame {
                         pos: cur,
@@ -1113,6 +1631,7 @@ impl TagScannerCache {
 fn visit_cached_chain_attrs(
     html: &str,
     summaries: &HashMap<usize, ChainSummary>,
+    unquoted_runs: &mut BTreeMap<usize, UnquotedRunInfo>,
     visited: &mut HashSet<usize>,
     first_pos: Option<usize>,
     next_of: impl Fn(&ChainSummary) -> Option<usize>,
@@ -1123,7 +1642,7 @@ fn visit_cached_chain_attrs(
         if !visited.insert(attr_pos) {
             break;
         }
-        match scan_one_attr(html, attr_pos) {
+        match scan_one_attr(html, attr_pos, unquoted_runs) {
             AttrStep::Attr {
                 attr,
                 next_pos,
@@ -1145,6 +1664,7 @@ fn visit_cached_chain_attrs(
 fn visit_direct_chain_attrs(
     html: &str,
     frames: &[ChainStepFrame],
+    unquoted_runs: &mut BTreeMap<usize, UnquotedRunInfo>,
     visited: &mut HashSet<usize>,
     predicate: impl Fn(&ChainStepFrame) -> bool,
     mut on_attr: impl FnMut(&ParsedAttr<'_>),
@@ -1153,7 +1673,7 @@ fn visit_direct_chain_attrs(
         if !predicate(frame) || !visited.insert(frame.pos) {
             continue;
         }
-        if let AttrStep::Attr { attr, .. } = scan_one_attr(html, frame.pos) {
+        if let AttrStep::Attr { attr, .. } = scan_one_attr(html, frame.pos, unquoted_runs) {
             on_attr(&attr);
         }
     }
@@ -1162,21 +1682,24 @@ fn visit_direct_chain_attrs(
 /// Neutralizes `<meta http-equiv="refresh">`,
 /// `<meta http-equiv="x-dns-prefetch-control">`, speculative/external `<link>`
 /// tags, and nested `<iframe srcdoc="...">` payloads up to
-/// [`MAX_SRCDOC_SANITIZE_DEPTH`] in linear $O(N)$ time.
+/// [`MAX_SRCDOC_SANITIZE_DEPTH`] with bounded linear total work across all
+/// recursion depths.
 ///
 /// Intentionally does not skip `<!-- ... -->` comment spans or RCDATA/RAWTEXT
 /// elements (`<title>`, `<textarea>`, `<style>`, `<script>`) so parser context
 /// differentials cannot mask real tags, and performs structure-preserving
-/// attribute neutralization so decoy tags cannot erase or merge outer tag
-/// boundaries.
+/// attribute neutralization so decoy tags cannot erase, eclipse, or merge outer
+/// tag boundaries.
 fn sanitize_preview_html(html: &str) -> String {
-    sanitize_preview_html_depth(html, 0)
+    let mut budget = SrcdocBudget::for_root(html.len());
+    sanitize_preview_html_depth(html, 0, &mut budget)
 }
 
-fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
+fn sanitize_preview_html_depth(html: &str, depth: usize, budget: &mut SrcdocBudget) -> String {
     let bytes = html.as_bytes();
     let mut cache = TagScannerCache::new();
-    let mut edits = Vec::new();
+    let mut edits = PendingEdits::default();
+    let mut rewound_until = 0usize;
     let mut i = 0;
     while i < bytes.len() {
         let Some(rel_lt) = bytes
@@ -1199,6 +1722,7 @@ fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
                 .get(name_end)
                 .is_none_or(|&b| is_html_whitespace(b) || matches!(b, b'/' | b'>'));
             if valid_delim {
+                let inside_rewound_tag = lt < rewound_until;
                 let tag_name = html.get(lt + 1..name_end).unwrap_or("");
                 if tag_name.eq_ignore_ascii_case("meta") {
                     let lookup = cache.scan_chain(html, name_end);
@@ -1208,6 +1732,7 @@ fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
                             ChainLookup::Cached(_) => visit_cached_chain_attrs(
                                 html,
                                 &cache.summaries,
+                                &mut cache.unquoted_runs,
                                 &mut cache.neutralized_meta_attrs,
                                 summary.first_meta_attr_pos,
                                 |s| s.first_meta_attr_pos,
@@ -1216,17 +1741,19 @@ fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
                             ChainLookup::Direct { frames, .. } => visit_direct_chain_attrs(
                                 html,
                                 frames,
+                                &mut cache.unquoted_runs,
                                 &mut cache.neutralized_meta_attrs,
                                 |f| f.is_meta_attr,
                                 |attr| push_attr_neutralize_edits(attr, &mut edits),
                             ),
                         }
                     }
-                    i = if summary.first_gt_in_quotes.is_some() {
-                        name_end
+                    if summary.first_gt_in_quotes.is_some() {
+                        rewound_until = rewound_until.max(summary.tag_end);
+                        i = name_end;
                     } else {
-                        summary.tag_end
-                    };
+                        i = summary.tag_end;
+                    }
                     continue;
                 }
                 if tag_name.eq_ignore_ascii_case("link") {
@@ -1237,6 +1764,7 @@ fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
                             ChainLookup::Cached(_) => visit_cached_chain_attrs(
                                 html,
                                 &cache.summaries,
+                                &mut cache.unquoted_runs,
                                 &mut cache.neutralized_link_attrs,
                                 summary.first_link_attr_pos,
                                 |s| s.first_link_attr_pos,
@@ -1245,17 +1773,19 @@ fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
                             ChainLookup::Direct { frames, .. } => visit_direct_chain_attrs(
                                 html,
                                 frames,
+                                &mut cache.unquoted_runs,
                                 &mut cache.neutralized_link_attrs,
                                 |f| f.is_link_attr,
                                 |attr| push_attr_neutralize_edits(attr, &mut edits),
                             ),
                         }
                     }
-                    i = if summary.first_gt_in_quotes.is_some() {
-                        name_end
+                    if summary.first_gt_in_quotes.is_some() {
+                        rewound_until = rewound_until.max(summary.tag_end);
+                        i = name_end;
                     } else {
-                        summary.tag_end
-                    };
+                        i = summary.tag_end;
+                    }
                     continue;
                 }
                 if tag_name.eq_ignore_ascii_case("iframe") {
@@ -1266,25 +1796,44 @@ fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
                             ChainLookup::Cached(_) => visit_cached_chain_attrs(
                                 html,
                                 &cache.summaries,
+                                &mut cache.unquoted_runs,
                                 &mut cache.processed_srcdocs,
                                 summary.first_srcdoc_pos,
                                 |s| s.first_srcdoc_pos,
-                                |attr| push_srcdoc_edits(attr, depth, &mut edits),
+                                |attr| {
+                                    push_srcdoc_edits(
+                                        attr,
+                                        depth,
+                                        inside_rewound_tag,
+                                        budget,
+                                        &mut edits,
+                                    );
+                                },
                             ),
                             ChainLookup::Direct { frames, .. } => visit_direct_chain_attrs(
                                 html,
                                 frames,
+                                &mut cache.unquoted_runs,
                                 &mut cache.processed_srcdocs,
                                 |f| f.is_srcdoc,
-                                |attr| push_srcdoc_edits(attr, depth, &mut edits),
+                                |attr| {
+                                    push_srcdoc_edits(
+                                        attr,
+                                        depth,
+                                        inside_rewound_tag,
+                                        budget,
+                                        &mut edits,
+                                    );
+                                },
                             ),
                         }
                     }
-                    i = if summary.first_gt_in_quotes.is_some() {
-                        name_end
+                    if summary.first_gt_in_quotes.is_some() {
+                        rewound_until = rewound_until.max(summary.tag_end);
+                        i = name_end;
                     } else {
-                        summary.tag_end
-                    };
+                        i = summary.tag_end;
+                    }
                     continue;
                 }
             }
@@ -1295,10 +1844,10 @@ fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
     if edits.is_empty() {
         return html.to_owned();
     }
-    edits.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let resolved = edits.resolve();
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0;
-    for edit in edits {
+    for edit in resolved {
         if edit.start < cursor {
             continue;
         }
@@ -1312,6 +1861,18 @@ fn sanitize_preview_html_depth(html: &str, depth: usize) -> String {
         out.push_str(tail);
     }
     out
+}
+
+fn escaped_html_attr_len(input: &str) -> usize {
+    input
+        .bytes()
+        .map(|b| match b {
+            b'&' | b'\'' => 5,
+            b'<' | b'>' => 4,
+            b'"' => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
 fn escape_html_attr(input: &str) -> String {
@@ -1794,6 +2355,280 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_millis(500),
             "pathological 100 KB inputs must finish in linear time, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_preview_html_blocks_overlapping_decoy_srcdoc_and_entity_mutation_bypasses() {
+        let meta_cases = [
+            "<meta a=\"><iframe srcdoc=\" http-equiv=refresh content=0;url=https://evil.example &lt;meta/http-equiv=refresh&gt; z=\"\">",
+            "<meta a='><iframe srcdoc=' http-equiv=refresh content=0;url=https://evil.example &lt;meta/http-equiv=refresh&gt; z=''>",
+            "<meta a=\"><iframe srcdoc=\" http-equiv=x-dns-prefetch-control content=on &lt;meta/http-equiv=refresh&gt; z=\"\">",
+            "<meta a='><iframe srcdoc=' http-equiv=x-dns-prefetch-control content=on &lt;meta/http-equiv=refresh&gt; z=''>",
+        ];
+        for case in meta_cases {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            assert!(
+                !lower.contains("http-equiv")
+                    && !lower.contains("content=")
+                    && !lower.contains("srcdoc")
+                    && !lower.contains("refresh")
+                    && !lower.contains("x-dns-prefetch-control")
+                    && !lower.contains("evil.example"),
+                "overlapping decoy srcdoc must not eclipse <meta> neutralization for {case:?}, got {out:?}"
+            );
+        }
+
+        let link_cases = [
+            "<link a=\"><iframe srcdoc=\" rel=dns-prefetch href=https://evil.example &lt;meta/http-equiv=refresh&gt; z=\"\">",
+            "<link a='><iframe srcdoc=' rel=dns-prefetch href=https://evil.example &lt;meta/http-equiv=refresh&gt; z=''>",
+            "<link a=\"><iframe srcdoc=\" rel=preconnect href=https://evil.example &lt;meta/http-equiv=refresh&gt; z=\"\">",
+            "<link a='><iframe srcdoc=' rel=preconnect href=https://evil.example &lt;meta/http-equiv=refresh&gt; z=''>",
+        ];
+        for case in link_cases {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            assert!(
+                !lower.contains(" rel=")
+                    && !lower.contains(" href=")
+                    && !lower.contains("srcdoc")
+                    && !lower.contains("dns-prefetch")
+                    && !lower.contains("preconnect")
+                    && !lower.contains("evil.example"),
+                "overlapping decoy srcdoc must not eclipse <link> neutralization for {case:?}, got {out:?}"
+            );
+        }
+
+        // Decoy `<iframe srcdoc=` inside an outer `<meta>` or `<link>` must never
+        // decode entities into live outer attributes.
+        let mutation_cases = [
+            "<meta a=\"><iframe srcdoc=\" &lt;meta/http-equiv=refresh&gt; &#104;ttp-equiv=refresh &#99;ontent=0;url=https://evil.example z=\"\">",
+            "<meta a=\"><iframe srcdoc=\" &lt;meta/http-equiv=refresh&gt; http-equiv&equals;refresh content&equals;0;url=https://evil.example z=\"\">",
+            "<meta a=\"><iframe srcdoc=\" &lt;meta/http-equiv=refresh&gt; x&#x20;http-equiv=refresh&#x20;content=0;url=https://evil.example z=\"\">",
+            "<link a=\"><iframe srcdoc=\" &lt;meta/http-equiv=refresh&gt; rel&equals;dns-prefetch href&equals;https://evil.example z=\"\">",
+        ];
+        for case in mutation_cases {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            assert!(
+                !lower.contains("http-equiv")
+                    && !lower.contains(" rel=")
+                    && !lower.contains(" href=")
+                    && !lower.contains("srcdoc")
+                    && !lower.contains("refresh")
+                    && !lower.contains("dns-prefetch")
+                    && !lower.contains("evil.example"),
+                "decoy srcdoc must not mutate outer tag attributes for {case:?}, got {out:?}"
+            );
+        }
+
+        // Value scrubbing must preserve `=` so an adjacent real quoted attribute
+        // value cannot be unquoted into live `<meta>` attributes.
+        let preserve_eq_benign = "<meta a=\"><meta http-equiv=refresh content=\" b=\" foo=bar\">";
+        let preserved_benign_out = sanitize_preview_html(preserve_eq_benign);
+        assert!(
+            preserved_benign_out.contains("data-blocked=\" x=\" foo=bar\""),
+            "delimiter-preserving value scrub must keep real `b=\"...\"` quoted: {preserved_benign_out:?}"
+        );
+
+        let preserve_eq = "<meta a=\"><meta http-equiv=refresh content=\" b=\" http-equiv=refresh content=0;url=https://evil.example\">";
+        let preserved_out = sanitize_preview_html(preserve_eq);
+        let preserved_lower = preserved_out.to_ascii_lowercase();
+        assert!(
+            preserved_out.contains("data-blocked=\" x=\"")
+                && !preserved_lower.contains("http-equiv")
+                && !preserved_lower.contains("refresh")
+                && !preserved_lower.contains("evil.example"),
+            "delimiter-preserving value scrub must keep `b=\"...\"` quoted and neutralize nested refresh: {preserved_out:?}"
+        );
+
+        // Direct check of `PendingEdits::resolve`: overlapping `srcdoc` rewrites
+        // against `attr_names` or each other fail closed to `data-blocked`.
+        let mut pending = PendingEdits::default();
+        pending.attr_names.push((20, 30));
+        pending.srcdoc_rewrites.push(SrcdocRewriteEdit {
+            name_start: 10,
+            name_end: 16,
+            inner_start: 18,
+            inner_end: 40,
+            replacement: "wide-rewrite".to_owned(),
+        });
+        pending.srcdoc_rewrites.push(SrcdocRewriteEdit {
+            name_start: 50,
+            name_end: 56,
+            inner_start: 58,
+            inner_end: 90,
+            replacement: "overlap-a".to_owned(),
+        });
+        pending.srcdoc_rewrites.push(SrcdocRewriteEdit {
+            name_start: 70,
+            name_end: 76,
+            inner_start: 78,
+            inner_end: 100,
+            replacement: "overlap-b".to_owned(),
+        });
+        pending.value_scrubs.push(SpanEdit {
+            start: 18,
+            end: 40,
+            replacement: "wide-scrub".to_owned(),
+        });
+        let resolved = pending.resolve();
+        assert_eq!(
+            resolved,
+            vec![
+                SpanEdit {
+                    start: 10,
+                    end: 16,
+                    replacement: "data-blocked".to_owned(),
+                },
+                SpanEdit {
+                    start: 20,
+                    end: 30,
+                    replacement: "data-blocked".to_owned(),
+                },
+                SpanEdit {
+                    start: 50,
+                    end: 56,
+                    replacement: "data-blocked".to_owned(),
+                },
+                SpanEdit {
+                    start: 70,
+                    end: 76,
+                    replacement: "data-blocked".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitize_preview_html_handles_unquoted_slash_runs_in_linear_time() {
+        let meta_unquoted = format!("{} x='>'>", "<meta/a=".repeat(32_000));
+        let meta_equiv_unquoted = format!("{} x='>'>", "<meta/http-equiv=".repeat(16_000));
+        let link_rel_unquoted = format!("{} x='>'>", "<link/rel=".repeat(16_000));
+        let link_rel_entity_ws = format!(
+            "{}&#x20;dns-prefetch x='>'>",
+            "<link/rel=a&#x20;".repeat(8_000)
+        );
+        let link_href_unquoted = format!("{} x='>'>", "<link/href=".repeat(16_000));
+
+        let started = std::time::Instant::now();
+        assert_eq!(sanitize_preview_html(&meta_unquoted), meta_unquoted);
+        assert_eq!(
+            sanitize_preview_html(&meta_equiv_unquoted),
+            meta_equiv_unquoted
+        );
+        assert_eq!(sanitize_preview_html(&link_rel_unquoted), link_rel_unquoted);
+        let cleaned_rel = sanitize_preview_html(&link_rel_entity_ws);
+        let cleaned_href = sanitize_preview_html(&link_href_unquoted);
+        let elapsed = started.elapsed();
+
+        assert!(
+            !cleaned_rel.to_ascii_lowercase().contains("rel="),
+            "all overlapping unquoted <link/rel=...> with trailing dns-prefetch must be neutralized"
+        );
+        assert!(
+            !cleaned_href.to_ascii_lowercase().contains("href="),
+            "all overlapping unquoted <link/href=...> must be neutralized"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "256 KB unquoted `/` pathological inputs must finish in linear time, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_preview_html_caps_recursive_srcdoc_work_and_output_amplification() {
+        let make_quintic = |n: usize| {
+            format!(
+                "{}&amp;amp;#x20;x=&amp;amp;apos;&amp;amp;gt;&amp;amp;apos;&amp;#x20;x=&amp;apos;&amp;gt;&amp;apos;&#x20;x=&apos;&gt;&apos; x='>'>",
+                "<iframe/srcdoc=".repeat(n)
+            )
+        };
+        let quintic_60 = make_quintic(60);
+        let quintic_200 = make_quintic(200);
+        let quintic_with_payload = format!(
+            "{}&lt;meta/http-equiv=refresh/content=0;url=https://evil.example&gt;&amp;amp;#x20;x=&amp;amp;apos;&amp;amp;gt;&amp;amp;apos;&amp;#x20;x=&amp;apos;&amp;gt;&amp;apos;&#x20;x=&apos;&gt;&apos; x='>'><meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<iframe/srcdoc=".repeat(200)
+        );
+
+        let started = std::time::Instant::now();
+        let out_60 = sanitize_preview_html(&quintic_60);
+        let out_200 = sanitize_preview_html(&quintic_200);
+        let out_payload = sanitize_preview_html(&quintic_with_payload);
+        let elapsed = started.elapsed();
+
+        assert!(
+            out_60.contains("data-blocked="),
+            "nested unquoted srcdoc (n=60) must neutralize budget/depth-exceeded frames"
+        );
+        assert!(
+            out_200.contains("data-blocked="),
+            "nested unquoted srcdoc (n=200) must fail closed once shared budget is exhausted"
+        );
+        let lower_payload = out_payload.to_ascii_lowercase();
+        assert!(
+            !lower_payload.contains("srcdoc=")
+                && !lower_payload.contains("http-equiv=")
+                && !lower_payload.contains("evil.example")
+                && !lower_payload.contains("refresh"),
+            "budget-capped srcdoc input must neutralize every nested and trailing payload"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "nested unquoted srcdoc pathological inputs must finish well under 500ms, took {elapsed:?}"
+        );
+
+        // Output amplification cap: literal `&` inside a modified srcdoc would
+        // expand 5x under `escape_html_attr`; exceeding the growth budget must
+        // fail closed to `data-blocked` instead of amplifying output size.
+        let amp = format!(
+            "<iframe srcdoc=\"&lt;meta http-equiv=refresh content=0;url=https://evil.example&gt;{}\"></iframe>",
+            "&".repeat(80_000)
+        );
+        let amp_out = sanitize_preview_html(&amp);
+        assert!(
+            amp_out.len() <= amp.len(),
+            "amplification-capped srcdoc must fail closed instead of growing (in={}, out={})",
+            amp.len(),
+            amp_out.len()
+        );
+        let lower_amp = amp_out.to_ascii_lowercase();
+        assert!(
+            !lower_amp.contains("srcdoc=")
+                && !lower_amp.contains("evil.example")
+                && !lower_amp.contains("refresh"),
+            "amplification-capped srcdoc must neutralize srcdoc and payload"
+        );
+
+        // Legitimate nested srcdoc within depth and budget continues to work cleanly.
+        let mut benign_nested = "<p>Safe nested preview</p>".to_owned();
+        for _ in 0..3 {
+            benign_nested = format!(
+                "<iframe srcdoc=\"{}\"></iframe>",
+                escape_html_attr(&benign_nested)
+            );
+        }
+        assert_eq!(sanitize_preview_html(&benign_nested), benign_nested);
+
+        let mut mixed_nested =
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\"><p>Keep me</p>"
+                .to_owned();
+        for _ in 0..3 {
+            mixed_nested = format!(
+                "<iframe srcdoc=\"{}\"></iframe>",
+                escape_html_attr(&mixed_nested)
+            );
+        }
+        let cleaned_mixed = sanitize_preview_html(&mixed_nested);
+        let lower_mixed = cleaned_mixed.to_ascii_lowercase();
+        assert!(
+            !lower_mixed.contains("evil.example") && !lower_mixed.contains("refresh"),
+            "legitimate 3-level nested srcdoc must sanitize dangerous meta tags: {cleaned_mixed}"
+        );
+        assert!(
+            cleaned_mixed.contains("Keep me") && cleaned_mixed.contains("srcdoc="),
+            "legitimate 3-level nested srcdoc must preserve safe content and iframe structure: {cleaned_mixed}"
         );
     }
 
