@@ -1927,3 +1927,131 @@ fn search_nested_folder_subtree_depth_4_and_empty_results() {
         assert!(!empty.has_more);
     }
 }
+
+#[test]
+fn search_archived_scope_wal_snapshot_prevents_concurrent_archive_leaks() {
+    use shale_core::{SearchArchivedScope, SearchOptions, SearchSort};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("wal_search_race.db");
+    let store = Arc::new(Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap());
+    assert!(
+        store.read_pool_size() > 0,
+        "file-backed store must use WAL read pool"
+    );
+
+    // Seed conversations matching "walrace" in both titles and bodies, plus extra
+    // title matches (> MAX_TITLE_HITS = 10) so title probes, fast-path excluded rowids,
+    // message rowid fetches, and overflow title paging all execute concurrently.
+    let mut toggled_ids = Vec::new();
+    for i in 0..3 {
+        let conv = Conversation::new(format!("Walrace Toggled Chat {i}"));
+        store.create_conversation(&conv).unwrap();
+        let msgs: Vec<Message> = (0..12)
+            .map(|m| Message::user(conv.id, None, format!("walrace toggled {i} entry {m}")))
+            .collect();
+        store.insert_messages(&msgs).unwrap();
+        toggled_ids.push(conv.id);
+    }
+    for i in 0..9 {
+        let conv = Conversation::new(format!("Walrace Overflow Title {i}"));
+        store.create_conversation(&conv).unwrap();
+    }
+
+    let start = Arc::new(Barrier::new(3));
+    let done = Arc::new(AtomicBool::new(false));
+    let exclude_reads = Arc::new(AtomicUsize::new(0));
+    let only_reads = Arc::new(AtomicUsize::new(0));
+
+    let writer_store = Arc::clone(&store);
+    let writer_start = Arc::clone(&start);
+    let writer_done = Arc::clone(&done);
+    let writer_ids = toggled_ids.clone();
+    let writer = thread::spawn(move || {
+        writer_start.wait();
+        for _ in 0..80 {
+            // Cross 0 -> 1 -> 2 -> 3 -> 2 -> 1 -> 0 archived transitions repeatedly.
+            for &id in &writer_ids {
+                writer_store.set_conversation_archived(id, true).unwrap();
+            }
+            for &id in &writer_ids {
+                writer_store.set_conversation_archived(id, false).unwrap();
+            }
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut readers = Vec::new();
+    for reader_idx in 0..2 {
+        let reader_store = Arc::clone(&store);
+        let reader_start = Arc::clone(&start);
+        let reader_done = Arc::clone(&done);
+        let exclude_counter = Arc::clone(&exclude_reads);
+        let only_counter = Arc::clone(&only_reads);
+        readers.push(thread::spawn(move || {
+            reader_start.wait();
+            let queries = [
+                (SearchArchivedScope::Exclude, SearchSort::Relevance, false, 0),
+                (SearchArchivedScope::Exclude, SearchSort::Newest, false, 0),
+                (SearchArchivedScope::Exclude, SearchSort::Relevance, true, 0),
+                (
+                    SearchArchivedScope::Exclude,
+                    SearchSort::Relevance,
+                    false,
+                    10,
+                ),
+                (SearchArchivedScope::Only, SearchSort::Relevance, false, 0),
+                (SearchArchivedScope::Only, SearchSort::Newest, false, 0),
+            ];
+            let mut iter = reader_idx;
+            while !reader_done.load(Ordering::Acquire) || iter < 60 {
+                let (archived, sort, group_by_conversation, offset) = queries[iter % queries.len()];
+                let page = reader_store
+                    .search_messages_page(
+                        "walrace",
+                        25,
+                        SearchOptions {
+                            archived,
+                            sort,
+                            group_by_conversation,
+                            offset,
+                            ..SearchOptions::default()
+                        },
+                    )
+                    .unwrap();
+                match archived {
+                    SearchArchivedScope::Exclude => {
+                        exclude_counter.fetch_add(1, Ordering::Relaxed);
+                        for hit in &page.hits {
+                            assert!(
+                                !hit.archived,
+                                "Exclude leaked archived hit {hit:?} under concurrent archive toggle (sort={sort:?}, grouped={group_by_conversation}, offset={offset})"
+                            );
+                        }
+                    }
+                    SearchArchivedScope::Only => {
+                        only_counter.fetch_add(1, Ordering::Relaxed);
+                        for hit in &page.hits {
+                            assert!(
+                                hit.archived,
+                                "Only leaked non-archived hit {hit:?} under concurrent archive toggle (sort={sort:?}, grouped={group_by_conversation}, offset={offset})"
+                            );
+                        }
+                    }
+                    SearchArchivedScope::Include => {}
+                }
+                iter += 1;
+            }
+        }));
+    }
+
+    writer.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    assert!(exclude_reads.load(Ordering::Relaxed) >= 40);
+    assert!(only_reads.load(Ordering::Relaxed) >= 20);
+}

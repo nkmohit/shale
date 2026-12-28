@@ -3629,7 +3629,11 @@ fn global_search_controls_stay_inside_card_at_1024x700_and_140_zoom(cx: &mut Tes
             more_in_conversation: if i == 0 { 4 } else { 0 },
             archived: false,
             folder_id: None,
-            tags: Vec::new(),
+            tags: if i == 0 {
+                vec!["w".repeat(48)]
+            } else {
+                Vec::new()
+            },
         })
         .collect();
 
@@ -3660,6 +3664,7 @@ fn global_search_controls_stay_inside_card_at_1024x700_and_140_zoom(cx: &mut Tes
             "search-filter-has-code",
             "search-filter-archived",
             "search-filter-folder-0",
+            "search-filter-tag-0",
             "search-sort-relevance",
             "search-sort-newest",
             "search-group-by-chat",
@@ -3687,6 +3692,7 @@ fn global_search_controls_stay_inside_card_at_1024x700_and_140_zoom(cx: &mut Tes
             "search-filter-has-code",
             "search-filter-archived",
             "search-filter-folder-0",
+            "search-filter-tag-0",
             "search-sort-relevance",
             "search-sort-newest",
             "search-group-by-chat",

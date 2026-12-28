@@ -1062,16 +1062,217 @@ fn global_search_forwards_archived_tag_folder_and_filters_hits_recursively() {
     assert_eq!(state.filtered_search_hits(), vec![deep_archived]);
     assert_eq!(state.available_global_search_tags(), vec!["legacy", "rust"]);
 
-    // Folder display path formats the full depth-4 breadcrumb.
+    // Folder display path formats the full depth-4 breadcrumb and handles orphan ancestors
+    // consistently with `global_search_folder_options()`.
     assert_eq!(
         state.folder_display_path(f3_id).as_deref(),
         Some("Work / Backend / SQLite / FTS5")
     );
+    let mut orphan = Folder::new("Orphan", 2);
+    orphan.parent_id = Some(shale_core::FolderId::new());
+    let orphan_id = orphan.id;
+    state.folders.push(orphan);
+    assert_eq!(
+        state.folder_display_path(orphan_id).as_deref(),
+        Some("Orphan")
+    );
+    assert_eq!(state.folder_display_path(shale_core::FolderId::new()), None);
 
-    // Deleting the selected folder via ConversationsLoaded clears global_search_folder_filter.
-    state.apply_core_event(CoreEvent::ConversationsLoaded {
+    // Deleting the selected folder via ConversationsLoaded while a query is active clears
+    // global_search_folder_filter AND triggers repeat_global_search.
+    let deleted_effect = state.apply_core_event(CoreEvent::ConversationsLoaded {
         conversations: Vec::new(),
         folders: vec![other],
     });
     assert_eq!(state.global_search_folder_filter, None);
+    assert!(deleted_effect.repeat_global_search);
+
+    // Deleting the selected folder when the search query is empty clears the filter without repeating.
+    state.search_query = "   ".into();
+    state.global_search_folder_filter = Some(other_id);
+    let idle_effect = state.apply_core_event(CoreEvent::ConversationsLoaded {
+        conversations: Vec::new(),
+        folders: Vec::new(),
+    });
+    assert_eq!(state.global_search_folder_filter, None);
+    assert!(!idle_effect.repeat_global_search);
+}
+
+#[test]
+fn global_search_syncs_hit_metadata_and_repeats_on_archive_folder_and_tag_mutations() {
+    use crate::state::ExpandedSearchGroup;
+    use shale_core::{Conversation, ConversationSummary, Folder, SearchArchivedScope};
+
+    let work = Folder::new("Work", 0);
+    let work_id = work.id;
+    let personal = Folder::new("Personal", 1);
+    let personal_id = personal.id;
+
+    let mut conv = Conversation::new("Topaz Notes");
+    conv.folder_id = Some(work_id);
+    conv.tags = vec!["rust".into()];
+    let conv_id = conv.id;
+
+    let mut other_conv = Conversation::new("Topaz Backup");
+    other_conv.folder_id = Some(work_id);
+    other_conv.tags = vec!["rust".into()];
+    let other_id = other_conv.id;
+
+    let to_summary = |c: &Conversation| ConversationSummary {
+        id: c.id,
+        title: c.title.clone(),
+        folder_id: c.folder_id,
+        pinned: c.pinned,
+        archived: c.archived,
+        tags: c.tags.clone(),
+        preset_id: c.preset_id,
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+        message_count: 2,
+        preview: None,
+    };
+
+    let make_hit = |cid: ConversationId, title: &str, folder_id, tags: &[&str]| SearchHit {
+        conversation_id: cid,
+        conversation_title: title.to_owned(),
+        message_id: Some(MessageId::new()),
+        snippet: format!("{title} topaz snippet"),
+        role: Role::Assistant,
+        created_at: Utc::now(),
+        has_code: false,
+        source: shale_core::SearchHitSource::Content,
+        more_in_conversation: 1,
+        archived: false,
+        folder_id,
+        tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+    };
+
+    let lead_hit = make_hit(conv_id, "Topaz Notes", Some(work_id), &["rust"]);
+    let child_hit = make_hit(conv_id, "Topaz Notes", Some(work_id), &["rust"]);
+    let other_hit = make_hit(other_id, "Topaz Backup", Some(work_id), &["rust"]);
+
+    let mut state = ShaleUiState {
+        conversations: vec![to_summary(&conv), to_summary(&other_conv)],
+        conversations_loaded: true,
+        folders: vec![work.clone(), personal.clone()],
+        search_query: "topaz".into(),
+        global_search_group_by_conversation: true,
+        global_search_selected: 1,
+        search_hits: vec![lead_hit, other_hit],
+        ..ShaleUiState::default()
+    };
+    state.expanded_search_groups.insert(
+        conv_id,
+        ExpandedSearchGroup {
+            hits: vec![child_hit],
+            next_offset: 1,
+            has_more: false,
+            loading: false,
+        },
+    );
+
+    // 1. Archiving via ConversationUpdated syncs both search_hits & expanded_search_groups,
+    // immediately hides it under default Exclude, clamps selection, and repeats the search.
+    let mut archived_conv = conv;
+    archived_conv.archived = true;
+    archived_conv.title = "Topaz Vault".into();
+    let effect = state.apply_core_event(CoreEvent::ConversationUpdated {
+        conversation: archived_conv.clone(),
+    });
+    assert!(effect.repeat_global_search);
+    assert!(state.search_hits[0].archived);
+    assert_eq!(state.search_hits[0].conversation_title, "Topaz Vault");
+    assert!(state.expanded_search_groups[&conv_id].hits[0].archived);
+    assert_eq!(
+        state.expanded_search_groups[&conv_id].hits[0].conversation_title,
+        "Topaz Vault"
+    );
+    assert_eq!(state.filtered_search_hits().len(), 1);
+    assert_eq!(state.filtered_search_hits()[0].conversation_id, other_id);
+    assert_eq!(state.displayed_search_hits().len(), 1);
+    assert_eq!(state.global_search_selected, 0);
+
+    // Follow-up ConversationSummaryUpdated carrying the same metadata does NOT re-trigger search.
+    let dup_effect = state.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+        summary: to_summary(&archived_conv),
+    });
+    assert!(!dup_effect.repeat_global_search);
+
+    // 2. Normal non-filter ConversationUpdated (e.g. title or updated_at change during streaming)
+    // updates title on cached hits without triggering repeat_global_search.
+    let mut renamed = archived_conv;
+    renamed.title = "Topaz Vault Renamed".into();
+    renamed.updated_at = Utc::now() + chrono::Duration::seconds(5);
+    let rename_effect = state.apply_core_event(CoreEvent::ConversationUpdated {
+        conversation: renamed.clone(),
+    });
+    assert!(!rename_effect.repeat_global_search);
+    assert_eq!(
+        state.search_hits[0].conversation_title,
+        "Topaz Vault Renamed"
+    );
+    assert_eq!(
+        state.expanded_search_groups[&conv_id].hits[0].conversation_title,
+        "Topaz Vault Renamed"
+    );
+
+    // 3. Updating folder_id and tags via ConversationSummaryUpdated syncs both search_hits and
+    // expanded_search_groups and triggers repeat_global_search.
+    let mut moved_tagged = renamed;
+    moved_tagged.archived = false;
+    moved_tagged.folder_id = Some(personal_id);
+    moved_tagged.tags = vec!["sqlite".into()];
+    let summary_effect = state.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+        summary: to_summary(&moved_tagged),
+    });
+    assert!(summary_effect.repeat_global_search);
+    assert!(!state.search_hits[0].archived);
+    assert_eq!(state.search_hits[0].folder_id, Some(personal_id));
+    assert_eq!(state.search_hits[0].tags, vec!["sqlite"]);
+    assert!(!state.expanded_search_groups[&conv_id].hits[0].archived);
+    assert_eq!(
+        state.expanded_search_groups[&conv_id].hits[0].folder_id,
+        Some(personal_id)
+    );
+    assert_eq!(
+        state.expanded_search_groups[&conv_id].hits[0].tags,
+        vec!["sqlite"]
+    );
+    assert_eq!(state.filtered_search_hits().len(), 2);
+
+    // 4. Bulk archive via ConversationsLoaded syncs cached hits and repeats the active search.
+    let mut bulk_archived_other = other_conv;
+    bulk_archived_other.archived = true;
+    let bulk_effect = state.apply_core_event(CoreEvent::ConversationsLoaded {
+        conversations: vec![to_summary(&moved_tagged), to_summary(&bulk_archived_other)],
+        folders: vec![work, personal],
+    });
+    assert!(bulk_effect.repeat_global_search);
+    assert!(state.search_hits[1].archived);
+    assert_eq!(state.global_search_archived, SearchArchivedScope::Exclude);
+    assert_eq!(state.filtered_search_hits().len(), 1);
+    assert_eq!(state.filtered_search_hits()[0].conversation_id, conv_id);
+
+    // 5. Unarchiving a conversation that is currently absent from search_hits still repeats search.
+    state.search_hits.retain(|h| h.conversation_id != other_id);
+    let mut unarchived_other = bulk_archived_other;
+    unarchived_other.archived = false;
+    let unarchive_effect = state.apply_core_event(CoreEvent::ConversationUpdated {
+        conversation: unarchived_other,
+    });
+    assert!(unarchive_effect.repeat_global_search);
+
+    // 6. With an empty query, metadata still syncs onto cached hits without repeating search.
+    state.search_query.clear();
+    let mut retagged = moved_tagged;
+    retagged.tags = vec!["perf".into()];
+    let empty_query_effect = state.apply_core_event(CoreEvent::ConversationUpdated {
+        conversation: retagged,
+    });
+    assert!(!empty_query_effect.repeat_global_search);
+    assert_eq!(state.search_hits[0].tags, vec!["perf"]);
+    assert_eq!(
+        state.expanded_search_groups[&conv_id].hits[0].tags,
+        vec!["perf"]
+    );
 }

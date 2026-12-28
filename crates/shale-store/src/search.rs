@@ -535,7 +535,10 @@ impl Store {
         let conv_sql = options.conversation_id.map(|id| id.to_string());
         let include_titles = role_sql.is_none() && !options.has_code && conv_sql.is_none();
 
-        let (hits, has_more) = self.with_read_conn(|conn| {
+        // Pin a single DEFERRED WAL read snapshot so `has_archived_conversations`,
+        // `load_excluded_archived_rowids`, title/message/overflow queries, and counts
+        // all observe consistent state with zero write-lock contention.
+        let (hits, has_more) = self.with_read_snapshot(|conn| {
             let effective_archived = match options.archived {
                 SearchArchivedScope::Include => SearchArchivedScope::Include,
                 SearchArchivedScope::Exclude => {

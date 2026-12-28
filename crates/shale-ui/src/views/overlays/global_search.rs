@@ -1260,7 +1260,7 @@ impl ShaleRootView {
                     active,
                     p,
                 )
-                .child(format!("#{tag}")),
+                .child(div().max_w(px(180.)).truncate().child(format!("#{tag}"))),
             );
         }
 
@@ -1333,9 +1333,10 @@ fn render_search_hit_metadata(
                     .small()
                     .child(
                         div()
+                            .max_w(px(180.))
+                            .truncate()
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
-                            .whitespace_nowrap()
                             .child(format!("#{tag}")),
                     ),
             );

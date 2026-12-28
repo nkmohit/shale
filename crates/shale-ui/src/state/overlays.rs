@@ -422,6 +422,140 @@ impl ShaleUiState {
         (dropped || answer_on_its_way) && !self.search_query.trim().is_empty()
     }
 
+    /// Synchronizes a conversation's title and filter-relevant metadata (`archived`,
+    /// `folder_id`, `tags`) onto cached Global Search hits in [`Self::search_hits`]
+    /// and [`Self::expanded_search_groups`].
+    ///
+    /// Returns `true` if any cached hit's `archived`, `folder_id`, or `tags` changed.
+    pub(super) fn sync_search_hit_metadata(
+        &mut self,
+        conversation_id: ConversationId,
+        title: &str,
+        archived: bool,
+        folder_id: Option<FolderId>,
+        tags: &[String],
+    ) -> bool {
+        let has_matching_hit = self
+            .search_hits
+            .iter()
+            .any(|hit| hit.conversation_id == conversation_id)
+            || self.expanded_search_groups.contains_key(&conversation_id);
+        if !has_matching_hit {
+            return false;
+        }
+        let selected = self
+            .displayed_search_hits()
+            .get(self.global_search_selected)
+            .map(|hit| (hit.conversation_id, hit.message_id));
+        let mut filter_meta_changed = false;
+        let mut sync_hit = |hit: &mut SearchHit| {
+            if hit.conversation_id != conversation_id {
+                return;
+            }
+            if hit.conversation_title != title {
+                hit.conversation_title.clear();
+                hit.conversation_title.push_str(title);
+            }
+            if hit.archived != archived {
+                hit.archived = archived;
+                filter_meta_changed = true;
+            }
+            if hit.folder_id != folder_id {
+                hit.folder_id = folder_id;
+                filter_meta_changed = true;
+            }
+            if hit.tags.as_slice() != tags {
+                hit.tags.clear();
+                hit.tags.extend_from_slice(tags);
+                filter_meta_changed = true;
+            }
+        };
+        for hit in &mut self.search_hits {
+            sync_hit(hit);
+        }
+        if let Some(group) = self.expanded_search_groups.get_mut(&conversation_id) {
+            for hit in &mut group.hits {
+                sync_hit(hit);
+            }
+        }
+        if filter_meta_changed {
+            self.global_search_selected = self
+                .displayed_search_hits()
+                .iter()
+                .position(|hit| Some((hit.conversation_id, hit.message_id)) == selected)
+                .unwrap_or(0);
+        }
+        filter_meta_changed
+    }
+
+    /// Synchronizes cached Global Search hits in [`Self::search_hits`] and
+    /// [`Self::expanded_search_groups`] against [`Self::conversations`].
+    ///
+    /// Returns `true` if any cached hit's `archived`, `folder_id`, or `tags` changed.
+    pub(super) fn sync_search_hits_from_conversations(&mut self) -> bool {
+        if self.search_hits.is_empty() && self.expanded_search_groups.is_empty() {
+            return false;
+        }
+        let mut hit_conv_ids: HashSet<ConversationId> = self
+            .search_hits
+            .iter()
+            .map(|hit| hit.conversation_id)
+            .collect();
+        hit_conv_ids.extend(self.expanded_search_groups.keys().copied());
+        let summary_idx_by_id: HashMap<ConversationId, usize> = self
+            .conversations
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, conv)| hit_conv_ids.contains(&conv.id).then_some((conv.id, idx)))
+            .collect();
+        if summary_idx_by_id.is_empty() {
+            return false;
+        }
+        let selected = self
+            .displayed_search_hits()
+            .get(self.global_search_selected)
+            .map(|hit| (hit.conversation_id, hit.message_id));
+        let mut filter_meta_changed = false;
+        let conversations = &self.conversations;
+        let mut sync_hit = |hit: &mut SearchHit| {
+            let Some(&idx) = summary_idx_by_id.get(&hit.conversation_id) else {
+                return;
+            };
+            let summary = &conversations[idx];
+            if hit.conversation_title != summary.title {
+                hit.conversation_title.clone_from(&summary.title);
+            }
+            if hit.archived != summary.archived {
+                hit.archived = summary.archived;
+                filter_meta_changed = true;
+            }
+            if hit.folder_id != summary.folder_id {
+                hit.folder_id = summary.folder_id;
+                filter_meta_changed = true;
+            }
+            if hit.tags != summary.tags {
+                hit.tags.clone_from(&summary.tags);
+                filter_meta_changed = true;
+            }
+        };
+        for hit in &mut self.search_hits {
+            sync_hit(hit);
+        }
+        for group in self.expanded_search_groups.values_mut() {
+            for hit in &mut group.hits {
+                sync_hit(hit);
+            }
+        }
+        if filter_meta_changed {
+            self.global_search_selected = self
+                .displayed_search_hits()
+                .iter()
+                .position(|hit| Some((hit.conversation_id, hit.message_id)) == selected)
+                .unwrap_or(0);
+        }
+        filter_meta_changed
+    }
+
     /// Text that tells the user why Global Search can miss messages, if it can.
     #[must_use]
     pub fn search_incomplete_notice(&self) -> Option<String> {
@@ -496,7 +630,9 @@ impl ShaleUiState {
             if !visited.insert(id) {
                 break;
             }
-            let folder = self.folders.iter().find(|f| f.id == id)?;
+            let Some(folder) = self.folders.iter().find(|f| f.id == id) else {
+                break;
+            };
             parts.push(folder.name.as_str());
             current = folder.parent_id;
         }
