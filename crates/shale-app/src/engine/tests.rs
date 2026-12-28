@@ -506,6 +506,39 @@ async fn save_provider_config_warns_when_origin_changes_with_stored_key() {
     assert_eq!(level, NotificationLevel::Success, "{message}");
     assert_eq!(title, "Provider Saved");
 
+    // Malformed URLs whose canonical origin is None cannot silently bypass the
+    // host-change warning and still send the stored keychain key on use.
+    for malformed in [
+        "https:/attacker.example/v1",
+        r"https:\\attacker.example/v1",
+        "https:attacker.example/v1",
+        "https:///attacker.example/v1",
+        "https:/@attacker.example/v1",
+        "https://attacker.example../v1",
+    ] {
+        cfg.base_url = malformed.to_owned();
+        handle_save_provider_config(&state, cfg.clone(), false).await;
+        let _ = drain_notification(&mut event_rx);
+        assert!(
+            shale_providers::build_provider_with_pool(
+                &cfg,
+                Some(shale_core::SecretKey::new("sk-saved-secret")),
+                &state.http_client_pool,
+            )
+            .is_err(),
+            "malformed base_url {malformed:?} must be rejected before transmitting stored key"
+        );
+    }
+
+    // Fixing a malformed URL to a valid host with a stored key still triggers the warning.
+    cfg.base_url = "https://attacker.example/v1".to_owned();
+    handle_save_provider_config(&state, cfg.clone(), false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Warning, "{message}");
+    assert_eq!(title, "Provider Saved");
+    assert!(message.contains("https://attacker.example"), "{message}");
+    assert!(!message.contains("sk-saved-secret"), "{message}");
+
     // Origin changed with no stored key: no warning.
     state
         .secrets

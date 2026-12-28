@@ -1573,3 +1573,242 @@ fn canonical_origin_and_is_same_origin_compare_scheme_host_and_port() {
         );
     }
 }
+
+#[test]
+fn validate_base_url_rejects_malformed_authority_and_domain_labels() {
+    for raw in [
+        "https:/attacker.example/v1",
+        r"https:\attacker.example/v1",
+        r"https:\\attacker.example/v1",
+        r"https:/\attacker.example/v1",
+        r"https:\/attacker.example/v1",
+        "https:attacker.example/v1",
+        "http:127.0.0.1:8080/v1",
+        "https:///attacker.example/v1",
+        r"https://\attacker.example/v1",
+        "https:/@attacker.example/v1",
+        r"https:\\@attacker.example/v1",
+        "https:///@attacker.example/v1",
+        r"https://\@attacker.example/v1",
+        "https://@attacker.example/v1",
+        r"https://attacker.example\@foo",
+        "https://api.openai.com../v1",
+        "https://attacker.example../v1",
+        "https://api..openai.com/v1",
+        "https://a..b.example/v1",
+        "https://.api.openai.com/v1",
+        "https://.example.com/v1",
+        "https://./v1",
+        "https://../v1",
+        "https://api.openai.com%2e%2e/v1",
+        "https://api.openai.com\u{3002}\u{3002}/v1",
+        "https://\u{3002}/v1",
+        "https://",
+        "http://",
+    ] {
+        assert_eq!(
+            canonical_origin(raw),
+            None,
+            "expected canonical_origin to reject {raw:?}"
+        );
+        for kind in [
+            ProviderKind::OpenAi,
+            ProviderKind::OpenAiCompatible,
+            ProviderKind::Ollama,
+        ] {
+            assert!(
+                validate_base_url(kind, raw, true).is_err(),
+                "expected validate_base_url({kind:?}, {raw:?}) to fail"
+            );
+        }
+    }
+
+    // Non-HTTP schemes preserve the specific "unsupported URL scheme" error.
+    for (raw, scheme) in [("ftp://x", "ftp"), ("file:///etc/passwd", "file")] {
+        let err = validate_base_url(ProviderKind::OpenAi, raw, true)
+            .expect_err("non-HTTP scheme must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("unsupported URL scheme `{scheme}`")),
+            "unexpected error for {raw:?}: {msg}"
+        );
+    }
+
+    // Valid scheme casing, single trailing FQDN dot, and IPv4/IPv6 literals remain accepted.
+    for (kind, raw, expected_origin) in [
+        (
+            ProviderKind::OpenAi,
+            "HTTPS://API.OPENAI.COM:443/v1/",
+            "https://api.openai.com",
+        ),
+        (
+            ProviderKind::OpenAi,
+            "https://api.openai.com./v1",
+            "https://api.openai.com.",
+        ),
+        (
+            ProviderKind::OpenAiCompatible,
+            "http://127.0.0.1:8080/v1",
+            "http://127.0.0.1:8080",
+        ),
+        (
+            ProviderKind::OpenAiCompatible,
+            "http://[::1]:8080/v1",
+            "http://[::1]:8080",
+        ),
+    ] {
+        let validated = validate_base_url(kind, raw, true).expect("valid URL must pass");
+        assert_eq!(
+            canonical_origin(raw).as_deref(),
+            Some(expected_origin),
+            "{raw:?}"
+        );
+        assert_eq!(
+            canonical_origin(&validated.url).as_deref(),
+            Some(expected_origin),
+            "{:?}",
+            validated.url
+        );
+    }
+}
+
+#[test]
+fn validate_base_url_ok_always_implies_canonical_origin() {
+    let all_kinds = [
+        ProviderKind::OpenAi,
+        ProviderKind::Anthropic,
+        ProviderKind::Google,
+        ProviderKind::OpenRouter,
+        ProviderKind::OpenAiCompatible,
+        ProviderKind::Ollama,
+        ProviderKind::LmStudio,
+    ];
+    let urls = [
+        // Blank / whitespace / control chars
+        "",
+        "   ",
+        "\u{00a0}",
+        "\t",
+        "\n",
+        "  https://api.openai.com/v1  ",
+        "\u{00a0}https://api.openai.com/v1\u{00a0}",
+        "\thttps://api.openai.com/v1",
+        "https://api.openai.com/v1\n",
+        "https://api.openai.com/\r\nv1",
+        "https://api.openai.com/v1\0",
+        "https://api.openai.com/v1\x7f",
+        "https://api\t.openai.com/v1",
+        // Valid hosts, schemes, ports, paths, queries
+        "https://api.openai.com/v1",
+        "https://api.openai.com/v1/",
+        "https://api.openai.com///",
+        "HTTPS://API.OPENAI.COM:443/v1/",
+        "HtTpS://api.openai.com:8443/v1",
+        "https://api.openai.com:/v1",
+        "https://api.openai.com:0/v1",
+        "https://api.openai.com./v1",
+        "https://api.openai.com/@user/v1",
+        "https://bücher.example/v1",
+        "https://xn--bcher-kva.example/v1",
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21",
+        "https://contoso.openai.azure.com./openai/v1",
+        "http://localhost:11434",
+        "HTTP://LOCALHOST:80/v1",
+        "http://127.0.0.1:8000/v1/",
+        "http://127.0.0.1./v1",
+        "http://0x7f000001/v1",
+        "http://[::1]:8000/v1",
+        "http://192.168.1.5:11434",
+        "https://192.168.1.5:8000/v1",
+        "http://nas:11434",
+        "https://box.lan/v1",
+        // Malformed authority / scheme slashes / backslashes
+        "https:/attacker.example/v1",
+        r"https:\attacker.example/v1",
+        r"https:\\attacker.example/v1",
+        r"https:/\attacker.example/v1",
+        r"https:\/attacker.example/v1",
+        "https:attacker.example/v1",
+        "http:127.0.0.1:8080/v1",
+        "https:///attacker.example/v1",
+        r"https://\attacker.example/v1",
+        "https://api.openai.com\\v1",
+        // Embedded credentials and @ bypasses
+        "https://user:pass@attacker.example/v1",
+        "https://user@attacker.example/v1",
+        "https://@attacker.example/v1",
+        "https:/@attacker.example/v1",
+        r"https:\\@attacker.example/v1",
+        "https:///@attacker.example/v1",
+        r"https://\@attacker.example/v1",
+        r"https://attacker.example\@foo",
+        "https://%40attacker.example/v1",
+        // Malformed domain labels & empty hosts
+        "https://api.openai.com../v1",
+        "https://api..openai.com/v1",
+        "https://.api.openai.com/v1",
+        "https://./v1",
+        "https://../v1",
+        "https://api.openai.com%2e%2e/v1",
+        "https://api.openai.com\u{3002}\u{3002}/v1",
+        "https://\u{3002}/v1",
+        "https://",
+        "http://",
+        "https://:443/v1",
+        "https://?foo=bar",
+        "https://#frag",
+        "https://api.openai.com:65536/v1",
+        // Disallowed schemes, queries, fragments, blocked hosts, garbage
+        "http://api.openai.com/v1",
+        "ftp://api.openai.com/v1",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/plain,hello",
+        "https://api.openai.com/v1?key=abc",
+        "https://api.openai.com/v1#frag",
+        "https://169.254.169.254/latest/meta-data",
+        "http://0.0.0.0:8000/v1",
+        "http://[::]:8000/v1",
+        "https://[fe80::1]/v1",
+        "https://metadata.google.internal/v1",
+        "not a url",
+        "ééééééé",
+        "🔥🔥🔥",
+    ];
+
+    let mut accepted_count = 0usize;
+    for kind in all_kinds {
+        for raw in urls {
+            let effective = if raw.trim().is_empty() {
+                kind.default_base_url()
+            } else {
+                raw
+            };
+            if let Ok(base) = validate_base_url(kind, raw, true) {
+                accepted_count += 1;
+                let effective_origin = canonical_origin(effective);
+                let normalized_origin = canonical_origin(&base.url);
+                assert!(
+                    effective_origin.is_some(),
+                    "invariant broken: validate_base_url({kind:?}, {raw:?}) succeeded but canonical_origin({effective:?}) was None"
+                );
+                assert_eq!(
+                    effective_origin, normalized_origin,
+                    "origin mismatch between effective ({effective:?}) and normalized ({:?}) for {kind:?}",
+                    base.url
+                );
+                if !raw.trim().is_empty() {
+                    assert_eq!(
+                        canonical_origin(raw),
+                        effective_origin,
+                        "invariant broken: validate_base_url({kind:?}, {raw:?}) succeeded but canonical_origin({raw:?}) disagreed"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        accepted_count > 50,
+        "expected broad valid coverage in matrix, got {accepted_count}"
+    );
+}

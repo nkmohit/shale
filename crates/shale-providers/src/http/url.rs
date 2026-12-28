@@ -170,15 +170,47 @@ pub(crate) fn with_azure_api_version(url_str: String) -> String {
     format!("{url_str}{sep}api-version={DEFAULT_AZURE_OPENAI_API_VERSION}")
 }
 
+/// Returns whether `trimmed` begins with an ASCII case-insensitive `http://` or
+/// `https://` scheme prefix followed by a non-empty authority that does not
+/// start with `/` or `\`.
+///
+/// WHATWG `Url::parse` silently repairs malformed HTTP(S) URLs such as
+/// `https:/host`, `https:\host`, `https:\\host`, `https:host`, `https:///host`,
+/// and `https://\host`, which would otherwise bypass `authority_has_at` or
+/// diverge between `validate_base_url` and `http_origin`.
+fn has_explicit_http_authority(trimmed: &str) -> bool {
+    let rest = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        trimmed.get(7..)
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        trimmed.get(8..)
+    } else {
+        return false;
+    };
+    rest.is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['/', '\\']))
+}
+
+/// Returns whether a parsed URL domain host has no empty labels (allowing at
+/// most a single trailing FQDN root dot).
+fn is_valid_domain_host(domain: &str) -> bool {
+    let stripped = domain.strip_suffix('.').unwrap_or(domain);
+    !stripped.is_empty() && !stripped.split('.').any(str::is_empty)
+}
+
 /// Validates and normalizes a provider base URL.
 ///
-/// Rules: must parse; no control characters; scheme `http`/`https`; no
-/// embedded credentials or fragment; no query string (except a single valid
-/// `api-version` parameter on Azure OpenAI endpoints); no link-local,
-/// unspecified, CGNAT, reserved, transition, multicast, or cloud metadata
-/// addresses; plain `http://` is only allowed for loopback hosts, or for
-/// private-network LAN hosts on local providers (Ollama / LM Studio). All
-/// non-loopback custom endpoints require `https://`.
+/// Rules: must parse; no control characters; explicit `http://`/`https://`
+/// authority with valid host labels; no embedded credentials or fragment; no
+/// query string (except a single valid `api-version` parameter on Azure OpenAI
+/// endpoints); no link-local, unspecified, CGNAT, reserved, transition,
+/// multicast, or cloud metadata addresses; plain `http://` is only allowed for
+/// loopback hosts, or for private-network LAN hosts on local providers (Ollama
+/// / LM Studio). All non-loopback custom endpoints require `https://`.
 pub(crate) fn validate_base_url(
     kind: ProviderKind,
     raw: &str,
@@ -211,6 +243,11 @@ pub(crate) fn validate_base_url(
             )));
         }
     }
+    if !has_explicit_http_authority(candidate) {
+        return Err(ProviderError::InvalidConfig(format!(
+            "{label}: base URL must start with http:// or https:// followed by a host"
+        )));
+    }
     if !url.username().is_empty() || url.password().is_some() || authority_has_at(candidate) {
         return Err(ProviderError::InvalidConfig(format!(
             "{label}: base URL must not embed credentials; store the key in the keychain"
@@ -232,9 +269,22 @@ pub(crate) fn validate_base_url(
             )));
         }
     }
-    if url.host().is_none() {
+    match url.host() {
+        None => {
+            return Err(ProviderError::InvalidConfig(format!(
+                "{label}: base URL has no host"
+            )));
+        }
+        Some(url::Host::Domain(domain)) if !is_valid_domain_host(domain) => {
+            return Err(ProviderError::InvalidConfig(format!(
+                "{label}: base URL has an invalid host"
+            )));
+        }
+        Some(url::Host::Domain(_) | url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {}
+    }
+    if !url.origin().is_tuple() {
         return Err(ProviderError::InvalidConfig(format!(
-            "{label}: base URL has no host"
+            "{label}: base URL has an invalid origin"
         )));
     }
     if is_blocked_host(&url) {
@@ -281,20 +331,7 @@ fn http_origin(raw: &str) -> Option<url::Origin> {
         return None;
     }
     let trimmed = raw.trim();
-    let rest = if trimmed
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-    {
-        trimmed.get(7..)?
-    } else if trimmed
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-    {
-        trimmed.get(8..)?
-    } else {
-        return None;
-    };
-    if rest.is_empty() || rest.starts_with(['/', '\\']) || authority_has_at(trimmed) {
+    if !has_explicit_http_authority(trimmed) || authority_has_at(trimmed) {
         return None;
     }
     let parsed = Url::parse(trimmed).ok()?;
@@ -305,13 +342,8 @@ fn http_origin(raw: &str) -> Option<url::Origin> {
         return None;
     }
     match parsed.host()? {
-        url::Host::Domain(domain) => {
-            let stripped = domain.strip_suffix('.').unwrap_or(domain);
-            if stripped.is_empty() || stripped.split('.').any(str::is_empty) {
-                return None;
-            }
-        }
-        url::Host::Ipv4(_) | url::Host::Ipv6(_) => {}
+        url::Host::Domain(domain) if !is_valid_domain_host(domain) => return None,
+        url::Host::Domain(_) | url::Host::Ipv4(_) | url::Host::Ipv6(_) => {}
     }
     let origin = parsed.origin();
     origin.is_tuple().then_some(origin)
