@@ -2619,6 +2619,7 @@ async fn json_import_restores_ratings_and_updates_rating_summary_981() {
     handle
         .send(AppCommand::ImportAuto {
             source_path: json_path.display().to_string(),
+            expected_file: None,
         })
         .unwrap();
     let summary_models = recv_until(&mut events, Duration::from_secs(20), |event| match event {
