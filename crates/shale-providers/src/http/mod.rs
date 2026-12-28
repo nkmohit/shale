@@ -41,7 +41,7 @@ pub(crate) use url::{
     BaseUrl, HostClass, classify_host, is_api_version_segment, is_local_address, join_url,
     validate_base_url, with_api_version, with_azure_api_version,
 };
-pub use url::{is_local_network_url, is_loopback_base_url};
+pub use url::{canonical_origin, is_local_network_url, is_loopback_base_url, is_same_origin};
 
 /// TCP/TLS connect timeout for streaming clients.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

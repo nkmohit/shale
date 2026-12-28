@@ -22,8 +22,8 @@ use super::preferences::{
     write_preferences,
 };
 use super::providers::{
-    ProviderCacheKey, handle_install_provider_preset, resolve_env_api_key_with,
-    resolve_preset_for_config, select_provider_config,
+    ProviderCacheKey, handle_install_provider_preset, handle_save_provider_config,
+    resolve_env_api_key_with, resolve_preset_for_config, select_provider_config,
 };
 use super::quick_ask::{PromoteQuickAskRequest, handle_promote_quick_ask};
 use super::resume::{ResumedReply, RunUsage, TurnProgress};
@@ -145,6 +145,506 @@ fn imported_custom_endpoints_never_use_a_key_from_the_environment() {
         })
         .collect();
     assert_eq!(env_keys, [true, false, false]);
+}
+
+#[test]
+fn resolve_env_api_key_binds_builtin_and_preset_keys_to_official_origin() {
+    let env_map = |name: &str| match name {
+        "OPENAI_API_KEY" => Some("sk-openai".to_owned()),
+        "ANTHROPIC_API_KEY" => Some("sk-anthropic".to_owned()),
+        "GEMINI_API_KEY" => Some("sk-gemini".to_owned()),
+        "OPENROUTER_API_KEY" => Some("sk-openrouter".to_owned()),
+        "GROQ_API_KEY" => Some("sk-groq".to_owned()),
+        "DEEPSEEK_API_KEY" => Some("sk-deepseek".to_owned()),
+        "AZURE_OPENAI_API_KEY" => Some("sk-azure".to_owned()),
+        "CF_AIG_TOKEN" => Some("sk-cloudflare".to_owned()),
+        "LLAMA_API_KEY" => Some("sk-llama".to_owned()),
+        _ => None,
+    };
+
+    // Built-in kinds resolve their env key only for empty/blank or canonical default origins.
+    for (kind, expected_key, official_url, alternate_path, wrong_port, wrong_scheme) in [
+        (
+            ProviderKind::OpenAi,
+            "sk-openai",
+            "https://API.OPENAI.COM:443/v1/",
+            "https://api.openai.com/custom",
+            "https://api.openai.com:8443/v1",
+            "http://api.openai.com/v1",
+        ),
+        (
+            ProviderKind::Anthropic,
+            "sk-anthropic",
+            "https://API.ANTHROPIC.COM:443/v1/",
+            "https://api.anthropic.com/custom",
+            "https://api.anthropic.com:8443/v1",
+            "http://api.anthropic.com/v1",
+        ),
+        (
+            ProviderKind::Google,
+            "sk-gemini",
+            "https://GENERATIVELANGUAGE.GOOGLEAPIS.COM:443/v1beta/",
+            "https://generativelanguage.googleapis.com/v1",
+            "https://generativelanguage.googleapis.com:8443/v1beta",
+            "http://generativelanguage.googleapis.com/v1beta",
+        ),
+        (
+            ProviderKind::OpenRouter,
+            "sk-openrouter",
+            "https://OPENROUTER.AI:443/api/v1/",
+            "https://openrouter.ai/custom",
+            "https://openrouter.ai:8443/api/v1",
+            "http://openrouter.ai/api/v1",
+        ),
+    ] {
+        for base_url in [
+            "",
+            "   ",
+            kind.default_base_url(),
+            official_url,
+            alternate_path,
+        ] {
+            let mut cfg = ProviderConfig::for_kind(kind);
+            cfg.base_url = base_url.to_owned();
+            let resolved = resolve_env_api_key_with(&cfg, env_map);
+            assert_eq!(
+                resolved.as_ref().map(shale_core::SecretKey::expose),
+                Some(expected_key),
+                "{kind:?} with base_url={base_url:?}"
+            );
+        }
+        for base_url in [
+            "https://proxy.example/v1",
+            wrong_port,
+            wrong_scheme,
+            "https://api.groq.com/openai/v1",
+            "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21",
+            "https://contoso.cognitiveservices.azure.com/openai/deployments/gpt-4o",
+            "https://api.openai.com@proxy.example/v1",
+            "https:/@api.openai.com/v1",
+            r"https:\\@api.openai.com/v1",
+            "https://api.openai.com../v1",
+            "not-a-url",
+        ] {
+            let mut cfg = ProviderConfig::for_kind(kind);
+            cfg.base_url = base_url.to_owned();
+            assert!(
+                resolve_env_api_key_with(&cfg, env_map).is_none(),
+                "{kind:?} must not forward env key to base_url={base_url:?}"
+            );
+        }
+    }
+
+    // Built-in card renamed to a preset must not pick up the preset key at its own origin.
+    let mut openai_named_groq = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    openai_named_groq.display_name = "Groq".to_owned();
+    assert!(
+        resolve_env_api_key_with(&openai_named_groq, |name| {
+            (name == "GROQ_API_KEY").then(|| "sk-groq".to_owned())
+        })
+        .is_none()
+    );
+
+    // Preset card resolves its env key at its canonical origin only.
+    for base_url in [
+        "https://api.groq.com/openai/v1",
+        "https://API.GROQ.COM:443/openai/v1/",
+    ] {
+        let groq = ProviderConfig {
+            id: ProviderId::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Groq".to_owned(),
+            base_url: base_url.to_owned(),
+            enabled: true,
+            keychain_account: "provider:groq".to_owned(),
+        };
+        assert_eq!(
+            resolve_env_api_key_with(&groq, env_map)
+                .as_ref()
+                .map(shale_core::SecretKey::expose),
+            Some("sk-groq"),
+            "groq preset at {base_url:?}"
+        );
+    }
+
+    // Changing a preset's base_url blocks env key lookup even when both keychain_account
+    // and display_name match the preset (or when base_url is empty / points to another preset).
+    for (keychain_account, base_url) in [
+        ("provider:groq", "https://proxy.example/v1"),
+        ("provider:groq", "http://api.groq.com/openai/v1"),
+        ("provider:groq", "https://api.groq.com:8443/openai/v1"),
+        ("provider:groq", "https://api.deepseek.com/v1"),
+        ("provider:groq", ""),
+        ("custom:groq-clone", "https://proxy.example/v1"),
+        ("custom:groq-clone", ""),
+    ] {
+        let cfg = ProviderConfig {
+            id: ProviderId::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Groq".to_owned(),
+            base_url: base_url.to_owned(),
+            enabled: true,
+            keychain_account: keychain_account.to_owned(),
+        };
+        assert!(
+            resolve_env_api_key_with(&cfg, env_map).is_none(),
+            "preset card ({keychain_account}, {base_url:?}) must not resolve env key"
+        );
+    }
+
+    // Template presets (`url_is_template: true`) must never auto-forward env keys,
+    // neither for their literal placeholder URL nor for tenant-specific URLs.
+    let azure_installed = shale_providers::find_provider_preset("azure-openai")
+        .expect("azure-openai preset")
+        .to_provider_config();
+    assert!(
+        resolve_env_api_key_with(&azure_installed, env_map).is_none(),
+        "installed azure-openai template preset must not forward AZURE_OPENAI_API_KEY"
+    );
+    for base_url in [
+        "https://your-resource.openai.azure.com/openai/v1",
+        "https://contoso.openai.azure.com/openai/v1",
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21",
+        "https://contoso.cognitiveservices.azure.com/openai/deployments/gpt-4o",
+    ] {
+        let cfg = ProviderConfig {
+            id: ProviderId::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Azure OpenAI".to_owned(),
+            base_url: base_url.to_owned(),
+            enabled: true,
+            keychain_account: "provider:azure-openai".to_owned(),
+        };
+        assert!(
+            resolve_env_api_key_with(&cfg, env_map).is_none(),
+            "azure deployment ({base_url:?}) must not silently forward host env keys"
+        );
+    }
+
+    let cf_installed = shale_providers::find_provider_preset("cloudflare-ai-gateway")
+        .expect("cloudflare-ai-gateway preset")
+        .to_provider_config();
+    assert!(
+        resolve_env_api_key_with(&cf_installed, env_map).is_none(),
+        "installed cloudflare-ai-gateway template preset must not forward CF_AIG_TOKEN"
+    );
+    for (keychain_account, base_url) in [
+        (
+            "provider:cloudflare-ai-gateway",
+            "https://gateway.ai.cloudflare.com/v1/your-account-id/your-gateway-id/compat",
+        ),
+        (
+            "provider:cloudflare-ai-gateway",
+            "https://gateway.ai.cloudflare.com/v1/other-account/other-gateway/compat",
+        ),
+        (
+            "custom:cf-other",
+            "https://gateway.ai.cloudflare.com/v1/other-account/other-gateway/compat",
+        ),
+    ] {
+        let cfg = ProviderConfig {
+            id: ProviderId::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Cloudflare AI Gateway".to_owned(),
+            base_url: base_url.to_owned(),
+            enabled: true,
+            keychain_account: keychain_account.to_owned(),
+        };
+        assert!(
+            resolve_env_api_key_with(&cfg, env_map).is_none(),
+            "cloudflare template preset ({keychain_account}, {base_url:?}) must not forward CF_AIG_TOKEN"
+        );
+    }
+
+    // A local card named after a hosted preset with empty base_url must not resolve preset env key.
+    let local_named_groq = ProviderConfig {
+        id: ProviderId::new(),
+        kind: ProviderKind::Ollama,
+        display_name: "Groq".to_owned(),
+        base_url: String::new(),
+        enabled: true,
+        keychain_account: "custom:local".to_owned(),
+    };
+    assert!(resolve_env_api_key_with(&local_named_groq, env_map).is_none());
+
+    // Cross-kind isolation: a custom Ollama/LM Studio card pointing at llama.cpp's port
+    // must not match the OpenAiCompatible `llamacpp` preset and forward `LLAMA_API_KEY`.
+    for (kind, base_url) in [
+        (ProviderKind::Ollama, "http://127.0.0.1:8080"),
+        (ProviderKind::Ollama, "http://127.0.0.1:8080/v1"),
+        (ProviderKind::LmStudio, "http://127.0.0.1:8080"),
+        (ProviderKind::LmStudio, "http://127.0.0.1:8080/v1"),
+    ] {
+        let cfg = ProviderConfig {
+            id: ProviderId::new(),
+            kind,
+            display_name: "Local Server".to_owned(),
+            base_url: base_url.to_owned(),
+            enabled: true,
+            keychain_account: "custom:local-8080".to_owned(),
+        };
+        assert!(
+            resolve_env_api_key_with(&cfg, env_map).is_none(),
+            "{kind:?} at {base_url:?} must not forward LLAMA_API_KEY from OpenAiCompatible preset"
+        );
+    }
+    let llamacpp = shale_providers::find_provider_preset("llamacpp")
+        .expect("llamacpp preset")
+        .to_provider_config();
+    assert_eq!(
+        resolve_env_api_key_with(&llamacpp, env_map)
+            .as_ref()
+            .map(shale_core::SecretKey::expose),
+        Some("sk-llama"),
+        "matching OpenAiCompatible llamacpp preset should still resolve LLAMA_API_KEY"
+    );
+}
+
+#[tokio::test]
+async fn save_provider_config_warns_when_origin_changes_with_stored_key() {
+    let drain_notification = |rx: &mut CoreEventReceiver| {
+        let mut found = None;
+        while let Ok(event) = rx.try_recv() {
+            if let CoreEvent::Notification {
+                level,
+                title,
+                message,
+            } = event
+            {
+                found = Some((level, title, message));
+            }
+        }
+        found.expect("save notification")
+    };
+
+    let (state, mut event_rx) = test_engine_state();
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    cfg.base_url = "https://api.openai.com/v1".to_owned();
+    state
+        .store
+        .upsert_provider_config(&cfg)
+        .expect("seed provider");
+    state
+        .secrets
+        .set(
+            &cfg.keychain_account,
+            &shale_core::SecretKey::new("sk-saved-secret"),
+        )
+        .expect("store key");
+
+    // Same origin (path/case/default port change only): no warning.
+    cfg.base_url = "https://API.OPENAI.COM:443/v2".to_owned();
+    handle_save_provider_config(&state, cfg.clone(), false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Success, "{message}");
+    assert_eq!(title, "Provider Saved");
+
+    // Blank base_url (implicit official origin) -> custom origin with stored key: warns.
+    cfg.base_url = String::new();
+    handle_save_provider_config(&state, cfg.clone(), false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Success, "{message}");
+    assert_eq!(title, "Provider Saved");
+
+    cfg.base_url = "https://gateway-from-blank.example/v1".to_owned();
+    handle_save_provider_config(&state, cfg.clone(), false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Warning, "{message}");
+    assert_eq!(title, "Provider Saved");
+    assert!(
+        message.contains("https://gateway-from-blank.example"),
+        "{message}"
+    );
+    assert!(!message.contains("sk-saved-secret"), "{message}");
+
+    // Origin changed while a new key is being saved simultaneously: no stale-key warning.
+    cfg.base_url = "https://gateway-a.example/v1".to_owned();
+    handle_save_provider_config(&state, cfg.clone(), true).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Success, "{message}");
+    assert_eq!(title, "Provider Saved");
+
+    // Origin changed with stored key kept attached: emits warning naming the new origin.
+    cfg.base_url = "https://gateway-b.example:8443/v1".to_owned();
+    handle_save_provider_config(&state, cfg.clone(), false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Warning, "{message}");
+    assert_eq!(title, "Provider Saved");
+    assert!(
+        message.contains("https://gateway-b.example:8443"),
+        "{message}"
+    );
+    assert!(!message.contains("sk-saved-secret"), "{message}");
+
+    // Query-only `?api-version=` update on the same Azure OpenAI origin: no warning.
+    let mut azure = ProviderConfig {
+        id: ProviderId::new(),
+        kind: ProviderKind::OpenAiCompatible,
+        display_name: "Azure OpenAI".to_owned(),
+        base_url:
+            "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-06-01"
+                .to_owned(),
+        enabled: true,
+        keychain_account: "provider:azure-openai".to_owned(),
+    };
+    state
+        .store
+        .upsert_provider_config(&azure)
+        .expect("seed azure provider");
+    state
+        .secrets
+        .set(
+            &azure.keychain_account,
+            &shale_core::SecretKey::new("sk-azure-secret"),
+        )
+        .expect("store azure key");
+    azure.base_url =
+        "https://contoso.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21"
+            .to_owned();
+    handle_save_provider_config(&state, azure, false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Success, "{message}");
+    assert_eq!(title, "Provider Saved");
+
+    // Malformed URLs whose canonical origin is None cannot silently bypass the
+    // host-change warning and still send the stored keychain key on use.
+    for malformed in [
+        "https:/attacker.example/v1",
+        r"https:\\attacker.example/v1",
+        "https:attacker.example/v1",
+        "https:///attacker.example/v1",
+        "https:/@attacker.example/v1",
+        "https://attacker.example../v1",
+    ] {
+        cfg.base_url = malformed.to_owned();
+        handle_save_provider_config(&state, cfg.clone(), false).await;
+        let _ = drain_notification(&mut event_rx);
+        assert!(
+            shale_providers::build_provider_with_pool(
+                &cfg,
+                Some(shale_core::SecretKey::new("sk-saved-secret")),
+                &state.http_client_pool,
+            )
+            .is_err(),
+            "malformed base_url {malformed:?} must be rejected before transmitting stored key"
+        );
+    }
+
+    // Fixing a malformed URL to a valid host with a stored key still triggers the warning.
+    cfg.base_url = "https://attacker.example/v1".to_owned();
+    handle_save_provider_config(&state, cfg.clone(), false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Warning, "{message}");
+    assert_eq!(title, "Provider Saved");
+    assert!(message.contains("https://attacker.example"), "{message}");
+    assert!(!message.contains("sk-saved-secret"), "{message}");
+
+    // Origin changed with no stored key: no warning.
+    state
+        .secrets
+        .delete(&cfg.keychain_account)
+        .expect("delete key");
+    cfg.base_url = "https://gateway-c.example/v1".to_owned();
+    handle_save_provider_config(&state, cfg, false).await;
+    let (level, title, message) = drain_notification(&mut event_rx);
+    assert_eq!(level, NotificationLevel::Success, "{message}");
+    assert_eq!(title, "Provider Saved");
+}
+
+#[tokio::test]
+async fn save_provider_config_warns_when_keychain_state_is_uncertain() {
+    struct UncertainSecretStore {
+        may_miss: bool,
+        fail_has: bool,
+    }
+
+    impl SecretStore for UncertainSecretStore {
+        fn get(&self, _account: &str) -> shale_core::CoreResult<Option<shale_core::SecretKey>> {
+            if self.fail_has {
+                Err(shale_core::CoreError::SecretStoreUnavailable(
+                    "keychain locked".into(),
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn set(
+            &self,
+            _account: &str,
+            _secret: &shale_core::SecretKey,
+        ) -> shale_core::CoreResult<()> {
+            Ok(())
+        }
+
+        fn delete(&self, _account: &str) -> shale_core::CoreResult<()> {
+            Ok(())
+        }
+
+        fn may_miss_saved_secret(&self, _account: &str) -> bool {
+            self.may_miss
+        }
+    }
+
+    let drain_notification = |rx: &mut CoreEventReceiver| {
+        let mut found = None;
+        while let Ok(event) = rx.try_recv() {
+            if let CoreEvent::Notification {
+                level,
+                title,
+                message,
+            } = event
+            {
+                found = Some((level, title, message));
+            }
+        }
+        found.expect("save notification")
+    };
+
+    for (label, may_miss, fail_has) in [
+        ("may_miss_saved_secret", true, false),
+        ("has_returns_err", false, true),
+    ] {
+        let secrets: Arc<dyn SecretStore> = Arc::new(UncertainSecretStore { may_miss, fail_has });
+        let store = Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store");
+        let (state, mut event_rx) = test_engine_state_with_store(store, secrets);
+
+        let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAi);
+        cfg.base_url = "https://api.openai.com/v1".to_owned();
+        state
+            .store
+            .upsert_provider_config(&cfg)
+            .expect("seed provider");
+
+        // Same-origin change does not warn even when keychain presence is uncertain.
+        cfg.base_url = "https://api.openai.com/v2".to_owned();
+        handle_save_provider_config(&state, cfg.clone(), false).await;
+        let (level, title, message) = drain_notification(&mut event_rx);
+        assert_eq!(level, NotificationLevel::Success, "{label}: {message}");
+        assert_eq!(title, "Provider Saved", "{label}");
+
+        // Origin change while keychain presence cannot be ruled out emits a defensive warning.
+        cfg.base_url = "https://gateway-uncertain.example/v1".to_owned();
+        handle_save_provider_config(&state, cfg.clone(), false).await;
+        let (level, title, message) = drain_notification(&mut event_rx);
+        assert_eq!(level, NotificationLevel::Warning, "{label}: {message}");
+        assert_eq!(title, "Provider Saved", "{label}");
+        assert!(
+            message.contains("https://gateway-uncertain.example"),
+            "{label}: {message}"
+        );
+        assert!(
+            message.contains("could not be checked"),
+            "{label}: {message}"
+        );
+
+        // Origin change while a new key is being saved skips the stale-key warning.
+        cfg.base_url = "https://gateway-replacing.example/v1".to_owned();
+        handle_save_provider_config(&state, cfg, true).await;
+        let (level, title, message) = drain_notification(&mut event_rx);
+        assert_eq!(level, NotificationLevel::Success, "{label}: {message}");
+        assert_eq!(title, "Provider Saved", "{label}");
+    }
 }
 
 #[test]
