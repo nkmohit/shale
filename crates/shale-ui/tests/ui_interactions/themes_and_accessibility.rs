@@ -2227,3 +2227,1278 @@ fn issue_686_theme_sharing_shale_dark_surfaces_checks_its_own_raised_surface(
         }
     });
 }
+
+fn live_region_node_json(
+    id: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> String {
+    window.render_frame(cx);
+    let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+    let marker = format!(r#""element_id": "Name(\"{id}\")""#);
+    assert_eq!(tree.matches(&marker).count(), 1, "one node for {id}");
+    let node = tree.split(&marker).nth(1).expect("region node").to_owned();
+    let node = node.split("\"accesskit_id\"").next().unwrap().to_owned();
+    assert!(node.contains(r#""role": "Status""#), "{node}");
+    node
+}
+
+#[gpui_kit::test]
+fn issue_987_arena_blind_mode_toggle_and_reveal_announce_to_live_region(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, _commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Toggle blind mode ON.
+        window.click("arena-blind-toggle", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Blind mode on"),
+            "expected polite blind mode on announcement, got {polite}"
+        );
+        assert_eq!(
+            view.read(cx).state().assertive_announcements.region_text(),
+            ""
+        );
+
+        // 2. Start a blind session and reveal via toolbar Reveal button.
+        let make_session = |prompt: &str, err_first: bool| {
+            let mut c0 =
+                ArenaColumn::new(ProviderKind::Anthropic, "claude-a", ModelParams::default());
+            if err_first {
+                c0.status = MessageStatus::Error("HTTP 500".into());
+            } else {
+                c0.content = "First answer".into();
+                c0.status = MessageStatus::Complete;
+            }
+            let mut c1 = ArenaColumn::new(ProviderKind::OpenAi, "gpt-b", ModelParams::default());
+            c1.content = "Second answer".into();
+            c1.status = MessageStatus::Complete;
+            ArenaSession::new(prompt, vec![c0, c1]).unwrap()
+        };
+
+        let s1 = make_session("Blind reveal toolbar", false);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(s1),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("arena-blind-reveal", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Model identities revealed"),
+            "expected toolbar reveal announcement, got {polite}"
+        );
+        let reveal1 = view
+            .read(cx)
+            .state()
+            .polite_announcements
+            .region_text()
+            .to_owned();
+
+        // 3. Start a blind session with an errored column and reveal via inline error button.
+        let s2 = make_session("Blind reveal error card", true);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(s2),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("arena-col-reveal-0", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Model identities revealed"),
+            "expected column error reveal announcement, got {polite}"
+        );
+        let reveal2 = view
+            .read(cx)
+            .state()
+            .polite_announcements
+            .region_text()
+            .to_owned();
+        assert_ne!(
+            reveal1, reveal2,
+            "repeated reveal must update region text so screen readers speak it again"
+        );
+
+        // 4. Start a blind session and pick a winner while blind -> announces reveal.
+        let s3 = make_session("Blind reveal vote", false);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
+                    session: Box::new(s3),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("arena-pick-winner-0", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Model identities revealed"),
+            "expected blind vote reveal announcement, got {polite}"
+        );
+        let reveal3 = view
+            .read(cx)
+            .state()
+            .polite_announcements
+            .region_text()
+            .to_owned();
+        assert_ne!(
+            reveal2, reveal3,
+            "blind vote reveal must update region text"
+        );
+
+        // 5. Toggle blind mode OFF.
+        window.click("arena-blind-toggle", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Blind mode off"),
+            "expected polite blind mode off announcement, got {polite}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_987_sidebar_bulk_selection_archive_and_tags_announce_to_live_region(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::InputEvent as _;
+
+    let now = chrono::Utc::now();
+    let make_conv = |title: &str| shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: title.into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now,
+        updated_at: now,
+        message_count: 1,
+        preview: None,
+    };
+    let mut state = demo_showcase_state();
+    state.conversations = vec![make_conv("Alpha"), make_conv("Beta"), make_conv("Gamma")];
+    let (handle, view, _commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let click_with_mods = |id: &'static str,
+                               modifiers: gpui_kit::Modifiers,
+                               window: &mut gpui_kit::Window,
+                               cx: &mut gpui_kit::App| {
+            let pos = window.find(id).bounds().center();
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: pos,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: pos,
+                    modifiers,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        };
+        let cmd_mod = gpui_kit::Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let shift_mod = gpui_kit::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // 1. Cmd/Ctrl-click selects 1 chat; Shift-click selects range of 3 chats.
+        click_with_mods("sidebar-thread-0", cmd_mod, window, cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("1 chat selected"),
+            "expected 1 chat selected announcement, got {polite}"
+        );
+
+        click_with_mods("sidebar-thread-2", shift_mod, window, cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("3 chats selected"),
+            "expected 3 chats selected announcement, got {polite}"
+        );
+
+        // 2. Clear selection button announces cleared.
+        window.click("sidebar-bulk-clear", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Selection cleared"),
+            "expected Selection cleared announcement, got {polite}"
+        );
+
+        // 3. Select one, click Select All, then clear via Escape.
+        click_with_mods("sidebar-thread-0", cmd_mod, window, cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-select-all", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("3 chats selected"),
+            "expected select all announcement, got {polite}"
+        );
+
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        window.press("escape", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Selection cleared"),
+            "expected Escape selection cleared announcement, got {polite}"
+        );
+
+        // 4. Bulk archive 2 chats announces archive count without redundant selection-cleared text.
+        click_with_mods("sidebar-thread-0", cmd_mod, window, cx);
+        window.render_frame(cx);
+        click_with_mods("sidebar-thread-1", cmd_mod, window, cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(polite.contains("2 chats selected"), "{polite}");
+
+        window.click("sidebar-bulk-archive", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Archived 2 chats"),
+            "expected bulk archive announcement, got {polite}"
+        );
+        assert!(
+            !polite.contains("Selection cleared"),
+            "bulk archive must not append redundant Selection cleared: {polite}"
+        );
+
+        // 5. Add and remove a tag on the remaining active chat, then archive it individually.
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-add-tag", cx);
+        let tag_input = view.read(cx).tag_input().clone();
+        tag_input.update(cx, |s, cx| s.set_value("urgent", window, cx));
+        window.render_frame(cx);
+        window.click("sidebar-tag-confirm", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Added tag urgent"),
+            "expected tag added announcement, got {polite}"
+        );
+
+        window.click("thread-action-rm-tag-0", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Removed tag urgent"),
+            "expected tag removed announcement, got {polite}"
+        );
+
+        window.click("thread-action-archive", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Archived 1 chat"),
+            "expected single archive announcement, got {polite}"
+        );
+
+        // 6. All chats are now archived; toggle archived visibility and unarchive the first row.
+        window.click("sidebar-toggle-archived", cx);
+        window.render_frame(cx);
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-archive", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Unarchived 1 chat"),
+            "expected single unarchive announcement, got {polite}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_987_inspector_tabs_and_request_snapshot_outcomes_announce_to_live_region(
+    cx: &mut TestAppContext,
+) {
+    let conv = Conversation::new("Inspector a11y");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let m1 = Message::assistant(
+        conv_id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-5.4",
+        "First reply",
+        MessageStatus::Complete,
+    );
+    let m1_id = m1.id;
+    let m2 = Message::assistant(
+        conv_id,
+        Some(m1_id),
+        ProviderKind::OpenAi,
+        "gpt-5.4",
+        "Second reply",
+        MessageStatus::Complete,
+    );
+    let m2_id = m2.id;
+    let _ = tree.insert_message(m1);
+    let _ = tree.insert_message(m2);
+
+    let mut state = demo_showcase_state();
+    state.active_tree = Some(tree);
+    state.inspector_collapsed = false;
+    state.inspected_message_id = Some(m1_id);
+    let (handle, view, _commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Clicking Message tab announces tab switch.
+        window.click("inspector-tab-message", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Inspector: Message"),
+            "expected Inspector: Message announcement, got {polite}"
+        );
+
+        // 2. Clicking Request tab announces tab switch + loading start.
+        window.click("inspector-tab-request", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Inspector: Request"),
+            "expected Inspector: Request announcement, got {polite}"
+        );
+        assert!(
+            polite.contains("Loading request snapshot…"),
+            "expected loading announcement, got {polite}"
+        );
+
+        // 3. Delivering matching snapshot announces loaded outcome.
+        let win_id = view.read(cx).state().window_id;
+        let seq_m1 = view.read(cx).state().inspected_request_seq;
+        let snapshot = shale_core::MessageRequestSnapshot {
+            provider: ProviderKind::OpenAi,
+            model: "gpt-5.4".into(),
+            params: ModelParams::default(),
+            system_prompt: None,
+            native_web_search: false,
+            supports_vision: true,
+            image_output: None,
+            discovered_max_output_tokens: None,
+            num_ctx: None,
+            tools_rejected: false,
+            captured_at: chrono::Utc::now(),
+            rounds: Vec::new(),
+            omitted_rounds: 0,
+            truncated: false,
+        };
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::MessageRequestLoaded {
+                    window_id: win_id,
+                    request_seq: seq_m1,
+                    conversation_id: conv_id,
+                    message_id: m1_id,
+                    snapshot: Some(Box::new(snapshot)),
+                },
+                window,
+                cx,
+            );
+        });
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Request snapshot loaded"),
+            "expected snapshot loaded announcement, got {polite}"
+        );
+
+        // 4. Following latest (m2) and resolving with None announces unavailable outcome.
+        window.click("inspector-request-follow-latest-btn", cx);
+        window.render_frame(cx);
+        let seq_m2 = view.read(cx).state().inspected_request_seq;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::MessageRequestLoaded {
+                    window_id: win_id,
+                    request_seq: seq_m2,
+                    conversation_id: conv_id,
+                    message_id: m2_id,
+                    snapshot: None,
+                },
+                window,
+                cx,
+            );
+        });
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("No request snapshot recorded"),
+            "expected snapshot unavailable announcement, got {polite}"
+        );
+
+        // 5. Keyboard ArrowRight wraps from Request tab to Overview tab and announces it.
+        tab_to("inspector-tab-request", window, cx);
+        window.press("right", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Inspector: Overview"),
+            "expected keyboard tab switch announcement, got {polite}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_987_keybinding_recorder_and_conflicts_announce_polite_and_assertive(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    let (handle, view, _commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Global recorder arm & button cancel emit polite announcements.
+        window.click("global-hotkey-record-btn", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Recording global shortcut"),
+            "expected global recorder start announcement, got {polite}"
+        );
+
+        window.click("global-hotkey-record-btn", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Shortcut recording canceled"),
+            "expected global recorder toggle cancel announcement, got {polite}"
+        );
+
+        // 2. Global recorder arm & Escape cancel.
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Shortcut recording canceled"),
+            "expected Escape cancel announcement, got {polite}"
+        );
+
+        // 3. Global shortcut conflict banner emits an ASSERTIVE announcement.
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(window.try_find("global-hotkey-conflict-banner").is_some());
+        assert!(
+            assertive.contains("Global shortcut conflict") && assertive.contains("Command Palette"),
+            "expected assertive global conflict announcement, got {assertive}"
+        );
+
+        // 4. Valid global shortcut save emits a polite announcement.
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        window.press("alt-shift-q", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Global shortcut saved:"),
+            "expected global shortcut saved announcement, got {polite}"
+        );
+
+        // 5. OS-level hotkey error event emits an ASSERTIVE announcement.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::GlobalHotkeyStatusUpdated {
+                    status: shale_core::GlobalHotkeyStatus {
+                        state: shale_core::GlobalHotkeyState::Error,
+                        backend: "X11".into(),
+                        shortcut: "Alt+Shift+Q".into(),
+                        portal_trigger_description: None,
+                        diagnostic: Some("Hotkey already registered by OS".into()),
+                        fallback_instructions: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(
+            assertive.contains("Global shortcut conflict")
+                && assertive.contains("Hotkey already registered by OS"),
+            "expected assertive OS conflict announcement, got {assertive}"
+        );
+
+        // 6. In-app recorder arm & Escape cancel emit polite announcements.
+        scroll_settings_until_visible(window, "keybinding-record-shale::ToggleSidebar", cx);
+        window.click("keybinding-record-shale::ToggleSidebar", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Recording shortcut for Toggle sidebar"),
+            "expected in-app recorder start announcement, got {polite}"
+        );
+
+        window.press("escape", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Shortcut recording canceled"),
+            "expected in-app Escape cancel announcement, got {polite}"
+        );
+
+        // 7. In-app shortcut conflict banner emits an ASSERTIVE announcement.
+        scroll_settings_until_visible(window, "keybinding-record-shale::ToggleSidebar", cx);
+        window.click("keybinding-record-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(window.try_find("in-app-hotkey-conflict-banner").is_some());
+        assert!(
+            assertive.contains("In-app shortcut conflict") && assertive.contains("Command Palette"),
+            "expected assertive in-app conflict announcement, got {assertive}"
+        );
+
+        // 8. Valid in-app shortcut save & reset emit polite announcements.
+        let new_sidebar = if cfg!(target_os = "macos") {
+            "cmd-alt-b"
+        } else {
+            "ctrl-alt-b"
+        };
+        scroll_settings_until_visible(window, "keybinding-record-shale::ToggleSidebar", cx);
+        window.click("keybinding-record-shale::ToggleSidebar", cx);
+        window.render_frame(cx);
+        window.press(new_sidebar, cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Saved shortcut for Toggle sidebar:"),
+            "expected in-app save announcement, got {polite}"
+        );
+
+        scroll_settings_until_visible(window, "keybinding-reset-shale::ToggleSidebar", cx);
+        window.click("keybinding-reset-shale::ToggleSidebar", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Reset shortcut for Toggle sidebar"),
+            "expected in-app reset announcement, got {polite}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_987_keybinding_conflict_announces_on_all_settings_entry_paths(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Chat;
+    state.settings_tab = SettingsTab::General;
+    // Conflicts with New Window across all platforms so saved_shortcut_problem() is Some.
+    state.global_quick_ask_shortcut = "CmdOrCtrl+Shift+N".into();
+    let (handle, view, _commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().assertive_announcements.region_text(),
+            "",
+            "no conflict announcement while still in Chat mode"
+        );
+
+        // 1. Entry via Command Palette from Chat mode announces assertively once.
+        view.update(cx, |v, cx| v.open_command_palette(window, cx));
+        let input = view.read(cx).palette_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("Settings: Keyboard shortcuts", window, cx)
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Settings: Keyboard shortcuts")
+        );
+        window.click("palette-row-0", cx);
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Keybindings);
+        assert!(window.try_find("global-hotkey-conflict-banner").is_some());
+        assert!(
+            assertive.contains("Global shortcut conflict") && assertive.contains("New Window"),
+            "expected Command Palette entry to announce conflict, got {assertive}"
+        );
+        let after_palette = view
+            .read(cx)
+            .state()
+            .assertive_announcements
+            .region_text()
+            .to_owned();
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().assertive_announcements.region_text(),
+            after_palette,
+            "subsequent frames must not re-announce"
+        );
+
+        // Command Palette from another Settings tab (General -> Keybindings) also announces once.
+        window.click("settings-nav-General", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_command_palette(window, cx));
+        let input = view.read(cx).palette_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("Settings: Keyboard shortcuts", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("palette-row-0", cx);
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(
+            assertive.contains("Global shortcut conflict") && assertive.contains("New Window"),
+            "expected Command Palette tab switch inside Settings to announce conflict, got {assertive}"
+        );
+        let after_palette_in_settings = view
+            .read(cx)
+            .state()
+            .assertive_announcements
+            .region_text()
+            .to_owned();
+        assert_ne!(after_palette_in_settings, after_palette);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().assertive_announcements.region_text(),
+            after_palette_in_settings,
+            "subsequent frames after Command Palette tab switch must not re-announce"
+        );
+
+        // Trigger a transient validation conflict, then leave Settings mode: transient conflict clears.
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(assertive.contains("Command Palette"), "{assertive}");
+        assert!(view.read(cx).state().global_shortcut_conflict.is_some());
+
+        view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().global_shortcut_conflict.is_none(),
+            "leaving Settings mode must clear transient global_shortcut_conflict"
+        );
+
+        // 2. Re-opening Settings when settings_tab is already Keybindings announces once.
+        view.update(cx, |v, cx| v.set_mode(AppMode::Settings, window, cx));
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(window.try_find("global-hotkey-conflict-banner").is_some());
+        assert!(
+            assertive.contains("Global shortcut conflict") && assertive.contains("New Window"),
+            "expected re-opening Settings on Keybindings to announce saved problem, got {assertive}"
+        );
+        let after_reopen = view
+            .read(cx)
+            .state()
+            .assertive_announcements
+            .region_text()
+            .to_owned();
+        // Calling set_mode(Settings) again while already in Settings does not re-announce.
+        view.update(cx, |v, cx| v.set_mode(AppMode::Settings, window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().assertive_announcements.region_text(),
+            after_reopen,
+            "redundant set_mode(Settings) must not re-announce"
+        );
+
+        // 3. Switching away via Settings tab clears transient error; switching back announces once.
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().global_shortcut_conflict.is_some());
+
+        window.click("settings-nav-General", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().global_shortcut_conflict.is_none(),
+            "switching Settings tab must clear transient global_shortcut_conflict"
+        );
+        window.click("settings-nav-Keybindings", cx);
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(
+            assertive.contains("Global shortcut conflict") && assertive.contains("New Window"),
+            "expected tab switch to Keybindings to announce conflict, got {assertive}"
+        );
+        let after_tab_switch = view
+            .read(cx)
+            .state()
+            .assertive_announcements
+            .region_text()
+            .to_owned();
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().assertive_announcements.region_text(),
+            after_tab_switch
+        );
+
+        // 4. Deep link from Chat mode announces once, and deep link from another Settings tab announces once.
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::General;
+            v.set_mode(AppMode::Chat, window, cx);
+        });
+        window.render_frame(cx);
+        let win_id = view.read(cx).state().window_id;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::OpenUrlActionRequested {
+                    window_id: Some(win_id),
+                    action: shale_core::OpenUiAction::OpenSettings {
+                        tab: Some(shale_core::SettingsSection::Keybindings),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Keybindings);
+        assert!(
+            assertive.contains("Global shortcut conflict") && assertive.contains("New Window"),
+            "expected deep link from Chat to announce conflict, got {assertive}"
+        );
+        let after_deep_link = view
+            .read(cx)
+            .state()
+            .assertive_announcements
+            .region_text()
+            .to_owned();
+        assert_ne!(after_deep_link, after_tab_switch);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().assertive_announcements.region_text(),
+            after_deep_link
+        );
+
+        // Deep link from Settings → General to Keybindings also announces once.
+        window.click("settings-nav-General", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::OpenUrlActionRequested {
+                    window_id: Some(win_id),
+                    action: shale_core::OpenUiAction::OpenSettings {
+                        tab: Some(shale_core::SettingsSection::Keybindings),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(
+            assertive.contains("Global shortcut conflict") && assertive.contains("New Window"),
+            "expected deep link from General tab to announce conflict, got {assertive}"
+        );
+        let after_in_settings_deep_link = view
+            .read(cx)
+            .state()
+            .assertive_announcements
+            .region_text()
+            .to_owned();
+        assert_ne!(after_in_settings_deep_link, after_deep_link);
+
+        // 5. Live OS hotkey error is preserved when leaving Keybindings and announced on re-entry.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::GlobalHotkeyStatusUpdated {
+                    status: shale_core::GlobalHotkeyStatus {
+                        state: shale_core::GlobalHotkeyState::Error,
+                        backend: "X11".into(),
+                        shortcut: "Alt+Shift+Q".into(),
+                        portal_trigger_description: None,
+                        diagnostic: Some("OS hotkey grab failed".into()),
+                        fallback_instructions: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(assertive.contains("OS hotkey grab failed"), "{assertive}");
+        let after_os_err = view
+            .read(cx)
+            .state()
+            .assertive_announcements
+            .region_text()
+            .to_owned();
+
+        window.click("settings-nav-General", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().global_shortcut_conflict.as_deref(),
+            Some("OS hotkey grab failed"),
+            "live OS hotkey error must stay intact when switching tabs"
+        );
+        window.click("settings-nav-Keybindings", cx);
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(assertive.contains("OS hotkey grab failed"), "{assertive}");
+        let after_reenter_os_err = view
+            .read(cx)
+            .state()
+            .assertive_announcements
+            .region_text()
+            .to_owned();
+        assert_ne!(
+            after_reenter_os_err, after_os_err,
+            "re-entering Keybindings must announce persistent OS error banner"
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().assertive_announcements.region_text(),
+            after_reenter_os_err,
+            "no duplicate OS error announcement on next frame"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_987_inspector_request_snapshot_suppressed_when_hidden_or_switched(
+    cx: &mut TestAppContext,
+) {
+    let conv = Conversation::new("Inspector hidden gating");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let m1 = Message::assistant(
+        conv_id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-5.4",
+        "First reply",
+        MessageStatus::Complete,
+    );
+    let m1_id = m1.id;
+    let m2 = Message::assistant(
+        conv_id,
+        Some(m1_id),
+        ProviderKind::OpenAi,
+        "gpt-5.4",
+        "Second reply",
+        MessageStatus::Complete,
+    );
+    let m2_id = m2.id;
+    let _ = tree.insert_message(m1);
+    let _ = tree.insert_message(m2);
+
+    let sample_snapshot = || shale_core::MessageRequestSnapshot {
+        provider: ProviderKind::OpenAi,
+        model: "gpt-5.4".into(),
+        params: ModelParams::default(),
+        system_prompt: None,
+        native_web_search: false,
+        supports_vision: false,
+        image_output: None,
+        discovered_max_output_tokens: None,
+        num_ctx: None,
+        tools_rejected: false,
+        captured_at: chrono::Utc::now(),
+        rounds: Vec::new(),
+        omitted_rounds: 0,
+        truncated: false,
+    };
+
+    let mut state = demo_showcase_state();
+    state.active_tree = Some(tree);
+    state.inspector_collapsed = false;
+    state.inspector_tab = shale_ui::state::InspectorTab::Overview;
+    state.inspected_message_id = Some(m1_id);
+    let (handle, view, _commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let win_id = view.read(cx).state().window_id;
+
+        // 1. Switching away from Request tab before next frame cancels Loading and suppresses arrival.
+        view.update(cx, |v, cx| {
+            v.set_inspector_tab(shale_ui::state::InspectorTab::Request, window, cx);
+            v.set_inspector_tab(shale_ui::state::InspectorTab::Overview, window, cx);
+        });
+        let seq1 = view.read(cx).state().inspected_request_seq;
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            !polite.contains("Loading request snapshot"),
+            "switching off Request tab must cancel pending loading: {polite}"
+        );
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::MessageRequestLoaded {
+                    window_id: win_id,
+                    request_seq: seq1,
+                    conversation_id: conv_id,
+                    message_id: m1_id,
+                    snapshot: Some(Box::new(sample_snapshot())),
+                },
+                window,
+                cx,
+            );
+        });
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            !polite.contains("Request snapshot loaded"),
+            "snapshot arriving while on Overview tab must stay silent: {polite}"
+        );
+
+        // 2. Collapsing Inspector while request is in flight cancels Loading and suppresses arrival.
+        view.update(cx, |v, cx| {
+            v.select_inspected_message(m2_id, shale_ui::state::InspectorTab::Request, window, cx);
+            v.toggle_inspector(window, cx);
+        });
+        assert!(view.read(cx).state().inspector_collapsed);
+        let seq2 = view.read(cx).state().inspected_request_seq;
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            !polite.contains("Loading request snapshot"),
+            "collapsing Inspector must cancel pending loading: {polite}"
+        );
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::MessageRequestLoaded {
+                    window_id: win_id,
+                    request_seq: seq2,
+                    conversation_id: conv_id,
+                    message_id: m2_id,
+                    snapshot: None,
+                },
+                window,
+                cx,
+            );
+        });
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            !polite.contains("No request snapshot recorded"),
+            "snapshot arriving while Inspector collapsed must stay silent: {polite}"
+        );
+
+        // 3. Leaving Chat mode for Settings cancels Loading and suppresses arrival.
+        view.update(cx, |v, cx| {
+            v.state_mut().inspected_request_state = shale_ui::state::InspectedRequestState::Idle;
+            v.select_inspected_message(m1_id, shale_ui::state::InspectorTab::Request, window, cx);
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        let seq3 = view.read(cx).state().inspected_request_seq;
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            !polite.contains("Loading request snapshot"),
+            "leaving Chat mode must cancel pending loading: {polite}"
+        );
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::MessageRequestLoaded {
+                    window_id: win_id,
+                    request_seq: seq3,
+                    conversation_id: conv_id,
+                    message_id: m1_id,
+                    snapshot: Some(Box::new(sample_snapshot())),
+                },
+                window,
+                cx,
+            );
+        });
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            !polite.contains("Request snapshot loaded"),
+            "snapshot arriving in Settings mode must stay silent: {polite}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_987_sidebar_bulk_pin_and_folder_move_announce_to_live_region(cx: &mut TestAppContext) {
+    use gpui_kit::InputEvent as _;
+
+    let now = chrono::Utc::now();
+    let make_conv = |title: &str| shale_core::ConversationSummary {
+        id: shale_core::ConversationId::new(),
+        title: title.into(),
+        folder_id: None,
+        pinned: false,
+        archived: false,
+        tags: Vec::new(),
+        preset_id: None,
+        created_at: now,
+        updated_at: now,
+        message_count: 1,
+        preview: None,
+    };
+    let folder = shale_core::Folder::new("Work", 0);
+    let mut state = demo_showcase_state();
+    state.folders = vec![folder];
+    state.conversations = vec![make_conv("Alpha"), make_conv("Beta"), make_conv("Gamma")];
+    let (handle, _view, _commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let click_with_mods = |id: &'static str,
+                               modifiers: gpui_kit::Modifiers,
+                               window: &mut gpui_kit::Window,
+                               cx: &mut gpui_kit::App| {
+            let pos = window.find(id).bounds().center();
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: pos,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: pos,
+                    modifiers,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        };
+        let cmd_mod = gpui_kit::Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+
+        // 1. Bulk pin 2 chats announces pinned count without Selection cleared.
+        click_with_mods("sidebar-thread-0", cmd_mod, window, cx);
+        window.render_frame(cx);
+        click_with_mods("sidebar-thread-1", cmd_mod, window, cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-pin", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Pinned 2 chats"),
+            "expected bulk pin announcement, got {polite}"
+        );
+        assert!(!polite.contains("Selection cleared"), "{polite}");
+
+        // 2. Bulk unpin the 2 pinned chats announces unpinned count.
+        click_with_mods("sidebar-thread-0", cmd_mod, window, cx);
+        window.render_frame(cx);
+        click_with_mods("sidebar-thread-1", cmd_mod, window, cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-pin", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Unpinned 2 chats"),
+            "expected bulk unpin announcement, got {polite}"
+        );
+        assert!(!polite.contains("Selection cleared"), "{polite}");
+
+        // 3. Bulk move 2 chats to folder "Work" announces folder move outcome.
+        click_with_mods("sidebar-thread-0", cmd_mod, window, cx);
+        window.render_frame(cx);
+        click_with_mods("sidebar-thread-1", cmd_mod, window, cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-move", cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-folder-0", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Moved 2 chats to Work"),
+            "expected bulk folder move announcement, got {polite}"
+        );
+        assert!(!polite.contains("Selection cleared"), "{polite}");
+
+        // 4. Bulk unfile 2 chats from folder "Work" announces removal from folder.
+        click_with_mods("sidebar-thread-0", cmd_mod, window, cx);
+        window.render_frame(cx);
+        click_with_mods("sidebar-thread-1", cmd_mod, window, cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-move", cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-unfile", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Removed 2 chats from folder"),
+            "expected bulk unfile announcement, got {polite}"
+        );
+        assert!(!polite.contains("Selection cleared"), "{polite}");
+
+        // 5. No-op bulk unfile on already-unfiled chats announces Selection cleared instead of silence.
+        click_with_mods("sidebar-thread-0", cmd_mod, window, cx);
+        window.render_frame(cx);
+        click_with_mods("sidebar-thread-1", cmd_mod, window, cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-move", cx);
+        window.render_frame(cx);
+        window.click("sidebar-bulk-unfile", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Selection cleared"),
+            "no-op bulk unfile must announce Selection cleared, got {polite}"
+        );
+        assert!(!polite.contains("Removed"), "{polite}");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_987_command_palette_actions_and_shortcut_reset_conflict_announce(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = true;
+    state.inspector_tab = shale_ui::state::InspectorTab::Overview;
+    state.sidebar_collapsed = false;
+    let (handle, view, _commands) = mount_window(cx, state);
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. OpenInspectorRequestTab expands collapsed Inspector and announces Inspector: Request.
+        view.update(cx, |v, cx| v.open_inspector_request_tab(window, cx));
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Inspector: Request"),
+            "expected Inspector: Request announcement from open_inspector_request_tab, got {polite}"
+        );
+        let after_open = view
+            .read(cx)
+            .state()
+            .polite_announcements
+            .region_text()
+            .to_owned();
+
+        // Re-invoking when already open on Request tab does not re-announce the tab switch.
+        view.update(cx, |v, cx| v.open_inspector_request_tab(window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().polite_announcements.region_text(),
+            after_open,
+            "no-op open_inspector_request_tab must not re-announce tab"
+        );
+
+        // 2. Archive / unarchive active chat via Command Palette emits localized announcements.
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        let palette_input = view.read(cx).palette_input().clone();
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Archive / unarchive active chat", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Archived 1 chat"),
+            "expected localized archive announcement, got {polite}"
+        );
+
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Archive / unarchive active chat", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("Unarchived 1 chat"),
+            "expected localized unarchive announcement, got {polite}"
+        );
+
+        // 3. Select all visible chats via Command Palette announces once and does not spam on no-op.
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Select all visible chats", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let polite = live_region_node_json("shale-status-announcer", window, cx);
+        assert!(
+            polite.contains("chats selected") || polite.contains("chat selected"),
+            "expected localized selection count announcement, got {polite}"
+        );
+        let after_select_all = view
+            .read(cx)
+            .state()
+            .polite_announcements
+            .region_text()
+            .to_owned();
+
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        palette_input.update(cx, |s, cx| {
+            s.set_value("Select all visible chats", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().polite_announcements.region_text(),
+            after_select_all,
+            "no-op Select all visible chats must not re-announce"
+        );
+
+        // 4. Resetting an unbound shortcut whose default chord was claimed by another action
+        //    emits an ASSERTIVE in-app shortcut conflict announcement.
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::Keybindings;
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        window.render_frame(cx);
+
+        scroll_settings_until_visible(window, "keybinding-unbind-shale::ToggleInspector", cx);
+        window.click("keybinding-unbind-shale::ToggleInspector", cx);
+        window.render_frame(cx);
+
+        scroll_settings_until_visible(
+            window,
+            "keybinding-record-shale::OpenInspectorRequestTab",
+            cx,
+        );
+        window.click("keybinding-record-shale::OpenInspectorRequestTab", cx);
+        window.render_frame(cx);
+        window.press(&mod_shortcut("i"), cx);
+        window.render_frame(cx);
+
+        scroll_settings_until_visible(window, "keybinding-reset-shale::ToggleInspector", cx);
+        window.click("keybinding-reset-shale::ToggleInspector", cx);
+        let assertive = live_region_node_json("shale-error-announcer", window, cx);
+        assert!(window.try_find("in-app-hotkey-conflict-banner").is_some());
+        assert!(
+            assertive.contains("In-app shortcut conflict")
+                && assertive.contains("Open Inspector Request tab"),
+            "expected assertive conflict announcement when Reset hits claimed default chord, got {assertive}"
+        );
+    })
+    .unwrap();
+}

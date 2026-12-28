@@ -383,6 +383,7 @@ impl ShaleRootView {
                 let key = ks.key.as_str();
                 if plain && key == "escape" {
                     self.state.recording_global_shortcut = false;
+                    self.state.announce_keybinding_recording_canceled();
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -396,6 +397,7 @@ impl ShaleRootView {
                 }
                 if let Some(problem) = unrecordable_key(ks, window.modifiers()) {
                     self.state.recording_global_shortcut = false;
+                    self.state.announce_global_shortcut_conflict(&problem);
                     self.state.global_shortcut_conflict = Some(problem);
                     cx.stop_propagation();
                     cx.notify();
@@ -430,6 +432,7 @@ impl ShaleRootView {
                 let key = ks.key.as_str();
                 if plain && key == "escape" {
                     self.state.recording_in_app_action = None;
+                    self.state.announce_keybinding_recording_canceled();
                     cx.stop_propagation();
                     cx.notify();
                     return;

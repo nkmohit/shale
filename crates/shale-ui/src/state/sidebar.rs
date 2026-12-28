@@ -805,6 +805,7 @@ impl ShaleUiState {
         if self.selected_conversation_ids.is_empty() {
             return;
         }
+        let prev_count = self.selected_conversation_ids.len();
         let visible: HashSet<ConversationId> = self
             .visible_sidebar_conversation_ids()
             .into_iter()
@@ -814,6 +815,9 @@ impl ShaleUiState {
         if self.selected_conversation_ids.is_empty() {
             self.last_selected_conversation_id = None;
             self.bulk_move_picker_open = false;
+        }
+        if self.selected_conversation_ids.len() != prev_count {
+            self.announce_sidebar_selection();
         }
     }
 
@@ -841,6 +845,7 @@ impl ShaleUiState {
         if self.selected_conversation_ids.is_empty() {
             self.bulk_move_picker_open = false;
         }
+        self.announce_sidebar_selection();
     }
 
     /// Selects the contiguous visible range between `last_selected_conversation_id` and `target`
@@ -851,6 +856,7 @@ impl ShaleUiState {
             self.toggle_select_conversation(target);
             return;
         };
+        let prev_count = self.selected_conversation_ids.len();
         let anchor_idx = self
             .last_selected_conversation_id
             .and_then(|anchor| visible.iter().position(|id| *id == anchor))
@@ -864,6 +870,9 @@ impl ShaleUiState {
             self.selected_conversation_ids.insert(id);
         }
         self.last_selected_conversation_id = Some(target);
+        if self.selected_conversation_ids.len() != prev_count {
+            self.announce_sidebar_selection();
+        }
     }
 
     /// Extends multi-selection one visible conversation row upward (`!forward`) or downward
@@ -950,14 +959,29 @@ impl ShaleUiState {
 
     /// Selects all currently visible conversations matching the active filter.
     pub fn select_all_visible_conversations(&mut self) {
+        let prev_count = self.selected_conversation_ids.len();
         let visible = self.visible_sidebar_conversation_ids();
         for id in visible {
             self.selected_conversation_ids.insert(id);
         }
+        if self.selected_conversation_ids.len() != prev_count {
+            self.announce_sidebar_selection();
+        }
     }
 
-    /// Clears multi-selection and closes the bulk move folder picker.
+    /// Clears multi-selection, closes the bulk move folder picker, and announces that selection
+    /// was cleared if any chats were selected.
     pub fn clear_conversation_selection(&mut self) {
+        let had_selection = !self.selected_conversation_ids.is_empty();
+        self.clear_conversation_selection_quiet();
+        if had_selection {
+            self.announce_sidebar_selection();
+        }
+    }
+
+    /// Clears multi-selection and closes the bulk move folder picker without announcing, used when
+    /// a bulk action emits its own confirmation announcement.
+    pub(crate) fn clear_conversation_selection_quiet(&mut self) {
         self.selected_conversation_ids.clear();
         self.last_selected_conversation_id = None;
         self.bulk_move_picker_open = false;

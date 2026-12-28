@@ -317,3 +317,62 @@ data-maintenance-compact-failed = Error al compactar: { $reason }
 data-maintenance-gc-clean = El almacenamiento de adjuntos es consistente ({ $blobs } blobs).
 data-maintenance-gc-summary = Se eliminaron { $deleted } blobs sin uso ({ $reclaimed }), se reconstruyeron { $rebuilt } enlaces, se eliminaron { $stale } enlaces obsoletos, { $dangling } referencias huérfanas.
 data-maintenance-gc-summary-unreadable = Se eliminaron { $deleted } blobs sin uso ({ $reclaimed }), se reconstruyeron { $rebuilt } enlaces, se eliminaron { $stale } enlaces obsoletos, { $dangling } referencias huérfanas, { $unreadable } filas de mensajes ilegibles conservadas.
+
+## Anuncios para lector de pantalla
+
+a11y-arena-blind-on = Modo ciego activado
+a11y-arena-blind-off = Modo ciego desactivado
+a11y-arena-blind-revealed = Identidades de los modelos reveladas
+a11y-sidebar-selection-count =
+    { $count ->
+        [one] { $count } chat seleccionado
+       *[other] { $count } chats seleccionados
+    }
+a11y-sidebar-selection-cleared = Selección limpiada
+a11y-sidebar-archived =
+    { $count ->
+        [one] { $count } chat archivado
+       *[other] { $count } chats archivados
+    }
+a11y-sidebar-unarchived =
+    { $count ->
+        [one] { $count } chat desarchivado
+       *[other] { $count } chats desarchivados
+    }
+a11y-sidebar-pinned =
+    { $count ->
+        [one] { $count } chat fijado
+       *[other] { $count } chats fijados
+    }
+a11y-sidebar-unpinned =
+    { $count ->
+        [one] { $count } chat desfijado
+       *[other] { $count } chats desfijados
+    }
+a11y-sidebar-moved-to-folder =
+    { $count ->
+        [one] { $count } chat movido a { $folder }
+       *[other] { $count } chats movidos a { $folder }
+    }
+a11y-sidebar-unfiled =
+    { $count ->
+        [one] { $count } chat quitado de la carpeta
+       *[other] { $count } chats quitados de la carpeta
+    }
+a11y-sidebar-tag-added = Etiqueta { $tag } añadida
+a11y-sidebar-tag-removed = Etiqueta { $tag } quitada
+a11y-inspector-tab-overview = Inspector: Resumen
+a11y-inspector-tab-message = Inspector: Mensaje
+a11y-inspector-tab-request = Inspector: Solicitud
+a11y-inspector-request-loading = Cargando instantánea de solicitud…
+a11y-inspector-request-loaded = Instantánea de solicitud cargada
+a11y-inspector-request-unavailable = No hay instantánea de solicitud registrada
+a11y-keybinding-recording-global = Grabando atajo global. Pulsa las teclas o Escape para cancelar.
+a11y-keybinding-recording-action = Grabando atajo para { $action }. Pulsa las teclas o Escape para cancelar.
+a11y-keybinding-recording-canceled = Grabación de atajo cancelada
+a11y-keybinding-global-saved = Atajo global guardado: { $shortcut }
+a11y-keybinding-action-saved = Atajo guardado para { $action }: { $shortcut }
+a11y-keybinding-action-reset = Atajo restablecido para { $action }
+a11y-keybinding-all-reset = Todos los atajos restablecidos a los valores predeterminados
+a11y-keybinding-global-conflict = Conflicto de atajo global: { $message }
+a11y-keybinding-in-app-conflict = Conflicto de atajo en la aplicación: { $message }

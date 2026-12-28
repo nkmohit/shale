@@ -313,3 +313,34 @@ data-maintenance-compact-failed = 圧縮に失敗しました: { $reason }
 data-maintenance-gc-clean = 添付ストレージは正常です ({ $blobs } 個の BLOB)。
 data-maintenance-gc-summary = 未使用 BLOB { $deleted } 件 ({ $reclaimed }) を削除、リンク { $rebuilt } 件を再構築、古いリンク { $stale } 件を削除、未解決参照 { $dangling } 件。
 data-maintenance-gc-summary-unreadable = 未使用 BLOB { $deleted } 件 ({ $reclaimed }) を削除、リンク { $rebuilt } 件を再構築、古いリンク { $stale } 件を削除、未解決参照 { $dangling } 件、読み取り不能なメッセージ行 { $unreadable } 件を保持。
+
+## スクリーンリーダー読み上げ
+
+a11y-arena-blind-on = ブラインドモードオン
+a11y-arena-blind-off = ブラインドモードオフ
+a11y-arena-blind-revealed = モデル名を表示しました
+a11y-sidebar-selection-count = { $count } 件のチャットを選択中
+a11y-sidebar-selection-cleared = 選択を解除しました
+a11y-sidebar-archived = { $count } 件のチャットをアーカイブしました
+a11y-sidebar-unarchived = { $count } 件のチャットのアーカイブを解除しました
+a11y-sidebar-pinned = { $count } 件のチャットをピン留めしました
+a11y-sidebar-unpinned = { $count } 件のチャットのピン留めを外しました
+a11y-sidebar-moved-to-folder = { $count } 件のチャットをフォルダー { $folder } に移動しました
+a11y-sidebar-unfiled = { $count } 件のチャットをフォルダーから出しました
+a11y-sidebar-tag-added = タグ { $tag } を追加しました
+a11y-sidebar-tag-removed = タグ { $tag } を削除しました
+a11y-inspector-tab-overview = インスペクター: 概要
+a11y-inspector-tab-message = インスペクター: メッセージ
+a11y-inspector-tab-request = インスペクター: リクエスト
+a11y-inspector-request-loading = リクエストスナップショットを読み込み中…
+a11y-inspector-request-loaded = リクエストスナップショットを読み込みました
+a11y-inspector-request-unavailable = 記録されたリクエストスナップショットはありません
+a11y-keybinding-recording-global = グローバルショートカットを記録中。キーを押すか、Escape でキャンセルします。
+a11y-keybinding-recording-action = { $action } のショートカットを記録中。キーを押すか、Escape でキャンセルします。
+a11y-keybinding-recording-canceled = ショートカットの記録をキャンセルしました
+a11y-keybinding-global-saved = グローバルショートカットを保存しました: { $shortcut }
+a11y-keybinding-action-saved = { $action } のショートカットを保存しました: { $shortcut }
+a11y-keybinding-action-reset = { $action } のショートカットをリセットしました
+a11y-keybinding-all-reset = すべてのショートカットを既定値にリセットしました
+a11y-keybinding-global-conflict = グローバルショートカットの競合: { $message }
+a11y-keybinding-in-app-conflict = アプリ内ショートカットの競合: { $message }

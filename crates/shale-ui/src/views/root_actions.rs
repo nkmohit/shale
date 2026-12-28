@@ -1100,11 +1100,7 @@ impl ShaleRootView {
             conversation_id: conv_id,
             archived: next_archived,
         });
-        self.state.announce(if next_archived {
-            "Archived chat"
-        } else {
-            "Unarchived chat"
-        });
+        self.state.announce_chats_archived(1, next_archived);
         cx.notify();
     }
 
@@ -1216,11 +1212,6 @@ impl ShaleRootView {
         }
         self.state.select_all_visible_conversations();
         self.sidebar_list_focus.focus(window, cx);
-        let count = self.state.selected_conversation_ids.len();
-        self.state.announce(format!(
-            "{} selected",
-            crate::theme::count_label(count as u64, "chat", "chats")
-        ));
         cx.notify();
     }
 }

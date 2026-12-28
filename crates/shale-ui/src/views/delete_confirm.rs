@@ -338,7 +338,7 @@ impl ShaleRootView {
         let id_set: std::collections::HashSet<ConversationId> =
             conversation_ids.iter().copied().collect();
         self.state.conversations.retain(|c| !id_set.contains(&c.id));
-        self.state.clear_conversation_selection();
+        self.state.clear_conversation_selection_quiet();
         self.state.bump_sidebar_generation();
         if self
             .state

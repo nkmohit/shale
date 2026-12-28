@@ -313,3 +313,34 @@ data-maintenance-compact-failed = 压缩失败: { $reason }
 data-maintenance-gc-clean = 附件存储状态一致 (共 { $blobs } 个 Blob)。
 data-maintenance-gc-summary = 已清理 { $deleted } 个未引用 Blob ({ $reclaimed })，重建 { $rebuilt } 条链接，移除 { $stale } 条过期链接，发现 { $dangling } 条悬空引用。
 data-maintenance-gc-summary-unreadable = 已清理 { $deleted } 个未引用 Blob ({ $reclaimed })，重建 { $rebuilt } 条链接，移除 { $stale } 条过期链接，发现 { $dangling } 条悬空引用，保留 { $unreadable } 条无法读取的消息记录。
+
+## 屏幕阅读器播报
+
+a11y-arena-blind-on = 盲测模式已开启
+a11y-arena-blind-off = 盲测模式已关闭
+a11y-arena-blind-revealed = 已显示模型名称
+a11y-sidebar-selection-count = 已选择 { $count } 个对话
+a11y-sidebar-selection-cleared = 已清除选择
+a11y-sidebar-archived = 已归档 { $count } 个对话
+a11y-sidebar-unarchived = 已取消归档 { $count } 个对话
+a11y-sidebar-pinned = 已置顶 { $count } 个对话
+a11y-sidebar-unpinned = 已取消置顶 { $count } 个对话
+a11y-sidebar-moved-to-folder = 已将 { $count } 个对话移至文件夹 { $folder }
+a11y-sidebar-unfiled = 已将 { $count } 个对话移出文件夹
+a11y-sidebar-tag-added = 已添加标签 { $tag }
+a11y-sidebar-tag-removed = 已移除标签 { $tag }
+a11y-inspector-tab-overview = 检查器：概览
+a11y-inspector-tab-message = 检查器：消息
+a11y-inspector-tab-request = 检查器：请求
+a11y-inspector-request-loading = 正在加载请求快照…
+a11y-inspector-request-loaded = 请求快照已加载
+a11y-inspector-request-unavailable = 未记录请求快照
+a11y-keybinding-recording-global = 正在录制全局快捷键。请按键，或按 Escape 取消。
+a11y-keybinding-recording-action = 正在为 { $action } 录制快捷键。请按键，或按 Escape 取消。
+a11y-keybinding-recording-canceled = 已取消快捷键录制
+a11y-keybinding-global-saved = 已保存全局快捷键：{ $shortcut }
+a11y-keybinding-action-saved = 已保存 { $action } 的快捷键：{ $shortcut }
+a11y-keybinding-action-reset = 已重置 { $action } 的快捷键
+a11y-keybinding-all-reset = 已将所有快捷键重置为默认
+a11y-keybinding-global-conflict = 全局快捷键冲突：{ $message }
+a11y-keybinding-in-app-conflict = 应用内快捷键冲突：{ $message }

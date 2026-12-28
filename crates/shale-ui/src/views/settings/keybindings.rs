@@ -195,6 +195,11 @@ impl ShaleRootView {
                                                     !this.state.recording_global_shortcut;
                                                 if this.state.recording_global_shortcut {
                                                     this.focus_handle.focus(window, cx);
+                                                    this.state
+                                                        .announce_keybinding_recording_global();
+                                                } else {
+                                                    this.state
+                                                        .announce_keybinding_recording_canceled();
                                                 }
                                                 cx.notify();
                                             })),
@@ -466,6 +471,7 @@ impl ShaleRootView {
                     let reset_id = SharedString::from(format!("keybinding-reset-{action_name}"));
                     let record_action = action_name.to_owned();
                     let unbind_action = action_name.to_owned();
+                    let record_label = label.clone();
                     let reset_action = action_name.to_owned();
                     let record_a11y = if is_recording {
                         format!("Stop recording shortcut for {label}")
@@ -566,10 +572,16 @@ impl ShaleRootView {
                                                     == Some(record_action.as_str())
                                                 {
                                                     this.state.recording_in_app_action = None;
+                                                    this.state
+                                                        .announce_keybinding_recording_canceled();
                                                 } else {
                                                     this.state.recording_in_app_action =
                                                         Some(record_action.clone());
                                                     this.focus_handle.focus(window, cx);
+                                                    this.state
+                                                        .announce_keybinding_recording_action(
+                                                            &record_label,
+                                                        );
                                                 }
                                                 cx.notify();
                                             })),
