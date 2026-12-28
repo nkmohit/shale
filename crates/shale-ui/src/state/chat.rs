@@ -53,6 +53,8 @@ pub(super) struct ActivePathCache {
     /// Message last known to be generating anywhere in the tree, on or off the active path.
     /// Readers must re-check its status, which changes in place without a rebuild.
     pub(super) generating_message_id: Option<MessageId>,
+    /// Latest message on the active path known to be generating.
+    pub(super) active_streaming_message_id: Option<MessageId>,
     /// Row whose sibling group contains the generating branch, when that branch is not the
     /// one being viewed.
     generating_branch_row: Option<usize>,
@@ -106,6 +108,7 @@ impl ActivePathCache {
         self.generating_message_id = Some(message_id);
         self.generating_branch_row = None;
         if self.row_index_by_id.contains_key(&message_id) {
+            self.active_streaming_message_id = Some(message_id);
             return;
         }
         let mut cursor = message_id;
@@ -198,6 +201,7 @@ impl ActivePathCache {
         self.images_before_row.clear();
         self.images_before_row.push(ImageUsage::default());
         self.generating_message_id = None;
+        self.active_streaming_message_id = None;
         self.generating_branch_row = None;
         self.streaming_tokens = None;
 
@@ -248,14 +252,16 @@ impl ActivePathCache {
                     if self.first_branched_row.is_none() && sibling_count > 1 {
                         self.first_branched_row = Some(ix);
                     }
-                    if self.first_pending_tool_call.is_none()
-                        && msg.status.is_in_progress()
-                        && let Some(tc) = msg
-                            .tool_calls
-                            .iter()
-                            .find(|tc| tc.approval == shale_core::ToolApprovalState::Pending)
-                    {
-                        self.first_pending_tool_call = Some((msg.id, tc.id));
+                    if msg.status.is_in_progress() {
+                        self.active_streaming_message_id = Some(msg.id);
+                        if self.first_pending_tool_call.is_none()
+                            && let Some(tc) = msg
+                                .tool_calls
+                                .iter()
+                                .find(|tc| tc.approval == shale_core::ToolApprovalState::Pending)
+                        {
+                            self.first_pending_tool_call = Some((msg.id, tc.id));
+                        }
                     }
 
                     self.nodes.push(ActivePathNode {
@@ -552,25 +558,22 @@ impl ShaleUiState {
         let tree = self.active_tree.as_ref()?;
         self.ensure_active_path_cache();
         let cache = self.active_path_cache.borrow();
+        let is_in_progress = |message_id: MessageId| {
+            tree.get(message_id)
+                .is_some_and(|msg| msg.status.is_in_progress())
+        };
+        // Check the active leaf first (also catches in-place status mutations on the tail
+        // without rebuilding the cache), then the tracked active-path streaming message,
+        // then any generating message on another branch — all in O(1) time.
+        if let Some(last) = cache.nodes.last()
+            && is_in_progress(last.message_id)
+        {
+            return Some(last.message_id);
+        }
         cache
-            .nodes
-            .iter()
-            .rev()
-            .find(|node| {
-                tree.get(node.message_id).is_some_and(|msg| {
-                    matches!(
-                        msg.status,
-                        MessageStatus::Pending | MessageStatus::Streaming
-                    )
-                })
-            })
-            .map(|node| node.message_id)
-            .or_else(|| {
-                cache.generating_message_id.filter(|&message_id| {
-                    tree.get(message_id)
-                        .is_some_and(|msg| msg.status.is_in_progress())
-                })
-            })
+            .active_streaming_message_id
+            .filter(|&id| is_in_progress(id))
+            .or_else(|| cache.generating_message_id.filter(|&id| is_in_progress(id)))
     }
 
     /// Returns the reply generating on a branch other than the viewed one, with the active-path

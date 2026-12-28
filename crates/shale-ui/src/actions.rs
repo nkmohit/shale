@@ -942,16 +942,49 @@ pub(crate) fn default_shortcut_label(action_name: &str) -> Option<String> {
         .map(|keystroke| format_keystroke(keystroke, is_mac))
 }
 
+#[derive(Default)]
+struct ShortcutLabelCache {
+    keymap: std::rc::Weak<std::cell::RefCell<gpui_kit::Keymap>>,
+    version: gpui_kit::KeymapVersion,
+    labels: std::collections::HashMap<&'static str, Option<String>>,
+}
+
 /// Returns the highest-precedence active shortcut label for `action` from the live GPUI keymap.
 /// Returns `None` when `action` currently has no active binding.
 pub(crate) fn live_shortcut_label(cx: &App, action: &dyn Action) -> Option<String> {
-    let is_mac = cfg!(target_os = "macos");
-    let keymap = cx.key_bindings();
-    let keymap = keymap.borrow();
-    keymap
-        .bindings_for_action(action)
-        .next_back()
-        .map(|binding| format_binding(binding, is_mac))
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CACHE: RefCell<ShortcutLabelCache> = RefCell::new(ShortcutLabelCache::default());
+    }
+
+    let keymap_rc = cx.key_bindings();
+    let keymap = keymap_rc.borrow();
+    let version = keymap.version();
+    let action_name = action.name();
+
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let same_keymap = cache
+            .keymap
+            .upgrade()
+            .is_some_and(|prev| Rc::ptr_eq(&prev, &keymap_rc));
+        if !same_keymap || cache.version != version {
+            cache.keymap = Rc::downgrade(&keymap_rc);
+            cache.version = version;
+            cache.labels.clear();
+        }
+        if let Some(cached) = cache.labels.get(action_name) {
+            return cached.clone();
+        }
+        let is_mac = cfg!(target_os = "macos");
+        let label = keymap
+            .bindings_for_action(action)
+            .next_back()
+            .map(|binding| format_binding(binding, is_mac));
+        cache.labels.insert(action_name, label.clone());
+        label
+    })
 }
 
 /// Returns the live shortcut label for preset slot `1..=9`.
@@ -2291,5 +2324,67 @@ mod tests {
             "shale::ToggleSidebar"
         ));
         assert!(unbind_blocks.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn live_shortcut_label_invalidates_on_equal_count_in_place_keymap_mutation(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let is_mac = cfg!(target_os = "macos");
+        cx.update(|cx| {
+            cx.clear_key_bindings();
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-shift-a",
+                ToggleSidebar,
+                Some("Shale"),
+            )]);
+            assert_eq!(
+                live_shortcut_label(cx, &ToggleSidebar),
+                Some(format_keystroke("ctrl-shift-a", is_mac))
+            );
+
+            // Replace in place with the exact same binding count without calling apply_keybindings.
+            cx.clear_key_bindings();
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-shift-z",
+                ToggleSidebar,
+                Some("Shale"),
+            )]);
+            assert_eq!(
+                live_shortcut_label(cx, &ToggleSidebar),
+                Some(format_keystroke("ctrl-shift-z", is_mac))
+            );
+        });
+    }
+
+    #[test]
+    fn live_shortcut_label_invalidates_across_distinct_app_keymaps_on_same_thread() {
+        let is_mac = cfg!(target_os = "macos");
+
+        {
+            let app1 = gpui_kit::TestAppContext::single();
+            app1.update(|cx| {
+                cx.clear_key_bindings();
+                cx.bind_keys([KeyBinding::new("ctrl-shift-j", NewChat, Some("Shale"))]);
+                assert_eq!(
+                    live_shortcut_label(cx, &NewChat),
+                    Some(format_keystroke("ctrl-shift-j", is_mac))
+                );
+            });
+        }
+
+        // A freshly allocated App on the same thread with the same binding count must not get a
+        // stale pointer-ABA cache hit from the dropped App above.
+        {
+            let app2 = gpui_kit::TestAppContext::single();
+            app2.update(|cx| {
+                cx.clear_key_bindings();
+                cx.bind_keys([KeyBinding::new("ctrl-shift-k", NewChat, Some("Shale"))]);
+                assert_eq!(
+                    live_shortcut_label(cx, &NewChat),
+                    Some(format_keystroke("ctrl-shift-k", is_mac))
+                );
+            });
+        }
     }
 }

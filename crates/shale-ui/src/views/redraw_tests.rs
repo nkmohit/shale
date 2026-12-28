@@ -405,3 +405,557 @@ fn the_caret_does_not_redraw_an_idle_or_inactive_window(cx: &mut TestAppContext)
     assert!(composer_is_focused(cx));
     assert_eq!(renders_in_seconds(cx, 3), 0, "sent to the background");
 }
+
+#[gpui_kit::test]
+fn managed_stream_observer_ignores_fade_ticks_and_non_layout_notifications(
+    cx: &mut TestAppContext,
+) {
+    let (tree, conversation_id, reply_id) =
+        reply_tree("Initial paragraph.", None, MessageStatus::Streaming);
+    let mut state = ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view) = mount(cx, state);
+
+    // Settle initial entrance animations and deactivate window so composer caret blinks do not
+    // interfere with counting stream-fade redraws.
+    VisualTestContext::from_window(handle.into(), cx).deactivate_window();
+    pass_frames(cx, handle, FRAMES_PER_SECOND);
+
+    // Push a streaming delta so stream_fade starts its 33 ms tick cycle (`reduced_motion = false`).
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id: reply_id,
+                    text_delta: " More streamed words.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Observe notifications on TextViewState, MessageScroller, and ShaleRootView directly so
+    // we distinguish GPUI's ancestor view repaint from our observer calling `remeasure_items`
+    // and `ShaleRootView::cx.notify()`.
+    let (managed_state, scroller) = cx.read_entity(&view, |v, _| {
+        (
+            v.streaming_text_view
+                .as_ref()
+                .expect("managed streaming TextViewState must exist")
+                .state
+                .clone(),
+            v.scroller.clone(),
+        )
+    });
+    let state_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let scroller_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let root_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let _subs = cx.update(|cx| {
+        let sn = state_notifies.clone();
+        let scn = scroller_notifies.clone();
+        let rn = root_notifies.clone();
+        (
+            cx.observe(&managed_state, move |_, _| sn.set(sn.get() + 1)),
+            cx.observe(&scroller, move |_, _| scn.set(scn.get() + 1)),
+            cx.observe(&view, move |_, _| rn.set(rn.get() + 1)),
+        )
+    });
+
+    // Direct non-layout notifications on TextViewState (hover, selection drag, fade tick)
+    // leave RenderedText unchanged and must trigger zero scroller remeasures or root notifies.
+    for _ in 0..10 {
+        managed_state.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+    assert_eq!(state_notifies.get(), 10);
+    assert_eq!(
+        scroller_notifies.get(),
+        0,
+        "non-layout TextViewState notifications must not remeasure MessageScroller"
+    );
+    assert_eq!(
+        root_notifies.get(),
+        0,
+        "non-layout TextViewState notifications must not notify ShaleRootView"
+    );
+
+    // Advancing the simulated clock by one 33 ms STREAM_FADE_TICK wakes the fade timer
+    // scheduled during the render above; TextViewState must notify without triggering a
+    // MessageScroller remeasure or a ShaleRootView notification.
+    let before_fade_state = state_notifies.get();
+    cx.executor().advance_clock(Duration::from_millis(33));
+    cx.run_until_parked();
+    assert!(
+        state_notifies.get() > before_fade_state,
+        "expected 33 ms stream_fade tick to notify TextViewState"
+    );
+    assert_eq!(
+        scroller_notifies.get(),
+        0,
+        "33 ms stream_fade tick must not remeasure MessageScroller"
+    );
+    assert_eq!(
+        root_notifies.get(),
+        0,
+        "33 ms stream_fade tick must not notify ShaleRootView"
+    );
+
+    // A genuine StreamDelta whose parse commits MUST still remeasure the row and notify
+    // ShaleRootView via the filtered observer.
+    let before_delta_root = root_notifies.get();
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id: reply_id,
+                    text_delta: "\n\nAnother paragraph.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        scroller_notifies.get() >= 1,
+        "committed StreamDelta parse must remeasure MessageScroller"
+    );
+    assert!(
+        root_notifies.get() > before_delta_root,
+        "committed StreamDelta parse must notify ShaleRootView"
+    );
+}
+
+#[gpui_kit::test]
+fn finished_large_reply_retains_text_view_state_and_reuses_it_on_continue_reply(
+    cx: &mut TestAppContext,
+) {
+    // Exceed gpui-kit's 4 KiB synchronous parse threshold so recreating TextViewState would blank.
+    let long_body =
+        "Long streamed paragraph with enough bytes to exceed four kilobytes.\n".repeat(80);
+    assert!(long_body.len() > 4096);
+
+    let (tree, conversation_id, reply_id) = reply_tree("", None, MessageStatus::Streaming);
+    let mut state = ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view) = mount(cx, state);
+
+    // Stream the >4 KiB body and wait for the background parse to commit.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id: reply_id,
+                    text_delta: long_body.clone(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let (entity_id_before, is_parsing_before) = cx.read_entity(&view, |v, cx| {
+        let m = v
+            .streaming_text_view
+            .as_ref()
+            .expect("managed stream view during streaming");
+        assert!(m.observer.is_some());
+        (m.state.entity_id(), m.state.read(cx).is_parsing())
+    });
+    assert!(!is_parsing_before);
+
+    // Finish (Cancelled, as when user stops a long reply): TextViewState must be retained with
+    // zero blanking and its observer dropped once settled.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id,
+                    message_id: reply_id,
+                    usage: None,
+                    latency: None,
+                    pricing: None,
+                    status: MessageStatus::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+
+    // Reset mounted_once and render a frame to prove message_row.rs mounts the retained entity.
+    view.update(cx, |v, _| {
+        if let Some(m) = v.streaming_text_view.as_ref() {
+            m.mounted_once.set(false);
+        }
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.read_entity(&view, |v, cx| {
+        let m = v
+            .streaming_text_view
+            .as_ref()
+            .expect("TextViewState must be retained across StreamFinished");
+        assert_eq!(m.state.entity_id(), entity_id_before);
+        assert!(
+            m.observer.is_none(),
+            "observer must be dropped once finished reply is settled"
+        );
+        assert!(
+            !m.state.read(cx).is_parsing(),
+            "retained >4 KiB reply must not blank/reparse on StreamFinished"
+        );
+        assert!(
+            m.mounted_once.get(),
+            "message_row must render the retained finished TextViewState"
+        );
+    });
+
+    // Metadata updates (such as auto-title ConversationUpdated) must not drop the retained entity.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            let mut conv = view
+                .state
+                .active_tree
+                .as_ref()
+                .expect("active_tree")
+                .conversation()
+                .clone();
+            conv.title = "Auto-titled conversation".into();
+            view.apply_core_event(
+                CoreEvent::ConversationUpdated { conversation: conv },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.read_entity(&view, |v, _| {
+        let m = v
+            .streaming_text_view
+            .as_ref()
+            .expect("ConversationUpdated without branch change must keep retained view");
+        assert_eq!(m.state.entity_id(), entity_id_before);
+    });
+
+    // ContinueReply emits an empty StreamDelta followed by resumed chunks: must reuse the exact
+    // same TextViewState entity and re-attach the observer cleanly.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id: reply_id,
+                    text_delta: String::new(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            view.apply_core_event(
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id: reply_id,
+                    text_delta: "\nResumed tail.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.read_entity(&view, |v, cx| {
+        let m = v
+            .streaming_text_view
+            .as_ref()
+            .expect("ContinueReply must reuse retained TextViewState");
+        assert_eq!(m.state.entity_id(), entity_id_before);
+        assert!(
+            m.observer.is_some(),
+            "ContinueReply must re-attach the observer"
+        );
+        assert!(!m.state.read(cx).is_parsing());
+        assert!(
+            m.state
+                .read(cx)
+                .rendered_text()
+                .source()
+                .ends_with("\nResumed tail."),
+            "resumed delta must be committed into the reused TextViewState"
+        );
+    });
+
+    // Back-to-back StreamDelta + StreamFinished (before the background parse commits) must keep
+    // observing until the final chunk lands, then automatically drop the observer while retaining
+    // the TextViewState.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id: reply_id,
+                    text_delta: "\nFinal back-to-back line.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            view.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id,
+                    message_id: reply_id,
+                    usage: None,
+                    latency: None,
+                    pricing: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.read_entity(&view, |v, cx| {
+        let m = v
+            .streaming_text_view
+            .as_ref()
+            .expect("retained view after back-to-back StreamFinished");
+        assert_eq!(m.state.entity_id(), entity_id_before);
+        assert!(
+            m.observer.is_none(),
+            "settling observer must detach once final parse commits"
+        );
+        assert!(
+            m.state
+                .read(cx)
+                .rendered_text()
+                .source()
+                .ends_with("\nFinal back-to-back line."),
+            "final back-to-back chunk must be committed"
+        );
+    });
+
+    // Switching to another conversation clears the retained TextViewState.
+    let (other_tree, _, _) = reply_tree("Other chat", None, MessageStatus::Complete);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(other_tree),
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    assert!(cx.read_entity(&view, |v, _| v.streaming_text_view.is_none()));
+}
+
+#[gpui_kit::test]
+fn background_and_multi_window_events_do_not_disrupt_active_stream_and_branch_switches_sync(
+    cx: &mut TestAppContext,
+) {
+    let long_body = "Active window streaming content over four kilobytes.\n".repeat(90);
+    let (mut tree_a, conv_a, reply_a) = reply_tree(&long_body, None, MessageStatus::Streaming);
+    let prompt_a = tree_a
+        .get(reply_a)
+        .expect("reply_a")
+        .parent_id
+        .expect("prompt_a");
+    let alt_reply = Message::assistant(
+        conv_a,
+        Some(prompt_a),
+        ProviderKind::OpenAiCompatible,
+        "local-model",
+        "Alternative completed branch.",
+        MessageStatus::Complete,
+    );
+    let alt_reply_id = alt_reply.id;
+    tree_a
+        .insert_branches(vec![alt_reply], None)
+        .expect("insert alt branch");
+
+    let mut state = ShaleUiState::default();
+    state.multi_window_scoped = true;
+    state.active_tree = Some(tree_a);
+    let (handle, view) = mount(cx, state);
+    cx.run_until_parked();
+
+    let entity_id_a = cx.read_entity(&view, |v, _| {
+        v.streaming_text_view
+            .as_ref()
+            .expect("active stream view")
+            .state
+            .entity_id()
+    });
+
+    // Background conversation B events must never reset or replace Window 1's active stream.
+    let (tree_b, conv_b, reply_b) = reply_tree("Window 2 chat", None, MessageStatus::Complete);
+    let bg_events = [
+        CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b.clone()),
+        },
+        CoreEvent::ConversationCreated {
+            request_id: Some(999_999),
+            tree: Box::new(tree_b),
+        },
+        CoreEvent::StreamFinished {
+            conversation_id: conv_b,
+            message_id: reply_b,
+            usage: None,
+            latency: None,
+            pricing: None,
+            status: MessageStatus::Complete,
+        },
+        CoreEvent::StreamError {
+            conversation_id: conv_b,
+            message_id: reply_b,
+            error: "bg err".into(),
+            error_kind: None,
+            usage: None,
+        },
+        CoreEvent::StreamTextWasReasoning {
+            conversation_id: conv_b,
+            message_id: reply_b,
+            content_start: 0,
+        },
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_b,
+            message_id: reply_b,
+            active_leaf: None,
+        },
+        CoreEvent::ConversationDeleted {
+            conversation_id: conv_b,
+        },
+    ];
+    for event in bg_events {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_core_event(event, window, cx);
+            });
+        })
+        .unwrap();
+        cx.read_entity(&view, |v, _| {
+            let m = v
+                .streaming_text_view
+                .as_ref()
+                .expect("background/other-window event must not clear active stream view");
+            assert_eq!(m.state.entity_id(), entity_id_a);
+            assert!(m.observer.is_some());
+        });
+    }
+
+    // Optimistic switch_branch away from the streaming branch clears streaming_text_view.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.switch_branch(conv_a, reply_a, 1, window, cx);
+        });
+    })
+    .unwrap();
+    assert!(
+        cx.read_entity(&view, |v, _| v.streaming_text_view.is_none()),
+        "switching branch off streaming message must clear streaming_text_view"
+    );
+
+    // Optimistic select_branch_node back onto the streaming branch re-adopts it.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_branch_node(conv_a, reply_a, window, cx);
+        });
+    })
+    .unwrap();
+    assert_eq!(
+        cx.read_entity(&view, |v, _| {
+            v.streaming_text_view.as_ref().map(|m| m.message_id)
+        }),
+        Some(reply_a),
+        "selecting streaming branch node must re-adopt streaming_text_view"
+    );
+
+    // CoreEvent::BranchesAdded switching active_leaf off the streaming branch clears it.
+    let third_reply = Message::assistant(
+        conv_a,
+        Some(prompt_a),
+        ProviderKind::OpenAiCompatible,
+        "local-model",
+        "Third branch leaf.",
+        MessageStatus::Complete,
+    );
+    let third_id = third_reply.id;
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::BranchesAdded {
+                    conversation_id: conv_a,
+                    messages: vec![third_reply],
+                    active_leaf: Some(third_id),
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    assert!(
+        cx.read_entity(&view, |v, _| v.streaming_text_view.is_none()),
+        "BranchesAdded changing active_leaf off streaming message must clear streaming_text_view"
+    );
+
+    // Switch back to streaming branch and verify deleting that message clears streaming_text_view.
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_branch_node(conv_a, reply_a, window, cx);
+        });
+    })
+    .unwrap();
+    assert!(cx.read_entity(&view, |v, _| v.streaming_text_view.is_some()));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::MessageDeleted {
+                    conversation_id: conv_a,
+                    message_id: reply_a,
+                    active_leaf: Some(alt_reply_id),
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    assert!(
+        cx.read_entity(&view, |v, _| v.streaming_text_view.is_none()),
+        "MessageDeleted removing the managed message must clear streaming_text_view"
+    );
+}

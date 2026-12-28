@@ -246,6 +246,36 @@ struct PromotedAnswer {
     pricing: Option<shale_core::ReplyPricing>,
 }
 
+/// Managed `TextViewState` for the actively streaming (or most recently finished) assistant
+/// message on the active branch.
+///
+/// Feeding `CoreEvent::StreamDelta` directly into this entity lets the background Markdown
+/// parser start immediately and notify the root view once the parsed update commits, avoiding
+/// a wasted full-window redraw showing stale text before the delta reaches `TextView`.
+/// Retaining the entity across `StreamFinished`/`StreamError` (while dropping its observer
+/// once settled) prevents >4 KiB replies from flashing blank, losing selection, or jumping
+/// scroll position on completion or `ContinueReply`.
+pub(crate) struct ManagedStreamTextView {
+    pub(crate) conversation_id: ConversationId,
+    pub(crate) message_id: MessageId,
+    pub(crate) state: Entity<gpui_kit::base::text::TextViewState>,
+    /// Exact byte length of `msg.content` already fed into `state` on the plain path
+    /// (and checked against `msg.content.len()` before mounting `state` in `message_row.rs`).
+    pub(crate) synced_len: usize,
+    /// True once the message entered rich-block mode; `state` stays alive as chunk 0 so
+    /// long streaming replies never blank across the plain-to-rich transition.
+    pub(crate) in_rich_mode: bool,
+    /// True once `state` has been mounted in at least one rendered frame so style, actions,
+    /// code highlighter, and stream-fade motion are attached.
+    pub(crate) mounted_once: Cell<bool>,
+    /// Expected chunk 0 byte length when waiting for a final in-flight background parse to
+    /// commit after `StreamFinished`/`StreamError`; once reached, [`Self::observer`] drops.
+    pub(crate) settle_chunk_len: Option<usize>,
+    /// Filtered `TextViewState` observer active while streaming (or while a final background
+    /// parse settles); `None` once finished and settled.
+    pub(crate) observer: Option<Subscription>,
+}
+
 /// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
 pub struct ShaleRootView {
     pub state: ShaleUiState,
@@ -314,6 +344,7 @@ pub struct ShaleRootView {
     pub(crate) artifact_code_scroll_key: ArtifactCodeScrollKey,
     pub(crate) artifact_code_layout_cache: RefCell<artifact_pane::ArtifactCodeLayoutCache>,
     pub(crate) scroller: Entity<MessageScrollerState>,
+    pub(crate) streaming_text_view: Option<ManagedStreamTextView>,
     /// Zoom at which the rows of [`Self::scroller`] were last measured.
     pub(crate) measured_message_zoom: UiFontScale,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
@@ -555,6 +586,7 @@ impl ShaleRootView {
         if let Ok(mut cache) = self.artifact_code_layout_cache.try_borrow_mut() {
             *cache = Default::default();
         }
+        self.streaming_text_view = None;
         rich_blocks::clear_rich_block_caches();
         artifact_pane::clear_highlight_cache();
     }

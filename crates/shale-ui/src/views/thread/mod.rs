@@ -1,5 +1,6 @@
 //! Virtualized flat chat thread using `MessageScroller`, streaming Markdown, sparkline, citations, and MCP cards.
 
+mod code_highlight;
 mod find_bar;
 #[cfg(test)]
 mod in_chat_find_highlight_tests;
@@ -23,13 +24,16 @@ use crate::theme::{ShaleFocusRingExt as _, ShalePalette, UiFontScale};
 use crate::views::ShaleRootView;
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
+pub(crate) use code_highlight::shared_code_block_highlighter;
 #[cfg(test)]
 pub(crate) use find_bar::find_view_markdown;
 pub use markdown::{
     build_blockquote_style, build_markdown_style, build_markdown_style_with_typography,
     code_block_copy_actions,
 };
-pub(crate) use markdown::{code_block_actions_with_pane, format_tokens_per_sec};
+pub(crate) use markdown::{
+    cached_base_markdown_style, code_block_actions_with_pane, format_tokens_per_sec,
+};
 use message_row::render_message_row;
 pub(super) use tool_arguments::{render_syntax_json_box, render_tool_hints};
 

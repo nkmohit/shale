@@ -552,6 +552,7 @@ pub(super) fn render_highlighted_message_body(
                             is_streaming,
                             reduced_motion,
                             workspace: None,
+                            managed_stream_state: None,
                             prose_size_px,
                             line_height,
                             available_width,

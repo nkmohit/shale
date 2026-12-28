@@ -442,6 +442,7 @@ impl ShaleRootView {
             })
         {
             self.state.rebuild_active_path_cache();
+            self.sync_streaming_text_view(cx);
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| {
                 s.reset(count, cx);
@@ -704,6 +705,7 @@ impl ShaleRootView {
             // The message in question may not be on the branch shown now.
             self.state.pending_delete_message_id = None;
             self.state.rebuild_active_path_cache();
+            self.sync_streaming_text_view(cx);
             if self.state.effective_inspected_message_id() != prev_effective {
                 self.state.inspected_request_round = 0;
                 self.state.inspected_request_copied_id = None;
@@ -758,6 +760,7 @@ impl ShaleRootView {
             // The message in question may not be on the branch shown now.
             self.state.pending_delete_message_id = None;
             self.state.rebuild_active_path_cache();
+            self.sync_streaming_text_view(cx);
             if self.state.effective_inspected_message_id() != prev_effective {
                 self.state.inspected_request_round = 0;
                 self.state.inspected_request_copied_id = None;

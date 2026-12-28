@@ -16,6 +16,7 @@ mod format;
 mod lint;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use fluent_bundle::concurrent::FluentBundle;
@@ -105,6 +106,55 @@ fn translate(
         })
 }
 
+/// Pre-formatted static messages (keys without `{ $... }` arguments) for `locale`,
+/// built once per displayed language so `UiLocale::t` returns a cached `SharedString`
+/// without repeating Fluent pattern evaluation or heap allocation on every frame.
+fn static_messages(locale: UiLocale) -> &'static HashMap<String, SharedString> {
+    static EN: OnceLock<HashMap<String, SharedString>> = OnceLock::new();
+    static ZH_CN: OnceLock<HashMap<String, SharedString>> = OnceLock::new();
+    static JA: OnceLock<HashMap<String, SharedString>> = OnceLock::new();
+    static ES: OnceLock<HashMap<String, SharedString>> = OnceLock::new();
+    static DE: OnceLock<HashMap<String, SharedString>> = OnceLock::new();
+    let slot = match locale {
+        UiLocale::En => &EN,
+        UiLocale::ZhCn => &ZH_CN,
+        UiLocale::Ja => &JA,
+        UiLocale::Es => &ES,
+        UiLocale::De => &DE,
+    };
+    slot.get_or_init(|| {
+        let primary = catalog(locale);
+        let fallback = catalog(UiLocale::En);
+        let mut map = HashMap::new();
+        let mut current_key: Option<&str> = None;
+        let mut has_placeholder = false;
+        let mut commit = |key: Option<&str>, parameterized: bool| {
+            if let Some(key) = key
+                && !parameterized
+            {
+                let value = translate(primary, fallback, key, None);
+                map.insert(key.to_owned(), value);
+            }
+        };
+        for line in catalog_source(UiLocale::En).lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with([' ', '}'])
+                && let Some((key, rest)) = line.split_once(" =")
+            {
+                commit(current_key, has_placeholder);
+                current_key = Some(key);
+                has_placeholder = rest.contains('$');
+            } else if current_key.is_some() && line.contains('$') {
+                has_placeholder = true;
+            }
+        }
+        commit(current_key, has_placeholder);
+        map
+    })
+}
+
 /// Message lookup for a [`UiLocale`].
 pub trait Translate {
     /// Returns the message for `key`, falling back to English.
@@ -118,6 +168,9 @@ pub trait Translate {
 
 impl Translate for UiLocale {
     fn t(self, key: &str) -> SharedString {
+        if let Some(cached) = static_messages(self).get(key) {
+            return cached.clone();
+        }
         translate(catalog(self), catalog(Self::En), key, None)
     }
 

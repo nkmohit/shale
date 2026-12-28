@@ -527,6 +527,7 @@ impl ShaleRootView {
     /// Returns a mutable reference to the current [`ShaleUiState`].
     pub fn state_mut(&mut self) -> &mut ShaleUiState {
         self.palette_model_rows.take();
+        self.streaming_text_view = None;
         &mut self.state
     }
 }

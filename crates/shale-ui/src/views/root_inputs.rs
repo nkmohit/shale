@@ -593,6 +593,7 @@ impl ShaleRootView {
             artifact_code_scroll_key: ArtifactCodeScrollKey::default(),
             artifact_code_layout_cache: RefCell::default(),
             scroller,
+            streaming_text_view: None,
             measured_message_zoom: UiFontScale::from_app(cx),
             arena_scroll_handles,
             settings_scroll_handle: ScrollHandle::new(),
@@ -723,6 +724,7 @@ impl ShaleRootView {
         view.ensure_toast_timer(cx);
         view.schedule_sidebar_day_refresh(cx);
         view.init_composer_drafts(window, cx);
+        view.sync_streaming_text_view(cx);
         view.focus_composer(window, cx);
         view
     }

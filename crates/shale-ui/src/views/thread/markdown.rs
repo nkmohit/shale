@@ -281,39 +281,189 @@ pub fn build_blockquote_style(p: ShalePalette) -> StyleRefinement {
         .text_color(p.muted_foreground)
 }
 
-pub(super) fn friendly_model_name(model_id: &str) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HslaBits([u32; 4]);
+
+impl HslaBits {
+    fn of(c: Hsla) -> Self {
+        Self([c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()])
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BaseMarkdownStyleKey {
+    is_dark: bool,
+    prose_bits: u32,
+    line_height_bits: u32,
+    ui_bits: u32,
+    foreground: HslaBits,
+    theme_muted_foreground: HslaBits,
+    palette_muted_foreground: HslaBits,
+    link: HslaBits,
+    link_hover: HslaBits,
+    selection: HslaBits,
+    theme_muted: HslaBits,
+    palette_muted: HslaBits,
+    theme_border: HslaBits,
+    palette_border: HslaBits,
+    palette_primary: HslaBits,
+    table_head_fg: HslaBits,
+    table_hover: HslaBits,
+    accent: HslaBits,
+}
+
+/// Returns a cached [`gpui_kit::base::TextViewStyle`] with Shale's code-block, table, heading,
+/// and blockquote styles already baked in.
+///
+/// Reuses the built style across message rows and frames so `TextView::request_layout` skips
+/// per-row `StyleRefinement` construction, closure allocation, and `blockquote_style` re-refinement.
+#[must_use]
+pub(crate) fn cached_base_markdown_style(
+    p: ShalePalette,
+    prose_size_px: f32,
+    line_height: f32,
+    ui: UiFontScale,
+    cx: &App,
+) -> gpui_kit::base::TextViewStyle {
+    use std::cell::RefCell;
+
+    let theme = cx.theme();
+    let prose = prose_size_px.clamp(12.0, 20.0);
+    let lh = line_height.clamp(1.3, 1.9);
+    let key = BaseMarkdownStyleKey {
+        is_dark: theme.is_dark(),
+        prose_bits: prose.to_bits(),
+        line_height_bits: lh.to_bits(),
+        ui_bits: ui.factor().to_bits(),
+        foreground: HslaBits::of(theme.foreground),
+        theme_muted_foreground: HslaBits::of(theme.muted_foreground),
+        palette_muted_foreground: HslaBits::of(p.muted_foreground),
+        link: HslaBits::of(theme.link),
+        link_hover: HslaBits::of(theme.link_hover),
+        selection: HslaBits::of(theme.selection),
+        theme_muted: HslaBits::of(theme.muted),
+        palette_muted: HslaBits::of(p.muted),
+        theme_border: HslaBits::of(theme.border),
+        palette_border: HslaBits::of(p.border),
+        palette_primary: HslaBits::of(p.primary),
+        table_head_fg: HslaBits::of(theme.table_head_foreground),
+        table_hover: HslaBits::of(theme.table_hover),
+        accent: HslaBits::of(theme.accent),
+    };
+
+    const CACHE_CAPACITY: usize = 4;
+    thread_local! {
+        static CACHE: RefCell<Vec<(BaseMarkdownStyleKey, gpui_kit::base::TextViewStyle)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, style)) = cache.iter().find(|(k, _)| *k == key) {
+            return style.clone();
+        }
+
+        let gap_rem = (0.45 * (lh / 1.55)).clamp(0.32, 0.70);
+        let mut code_block = StyleRefinement::default()
+            .max_h(px(400.))
+            .pt(ui.px(22.))
+            .pb(px(8.))
+            .px(px(12.))
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.muted);
+        code_block.display = Some(Display::Grid);
+        code_block.overflow.x = Some(Overflow::Scroll);
+        code_block.overflow.y = Some(Overflow::Scroll);
+        code_block.text.white_space = Some(gpui_kit::WhiteSpace::Nowrap);
+
+        let mut table = StyleRefinement::default()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border);
+        table.overflow.x = Some(Overflow::Scroll);
+
+        let table_head = StyleRefinement::default()
+            .bg(p.muted)
+            .text_color(theme.table_head_foreground);
+        let table_cell = StyleRefinement::default().px(px(12.)).py(px(7.));
+
+        let style = gpui_kit::base::TextViewStyle::default()
+            .with_foreground(theme.foreground)
+            .with_muted_foreground(theme.muted_foreground)
+            .with_link(theme.link)
+            .with_link_hover(theme.link_hover)
+            .with_selection(theme.selection)
+            .with_code_background(theme.muted)
+            .with_border(theme.border)
+            .with_paragraph_gap(gpui_kit::rems(gap_rem))
+            .with_heading(move |level| {
+                let text_size = match level {
+                    1 => ui.px((prose + 2.0).clamp(14.0, 24.0)),
+                    2 => ui.px((prose + 1.0).clamp(13.0, 22.0)),
+                    3 => ui.px(prose),
+                    4 => ui.px((prose - 1.0).clamp(11.0, 19.0)),
+                    _ => ui.px((prose - 1.0).clamp(11.0, 19.0)),
+                };
+                StyleRefinement::default().text_size(text_size)
+            })
+            .with_code_block(code_block)
+            .with_table(table)
+            .with_table_head(table_head)
+            .with_table_cell(table_cell)
+            .with_table_row_hover(theme.table_hover)
+            .with_inline_code(gpui_kit::HighlightStyle {
+                background_color: Some(theme.accent),
+                ..Default::default()
+            })
+            .with_blockquote_style(build_blockquote_style(p))
+            .with_dark(theme.is_dark());
+
+        if cache.len() >= CACHE_CAPACITY {
+            cache.remove(0);
+        }
+        cache.push((key, style.clone()));
+        style
+    })
+}
+
+pub(super) fn friendly_model_name(model_id: &str) -> gpui_kit::SharedString {
+    use gpui_kit::SharedString;
     match model_id {
         "claude-opus-5-5" | "claude-opus-5.5" | "anthropic/claude-opus-5.5" => {
-            "Claude Opus 5.5".into()
+            SharedString::new_static("Claude Opus 5.5")
         }
         "claude-sonnet-5-5" | "claude-sonnet-5.5" | "anthropic/claude-sonnet-5.5" => {
-            "Claude Sonnet 5.5".into()
+            SharedString::new_static("Claude Sonnet 5.5")
         }
         "claude-haiku-5-5" | "claude-haiku-5.5" | "anthropic/claude-haiku-5.5" => {
-            "Claude Haiku 5.5".into()
+            SharedString::new_static("Claude Haiku 5.5")
         }
         "claude-fable-5-2" | "claude-fable-5.2" | "anthropic/claude-fable-5.2" => {
-            "Claude Fable 5.2".into()
+            SharedString::new_static("Claude Fable 5.2")
         }
-        "gpt-6.3-astra" | "openai/gpt-6.3-astra" => "GPT-6.3 Astra".into(),
-        "gpt-6.2-sol" | "openai/gpt-6.2-sol" => "GPT-6.2 Sol".into(),
-        "gpt-6.1-terra" | "openai/gpt-6.1-terra" => "GPT-6.1 Terra".into(),
-        "gpt-6-luna" | "openai/gpt-6-luna" => "GPT-6 Luna".into(),
-        "gemini-4-carbon" | "google/gemini-4-carbon" => "Gemini 4 Carbon".into(),
-        "gemini-4-neon" | "google/gemini-4-neon" => "Gemini 4 Neon".into(),
-        "gemini-4-hydrogen" | "google/gemini-4-hydrogen" => "Gemini 4 Hydrogen".into(),
-        "qwen4:35b-a3b" => "Qwen 4 35B A3B".into(),
+        "gpt-6.3-astra" | "openai/gpt-6.3-astra" => SharedString::new_static("GPT-6.3 Astra"),
+        "gpt-6.2-sol" | "openai/gpt-6.2-sol" => SharedString::new_static("GPT-6.2 Sol"),
+        "gpt-6.1-terra" | "openai/gpt-6.1-terra" => SharedString::new_static("GPT-6.1 Terra"),
+        "gpt-6-luna" | "openai/gpt-6-luna" => SharedString::new_static("GPT-6 Luna"),
+        "gemini-4-carbon" | "google/gemini-4-carbon" => SharedString::new_static("Gemini 4 Carbon"),
+        "gemini-4-neon" | "google/gemini-4-neon" => SharedString::new_static("Gemini 4 Neon"),
+        "gemini-4-hydrogen" | "google/gemini-4-hydrogen" => {
+            SharedString::new_static("Gemini 4 Hydrogen")
+        }
+        "qwen4:35b-a3b" => SharedString::new_static("Qwen 4 35B A3B"),
         // Older ids still appear on imported and historical threads.
-        "claude-sonnet-4-20250514" => "Claude Sonnet 4".into(),
-        "claude-opus-4-20250514" => "Claude Opus 4".into(),
-        "gpt-4.1" => "GPT-4.1".into(),
-        "gpt-4.1-mini" => "GPT-4.1 Mini".into(),
-        "gpt-4o" => "GPT-4o".into(),
-        "o4-mini" => "o4-mini".into(),
-        "gemini-2.5-pro" => "Gemini 2.5 Pro".into(),
-        "gemini-2.5-flash" => "Gemini 2.5 Flash".into(),
-        "llama3.3:70b" => "Llama 3.3 70B".into(),
-        other => title_case_model_id(other),
+        "claude-sonnet-4-20250514" => SharedString::new_static("Claude Sonnet 4"),
+        "claude-opus-4-20250514" => SharedString::new_static("Claude Opus 4"),
+        "gpt-4.1" => SharedString::new_static("GPT-4.1"),
+        "gpt-4.1-mini" => SharedString::new_static("GPT-4.1 Mini"),
+        "gpt-4o" => SharedString::new_static("GPT-4o"),
+        "o4-mini" => SharedString::new_static("o4-mini"),
+        "gemini-2.5-pro" => SharedString::new_static("Gemini 2.5 Pro"),
+        "gemini-2.5-flash" => SharedString::new_static("Gemini 2.5 Flash"),
+        "llama3.3:70b" => SharedString::new_static("Llama 3.3 70B"),
+        other => SharedString::from(title_case_model_id(other)),
     }
 }
 
