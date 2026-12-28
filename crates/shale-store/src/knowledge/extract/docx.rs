@@ -27,28 +27,31 @@ pub fn extract_docx_text_bounded(
     let mut archive = ZipArchive::open(bytes)?;
 
     let main_path = resolve_main_document_path(&mut archive)?;
-    let mut parts: Vec<String> = vec![main_path];
+    let mut parts: Vec<String> = vec![main_path.clone()];
 
     // Collect bounded auxiliary parts (footnotes, endnotes, headers, footers) in deterministic order.
-    let mut headers: Vec<String> = Vec::new();
-    let mut footers: Vec<String> = Vec::new();
+    let mut headers: Vec<(u64, String)> = Vec::new();
+    let mut footers: Vec<(u64, String)> = Vec::new();
     let mut has_footnotes = false;
     let mut has_endnotes = false;
 
     for name in archive.file_names() {
+        if name == main_path {
+            continue;
+        }
         if name == "word/footnotes.xml" {
             has_footnotes = true;
         } else if name == "word/endnotes.xml" {
             has_endnotes = true;
-        } else if is_numbered_word_part(name, "word/header") {
-            headers.push(name.to_owned());
-        } else if is_numbered_word_part(name, "word/footer") {
-            footers.push(name.to_owned());
+        } else if let Some(num) = numbered_word_part_index(name, "word/header") {
+            headers.push((num, name.to_owned()));
+        } else if let Some(num) = numbered_word_part_index(name, "word/footer") {
+            footers.push((num, name.to_owned()));
         }
     }
-    headers.sort();
+    headers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     headers.truncate(MAX_DOCX_AUX_PARTS);
-    footers.sort();
+    footers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     footers.truncate(MAX_DOCX_AUX_PARTS);
 
     if has_footnotes {
@@ -57,8 +60,8 @@ pub fn extract_docx_text_bounded(
     if has_endnotes {
         parts.push("word/endnotes.xml".to_owned());
     }
-    parts.extend(headers);
-    parts.extend(footers);
+    parts.extend(headers.into_iter().map(|(_, name)| name));
+    parts.extend(footers.into_iter().map(|(_, name)| name));
 
     let mut out = String::new();
     for (idx, part_path) in parts.iter().enumerate() {
@@ -97,10 +100,12 @@ pub fn extract_docx_text_bounded(
     }
 }
 
-fn is_numbered_word_part(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix)
-        .and_then(|rest| rest.strip_suffix(".xml"))
-        .is_some_and(|mid| !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()))
+fn numbered_word_part_index(name: &str, prefix: &str) -> Option<u64> {
+    let mid = name.strip_prefix(prefix)?.strip_suffix(".xml")?;
+    if mid.is_empty() || !mid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(mid.parse::<u64>().unwrap_or(u64::MAX))
 }
 
 fn resolve_main_document_path(archive: &mut ZipArchive<'_>) -> Result<String, ExtractError> {
@@ -224,17 +229,22 @@ fn extract_wordprocessing_xml(xml: &str, max_text_bytes: usize) -> Result<String
 
                         match name {
                             "t" => {
-                                if let Some(text) = node.text() {
-                                    emit_docx_run(
-                                        text,
-                                        &mut out,
-                                        &mut pending_newline,
-                                        &mut pending_cell_sep,
-                                        &mut para_has_text,
-                                        &mut cell_has_text,
-                                        cell_depth > 0,
-                                        max_text_bytes,
-                                    );
+                                for child in node.children().filter(Node::is_text) {
+                                    if out.len() >= max_text_bytes {
+                                        break;
+                                    }
+                                    if let Some(text) = child.text() {
+                                        emit_docx_run(
+                                            text,
+                                            &mut out,
+                                            &mut pending_newline,
+                                            &mut pending_cell_sep,
+                                            &mut para_has_text,
+                                            &mut cell_has_text,
+                                            cell_depth > 0,
+                                            max_text_bytes,
+                                        );
+                                    }
                                 }
                             }
                             "tab" => {
@@ -467,5 +477,53 @@ mod tests {
             .add_stored("[Content_Types].xml", b"<Types/>")
             .finish();
         assert_eq!(extract_docx_text(&empty_docx), Err(ExtractError::Malformed));
+    }
+
+    #[test]
+    fn deduplicates_main_path_sorts_headers_numerically_and_preserves_text_around_comments() {
+        // 1. Main path deduplication when word/document.xml is absent and _rels/.rels points to
+        //    word/footnotes.xml (an auxiliary part name).
+        let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/footnotes.xml"/>
+</Relationships>"#;
+        let single_part_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="{W_NS}">
+  <w:body>
+    <w:p><w:r><w:t><!-- leading comment -->Hello<!-- middle --> World</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#
+        );
+        let dedup_docx = ZipBuilder::new()
+            .add_stored("_rels/.rels", rels_xml.as_bytes())
+            .add_stored("word/footnotes.xml", single_part_xml.as_bytes())
+            .finish();
+        let dedup_text = extract_docx_text(&dedup_docx).expect("dedup docx");
+        assert_eq!(dedup_text, "Hello World");
+
+        // 2. Numeric sorting of headerN.xml across 1..=18 so header2..header9 are kept before
+        //    header10..header16 and header17/header18 are truncated at MAX_DOCX_AUX_PARTS (16).
+        let main_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>Main Body</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let mut builder = ZipBuilder::new().add_stored("word/document.xml", main_doc.as_bytes());
+        // Insert in reverse/scrambled order to ensure numeric sorting drives order and truncation.
+        for n in (1..=18).rev() {
+            let hdr = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>HDR_{n:02}_TOKEN</w:t></w:r></w:p></w:hdr>"#
+            );
+            builder = builder.add_stored(&format!("word/header{n}.xml"), hdr.as_bytes());
+        }
+        let sorted_docx = builder.finish();
+        let sorted_text = extract_docx_text(&sorted_docx).expect("sorted headers docx");
+        let idx_2 = sorted_text.find("HDR_02_TOKEN").expect("header2 kept");
+        let idx_10 = sorted_text.find("HDR_10_TOKEN").expect("header10 kept");
+        let idx_16 = sorted_text.find("HDR_16_TOKEN").expect("header16 kept");
+        assert!(idx_2 < idx_10 && idx_10 < idx_16, "got:\n{sorted_text}");
+        assert!(!sorted_text.contains("HDR_17_TOKEN"), "got:\n{sorted_text}");
+        assert!(!sorted_text.contains("HDR_18_TOKEN"), "got:\n{sorted_text}");
     }
 }

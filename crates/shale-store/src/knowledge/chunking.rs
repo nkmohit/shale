@@ -331,7 +331,7 @@ fn choose_chunk_end(lines: &[&str], analysis: &LineAnalysis, start: usize) -> us
     while hard_end < lines.len() && hard_end < start + MAX_CHUNK_LINES {
         let line_chars = lines[hard_end].chars().count() + 1;
         if hard_end > start && char_total + line_chars > MAX_CHUNK_CHARS {
-            return hard_end;
+            break;
         }
         char_total += line_chars;
         hard_end += 1;
@@ -1586,5 +1586,57 @@ mod tests {
                 "decorator stranded for run_job_{i}"
             );
         }
+    }
+
+    #[test]
+    fn char_capped_long_line_window_still_selects_scope_boundary() {
+        // Construct two Rust functions whose lines are ~175 chars each so MAX_CHUNK_CHARS (8,000)
+        // caps `hard_end` around line 45 (between MIN_CHUNK_LINES=35 and MAX_CHUNK_LINES=60).
+        // With `break` instead of early `return hard_end`, scope-boundary selection runs inside
+        // the char-capped window and splits cleanly before `pub fn second_handler` and its doc.
+        let padding = "x".repeat(145);
+        let mut src = String::new();
+        src.push_str("/// Handles the first long-line operation.\n");
+        src.push_str("pub fn first_handler(input: usize) -> usize {\n");
+        for i in 0..35 {
+            src.push_str(&format!(
+                "    let step_{i:02} = input + {i}; // {padding}\n"
+            ));
+        }
+        src.push_str("    input\n}\n\n");
+        // Line 41 starts the second function's doc-comment + signature.
+        src.push_str("/// Handles the second long-line operation.\n");
+        src.push_str("pub fn second_handler(input: usize) -> usize {\n");
+        for i in 0..20 {
+            src.push_str(&format!(
+                "    let next_{i:02} = input + {i}; // {padding}\n"
+            ));
+        }
+        src.push_str("    input\n}\n");
+
+        let chunks = chunk_document_for_path("src/long_lines.rs", &src);
+        assert_exact_line_citations(&src, &chunks);
+        assert!(chunks.len() >= 2, "expected multiple chunks");
+        assert!(
+            chunks[0].content.chars().count() <= MAX_CHUNK_CHARS,
+            "first chunk exceeded MAX_CHUNK_CHARS"
+        );
+        // Chunk 0 must finish cleanly at the end of `first_handler` and NOT cut mid-`second_handler`.
+        assert!(
+            !chunks[0].content.contains("pub fn second_handler"),
+            "chunk 0 cut into second_handler instead of breaking at scope boundary:\n{}",
+            chunks[0].content
+        );
+        let second_owner = chunks
+            .iter()
+            .find(|c| c.content.contains("pub fn second_handler"))
+            .expect("second_handler chunk");
+        assert!(
+            second_owner
+                .content
+                .contains("/// Handles the second long-line operation."),
+            "doc comment stranded from second_handler:\n{}",
+            second_owner.content
+        );
     }
 }

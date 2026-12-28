@@ -37,6 +37,13 @@ const INFLATE_CHUNK_BYTES: usize = 8 * 1024;
 const COMPRESSION_STORED: u16 = 0;
 const COMPRESSION_DEFLATE: u16 = 8;
 
+/// General-purpose bit flag: data descriptor follows compressed payload (LFH crc/sizes may be 0).
+const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
+/// CDFH encryption flags: bit 0 (traditional), bit 6 (strong), bit 13 (central directory).
+const CDFH_ENCRYPTION_FLAGS: u16 = 0x2041;
+/// LFH encryption flags: bit 0 (traditional), bit 6 (strong).
+const LFH_ENCRYPTION_FLAGS: u16 = 0x0041;
+
 /// Unix `S_IFMT` mask and `S_IFLNK` symlink mode stored in the upper 16 bits of `external_attr`.
 const UNIX_FILE_TYPE_MASK: u32 = 0o170_000;
 const UNIX_SYMLINK_MODE: u32 = 0o120_000;
@@ -131,7 +138,7 @@ impl<'a> ZipArchive<'a> {
             let external_attr = read_u32_le(bytes, cursor + 38)?;
             let local_header_offset = read_u32_le(bytes, cursor + 42)? as usize;
 
-            if disk_start != 0 || (flags & 0x0001) != 0 {
+            if disk_start != 0 || (flags & CDFH_ENCRYPTION_FLAGS) != 0 {
                 return Err(ExtractError::Malformed);
             }
 
@@ -189,14 +196,41 @@ impl<'a> ZipArchive<'a> {
             }
             let lfh_flags = read_u16_le(bytes, local_header_offset + 6)?;
             let lfh_method = read_u16_le(bytes, local_header_offset + 8)?;
-            if (lfh_flags & 0x0001) != 0 || lfh_method != compression_method {
+            if (lfh_flags & LFH_ENCRYPTION_FLAGS) != 0 || lfh_method != compression_method {
                 return Err(ExtractError::Malformed);
+            }
+            let cdfh_has_dd = (flags & FLAG_DATA_DESCRIPTOR) != 0;
+            let lfh_has_dd = (lfh_flags & FLAG_DATA_DESCRIPTOR) != 0;
+            if !cdfh_has_dd && lfh_has_dd {
+                return Err(ExtractError::Malformed);
+            }
+            if !lfh_has_dd {
+                let lfh_crc32 = read_u32_le(bytes, local_header_offset + 14)?;
+                let lfh_compressed_size = read_u32_le(bytes, local_header_offset + 18)? as usize;
+                let lfh_uncompressed_size = read_u32_le(bytes, local_header_offset + 22)? as usize;
+                if lfh_crc32 != crc32
+                    || lfh_compressed_size != compressed_size
+                    || lfh_uncompressed_size != uncompressed_size
+                {
+                    return Err(ExtractError::Malformed);
+                }
             }
             let lfh_name_len = usize::from(read_u16_le(bytes, local_header_offset + 26)?);
             let lfh_extra_len = usize::from(read_u16_le(bytes, local_header_offset + 28)?);
-            let data_start = lfh_fixed_end
+            if lfh_name_len != name_len {
+                return Err(ExtractError::UnsafeArchive);
+            }
+            let lfh_name_end = lfh_fixed_end
                 .checked_add(lfh_name_len)
-                .and_then(|v| v.checked_add(lfh_extra_len))
+                .ok_or(ExtractError::Malformed)?;
+            let lfh_raw_name = bytes
+                .get(lfh_fixed_end..lfh_name_end)
+                .ok_or(ExtractError::Malformed)?;
+            if lfh_raw_name != raw_name {
+                return Err(ExtractError::UnsafeArchive);
+            }
+            let data_start = lfh_name_end
+                .checked_add(lfh_extra_len)
                 .ok_or(ExtractError::Malformed)?;
             let data_end = data_start
                 .checked_add(compressed_size)
@@ -220,6 +254,10 @@ impl<'a> ZipArchive<'a> {
                 data_end,
             });
             cursor = next_cursor;
+        }
+
+        if cursor != cd_end {
+            return Err(ExtractError::Malformed);
         }
 
         // Defeat overlapping-entry ZIP bombs (e.g. multiple central-directory headers
@@ -323,7 +361,10 @@ impl<'a> ZipArchive<'a> {
                     out.extend_from_slice(&buf[..n]);
                 }
 
-                if out.len() != entry.uncompressed_size || crc.sum() != entry.crc32 {
+                if usize::try_from(decoder.total_in()).ok() != Some(payload.len())
+                    || out.len() != entry.uncompressed_size
+                    || crc.sum() != entry.crc32
+                {
                     return Err(ExtractError::Malformed);
                 }
                 Ok(out)
@@ -790,6 +831,328 @@ mod tests {
         // Truncated archive.
         assert_eq!(
             ZipArchive::open(&zip[..zip.len() / 2]).err(),
+            Some(ExtractError::Malformed)
+        );
+    }
+
+    #[test]
+    fn rejects_lfh_cdfh_filename_and_metadata_differentials() {
+        // 1. Same-length LFH vs CDFH filename mismatch (smuggling differential).
+        let mut same_len = ZipBuilder::new()
+            .add_stored("word/document.xml", b"hello")
+            .finish();
+        // LFH filename starts at offset 30.
+        same_len[30..30 + b"word/document.xml".len()].copy_from_slice(b"word/documenX.xml");
+        assert_eq!(
+            ZipArchive::open(&same_len).err(),
+            Some(ExtractError::UnsafeArchive)
+        );
+
+        // 2. Different-length LFH vs CDFH filename mismatch (LFH has traversal path).
+        let payload = b"hello";
+        let mut crc = Crc::new();
+        crc.update(payload);
+        let lfh_name = b"../evil.xml";
+        let cdfh_name = b"word/document.xml";
+        let mut diff_len = Vec::new();
+        // LFH with shorter traversal name
+        diff_len.extend_from_slice(&LFH_SIGNATURE.to_le_bytes());
+        diff_len.extend_from_slice(&20_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&crc.sum().to_le_bytes());
+        diff_len.extend_from_slice(&5_u32.to_le_bytes());
+        diff_len.extend_from_slice(&5_u32.to_le_bytes());
+        diff_len.extend_from_slice(&(lfh_name.len() as u16).to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(lfh_name);
+        diff_len.extend_from_slice(payload);
+        let cd_offset = diff_len.len() as u32;
+        // CDFH with safe name
+        diff_len.extend_from_slice(&CDFH_SIGNATURE.to_le_bytes());
+        diff_len.extend_from_slice(&((3_u16 << 8) | 20).to_le_bytes());
+        diff_len.extend_from_slice(&20_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&crc.sum().to_le_bytes());
+        diff_len.extend_from_slice(&5_u32.to_le_bytes());
+        diff_len.extend_from_slice(&5_u32.to_le_bytes());
+        diff_len.extend_from_slice(&(cdfh_name.len() as u16).to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&(0o100_644_u32 << 16).to_le_bytes());
+        diff_len.extend_from_slice(&0_u32.to_le_bytes());
+        diff_len.extend_from_slice(cdfh_name);
+        let cd_size = diff_len.len() as u32 - cd_offset;
+        diff_len.extend_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        diff_len.extend_from_slice(&1_u16.to_le_bytes());
+        diff_len.extend_from_slice(&1_u16.to_le_bytes());
+        diff_len.extend_from_slice(&cd_size.to_le_bytes());
+        diff_len.extend_from_slice(&cd_offset.to_le_bytes());
+        diff_len.extend_from_slice(&0_u16.to_le_bytes());
+        assert_eq!(
+            ZipArchive::open(&diff_len).err(),
+            Some(ExtractError::UnsafeArchive)
+        );
+
+        // 3. LFH crc32 / compressed_size / uncompressed_size mismatch when bit 3 == 0.
+        let base = ZipBuilder::new()
+            .add_deflated("doc.xml", b"hello deflated")
+            .finish();
+        for offset in [14usize, 18usize, 22usize] {
+            let mut mutated = base.clone();
+            mutated[offset] ^= 0x01;
+            assert_eq!(
+                ZipArchive::open(&mutated).err(),
+                Some(ExtractError::Malformed),
+                "LFH mismatch at offset {offset} must be rejected"
+            );
+        }
+
+        // 4. Data-descriptor flag mismatch: CDFH bit 3 == 0 while LFH bit 3 == 1.
+        let mut dd_mismatch = base;
+        dd_mismatch[6] |= 0x08;
+        assert_eq!(
+            ZipArchive::open(&dd_mismatch).err(),
+            Some(ExtractError::Malformed)
+        );
+
+        // 5. Overlapping local payload where the embedded LFH has a matching filename.
+        let inner_payload = b"inner";
+        let mut inner_crc = Crc::new();
+        inner_crc.update(inner_payload);
+        let mut embedded_lfh = Vec::new();
+        embedded_lfh.extend_from_slice(&LFH_SIGNATURE.to_le_bytes());
+        embedded_lfh.extend_from_slice(&20_u16.to_le_bytes());
+        embedded_lfh.extend_from_slice(&0_u16.to_le_bytes());
+        embedded_lfh.extend_from_slice(&0_u16.to_le_bytes());
+        embedded_lfh.extend_from_slice(&0_u16.to_le_bytes());
+        embedded_lfh.extend_from_slice(&0_u16.to_le_bytes());
+        embedded_lfh.extend_from_slice(&inner_crc.sum().to_le_bytes());
+        embedded_lfh.extend_from_slice(&(inner_payload.len() as u32).to_le_bytes());
+        embedded_lfh.extend_from_slice(&(inner_payload.len() as u32).to_le_bytes());
+        embedded_lfh.extend_from_slice(&(b"b.xml".len() as u16).to_le_bytes());
+        embedded_lfh.extend_from_slice(&0_u16.to_le_bytes());
+        embedded_lfh.extend_from_slice(b"b.xml");
+        embedded_lfh.extend_from_slice(inner_payload);
+        let embedded_offset = (LFH_FIXED_LEN + b"a.xml".len()) as u32;
+        let overlap_matching_name = ZipBuilder::new()
+            .add_stored("a.xml", &embedded_lfh)
+            .add_raw(
+                "b.xml",
+                0,
+                0,
+                inner_crc.sum(),
+                inner_payload.to_vec(),
+                inner_payload.len() as u32,
+                0o100_644 << 16,
+                Some(embedded_offset),
+            )
+            .finish();
+        assert_eq!(
+            ZipArchive::open(&overlap_matching_name).err(),
+            Some(ExtractError::UnsafeArchive)
+        );
+    }
+
+    #[test]
+    fn accepts_valid_streaming_zip_with_data_descriptor_bit_3() {
+        // Streaming writers (LibreOffice, Java, Python) set bit 3 (0x0008) in both LFH and CDFH,
+        // zero LFH crc32/compressed/uncompressed sizes, and append a 16-byte data descriptor.
+        let entries: [(&str, &[u8]); 2] = [
+            ("word/document.xml", b"<w:document>streaming</w:document>"),
+            ("word/empty.xml", b""),
+        ];
+
+        let mut out = Vec::new();
+        let mut meta = Vec::new();
+
+        for (name, plain) in entries {
+            let mut crc = Crc::new();
+            crc.update(plain);
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(plain).expect("deflate write");
+            let comp = enc.finish().expect("deflate finish");
+
+            let local_offset = out.len() as u32;
+            out.extend_from_slice(&LFH_SIGNATURE.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&FLAG_DATA_DESCRIPTOR.to_le_bytes());
+            out.extend_from_slice(&COMPRESSION_DEFLATE.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            // Zeroed LFH crc32, compressed_size, uncompressed_size.
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&comp);
+            // 16-byte data descriptor (signature + crc32 + comp_size + uncomp_size).
+            out.extend_from_slice(&0x0807_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&crc.sum().to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+
+            meta.push((
+                name,
+                crc.sum(),
+                comp.len() as u32,
+                plain.len() as u32,
+                local_offset,
+            ));
+        }
+
+        let cd_offset = out.len() as u32;
+        for (name, crc32, comp_len, plain_len, local_offset) in &meta {
+            out.extend_from_slice(&CDFH_SIGNATURE.to_le_bytes());
+            out.extend_from_slice(&((3_u16 << 8) | 20).to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&FLAG_DATA_DESCRIPTOR.to_le_bytes());
+            out.extend_from_slice(&COMPRESSION_DEFLATE.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&crc32.to_le_bytes());
+            out.extend_from_slice(&comp_len.to_le_bytes());
+            out.extend_from_slice(&plain_len.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&(0o100_644_u32 << 16).to_le_bytes());
+            out.extend_from_slice(&local_offset.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+        }
+        let cd_size = out.len() as u32 - cd_offset;
+        out.extend_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+
+        let mut archive = ZipArchive::open(&out).expect("streaming bit-3 zip must open");
+        assert_eq!(
+            archive.read_entry("word/document.xml").expect("doc"),
+            b"<w:document>streaming</w:document>"
+        );
+        assert_eq!(archive.read_entry("word/empty.xml").expect("empty"), b"");
+    }
+
+    #[test]
+    fn rejects_traditional_strong_and_cd_encryption_flags() {
+        let payload = b"secret";
+        let mut crc = Crc::new();
+        crc.update(payload);
+
+        for flag in [0x0001_u16, 0x0040_u16, 0x2000_u16] {
+            let zip = ZipBuilder::new()
+                .add_raw(
+                    "doc.xml",
+                    0,
+                    flag,
+                    crc.sum(),
+                    payload.to_vec(),
+                    payload.len() as u32,
+                    0o100_644 << 16,
+                    None,
+                )
+                .finish();
+            assert_eq!(
+                ZipArchive::open(&zip).err(),
+                Some(ExtractError::Malformed),
+                "encryption flag 0x{flag:04x} must be rejected"
+            );
+        }
+
+        // LFH-only strong encryption flag bit 6 (0x0040) with CDFH flags = 0.
+        let mut lfh_strong = ZipBuilder::new().add_stored("doc.xml", payload).finish();
+        lfh_strong[6] |= 0x40;
+        assert_eq!(
+            ZipArchive::open(&lfh_strong).err(),
+            Some(ExtractError::Malformed)
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_unconsumed_deflate_garbage_and_trailing_cd_bytes() {
+        // 1. High-ratio 128 KiB stream padded with trailing garbage bytes to inflate
+        //    compressed_size past the 100:1 ratio threshold must be rejected via total_in().
+        let repetitive = vec![b'Z'; 128 * 1024];
+        let mut crc = Crc::new();
+        crc.update(&repetitive);
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&repetitive).expect("deflate");
+        let mut padded_compressed = enc.finish().expect("finish");
+        padded_compressed.extend_from_slice(&[0xAA; 2_048]);
+
+        let padded_zip = ZipBuilder::new()
+            .add_raw(
+                "padded.xml",
+                COMPRESSION_DEFLATE,
+                0,
+                crc.sum(),
+                padded_compressed,
+                repetitive.len() as u32,
+                0o100_644 << 16,
+                None,
+            )
+            .finish();
+        let mut archive = ZipArchive::open(&padded_zip).expect("headers valid");
+        assert_eq!(
+            archive.read_entry("padded.xml"),
+            Err(ExtractError::Malformed)
+        );
+
+        // 2. Even 1 trailing unconsumed byte after a normal DEFLATE stream is rejected.
+        let plain = b"normal text";
+        let mut crc2 = Crc::new();
+        crc2.update(plain);
+        let mut enc2 = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc2.write_all(plain).expect("deflate");
+        let mut one_byte_extra = enc2.finish().expect("finish");
+        one_byte_extra.push(0x00);
+        let one_extra_zip = ZipBuilder::new()
+            .add_raw(
+                "tiny.xml",
+                COMPRESSION_DEFLATE,
+                0,
+                crc2.sum(),
+                one_byte_extra,
+                plain.len() as u32,
+                0o100_644 << 16,
+                None,
+            )
+            .finish();
+        let mut archive2 = ZipArchive::open(&one_extra_zip).expect("headers valid");
+        assert_eq!(
+            archive2.read_entry("tiny.xml"),
+            Err(ExtractError::Malformed)
+        );
+
+        // 3. Trailing unparsed bytes hidden inside the Central Directory slice (`cursor != cd_end`).
+        let mut trailing_cd = ZipBuilder::new().add_stored("doc.xml", b"hello").finish();
+        let eocd_pos = trailing_cd.len() - EOCD_MIN_LEN;
+        let orig_cd_size = read_u32_le(&trailing_cd, eocd_pos + 12).expect("cd_size");
+        let eocd = trailing_cd.split_off(eocd_pos);
+        trailing_cd.extend_from_slice(&[0u8; 4]);
+        let mut patched_eocd = eocd;
+        patched_eocd[12..16].copy_from_slice(&(orig_cd_size + 4).to_le_bytes());
+        trailing_cd.extend_from_slice(&patched_eocd);
+        assert_eq!(
+            ZipArchive::open(&trailing_cd).err(),
             Some(ExtractError::Malformed)
         );
     }

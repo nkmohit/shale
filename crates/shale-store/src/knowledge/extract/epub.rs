@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use roxmltree::NodeType;
 
-use super::html::strip_html_to_text_bounded;
+use super::html::{strip_html_to_text_bounded, strip_xhtml_to_text_bounded};
 use super::xml::parse_xml_strict;
 use super::zip::ZipArchive;
 use super::{ExtractError, MAX_EXTRACTED_TEXT_BYTES};
@@ -45,7 +45,7 @@ pub fn extract_epub_text_bounded(
     let mut out = String::new();
     let mut visited: HashSet<String> = HashSet::new();
 
-    for chapter_path in chapter_paths {
+    for (chapter_path, is_xhtml) in chapter_paths {
         if out.len() >= max_text_bytes {
             break;
         }
@@ -68,7 +68,11 @@ pub fn extract_epub_text_bounded(
         if remaining == 0 {
             break;
         }
-        let (stripped, _) = strip_html_to_text_bounded(&chapter_html, remaining);
+        let (stripped, _) = if is_xhtml {
+            strip_xhtml_to_text_bounded(&chapter_html, remaining)
+        } else {
+            strip_html_to_text_bounded(&chapter_html, remaining)
+        };
         if !stripped.trim().is_empty() {
             if !out.is_empty() {
                 out.push_str("\n\n");
@@ -115,7 +119,10 @@ fn parse_container_opf_path(container_xml: &str) -> Result<String, ExtractError>
     fallback.ok_or(ExtractError::Malformed)
 }
 
-fn parse_opf_spine_chapters(opf_xml: &str, opf_dir: &str) -> Result<Vec<String>, ExtractError> {
+fn parse_opf_spine_chapters(
+    opf_xml: &str,
+    opf_dir: &str,
+) -> Result<Vec<(String, bool)>, ExtractError> {
     let doc = parse_xml_strict(opf_xml.trim())?;
     let mut manifest: HashMap<&str, (&str, Option<&str>)> = HashMap::new();
     let mut spine_ids: Vec<&str> = Vec::new();
@@ -158,30 +165,41 @@ fn parse_opf_spine_chapters(opf_xml: &str, opf_dir: &str) -> Result<Vec<String>,
         let Some(&(href, media_type)) = manifest.get(idref) else {
             continue;
         };
-        if !is_html_chapter_item(href, media_type) {
+        let Some(is_xhtml) = classify_chapter_item(href, media_type) else {
             continue;
-        }
+        };
         let resolved = resolve_archive_relative_path(opf_dir, href)?;
-        chapters.push(resolved);
+        chapters.push((resolved, is_xhtml));
     }
 
     Ok(chapters)
 }
 
-fn is_html_chapter_item(href: &str, media_type: Option<&str>) -> bool {
+/// Classifies an OPF manifest item as `Some(true)` for XHTML/XML chapters,
+/// `Some(false)` for `text/html` chapters, or `None` for non-document assets.
+fn classify_chapter_item(href: &str, media_type: Option<&str>) -> Option<bool> {
     if let Some(mt) = media_type {
         let base = mt.split(';').next().unwrap_or("").trim();
-        return base.eq_ignore_ascii_case("application/xhtml+xml")
-            || base.eq_ignore_ascii_case("text/html")
+        if base.eq_ignore_ascii_case("application/xhtml+xml")
             || base.eq_ignore_ascii_case("application/xml")
-            || base.eq_ignore_ascii_case("text/xml");
+            || base.eq_ignore_ascii_case("text/xml")
+        {
+            return Some(true);
+        }
+        if base.eq_ignore_ascii_case("text/html") {
+            return Some(false);
+        }
+        return None;
     }
     let clean = href.split(['#', '?']).next().unwrap_or("");
     let ext = clean.rsplit_once('.').map_or("", |(_, e)| e);
-    ext.eq_ignore_ascii_case("xhtml")
-        || ext.eq_ignore_ascii_case("html")
-        || ext.eq_ignore_ascii_case("htm")
-        || ext.eq_ignore_ascii_case("xml")
+    if ext.eq_ignore_ascii_case("xhtml") || ext.eq_ignore_ascii_case("xml") {
+        Some(true)
+    } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Resolves an OPF `href` (which may be percent-encoded and relative to `base_dir`)
@@ -204,7 +222,7 @@ fn resolve_archive_relative_path(base_dir: &str, raw_href: &str) -> Result<Strin
         base_dir.split('/').filter(|s| !s.is_empty()).collect()
     };
 
-    for (idx, seg) in decoded.split('/').enumerate() {
+    for seg in decoded.split('/') {
         match seg {
             "" | "." => continue,
             ".." => {
@@ -213,7 +231,7 @@ fn resolve_archive_relative_path(base_dir: &str, raw_href: &str) -> Result<Strin
                 }
             }
             normal => {
-                if idx == 0 && parts.is_empty() && normal.contains(':') {
+                if parts.is_empty() && normal.contains(':') {
                     return Err(ExtractError::UnsafeArchive);
                 }
                 parts.push(normal);
@@ -396,5 +414,51 @@ mod tests {
             extract_epub_text(&epub_traversal),
             Err(ExtractError::UnsafeArchive)
         );
+
+        // Drive-prefix segment emerging after `..` or `.` is rejected directly in path resolution.
+        assert_eq!(
+            resolve_archive_relative_path("OEBPS", "../C:/foo.xhtml"),
+            Err(ExtractError::UnsafeArchive)
+        );
+        assert_eq!(
+            resolve_archive_relative_path("", "./C:/foo.xhtml"),
+            Err(ExtractError::UnsafeArchive)
+        );
+    }
+
+    #[test]
+    fn distinguishes_xhtml_and_html_chapters_for_self_closing_scripts() {
+        let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <manifest>
+    <item id="x1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="h2" href="ch2.html" media-type="text/html"/>
+  </manifest>
+  <spine>
+    <itemref idref="x1"/>
+    <itemref idref="h2"/>
+  </spine>
+</package>"#;
+        let ch1_xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml">
+<head><script src="reader.js"/></head>
+<body><p>XHTML body preserved</p></body>
+</html>"#;
+        let ch2_html = r#"<!DOCTYPE html>
+<html><body><script/>alert_leaked()</script><p>HTML5 body preserved</p></body></html>"#;
+
+        let epub = ZipBuilder::new()
+            .add_stored(
+                "META-INF/container.xml",
+                minimal_container("OEBPS/content.opf").as_bytes(),
+            )
+            .add_stored("OEBPS/content.opf", opf.as_bytes())
+            .add_stored("OEBPS/ch1.xhtml", ch1_xhtml.as_bytes())
+            .add_stored("OEBPS/ch2.html", ch2_html.as_bytes())
+            .finish();
+
+        let text = extract_epub_text(&epub).expect("valid mixed epub");
+        assert!(text.contains("XHTML body preserved"), "got:\n{text}");
+        assert!(text.contains("HTML5 body preserved"), "got:\n{text}");
+        assert!(!text.contains("alert_leaked"), "got:\n{text}");
     }
 }

@@ -36,11 +36,11 @@ pub fn extract_xml_text_bounded(xml: &str, max_text_bytes: usize) -> Result<Stri
     let mut pending_space = false;
 
     enum Frame<'a, 'input> {
-        Enter(Node<'a, 'input>, usize),
+        Enter(Node<'a, 'input>, usize, bool),
         Leave(bool),
     }
 
-    let mut stack = vec![Frame::Enter(doc.root(), 0)];
+    let mut stack = vec![Frame::Enter(doc.root(), 0, false)];
     while let Some(frame) = stack.pop() {
         match frame {
             Frame::Leave(break_after) => {
@@ -48,15 +48,16 @@ pub fn extract_xml_text_bounded(xml: &str, max_text_bytes: usize) -> Result<Stri
                     pending_newline = true;
                 }
             }
-            Frame::Enter(node, depth) => {
+            Frame::Enter(node, depth, parent_is_mixed) => {
                 if depth > MAX_XML_DEPTH {
                     return Err(ExtractError::TooLarge);
                 }
                 match node.node_type() {
                     NodeType::Root => {
-                        let children: Vec<_> = node.children().collect();
-                        for child in children.into_iter().rev() {
-                            stack.push(Frame::Enter(child, depth + 1));
+                        let mut child = node.last_child();
+                        while let Some(c) = child {
+                            stack.push(Frame::Enter(c, depth + 1, false));
+                            child = c.prev_sibling();
                         }
                     }
                     NodeType::Element => {
@@ -67,29 +68,29 @@ pub fn extract_xml_text_bounded(xml: &str, max_text_bytes: usize) -> Result<Stri
                             }
                             continue;
                         }
-                        let parent_is_mixed = node.parent().is_some_and(has_direct_non_ws_text);
                         let is_block = !parent_is_mixed;
                         if is_block && !out.is_empty() {
                             pending_newline = true;
                         }
                         stack.push(Frame::Leave(is_block));
-                        let children: Vec<_> = node.children().collect();
-                        for child in children.into_iter().rev() {
-                            stack.push(Frame::Enter(child, depth + 1));
+                        let self_is_mixed = has_direct_non_ws_text(node);
+                        let mut child = node.last_child();
+                        while let Some(c) = child {
+                            stack.push(Frame::Enter(c, depth + 1, self_is_mixed));
+                            child = c.prev_sibling();
                         }
                     }
                     NodeType::Text => {
-                        if let Some(text) = node.text() {
-                            append_xml_text(
+                        if let Some(text) = node.text()
+                            && append_xml_text(
                                 text,
                                 &mut out,
                                 &mut pending_newline,
                                 &mut pending_space,
                                 max_text_bytes,
-                            );
-                            if out.len() >= max_text_bytes {
-                                break;
-                            }
+                            )
+                        {
+                            break;
                         }
                     }
                     NodeType::PI | NodeType::Comment => {}
@@ -127,16 +128,18 @@ fn has_direct_non_ws_text(node: Node<'_, '_>) -> bool {
     })
 }
 
+/// Appends normalized XML text into `out`, returning `true` if `max_text_bytes` was reached
+/// or a character could not fit so traversal stops without appending later short characters.
 fn append_xml_text(
     text: &str,
     out: &mut String,
     pending_newline: &mut bool,
     pending_space: &mut bool,
     max_text_bytes: usize,
-) {
+) -> bool {
     for c in text.chars() {
         if out.len() >= max_text_bytes {
-            return;
+            return true;
         }
         if c.is_whitespace() {
             if !out.is_empty() {
@@ -153,7 +156,7 @@ fn append_xml_text(
             }
             let needed = sep.len() + c.len_utf8();
             if out.len() + needed > max_text_bytes {
-                return;
+                return true;
             }
             out.push_str(sep);
             out.push(c);
@@ -161,10 +164,13 @@ fn append_xml_text(
             *pending_space = false;
         }
     }
+    out.len() >= max_text_bytes
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     #[test]
@@ -240,5 +246,37 @@ mod tests {
     fn handles_utf16_encoding_declaration_after_decode() {
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><doc><item>Decoded OK</item></doc>";
         assert_eq!(extract_xml_text(xml).expect("utf16 decl"), "Decoded OK");
+    }
+
+    #[test]
+    fn wide_sibling_xml_runs_in_linear_time() {
+        let mut xml = String::with_capacity(50_000 * 4 + 32);
+        xml.push_str("<r>");
+        for _ in 0..50_000 {
+            xml.push_str("<a/>");
+        }
+        xml.push_str("<z>ok</z></r>");
+
+        let started = Instant::now();
+        let text = extract_xml_text(&xml).expect("wide xml");
+        let elapsed = started.elapsed();
+
+        assert_eq!(text, "ok");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "50,000-sibling XML took {elapsed:?}, expected < 250ms"
+        );
+    }
+
+    #[test]
+    fn stops_appending_after_multibyte_truncation_boundary() {
+        // "ab" = 2 bytes; "\n" + "€" = 4 bytes (2 + 4 = 6 > 4), while "\n" + "z" = 2 bytes
+        // (2 + 2 = 4 <= 4). Once "€" does not fit, "z" must not be appended out of order.
+        let xml = "<r><a>ab</a><b>€</b><c>z</c></r>";
+        assert_eq!(extract_xml_text_bounded(xml, 4).expect("bounded"), "ab");
+
+        // Same invariant within a single text node.
+        let single = "<r>ab€z</r>";
+        assert_eq!(extract_xml_text_bounded(single, 4).expect("bounded"), "ab");
     }
 }

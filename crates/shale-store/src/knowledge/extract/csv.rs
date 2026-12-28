@@ -42,46 +42,49 @@ pub fn extract_delimited_text(
         return Err(ExtractError::NoText);
     }
 
-    let records = parse_rfc4180_records(clean, delimiter)?;
-    if records.is_empty() {
+    let mut reader = Rfc4180Reader::new(clean, delimiter);
+    let mut row0: Vec<String> = Vec::new();
+    if !reader.next_row(&mut row0)? {
         return Err(ExtractError::NoText);
     }
 
-    let headers: Option<&[String]> = detect_headers(&records);
-    let mut out = String::with_capacity(clean.len().min(64 * 1024));
+    let mut row_buf: Vec<String> = Vec::new();
+    let has_row1 = reader.next_row(&mut row_buf)?;
+    let has_headers = has_row1 && is_header_row(&row0);
+
+    let mut out = String::with_capacity(clean.len().min(max_text_bytes).min(64 * 1024));
     let mut has_visible_text = false;
 
-    for (row_idx, row) in records.iter().enumerate() {
-        let formatted = if row_idx == 0 {
-            format_plain_row(row)
-        } else if let Some(hdrs) = headers {
-            format_labeled_row(hdrs, row)
-        } else {
-            format_plain_row(row)
-        };
-
-        if !formatted.trim().is_empty() {
-            has_visible_text = true;
-        }
-
-        let needed = formatted.len() + usize::from(row_idx > 0);
-        if out.len() + needed > max_text_bytes {
-            let remaining = max_text_bytes.saturating_sub(out.len());
-            if row_idx > 0 && remaining > 1 {
-                out.push('\n');
-                let keep = formatted.floor_char_boundary(remaining - 1);
-                out.push_str(&formatted[..keep]);
-            } else if row_idx == 0 && remaining > 0 {
-                let keep = formatted.floor_char_boundary(remaining);
-                out.push_str(&formatted[..keep]);
+    let first_formatted = format_plain_row(&row0);
+    if !append_formatted_row(
+        &mut out,
+        0,
+        &first_formatted,
+        &mut has_visible_text,
+        max_text_bytes,
+    ) && has_row1
+    {
+        let mut row_idx = 1usize;
+        loop {
+            let formatted = if has_headers {
+                format_labeled_row(&row0, &row_buf)
+            } else {
+                format_plain_row(&row_buf)
+            };
+            if append_formatted_row(
+                &mut out,
+                row_idx,
+                &formatted,
+                &mut has_visible_text,
+                max_text_bytes,
+            ) {
+                break;
             }
-            break;
+            if !reader.next_row(&mut row_buf)? {
+                break;
+            }
+            row_idx += 1;
         }
-
-        if row_idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(&formatted);
     }
 
     let trimmed_len = out.trim_end().len();
@@ -93,79 +96,121 @@ pub fn extract_delimited_text(
     }
 }
 
-/// Parses RFC 4180 delimited records in a single linear pass.
-fn parse_rfc4180_records(input: &str, delimiter: char) -> Result<Vec<Vec<String>>, ExtractError> {
-    let mut records: Vec<Vec<String>> = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut at_field_start = true;
+fn append_formatted_row(
+    out: &mut String,
+    row_idx: usize,
+    formatted: &str,
+    has_visible_text: &mut bool,
+    max_text_bytes: usize,
+) -> bool {
+    if !formatted.trim().is_empty() {
+        *has_visible_text = true;
+    }
 
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    let _ = chars.next();
-                    field.push('"');
+    let needed = formatted.len() + usize::from(row_idx > 0);
+    if out.len() + needed > max_text_bytes {
+        let remaining = max_text_bytes.saturating_sub(out.len());
+        if row_idx > 0 && remaining > 1 {
+            out.push('\n');
+            let keep = formatted.floor_char_boundary(remaining - 1);
+            out.push_str(&formatted[..keep]);
+        } else if row_idx == 0 && remaining > 0 {
+            let keep = formatted.floor_char_boundary(remaining);
+            out.push_str(&formatted[..keep]);
+        }
+        return true;
+    }
+
+    if row_idx > 0 {
+        out.push('\n');
+    }
+    out.push_str(formatted);
+    out.len() >= max_text_bytes
+}
+
+/// Streaming single-pass RFC 4180 record reader holding O(MAX_CSV_COLUMNS) scratch memory.
+struct Rfc4180Reader<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    delimiter: char,
+    rows_seen: usize,
+    field: String,
+}
+
+impl<'a> Rfc4180Reader<'a> {
+    fn new(input: &'a str, delimiter: char) -> Self {
+        Self {
+            chars: input.chars().peekable(),
+            delimiter,
+            rows_seen: 0,
+            field: String::new(),
+        }
+    }
+
+    fn next_row(&mut self, row: &mut Vec<String>) -> Result<bool, ExtractError> {
+        row.clear();
+        self.field.clear();
+        let mut in_quotes = false;
+        let mut at_field_start = true;
+
+        while let Some(c) = self.chars.next() {
+            if in_quotes {
+                if c == '"' {
+                    if self.chars.peek() == Some(&'"') {
+                        let _ = self.chars.next();
+                        self.field.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else if c == '\r' {
+                    if self.chars.peek() == Some(&'\n') {
+                        let _ = self.chars.next();
+                    }
+                    self.field.push(' ');
+                } else if c == '\n' || c == '\t' {
+                    self.field.push(' ');
                 } else {
-                    in_quotes = false;
+                    self.field.push(c);
                 }
-            } else if c == '\r' {
-                if chars.peek() == Some(&'\n') {
-                    let _ = chars.next();
+            } else if c == '"' && at_field_start {
+                in_quotes = true;
+                at_field_start = false;
+            } else if c == self.delimiter {
+                if row.len() + 1 >= MAX_CSV_COLUMNS {
+                    return Err(ExtractError::TooLarge);
                 }
-                field.push(' ');
-            } else if c == '\n' || c == '\t' {
-                field.push(' ');
+                row.push(normalize_cell(&self.field));
+                self.field.clear();
+                at_field_start = true;
+            } else if c == '\r' || c == '\n' {
+                if c == '\r' && self.chars.peek() == Some(&'\n') {
+                    let _ = self.chars.next();
+                }
+                row.push(normalize_cell(&self.field));
+                self.field.clear();
+                if self.rows_seen >= MAX_CSV_ROWS {
+                    return Err(ExtractError::TooLarge);
+                }
+                self.rows_seen += 1;
+                return Ok(true);
             } else {
-                field.push(c);
+                self.field.push(c);
+                at_field_start = false;
             }
-        } else if c == '"' && at_field_start {
-            in_quotes = true;
-            at_field_start = false;
-        } else if c == delimiter {
-            if row.len() + 1 >= MAX_CSV_COLUMNS {
+        }
+
+        // Flush the final record if there is trailing data on the last line without a newline.
+        if !at_field_start || !row.is_empty() {
+            row.push(normalize_cell(&self.field));
+            self.field.clear();
+            if self.rows_seen >= MAX_CSV_ROWS {
                 return Err(ExtractError::TooLarge);
             }
-            row.push(normalize_cell(&field));
-            field.clear();
-            at_field_start = true;
-        } else if c == '\r' || c == '\n' {
-            if c == '\r' && chars.peek() == Some(&'\n') {
-                let _ = chars.next();
-            }
-            row.push(normalize_cell(&field));
-            field.clear();
-            at_field_start = true;
-            if records.len() >= MAX_CSV_ROWS {
-                return Err(ExtractError::TooLarge);
-            }
-            records.push(std::mem::take(&mut row));
-        } else {
-            field.push(c);
-            at_field_start = false;
+            self.rows_seen += 1;
+            return Ok(true);
         }
-    }
 
-    // Flush the final record if there is trailing data on the last line without a newline.
-    if !at_field_start || !row.is_empty() {
-        row.push(normalize_cell(&field));
-        if records.len() >= MAX_CSV_ROWS {
-            return Err(ExtractError::TooLarge);
-        }
-        records.push(row);
+        Ok(false)
     }
-
-    // Drop trailing completely empty records (e.g., final trailing newline).
-    while records
-        .last()
-        .is_some_and(|r| r.iter().all(|cell| cell.is_empty()))
-    {
-        records.pop();
-    }
-
-    Ok(records)
 }
 
 fn normalize_cell(raw: &str) -> String {
@@ -186,17 +231,13 @@ fn normalize_cell(raw: &str) -> String {
 }
 
 /// Detects whether row 0 is a plausible text header row worth repeating on data rows.
-fn detect_headers(records: &[Vec<String>]) -> Option<&[String]> {
-    if records.len() < 2 {
-        return None;
-    }
-    let first = &records[0];
+fn is_header_row(first: &[String]) -> bool {
     if first.len() < 2 {
-        return None;
+        return false;
     }
     let total_bytes: usize = first.iter().map(String::len).sum();
     if total_bytes == 0 || total_bytes > MAX_HEADER_ROW_BYTES {
-        return None;
+        return false;
     }
 
     let mut non_empty = 0usize;
@@ -206,26 +247,22 @@ fn detect_headers(records: &[Vec<String>]) -> Option<&[String]> {
         }
         non_empty += 1;
         if cell.chars().count() > MAX_HEADER_CELL_CHARS {
-            return None;
+            return false;
         }
         // Numeric-looking first row indicates headerless tabular data.
         if looks_numeric(cell) {
-            return None;
+            return false;
         }
         // Duplicate header labels suggest data rather than column names.
         if first[..idx]
             .iter()
             .any(|prev| prev.eq_ignore_ascii_case(cell))
         {
-            return None;
+            return false;
         }
     }
 
-    if non_empty * 2 >= first.len() {
-        Some(first.as_slice())
-    } else {
-        None
-    }
+    non_empty * 2 >= first.len()
 }
 
 fn looks_numeric(s: &str) -> bool {
@@ -328,5 +365,44 @@ mod tests {
         let huge = "x".repeat(MAX_TEXT_FORMAT_INPUT_BYTES + 16);
         assert_eq!(extract_csv_text(&huge), Err(ExtractError::TooLarge));
         assert_eq!(extract_csv_text("   \n,\n"), Err(ExtractError::NoText));
+    }
+
+    #[test]
+    fn streams_oversized_comma_heavy_csv_and_terminates_early_at_max_text_bytes() {
+        // Build a comma-heavy CSV whose total row count exceeds MAX_CSV_ROWS while staying
+        // under MAX_TEXT_FORMAT_INPUT_BYTES. Because streaming stops once max_text_bytes is
+        // reached, we never parse or materialize the remaining rows.
+        let mut many_rows = String::from("ColA,ColB\n");
+        for _ in 0..(MAX_CSV_ROWS + 200) {
+            many_rows.push_str("v1,v2\n");
+        }
+        assert!(many_rows.len() <= MAX_TEXT_FORMAT_INPUT_BYTES);
+        let bounded = extract_delimited_text(&many_rows, ',', 128).expect("early bounded stop");
+        assert!(bounded.len() <= 128);
+        assert!(bounded.starts_with("ColA | ColB\nColA: v1 | ColB: v2"));
+
+        // Wide comma-heavy empty-cell CSV (~4 MiB of empty cells) streams in bounded memory
+        // without allocating a full Vec<Vec<String>> matrix.
+        let wide_empty_row = format!("{}\n", ",".repeat(MAX_CSV_COLUMNS - 2));
+        let wide_empty_csv = wide_empty_row.repeat(4_000);
+        assert!(wide_empty_csv.len() <= MAX_TEXT_FORMAT_INPUT_BYTES);
+        assert_eq!(
+            extract_delimited_text(&wide_empty_csv, ',', 256),
+            Err(ExtractError::NoText)
+        );
+
+        // Wide comma-heavy populated CSV (sparse row 0 has <50% populated headers -> plain rows)
+        // stops early right at max_text_bytes.
+        let mut wide_populated = format!("h0,h1,{}\n", ",".repeat(MAX_CSV_COLUMNS - 4));
+        let data_row = format!("x,y,{}\n", ",".repeat(MAX_CSV_COLUMNS - 4));
+        for _ in 0..2_000 {
+            wide_populated.push_str(&data_row);
+        }
+        let clipped = extract_delimited_text(&wide_populated, ',', 64).expect("clipped wide csv");
+        assert!(clipped.len() <= 64);
+        assert!(
+            clipped.starts_with("h0 | h1\nx | y\nx | y"),
+            "got:\n{clipped}"
+        );
     }
 }

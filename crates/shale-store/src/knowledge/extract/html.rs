@@ -29,11 +29,33 @@ pub fn strip_html_to_text(html: &str) -> String {
     strip_html_to_text_bounded(html, MAX_EXTRACTED_TEXT_BYTES).0
 }
 
-/// Strips HTML markup and decodes entities, keeping at most `max_text_bytes` of UTF-8 output.
+/// Strips HTML5 markup and decodes entities, keeping at most `max_text_bytes` of UTF-8 output.
 ///
 /// Returns `(plain_text, was_truncated)`.
 #[must_use]
 pub fn strip_html_to_text_bounded(html: &str, max_text_bytes: usize) -> (String, bool) {
+    strip_markup_to_text_bounded(html, max_text_bytes, MarkupMode::Html)
+}
+
+/// Strips XHTML/XML-mode markup and decodes entities, keeping at most `max_text_bytes` of
+/// UTF-8 output. Unlike HTML5 mode, honors XML self-closing syntax on `<script/>`, `<style/>`,
+/// `<noscript/>`, and `<template/>` (needed for EPUB XHTML chapters).
+#[must_use]
+pub(super) fn strip_xhtml_to_text_bounded(xhtml: &str, max_text_bytes: usize) -> (String, bool) {
+    strip_markup_to_text_bounded(xhtml, max_text_bytes, MarkupMode::Xhtml)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkupMode {
+    Html,
+    Xhtml,
+}
+
+fn strip_markup_to_text_bounded(
+    html: &str,
+    max_text_bytes: usize,
+    mode: MarkupMode,
+) -> (String, bool) {
     let mut state = State::Text;
     let mut entity_buf = String::new();
     let mut honor_quotes = true;
@@ -194,6 +216,7 @@ pub fn strip_html_to_text_bounded(html: &str, max_text_bytes: usize) -> (String,
                             raw_name,
                             tag_closing,
                             self_closing,
+                            mode,
                             &mut template_depth,
                             &mut svg_depth,
                             &mut sink,
@@ -347,6 +370,7 @@ fn finish_tag(
     raw_name: &str,
     is_closing: bool,
     self_closing: bool,
+    mode: MarkupMode,
     template_depth: &mut usize,
     svg_depth: &mut usize,
     sink: &mut TextSink,
@@ -361,6 +385,11 @@ fn finish_tag(
     }
     let name = std::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
 
+    // HTML5 ignores the self-closing `/` flag on non-foreign raw-text and template elements,
+    // so `<script/>alert(1)</script>` executes as script in browsers and must never leak text.
+    // Only honor XML self-closing syntax on these tags when parsing XHTML chapters.
+    let honor_html_self_closing = mode == MarkupMode::Xhtml;
+
     let raw_skip = match name {
         "script" => Some("script"),
         "style" => Some("style"),
@@ -369,7 +398,7 @@ fn finish_tag(
     };
     if let Some(skip_name) = raw_skip
         && !is_closing
-        && !self_closing
+        && !(honor_html_self_closing && self_closing)
     {
         return State::Skip {
             name: skip_name,
@@ -380,7 +409,7 @@ fn finish_tag(
     if name == "template" {
         if is_closing {
             *template_depth = template_depth.saturating_sub(1);
-        } else if !self_closing {
+        } else if !(honor_html_self_closing && self_closing) {
             *template_depth = template_depth.saturating_add(1);
         }
         return State::Text;
@@ -815,5 +844,42 @@ mod tests {
                 started.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn html5_mode_never_self_closes_rawtext_or_template_tags_while_xhtml_mode_does() {
+        // HTML5 ignores `/` on non-foreign rawtext & template tags, so script/style/noscript/template
+        // bodies must never leak into indexed text.
+        assert_eq!(
+            strip_html_to_text("<script/>alert(1)</script><p>safe</p>"),
+            "safe"
+        );
+        assert_eq!(
+            strip_html_to_text(r#"<script src="app.js" />alert(1)</script><p>safe</p>"#),
+            "safe"
+        );
+        assert_eq!(
+            strip_html_to_text("<style/>.secret{color:red}</style><p>safe</p>"),
+            "safe"
+        );
+        assert_eq!(
+            strip_html_to_text("<noscript/>hidden_noscript</noscript><p>safe</p>"),
+            "safe"
+        );
+        assert_eq!(
+            strip_html_to_text("<template/>hidden_template</template><p>safe</p>"),
+            "safe"
+        );
+        // Foreign <svg/> remains self-closing in HTML5.
+        assert_eq!(strip_html_to_text("<svg/><p>visible</p>"), "visible");
+
+        // XHTML mode (EPUB chapters) honors XML self-closing syntax on <script/> and <style/>.
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml">
+<head><script src="reader.js"/><style type="text/css"/></head>
+<body><p>Chapter content</p></body>
+</html>"#;
+        let (extracted, truncated) = strip_xhtml_to_text_bounded(xhtml, MAX_EXTRACTED_TEXT_BYTES);
+        assert!(!truncated);
+        assert_eq!(extracted, "Chapter content");
     }
 }
