@@ -1428,7 +1428,7 @@ fn push_attr_neutralize_edits(attr: &ParsedAttr<'_>, edits: &mut PendingEdits) {
 fn push_srcdoc_edits(
     attr: &ParsedAttr<'_>,
     depth: usize,
-    inside_rewound_tag: bool,
+    disallow_srcdoc_rewrite: bool,
     budget: &mut SrcdocBudget,
     edits: &mut PendingEdits,
 ) {
@@ -1449,7 +1449,11 @@ fn push_srcdoc_edits(
         return;
     }
 
-    if !inside_rewound_tag && let Some(quote) = attr.quote {
+    // Disallow in-place `srcdoc` rewriting whenever this `<iframe>` lies inside
+    // a rewound tag or itself contains a quoted `>` (which triggers a rewind),
+    // so a decoy `<iframe` in an outer attribute/RCDATA/comment context can
+    // never decode entities across a real subsequent `<meta>`/`<link>` tag.
+    if !disallow_srcdoc_rewrite && let Some(quote) = attr.quote {
         let other_quote = if quote == b'"' { '\'' } else { '"' };
         if !attr.inner_value.contains('>') && !attr.inner_value.contains(other_quote) {
             let escaped_len = escaped_html_attr_len(&sanitized);
@@ -1791,6 +1795,8 @@ fn sanitize_preview_html_depth(html: &str, depth: usize, budget: &mut SrcdocBudg
                 if tag_name.eq_ignore_ascii_case("iframe") {
                     let lookup = cache.scan_chain(html, name_end);
                     let summary = lookup.summary();
+                    let disallow_srcdoc_rewrite =
+                        inside_rewound_tag || summary.first_gt_in_quotes.is_some();
                     if summary.first_srcdoc_pos.is_some() {
                         match &lookup {
                             ChainLookup::Cached(_) => visit_cached_chain_attrs(
@@ -1804,7 +1810,7 @@ fn sanitize_preview_html_depth(html: &str, depth: usize, budget: &mut SrcdocBudg
                                     push_srcdoc_edits(
                                         attr,
                                         depth,
-                                        inside_rewound_tag,
+                                        disallow_srcdoc_rewrite,
                                         budget,
                                         &mut edits,
                                     );
@@ -1820,7 +1826,7 @@ fn sanitize_preview_html_depth(html: &str, depth: usize, budget: &mut SrcdocBudg
                                     push_srcdoc_edits(
                                         attr,
                                         depth,
-                                        inside_rewound_tag,
+                                        disallow_srcdoc_rewrite,
                                         budget,
                                         &mut edits,
                                     );
@@ -2498,6 +2504,123 @@ mod tests {
                     replacement: "data-blocked".to_owned(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn sanitize_preview_html_blocks_non_rewound_decoy_iframe_srcdoc_attribute_synthesis() {
+        // Decoy `<iframe` inside non-scanned contexts (`<div title=...>`,
+        // `<title>`, `<textarea>`, `<!-- ... -->`) that swallows the real
+        // closing `>` in an earlier quoted attribute (`first_gt_in_quotes`)
+        // must fail closed to `data-blocked` and never decode entity-encoded
+        // attributes into live `<meta>` or `<link>` attributes.
+        let quoted_gt_before_srcdoc_cases = [
+            // Double-quoted `<div title="...">` -> live `<meta refresh>`, `<meta x-dns-prefetch-control>`,
+            // `<link dns-prefetch>`, and `<link preconnect>`:
+            "<div title=\"<iframe x='\"><meta a=\"1' srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; &#104;ttp-equiv=refresh &#99;ontent=0;url=https://evil.example z=\"\">",
+            "<div title=\"<iframe x='\"><meta a=\"1' srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; &#104;ttp-equiv=x-dns-prefetch-control &#99;ontent=on z=\"\">",
+            "<div title=\"<iframe x='\"><link a=\"1' srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; &#114;el=dns-prefetch &#104;ref=https://evil.example z=\"\">",
+            "<div title=\"<iframe x='\"><link a=\"1' srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; &#114;el=preconnect &#104;ref=https://evil.example z=\"\">",
+            // Single-quoted `<div title='...'>` / `srcdoc='...'` for `<meta>` and `<link>`:
+            "<div title='<iframe x=\"'><meta a='1\" srcdoc=' &lt;meta&#x20;http-equiv=refresh&gt; &#104;ttp-equiv=refresh &#99;ontent=0;url=https://evil.example z=''>",
+            "<div title='<iframe x=\"'><link a='1\" srcdoc=' &lt;meta&#x20;http-equiv=refresh&gt; &#114;el=preconnect &#104;ref=https://evil.example z=''>",
+            // RCDATA `<title>` and `<textarea>`:
+            "<title><iframe x=\"</title><meta a=\" srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; &#104;ttp-equiv=refresh &#99;ontent=0;url=https://evil.example z=\"\">",
+            "<textarea><iframe x=\"</textarea><meta a=\" srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; &#104;ttp-equiv=refresh &#99;ontent=0;url=https://evil.example z=\"\">",
+            "<textarea><iframe x=\"</textarea><link a=\" srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; &#114;el=dns-prefetch &#104;ref=https://evil.example z=\"\">",
+            // HTML comment `<!-- ... -->`:
+            "<!-- <iframe x=\" --><meta a=\" srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; &#104;ttp-equiv=refresh &#99;ontent=0;url=https://evil.example z=\"\">",
+            // `&equals;` and `&#x20;` entity variants for `<meta>` and `<link>`:
+            "<div title=\"<iframe x='\"><meta a=\"1' srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; http-equiv&equals;refresh content&equals;0;url=https://evil.example z=\"\">",
+            "<div title=\"<iframe x='\"><link a=\"1' srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; rel&equals;dns-prefetch href&equals;https://evil.example z=\"\">",
+            "<div title=\"<iframe x='\"><meta a=\"1' srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; x&#x20;http-equiv=refresh&#x20;content=0;url=https://evil.example z=\"\">",
+            "<div title=\"<iframe x='\"><link a=\"1' srcdoc=\" &lt;meta&#x20;http-equiv=refresh&gt; x&#x20;rel=preconnect&#x20;href=https://evil.example z=\"\">",
+        ];
+        for case in quoted_gt_before_srcdoc_cases {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            assert!(
+                out.contains("data-blocked=")
+                    && !lower.contains("http-equiv")
+                    && !lower.contains("content=")
+                    && !lower.contains(" rel=")
+                    && !lower.contains(" href=")
+                    && !lower.contains("srcdoc")
+                    && !lower.contains("refresh")
+                    && !lower.contains("x-dns-prefetch-control")
+                    && !lower.contains("dns-prefetch")
+                    && !lower.contains("preconnect")
+                    && !lower.contains("evil.example"),
+                "decoy <iframe with quoted `>` must not synthesize live <meta>/<link> attrs for {case:?}, got {out:?}"
+            );
+        }
+
+        // Direct `>` inside `srcdoc`'s own quoted value must also set
+        // `first_gt_in_quotes` / disallow in-place rewriting: entity-encoded
+        // attributes on the following `<meta>`/`<link>` remain inert, and
+        // live attributes are neutralized after rewinding.
+        let direct_gt_inert_cases = [
+            "<div title=\"<iframe srcdoc='\"><meta &#104;ttp-equiv=refresh &#99;ontent=0;url=https://evil.example z=\"\">",
+            "<div title=\"<iframe srcdoc=' &lt;meta&#x20;http-equiv=refresh&gt; \"><meta &#104;ttp-equiv=refresh &#99;ontent=0;url=https://evil.example z='\">",
+            "<div title=\"<iframe srcdoc='\"><link &#114;el=dns-prefetch &#104;ref=https://evil.example z=\"\">",
+        ];
+        for case in direct_gt_inert_cases {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            let (_, after_div) = out
+                .split_once("\">")
+                .expect("outer <div title=...> boundary must remain intact");
+            let after_lower = after_div.to_ascii_lowercase();
+            assert!(
+                out.contains("data-blocked='")
+                    && !lower.contains("srcdoc")
+                    && !after_lower.contains("http-equiv")
+                    && !after_lower.contains("content=")
+                    && !after_lower.contains(" rel=")
+                    && !after_lower.contains(" href="),
+                "direct `>` inside srcdoc value must not decode subsequent <meta>/<link> entities for {case:?}, got {out:?}"
+            );
+        }
+
+        let direct_gt_live_cases = [
+            "<div title=\"<iframe srcdoc='\"><meta http-equiv=refresh content=0;url=https://evil.example z=\"\">",
+            "<div title=\"<iframe srcdoc='\"><link rel=dns-prefetch href=https://evil.example z=\"\">",
+        ];
+        for case in direct_gt_live_cases {
+            let out = sanitize_preview_html(case);
+            let lower = out.to_ascii_lowercase();
+            assert!(
+                out.contains("data-blocked='")
+                    && !lower.contains("srcdoc")
+                    && !lower.contains("http-equiv")
+                    && !lower.contains("content=")
+                    && !lower.contains(" rel=")
+                    && !lower.contains(" href=")
+                    && !lower.contains("refresh")
+                    && !lower.contains("dns-prefetch")
+                    && !lower.contains("evil.example"),
+                "direct `>` inside srcdoc value must still rewind and neutralize live <meta>/<link> for {case:?}, got {out:?}"
+            );
+        }
+
+        // Clean `srcdoc` attributes (even with literal `>` inside quotes) stay
+        // verbatim, and normal `srcdoc` tags without quoted `>` still sanitize
+        // in place while preserving safe content.
+        let clean_literal_gt = "<iframe srcdoc=\"<p>Safe</p>\"></iframe>";
+        assert_eq!(sanitize_preview_html(clean_literal_gt), clean_literal_gt);
+
+        let clean_title_gt = "<iframe title=\"a>b\" srcdoc=\"&lt;p&gt;Safe&lt;/p&gt;\"></iframe>";
+        assert_eq!(sanitize_preview_html(clean_title_gt), clean_title_gt);
+
+        let normal_mixed = "<iframe srcdoc=\"&lt;meta http-equiv=&quot;refresh&quot; content=&quot;0;url=https://evil.example&quot;&gt;&lt;p&gt;Keep&lt;/p&gt;\"></iframe>";
+        let normal_out = sanitize_preview_html(normal_mixed);
+        let normal_lower = normal_out.to_ascii_lowercase();
+        assert!(
+            normal_out.contains("srcdoc=")
+                && normal_out.contains("Keep")
+                && !normal_lower.contains("refresh")
+                && !normal_lower.contains("evil.example"),
+            "normal iframe srcdoc without quoted `>` must still sanitize in place: {normal_out:?}"
         );
     }
 
