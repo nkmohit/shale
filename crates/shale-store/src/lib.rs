@@ -10,7 +10,7 @@
 //! All operations are synchronous. Callers on async executors or UI threads
 //! must run them on a blocking worker.
 
-// Two system calls carry an `allow`, each with its reason.
+// Platform system calls (`fsync`, `GetProfileType`, and Windows DACL FFI) carry an `allow`, each with its reason.
 #![deny(unsafe_code)]
 
 mod attachments;
@@ -45,6 +45,7 @@ pub mod secrets;
 ))]
 mod split_secrets;
 pub mod sync;
+pub mod windows_acl;
 mod windows_path;
 
 pub use backup::{

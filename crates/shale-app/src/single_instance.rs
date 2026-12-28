@@ -17,7 +17,7 @@
 use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -438,14 +438,19 @@ impl InstanceLock {
             Err(err) => return Err(err),
         }
 
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let file = options.open(&lock_path)?;
+        #[cfg(windows)]
+        let file = shale_store::windows_acl::open_or_create_private_file(&lock_path, true)?;
+        #[cfg(not(windows))]
+        let file = {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options.open(&lock_path)?
+        };
         match file.try_lock() {
             Ok(()) => Ok(Some(Self {
                 db_path: db_path.to_path_buf(),
@@ -1037,14 +1042,21 @@ fn create_missing_parent(db_path: &Path) -> io::Result<()> {
     let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
+        shale_store::windows_acl::create_private_dir_all(parent)
     }
-    builder.create(parent)
+    #[cfg(not(windows))]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(parent)
+    }
 }
 
 #[cfg(unix)]
@@ -1232,13 +1244,19 @@ mod endpoint {
 
     impl Listener {
         pub(super) fn bind(db_path: &Path) -> io::Result<Self> {
+            use std::io::Write as _;
+
             let id = Uuid::new_v4();
             let name = pipe_name(id);
             let pending = ServerOptions::new()
                 .first_pipe_instance(true)
                 .create(&name)?;
             let announcement = sibling_path(db_path, ".pipe");
-            std::fs::write(&announcement, id.simple().to_string())?;
+            let mut file =
+                shale_store::windows_acl::open_or_create_private_file(&announcement, false)?;
+            file.set_len(0)?;
+            file.write_all(id.simple().to_string().as_bytes())?;
+            file.flush()?;
             Ok(Self {
                 name,
                 announcement,

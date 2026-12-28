@@ -1,7 +1,8 @@
 //! Sandboxed temporary HTML artifact previews opened in the OS default browser.
 //!
-//! Writes untrusted HTML revisions to a private (`0o700` dir, `0o600` file on Unix)
-//! session temporary directory wrapped in a strict CSP meta tag and
+//! Writes untrusted HTML revisions to a private (`0o700` dir, `0o600` file on Unix;
+//! protected owner-only DACL on Windows) session temporary directory wrapped in a
+//! strict CSP meta tag and
 //! `<meta http-equiv="x-dns-prefetch-control" content="off">`, with
 //! `<meta http-equiv="refresh">`, `<meta http-equiv="x-dns-prefetch-control">`,
 //! and speculative/external `<link>` tags neutralized (including inside nested
@@ -13,7 +14,7 @@
 //! at startup.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,8 +114,9 @@ pub(super) struct ArtifactPreviewFiles {
 }
 
 impl ArtifactPreviewFiles {
-    /// Returns the session's private preview directory, creating it with mode `0o700`
-    /// on Unix on first use. Returns `None` if cleanup has already started.
+    /// Returns the session's private preview directory, creating it with owner-only
+    /// permissions (`0o700` on Unix, protected owner-only DACL on Windows) on first
+    /// use. Returns `None` if cleanup has already started.
     fn ensure_dir(&self) -> std::io::Result<Option<PathBuf>> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.closed {
@@ -385,18 +387,28 @@ pub(super) fn sweep_orphaned_preview_dirs() {
 
 fn create_private_temp_dir() -> std::io::Result<PathBuf> {
     let base = std::env::temp_dir();
+    create_private_temp_dir_in(&base)
+}
+
+fn create_private_temp_dir_in(base: &Path) -> std::io::Result<PathBuf> {
     let pid = std::process::id();
     for _ in 0..MAX_CREATE_ATTEMPTS {
         let token = MessageId::new().as_uuid().simple();
         let candidate = base.join(format!("{PREVIEW_DIR_PREFIX}{pid}-{token}"));
-        let mut builder = DirBuilder::new();
-        builder.recursive(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        match builder.create(&candidate) {
+        #[cfg(windows)]
+        let created = shale_store::windows_acl::create_private_dir(&candidate);
+        #[cfg(not(windows))]
+        let created = {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(&candidate)
+        };
+        match created {
             Ok(()) => {
                 #[cfg(unix)]
                 {
@@ -420,14 +432,20 @@ fn write_private_preview_file(dir: &Path, contents: &[u8]) -> std::io::Result<Pa
         let seq = NEXT_PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
         let token = MessageId::new().as_uuid().simple();
         let candidate = dir.join(format!("preview-{seq}-{token}.html"));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = match options.open(&candidate) {
+        #[cfg(windows)]
+        let opened = shale_store::windows_acl::create_new_private_file(&candidate, false);
+        #[cfg(not(windows))]
+        let opened = {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options.open(&candidate)
+        };
+        let mut file = match opened {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -2797,11 +2815,110 @@ mod tests {
                 & 0o777;
             assert_eq!(dir_mode, 0o700, "preview dir must be mode 0700");
         }
+        #[cfg(windows)]
+        {
+            let file_dacl = shale_store::windows_acl::inspect_path_dacl(&path)
+                .expect("inspect preview file DACL");
+            assert!(file_dacl.is_protected, "{file_dacl:?}");
+            assert!(!file_dacl.has_inherited_aces, "{file_dacl:?}");
+            assert!(!file_dacl.has_builtin_users_ace, "{file_dacl:?}");
+            assert!(!file_dacl.has_everyone_ace, "{file_dacl:?}");
+            assert!(!file_dacl.has_authenticated_users_ace, "{file_dacl:?}");
+            assert!(!file_dacl.has_unexpected_trustees, "{file_dacl:?}");
+            assert!(file_dacl.has_current_user_full_control, "{file_dacl:?}");
+            assert!(file_dacl.has_system_full_control, "{file_dacl:?}");
+
+            let dir_dacl =
+                shale_store::windows_acl::inspect_path_dacl(path.parent().expect("preview parent"))
+                    .expect("inspect preview dir DACL");
+            assert!(dir_dacl.is_protected, "{dir_dacl:?}");
+            assert!(!dir_dacl.has_inherited_aces, "{dir_dacl:?}");
+            assert!(!dir_dacl.has_builtin_users_ace, "{dir_dacl:?}");
+            assert!(!dir_dacl.has_everyone_ace, "{dir_dacl:?}");
+            assert!(!dir_dacl.has_authenticated_users_ace, "{dir_dacl:?}");
+            assert!(!dir_dacl.has_unexpected_trustees, "{dir_dacl:?}");
+            assert!(dir_dacl.has_current_user_full_control, "{dir_dacl:?}");
+            assert!(dir_dacl.has_system_full_control, "{dir_dacl:?}");
+            assert!(dir_dacl.all_aces_inheritable, "{dir_dacl:?}");
+        }
 
         let dir = path.parent().expect("parent").to_path_buf();
         tracker.cleanup();
         assert!(!path.exists(), "cleanup must delete preview file");
         assert!(!dir.exists(), "cleanup must delete preview directory");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_preview_temp_dir_and_file_strip_broad_parent_aces() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let broad_temp = base.path().join("redirected_temp");
+        fs::create_dir(&broad_temp).expect("create redirected temp");
+        let output = std::process::Command::new("icacls")
+            .arg(&broad_temp)
+            .arg("/grant")
+            .arg("*S-1-5-32-545:(OI)(CI)F")
+            .arg("/grant")
+            .arg("*S-1-1-0:(OI)(CI)R")
+            .output()
+            .expect("invoke icacls");
+        assert!(
+            output.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // Control file inherits broad Users/Everyone ACEs from redirected %TEMP%.
+        let control = broad_temp.join("control.html");
+        fs::write(&control, b"<html>control</html>").expect("write control");
+        let control_dacl =
+            shale_store::windows_acl::inspect_path_dacl(&control).expect("inspect control DACL");
+        assert!(
+            control_dacl.has_builtin_users_ace || control_dacl.has_everyone_ace,
+            "control file must inherit broad parent ACEs: {control_dacl:?}"
+        );
+
+        let preview_dir =
+            create_private_temp_dir_in(&broad_temp).expect("create private preview dir");
+        let preview_file =
+            write_private_preview_file(&preview_dir, b"<html><body>secret</body></html>")
+                .expect("write private preview file");
+
+        for (target, expect_inheritable) in [(&preview_dir, true), (&preview_file, false)] {
+            let dacl =
+                shale_store::windows_acl::inspect_path_dacl(target).expect("inspect preview DACL");
+            assert!(dacl.is_protected, "{}: {dacl:?}", target.display());
+            assert!(!dacl.has_inherited_aces, "{}: {dacl:?}", target.display());
+            assert!(
+                !dacl.has_builtin_users_ace,
+                "{}: {dacl:?}",
+                target.display()
+            );
+            assert!(!dacl.has_everyone_ace, "{}: {dacl:?}", target.display());
+            assert!(
+                !dacl.has_authenticated_users_ace,
+                "{}: {dacl:?}",
+                target.display()
+            );
+            assert!(
+                !dacl.has_unexpected_trustees,
+                "{}: {dacl:?}",
+                target.display()
+            );
+            assert!(
+                dacl.has_current_user_full_control,
+                "{}: {dacl:?}",
+                target.display()
+            );
+            assert!(
+                dacl.has_system_full_control,
+                "{}: {dacl:?}",
+                target.display()
+            );
+            if expect_inheritable {
+                assert!(dacl.all_aces_inheritable, "{}: {dacl:?}", target.display());
+            }
+        }
     }
 
     #[test]

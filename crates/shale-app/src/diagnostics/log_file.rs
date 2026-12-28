@@ -1,5 +1,6 @@
 //! Size-bounded log file and the `tracing` layer that feeds it.
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
@@ -11,8 +12,10 @@ use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
+use super::create_private_dir;
+#[cfg(not(windows))]
+use super::private_file_options;
 use super::redact::{WITHHELD, summarize_error};
-use super::{create_private_dir, private_file_options};
 
 /// Size at which `shale.log` is rotated.
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
@@ -36,6 +39,47 @@ const PLAIN_TEXT_FIELDS: &[&str] = &[
 
 /// Text fields holding error descriptions, reduced by [`summarize_error`].
 const ERROR_FIELDS: &[&str] = &["error", "reason"];
+
+thread_local! {
+    /// Non-zero while the current thread is already inside [`FileLogLayer::on_event`],
+    /// [`RotatingLog`] I/O, or crash-report creation. Re-entrant `tracing` events emitted
+    /// synchronously (for example non-ACL Windows filesystem warnings during log rotation
+    /// or panic-hook crash reports) are dropped by [`FileLogLayer`] instead of deadlocking
+    /// on the non-reentrant [`RotatingLog::open`] mutex.
+    static FILE_LOG_REENTRANCY_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII guard that decrements [`FILE_LOG_REENTRANCY_DEPTH`] on scope exit or unwind.
+pub(super) struct FileLogReentrancyGuard;
+
+impl Drop for FileLogReentrancyGuard {
+    fn drop(&mut self) {
+        FILE_LOG_REENTRANCY_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+/// Marks the current thread as inside log/crash I/O so any synchronous `tracing` event
+/// emitted on this thread returns immediately from [`FileLogLayer::on_event`].
+pub(super) fn suppress_reentrant_file_log() -> FileLogReentrancyGuard {
+    FILE_LOG_REENTRANCY_DEPTH.with(|depth| {
+        depth.set(depth.get().saturating_add(1));
+    });
+    FileLogReentrancyGuard
+}
+
+/// Enters [`FileLogLayer::on_event`] if the current thread is not already writing to
+/// the log or a crash report; returns `None` to drop re-entrant events without locking.
+fn try_enter_file_log_layer() -> Option<FileLogReentrancyGuard> {
+    FILE_LOG_REENTRANCY_DEPTH.with(|depth| {
+        if depth.get() > 0 {
+            return None;
+        }
+        depth.set(1);
+        Some(FileLogReentrancyGuard)
+    })
+}
 
 /// Selects Shale's own events at `INFO` and above.
 ///
@@ -78,6 +122,9 @@ impl RotatingLog {
     }
 
     fn open_file(path: &Path) -> std::io::Result<OpenLog> {
+        #[cfg(windows)]
+        let file = shale_store::windows_acl::open_or_create_private_file_append(path)?;
+        #[cfg(not(windows))]
         let file = private_file_options()
             .create(true)
             .append(true)
@@ -121,7 +168,19 @@ impl RotatingLog {
         self.append(guard, level, target, text);
     }
 
-    fn append(&self, mut open: MutexGuard<'_, OpenLog>, level: &str, target: &str, text: &str) {
+    fn append(&self, open: MutexGuard<'_, OpenLog>, level: &str, target: &str, text: &str) {
+        self.append_with_opener(open, level, target, text, Self::open_file);
+    }
+
+    fn append_with_opener(
+        &self,
+        mut open: MutexGuard<'_, OpenLog>,
+        level: &str,
+        target: &str,
+        text: &str,
+        open_file: impl FnOnce(&Path) -> std::io::Result<OpenLog>,
+    ) {
+        let _reentrancy_guard = suppress_reentrant_file_log();
         let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mut line = format!("{timestamp} {level:>5} {target}: ");
         line.extend(text.chars().map(|c| if c.is_control() { ' ' } else { c }));
@@ -129,7 +188,7 @@ impl RotatingLog {
 
         let line_bytes = line.len() as u64;
         if open.bytes > 0 && open.bytes + line_bytes > self.max_bytes {
-            self.rotate(&mut open);
+            self.rotate_with(&mut open, open_file);
         }
         // There is nowhere left to report a failing log write, and a full disk
         // must not take the application down.
@@ -138,13 +197,17 @@ impl RotatingLog {
         }
     }
 
-    fn rotate(&self, open: &mut OpenLog) {
+    fn rotate_with(
+        &self,
+        open: &mut OpenLog,
+        open_file: impl FnOnce(&Path) -> std::io::Result<OpenLog>,
+    ) {
         for index in (1..ROTATED_LOG_COUNT).rev() {
             let _ = std::fs::rename(self.rotated_path(index), self.rotated_path(index + 1));
         }
         let renamed = std::fs::rename(self.path(), self.rotated_path(1));
         if renamed.is_ok()
-            && let Ok(fresh) = Self::open_file(&self.path())
+            && let Ok(fresh) = open_file(&self.path())
         {
             *open = fresh;
             return;
@@ -170,6 +233,9 @@ impl FileLogLayer {
 
 impl<S: Subscriber> Layer<S> for FileLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let Some(_reentrancy_guard) = try_enter_file_log_layer() else {
+            return;
+        };
         let mut line = LineVisitor::default();
         event.record(&mut line);
         let metadata = event.metadata();
@@ -302,5 +368,135 @@ mod tests {
         assert_eq!(names, ["shale.1.log", "shale.2.log", "shale.log"]);
         let newest = std::fs::read_to_string(log.path()).expect("read log");
         assert!(newest.contains("line 59"), "{newest}");
+    }
+
+    #[test]
+    fn reentrant_tracing_warn_during_log_event_and_rotation_does_not_deadlock() {
+        use std::fmt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct ReentrantDebug;
+        impl fmt::Debug for ReentrantDebug {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                tracing::warn!(
+                    target: "shale_store::windows_acl",
+                    "nested warning during event formatting"
+                );
+                f.write_str("outer-debug")
+            }
+        }
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let log = Arc::new(RotatingLog::with_max_bytes(dir.path(), 200).expect("open log"));
+            let layer = FileLogLayer::new(Arc::clone(&log)).with_filter(
+                tracing_subscriber::filter::filter_fn(is_recorded_in_log_file),
+            );
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+                // 1. Nested tracing::warn! emitted synchronously inside FileLogLayer::on_event.
+                tracing::info!(
+                    target: "shale_app::diagnostics",
+                    detail = ?ReentrantDebug,
+                    "outer event before rotation"
+                );
+
+                // 2. Fill log so the next line triggers rotation, then emit a synchronous
+                //    tracing::warn! from inside rotate_with while `self.open` is locked —
+                //    exact deadlock path for non-ACL Windows filesystems.
+                let padding = "x".repeat(160);
+                log.write_line("INFO", "shale::test", &padding);
+                {
+                    let guard = log.open.lock().expect("lock log");
+                    log.append_with_opener(
+                        guard,
+                        "INFO",
+                        "shale::test",
+                        "trigger rotation",
+                        |path| {
+                            tracing::warn!(
+                                target: "shale_store::windows_acl",
+                                "filesystem does not support persistent Windows ACLs; skipping owner-only DACL"
+                            );
+                            RotatingLog::open_file(path)
+                        },
+                    );
+                }
+
+                // 3. Emitting a tracing::warn! inside suppress_reentrant_file_log() while
+                //    `self.open` is held on the same thread (panic hook + write_crash_report).
+                {
+                    let _held = log.open.lock().expect("hold log lock");
+                    let _suppressed = suppress_reentrant_file_log();
+                    tracing::warn!(
+                        target: "shale_store::windows_acl",
+                        "crash report warning while mutex held"
+                    );
+                }
+
+                // 4. After all nested scopes exit, normal logging still works.
+                tracing::warn!(
+                    target: "shale_store::windows_acl",
+                    "post-rotation normal warning"
+                );
+            });
+
+            assert!(
+                log.rotated_path(1).exists(),
+                "rotation should have created shale.1.log"
+            );
+            let active = std::fs::read_to_string(log.path()).expect("read active log");
+            assert!(active.contains("trigger rotation"), "{active}");
+            assert!(active.contains("post-rotation normal warning"), "{active}");
+            assert!(
+                !active.contains("nested warning during event formatting"),
+                "{active}"
+            );
+            assert!(
+                !active.contains("crash report warning while mutex held"),
+                "{active}"
+            );
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "re-entrant tracing::warn! deadlocked FileLogLayer/RotatingLog"
+        );
+        handle.join().expect("worker thread panicked");
+    }
+
+    #[test]
+    fn reentrancy_guard_recovers_after_unwind_inside_on_event() {
+        use std::fmt;
+
+        struct PanickingDebug;
+        impl fmt::Debug for PanickingDebug {
+            fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                panic!("boom inside event formatting");
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(RotatingLog::open(dir.path()).expect("open log"));
+        let layer = FileLogLayer::new(Arc::clone(&log)).with_filter(
+            tracing_subscriber::filter::filter_fn(is_recorded_in_log_file),
+        );
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            let panicked = std::panic::catch_unwind(|| {
+                tracing::info!(
+                    target: "shale_app::diagnostics",
+                    boom = ?PanickingDebug,
+                    "should unwind"
+                );
+            });
+            assert!(panicked.is_err());
+
+            tracing::info!(target: "shale_app::diagnostics", "recovered after unwind");
+        });
+
+        let text = std::fs::read_to_string(log.path()).expect("read log");
+        assert!(text.contains("recovered after unwind"), "{text}");
     }
 }

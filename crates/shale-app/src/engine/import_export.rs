@@ -141,6 +141,9 @@ const MAX_BULK_EXPORT_CONVERSATIONS: usize = 500;
 
 /// Creates a new private subdirectory under `base` without overwriting existing entries.
 fn create_unique_export_dir(base: &Path, stem: &str) -> shale_store::StoreResult<PathBuf> {
+    #[cfg(windows)]
+    shale_store::windows_acl::create_private_dir_all(base)?;
+    #[cfg(not(windows))]
     std::fs::create_dir_all(base)?;
     for number in 1u32..=9_999 {
         let name = if number == 1 {
@@ -149,13 +152,19 @@ fn create_unique_export_dir(base: &Path, stem: &str) -> shale_store::StoreResult
             format!("{stem} ({number})")
         };
         let candidate = base.join(name);
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        match builder.create(&candidate) {
+        #[cfg(windows)]
+        let created = shale_store::windows_acl::create_private_dir(&candidate);
+        #[cfg(not(windows))]
+        let created = {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(&candidate)
+        };
+        match created {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(shale_store::StoreError::Io(err)),

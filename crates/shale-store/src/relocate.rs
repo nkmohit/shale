@@ -605,14 +605,19 @@ fn acquire_move_lock(target: &Path, timeout: Duration) -> StoreResult<File> {
     }
     let lock_path = sidecar_path(target, MOVE_LOCK_SUFFIX);
     reject_symlink_or_non_file(&lock_path)?;
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = options.open(&lock_path)?;
+    #[cfg(windows)]
+    let file = crate::windows_acl::open_or_create_private_file(&lock_path, true)?;
+    #[cfg(not(windows))]
+    let file = {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(&lock_path)?
+    };
     let deadline = Instant::now() + timeout;
     loop {
         match file.try_lock() {
@@ -795,14 +800,19 @@ fn newest_kept_copy(legacy: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 fn copy_and_verify(source: &mut File, staging: &Path) -> StoreResult<()> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut copy = options.open(staging)?;
+    #[cfg(windows)]
+    let mut copy = crate::windows_acl::create_new_private_file(staging, true)?;
+    #[cfg(not(windows))]
+    let mut copy = {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(staging)?
+    };
     io::copy(source, &mut copy)?;
     copy.sync_all()?;
     if !same_contents(source, &mut copy)? {

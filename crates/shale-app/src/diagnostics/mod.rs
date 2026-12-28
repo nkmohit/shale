@@ -30,19 +30,28 @@ use log_file::{FileLogLayer, is_recorded_in_log_file};
 /// Overrides the log directory (used by tests and isolated profiles).
 pub const LOG_DIR_ENV: &str = "SHALE_LOG_DIR";
 
-/// Creates `path` and its parents, readable only by the current user on Unix.
+/// Creates `path` and its parents with owner-only permissions (`0o700` on Unix,
+/// protected owner-only DACL on Windows).
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
+        shale_store::windows_acl::create_private_dir_all(path)
     }
-    builder.create(path)
+    #[cfg(not(windows))]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(path)
+    }
 }
 
 /// Options for diagnostics files, readable only by the current user on Unix.
+#[cfg(not(windows))]
 fn private_file_options() -> std::fs::OpenOptions {
     #[allow(unused_mut)]
     let mut options = std::fs::OpenOptions::new();

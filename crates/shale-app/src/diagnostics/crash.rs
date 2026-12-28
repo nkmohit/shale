@@ -14,6 +14,7 @@ use std::sync::{Arc, LazyLock};
 use tokio::sync::broadcast;
 
 use super::log_file::RotatingLog;
+#[cfg(not(windows))]
 use super::private_file_options;
 use super::redact::describe_panic_payload;
 
@@ -91,12 +92,16 @@ fn write_crash_report(
     sequence: usize,
     summary: &str,
 ) -> std::io::Result<PathBuf> {
+    let _reentrancy_guard = super::log_file::suppress_reentrant_file_log();
     let now = chrono::Utc::now();
     let path = directory.join(format!(
         "crash-{}-{}-{sequence}.log",
         now.format("%Y%m%dT%H%M%SZ"),
         std::process::id()
     ));
+    #[cfg(windows)]
+    let mut file = shale_store::windows_acl::create_new_private_file(&path, false)?;
+    #[cfg(not(windows))]
     let mut file = private_file_options()
         .write(true)
         .create_new(true)
@@ -173,5 +178,29 @@ mod tests {
         assert_eq!(remaining, MAX_CRASH_REPORTS + 1, "reports plus shale.log");
         assert!(newest.exists());
         assert!(!dir.path().join("crash-20200110T000000Z-1-0.log").exists());
+    }
+
+    #[test]
+    fn write_crash_report_succeeds_under_active_file_log_layer() {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(RotatingLog::open(dir.path()).expect("open log"));
+        let layer = super::super::log_file::FileLogLayer::new(Arc::clone(&log)).with_filter(
+            tracing_subscriber::filter::filter_fn(super::super::log_file::is_recorded_in_log_file),
+        );
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            let report =
+                write_crash_report(dir.path(), 0, "panic hook test").expect("write report");
+            assert!(report.exists());
+            // Re-entrancy suppression guard must be released after write_crash_report returns.
+            tracing::warn!(
+                target: "shale_app::diagnostics",
+                "logged after crash report"
+            );
+        });
+        let text = std::fs::read_to_string(log.path()).expect("read log");
+        assert!(text.contains("logged after crash report"), "{text}");
     }
 }
