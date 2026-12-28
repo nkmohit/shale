@@ -5,6 +5,8 @@
 //! [`redact_request_text`] / [`redact_request_json`] and strict size caps before storage
 //! and again when rendered or copied.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1062,12 +1064,28 @@ fn is_redacted_placeholder(bytes: &[u8]) -> bool {
 
 /// Monotonically tracks enclosing double / JSON-escaped double quotes on the current line
 /// so PEM and inline header scanning detect quoted JSON strings in strictly linear O(N) time.
-#[derive(Default)]
 struct LineQuoteTracker {
     pos: usize,
     in_double: bool,
     in_escaped_double: bool,
-    in_inner_escaped_double: bool,
+    in_json_double: bool,
+    after_json_opener: bool,
+    in_json_escaped_double: bool,
+    after_escaped_json_opener: bool,
+}
+
+impl Default for LineQuoteTracker {
+    fn default() -> Self {
+        Self {
+            pos: 0,
+            in_double: false,
+            in_escaped_double: false,
+            in_json_double: false,
+            after_json_opener: true,
+            in_json_escaped_double: false,
+            after_escaped_json_opener: true,
+        }
+    }
 }
 
 impl LineQuoteTracker {
@@ -1078,7 +1096,10 @@ impl LineQuoteTracker {
             if c == b'\n' {
                 self.in_double = false;
                 self.in_escaped_double = false;
-                self.in_inner_escaped_double = false;
+                self.in_json_double = false;
+                self.after_json_opener = true;
+                self.in_json_escaped_double = false;
+                self.after_escaped_json_opener = true;
                 self.pos += 1;
                 continue;
             }
@@ -1089,16 +1110,67 @@ impl LineQuoteTracker {
                     if bs.is_multiple_of(2) {
                         self.in_double = !self.in_double;
                         self.in_escaped_double = false;
-                        self.in_inner_escaped_double = false;
-                    } else if bs % 4 == 1 {
-                        if self.in_double {
-                            self.in_inner_escaped_double = !self.in_inner_escaped_double;
+                        if self.in_json_double {
+                            self.in_json_double = false;
+                            self.after_json_opener = false;
+                            self.in_json_escaped_double = false;
+                            self.after_escaped_json_opener = false;
+                        } else if self.after_json_opener {
+                            self.in_json_double = true;
+                            self.after_json_opener = false;
+                            self.in_json_escaped_double = false;
+                            self.after_escaped_json_opener = true;
                         } else {
+                            self.in_json_escaped_double = false;
+                            self.after_escaped_json_opener = false;
+                        }
+                    } else if bs % 4 == 1 {
+                        if !self.in_double {
                             self.in_escaped_double = !self.in_escaped_double;
+                        }
+                        if !self.in_json_double {
+                            self.after_json_opener = false;
+                        }
+                        if self.in_json_escaped_double {
+                            self.in_json_escaped_double = false;
+                            self.after_escaped_json_opener = false;
+                        } else if self.after_escaped_json_opener {
+                            self.in_json_escaped_double = true;
+                            self.after_escaped_json_opener = false;
+                        }
+                    } else {
+                        if !self.in_json_double {
+                            self.after_json_opener = false;
+                        }
+                        if !self.in_json_escaped_double {
+                            self.after_escaped_json_opener = false;
                         }
                     }
                     self.pos = after + 1;
                     continue;
+                }
+                if !self.in_json_double {
+                    self.after_json_opener = false;
+                }
+                if !self.in_json_escaped_double {
+                    if bs == 1 && after < limit {
+                        match bytes[after] {
+                            b'n' | b'r' => {
+                                self.after_escaped_json_opener = true;
+                                self.pos = after + 1;
+                                continue;
+                            }
+                            b't' => {
+                                self.pos = after + 1;
+                                continue;
+                            }
+                            _ => {
+                                self.after_escaped_json_opener = false;
+                            }
+                        }
+                    } else {
+                        self.after_escaped_json_opener = false;
+                    }
                 }
                 self.pos = after.min(limit);
                 continue;
@@ -1106,7 +1178,36 @@ impl LineQuoteTracker {
             if c == b'"' {
                 self.in_double = !self.in_double;
                 self.in_escaped_double = false;
-                self.in_inner_escaped_double = false;
+                if self.in_json_double {
+                    self.in_json_double = false;
+                    self.after_json_opener = false;
+                    self.in_json_escaped_double = false;
+                    self.after_escaped_json_opener = false;
+                } else if self.after_json_opener {
+                    self.in_json_double = true;
+                    self.after_json_opener = false;
+                    self.in_json_escaped_double = false;
+                    self.after_escaped_json_opener = true;
+                } else {
+                    self.in_json_escaped_double = false;
+                    self.after_escaped_json_opener = false;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if !self.in_json_double {
+                match c {
+                    b'{' | b'[' | b',' | b':' => self.after_json_opener = true,
+                    b' ' | b'\t' | b'\r' => {}
+                    _ => self.after_json_opener = false,
+                }
+            }
+            if !self.in_json_escaped_double {
+                match c {
+                    b'{' | b'[' | b',' | b':' => self.after_escaped_json_opener = true,
+                    b' ' | b'\t' | b'\r' => {}
+                    _ => self.after_escaped_json_opener = false,
+                }
             }
             self.pos += 1;
         }
@@ -1120,10 +1221,6 @@ impl LineQuoteTracker {
         } else {
             None
         }
-    }
-
-    fn in_enclosing_escaped_double(&self) -> bool {
-        self.in_escaped_double || self.in_inner_escaped_double
     }
 }
 
@@ -1465,6 +1562,7 @@ fn redact_inline_request_secrets(input: &str) -> String {
     let mut emitted = 0usize;
     let mut i = 0usize;
     let mut quote_tracker = LineQuoteTracker::default();
+    let mut json_tail_cache = JsonTailCache::default();
 
     while i < len {
         let b = bytes[i];
@@ -1473,8 +1571,8 @@ fn redact_inline_request_secrets(input: &str) -> String {
             continue;
         }
 
-        let matched = match_sensitive_header(bytes, i, &mut quote_tracker)
-            .or_else(|| match_sensitive_json_kv(bytes, i))
+        let matched = match_sensitive_header(bytes, i, &mut quote_tracker, &mut json_tail_cache)
+            .or_else(|| match_sensitive_json_kv(bytes, i, &mut json_tail_cache))
             .or_else(|| match_sensitive_query_param(bytes, i))
             .or_else(|| match_sensitive_env_assignment(bytes, i))
             .or_else(|| match_url_credentials(bytes, i))
@@ -1818,14 +1916,12 @@ fn scan_json_number_end(bytes: &[u8], mut p: usize, escaped: bool) -> Option<usi
 }
 
 /// Scans a raw JSON string starting at `bytes[pos] == b'"'` on the current line,
-/// returning `(end_pos, has_alpha)` where `end_pos` is immediately after its closing unescaped `"`
-/// and `has_alpha` reports whether the string contained any ASCII alphabetic byte.
-fn scan_json_string_end(bytes: &[u8], pos: usize) -> Option<(usize, bool)> {
+/// returning `end_pos` immediately after its closing unescaped `"`.
+fn scan_json_string_end(bytes: &[u8], pos: usize) -> Option<usize> {
     if bytes.get(pos) != Some(&b'"') {
         return None;
     }
     let mut i = pos + 1;
-    let mut has_alpha = false;
     while i < bytes.len() {
         let c = bytes[i];
         if matches!(c, b'\r' | b'\n') {
@@ -1837,7 +1933,6 @@ fn scan_json_string_end(bytes: &[u8], pos: usize) -> Option<(usize, bool)> {
                 if i + bs >= bytes.len() || matches!(bytes[i + bs], b'\r' | b'\n') {
                     return None;
                 }
-                has_alpha |= bytes[i + bs].is_ascii_alphabetic();
                 i += bs + 1;
             } else {
                 i += bs;
@@ -1845,23 +1940,20 @@ fn scan_json_string_end(bytes: &[u8], pos: usize) -> Option<(usize, bool)> {
             continue;
         }
         if c == b'"' {
-            return Some((i + 1, has_alpha));
+            return Some(i + 1);
         }
-        has_alpha |= c.is_ascii_alphabetic();
         i += 1;
     }
     None
 }
 
 /// Scans a JSON-escaped string starting at `\"` (`bytes[pos..pos+2] == b"\\\""`) on the
-/// current line, returning `(end_pos, has_alpha)` where `end_pos` is immediately after its
-/// closing `\"` (`bs % 4 == 1`).
-fn scan_escaped_json_string_end(bytes: &[u8], pos: usize) -> Option<(usize, bool)> {
+/// current line, returning `end_pos` immediately after its closing `\"` (`bs % 4 == 1`).
+fn scan_escaped_json_string_end(bytes: &[u8], pos: usize) -> Option<usize> {
     if bytes.get(pos) != Some(&b'\\') || bytes.get(pos + 1) != Some(&b'"') {
         return None;
     }
     let mut i = pos + 2;
-    let mut has_alpha = false;
     while i < bytes.len() {
         let c = bytes[i];
         if matches!(c, b'\r' | b'\n' | b'"') {
@@ -1875,14 +1967,13 @@ fn scan_escaped_json_string_end(bytes: &[u8], pos: usize) -> Option<(usize, bool
                     continue;
                 }
                 if bs % 4 == 1 {
-                    return Some((i + bs + 1, has_alpha));
+                    return Some(i + bs + 1);
                 }
                 return None;
             }
             i += bs;
             continue;
         }
-        has_alpha |= c.is_ascii_alphabetic();
         i += 1;
     }
     None
@@ -1896,7 +1987,7 @@ fn is_json_string_start(bytes: &[u8], pos: usize, escaped: bool) -> bool {
     }
 }
 
-fn scan_json_string_end_for_mode(bytes: &[u8], pos: usize, escaped: bool) -> Option<(usize, bool)> {
+fn scan_json_string_end_for_mode(bytes: &[u8], pos: usize, escaped: bool) -> Option<usize> {
     if escaped {
         scan_escaped_json_string_end(bytes, pos)
     } else {
@@ -1904,14 +1995,13 @@ fn scan_json_string_end_for_mode(bytes: &[u8], pos: usize, escaped: bool) -> Opt
     }
 }
 
-fn is_json_value_start(bytes: &[u8], pos: usize, escaped: bool) -> bool {
-    matches!(
-        bytes.get(pos),
-        Some(b'{' | b'[' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
-    ) || is_json_string_start(bytes, pos, escaped)
-}
-
 const MAX_JSON_TAIL_DEPTH: usize = 256;
+
+/// Fail-closed sentinel stored in `in_double` / `in_single` when a lower-level quote
+/// (`q_level < str_level`) appears inside a string element without closing an enclosing JSON
+/// container. No `usize::trailing_ones()` can match `u32::MAX`, so no subsequent quote can
+/// invert parity or expose an embedded `]`.
+const POISONED_QUOTE_LEVEL: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JsonContainer {
@@ -1926,70 +2016,94 @@ enum JsonTailState {
     AfterValue,
 }
 
-/// Validates the JSON token sequence following `,`, `:`, or an escaped NDJSON record boundary
-/// after a candidate closing quote.
+/// Per-call memoization cache threaded through `redact_inline_request_secrets` so full-tail
+/// JSON validation (to EOL/EOF/outer closing `"`) runs in strictly linear O(N) time with zero
+/// fail-open bailouts.
+#[derive(Default)]
+struct JsonTailCache {
+    /// Memoizes memoryless `stack.is_empty()` states of `validate_json_tail_after_delim`
+    /// keyed by `(cur, state_tag)` where `state_tag` encodes `(state, escaped, in_ndjson_record)`.
+    empty_stack_memo: HashMap<(usize, u8), bool>,
+    /// Cached outcomes for `is_outer_json_closing_quote(bytes, quote_idx)`. Also populated with
+    /// closing quotes of strings scanned during successful `escaped == false` tail validations.
+    outer_quotes: HashMap<usize, bool>,
+    /// Cached outcomes for `is_escaped_json_closing_quote(bytes, quote_idx)`. Also populated with
+    /// closing quotes of strings scanned during successful `escaped == true` tail validations.
+    escaped_quotes: HashMap<usize, bool>,
+    /// Cached syntactically valid containers `(open_pos, escaped) -> (close_pos, rel_depth)`
+    /// where `rel_depth >= 1` is the maximum container nesting depth including the container itself.
+    valid_containers: HashMap<(usize, bool), (usize, usize)>,
+    /// Cached syntactically invalid containers `(open_pos, escaped)` that failed without hitting
+    /// `MAX_JSON_TAIL_DEPTH`.
+    failed_containers: HashSet<(usize, bool)>,
+}
+
+fn json_tail_state_tag(state: JsonTailState, escaped: bool, in_ndjson_record: bool) -> u8 {
+    let base = match state {
+        JsonTailState::ExpectValue { allow_colon: false } => 0u8,
+        JsonTailState::ExpectValue { allow_colon: true } => 1u8,
+        JsonTailState::ExpectObjectKey => 2u8,
+        JsonTailState::AfterValue => 3u8,
+    };
+    base | (u8::from(escaped) << 2) | (u8::from(in_ndjson_record) << 3)
+}
+
+/// Validates the complete JSON token sequence following `,`, `:`, or an escaped NDJSON record
+/// boundary after a candidate closing quote all the way to EOL/EOF/outer closing `"`.
 /// Uses an explicit iterative container stack bounded fail-closed by `MAX_JSON_TAIL_DEPTH` and
-/// a single shared `alpha_hops` budget across alphabetic JSON strings (the only tokens that can
-/// contain sensitive headers) so worst-case scanning stays strictly O(N) with zero fail-open
-/// depth bypasses.
+/// per-call memoization in `cache` so worst-case scanning stays strictly O(N) with zero fail-open
+/// bailouts.
 fn validate_json_tail_after_delim(
     bytes: &[u8],
     mut cur: usize,
     allow_colon: bool,
     escaped: bool,
     mut in_ndjson_record: bool,
+    cache: &mut JsonTailCache,
 ) -> bool {
-    let mut stack: Vec<JsonContainer> = Vec::new();
+    let mut stack: Vec<(JsonContainer, usize, usize)> = Vec::new();
     let mut state = JsonTailState::ExpectValue { allow_colon };
-    let mut alpha_hops = 2u8;
-    let mut pending_alpha = false;
+    let mut visited_empty_stack: Vec<(usize, u8)> = Vec::new();
+    let mut scanned_quotes: Vec<usize> = Vec::new();
+    let mut hit_depth_limit = false;
 
-    loop {
+    let result = loop {
+        if stack.is_empty() {
+            let key = (cur, json_tail_state_tag(state, escaped, in_ndjson_record));
+            if let Some(&cached) = cache.empty_stack_memo.get(&key) {
+                break cached;
+            }
+            visited_empty_stack.push(key);
+        }
+
         match state {
             JsonTailState::ExpectObjectKey => {
                 if !is_json_string_start(bytes, cur, escaped) {
-                    return false;
+                    break false;
                 }
-                let Some((key_end, key_alpha)) = scan_json_string_end_for_mode(bytes, cur, escaped)
-                else {
-                    return false;
+                let Some(key_end) = scan_json_string_end_for_mode(bytes, cur, escaped) else {
+                    break false;
                 };
+                scanned_quotes.push(key_end - 1);
                 let after_key = skip_ws_for_json(bytes, key_end, escaped);
                 if bytes.get(after_key) != Some(&b':') {
-                    return false;
+                    break false;
                 }
-                let val_pos = skip_ws_for_json(bytes, after_key + 1, escaped);
-                if key_alpha || pending_alpha {
-                    if alpha_hops == 0 {
-                        return is_json_value_start(bytes, val_pos, escaped);
-                    }
-                    alpha_hops -= 1;
-                    pending_alpha = false;
-                }
-                cur = val_pos;
+                cur = skip_ws_for_json(bytes, after_key + 1, escaped);
                 state = JsonTailState::ExpectValue { allow_colon: false };
             }
             JsonTailState::ExpectValue { allow_colon } => {
                 if is_json_string_start(bytes, cur, escaped) {
-                    let Some((end, has_alpha)) = scan_json_string_end_for_mode(bytes, cur, escaped)
-                    else {
-                        return false;
+                    let Some(end) = scan_json_string_end_for_mode(bytes, cur, escaped) else {
+                        break false;
                     };
+                    scanned_quotes.push(end - 1);
                     let after = skip_ws_for_json(bytes, end, escaped);
                     if allow_colon && bytes.get(after) == Some(&b':') {
-                        let val_pos = skip_ws_for_json(bytes, after + 1, escaped);
-                        if has_alpha || pending_alpha {
-                            if alpha_hops == 0 {
-                                return is_json_value_start(bytes, val_pos, escaped);
-                            }
-                            alpha_hops -= 1;
-                            pending_alpha = false;
-                        }
-                        cur = val_pos;
+                        cur = skip_ws_for_json(bytes, after + 1, escaped);
                         state = JsonTailState::ExpectValue { allow_colon: false };
                         continue;
                     }
-                    pending_alpha |= has_alpha;
                     cur = after;
                     state = JsonTailState::AfterValue;
                     continue;
@@ -2019,184 +2133,203 @@ fn validate_json_tail_after_delim(
                     }
                     Some(b'-' | b'0'..=b'9') => {
                         let Some(end) = scan_json_number_end(bytes, cur, escaped) else {
-                            return false;
+                            break false;
                         };
                         cur = skip_ws_for_json(bytes, end, escaped);
                         state = JsonTailState::AfterValue;
                     }
-                    Some(b'{') => {
-                        if stack.len() >= MAX_JSON_TAIL_DEPTH {
-                            return false;
+                    Some(b'{' | b'[') => {
+                        if cache.failed_containers.contains(&(cur, escaped)) {
+                            break false;
                         }
+                        if let Some(&(close_pos, rel_depth)) =
+                            cache.valid_containers.get(&(cur, escaped))
+                        {
+                            if stack.len() + rel_depth > MAX_JSON_TAIL_DEPTH {
+                                hit_depth_limit = true;
+                                break false;
+                            }
+                            if let Some(parent) = stack.last_mut() {
+                                parent.2 = parent.2.max(rel_depth);
+                            }
+                            if stack.is_empty() && in_ndjson_record {
+                                let (q, saw_escaped_nl) =
+                                    skip_escaped_json_ws_on_line(bytes, close_pos + 1);
+                                match bytes.get(q) {
+                                    None | Some(b'\n') => break true,
+                                    Some(b'"') if escaped => {
+                                        break is_outer_json_closing_quote(bytes, q, cache);
+                                    }
+                                    Some(b'{' | b'[') if escaped && saw_escaped_nl => {
+                                        cur = q;
+                                        state = JsonTailState::ExpectValue { allow_colon: false };
+                                    }
+                                    _ => break false,
+                                }
+                            } else {
+                                cur = skip_ws_for_json(bytes, close_pos + 1, escaped);
+                                state = JsonTailState::AfterValue;
+                            }
+                            continue;
+                        }
+                        if stack.len() >= MAX_JSON_TAIL_DEPTH {
+                            hit_depth_limit = true;
+                            break false;
+                        }
+                        let is_object = bytes[cur] == b'{';
                         let next = skip_ws_for_json(bytes, cur + 1, escaped);
-                        stack.push(JsonContainer::Object);
+                        stack.push((
+                            if is_object {
+                                JsonContainer::Object
+                            } else {
+                                JsonContainer::Array
+                            },
+                            cur,
+                            0,
+                        ));
                         cur = next;
-                        if bytes.get(next) == Some(&b'}') {
+                        if (is_object && bytes.get(next) == Some(&b'}'))
+                            || (!is_object && bytes.get(next) == Some(&b']'))
+                        {
                             state = JsonTailState::AfterValue;
-                        } else {
+                        } else if is_object {
                             state = JsonTailState::ExpectObjectKey;
-                        }
-                    }
-                    Some(b'[') => {
-                        if stack.len() >= MAX_JSON_TAIL_DEPTH {
-                            return false;
-                        }
-                        let next = skip_ws_for_json(bytes, cur + 1, escaped);
-                        stack.push(JsonContainer::Array);
-                        cur = next;
-                        if bytes.get(next) == Some(&b']') {
-                            state = JsonTailState::AfterValue;
                         } else {
                             state = JsonTailState::ExpectValue { allow_colon: false };
                         }
                     }
-                    _ => return false,
+                    _ => break false,
                 }
             }
-            JsonTailState::AfterValue => match stack.last().copied() {
+            JsonTailState::AfterValue => match stack.last().map(|&(kind, _, _)| kind) {
                 Some(JsonContainer::Object) => match bytes.get(cur) {
                     Some(b'}') => {
-                        stack.pop();
+                        if let Some((_, open_pos, max_child_depth)) = stack.pop() {
+                            let rel_depth = max_child_depth + 1;
+                            cache
+                                .valid_containers
+                                .insert((open_pos, escaped), (cur, rel_depth));
+                            if let Some(parent) = stack.last_mut() {
+                                parent.2 = parent.2.max(rel_depth);
+                            }
+                        }
                         if stack.is_empty() && in_ndjson_record {
                             let (q, saw_escaped_nl) = skip_escaped_json_ws_on_line(bytes, cur + 1);
                             match bytes.get(q) {
-                                None | Some(b'\n') => return true,
+                                None | Some(b'\n') => break true,
                                 Some(b'"') if escaped => {
-                                    return is_outer_json_closing_quote(bytes, q);
+                                    break is_outer_json_closing_quote(bytes, q, cache);
                                 }
                                 Some(b'{' | b'[') if escaped && saw_escaped_nl => {
-                                    if pending_alpha {
-                                        if alpha_hops == 0 {
-                                            return true;
-                                        }
-                                        alpha_hops -= 1;
-                                        pending_alpha = false;
-                                    }
                                     cur = q;
                                     state = JsonTailState::ExpectValue { allow_colon: false };
                                 }
-                                _ => return false,
+                                _ => break false,
                             }
                         } else {
                             cur = skip_ws_for_json(bytes, cur + 1, escaped);
                         }
                     }
                     Some(b',') => {
-                        let next = skip_ws_for_json(bytes, cur + 1, escaped);
-                        if pending_alpha {
-                            if alpha_hops == 0 {
-                                return is_json_string_start(bytes, next, escaped);
-                            }
-                            alpha_hops -= 1;
-                            pending_alpha = false;
-                        }
-                        cur = next;
+                        cur = skip_ws_for_json(bytes, cur + 1, escaped);
                         state = JsonTailState::ExpectObjectKey;
                     }
-                    _ => return false,
+                    _ => break false,
                 },
                 Some(JsonContainer::Array) => match bytes.get(cur) {
                     Some(b']') => {
-                        stack.pop();
+                        if let Some((_, open_pos, max_child_depth)) = stack.pop() {
+                            let rel_depth = max_child_depth + 1;
+                            cache
+                                .valid_containers
+                                .insert((open_pos, escaped), (cur, rel_depth));
+                            if let Some(parent) = stack.last_mut() {
+                                parent.2 = parent.2.max(rel_depth);
+                            }
+                        }
                         if stack.is_empty() && in_ndjson_record {
                             let (q, saw_escaped_nl) = skip_escaped_json_ws_on_line(bytes, cur + 1);
                             match bytes.get(q) {
-                                None | Some(b'\n') => return true,
+                                None | Some(b'\n') => break true,
                                 Some(b'"') if escaped => {
-                                    return is_outer_json_closing_quote(bytes, q);
+                                    break is_outer_json_closing_quote(bytes, q, cache);
                                 }
                                 Some(b'{' | b'[') if escaped && saw_escaped_nl => {
-                                    if pending_alpha {
-                                        if alpha_hops == 0 {
-                                            return true;
-                                        }
-                                        alpha_hops -= 1;
-                                        pending_alpha = false;
-                                    }
                                     cur = q;
                                     state = JsonTailState::ExpectValue { allow_colon: false };
                                 }
-                                _ => return false,
+                                _ => break false,
                             }
                         } else {
                             cur = skip_ws_for_json(bytes, cur + 1, escaped);
                         }
                     }
                     Some(b',') => {
-                        let next = skip_ws_for_json(bytes, cur + 1, escaped);
-                        if pending_alpha {
-                            if alpha_hops == 0 {
-                                return is_json_value_start(bytes, next, escaped);
-                            }
-                            alpha_hops -= 1;
-                            pending_alpha = false;
-                        }
-                        cur = next;
+                        cur = skip_ws_for_json(bytes, cur + 1, escaped);
                         state = JsonTailState::ExpectValue { allow_colon: false };
                     }
-                    _ => return false,
+                    _ => break false,
                 },
                 None => match bytes.get(cur) {
-                    None => return true,
+                    None => break true,
                     Some(b'}' | b']') => {
                         let (q, saw_escaped_nl) = skip_closing_delimiters(bytes, cur + 1, escaped);
                         match bytes.get(q) {
-                            None | Some(b'\n') => return true,
+                            None | Some(b'\n') => break true,
                             Some(b'"') if escaped => {
-                                return is_outer_json_closing_quote(bytes, q);
+                                break is_outer_json_closing_quote(bytes, q, cache);
                             }
                             Some(b'{' | b'[') if escaped && saw_escaped_nl => {
-                                if pending_alpha {
-                                    if alpha_hops == 0 {
-                                        return true;
-                                    }
-                                    alpha_hops -= 1;
-                                    pending_alpha = false;
-                                }
                                 in_ndjson_record = true;
                                 cur = q;
                                 state = JsonTailState::ExpectValue { allow_colon: false };
                             }
                             Some(b',') => {
-                                let next = skip_ws_for_json(bytes, q + 1, escaped);
-                                if pending_alpha {
-                                    if alpha_hops == 0 {
-                                        return is_json_value_start(bytes, next, escaped);
-                                    }
-                                    alpha_hops -= 1;
-                                    pending_alpha = false;
-                                }
-                                cur = next;
+                                cur = skip_ws_for_json(bytes, q + 1, escaped);
                                 state = JsonTailState::ExpectValue { allow_colon: true };
                             }
-                            _ => return false,
+                            _ => break false,
                         }
                     }
                     Some(b',') => {
-                        let next = skip_ws_for_json(bytes, cur + 1, escaped);
-                        if pending_alpha {
-                            if alpha_hops == 0 {
-                                return is_json_value_start(bytes, next, escaped);
-                            }
-                            alpha_hops -= 1;
-                            pending_alpha = false;
-                        }
-                        cur = next;
+                        cur = skip_ws_for_json(bytes, cur + 1, escaped);
                         state = JsonTailState::ExpectValue { allow_colon: true };
                     }
-                    _ => return false,
+                    _ => break false,
                 },
             },
         }
+    };
+
+    for key in visited_empty_stack {
+        cache.empty_stack_memo.insert(key, result);
     }
+    if result {
+        let target = if escaped {
+            &mut cache.escaped_quotes
+        } else {
+            &mut cache.outer_quotes
+        };
+        for q in scanned_quotes {
+            target.insert(q, true);
+        }
+    } else if !hit_depth_limit {
+        for &(_, open_pos, _) in &stack {
+            cache.failed_containers.insert((open_pos, escaped));
+        }
+    }
+    result
 }
 
 /// Detects when an unescaped `"` inside a truncated unquoted header array is actually closing
 /// an enclosing JSON string (compact or pretty-printed objects, arrays, or object keys)
 /// rather than opening a raw array string element.
-fn is_outer_json_closing_quote(bytes: &[u8], quote_idx: usize) -> bool {
+fn is_outer_json_closing_quote(bytes: &[u8], quote_idx: usize, cache: &mut JsonTailCache) -> bool {
+    if let Some(&cached) = cache.outer_quotes.get(&quote_idx) {
+        return cached;
+    }
     let p = skip_horizontal_ws(bytes, quote_idx + 1);
-    match bytes.get(p) {
+    let result = match bytes.get(p) {
         None | Some(b'\n') => true,
         Some(b'}' | b']') => {
             let (q, _) = skip_closing_delimiters(bytes, p + 1, false);
@@ -2208,39 +2341,59 @@ fn is_outer_json_closing_quote(bytes: &[u8], quote_idx: usize) -> bool {
                     true,
                     false,
                     false,
+                    cache,
                 ),
                 _ => false,
             }
         }
-        Some(b',') => {
-            validate_json_tail_after_delim(bytes, skip_json_ws(bytes, p + 1), true, false, false)
-        }
-        Some(b':') => {
-            validate_json_tail_after_delim(bytes, skip_json_ws(bytes, p + 1), false, false, false)
-        }
+        Some(b',') => validate_json_tail_after_delim(
+            bytes,
+            skip_json_ws(bytes, p + 1),
+            true,
+            false,
+            false,
+            cache,
+        ),
+        Some(b':') => validate_json_tail_after_delim(
+            bytes,
+            skip_json_ws(bytes, p + 1),
+            false,
+            false,
+            false,
+            cache,
+        ),
         _ => false,
-    }
+    };
+    cache.outer_quotes.insert(quote_idx, result);
+    result
 }
 
 /// Escaped-JSON analogue of `is_outer_json_closing_quote`: detects when `\"` (with `quote_idx`
 /// pointing at the `"` byte) closes an enclosing JSON-escaped string (double-serialized JSON,
 /// double-serialized NDJSON, or standalone escaped-JSON fragments) rather than opening an
 /// escaped array string element.
-fn is_escaped_json_closing_quote(bytes: &[u8], quote_idx: usize) -> bool {
+fn is_escaped_json_closing_quote(
+    bytes: &[u8],
+    quote_idx: usize,
+    cache: &mut JsonTailCache,
+) -> bool {
+    if let Some(&cached) = cache.escaped_quotes.get(&quote_idx) {
+        return cached;
+    }
     let (p, saw_escaped_nl_before) = skip_escaped_json_ws_on_line(bytes, quote_idx + 1);
-    match bytes.get(p) {
+    let result = match bytes.get(p) {
         None | Some(b'\n') => true,
-        Some(b'"') => is_outer_json_closing_quote(bytes, p),
+        Some(b'"') => is_outer_json_closing_quote(bytes, p, cache),
         Some(b'{' | b'[') if saw_escaped_nl_before => {
-            validate_json_tail_after_delim(bytes, p, false, true, true)
+            validate_json_tail_after_delim(bytes, p, false, true, true, cache)
         }
         Some(b'}' | b']') => {
             let (q, saw_escaped_nl) = skip_closing_delimiters(bytes, p + 1, true);
             match bytes.get(q) {
                 None | Some(b'\n') => true,
-                Some(b'"') => is_outer_json_closing_quote(bytes, q),
+                Some(b'"') => is_outer_json_closing_quote(bytes, q, cache),
                 Some(b'{' | b'[') if saw_escaped_nl => {
-                    validate_json_tail_after_delim(bytes, q, false, true, true)
+                    validate_json_tail_after_delim(bytes, q, false, true, true, cache)
                 }
                 Some(b',') => validate_json_tail_after_delim(
                     bytes,
@@ -2248,6 +2401,7 @@ fn is_escaped_json_closing_quote(bytes: &[u8], quote_idx: usize) -> bool {
                     true,
                     true,
                     false,
+                    cache,
                 ),
                 _ => false,
             }
@@ -2258,6 +2412,7 @@ fn is_escaped_json_closing_quote(bytes: &[u8], quote_idx: usize) -> bool {
             true,
             true,
             false,
+            cache,
         ),
         Some(b':') => validate_json_tail_after_delim(
             bytes,
@@ -2265,9 +2420,12 @@ fn is_escaped_json_closing_quote(bytes: &[u8], quote_idx: usize) -> bool {
             false,
             true,
             false,
+            cache,
         ),
         _ => false,
-    }
+    };
+    cache.escaped_quotes.insert(quote_idx, result);
+    result
 }
 
 /// Scans a bracketed JSON array starting at `bytes[start] == b'['`, respecting quoted/escaped
@@ -2281,6 +2439,7 @@ fn scan_json_array_end(
     key_quote: Option<HeaderQuote>,
     in_enclosing_double: bool,
     in_enclosing_escaped_double: bool,
+    json_tail_cache: &mut JsonTailCache,
 ) -> Option<JsonArrayScan> {
     if bytes.get(start) != Some(&b'[') {
         return None;
@@ -2289,10 +2448,11 @@ fn scan_json_array_end(
     let mut idx = start + 1;
     let mut bracket_depth = 1usize;
     let mut brace_depth = 0usize;
-    // When inside a double-quoted string element, stores its JSON escaping level
-    // (`0` for `"`, `1` for `\"`, `2` for `\\\"`, `3` for `\\\\\\\"`, i.e., `bs.trailing_ones()`).
+    // When inside a double-quoted or single-quoted string element, stores its JSON escaping level
+    // (`0` for `"`, `1` for `\"`, `2` for `\\\"`, `3` for `\\\\\\\"`, i.e., `bs.trailing_ones()`),
+    // or `POISONED_QUOTE_LEVEL` when a lower-level quote failed to close an enclosing JSON string.
     let mut in_double: Option<u32> = None;
-    let mut in_single = false;
+    let mut in_single: Option<u32> = None;
     let mut has_content = false;
     let mut structured = false;
     // Inside a valid outer JSON string (`"..."`), the very first even-backslash `"` must close it.
@@ -2339,17 +2499,20 @@ fn scan_json_array_end(
                             return truncated(idx + bs, has_content, structured);
                         }
                         if can_close_outer_double {
-                            if is_outer_json_closing_quote(bytes, idx + bs) {
+                            if is_outer_json_closing_quote(bytes, idx + bs, json_tail_cache) {
                                 return truncated(idx + bs, has_content, structured);
                             }
                             can_close_outer_double = false;
                         }
                     } else if q_level == 1 && can_close_escaped_double {
-                        if is_escaped_json_closing_quote(bytes, idx + bs) {
+                        if is_escaped_json_closing_quote(bytes, idx + bs, json_tail_cache) {
                             return truncated(idx + bs - 1, has_content, structured);
                         }
                         can_close_escaped_double = false;
                     }
+                    // `q_level < str_level` did not close an enclosing JSON string: poison the
+                    // string level fail-closed so no subsequent quote can invert parity and expose `]`.
+                    in_double = Some(POISONED_QUOTE_LEVEL);
                     idx += bs + 1;
                     continue;
                 }
@@ -2366,30 +2529,46 @@ fn scan_json_array_end(
                     return truncated(idx, has_content, structured);
                 }
                 if can_close_outer_double {
-                    if is_outer_json_closing_quote(bytes, idx) {
+                    if is_outer_json_closing_quote(bytes, idx, json_tail_cache) {
                         return truncated(idx, has_content, structured);
                     }
                     can_close_outer_double = false;
                 }
+                in_double = Some(POISONED_QUOTE_LEVEL);
             }
             idx += 1;
             continue;
         }
-        if in_single {
+        if let Some(str_level) = in_single {
             if matches!(c, b'\r' | b'\n') {
                 return truncated(idx, has_content, structured);
             }
             if c == b'\\' {
                 let bs = count_backslashes(bytes, idx);
-                if bs % 2 == 1 && idx + bs < bytes.len() {
+                if bytes.get(idx + bs) == Some(&b'\'') {
+                    let q_level = bs.trailing_ones();
+                    if q_level > str_level {
+                        idx += bs + 1;
+                        continue;
+                    }
+                    if q_level == str_level {
+                        in_single = None;
+                        idx += bs + 1;
+                        continue;
+                    }
+                    in_single = Some(POISONED_QUOTE_LEVEL);
                     idx += bs + 1;
-                } else {
-                    idx += bs;
+                    continue;
                 }
+                idx += bs;
                 continue;
             }
             if c == b'\'' {
-                in_single = false;
+                if str_level == 0 {
+                    in_single = None;
+                } else {
+                    in_single = Some(POISONED_QUOTE_LEVEL);
+                }
             }
             idx += 1;
             continue;
@@ -2426,6 +2605,26 @@ fn scan_json_array_end(
                 }
             }
             Some(HeaderQuote::Double | HeaderQuote::Single) => {
+                if c == b'\\' {
+                    let bs = count_backslashes(bytes, idx);
+                    if bytes.get(idx + bs) == Some(&b'"') {
+                        in_double = Some(bs.trailing_ones());
+                        has_content = true;
+                        structured = true;
+                        idx += bs + 1;
+                        continue;
+                    }
+                    if allow_single_strings && bytes.get(idx + bs) == Some(&b'\'') {
+                        in_single = Some(bs.trailing_ones());
+                        has_content = true;
+                        structured = true;
+                        idx += bs + 1;
+                        continue;
+                    }
+                    has_content = true;
+                    idx += bs;
+                    continue;
+                }
                 if c == b'"' {
                     in_double = Some(0);
                     has_content = true;
@@ -2434,7 +2633,7 @@ fn scan_json_array_end(
                     continue;
                 }
                 if allow_single_strings && c == b'\'' {
-                    in_single = true;
+                    in_single = Some(0);
                     has_content = true;
                     structured = true;
                     idx += 1;
@@ -2448,7 +2647,7 @@ fn scan_json_array_end(
                         let q_level = bs.trailing_ones();
                         if q_level == 0 {
                             if can_close_outer_double {
-                                if is_outer_json_closing_quote(bytes, idx + bs) {
+                                if is_outer_json_closing_quote(bytes, idx + bs, json_tail_cache) {
                                     return truncated(idx + bs, has_content, structured);
                                 }
                                 can_close_outer_double = false;
@@ -2458,7 +2657,7 @@ fn scan_json_array_end(
                             continue;
                         }
                         if q_level == 1 && can_close_escaped_double {
-                            if is_escaped_json_closing_quote(bytes, idx + bs) {
+                            if is_escaped_json_closing_quote(bytes, idx + bs, json_tail_cache) {
                                 return truncated(idx + bs - 1, has_content, structured);
                             }
                             can_close_escaped_double = false;
@@ -2492,7 +2691,7 @@ fn scan_json_array_end(
                 }
                 if c == b'"' {
                     if can_close_outer_double {
-                        if is_outer_json_closing_quote(bytes, idx) {
+                        if is_outer_json_closing_quote(bytes, idx, json_tail_cache) {
                             return truncated(idx, has_content, structured);
                         }
                         can_close_outer_double = false;
@@ -2627,6 +2826,7 @@ fn match_sensitive_header(
     bytes: &[u8],
     i: usize,
     quote_tracker: &mut LineQuoteTracker,
+    json_tail_cache: &mut JsonTailCache,
 ) -> Option<(usize, usize, &'static str)> {
     if !is_header_boundary_before(bytes, i) {
         return None;
@@ -2668,7 +2868,8 @@ fn match_sensitive_header(
     let mut unquoted_scan_start = val_start;
     if quote.is_none() && bytes.get(val_start) == Some(&b'[') {
         if quoted_key.is_some() {
-            let scan = scan_json_array_end(bytes, val_start, quoted_key, false, false)?;
+            let scan =
+                scan_json_array_end(bytes, val_start, quoted_key, false, false, json_tail_cache)?;
             if !scan.has_content || is_redacted_placeholder(&bytes[val_start..scan.end]) {
                 return None;
             }
@@ -2683,8 +2884,9 @@ fn match_sensitive_header(
             bytes,
             val_start,
             None,
-            quote_tracker.in_double,
-            quote_tracker.in_enclosing_escaped_double(),
+            quote_tracker.in_json_double,
+            quote_tracker.in_json_escaped_double,
+            json_tail_cache,
         ) {
             if is_redacted_placeholder(&bytes[val_start..scan.end]) {
                 return None;
@@ -2766,7 +2968,11 @@ fn match_sensitive_header(
 
 /// Redacts bare/camelCase sensitive JSON key-value pairs inside text blobs (both normal and
 /// JSON-escaped `\"key\": \"value\"`), preserving JSON Schema objects and harmless prose.
-fn match_sensitive_json_kv(bytes: &[u8], i: usize) -> Option<(usize, usize, &'static str)> {
+fn match_sensitive_json_kv(
+    bytes: &[u8],
+    i: usize,
+    json_tail_cache: &mut JsonTailCache,
+) -> Option<(usize, usize, &'static str)> {
     if !is_header_boundary_before(bytes, i) {
         return None;
     }
@@ -2823,7 +3029,7 @@ fn match_sensitive_json_kv(bytes: &[u8], i: usize) -> Option<(usize, usize, &'st
         return None;
     }
     if val_quote.is_none() && key_quote.is_some() && bytes.get(val_start) == Some(&b'[') {
-        let scan = scan_json_array_end(bytes, val_start, key_quote, false, false)?;
+        let scan = scan_json_array_end(bytes, val_start, key_quote, false, false, json_tail_cache)?;
         if !scan.has_content || is_redacted_placeholder(&bytes[val_start..scan.end]) {
             return None;
         }
@@ -5432,5 +5638,362 @@ mod tests {
         assert_eq!(lines[0]["log"], "X-Api-Key: [REDACTED]");
         assert_eq!(lines[ndjson_count - 1]["log"], "X-Api-Key: [REDACTED]");
         assert_eq!(redact_request_text(&scrubbed), scrubbed);
+    }
+
+    #[test]
+    fn redacts_full_json_tail_without_alpha_hops_fail_open_bypass() {
+        let secret = "real_secret_token_12345";
+        let raw_secret = "my_raw_secret_12345";
+
+        // Exact raw Finding 1 reproducers plus colon-prefixed variants that force
+        // `in_json_double == true` and exercise full-tail `validate_json_tail_after_delim`.
+        let raw_cases = [
+            (
+                r#"err " X-Api-Key: [",", true, ",", true, ",", true, ",", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err: " X-Api-Key: [",", true, ",", true, ",", true, ",", "real_secret_token_12345"]"#,
+                r#"err: " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [1, ",", true, ":1,", true, ":2,", true, ":3", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err: " X-Api-Key: [1, ",", true, ":1,", true, ":2,", true, ":3", "real_secret_token_12345"]"#,
+                r#"err: " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"msg='hello "world' X-Api-Key: [",", true, ",", true, ",", true, ",", "real_secret_token_12345"]"#,
+                r#"msg='hello "world' X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"err " X-Api-Key: [",", my_raw_secret_12345] log "," a "," b "," c"#,
+                r#"err " X-Api-Key: [REDACTED] log "," a "," b "," c"#,
+            ),
+            (
+                r#"err: " X-Api-Key: [",", my_raw_secret_12345] log "," a "," b "," c"#,
+                r#"err: " X-Api-Key: [REDACTED] log "," a "," b "," c"#,
+            ),
+        ];
+
+        for (input, expected) in raw_cases {
+            assert_redacts_idempotently(input, expected);
+            assert!(!expected.contains(secret), "secret leaked: {expected}");
+            assert!(
+                !expected.contains(raw_secret),
+                "raw secret leaked: {expected}"
+            );
+        }
+
+        // Exact valid-outer-JSON Finding 1 reproducers plus colon-prefixed variants that force
+        // `in_json_escaped_double == true` and validate full escaped JSON tails.
+        let outer_json_cases = [
+            (
+                r#"{"raw": "err \" X-Api-Key: [\",\", true, \",\", true, \",\", true, \",\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err \" X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"raw": "err: \" X-Api-Key: [\",\", true, \",\", true, \",\", true, \",\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err: \" X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"raw": "err \" X-Api-Key: [1, \",{\"a\": 1, \"b\": 2, \"c\": 3}\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err \" X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"raw": "err: \" X-Api-Key: [1, \",{\"a\": 1, \"b\": 2, \"c\": 3}\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err: \" X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"raw": "err \" X-Api-Key: [1, \",[\"a\", \"b\", \"c\", \"d\"]\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err \" X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"raw": "err: \" X-Api-Key: [1, \",[\"a\", \"b\", \"c\", \"d\"]\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err: \" X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"raw": "err \" X-Api-Key: [1, \"]\n{\"a\": 1}\n{\"b\": 2}\n{\"c\": 3}\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err \" X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"raw": "err: \" X-Api-Key: [1, \"]\n{\"a\": 1}\n{\"b\": 2}\n{\"c\": 3}\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err: \" X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"raw": "err \" X-Api-Key: [1, \"]\n{\"a\": 1, \"b\": 2, \"c\": 3}\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err \" X-Api-Key: [REDACTED]"}"#,
+            ),
+            (
+                r#"{"raw": "err: \" X-Api-Key: [1, \"]\n{\"a\": 1, \"b\": 2, \"c\": 3}\", \"real_secret_token_12345\"]"}"#,
+                r#"{"raw": "err: \" X-Api-Key: [REDACTED]"}"#,
+            ),
+        ];
+
+        for (input, expected) in outer_json_cases {
+            assert!(
+                serde_json::from_str::<Value>(input).is_ok(),
+                "input must be valid JSON: {input}"
+            );
+            assert_redacts_idempotently(input, expected);
+            assert!(!expected.contains(secret), "secret leaked: {expected}");
+            assert!(
+                serde_json::from_str::<Value>(expected).is_ok(),
+                "output must remain valid JSON: {expected}"
+            );
+        }
+
+        // Valid single-serialized, double-serialized, and double-serialized NDJSON payloads with
+        // many alphabetic sibling keys/elements remain valid JSON & NDJSON after full-tail validation.
+        let valid_single = r#"{"log": "X-Api-Key: [1, ", "a": "alpha", "b": "beta", "c": "gamma", "d": ["x", "y", "z"]}"#;
+        let scrubbed_single = redact_request_text(valid_single);
+        let parsed_single: Value =
+            serde_json::from_str(&scrubbed_single).expect("valid single JSON");
+        assert_eq!(parsed_single["log"], "X-Api-Key: [REDACTED]");
+        assert_eq!(parsed_single["d"], json!(["x", "y", "z"]));
+        assert_eq!(redact_request_text(&scrubbed_single), scrubbed_single);
+
+        let valid_double = r#"{"raw": "{\"log\": \"X-Api-Key: [1, \", \"a\": 1, \"b\": 2, \"c\": 3}\n{\"d\": \"ok\"}\n{\"e\": \"still_ok\"}", "ok": true}"#;
+        let scrubbed_double = redact_request_text(valid_double);
+        let outer: Value = serde_json::from_str(&scrubbed_double).expect("outer JSON valid");
+        assert_eq!(outer["ok"], true);
+        let records: Vec<Value> =
+            serde_json::Deserializer::from_str(outer["raw"].as_str().expect("raw string"))
+                .into_iter::<Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("inner NDJSON valid");
+        assert_eq!(
+            records,
+            vec![
+                json!({ "log": "X-Api-Key: [REDACTED]", "a": 1, "b": 2, "c": 3 }),
+                json!({ "d": "ok" }),
+                json!({ "e": "still_ok" }),
+            ]
+        );
+        assert_eq!(redact_request_text(&scrubbed_double), scrubbed_double);
+    }
+
+    #[test]
+    fn redacts_mixed_level_quotes_and_quoted_key_backslash_arrays_fail_closed() {
+        let secret = "real_secret_token_12345";
+
+        // Exact valid single-serialized JSON Finding 2 reproducers (plus stray-quote variant).
+        let single_json_cases = [
+            (
+                r#"{"log": "X-Api-Key: [\\\"first\", \\\"sec]ret\\\", \"real_secret_token_12345\"]", "ok": true}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]", "ok": true}"#,
+            ),
+            (
+                r#"{"log": "X-Api-Key: [1, 2\\\"first\", \\\"sec]ret\\\", \"real_secret_token_12345\"]", "ok": true}"#,
+                r#"{"log": "X-Api-Key: [REDACTED]", "ok": true}"#,
+            ),
+            (
+                r#"{"raw": "err \" X-Api-Key: [\\\"first\", \"real_secret_token_12345\"]", "ok": true}"#,
+                r#"{"raw": "err \" X-Api-Key: [REDACTED]", "ok": true}"#,
+            ),
+            (
+                r#"{"log": "{'X-Api-Key': [1, \"a\", \"b]c\", \"real_secret_token_12345\"]}", "ok": true}"#,
+                r#"{"log": "{'X-Api-Key': '[REDACTED]'}", "ok": true}"#,
+            ),
+        ];
+
+        for (input, expected) in single_json_cases {
+            assert!(
+                serde_json::from_str::<Value>(input).is_ok(),
+                "input must be valid JSON: {input}"
+            );
+            assert_redacts_idempotently(input, expected);
+            assert!(!expected.contains(secret), "secret leaked: {expected}");
+            assert!(
+                serde_json::from_str::<Value>(expected).is_ok(),
+                "output must remain valid JSON: {expected}"
+            );
+        }
+
+        // Exact valid double-serialized outer + inner JSON Finding 2 reproducer.
+        let double_input = r#"{"raw": "{\"log\": \"X-Api-Key: [\\\\\\\"first\\\", \\\\\\\"sec]ret\\\\\\\", \\\"real_secret_token_12345\\\"]\", \"ok\": true}", "ok": 1}"#;
+        let double_once = redact_request_text(double_input);
+        assert!(
+            !double_once.contains(secret),
+            "secret leaked: {double_once}"
+        );
+        let double_outer: Value =
+            serde_json::from_str(&double_once).expect("double outer JSON valid");
+        assert_eq!(double_outer["ok"], 1);
+        let double_inner: Value =
+            serde_json::from_str(double_outer["raw"].as_str().expect("raw string"))
+                .expect("double inner JSON valid");
+        assert_eq!(double_inner["ok"], true);
+        assert_eq!(double_inner["log"], "X-Api-Key: [REDACTED]");
+        assert_eq!(redact_request_text(&double_once), double_once);
+
+        // Exact valid outer JSON escaped-key Finding 2 reproducer.
+        let escaped_key_input = r#"{"raw": "{\"X-Api-Key\": [\\\"first\", \\\"sec]ret\\\", \"real_secret_token_12345\"]}", "ok": 1}"#;
+        assert!(serde_json::from_str::<Value>(escaped_key_input).is_ok());
+        let escaped_key_once = redact_request_text(escaped_key_input);
+        assert!(
+            !escaped_key_once.contains(secret),
+            "secret leaked: {escaped_key_once}"
+        );
+        let escaped_key_outer: Value =
+            serde_json::from_str(&escaped_key_once).expect("escaped-key outer JSON valid");
+        assert_eq!(escaped_key_outer["ok"], 1);
+        assert_eq!(redact_request_text(&escaped_key_once), escaped_key_once);
+
+        // Valid double-serialized JSON with escaped quoted key and inner escaped quotes stays valid.
+        let valid_escaped_key =
+            r#"{"raw": "{\"X-Api-Key\": [\"a\\\"b]c\", \"real_secret_token_12345\"]}", "ok": 1}"#;
+        let valid_escaped_once = redact_request_text(valid_escaped_key);
+        assert!(!valid_escaped_once.contains(secret));
+        let valid_outer: Value =
+            serde_json::from_str(&valid_escaped_once).expect("valid escaped outer JSON");
+        let valid_inner: Value =
+            serde_json::from_str(valid_outer["raw"].as_str().expect("raw string"))
+                .expect("valid escaped inner JSON");
+        assert_eq!(valid_inner["X-Api-Key"], REDACTED);
+        assert_eq!(redact_request_text(&valid_escaped_once), valid_escaped_once);
+
+        // Exact raw & quoted-key Finding 2 reproducers (plus single-quoted key parity variants).
+        let raw_and_quoted_cases = [
+            (
+                r#"X-Api-Key: [1, \"a]b", \"c]d\", "real_secret_token_12345"]"#,
+                "X-Api-Key: [REDACTED]",
+            ),
+            (
+                r#"X-Api-Key: [1, \\\"a\", \\\"b]c\\\", "real_secret_token_12345"]"#,
+                "X-Api-Key: [REDACTED]",
+            ),
+            (
+                r#"err " X-Api-Key: [\"first", "real_secret_token_12345"]"#,
+                r#"err " X-Api-Key: [REDACTED]"#,
+            ),
+            (
+                r#"{"X-Api-Key": [1, \"a\", "b]c", "real_secret_token_12345"]}"#,
+                r#"{"X-Api-Key": "[REDACTED]"}"#,
+            ),
+            (
+                r#"{"token": [1, \"a\", "b]c", "real_secret_token_12345"]}"#,
+                r#"{"token": "[REDACTED]"}"#,
+            ),
+            (
+                r#"{'X-Api-Key': [1, \'a\', 'b]c', 'real_secret_token_12345']}"#,
+                r#"{'X-Api-Key': '[REDACTED]'}"#,
+            ),
+            (
+                r#"{'token': [1, \'a\', 'b]c', 'real_secret_token_12345']}"#,
+                r#"{'token': '[REDACTED]'}"#,
+            ),
+            (
+                r#"{'X-Api-Key': [1, \'a]b', \'c]d\', 'real_secret_token_12345']}"#,
+                r#"{'X-Api-Key': '[REDACTED]'"#,
+            ),
+        ];
+
+        for (input, expected) in raw_and_quoted_cases {
+            assert_redacts_idempotently(input, expected);
+            assert!(!expected.contains(secret), "secret leaked: {expected}");
+        }
+    }
+
+    #[test]
+    fn json_tail_cache_scales_linearly_on_adversarial_chains_and_large_json() {
+        // 1. 10,000 truncated single-serialized JSON arrays (valid JSON).
+        let count_10k = 10_000usize;
+        let single_10k = format!(
+            "[{}]",
+            std::iter::repeat_n(r#""X-Api-Key: [1, ""#, count_10k)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let t0 = std::time::Instant::now();
+        let scrubbed_single_10k = redact_request_text(&single_10k);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "10k truncated single-serialized arrays took too long: {:?}",
+            t0.elapsed()
+        );
+        let parsed_10k: Value =
+            serde_json::from_str(&scrubbed_single_10k).expect("10k single JSON valid");
+        assert_eq!(parsed_10k.as_array().map(Vec::len), Some(count_10k));
+        assert_eq!(parsed_10k[0], "X-Api-Key: [REDACTED]");
+        assert_eq!(parsed_10k[count_10k - 1], "X-Api-Key: [REDACTED]");
+
+        // 2. 5,000 failing chains at empty stack (`["X-Api-Key: [1, ", "]"], ... BAD`).
+        let failing_5k = format!(
+            "{} BAD",
+            std::iter::repeat_n(r#"["X-Api-Key: [1, ", "]"]"#, 5_000)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let t1 = std::time::Instant::now();
+        let scrubbed_failing_5k = redact_request_text(&failing_5k);
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(2),
+            "5k failing empty-stack chains took too long: {:?}",
+            t1.elapsed()
+        );
+        assert!(scrubbed_failing_5k.contains(REDACTED));
+
+        // 3. 200-deep nested failing container chain (validates `valid_containers`/`failed_containers`).
+        let nested_failing = format!(
+            "{}{} BAD",
+            std::iter::repeat_n(r#"["X-Api-Key: [1, ", "]"], [1, "#, 200).collect::<String>(),
+            "1,".repeat(5_000)
+        );
+        let t2 = std::time::Instant::now();
+        let scrubbed_nested_failing = redact_request_text(&nested_failing);
+        assert!(
+            t2.elapsed() < std::time::Duration::from_secs(2),
+            "200-deep nested failing chain took too long: {:?}",
+            t2.elapsed()
+        );
+        assert!(scrubbed_nested_failing.contains(REDACTED));
+
+        // 4. 5,000 colon-prefixed failing `",", true` chains (exercises full-tail validation).
+        let failing_true_chain = format!(
+            r#"err: " X-Api-Key: [{} "real_secret_token_12345"]"#,
+            r#"",", true, "#.repeat(5_000)
+        );
+        let t3 = std::time::Instant::now();
+        let scrubbed_true_chain = redact_request_text(&failing_true_chain);
+        assert!(
+            t3.elapsed() < std::time::Duration::from_secs(2),
+            "5k failing comma-true chain took too long: {:?}",
+            t3.elapsed()
+        );
+        assert!(!scrubbed_true_chain.contains("real_secret_token_12345"));
+        assert_eq!(scrubbed_true_chain, r#"err: " X-Api-Key: [REDACTED]"#);
+
+        // 5. 5,000 failing double-serialized NDJSON records ending in invalid trailing token.
+        let failing_ndjson = format!(
+            r#"{{"raw": "{}\nBAD", "ok": 1}}"#,
+            std::iter::repeat_n(r#"{\"log\": \"X-Api-Key: [1, \", \"x\": \"]\"}"#, 2_000)
+                .collect::<Vec<_>>()
+                .join(r"\n")
+        );
+        let t4 = std::time::Instant::now();
+        let scrubbed_failing_ndjson = redact_request_text(&failing_ndjson);
+        assert!(
+            t4.elapsed() < std::time::Duration::from_secs(2),
+            "2k failing double-serialized NDJSON took too long: {:?}",
+            t4.elapsed()
+        );
+        assert!(scrubbed_failing_ndjson.contains(REDACTED));
+
+        // 6. 50,000 backslashes before closing quote in valid single-serialized JSON.
+        let fifty_k_bs = r"\\".repeat(25_000);
+        let bs_payload = format!(r#"{{"log": "X-Api-Key: [1, {fifty_k_bs}", "ok": true}}"#);
+        let t5 = std::time::Instant::now();
+        let scrubbed_bs = redact_request_text(&bs_payload);
+        assert!(
+            t5.elapsed() < std::time::Duration::from_secs(2),
+            "50k backslash payload took too long: {:?}",
+            t5.elapsed()
+        );
+        let parsed_bs: Value = serde_json::from_str(&scrubbed_bs).expect("50k bs JSON valid");
+        assert_eq!(parsed_bs["log"], "X-Api-Key: [REDACTED]");
+        assert_eq!(parsed_bs["ok"], true);
     }
 }
