@@ -5,7 +5,7 @@
 //! - Syntax-highlighted code viewer with clickable 1-based line-number gutter
 //! - Unified and side-by-side red/green diff renderer with hunk navigation
 //! - Native Markdown, Mermaid vector diagram, sanitized SVG raster preview, and
-//!   sandboxed browser-launched HTML preview (via `AppCommand::PreviewArtifact`)
+//!   static sandboxed browser-launched HTML preview (via `AppCommand::PreviewArtifact`)
 //! - Multi-turn revision switcher (`v1` ↔ `v2`), Copy, Save… (via `AppCommand`),
 //!   and `Ask about selection` quoting directly into the composer input.
 
@@ -138,6 +138,7 @@ impl ShaleRootView {
         self.state.artifact_pane.dropdown_open = false;
         self.state.artifact_pane.active_hunk_idx = 0;
         self.state.artifact_pane.clear_selection();
+        self.state.artifact_pane.clear_html_preview_state();
         self.reset_artifact_code_scroll();
         cx.notify();
     }
@@ -168,6 +169,7 @@ impl ShaleRootView {
                     self.state.artifact_pane.dropdown_open = false;
                     self.state.artifact_pane.active_hunk_idx = 0;
                     self.state.artifact_pane.clear_selection();
+                    self.state.artifact_pane.clear_html_preview_state();
                     self.reset_artifact_code_scroll();
                     cx.notify();
                     return;
@@ -189,6 +191,7 @@ impl ShaleRootView {
         self.state.artifact_pane.dropdown_open = false;
         self.state.artifact_pane.active_hunk_idx = 0;
         self.state.artifact_pane.clear_selection();
+        self.state.artifact_pane.clear_html_preview_state();
         self.reset_artifact_code_scroll();
         cx.notify();
     }
@@ -221,6 +224,7 @@ impl ShaleRootView {
         let was_open = std::mem::replace(&mut self.state.artifact_pane.open, false);
         self.state.artifact_pane.dropdown_open = false;
         self.state.artifact_pane.resizing_anchor = None;
+        self.state.artifact_pane.clear_html_preview_state();
         if self.state.artifact_pane.restore_inspector_on_close {
             self.state.artifact_pane.restore_inspector_on_close = false;
             self.state.inspector_collapsed = false;
@@ -269,6 +273,11 @@ impl ShaleRootView {
 
     /// Emits [`AppCommand::PreviewArtifact`] to open the active HTML artifact in a
     /// sandboxed browser tab via `shale-app` (no disk or process I/O in `shale-ui`).
+    ///
+    /// Static preview (`allow_scripts: false`) is the safe default; scripts are only
+    /// enabled when the user explicitly toggles them on for the current preview.
+    /// When the active chat or preset is set to local only, stages an explicit warning
+    /// confirmation before launching the browser.
     pub fn preview_active_html_artifact(&mut self, cx: &mut Context<Self>) {
         let Some((_, rev)) = self.state.active_artifact_revision() else {
             return;
@@ -276,8 +285,59 @@ impl ShaleRootView {
         if rev.kind != ArtifactKind::Html {
             return;
         }
-        self.emit_command(AppCommand::PreviewArtifact { revision: rev });
+        if self.state.local_network_only() {
+            self.state.artifact_pane.pending_html_preview_confirm = Some(rev);
+            cx.notify();
+            return;
+        }
+        self.state.artifact_pane.pending_html_preview_confirm = None;
+        let allow_scripts = self
+            .state
+            .artifact_pane
+            .allows_html_preview_scripts_for(&rev);
+        self.emit_command(AppCommand::PreviewArtifact {
+            revision: rev,
+            allow_scripts,
+        });
         cx.notify();
+    }
+
+    /// Confirms a staged local-only HTML preview warning and emits
+    /// [`AppCommand::PreviewArtifact`] only if the active revision still matches.
+    pub fn confirm_html_artifact_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.state.artifact_pane.pending_html_preview_confirm.take() else {
+            return;
+        };
+        let Some((_, active)) = self.state.active_artifact_revision() else {
+            cx.notify();
+            return;
+        };
+        if active.kind == ArtifactKind::Html
+            && ArtifactPaneState::html_preview_revisions_match(&pending, &active)
+        {
+            let allow_scripts = self
+                .state
+                .artifact_pane
+                .allows_html_preview_scripts_for(&active);
+            self.emit_command(AppCommand::PreviewArtifact {
+                revision: active,
+                allow_scripts,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Cancels any staged local-only HTML preview warning.
+    pub fn cancel_html_artifact_preview(&mut self, cx: &mut Context<Self>) {
+        if self
+            .state
+            .artifact_pane
+            .pending_html_preview_confirm
+            .take()
+            .is_some()
+        {
+            cx.notify();
+        }
     }
 
     pub(super) fn cache_svg_preview(

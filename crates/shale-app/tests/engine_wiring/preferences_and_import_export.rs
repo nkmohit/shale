@@ -670,7 +670,10 @@ async fn preview_artifact_writes_csp_private_file_and_cleans_up_on_shutdown() {
         end: html.len(),
     };
     handle
-        .send(AppCommand::PreviewArtifact { revision })
+        .send(AppCommand::PreviewArtifact {
+            revision: revision.clone(),
+            allow_scripts: false,
+        })
         .unwrap();
 
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -692,9 +695,48 @@ async fn preview_artifact_writes_csp_private_file_and_cleans_up_on_shutdown() {
     assert!(path.exists(), "preview file must exist before shutdown");
     let written = std::fs::read_to_string(&path).unwrap();
     assert!(written.contains(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';\">"
+    ));
+    assert!(written.contains("<iframe sandbox=\"\" referrerpolicy=\"no-referrer\""));
+    assert!(!written.contains("allow-scripts"));
+    assert!(!written.contains("script-src"));
+
+    // Opt-in scripts preview writes `sandbox="allow-scripts"` and `script-src 'unsafe-inline'`.
+    handle
+        .send(AppCommand::PreviewArtifact {
+            revision,
+            allow_scripts: true,
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::Notification { title, message, .. }
+            if title == "Opened HTML Preview" && message.contains("scripts enabled") =>
+        {
+            Some(())
+        }
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            message,
+            ..
+        } => panic!("preview with scripts failed: {message}"),
+        _ => None,
+    })
+    .await;
+
+    let script_path = opened
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("browser opener received script preview file path");
+    assert!(script_path.exists());
+    let script_written = std::fs::read_to_string(&script_path).unwrap();
+    assert!(script_written.contains(
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';\">"
     ));
-    assert!(written.contains("<iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\""));
+    assert!(
+        script_written.contains("<iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\"")
+    );
 
     #[cfg(unix)]
     {
@@ -714,6 +756,10 @@ async fn preview_artifact_writes_csp_private_file_and_cleans_up_on_shutdown() {
     assert!(
         !path.exists(),
         "engine shutdown must delete temporary HTML preview file"
+    );
+    assert!(
+        !script_path.exists(),
+        "engine shutdown must delete script-enabled HTML preview file"
     );
     assert!(
         !preview_dir.exists(),

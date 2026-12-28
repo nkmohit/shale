@@ -44,6 +44,14 @@ pub struct ArtifactPaneState {
     pub restore_inspector_on_close: bool,
     /// Active drag resize anchor `(start_mouse_x, start_width_px)` when dragging the left border handle.
     pub resizing_anchor: Option<(f32, f32)>,
+    /// HTML artifact revision awaiting confirmation before opening in the browser
+    /// while the active chat or preset is set to local only.
+    pub pending_html_preview_confirm: Option<ArtifactRevision>,
+    /// Explicit per-preview opt-in to enable `sandbox="allow-scripts"` when opening
+    /// an HTML artifact in the browser, bound to the exact revision and content
+    /// approved by the user. Always defaults to `None` (static preview) and resets
+    /// whenever the active artifact, revision, content, view mode, or chat changes.
+    pub html_preview_allow_scripts: Option<ArtifactRevision>,
 }
 
 impl Default for ArtifactPaneState {
@@ -61,6 +69,8 @@ impl Default for ArtifactPaneState {
             selection_end_line: None,
             restore_inspector_on_close: false,
             resizing_anchor: None,
+            pending_html_preview_confirm: None,
+            html_preview_allow_scripts: None,
         }
     }
 }
@@ -100,6 +110,32 @@ impl ArtifactPaneState {
         self.selection_end_line = None;
     }
 
+    /// Returns `true` when two HTML artifact revisions identify the exact same
+    /// message, code block, version, and HTML content.
+    #[must_use]
+    pub fn html_preview_revisions_match(a: &ArtifactRevision, b: &ArtifactRevision) -> bool {
+        a.message_id == b.message_id
+            && a.block_index == b.block_index
+            && a.version == b.version
+            && a.content == b.content
+    }
+
+    /// Returns `true` only when scripts have been explicitly enabled for the exact
+    /// `revision` (matching message, block, version, and HTML content).
+    #[must_use]
+    pub fn allows_html_preview_scripts_for(&self, revision: &ArtifactRevision) -> bool {
+        self.html_preview_allow_scripts
+            .as_ref()
+            .is_some_and(|approved| Self::html_preview_revisions_match(approved, revision))
+    }
+
+    /// Clears any staged HTML preview confirmation and resets script opt-in back
+    /// to the safe static default.
+    pub fn clear_html_preview_state(&mut self) {
+        self.pending_html_preview_confirm = None;
+        self.html_preview_allow_scripts = None;
+    }
+
     /// Clamps and updates the pane width in logical pixels (`360px..=680px`).
     pub fn set_width(&mut self, width: f32) {
         if width.is_finite() {
@@ -118,6 +154,7 @@ impl ArtifactPaneState {
         self.active_hunk_idx = 0;
         self.clear_selection();
         self.resizing_anchor = None;
+        self.clear_html_preview_state();
     }
 
     /// Clamps a stored [`ArtifactViewMode`] to a mode supported by the active revision,
@@ -232,6 +269,7 @@ impl ShaleUiState {
         self.artifact_pane.dropdown_open = false;
         self.artifact_pane.active_hunk_idx = 0;
         self.artifact_pane.clear_selection();
+        self.artifact_pane.clear_html_preview_state();
         self.follow_joined_artifact();
 
         let branch = self.branch_artifacts();
@@ -289,6 +327,7 @@ impl ShaleUiState {
         if let Some(&next) = modes.get(next_pos) {
             self.artifact_pane.view_mode = next;
             self.artifact_pane.active_hunk_idx = 0;
+            self.artifact_pane.clear_html_preview_state();
         }
     }
 
@@ -314,6 +353,7 @@ impl ShaleUiState {
         self.artifact_pane.selected_version_idx = next;
         self.artifact_pane.active_hunk_idx = 0;
         self.artifact_pane.clear_selection();
+        self.artifact_pane.clear_html_preview_state();
         if matches!(
             self.artifact_pane.view_mode,
             ArtifactViewMode::UnifiedDiff | ArtifactViewMode::SplitDiff

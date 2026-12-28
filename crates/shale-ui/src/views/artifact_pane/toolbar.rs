@@ -386,6 +386,7 @@ impl ShaleRootView {
             p,
             cx.listener(|this, _, _, cx| {
                 this.state.artifact_pane.view_mode = ArtifactViewMode::Code;
+                this.state.artifact_pane.clear_html_preview_state();
                 cx.notify();
             }),
         ));
@@ -404,6 +405,7 @@ impl ShaleRootView {
                 cx.listener(|this, _, _, cx| {
                     this.state.artifact_pane.view_mode = ArtifactViewMode::UnifiedDiff;
                     this.state.artifact_pane.active_hunk_idx = 0;
+                    this.state.artifact_pane.clear_html_preview_state();
                     cx.notify();
                 }),
             ));
@@ -415,6 +417,7 @@ impl ShaleRootView {
                 cx.listener(|this, _, _, cx| {
                     this.state.artifact_pane.view_mode = ArtifactViewMode::SplitDiff;
                     this.state.artifact_pane.active_hunk_idx = 0;
+                    this.state.artifact_pane.clear_html_preview_state();
                     cx.notify();
                 }),
             ));
@@ -428,6 +431,7 @@ impl ShaleRootView {
                 p,
                 cx.listener(|this, _, _, cx| {
                     this.state.artifact_pane.view_mode = ArtifactViewMode::Preview;
+                    this.state.artifact_pane.clear_html_preview_state();
                     cx.notify();
                 }),
             ));
