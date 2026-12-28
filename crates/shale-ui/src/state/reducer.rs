@@ -2549,7 +2549,11 @@ impl ShaleUiState {
                     if previous_id != Some(message_id) {
                         self.inspected_request_round = 0;
                     }
-                    if self.inspector_tab == InspectorTab::Request && !already_loaded {
+                    if self.mode == AppMode::Chat
+                        && !self.inspector_collapsed
+                        && self.inspector_tab == InspectorTab::Request
+                        && !already_loaded
+                    {
                         self.announce_inspector_request_outcome(has_snapshot);
                     }
                 }

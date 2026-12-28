@@ -339,6 +339,26 @@ a11y-sidebar-unarchived =
         [one] { $count } Chat wiederhergestellt
        *[other] { $count } Chats wiederhergestellt
     }
+a11y-sidebar-pinned =
+    { $count ->
+        [one] { $count } Chat angeheftet
+       *[other] { $count } Chats angeheftet
+    }
+a11y-sidebar-unpinned =
+    { $count ->
+        [one] { $count } Chat gelöst
+       *[other] { $count } Chats gelöst
+    }
+a11y-sidebar-moved-to-folder =
+    { $count ->
+        [one] { $count } Chat in Ordner { $folder } verschoben
+       *[other] { $count } Chats in Ordner { $folder } verschoben
+    }
+a11y-sidebar-unfiled =
+    { $count ->
+        [one] { $count } Chat aus Ordner entfernt
+       *[other] { $count } Chats aus Ordner entfernt
+    }
 a11y-sidebar-tag-added = Tag { $tag } hinzugefügt
 a11y-sidebar-tag-removed = Tag { $tag } entfernt
 a11y-inspector-tab-overview = Inspektor: Übersicht

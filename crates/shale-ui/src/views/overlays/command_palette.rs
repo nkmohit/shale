@@ -680,8 +680,7 @@ impl ShaleRootView {
             PaletteAction::OpenKeyboardCheatSheet => self.open_keyboard_cheatsheet(window, cx),
             PaletteAction::OpenNotificationHistory => self.open_notification_history(window, cx),
             PaletteAction::OpenSettings(tab) => {
-                self.state.settings_tab = tab;
-                self.set_mode(AppMode::Settings, window, cx);
+                self.open_settings_tab(tab, window, cx);
             }
             PaletteAction::ToggleSidebar => {
                 self.state.sidebar_collapsed = !self.state.sidebar_collapsed;

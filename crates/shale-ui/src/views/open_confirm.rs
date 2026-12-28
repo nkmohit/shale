@@ -74,11 +74,10 @@ impl ShaleRootView {
                 self.emit_command(AppCommand::SelectConversation { conversation_id });
             }
             OpenUiAction::OpenSettings { tab } => {
-                self.set_mode(AppMode::Settings, window, cx);
                 if let Some(section) = tab {
-                    let target_tab = settings_tab_for_section(section);
-                    self.state.settings_tab = target_tab;
-                    self.ensure_settings_tab_inputs(target_tab, window, cx);
+                    self.open_settings_tab(settings_tab_for_section(section), window, cx);
+                } else {
+                    self.set_mode(AppMode::Settings, window, cx);
                 }
             }
         }
@@ -165,9 +164,7 @@ impl ShaleRootView {
             self.emit_command(AppCommand::ConfirmMcpInstall {
                 proposal_id: proposal.proposal_id,
             });
-            self.set_mode(AppMode::Settings, window, cx);
-            self.state.settings_tab = SettingsTab::Mcp;
-            self.ensure_settings_tab_inputs(SettingsTab::Mcp, window, cx);
+            self.open_settings_tab(SettingsTab::Mcp, window, cx);
         }
         self.restore_open_confirm_focus(window, cx);
         cx.notify();

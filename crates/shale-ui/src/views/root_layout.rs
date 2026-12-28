@@ -83,17 +83,22 @@ impl ShaleRootView {
 
     /// Switches the active workspace mode (`Chat`, `Arena`, `Settings`).
     pub fn set_mode(&mut self, mode: AppMode, window: &mut Window, cx: &mut Context<Self>) {
-        let was_arena = self.state.mode == AppMode::Arena;
+        let was_mode = self.state.mode;
+        let was_arena = was_mode == AppMode::Arena;
         // Settings always opens at the top; a provider deep link scrolls on from there.
-        if mode == AppMode::Settings && self.state.mode != AppMode::Settings {
+        if mode == AppMode::Settings && was_mode != AppMode::Settings {
             self.settings_scroll_handle.set_offset(Default::default());
         }
         self.pending_provider_reveal = None;
         self.close_quick_ask_state(cx);
         self.state.mode = mode;
-        self.state.recording_global_shortcut = false;
-        self.state.recording_in_app_action = None;
-        self.state.in_app_shortcut_conflict = None;
+        if was_mode != mode {
+            self.state.clear_transient_keybinding_state();
+        } else {
+            self.state.recording_global_shortcut = false;
+            self.state.recording_in_app_action = None;
+            self.state.in_app_shortcut_conflict = None;
+        }
         if self.state.pending_delete.is_some() {
             self.cancel_pending_delete(window, cx);
         }
@@ -114,8 +119,32 @@ impl ShaleRootView {
             }
         } else if mode == AppMode::Settings {
             self.ensure_settings_tab_inputs(self.state.settings_tab, window, cx);
+            if was_mode != AppMode::Settings && self.state.settings_tab == SettingsTab::Keybindings
+            {
+                self.state.announce_visible_global_shortcut_conflict();
+            }
         }
         cx.notify();
+    }
+
+    /// Opens Settings directly to `tab`, clearing transient keybinding state when leaving
+    /// Keyboard shortcuts and announcing visible shortcut conflicts once on entry.
+    pub(crate) fn open_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_settings = self.state.mode == AppMode::Settings;
+        let tab_changed = self.state.settings_tab != tab;
+        if tab_changed {
+            self.state.clear_transient_keybinding_state();
+        }
+        self.state.settings_tab = tab;
+        self.set_mode(AppMode::Settings, window, cx);
+        if was_settings && tab_changed && tab == SettingsTab::Keybindings {
+            self.state.announce_visible_global_shortcut_conflict();
+        }
     }
 
     /// Attaches a multi-window host callback invoked on `Cmd/Ctrl+Shift+N` or "Open in New Window".

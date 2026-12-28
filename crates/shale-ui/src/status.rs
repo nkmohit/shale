@@ -248,13 +248,19 @@ impl ShaleUiState {
             AnnouncedAction::RequestSnapshot {
                 message_id,
                 request_seq,
-            } => matches!(
-                self.inspected_request_state,
-                InspectedRequestState::Loading {
-                    message_id: id,
-                    request_seq: seq,
-                } if id == *message_id && seq == *request_seq
-            ),
+            } => {
+                self.mode == AppMode::Chat
+                    && !self.inspector_collapsed
+                    && self.inspector_tab == InspectorTab::Request
+                    && self.effective_inspected_message_id() == Some(*message_id)
+                    && matches!(
+                        self.inspected_request_state,
+                        InspectedRequestState::Loading {
+                            message_id: id,
+                            request_seq: seq,
+                        } if id == *message_id && seq == *request_seq
+                    )
+            }
         }
     }
 
@@ -510,6 +516,47 @@ impl ShaleUiState {
         self.announce(text);
     }
 
+    /// Announces that `count` sidebar chats were pinned or unpinned.
+    pub(crate) fn announce_chats_pinned(&mut self, count: usize, pinned: bool) {
+        if count == 0 {
+            return;
+        }
+        let text = if pinned {
+            self.language
+                .t_with("a11y-sidebar-pinned", &[("count", (count as u64).into())])
+        } else {
+            self.language
+                .t_with("a11y-sidebar-unpinned", &[("count", (count as u64).into())])
+        };
+        self.announce(text);
+    }
+
+    /// Announces that `count` sidebar chats were moved into `folder_name`.
+    pub(crate) fn announce_chats_moved_to_folder(&mut self, count: usize, folder_name: &str) {
+        if count == 0 {
+            return;
+        }
+        let text = self.language.t_with(
+            "a11y-sidebar-moved-to-folder",
+            &[
+                ("count", (count as u64).into()),
+                ("folder", folder_name.into()),
+            ],
+        );
+        self.announce(text);
+    }
+
+    /// Announces that `count` sidebar chats were removed from their folder.
+    pub(crate) fn announce_chats_unfiled(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let text = self
+            .language
+            .t_with("a11y-sidebar-unfiled", &[("count", (count as u64).into())]);
+        self.announce(text);
+    }
+
     /// Announces that `tag` was added to a chat.
     pub(crate) fn announce_tag_added(&mut self, tag: &str) {
         self.announce(
@@ -636,10 +683,27 @@ impl ShaleUiState {
         ));
     }
 
-    /// Announces a saved-shortcut problem banner when the user opens Settings → Keyboard shortcuts.
+    /// Stops active shortcut recorders and clears transient validation conflicts while
+    /// preserving live OS hotkey registration errors.
+    pub(crate) fn clear_transient_keybinding_state(&mut self) {
+        self.recording_global_shortcut = false;
+        self.recording_in_app_action = None;
+        self.in_app_shortcut_conflict = None;
+        if self.global_hotkey_status.state != shale_core::GlobalHotkeyState::Error {
+            self.global_shortcut_conflict = None;
+        } else if self.global_hotkey_status.diagnostic.is_some() {
+            self.global_shortcut_conflict = self.global_hotkey_status.diagnostic.clone();
+        }
+    }
+
+    /// Announces a visible global shortcut conflict banner when the user opens
+    /// Settings → Keyboard shortcuts.
     pub(crate) fn announce_visible_global_shortcut_conflict(&mut self) {
-        if self.global_shortcut_conflict.is_none()
-            && let Some(problem) = self.saved_shortcut_problem()
+        if let Some(problem) = self
+            .global_shortcut_conflict
+            .clone()
+            .filter(|conflict| !conflict.is_empty())
+            .or_else(|| self.saved_shortcut_problem())
         {
             self.announce_global_shortcut_conflict(&problem);
         }
@@ -1407,6 +1471,7 @@ mod tests {
 
         let mut state = ShaleUiState::default();
         state.active_tree = Some(tree);
+        state.inspector_collapsed = false;
         state.inspector_tab = InspectorTab::Request;
         state.inspected_message_id = Some(m1_id);
         state.inspected_request_seq = 1;
@@ -1486,6 +1551,120 @@ mod tests {
     }
 
     #[test]
+    fn inspector_request_snapshot_announcements_gate_on_visible_request_tab() {
+        let conversation = Conversation::new("Inspector visibility");
+        let conversation_id = conversation.id;
+        let mut tree = ConversationTree::new(conversation);
+        let m1 = Message::assistant(
+            conversation_id,
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "first",
+            MessageStatus::Complete,
+        );
+        let m1_id = m1.id;
+        let m2 = Message::assistant(
+            conversation_id,
+            Some(m1_id),
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "second",
+            MessageStatus::Complete,
+        );
+        let m2_id = m2.id;
+        let _ = tree.insert_message(m1);
+        let _ = tree.insert_message(m2);
+
+        let sample_snapshot = || shale_core::MessageRequestSnapshot {
+            provider: ProviderKind::OpenAi,
+            model: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            system_prompt: None,
+            native_web_search: false,
+            supports_vision: false,
+            image_output: None,
+            discovered_max_output_tokens: None,
+            num_ctx: None,
+            tools_rejected: false,
+            captured_at: Utc::now(),
+            rounds: Vec::new(),
+            omitted_rounds: 0,
+            truncated: false,
+        };
+
+        let make_loading_state = |seq: u64| {
+            let mut state = ShaleUiState::default();
+            state.active_tree = Some(tree.clone());
+            state.mode = AppMode::Chat;
+            state.inspector_collapsed = false;
+            state.inspector_tab = InspectorTab::Request;
+            state.inspected_message_id = Some(m1_id);
+            state.inspected_request_seq = seq;
+            state.inspected_request_state = InspectedRequestState::Loading {
+                message_id: m1_id,
+                request_seq: seq,
+            };
+            state.announce_inspector_request_loading(m1_id, seq);
+            state
+        };
+
+        // 1. Switching Inspector tab cancels pending loading and suppresses arrival.
+        let mut switched_tab = make_loading_state(1);
+        switched_tab.inspector_tab = InspectorTab::Overview;
+        assert_eq!(draw(&mut switched_tab).0, "");
+        let _ = switched_tab.apply_core_event(CoreEvent::MessageRequestLoaded {
+            window_id: switched_tab.window_id,
+            request_seq: 1,
+            conversation_id,
+            message_id: m1_id,
+            snapshot: Some(Box::new(sample_snapshot())),
+        });
+        assert_eq!(draw(&mut switched_tab).0, "");
+
+        // 2. Switching inspected message cancels pending loading and ignores stale arrival.
+        let mut switched_msg = make_loading_state(2);
+        switched_msg.inspected_message_id = Some(m2_id);
+        assert_eq!(draw(&mut switched_msg).0, "");
+        let _ = switched_msg.apply_core_event(CoreEvent::MessageRequestLoaded {
+            window_id: switched_msg.window_id,
+            request_seq: 2,
+            conversation_id,
+            message_id: m1_id,
+            snapshot: Some(Box::new(sample_snapshot())),
+        });
+        assert_eq!(draw(&mut switched_msg).0, "");
+
+        // 3. Collapsing Inspector cancels pending loading and suppresses arrival.
+        let mut collapsed = make_loading_state(3);
+        collapsed.inspector_collapsed = true;
+        assert_eq!(draw(&mut collapsed).0, "");
+        let _ = collapsed.apply_core_event(CoreEvent::MessageRequestLoaded {
+            window_id: collapsed.window_id,
+            request_seq: 3,
+            conversation_id,
+            message_id: m1_id,
+            snapshot: Some(Box::new(sample_snapshot())),
+        });
+        assert_eq!(draw(&mut collapsed).0, "");
+
+        // 4. Leaving Chat mode (Settings or Arena) cancels pending loading and suppresses arrival.
+        for other_mode in [AppMode::Settings, AppMode::Arena] {
+            let mut left_chat = make_loading_state(4);
+            left_chat.mode = other_mode;
+            assert_eq!(draw(&mut left_chat).0, "");
+            let _ = left_chat.apply_core_event(CoreEvent::MessageRequestLoaded {
+                window_id: left_chat.window_id,
+                request_seq: 4,
+                conversation_id,
+                message_id: m1_id,
+                snapshot: None,
+            });
+            assert_eq!(draw(&mut left_chat).0, "");
+        }
+    }
+
+    #[test]
     fn keybinding_conflicts_are_assertive_deduplicated_and_localized() {
         let mut state = ShaleUiState::default();
         state.mode = AppMode::Settings;
@@ -1521,6 +1700,33 @@ mod tests {
         });
         assert!(!state.assertive_announcements.speak());
 
+        // Leaving Keybindings clears transient validation errors while preserving live OS errors.
+        state.global_shortcut_conflict = Some("Transient validation conflict".into());
+        state.clear_transient_keybinding_state();
+        assert_eq!(
+            state.global_shortcut_conflict.as_deref(),
+            Some("Already grabbed by another app")
+        );
+        state.announce_visible_global_shortcut_conflict();
+        assert_eq!(
+            draw(&mut state).1.trim_end_matches('\u{a0}'),
+            "Global shortcut conflict: Already grabbed by another app"
+        );
+
+        let mut transient_only = ShaleUiState::default();
+        transient_only.global_quick_ask_shortcut = "CmdOrCtrl+Shift+N".into();
+        transient_only.global_shortcut_conflict = Some("Transient conflict".into());
+        transient_only.in_app_shortcut_conflict = Some("Transient in-app conflict".into());
+        transient_only.clear_transient_keybinding_state();
+        assert!(transient_only.global_shortcut_conflict.is_none());
+        assert!(transient_only.in_app_shortcut_conflict.is_none());
+        transient_only.announce_visible_global_shortcut_conflict();
+        let spoken = draw(&mut transient_only).1;
+        assert!(
+            spoken.starts_with("Global shortcut conflict:") && spoken.contains("New Window"),
+            "expected saved shortcut problem to announce after transient error cleared: {spoken}"
+        );
+
         // Visible conflict banners count as seen on screen when no screen reader is running.
         let mut unheard = ShaleUiState::default();
         unheard.mode = AppMode::Settings;
@@ -1541,5 +1747,44 @@ mod tests {
         japanese.language = shale_core::UiLocale::Ja;
         japanese.announce_chats_archived(2, true);
         assert_eq!(draw(&mut japanese).0, "2 件のチャットをアーカイブしました");
+    }
+
+    #[test]
+    fn sidebar_bulk_pin_and_folder_move_announcements_are_localized() {
+        let mut en = ShaleUiState::default();
+        en.announce_chats_pinned(1, true);
+        assert_eq!(draw(&mut en).0, "Pinned 1 chat");
+        en.announce_chats_pinned(2, false);
+        assert_eq!(draw(&mut en).0, "Unpinned 2 chats");
+        en.announce_chats_moved_to_folder(1, "Work");
+        assert_eq!(draw(&mut en).0, "Moved 1 chat to Work");
+        en.announce_chats_moved_to_folder(3, "Work");
+        assert_eq!(draw(&mut en).0, "Moved 3 chats to Work");
+        en.announce_chats_unfiled(1);
+        assert_eq!(draw(&mut en).0, "Removed 1 chat from folder");
+        en.announce_chats_unfiled(2);
+        assert_eq!(draw(&mut en).0, "Removed 2 chats from folder");
+
+        let mut de = ShaleUiState::default();
+        de.language = shale_core::UiLocale::De;
+        de.announce_chats_pinned(2, true);
+        assert_eq!(draw(&mut de).0, "2 Chats angeheftet");
+        de.announce_chats_moved_to_folder(1, "Arbeit");
+        assert_eq!(draw(&mut de).0, "1 Chat in Ordner Arbeit verschoben");
+
+        let mut es = ShaleUiState::default();
+        es.language = shale_core::UiLocale::Es;
+        es.announce_chats_unfiled(2);
+        assert_eq!(draw(&mut es).0, "2 chats quitados de la carpeta");
+
+        let mut ja = ShaleUiState::default();
+        ja.language = shale_core::UiLocale::Ja;
+        ja.announce_chats_pinned(2, false);
+        assert_eq!(draw(&mut ja).0, "2 件のチャットのピン留めを外しました");
+
+        let mut zh = ShaleUiState::default();
+        zh.language = shale_core::UiLocale::ZhCn;
+        zh.announce_chats_moved_to_folder(2, "工作");
+        assert_eq!(draw(&mut zh).0, "已将 2 个对话移至文件夹 工作");
     }
 }

@@ -30,7 +30,7 @@ use gpui_kit::{
 };
 
 use crate::i18n::Translate as _;
-use crate::state::SettingsTab;
+use crate::state::{AppMode, SettingsTab};
 use crate::theme::{ShaleFocusRingExt as _, ShalePalette, UiFontScale, scaled_ui_px};
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _, Orientation};
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
@@ -61,12 +61,10 @@ impl ShaleRootView {
     fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         let changed = self.state.settings_tab != tab;
         if changed {
-            self.state.recording_global_shortcut = false;
-            self.state.recording_in_app_action = None;
-            self.state.in_app_shortcut_conflict = None;
+            self.state.clear_transient_keybinding_state();
         }
         self.state.settings_tab = tab;
-        if changed && tab == SettingsTab::Keybindings {
+        if changed && self.state.mode == AppMode::Settings && tab == SettingsTab::Keybindings {
             self.state.announce_visible_global_shortcut_conflict();
         }
         cx.notify();

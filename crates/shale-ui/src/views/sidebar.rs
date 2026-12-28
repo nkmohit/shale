@@ -611,8 +611,7 @@ impl ShaleRootView {
                             .shale_focus_ring(p)
                             .gap(px(metrics.footer_gap_px))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.state.settings_tab = SettingsTab::UsageCost;
-                                this.set_mode(AppMode::Settings, window, cx);
+                                this.open_settings_tab(SettingsTab::UsageCost, window, cx);
                             }))
                             .child(
                                 h_flex()
@@ -756,45 +755,81 @@ impl ShaleRootView {
         conversation_ids: Vec<ConversationId>,
         folder_id: Option<FolderId>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if conversation_ids.is_empty() {
-            return;
+            return false;
         }
         let ids: std::collections::HashSet<ConversationId> =
             conversation_ids.iter().copied().collect();
-        let mut changed = false;
+        let mut changed_ids = std::collections::HashSet::new();
         for c in &mut self.state.conversations {
             if ids.contains(&c.id) && c.folder_id != folder_id {
                 c.folder_id = folder_id;
-                changed = true;
+                changed_ids.insert(c.id);
             }
         }
         if let Some(tree) = &mut self.state.active_tree
             && ids.contains(&tree.conversation().id)
             && tree.conversation().folder_id != folder_id
         {
+            let active_id = tree.conversation().id;
             tree.conversation_mut().folder_id = folder_id;
+            changed_ids.insert(active_id);
         }
-        if !changed && conversation_ids.len() == 1 {
-            return;
+        let changed_count = changed_ids.len();
+        if changed_count == 0 && conversation_ids.len() == 1 {
+            return false;
         }
         if let Some(fid) = folder_id {
             self.state.collapsed_folders.remove(&fid);
         }
         self.state.bump_sidebar_generation();
-        if conversation_ids.len() == 1 {
-            self.emit_command(AppCommand::MoveConversationToFolder {
-                conversation_id: conversation_ids[0],
-                folder_id,
-            });
-        } else {
+        let is_bulk = conversation_ids.len() > 1;
+        if is_bulk {
             self.emit_command(AppCommand::BulkMoveConversationsToFolder {
                 conversation_ids,
                 folder_id,
             });
-            self.state.clear_conversation_selection_quiet();
+        } else {
+            self.emit_command(AppCommand::MoveConversationToFolder {
+                conversation_id: conversation_ids[0],
+                folder_id,
+            });
+        }
+        let mut announced = false;
+        if changed_count > 0 {
+            match folder_id {
+                Some(fid) => {
+                    if let Some(folder_name) = self
+                        .state
+                        .folders
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(|f| f.name.clone())
+                    {
+                        if is_bulk {
+                            self.state.clear_conversation_selection_quiet();
+                        }
+                        self.state
+                            .announce_chats_moved_to_folder(changed_count, &folder_name);
+                        announced = true;
+                    } else if is_bulk {
+                        self.state.clear_conversation_selection();
+                    }
+                }
+                None => {
+                    if is_bulk {
+                        self.state.clear_conversation_selection_quiet();
+                    }
+                    self.state.announce_chats_unfiled(changed_count);
+                    announced = true;
+                }
+            }
+        } else if is_bulk {
+            self.state.clear_conversation_selection();
         }
         cx.notify();
+        announced
     }
 
     #[inline(never)]
@@ -1012,6 +1047,7 @@ impl ShaleRootView {
                             .xsmall()
                             .label(if any_unpinned { "Pin" } else { "Unpin" })
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                let count = ids_pin.len();
                                 let id_set: std::collections::HashSet<ConversationId> =
                                     ids_pin.iter().copied().collect();
                                 for c in &mut this.state.conversations {
@@ -1030,6 +1066,7 @@ impl ShaleRootView {
                                     pinned: any_unpinned,
                                 });
                                 this.state.clear_conversation_selection_quiet();
+                                this.state.announce_chats_pinned(count, any_unpinned);
                                 this.sidebar_list_focus.focus(window, cx);
                                 cx.notify();
                             })),
@@ -1113,8 +1150,16 @@ impl ShaleRootView {
                         .icon(IconName::Folder)
                         .label(fname)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.drop_conversations_into_folder(ids_move.clone(), Some(fid), cx);
-                            this.state.clear_conversation_selection_quiet();
+                            let announced = this.drop_conversations_into_folder(
+                                ids_move.clone(),
+                                Some(fid),
+                                cx,
+                            );
+                            if announced {
+                                this.state.clear_conversation_selection_quiet();
+                            } else {
+                                this.state.clear_conversation_selection();
+                            }
                             this.sidebar_list_focus.focus(window, cx);
                             cx.notify();
                         })),
@@ -1126,8 +1171,13 @@ impl ShaleRootView {
                     .xsmall()
                     .label("Unfile")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.drop_conversations_into_folder(ids_unfile.clone(), None, cx);
-                        this.state.clear_conversation_selection_quiet();
+                        let announced =
+                            this.drop_conversations_into_folder(ids_unfile.clone(), None, cx);
+                        if announced {
+                            this.state.clear_conversation_selection_quiet();
+                        } else {
+                            this.state.clear_conversation_selection();
+                        }
                         this.sidebar_list_focus.focus(window, cx);
                         cx.notify();
                     })),

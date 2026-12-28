@@ -340,6 +340,26 @@ a11y-sidebar-unarchived =
         [one] Unarchived { $count } chat
        *[other] Unarchived { $count } chats
     }
+a11y-sidebar-pinned =
+    { $count ->
+        [one] Pinned { $count } chat
+       *[other] Pinned { $count } chats
+    }
+a11y-sidebar-unpinned =
+    { $count ->
+        [one] Unpinned { $count } chat
+       *[other] Unpinned { $count } chats
+    }
+a11y-sidebar-moved-to-folder =
+    { $count ->
+        [one] Moved { $count } chat to { $folder }
+       *[other] Moved { $count } chats to { $folder }
+    }
+a11y-sidebar-unfiled =
+    { $count ->
+        [one] Removed { $count } chat from folder
+       *[other] Removed { $count } chats from folder
+    }
 a11y-sidebar-tag-added = Added tag { $tag }
 a11y-sidebar-tag-removed = Removed tag { $tag }
 a11y-inspector-tab-overview = Inspector: Overview
