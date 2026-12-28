@@ -1038,6 +1038,8 @@ struct FontBounds<'a> {
     nodes: Vec<Node<'a, 'a>>,
     intrinsic_size: Option<(f32, f32)>,
     root_viewport_dim: f64,
+    root_origin_abs: f64,
+    root_origin_is_exact_int: bool,
     node_font_sizes: HashMap<NodeId, f64>,
 }
 
@@ -1217,7 +1219,12 @@ fn compute_font_bounds<'a>(
     )?;
     let (root_font_size, root_rel_factor) =
         resolve_node_font_state(16.0, 1.0, &root_specs, root_inh, root_unrec);
-    let (intrinsic_size, root_viewport_dim) = validate_and_extract_svg_size(root, root_font_size)?;
+    let RootSvgSizeBounds {
+        intrinsic_size,
+        root_viewport_dim,
+        root_origin_abs,
+        root_origin_is_exact_int,
+    } = validate_and_extract_svg_size(root, root_font_size)?;
     if !root_font_size.is_finite() || root_font_size > MAX_SVG_FONT_SIZE {
         return Err(SvgFallbackReason::UnsafeStructure);
     }
@@ -1312,8 +1319,41 @@ fn compute_font_bounds<'a>(
         nodes,
         intrinsic_size,
         root_viewport_dim,
+        root_origin_abs,
+        root_origin_is_exact_int,
         node_font_sizes,
     })
+}
+
+/// Returns a sound upper bound on `(w32 + x32) - x32` from
+/// `tiny_skia_path::NonZeroRect::from_xywh` for any finite `|x32| <= origin_abs`
+/// and `0 < w32 <= span`.
+///
+/// In IEEE-754 `f32`, rounding `w32 + x32` can increase the resulting span by
+/// up to `min(0.5 * ULP(|x32| + w32), w32)`, doubling spans at extreme origins
+/// (e.g. `x="4e11" width="16384"` -> `actual_w = 32768.0`). When `origin_is_exact_int`
+/// holds and `ulp <= 1.0`, every possible runtime origin is an exact multiple of
+/// `ulp`, so exact-multiple spans (e.g. integer `x="10"` with `width="16384"`)
+/// cannot round above `span`.
+fn f32_rect_span_upper_bound(origin_abs: f64, span: f64, origin_is_exact_int: bool) -> f64 {
+    if !origin_abs.is_finite() || !span.is_finite() {
+        return f64::INFINITY;
+    }
+    if origin_abs <= 0.0 || span <= 0.0 {
+        return span;
+    }
+    let max_edge = (origin_abs + span) as f32;
+    if !max_edge.is_finite() {
+        return span * 2.0;
+    }
+    let ulp = f64::from(max_edge.next_up() - max_edge);
+    if !ulp.is_finite() {
+        return span * 2.0;
+    }
+    if ulp <= 1.0 && origin_is_exact_int && (span % ulp) == 0.0 {
+        return span;
+    }
+    span + (0.5 * ulp).min(span)
 }
 
 /// Propagates active viewport dimension upper bounds across DOM parent->child
@@ -1322,12 +1362,15 @@ fn compute_font_bounds<'a>(
 /// matching how `usvg` propagates `state.view_box` into masks, patterns, markers,
 /// clipPaths, `<use>` targets, and nested `<svg>` elements.
 ///
-/// Rejects reference+DOM cycles (`UnsafeStructure`) and compounding nested
-/// `<svg>`/`<symbol>`/`<use>` viewports exceeding `MAX_SVG_DIMENSION` (`OversizedDimensions`).
+/// Rejects reference+DOM cycles (`UnsafeStructure`), invalid or `f32`-degenerate
+/// nested `viewBox` attributes, and compounding nested `<svg>`/`<symbol>`/`<use>`
+/// viewports exceeding `MAX_SVG_DIMENSION` (`OversizedDimensions`).
 fn compute_viewport_bounds<'a>(
     nodes: &[Node<'a, 'a>],
     node_font_sizes: &HashMap<NodeId, f64>,
     root_viewport_dim: f64,
+    root_origin_abs: f64,
+    root_origin_is_exact_int: bool,
     refs: &HashMap<NodeId, Vec<(NodeId, usize)>>,
 ) -> Result<HashMap<NodeId, f64>, SvgFallbackReason> {
     let n = nodes.len();
@@ -1363,13 +1406,19 @@ fn compute_viewport_bounds<'a>(
     }
 
     let mut in_vp = vec![0.0f64; n];
+    let mut in_origin_abs = vec![0.0f64; n];
+    let mut in_origin_is_exact_int = vec![true; n];
     in_vp[0] = root_viewport_dim;
+    in_origin_abs[0] = root_origin_abs;
+    in_origin_is_exact_int[0] = root_origin_is_exact_int;
 
     let mut queue = VecDeque::new();
     for (idx, &deg) in in_degree.iter().enumerate() {
         if deg == 0 {
             if idx != 0 {
                 in_vp[idx] = root_viewport_dim;
+                in_origin_abs[idx] = root_origin_abs;
+                in_origin_is_exact_int[idx] = root_origin_is_exact_int;
             }
             queue.push_back(idx);
         }
@@ -1381,17 +1430,24 @@ fn compute_viewport_bounds<'a>(
     while let Some(u_idx) = queue.pop_front() {
         visited += 1;
         let node = nodes[u_idx];
-        let out_vp = if u_idx == 0 {
-            root_viewport_dim
+        let (out_vp, out_origin_abs, out_origin_is_exact_int) = if u_idx == 0 {
+            (root_viewport_dim, root_origin_abs, root_origin_is_exact_int)
         } else {
             let mut out_vp = in_vp[u_idx];
+            let mut out_origin_abs = in_origin_abs[u_idx];
+            let mut out_origin_is_exact_int = in_origin_is_exact_int[u_idx];
             let out_font = node_font_sizes.get(&node.id()).copied().unwrap_or(16.0);
             let tag = node.tag_name().name();
             if matches!(tag, "svg" | "symbol") {
-                if let Some(vb_raw) = validated_unprefixed_attr(node, "viewBox")
-                    && let Some((vw, vh)) = parse_svg_viewbox_dims(vb_raw)
-                {
-                    out_vp = f64_max_fail_closed(out_vp, f64_max_fail_closed(vw, vh));
+                let vb_attr = validated_unprefixed_attr(node, "viewBox");
+                if let Some(vb_raw) = vb_attr {
+                    let vb = parse_view_box(vb_raw)?;
+                    out_vp = f64_max_fail_closed(
+                        out_vp,
+                        f64_max_fail_closed(f64::from(vb.width), f64::from(vb.height)),
+                    );
+                    out_origin_abs = f64_max_fail_closed(out_origin_abs, vb.origin_abs);
+                    out_origin_is_exact_int &= vb.origin_is_exact_int;
                 }
                 if let Some(w_raw) = validated_unprefixed_attr(node, "width")
                     && let Some(w) = parse_positive_arc_length(w_raw, out_font, in_vp[u_idx])
@@ -1402,32 +1458,78 @@ fn compute_viewport_bounds<'a>(
                     && let Some(h) = parse_positive_arc_length(h_raw, out_font, in_vp[u_idx])
                 {
                     out_vp = f64_max_fail_closed(out_vp, h);
+                }
+                // Without `viewBox`, `usvg` builds nested `<svg>`'s `state.view_box`
+                // via `NonZeroRect::from_xywh(x, y, w, h)` (`use_node.rs:197`).
+                if tag == "svg" && vb_attr.is_none() {
+                    let mut svg_origin_abs = 0.0f64;
+                    let mut svg_origin_exact_int = true;
+                    if let Some(x_raw) = validated_unprefixed_attr(node, "x")
+                        && let Some((x_abs, x_int)) =
+                            parse_abs_coord_length_with_exact_int(x_raw, out_font, in_vp[u_idx])
+                    {
+                        svg_origin_abs = f64_max_fail_closed(svg_origin_abs, x_abs);
+                        svg_origin_exact_int &= x_int;
+                    }
+                    if let Some(y_raw) = validated_unprefixed_attr(node, "y")
+                        && let Some((y_abs, y_int)) =
+                            parse_abs_coord_length_with_exact_int(y_raw, out_font, in_vp[u_idx])
+                    {
+                        svg_origin_abs = f64_max_fail_closed(svg_origin_abs, y_abs);
+                        svg_origin_exact_int &= y_int;
+                    }
+                    if svg_origin_abs > 0.0 || !svg_origin_abs.is_finite() {
+                        out_vp =
+                            f32_rect_span_upper_bound(svg_origin_abs, out_vp, svg_origin_exact_int);
+                        out_origin_abs = f64_max_fail_closed(out_origin_abs, svg_origin_abs);
+                        out_origin_is_exact_int &= svg_origin_exact_int;
+                    }
                 }
                 if !out_vp.is_finite() || out_vp > f64::from(MAX_SVG_DIMENSION) {
                     return Err(SvgFallbackReason::OversizedDimensions);
                 }
+            } else if matches!(tag, "marker" | "pattern") {
+                if let Some(vb_raw) = validated_unprefixed_attr(node, "viewBox") {
+                    let _vb = parse_view_box(vb_raw)?;
+                }
             } else if tag == "use" {
+                let mut has_size_override = false;
                 if let Some(w_raw) = validated_unprefixed_attr(node, "width")
                     && let Some(w) = parse_positive_arc_length(w_raw, out_font, in_vp[u_idx])
                 {
                     out_vp = f64_max_fail_closed(out_vp, w);
+                    has_size_override = true;
                 }
                 if let Some(h_raw) = validated_unprefixed_attr(node, "height")
                     && let Some(h) = parse_positive_arc_length(h_raw, out_font, in_vp[u_idx])
                 {
                     out_vp = f64_max_fail_closed(out_vp, h);
+                    has_size_override = true;
+                }
+                // `<use width/height>` targeting `<symbol>` rebuilds `use_state.view_box`
+                // with the inherited `(x, y)` origin (`use_node.rs:60-80`).
+                if has_size_override
+                    && (in_origin_abs[u_idx] > 0.0 || !in_origin_abs[u_idx].is_finite())
+                {
+                    out_vp = f32_rect_span_upper_bound(
+                        in_origin_abs[u_idx],
+                        out_vp,
+                        in_origin_is_exact_int[u_idx],
+                    );
                 }
                 if !out_vp.is_finite() || out_vp > f64::from(MAX_SVG_DIMENSION) {
                     return Err(SvgFallbackReason::OversizedDimensions);
                 }
             }
-            out_vp
+            (out_vp, out_origin_abs, out_origin_is_exact_int)
         };
 
         node_viewport_dims.insert(node.id(), out_vp);
 
         for &v_idx in &adj[u_idx] {
             in_vp[v_idx] = f64_max_fail_closed(in_vp[v_idx], out_vp);
+            in_origin_abs[v_idx] = f64_max_fail_closed(in_origin_abs[v_idx], out_origin_abs);
+            in_origin_is_exact_int[v_idx] &= out_origin_is_exact_int;
             in_degree[v_idx] = in_degree[v_idx].saturating_sub(1);
             if in_degree[v_idx] == 0 {
                 queue.push_back(v_idx);
@@ -1533,6 +1635,8 @@ fn validate_svg_references<'a>(
         root.document(),
         &font_bounds.nodes,
         font_bounds.root_viewport_dim,
+        font_bounds.root_origin_abs,
+        font_bounds.root_origin_is_exact_int,
         id_map,
         &mut ctx,
     )?;
@@ -2137,6 +2241,8 @@ fn finalize_use_and_context_edges<'a>(
     doc: &'a Document<'a>,
     nodes: &[Node<'a, 'a>],
     root_viewport_dim: f64,
+    root_origin_abs: f64,
+    root_origin_is_exact_int: bool,
     id_map: &HashMap<&'a str, Node<'a, 'a>>,
     ctx: &mut RefCollectCtx,
 ) -> Result<(), SvgFallbackReason> {
@@ -2243,8 +2349,14 @@ fn finalize_use_and_context_edges<'a>(
 
     // Pass B: Propagate viewport bounds across DOM parent->child edges PLUS all
     // resolved `ctx.refs` edges (`<use>`, `mask`, `clip-path`, `<pattern>`, `marker-*`).
-    let node_viewport_dims =
-        compute_viewport_bounds(nodes, &ctx.node_font_sizes, root_viewport_dim, &ctx.refs)?;
+    let node_viewport_dims = compute_viewport_bounds(
+        nodes,
+        &ctx.node_font_sizes,
+        root_viewport_dim,
+        root_origin_abs,
+        root_origin_is_exact_int,
+        &ctx.refs,
+    )?;
 
     // Pass C: Evaluate shape arc-cubic weights and `marker-mid` multiplicities
     // using each element's finalized active viewport bound.
@@ -2530,20 +2642,31 @@ fn parse_positive_arc_length(raw: &str, font_size: f64, viewport_dim: f64) -> Op
 }
 
 /// Parses the magnitude of a potentially negative SVG coordinate length (`cx`, `cy`,
-/// `x`, `y`) matching `svgtypes::Length::from_str` to bound `f32` quantization drift
-/// in `usvg::parser::shapes`.
-fn parse_abs_coord_length(raw: &str, font_size: f64, viewport_dim: f64) -> Option<f64> {
+/// `x`, `y`) matching `svgtypes::Length::from_str`, returning `(abs_upper_bound, is_exact_int)`.
+fn parse_abs_coord_length_with_exact_int(
+    raw: &str,
+    font_size: f64,
+    viewport_dim: f64,
+) -> Option<(f64, bool)> {
     let (v, unit) = parse_svg_length_exact(raw)?;
     let mag = v.abs();
     if mag == 0.0 {
         return None;
     }
-    Some(convert_svg_length_upper_bound(
-        mag,
+    let converted = convert_svg_length_upper_bound(mag, unit, font_size, viewport_dim);
+    let is_exact_int = matches!(
         unit,
-        font_size,
-        viewport_dim,
-    ))
+        SvgLengthUnit::None | SvgLengthUnit::Px | SvgLengthUnit::In | SvgLengthUnit::Pc
+    ) && converted.is_finite()
+        && converted.fract() == 0.0;
+    Some((converted, is_exact_int))
+}
+
+/// Parses the magnitude of a potentially negative SVG coordinate length (`cx`, `cy`,
+/// `x`, `y`) matching `svgtypes::Length::from_str` to bound `f32` quantization drift
+/// in `usvg::parser::shapes`.
+fn parse_abs_coord_length(raw: &str, font_size: f64, viewport_dim: f64) -> Option<f64> {
+    parse_abs_coord_length_with_exact_int(raw, font_size, viewport_dim).map(|(v, _)| v)
 }
 
 /// Applies `f32` quantization-drift scaling for `usvg::parser::shapes` arcs
@@ -3460,20 +3583,6 @@ fn parse_svg_length_exact(raw: &str) -> Option<(f64, SvgLengthUnit)> {
     s.at_end().then_some(len)
 }
 
-/// Parses nested `<svg>`/`<symbol>` `viewBox` dimensions matching
-/// `svgtypes::ViewBox::from_str` (including sign-separated numbers and trailing text).
-fn parse_svg_viewbox_dims(raw: &str) -> Option<(f64, f64)> {
-    let mut s = SvgNumberStream::new(raw);
-    let _x = s.parse_list_number()?;
-    let _y = s.parse_list_number()?;
-    let w = s.parse_list_number()?;
-    let h = s.parse_list_number()?;
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    Some((w, h))
-}
-
 /// Computes `(cubics, eff_r, subnormal_sum_of_sq)` upper bounds for one SVG `A`/`a`
 /// arc converted by `kurbo::Arc::from_svg_arc` + `to_cubic_beziers(0.1)`, capturing
 /// exact SVG F.6.6.2 anisotropic `rf.sqrt()` radius-ratio scaling, intermediate square
@@ -3976,10 +4085,17 @@ fn measure_node_weight(
     Ok((weight, max_height, node_marker_depth))
 }
 
+struct RootSvgSizeBounds {
+    intrinsic_size: Option<(f32, f32)>,
+    root_viewport_dim: f64,
+    root_origin_abs: f64,
+    root_origin_is_exact_int: bool,
+}
+
 fn validate_and_extract_svg_size(
     root: Node<'_, '_>,
     root_font_size: f64,
-) -> Result<(Option<(f32, f32)>, f64), SvgFallbackReason> {
+) -> Result<RootSvgSizeBounds, SvgFallbackReason> {
     let view_box = match unprefixed_attr(root, "viewBox") {
         Some(raw) => Some(parse_view_box(raw)?),
         None => None,
@@ -3995,11 +4111,16 @@ fn validate_and_extract_svg_size(
 
     let intrinsic_size = match (width, height) {
         (Some(SvgLen::Absolute(w)), Some(SvgLen::Absolute(h))) => Some((w, h)),
-        _ => view_box,
+        _ => view_box.map(|vb| (vb.width, vb.height)),
     };
 
-    let root_viewport_dim = if let Some((vw, vh)) = view_box {
-        f64::from(vw).max(f64::from(vh))
+    let (root_viewport_dim, root_origin_abs, root_origin_is_exact_int) = if let Some(vb) = view_box
+    {
+        (
+            f64::from(vb.width).max(f64::from(vb.height)),
+            vb.origin_abs,
+            vb.origin_is_exact_int,
+        )
     } else {
         let fallback_base = f64::from(MAX_SVG_RASTER_WIDTH);
         let resolve_dim = |len: Option<SvgLen>| match len {
@@ -4009,10 +4130,19 @@ fn validate_and_extract_svg_size(
             }
             None => fallback_base,
         };
-        resolve_dim(width).max(resolve_dim(height)).max(100.0)
+        (
+            resolve_dim(width).max(resolve_dim(height)).max(100.0),
+            0.0,
+            true,
+        )
     };
 
-    Ok((intrinsic_size, root_viewport_dim))
+    Ok(RootSvgSizeBounds {
+        intrinsic_size,
+        root_viewport_dim,
+        root_origin_abs,
+        root_origin_is_exact_int,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -4021,7 +4151,55 @@ enum SvgLen {
     Percent(f32),
 }
 
-fn parse_view_box(raw: &str) -> Result<(f32, f32), SvgFallbackReason> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ParsedViewBox {
+    width: f32,
+    height: f32,
+    origin_abs: f64,
+    origin_is_exact_int: bool,
+}
+
+/// Evaluates `usvg::SvgNode::parse_viewbox` / `tiny_skia_path::NonZeroRect::from_xywh`
+/// in `f32`, returning the exact effective `(actual_w, actual_h)` (`r32 - x32`,
+/// `b32 - y32`) or `None` whenever `usvg` discards the `viewBox` (non-finite inputs,
+/// non-positive dimensions, `f64 -> f32` underflow/overflow, `x32 + w32 == x32`
+/// precision collapse, or non-finite span).
+fn non_zero_rect_wh_f32(min_x: f64, min_y: f64, w: f64, h: f64) -> Option<(f32, f32)> {
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return None;
+    }
+    let x32 = min_x as f32;
+    let y32 = min_y as f32;
+    let w32 = w as f32;
+    let h32 = h as f32;
+    let r32 = w32 + x32;
+    let b32 = h32 + y32;
+    let actual_w = r32 - x32;
+    let actual_h = b32 - y32;
+    if !x32.is_finite()
+        || !y32.is_finite()
+        || !w32.is_finite()
+        || !h32.is_finite()
+        || !r32.is_finite()
+        || !b32.is_finite()
+        || !(x32 < r32 && y32 < b32)
+        || !actual_w.is_finite()
+        || !actual_h.is_finite()
+        || actual_w <= 0.0
+        || actual_h <= 0.0
+    {
+        return None;
+    }
+    Some((actual_w, actual_h))
+}
+
+fn parse_view_box(raw: &str) -> Result<ParsedViewBox, SvgFallbackReason> {
     let mut s = SvgNumberStream::new(raw);
     let (Some(min_x), Some(min_y), Some(w), Some(h)) = (
         s.parse_list_number(),
@@ -4032,35 +4210,42 @@ fn parse_view_box(raw: &str) -> Result<(f32, f32), SvgFallbackReason> {
         return Err(SvgFallbackReason::OversizedDimensions);
     };
     s.skip_spaces();
-    if !s.at_end()
-        || !min_x.is_finite()
-        || !min_y.is_finite()
-        || !w.is_finite()
-        || !h.is_finite()
-        || w <= 0.0
-        || h <= 0.0
-        || w > f64::from(MAX_SVG_DIMENSION)
-        || h > f64::from(MAX_SVG_DIMENSION)
-    {
+    if !s.at_end() || w > f64::from(MAX_SVG_DIMENSION) || h > f64::from(MAX_SVG_DIMENSION) {
         return Err(SvgFallbackReason::OversizedDimensions);
     }
-    Ok((w as f32, h as f32))
+    let Some((actual_w, actual_h)) = non_zero_rect_wh_f32(min_x, min_y, w, h) else {
+        return Err(SvgFallbackReason::OversizedDimensions);
+    };
+    if actual_w > MAX_SVG_DIMENSION || actual_h > MAX_SVG_DIMENSION {
+        return Err(SvgFallbackReason::OversizedDimensions);
+    }
+    let x32 = min_x as f32;
+    let y32 = min_y as f32;
+    let origin_abs = f64::from(x32.abs()).max(f64::from(y32.abs()));
+    let origin_is_exact_int = x32.fract() == 0.0 && y32.fract() == 0.0;
+    Ok(ParsedViewBox {
+        width: actual_w,
+        height: actual_h,
+        origin_abs,
+        origin_is_exact_int,
+    })
 }
 
 fn parse_svg_length(raw: &str, root_font_size: f64) -> Result<SvgLen, SvgFallbackReason> {
     let Some((value, unit)) = parse_svg_length_exact(raw) else {
         return Err(SvgFallbackReason::OversizedDimensions);
     };
-    if !value.is_finite() || value <= 0.0 {
+    let raw_f32 = value as f32;
+    if !value.is_finite() || value <= 0.0 || !raw_f32.is_finite() || raw_f32 <= 0.0 {
         return Err(SvgFallbackReason::OversizedDimensions);
     }
     let font_px = f64_max_fail_closed(root_font_size, 16.0);
     let px_value = match unit {
         SvgLengthUnit::Percent => {
-            if value > 1_000.0 {
+            if value > 1_000.0 || raw_f32 > 1_000.0 || (raw_f32 / 100.0) <= 0.0 {
                 return Err(SvgFallbackReason::OversizedDimensions);
             }
-            return Ok(SvgLen::Percent(value as f32));
+            return Ok(SvgLen::Percent(raw_f32));
         }
         SvgLengthUnit::Pt => value * (96.0 / 72.0),
         SvgLengthUnit::Pc => value * 16.0,
@@ -4083,14 +4268,18 @@ fn parse_svg_length(raw: &str, root_font_size: f64) -> Result<SvgLen, SvgFallbac
         }
         SvgLengthUnit::None | SvgLengthUnit::Px => value,
     };
+    let px_f32 = px_value as f32;
     if value > f64::from(MAX_SVG_DIMENSION)
         || !px_value.is_finite()
         || px_value <= 0.0
         || px_value > f64::from(MAX_SVG_DIMENSION)
+        || !px_f32.is_finite()
+        || px_f32 <= 0.0
+        || px_f32 > MAX_SVG_DIMENSION
     {
         return Err(SvgFallbackReason::OversizedDimensions);
     }
-    Ok(SvgLen::Absolute(px_value as f32))
+    Ok(SvgLen::Absolute(px_f32))
 }
 
 /// Sanitizes and canonicalizes an inline `style="..."` attribute value using the
@@ -7738,6 +7927,106 @@ mod tests {
         assert!(sanitize_svg_for_preview(benign).is_ok());
         assert!(matches!(
             rasterize_svg_preview(benign, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_f32_non_zero_rect_viewbox_and_length_underflow_differentials() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        // All payloads below must be rejected fail-closed with `OversizedDimensions`
+        // both by `sanitize_svg_for_preview` and by live `rasterize_svg_preview`.
+        let oversized_payloads = [
+            // Root `f64 -> f32` underflow without `width`/`height` (55B reproducer).
+            r#"<svg viewBox="0 0 1e-50 1e-50"><circle r="1e30%"/></svg>"#,
+            // Root `f64 -> f32` underflow with valid `width`/`height` (79B reproducer).
+            r#"<svg width="100" height="100" viewBox="0 0 1e-50 1e-50"><circle r="1e36%"/></svg>"#,
+            // Root `NonZeroRect::from_xywh` `x32 + w32 == x32` collapse and `min_x`/`min_y` overflow (87B reproducers).
+            r#"<svg width="16000" height="16000" viewBox="1e10 0 1e-35 1e-35"><circle r="1e34%"/></svg>"#,
+            r#"<svg width="16000" height="16000" viewBox="1e-20 0 1e-35 1e-35"><circle r="1e34%"/></svg>"#,
+            r#"<svg width="16000" height="16000" viewBox="0 1e10 1e-35 1e-35"><circle r="1e34%"/></svg>"#,
+            r#"<svg width="16000" height="16000" viewBox="1e100 0 1e-35 1e-35"><circle r="1e34%"/></svg>"#,
+            // Root `NonZeroRect::from_xywh` `r32 - x32 = 32768.0 > MAX_SVG_DIMENSION` rounding blowup.
+            r#"<svg viewBox="4e11 0 16384 16384"><rect width="10" height="10"/></svg>"#,
+            r#"<svg viewBox="0 4e11 16384 16384"><rect width="10" height="10"/></svg>"#,
+            // Root `width`/`height` `f64 -> f32` underflow (absolute, percentage, and unit-scaled).
+            r#"<svg width="1e-50" height="100"><rect width="10" height="10"/></svg>"#,
+            r#"<svg width="100" height="1e-50"><rect width="10" height="10"/></svg>"#,
+            r#"<svg width="1e-50%" height="100%"><rect width="10" height="10"/></svg>"#,
+            r#"<svg width="1e-45%" height="100%"><rect width="10" height="10"/></svg>"#,
+            r#"<svg width="1e-46in" height="100"><rect width="10" height="10"/></svg>"#,
+            // 1-level `<marker>` amplification under `viewBox` underflow (150B reproducer).
+            r##"<svg width="100" height="100" viewBox="0 0 1e-50 1e-50"><defs><marker id="m"><rect width="1" height="1"/></marker></defs><circle r="1e26%" marker-mid="url(#m)"/></svg>"##,
+            // 2-level `<marker>` amplification under `viewBox` underflow (215B reproducer).
+            r##"<svg width="100" height="100" viewBox="0 0 1e-50 1e-50"><defs><marker id="m2"><rect width="1" height="1"/></marker><marker id="m1"><circle r="1e18%" marker-mid="url(#m2)"/></marker></defs><circle r="1e18%" marker-mid="url(#m1)"/></svg>"##,
+            // Nested `<svg>` with `f32`-degenerate or rounded-up `viewBox`.
+            r#"<svg width="16000" height="16000"><svg viewBox="0 0 1e-50 1e-50"><circle r="1e34%"/></svg></svg>"#,
+            r#"<svg width="16000" height="16000"><svg viewBox="1e10 0 1e-35 1e-35"><circle r="1e34%"/></svg></svg>"#,
+            r#"<svg viewBox="0 0 100 100"><svg viewBox="4e11 0 16384 16384"><circle r="10%"/></svg></svg>"#,
+            // Nested `<svg>` without `viewBox` whose `x`/`y` origin rounds `NonZeroRect::from_xywh` past `MAX_SVG_DIMENSION`.
+            r#"<svg viewBox="0 0 100 100"><svg x="4e11" width="16384" height="16384"><circle r="10%"/></svg></svg>"#,
+            // `<use>` overriding `<symbol>` size against a large inherited `viewBox` origin.
+            r##"<svg viewBox="68719472640 0 4096 4096"><defs><symbol id="s"><circle r="10%"/></symbol></defs><use href="#s" width="16384" height="16384"/></svg>"##,
+            // Degenerate or rounded-up `viewBox` on `<symbol>`, `<marker>`, and `<pattern>`.
+            r##"<svg viewBox="0 0 100 100"><defs><symbol id="s" viewBox="0 0 1e-50 1e-50"><circle r="10%"/></symbol></defs><use href="#s"/></svg>"##,
+            r##"<svg viewBox="0 0 100 100"><defs><marker id="m" viewBox="4e11 0 16384 16384"><rect width="1" height="1"/></marker></defs><path d="M0 0 L10 10" marker-end="url(#m)"/></svg>"##,
+            r##"<svg viewBox="0 0 100 100"><defs><pattern id="p" width="10" height="10" viewBox="0 0 1e-50 1e-50"><rect width="10" height="10"/></pattern></defs><rect width="10" height="10" fill="url(#p)"/></svg>"##,
+        ];
+
+        for payload in oversized_payloads {
+            assert_eq!(
+                sanitize_svg_for_preview(payload),
+                Err(SvgFallbackReason::OversizedDimensions),
+                "expected OversizedDimensions rejection for: {payload}"
+            );
+            assert!(
+                matches!(
+                    rasterize_svg_preview(payload, &renderer),
+                    SvgPreviewState::Failed(SvgFallbackReason::OversizedDimensions)
+                ),
+                "expected OversizedDimensions fallback on live rasterize for: {payload}"
+            );
+        }
+
+        // Exact `f32` `NonZeroRect` dimensions returned for benign negative/fractional `viewBox`.
+        let parsed = parse_view_box("-20 -30 64.5 48.25").expect("benign negative viewBox");
+        assert_eq!(parsed.width, 64.5_f32);
+        assert_eq!(parsed.height, 48.25_f32);
+
+        // Benign negative-origin / fractional root & nested `viewBox` plus integer-origin boundary SVGs rasterize cleanly.
+        let benign_negative = r##"<svg width="64.5" height="48.25" viewBox="-20 -30 64.5 48.25">
+            <defs>
+                <symbol id="badge" viewBox="-4 -4 8 8">
+                    <circle cx="0" cy="0" r="3" fill="#2563eb"/>
+                </symbol>
+                <marker id="arrow" viewBox="-5 -5 10 10" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M -4 -4 L 4 0 L -4 4 Z" fill="#16a34a"/>
+                </marker>
+                <pattern id="pat" width="8" height="8" patternUnits="userSpaceOnUse" viewBox="0 0 4 4">
+                    <rect width="2" height="2" fill="#e2e8f0"/>
+                </pattern>
+            </defs>
+            <rect x="-20" y="-30" width="64.5" height="48.25" fill="url(#pat)"/>
+            <svg x="10" y="-10" width="16" height="16" viewBox="0 0 16 16">
+                <use href="#badge" width="16" height="16"/>
+            </svg>
+            <path d="M -10 0 L 20 0" stroke="#16a34a" stroke-width="2" marker-end="url(#arrow)"/>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign_negative).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign_negative, &renderer),
+            SvgPreviewState::Ready(_)
+        ));
+
+        let benign_max_boundary = r##"<svg viewBox="0 0 16384 16384">
+            <svg x="10" y="20" width="16384" height="16384">
+                <rect width="100" height="100" fill="#0ea5e9"/>
+            </svg>
+        </svg>"##;
+        assert!(sanitize_svg_for_preview(benign_max_boundary).is_ok());
+        assert!(matches!(
+            rasterize_svg_preview(benign_max_boundary, &renderer),
             SvgPreviewState::Ready(_)
         ));
     }
