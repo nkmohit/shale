@@ -1,11 +1,13 @@
 //! The user's ratings of chat replies and Arena columns.
 //!
-//! They never leave this database except in a Shale JSON export of the chat or a database backup.
+//! They leave this database only in a per-chat Shale JSON export (which
+//! round-trips on import) or a full database backup; portable Library exports
+//! (`.shalelibrary`) intentionally omit them.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 use shale_core::{
     ArenaSessionId, ConversationId, CostPeriod, MessageId, ModelRatings, ProviderKind, RatedReply,
     ReplyRating, Thumb,
@@ -167,6 +169,37 @@ impl Store {
             Ok(summary)
         })
     }
+}
+
+/// Persists a reply rating for an already-inserted finished assistant message
+/// inside `tx`. Returns `true` if a rating row was persisted, or `false` if the
+/// message cannot hold a rating and was skipped silently.
+pub(crate) fn insert_message_rating_tx(
+    tx: &Transaction<'_>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    rating: &ReplyRating,
+) -> StoreResult<bool> {
+    let inserted = tx
+        .prepare_cached(
+            "INSERT INTO reply_ratings (message_id, conversation_id, provider_id,
+                 model_id, replied_at, rating, note)
+             SELECT id, conversation_id, provider_id, model_id, created_at, ?3, ?4
+             FROM messages
+             WHERE id = ?1 AND conversation_id = ?2 AND role = 'assistant'
+               AND status NOT IN ('pending', 'streaming')
+               AND provider_id IS NOT NULL AND model_id IS NOT NULL AND model_id <> ''
+             ON CONFLICT(message_id) DO UPDATE SET
+                 provider_id = excluded.provider_id, model_id = excluded.model_id,
+                 rating = excluded.rating, note = excluded.note",
+        )?
+        .execute(params![
+            message_id.to_string(),
+            conversation_id.to_string(),
+            thumb_to_sql(rating.thumb),
+            rating.note,
+        ])?;
+    Ok(inserted > 0)
 }
 
 /// Loads the ratings of every message in a conversation.

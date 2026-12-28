@@ -161,6 +161,12 @@ pub(super) fn write_library(
     })
 }
 
+/// Writes one chat header and its redacted messages.
+///
+/// Portable `.shalelibrary` exports intentionally omit `reply_ratings` (both
+/// chat message ratings here and Arena column ratings in [`redact_arena_run`]),
+/// keeping profile-local rating analytics and personal notes local. Use a
+/// per-chat Shale JSON export or a full database backup to transfer ratings.
 fn write_chat(conn: &Connection, writer: &mut LibraryWriter<'_>, id: &str) -> StoreResult<()> {
     let id: ConversationId = id
         .parse()

@@ -257,7 +257,7 @@ fn arena_columns_are_rated_apart_from_the_winner() {
 }
 
 #[test]
-fn only_the_json_export_holds_ratings_and_forks_and_imports_do_not_copy_them() {
+fn json_export_round_trips_ratings_while_markdown_and_forks_omit_them() {
     let store = mem_store();
     let (conv, replies) = save_chat(
         &store,
@@ -282,18 +282,221 @@ fn only_the_json_export_holds_ratings_and_forks_and_imports_do_not_copy_them() {
         assert_eq!(message.get("rating"), expected.as_ref());
     }
 
+    // Forks still do not copy ratings, so original analytics count each rating once.
     let fork = tree.fork_from(rated.id, "Fork").unwrap();
     store.save_tree(&fork).unwrap();
+    assert_eq!(
+        summary(&store, CostPeriod::AllTime),
+        [ratings(ProviderKind::OpenAi, "gpt-4o", 0, 1)]
+    );
+
+    // Importing Shale JSON into another store restores the rating under its remapped foreign ID.
     let other = mem_store();
     let report = other
         .import_auto(json.as_bytes(), ImportOptions::default())
         .unwrap();
     assert_eq!(report.messages_imported, 3);
+    let imported_tree = other.load_tree(conv.id.to_foreign()).unwrap();
+    assert_eq!(imported_tree.rating(replies[0].id.to_foreign()), None);
+    assert_eq!(imported_tree.rating(rated.id.to_foreign()), Some(&rating));
     assert_eq!(
-        summary(&store, CostPeriod::AllTime),
+        summary(&other, CostPeriod::AllTime),
         [ratings(ProviderKind::OpenAi, "gpt-4o", 0, 1)]
     );
-    assert!(summary(&other, CostPeriod::AllTime).is_empty());
+}
+
+#[test]
+fn shale_json_import_remaps_ratings_across_foreign_copy_collision_merge_and_legacy() {
+    let source = mem_store();
+    let (conv, replies) = save_chat(
+        &source,
+        &[
+            (ProviderKind::OpenAi, "gpt-4o", 2),
+            (ProviderKind::Anthropic, "claude-sonnet-4", 1),
+        ],
+    );
+    let up = ReplyRating::new(Thumb::Up, None);
+    let down = ReplyRating::new(Thumb::Down, Some("Missed edge case"));
+    source
+        .set_reply_rating(target(&replies[0]), Some(&up))
+        .unwrap();
+    source
+        .set_reply_rating(target(&replies[1]), Some(&down))
+        .unwrap();
+
+    let v1_tree = source.load_tree(conv.id).unwrap();
+    let v1_json = export_conversation_json(&v1_tree).unwrap();
+
+    // 1. Standard import into a new store (`NewIds::MarkForeign`): remaps IDs to foreign.
+    let target_store = mem_store();
+    let r1 = target_store
+        .import_auto(v1_json.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(r1.conversations_imported, 1);
+    assert_eq!(r1.ratings_imported, 2);
+    let imported_id = conv.id.to_foreign();
+    let loaded = target_store.load_tree(imported_id).unwrap();
+    assert_eq!(loaded.rating(replies[0].id.to_foreign()), Some(&up));
+    assert_eq!(loaded.rating(replies[1].id.to_foreign()), Some(&down));
+    assert_eq!(
+        summary(&target_store, CostPeriod::AllTime),
+        [
+            ratings(ProviderKind::Anthropic, "claude-sonnet-4", 0, 1),
+            ratings(ProviderKind::OpenAi, "gpt-4o", 1, 0),
+        ]
+    );
+
+    // 2. Duplicate copy import (`skip_existing: false`, `NewIds::Copy`): remaps all IDs cleanly.
+    let r_copy = target_store
+        .import_auto(
+            v1_json.as_bytes(),
+            ImportOptions {
+                skip_existing: false,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r_copy.conversations_imported, 1);
+    assert_eq!(r_copy.ratings_imported, 2);
+    let all_convs = target_store.list_conversations().unwrap();
+    assert_eq!(all_convs.len(), 2);
+    let copy_id = all_convs.iter().find(|c| c.id != imported_id).unwrap().id;
+    let copy_tree = target_store.load_tree(copy_id).unwrap();
+    let copy_ratings: Vec<_> = copy_tree
+        .all_messages()
+        .filter_map(|m| Some((m.model_id.as_deref()?, copy_tree.rating(m.id)?.clone())))
+        .collect();
+    assert_eq!(copy_ratings.len(), 2);
+    assert!(copy_ratings.contains(&("gpt-4o", up.clone())));
+    assert!(copy_ratings.contains(&("claude-sonnet-4", down.clone())));
+
+    // 3. Message-ID collision import (`NewIds::Messages`): fresh conversation ID, same message IDs.
+    let colliding_conv_id = shale_core::ConversationId::new();
+    let colliding_json = v1_json.replace(&conv.id.to_string(), &colliding_conv_id.to_string());
+    let r_collide = target_store
+        .import_auto(colliding_json.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(r_collide.conversations_imported, 1);
+    assert_eq!(r_collide.ratings_imported, 2);
+    let collided_tree = target_store
+        .load_tree(colliding_conv_id.to_foreign())
+        .unwrap();
+    let collided_ratings: Vec<_> = collided_tree
+        .all_messages()
+        .filter_map(|m| Some((m.model_id.as_deref()?, collided_tree.rating(m.id)?.clone())))
+        .collect();
+    assert_eq!(collided_ratings.len(), 2);
+    assert!(collided_ratings.contains(&("gpt-4o", up)));
+    assert!(collided_ratings.contains(&("claude-sonnet-4", down)));
+
+    // 4. Incremental merge (`merge_new_messages_tx`): new rated reply gets its rating while
+    //    existing stored ratings are preserved untouched.
+    let local_override = ReplyRating::new(Thumb::Up, Some("Changed locally"));
+    target_store
+        .set_reply_rating(
+            RatedReply::Message {
+                conversation_id: imported_id,
+                message_id: replies[1].id.to_foreign(),
+            },
+            Some(&local_override),
+        )
+        .unwrap();
+    let mut follow_up = Message::assistant(
+        conv.id,
+        Some(replies[1].id),
+        ProviderKind::Google,
+        "gemini-2.5-pro",
+        "Follow-up answer",
+        MessageStatus::Complete,
+    );
+    follow_up.created_at = Utc::now();
+    source.insert_message(&follow_up).unwrap();
+    let merged_rating = ReplyRating::new(Thumb::Up, Some("Merged note"));
+    source
+        .set_reply_rating(target(&follow_up), Some(&merged_rating))
+        .unwrap();
+    let v2_json = export_conversation_json(&source.load_tree(conv.id).unwrap()).unwrap();
+
+    let r_merge = target_store
+        .import_auto(v2_json.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(r_merge.messages_merged, 1);
+    assert_eq!(r_merge.ratings_imported, 1);
+    let merged_tree = target_store.load_tree(imported_id).unwrap();
+    assert_eq!(
+        merged_tree.rating(follow_up.id.to_foreign()),
+        Some(&merged_rating)
+    );
+    // Existing local rating was not overwritten by v2.
+    assert_eq!(
+        merged_tree.rating(replies[1].id.to_foreign()),
+        Some(&local_override)
+    );
+
+    // 5. Legacy JSON export without any `rating` fields imports cleanly.
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&v1_json).unwrap();
+    for msg in legacy_val["messages"].as_array_mut().unwrap() {
+        msg.as_object_mut().unwrap().remove("rating");
+    }
+    let legacy_store = mem_store();
+    let r_legacy = legacy_store
+        .import_auto(legacy_val.to_string().as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(r_legacy.conversations_imported, 1);
+    assert_eq!(r_legacy.messages_imported, 3);
+    assert_eq!(r_legacy.ratings_imported, 0);
+    assert!(summary(&legacy_store, CostPeriod::AllTime).is_empty());
+}
+
+#[test]
+fn shale_json_import_strips_invisible_bidi_and_control_chars_from_rating_notes() {
+    let source = mem_store();
+    let (conv, replies) = save_chat(
+        &source,
+        &[
+            (ProviderKind::OpenAi, "gpt-4o", 1),
+            (ProviderKind::Anthropic, "claude-sonnet-4", 0),
+        ],
+    );
+    let mut exported: serde_json::Value = serde_json::from_str(
+        &export_conversation_json(&source.load_tree(conv.id).unwrap()).unwrap(),
+    )
+    .unwrap();
+    for msg in exported["messages"].as_array_mut().unwrap() {
+        if msg["id"] == replies[0].id.to_string() {
+            msg["rating"] = serde_json::json!({
+                "thumb": "up",
+                "note": "Good\u{202E}\u{200B}\u{0000}\u{0007}\u{009B}\u{001B}[31m note\n\tLine 2"
+            });
+        } else if msg["id"] == replies[1].id.to_string() {
+            msg["rating"] = serde_json::json!({
+                "thumb": "down",
+                "note": "\u{202E}\u{200B}\u{0000}\u{0085}   "
+            });
+        }
+    }
+
+    let target_store = mem_store();
+    let report = target_store
+        .import_auto(exported.to_string().as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.ratings_imported, 2);
+
+    let imported = target_store.load_tree(conv.id.to_foreign()).unwrap();
+    assert_eq!(
+        imported.rating(replies[0].id.to_foreign()),
+        Some(&ReplyRating {
+            thumb: Thumb::Up,
+            note: Some("Good note\n\tLine 2".into()),
+        })
+    );
+    assert_eq!(
+        imported.rating(replies[1].id.to_foreign()),
+        Some(&ReplyRating {
+            thumb: Thumb::Down,
+            note: None,
+        })
+    );
 }
 
 /// The worst case for 100,000 messages is that every one of them is rated.

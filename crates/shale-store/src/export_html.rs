@@ -23,9 +23,9 @@ use shale_core::math::{find_math_spans, math_source_without_quote_markers, rende
 use shale_core::mermaid::{LayoutEdge, LayoutGraph, NodeShape, parse_and_layout_mermaid};
 use shale_core::theme::{RgbaColor, ShaleThemeTokens};
 use shale_core::{
-    Attachment, AttachmentKind, ConversationTree, HtmlExportOptions, Message, MessageId,
-    MessageStatus, RedactionCounts, Role, ToolApprovalState, ToolCallRecord, catch_expected_panic,
-    decode_base64_utf8, encode_base64,
+    Attachment, AttachmentKind, ConversationTree, HtmlExportOptions, KnowledgeCitation, Message,
+    MessageId, MessageStatus, RedactionCounts, Role, ToolApprovalState, ToolCallRecord,
+    catch_expected_panic, decode_base64_utf8, encode_base64,
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
@@ -175,7 +175,6 @@ enum LeftOut {
     Reasoning,
     ToolCalls,
     Attachments,
-    Sources,
 }
 
 impl LeftOut {
@@ -185,7 +184,6 @@ impl LeftOut {
             Self::Reasoning => "reasoning",
             Self::ToolCalls => "tool calls and results",
             Self::Attachments => "attachments",
-            Self::Sources => "sources",
         }
     }
 }
@@ -311,9 +309,6 @@ impl<'a> Page<'a> {
                 self.left_out.insert(LeftOut::ToolCalls);
             }
         }
-        if !message.citations.is_empty() {
-            self.left_out.insert(LeftOut::Sources);
-        }
 
         if message.role == Role::Tool {
             self.plain(&message.content);
@@ -332,9 +327,76 @@ impl<'a> Page<'a> {
                 self.left_out.insert(LeftOut::Attachments);
             }
         }
+        self.sources(&message.citations);
         self.message_status(&message.status);
         self.message_footer(message);
         self.out.push_str("</article>\n");
+    }
+
+    /// Lists the portable, redacted sources cited by a reply, without private
+    /// excerpts or filesystem paths outside the knowledge folder.
+    fn sources(&mut self, citations: &[KnowledgeCitation]) {
+        let citations = KnowledgeCitation::portable_list(citations);
+        if citations.is_empty() {
+            return;
+        }
+        let _ = writeln!(
+            self.out,
+            "<details class=\"box\"><summary>Sources ({})</summary>\n<ul>",
+            citations.len()
+        );
+        for cite in &citations {
+            let _ = write!(self.out, "<li dir=\"auto\">[{}] ", cite.citation_index);
+            if let Some(url) = &cite.url {
+                let title = self.redact(&cite.relative_path);
+                let safe_url = is_safe_url(url)
+                    .then(|| self.redact(url))
+                    .filter(|redacted| !redacted.contains('‹'));
+                match safe_url {
+                    Some(href) if title == href => {
+                        self.open_link(&href);
+                        self.out.push_str("<bdi>");
+                        push_visible(&mut self.out, &href);
+                        self.out.push_str("</bdi></a>");
+                    }
+                    Some(href) => {
+                        self.out.push_str("<bdi>");
+                        push_visible(&mut self.out, &title);
+                        self.out.push_str("</bdi> · ");
+                        self.open_link(&href);
+                        self.out.push_str("<bdi>");
+                        push_visible(&mut self.out, &href);
+                        self.out.push_str("</bdi></a>");
+                    }
+                    None => {
+                        self.out.push_str("<bdi>");
+                        push_visible(&mut self.out, &title);
+                        self.out.push_str("</bdi>");
+                    }
+                }
+            } else {
+                let base = match (cite.folder_name.is_empty(), cite.relative_path.is_empty()) {
+                    (false, false) => {
+                        Cow::Owned(format!("{}/{}", cite.folder_name, cite.relative_path))
+                    }
+                    (true, false) => Cow::Borrowed(cite.relative_path.as_str()),
+                    (false, true) => Cow::Borrowed(cite.folder_name.as_str()),
+                    (true, true) => Cow::Borrowed("source"),
+                };
+                let mut location = base.into_owned();
+                if cite.start_line > 0 {
+                    let _ = write!(location, ":{}", cite.start_line);
+                    if cite.end_line > cite.start_line {
+                        let _ = write!(location, "-{}", cite.end_line);
+                    }
+                }
+                self.out.push_str("<code>");
+                self.code(&location);
+                self.out.push_str("</code>");
+            }
+            self.out.push_str("</li>\n");
+        }
+        self.out.push_str("</ul>\n</details>\n");
     }
 
     fn message_status(&mut self, status: &MessageStatus) {
@@ -359,11 +421,35 @@ impl<'a> Page<'a> {
             message.created_at.format("%Y-%m-%d %H:%M UTC")
         );
         if self.options.model_and_cost {
-            if let Some(model) = &message.model_id {
+            let has_model = if let Some(model) = message
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
                 let model = self.redact(model);
                 self.out.push_str(" · ");
                 push_visible(&mut self.out, &model);
                 self.models.insert(model);
+                true
+            } else {
+                false
+            };
+            if let Some(primary) = message
+                .fallback_from_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                let primary = self.redact(primary);
+                if has_model {
+                    self.out.push_str(" (fallback from ");
+                    push_visible(&mut self.out, &primary);
+                    self.out.push(')');
+                } else {
+                    self.out.push_str(" · fallback from ");
+                    push_visible(&mut self.out, &primary);
+                }
             }
             if let Some(usage) = message.usage {
                 let _ = write!(

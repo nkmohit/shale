@@ -4558,8 +4558,14 @@ async fn deleted_chat_imported_again_opens_and_ignores_late_writes_of_the_old_on
         state.current_selection(None),
     )
     .await;
-    let Ok(CoreEvent::ConversationLoaded { tree }) = event_rx.try_recv() else {
-        panic!("the imported chat must open");
+    // Rating summaries are recomputed asynchronously on another task (from the
+    // deletions above) and may arrive ahead of ConversationLoaded.
+    let tree = loop {
+        match event_rx.try_recv() {
+            Ok(CoreEvent::RatingSummaryUpdated { .. }) => {}
+            Ok(CoreEvent::ConversationLoaded { tree }) => break tree,
+            other => panic!("the imported chat must open, got {other:?}"),
+        }
     };
     let shown = tree.get(reply_id).expect("imported reply");
     assert_eq!(shown.status, MessageStatus::Cancelled);
@@ -4572,6 +4578,130 @@ async fn deleted_chat_imported_again_opens_and_ignores_late_writes_of_the_old_on
     state.cache_tree(still_deleted);
     assert!(state.cached_tree_clone(still_deleted_id).is_none());
     assert!(state.store.get_conversation(still_deleted_id).is_err());
+}
+
+#[tokio::test]
+async fn import_auto_dispatches_rating_summary_only_when_ratings_are_persisted() {
+    use shale_core::{CostPeriod, ModelRatings, ReplyRating, Thumb};
+
+    let (state, mut event_rx) = test_engine_state();
+    let flush_ratings_lane = |state: &Arc<EngineState>| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.enqueue_lane(super::scheduler::LaneKey::Ratings, async move {
+            let _ = tx.send(());
+        });
+        rx
+    };
+
+    // 1. Rating-less Shale JSON import must not emit RatingSummaryUpdated.
+    let mut unrated_tree = ConversationTree::new(Conversation::new("Unrated"));
+    let unrated_conv_id = unrated_tree.conversation().id;
+    let q1 = unrated_tree
+        .insert_message(Message::user(unrated_conv_id, None, "Hello"))
+        .expect("insert q1");
+    unrated_tree
+        .insert_message(Message::assistant(
+            unrated_conv_id,
+            Some(q1),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Hi there",
+            MessageStatus::Complete,
+        ))
+        .expect("insert a1");
+    import_exported_tree(&state, &unrated_tree).await;
+    flush_ratings_lane(&state)
+        .await
+        .expect("ratings lane flushed");
+    while let Ok(event) = event_rx.try_recv() {
+        assert!(
+            !matches!(event, CoreEvent::RatingSummaryUpdated { .. }),
+            "rating-less Shale JSON import must not emit RatingSummaryUpdated: {event:?}"
+        );
+    }
+
+    // 2. Non-ShaleJson import (Markdown) must not emit RatingSummaryUpdated.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let md_path = dir.path().join("chat.md");
+    std::fs::write(
+        &md_path,
+        "# Plain Chat\n\n## User\nHi\n\n## Assistant\nHello\n",
+    )
+    .expect("write markdown");
+    handle_import_auto(
+        &state,
+        md_path.to_string_lossy().into_owned(),
+        BackgroundTaskCancel::new(&state.shutdown),
+    )
+    .await;
+    flush_ratings_lane(&state)
+        .await
+        .expect("ratings lane flushed");
+    while let Ok(event) = event_rx.try_recv() {
+        assert!(
+            !matches!(event, CoreEvent::RatingSummaryUpdated { .. }),
+            "non-ShaleJson import must not emit RatingSummaryUpdated: {event:?}"
+        );
+    }
+
+    // 3. Pre-write error (missing path) must not emit RatingSummaryUpdated.
+    let missing_path = dir.path().join("missing.json");
+    handle_import_auto(
+        &state,
+        missing_path.to_string_lossy().into_owned(),
+        BackgroundTaskCancel::new(&state.shutdown),
+    )
+    .await;
+    flush_ratings_lane(&state)
+        .await
+        .expect("ratings lane flushed");
+    while let Ok(event) = event_rx.try_recv() {
+        assert!(
+            !matches!(event, CoreEvent::RatingSummaryUpdated { .. }),
+            "failed import must not emit RatingSummaryUpdated: {event:?}"
+        );
+    }
+
+    // 4. Rated Shale JSON import MUST emit RatingSummaryUpdated with the persisted rating.
+    let mut rated_tree = ConversationTree::new(Conversation::new("Rated"));
+    let rated_conv_id = rated_tree.conversation().id;
+    let q2 = rated_tree
+        .insert_message(Message::user(rated_conv_id, None, "Question"))
+        .expect("insert q2");
+    let a2 = rated_tree
+        .insert_message(Message::assistant(
+            rated_conv_id,
+            Some(q2),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Answer",
+            MessageStatus::Complete,
+        ))
+        .expect("insert a2");
+    rated_tree.set_rating(a2, Some(ReplyRating::new(Thumb::Up, Some("Helpful"))));
+    import_exported_tree(&state, &rated_tree).await;
+    flush_ratings_lane(&state)
+        .await
+        .expect("ratings lane flushed");
+    let mut all_time_models = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let CoreEvent::RatingSummaryUpdated {
+            period: CostPeriod::AllTime,
+            by_model,
+        } = event
+        {
+            all_time_models = Some(by_model);
+        }
+    }
+    assert_eq!(
+        all_time_models,
+        Some(vec![ModelRatings {
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            up: 1,
+            down: 0,
+        }])
+    );
 }
 
 #[tokio::test]

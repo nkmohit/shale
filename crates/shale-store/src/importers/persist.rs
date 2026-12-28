@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use rusqlite::OptionalExtension;
 use shale_core::{
-    Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus,
+    Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus, ReplyRating,
 };
 
 use crate::embedded_document::conversation_warning;
@@ -15,8 +15,8 @@ use crate::import_chatgpt::extend_active_path_to_leaf;
 use crate::repo::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
     imported_conversation_exists_tx, imported_message_exists_tx, insert_branch_choices_tx,
-    insert_conversation_tx, insert_message_without_spend_tx, is_local_chat_tx,
-    keep_branch_choices_before_insert_tx, set_local_only_tx,
+    insert_conversation_tx, insert_message_rating_tx, insert_message_without_spend_tx,
+    is_local_chat_tx, keep_branch_choices_before_insert_tx, set_local_only_tx,
 };
 
 use super::common::{derive_uuid, format_namespace};
@@ -201,9 +201,19 @@ pub(crate) fn persist_tree_tx(
         set_local_only_tx(tx, conv.id, true)?;
     }
     write_messages(tx, &messages, notes)?;
+    let mut ratings_imported = 0u64;
     // They refer to the messages, and a caller that writes those itself has none.
     if notes.unwritten.is_none() {
         insert_branch_choices_tx(tx, &tree)?;
+        if format == ImportSourceFormat::ShaleJson {
+            for msg in &messages {
+                if let Some(rating) = tree.rating(msg.id)
+                    && insert_message_rating_tx(tx, conv.id, msg.id, rating)?
+                {
+                    ratings_imported += 1;
+                }
+            }
+        }
     }
 
     for warning in warnings {
@@ -211,6 +221,7 @@ pub(crate) fn persist_tree_tx(
     }
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;
+    report.ratings_imported += ratings_imported;
     notes.cancelled += cancelled.len() as u64;
     Ok(())
 }
@@ -230,6 +241,7 @@ fn cancel_in_progress_messages(tree: &mut ConversationTree) -> HashSet<MessageId
         if let Some(msg) = tree.get_mut(id) {
             msg.status = MessageStatus::Cancelled;
         }
+        tree.set_rating(id, None);
     }
     in_progress
 }
@@ -366,10 +378,15 @@ fn merge_new_messages_tx(
         .filter(|m| cancelled.contains(&m.id))
         .count() as u64;
     let stored_id = |id: MessageId| stored.get(&id).copied().unwrap_or(id.to_foreign());
+    let mut new_ratings: Vec<(MessageId, &ReplyRating)> = Vec::new();
     for msg in &mut new_messages {
+        let orig_id = msg.id;
         msg.id = stored_id(msg.id);
         msg.parent_id = msg.parent_id.map(stored_id);
         msg.conversation_id = conv.id;
+        if let Some(rating) = tree.rating(orig_id) {
+            new_ratings.push((msg.id, rating));
+        }
     }
     conv.active_leaf = conv.active_leaf.map(stored_id);
 
@@ -401,13 +418,20 @@ fn merge_new_messages_tx(
             .collect(),
         stored: stored.values().copied().collect(),
     };
+    let mut ratings_imported = 0u64;
     if notes.unwritten.is_none() {
+        for (message_id, rating) in new_ratings {
+            if insert_message_rating_tx(tx, conv.id, message_id, rating)? {
+                ratings_imported += 1;
+            }
+        }
         position.apply(tx)?;
     } else {
         notes.merged_position = Some(position);
     }
 
     report.messages_merged += new_messages.len() as u64;
+    report.ratings_imported += ratings_imported;
     notes.differing += differing;
     notes.cancelled += cancelled_count;
     if !report.merged_conversations.contains(&conv.id) {
@@ -472,5 +496,11 @@ fn remap_tree_ids(
     }
     conv.active_leaf = conv.active_leaf.and_then(|lid| id_map.get(&lid).copied());
 
-    Ok(ConversationTree::from_messages(conv, sorted)?)
+    let mut remapped = ConversationTree::from_messages(conv, sorted)?;
+    for (&old_id, &new_id) in &id_map {
+        if let Some(rating) = tree.rating(old_id) {
+            remapped.set_rating(new_id, Some(rating.clone()));
+        }
+    }
+    Ok(remapped)
 }

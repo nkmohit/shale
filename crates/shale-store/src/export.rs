@@ -247,7 +247,7 @@ struct PortableMessage<'a> {
 }
 
 /// Fields of one exported message. `rating` is optional: only rated replies have it,
-/// and readers may ignore it, as Shale's own importer does.
+/// and older exports without it still parse cleanly.
 #[derive(Serialize)]
 struct PortableMessageFields<'a> {
     #[serde(flatten)]
@@ -267,11 +267,27 @@ impl Serialize for PortableMessage<'_> {
 }
 
 #[derive(Deserialize)]
+struct ImportedMessage {
+    #[serde(flatten)]
+    message: Message,
+    #[serde(default)]
+    rating: Option<ReplyRating>,
+}
+
+#[derive(Deserialize)]
 struct JsonExportOwned {
     format: String,
     version: u32,
     conversation: PortableConversation,
-    messages: Vec<Message>,
+    messages: Vec<ImportedMessage>,
+}
+
+/// Whether `message` is eligible to carry a persisted reply rating.
+fn message_accepts_rating(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && !message.status.is_in_progress()
+        && message.provider_id.is_some()
+        && message.model_id.as_deref().is_some_and(|id| !id.is_empty())
 }
 
 fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
@@ -282,10 +298,9 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
-/// The output round-trips through [`parse_conversation_json`], except that local
-/// attachment paths are left out and the URLs of attachments and web sources are
-/// reduced to their host, and the user's ratings (the optional `rating` of a message) are not
-/// read back.
+/// The output round-trips through [`parse_conversation_json`] (including optional
+/// per-message `rating` entries), except that local attachment paths are left out
+/// and the URLs of attachments and web sources are reduced to their host.
 ///
 /// The model and system prompt the chat continues with are left out too: provider IDs only mean
 /// something on this machine, and the prompt may be private. Only [`ModelParams::local_only`] is
@@ -329,7 +344,7 @@ fn ensure_importable_size(bytes: usize, limit: usize) -> StoreResult<()> {
 
 /// Rebuilds a [`ConversationTree`] from [`export_conversation_json`] output.
 pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
-    let mut parsed: JsonExportOwned = serde_json::from_str(json)?;
+    let parsed: JsonExportOwned = serde_json::from_str(json)?;
     if parsed.format != EXPORT_FORMAT {
         return Err(StoreError::Import(format!(
             "unrecognised export format {:?}",
@@ -347,15 +362,30 @@ pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
             parsed.version
         )));
     }
-    for message in &mut parsed.messages {
+    let mut messages = Vec::with_capacity(parsed.messages.len());
+    let mut ratings = Vec::new();
+    for ImportedMessage {
+        mut message,
+        rating,
+    } in parsed.messages
+    {
         for attachment in &mut message.attachments {
             attachment.blob_sha256 = None;
         }
+        if let Some(rating) = rating
+            && message_accepts_rating(&message)
+        {
+            let note = rating.note.as_deref().map(shale_core::clean_outside_text);
+            ratings.push((message.id, ReplyRating::new(rating.thumb, note.as_deref())));
+        }
+        messages.push(message);
     }
-    Ok(ConversationTree::from_messages(
-        parsed.conversation.into_conversation(),
-        parsed.messages,
-    )?)
+    let mut tree =
+        ConversationTree::from_messages(parsed.conversation.into_conversation(), messages)?;
+    for (message_id, rating) in ratings {
+        tree.set_rating(message_id, Some(rating));
+    }
+    Ok(tree)
 }
 
 fn role_heading(role: Role) -> &'static str {
@@ -871,6 +901,117 @@ mod tests {
         ))?;
         let md = export_conversation_markdown(&tree);
         assert!(md.contains("_(Stopped by the provider's safety filter (SAFETY))_"));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_conversation_json_round_trips_ratings_and_handles_legacy_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use shale_core::{MAX_RATING_NOTE_CHARS, Thumb};
+
+        let conv = Conversation::new("Rated JSON");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let q_id = tree.insert_message(Message::user(conv_id, None, "Question"))?;
+        let r1_id = tree.insert_message(Message::assistant(
+            conv_id,
+            Some(q_id),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Answer 1",
+            MessageStatus::Complete,
+        ))?;
+        let r2_id = tree.insert_message(Message::assistant(
+            conv_id,
+            Some(q_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4",
+            "Answer 2",
+            MessageStatus::Complete,
+        ))?;
+        let r3_id = tree.insert_message(Message::assistant(
+            conv_id,
+            Some(q_id),
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            "Unrated answer",
+            MessageStatus::Complete,
+        ))?;
+
+        let up_no_note = ReplyRating::new(Thumb::Up, None);
+        let down_with_note = ReplyRating::new(Thumb::Down, Some("Wrong units"));
+        tree.set_rating(r1_id, Some(up_no_note.clone()));
+        tree.set_rating(r2_id, Some(down_with_note.clone()));
+
+        let json = export_conversation_json(&tree)?;
+        let parsed = parse_conversation_json(&json)?;
+        assert_eq!(parsed.rating(q_id), None);
+        assert_eq!(parsed.rating(r1_id), Some(&up_no_note));
+        assert_eq!(parsed.rating(r2_id), Some(&down_with_note));
+        assert_eq!(parsed.rating(r3_id), None);
+        assert_eq!(export_conversation_json(&parsed)?, json);
+
+        // Older exports without `rating` fields, or with explicit `rating: null`, still parse cleanly.
+        let mut legacy: serde_json::Value = serde_json::from_str(&json)?;
+        if let Some(messages) = legacy["messages"].as_array_mut() {
+            for message in messages {
+                if let Some(obj) = message.as_object_mut() {
+                    if obj.get("id") == Some(&serde_json::json!(r1_id.to_string())) {
+                        obj.remove("rating");
+                    } else if obj.get("id") == Some(&serde_json::json!(r2_id.to_string())) {
+                        obj.insert("rating".into(), serde_json::Value::Null);
+                    }
+                }
+            }
+        }
+        let legacy_parsed = parse_conversation_json(&serde_json::to_string(&legacy)?)?;
+        assert_eq!(legacy_parsed.rating(r1_id), None);
+        assert_eq!(legacy_parsed.rating(r2_id), None);
+        assert_eq!(legacy_parsed.len(), 4);
+
+        // Crafted exports: sanitize blank/overlong notes and ignore ratings on non-rateable messages.
+        let mut crafted: serde_json::Value = serde_json::from_str(&json)?;
+        let overlong = format!("  {}  ", "é".repeat(MAX_RATING_NOTE_CHARS + 25));
+        if let Some(messages) = crafted["messages"].as_array_mut() {
+            for message in messages {
+                if let Some(obj) = message.as_object_mut() {
+                    if obj.get("id") == Some(&serde_json::json!(q_id.to_string())) {
+                        obj.insert("rating".into(), serde_json::json!({"thumb": "up"}));
+                    } else if obj.get("id") == Some(&serde_json::json!(r1_id.to_string())) {
+                        obj.insert(
+                            "rating".into(),
+                            serde_json::json!({"thumb": "up", "note": "  \n\t  "}),
+                        );
+                    } else if obj.get("id") == Some(&serde_json::json!(r2_id.to_string())) {
+                        obj.insert(
+                            "rating".into(),
+                            serde_json::json!({"thumb": "down", "note": overlong}),
+                        );
+                    } else if obj.get("id") == Some(&serde_json::json!(r3_id.to_string())) {
+                        obj.insert("status".into(), serde_json::json!({"status": "streaming"}));
+                        obj.insert(
+                            "rating".into(),
+                            serde_json::json!({"thumb": "up", "note": "forged"}),
+                        );
+                    }
+                }
+            }
+        }
+        let crafted_parsed = parse_conversation_json(&serde_json::to_string(&crafted)?)?;
+        assert_eq!(crafted_parsed.rating(q_id), None);
+        assert_eq!(
+            crafted_parsed.rating(r1_id),
+            Some(&ReplyRating {
+                thumb: Thumb::Up,
+                note: None,
+            })
+        );
+        let truncated = crafted_parsed
+            .rating(r2_id)
+            .and_then(|r| r.note.as_deref())
+            .unwrap_or("");
+        assert_eq!(truncated.chars().count(), MAX_RATING_NOTE_CHARS);
+        assert_eq!(crafted_parsed.rating(r3_id), None);
         Ok(())
     }
 }
